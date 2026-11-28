@@ -670,6 +670,7 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
       const replacedBy = check.isRequired === true ? `${lineageOf(run)} ${name}` : lineageOf(run);
       if (run.runNumber < (newestRunNumber.get(replacedBy) ?? run.runNumber)) return [];
     }
+    const startedAt = check.status === "IN_PROGRESS" ? realTimestamp(check.startedAt) : null;
     return [
       {
         check: {
@@ -677,6 +678,8 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
           status,
           description: trimmed(check.description),
           url: trimmed(check.detailsUrl) ?? trimmed(check.targetUrl),
+          ...(check.status === "QUEUED" ? { queued: true } : {}),
+          ...(startedAt === null ? {} : { startedAt }),
           ...(typeof check.isRequired === "boolean" ? { required: check.isRequired } : {}),
         },
         workflowName: trimmed(check.workflowName),

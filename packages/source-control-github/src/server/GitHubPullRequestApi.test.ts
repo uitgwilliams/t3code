@@ -3189,6 +3189,55 @@ layer("GitHubPullRequestApi.layer", (it) => {
     ),
   );
 
+  it.effect("estimates running jobs from the last successful workflow run", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(encodeJson({ workflow_id: 8 }))));
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(output(encodeJson({ workflow_runs: [{ id: 41 }] }))),
+      );
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(
+          output(
+            encodeJson({
+              jobs: [
+                {
+                  name: "Integration tests",
+                  conclusion: "success",
+                  started_at: "2026-11-27T18:50:00Z",
+                  completed_at: "2026-11-27T19:00:00Z",
+                },
+              ],
+            }),
+          ),
+        ),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const read = cli.revalidateChecks(
+        pullRequestInput,
+        Effect.succeed({
+          state: "open",
+          headSha: "abc123",
+          checks: [
+            {
+              name: "Integration tests",
+              status: "pending",
+              startedAt: "2026-11-27T19:10:00Z",
+              url: "https://github.com/acme/web/actions/runs/42/job/43",
+              description: null,
+            },
+          ],
+        }),
+      );
+      expect((yield* read).checks[0]?.estimatedDurationMs).toBe(600_000);
+      expect((yield* read).checks[0]?.estimatedDurationMs).toBe(600_000);
+      expect(restCallsTo("/actions/").map((call) => call.path)).toEqual([
+        "repos/acme/web/actions/runs/42",
+        "repos/acme/web/actions/workflows/8/runs?status=success&per_page=1",
+        "repos/acme/web/actions/runs/41/jobs?filter=latest&per_page=100",
+      ]);
+    }),
+  );
+
   it.effect("counts revalidated runs that wait on a maintainer as GitHub reports them", () =>
     Effect.gen(function* () {
       workflowApprovalRoutes(() => workflowApprovalDetail(), heads([7]), workflowRuns([]));

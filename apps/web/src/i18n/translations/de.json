@@ -4299,6 +4299,16 @@
       "v": "v"
     }
   ],
+  "779182f1a6be4e1a": "Auf Prüfungen warten",
+  "daaf51c167d72eba": "CI in Warteschlange",
+  "2f1ccf9c753c9815": "CI fehlgeschlagen",
+  "684038505b5a7c27": "CI bestanden",
+  "f2258e0b7c98d61e": "Wartet auf Genehmigung",
+  "f127b2c1c6d043c4": "CI läuft",
+  "b3920ac583edc90b": "+{minutes} Min. über der Schätzung",
+  "dd63f110b02bd3ad": "Schätzung läuft…",
+  "14b7161e10467bd6": "Noch ca. {minutes} Min.",
+  "b672c2b77478f500": "Geschätzter CI-Fortschritt",
   "e58a1d884fa1d8f2": "Thread-Details",
   "43c5fbd02c6f330a": "Weniger anzeigen",
   "de45b075b016cb14": [
@@ -7410,7 +7420,6 @@
   "7dcd14ee08b43979": "Abgebrochen",
   "5bd0c8ebc7aead57": "Übersprungen",
   "772b31166e7735a8": "Neutral",
-  "f2258e0b7c98d61e": "Wartet auf Genehmigung",
   "946ddffdd47b1c97": "Alle Checks wurden bestanden",
   "10dbe042b6721c00": "Einige Checks waren nicht erfolgreich",
   "32e13d3adfc51725": "Einige Checks sind noch nicht abgeschlossen",

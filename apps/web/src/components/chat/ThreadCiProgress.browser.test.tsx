@@ -1,0 +1,57 @@
+import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { AsyncResult } from "effect/reactivity";
+import { page, userEvent } from "vite-plus/test/browser";
+import { expect, it, vi } from "vite-plus/test";
+
+vi.mock(import("~/state/query"), async (original) => ({
+  ...(await original()),
+  useEnvironmentQuerySelector: ((_atom: unknown, select: (value: unknown) => unknown) =>
+    select(
+      AsyncResult.success({
+        state: "open",
+        observedAt: Date.parse("2026-11-27T19:00:00Z"),
+        checks: [
+          {
+            name: "Integration tests",
+            status: "pending",
+            description: null,
+            url: "https://github.com/owner/repo/actions/runs/42/job/43",
+            startedAt: "2026-11-27T18:54:00Z",
+            estimatedDurationMs: 600_000,
+          },
+        ],
+      }),
+    )) as never,
+  useEnvironmentQueryRefresh: () => ({ refresh: vi.fn(), isPending: () => false }),
+}));
+
+import { render } from "../../../test/render";
+import { ThreadCiProgress } from "./ThreadCiProgress";
+
+it("opens the linked CI job with the keyboard", async () => {
+  await using _screen = await render(
+    <ThreadCiProgress
+      environmentId={EnvironmentId.make("environment")}
+      projectId={ProjectId.make("project")}
+      links={[
+        {
+          host: "github.com",
+          repository: "owner/repo",
+          number: 7,
+          url: "https://github.com/owner/repo/pull/7",
+          linkedAt: "2026-11-27T18:50:00Z",
+          source: "manual",
+          snapshot: null,
+          stack: null,
+        },
+      ]}
+    />,
+  );
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "60");
+  await expect.element(page.getByText("~4 min left")).toBeVisible();
+  await userEvent.tab();
+  await userEvent.keyboard("{Enter}");
+  await expect
+    .element(page.getByRole("link", { name: "Integration tests" }))
+    .toHaveAttribute("href", "https://github.com/owner/repo/actions/runs/42/job/43");
+});

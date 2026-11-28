@@ -21,7 +21,7 @@ const HeadSchema = Schema.Struct({
   }),
   base: Schema.Struct({ repo: Schema.Struct({ id: PositiveInt }) }),
 });
-const decodeHead = Schema.decodeUnknownEffect(Schema.fromJsonString(HeadSchema));
+const decodeHead = Schema.decodeEffect(Schema.fromJsonString(HeadSchema));
 
 class ChecksUnavailable extends Schema.TaggedError<ChecksUnavailable>()("ChecksUnavailable", {}) {}
 
@@ -51,8 +51,101 @@ type Validator = { etag: string | undefined; next: boolean; body: string };
 
 const UNSUPPORTED_STATUSES = new Set([404, 405, 501]);
 
+const decodeSuccessfulRuns = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ workflow_runs: Schema.Array(WorkflowRunSchema) })),
+);
+const decodeWorkflowId = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ workflow_id: PositiveInt })),
+);
+const decodeJobs = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      jobs: Schema.Array(
+        Schema.Struct({
+          name: Schema.String,
+          conclusion: Schema.NullOr(Schema.String),
+          started_at: Schema.NullOr(Schema.String),
+          completed_at: Schema.NullOr(Schema.String),
+        }),
+      ),
+    }),
+  ),
+);
+
+const makeCheckEstimates = Effect.gen(function* () {
+  const api = yield* GitHubRest.GitHubRest;
+  const histories = yield* Cache.makeWith(
+    (key: string) =>
+      Effect.gen(function* () {
+        const [, host = "", repository = "", runId = ""] = key.split("\0");
+        const root = `repos/${repository}/actions`;
+        const get = (path: string) =>
+          api.rest({ host, path: `${root}/${path}`, operation: "readCheckEstimates" });
+        const run = yield* get(`runs/${runId}`);
+        const { workflow_id } = yield* decodeWorkflowId(run.body);
+        const history = yield* get(`workflows/${workflow_id}/runs?status=success&per_page=1`);
+        const { workflow_runs } = yield* decodeSuccessfulRuns(history.body);
+        const previous = workflow_runs[0];
+        if (previous === undefined) return [];
+        const jobs = yield* get(`runs/${previous.id}/jobs?filter=latest&per_page=100`);
+        return (yield* decodeJobs(jobs.body)).jobs;
+      }).pipe(Effect.orElseSucceed(() => [])),
+    { capacity: 128, timeToLive: () => "1 hour" },
+  );
+  return Effect.fn("GitHubPullRequestApi.addCheckEstimates")(function* (
+    input: ProviderRepositoryRef,
+    checks: PullRequestChecks["checks"],
+  ) {
+    const runIdFor = (check: PullRequestChecks["checks"][number]) => {
+      if (check.status !== "pending" || check.startedAt === undefined || check.url === null) {
+        return undefined;
+      }
+      const url = URL.parse(check.url);
+      const match = /^\/([^/]+\/[^/]+)\/actions\/runs\/([0-9]+)\/job\/[0-9]+$/.exec(
+        url?.pathname ?? "",
+      );
+      if (
+        url?.hostname !== input.host ||
+        match?.[1]?.toLowerCase() !== input.repository.toLowerCase()
+      ) {
+        return undefined;
+      }
+      return match[2];
+    };
+    const runIds = checks.map(runIdFor);
+    if (runIds.every((runId) => runId === undefined)) return checks;
+    const credential = yield* api.credential(input.host).pipe(Effect.option);
+    if (Option.isNone(credential)) return checks;
+    const { token, fingerprint, source } = credential.value;
+    return yield* Effect.forEach(checks, (check, index) => {
+      const runId = runIds[index];
+      if (runId === undefined) return Effect.succeed(check);
+      return Cache.get(
+        histories,
+        `${fingerprint}\0${input.host}\0${input.repository}\0${runId}`,
+      ).pipe(
+        Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+          host: input.host,
+          token,
+          credentialFingerprint: fingerprint,
+          ...(source === undefined ? {} : { source }),
+        }),
+        Effect.map((jobs) => {
+          const job = jobs.find((job) => job.name === check.name && job.conclusion === "success");
+          const duration =
+            job?.started_at && job.completed_at
+              ? Date.parse(job.completed_at) - Date.parse(job.started_at)
+              : 0;
+          return duration > 0 ? { ...check, estimatedDurationMs: duration } : check;
+        }),
+      );
+    });
+  });
+});
+
 export const makeChecksRevalidator = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
+  const addCheckEstimates = yield* makeCheckEstimates;
   const entries = yield* Cache.makeWith(
     (_key: string) =>
       Effect.sync(() => ({
@@ -198,5 +291,9 @@ export const makeChecksRevalidator = Effect.gen(function* () {
           return value;
         }),
       );
-    });
+    }).pipe(
+      Effect.flatMap((value) =>
+        addCheckEstimates(input, value.checks).pipe(Effect.map((checks) => ({ ...value, checks }))),
+      ),
+    );
 });

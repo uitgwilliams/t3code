@@ -306,6 +306,7 @@ import {
 } from "../state/entities";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
+import { ThreadCiProgress } from "./chat/ThreadCiProgress";
 import { DraftHeroHeadline } from "./chat/DraftHeroHeadline";
 import { ExpandedImageDialogHost, openExpandedImagePreview } from "./chat/ExpandedImageDialog";
 import {
@@ -3863,6 +3864,18 @@ export default function ChatView(props: ChatViewProps) {
                                     />
                                   ) : null
                                 }
+                              />
+                            ) : null}
+                            {composerMounted &&
+                            isServerThread &&
+                            activeThreadRef !== null &&
+                            activeProject !== null &&
+                            visiblePullRequestCount > 0 &&
+                            serverConfig?.environment.capabilities.pullRequestChecks === true ? (
+                              <ThreadCiProgress
+                                environmentId={activeThreadRef.environmentId}
+                                projectId={activeProject.id}
+                                links={visiblePullRequests}
                               />
                             ) : null}
                             {!composerMounted ? null : (
