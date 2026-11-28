@@ -3,11 +3,11 @@
 # merges never conflict on runner labels. Keep fork-only changes here.
 name: G3 CI
 
+# main runs once a night: the upstream sync on uit-gwserver dispatches this
+# workflow on main after it merges, instead of a run on every push.
 on:
   pull_request:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
   # server shards, a server change does not run the mobile tests, and the macOS
   # lint (~6.7x a Linux minute) runs only for native mobile sources.
   # .github/scripts/ci-changes.cjs maps changed files to workspace packages and
-  # their dependents. Pushes run every Linux job. Detection fails
+  # their dependents. Dispatched runs on main run every Linux job. Detection fails
   # open: if the diff cannot be resolved, everything runs.
   changes:
     name: Changes
@@ -476,7 +476,7 @@ jobs:
 
       # Each server test file runs in its own Vitest process, and a fresh install starts
       # Vitest's content-keyed module cache empty, so every file re-transformed its imports.
-      # Only pushes to main save it, so pull requests never evict each other's entries.
+      # Only dispatched runs on main save it, so pull requests never evict each other's entries.
       - name: Restore Vitest module cache
         if: steps.changes.outputs.test_server != 'false'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -498,7 +498,7 @@ jobs:
           --verify-hits 1 apps/server
 
       - name: Save Vitest module cache
-        if: github.event_name == 'push' && steps.changes.outputs.test_server != 'false'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.changes.outputs.test_server != 'false'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: node_modules/.vitest-cache

@@ -3,7 +3,8 @@
 # darwin-arm64 and linux-x64 CLI archives that `t3 update` installs. Upstream's
 # release workflows stay byte-identical and disabled here.
 #
-# Every successful G3 CI run on a push to main releases that commit. The Mac
+# Every successful G3 CI run dispatched on main (the nightly upstream sync
+# dispatches one) releases that commit. The Mac
 # mini runner refuses any other job (see uit-mac-setup docs/g3-mac-mini-runner.md).
 name: G3 Release
 
@@ -25,12 +26,13 @@ jobs:
   prepare:
     name: Resolve version
     # workflow_run's branch filter matches a fork PR's head branch named main too,
-    # so require a push from this repository.
+    # so require a dispatch, which only writers to this repository can start.
     if: >-
       github.repository == 'uitgwilliams/t3code' && (
         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
         (github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.event == 'workflow_dispatch' &&
+          github.event.workflow_run.head_branch == 'main' &&
           github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 5
