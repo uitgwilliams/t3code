@@ -8406,7 +8406,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 return Effect.fail(cause);
               },
             }),
-            Effect.tap(() => Effect.sync(() => pinStdioMcpServers(threadId, runtime.stdioMcpServers ?? []))),
+            Effect.tap(() =>
+              Effect.sync(() => pinStdioMcpServers(threadId, runtime.stdioMcpServers ?? [])),
+            ),
           );
         });
 
@@ -8462,14 +8464,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               pinned !== undefined &&
               [...pinned].some((name) => !stdioMcpServers.includes(name))
             ) {
-              // Only a fresh load drops the removed server's override. Like withLoadedThread,
-              // resume with the thread's saved model and cwd.
+              // Only a fresh load drops the removed server's override.
               yield* unsubscribeNativeThread(threadId);
               pinnedStdioMcpServers.delete(threadId);
               yield* resumeNativeThread(threadId, {
                 threadId: turnInput.threadId,
                 mcpSession,
                 stdioMcpServers,
+                runtimePolicy: turnInput.runtimePolicy,
                 reasoningEffort: codexReasoningEffort(models, turnInput.modelSelection),
               }).pipe(withAppServerDeadline("thread/resume"));
             }
@@ -8716,25 +8718,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             payload: cause,
           });
         // Codex unloads idle threads; MCP requests against one fail until it is resumed.
-        // The session's model and cwd belong to whichever thread opened this shared
-        // app-server, so leave them out: Codex resumes with the thread's saved settings
-        // and loads that workspace's project MCP servers.
+        // A shared app-server's opening thread can belong to a different workspace.
         const withLoadedThread = <A, E, R>(
           providerThread: OrchestrationV2ProviderThread,
           threadId: string,
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined,
           request: Effect.Effect<A, E, R>,
         ) =>
           request.pipe(
             Effect.catchIf(isCodexThreadNotFoundError, () =>
               Effect.all([
                 readMcpSession(providerThread.appThreadId),
-                readStdioMcpServers(undefined),
+                readStdioMcpServers(runtimePolicy?.cwd),
               ]).pipe(
                 Effect.flatMap(([mcpSession, stdioMcpServers]) =>
                   resumeNativeThread(threadId, {
                     threadId: providerThread.appThreadId,
                     mcpSession,
                     stdioMcpServers,
+                    ...(runtimePolicy === undefined ? {} : { runtimePolicy }),
                   }),
                 ),
                 Effect.andThen(request),
@@ -8748,6 +8750,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const response = yield* withLoadedThread(
                 toolsInput.providerThread,
                 threadId,
+                toolsInput.runtimePolicy,
                 ensureInitialized.pipe(
                   Effect.andThen(
                     client.request("mcpServerStatus/list", {
@@ -8769,6 +8772,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const response = yield* withLoadedThread(
                 callInput.providerThread,
                 threadId,
+                callInput.runtimePolicy,
                 ensureInitialized.pipe(
                   Effect.andThen(
                     client.request("mcpServer/tool/call", {
@@ -8797,6 +8801,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const response = yield* withLoadedThread(
                 readInput.providerThread,
                 threadId,
+                readInput.runtimePolicy,
                 ensureInitialized.pipe(
                   Effect.andThen(
                     client.request("mcpServer/resource/read", {
@@ -9860,6 +9865,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     withLoadedThread(
                       providerThread,
                       threadId,
+                      undefined,
                       client.request("mcpServerStatus/list", {
                         serverName: server,
                         threadId,
@@ -9878,6 +9884,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     withLoadedThread(
                       providerThread,
                       threadId,
+                      undefined,
                       client.request("mcpServer/oauth/login", { name: server, threadId }),
                     ),
                   ),
@@ -10137,13 +10144,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 });
               }
               // thread/revert requires the thread loaded in this app-server; resume after restart or idle release.
-              // Like withLoadedThread, resume with the thread's saved model and cwd, not the session's.
               if (!loaded) {
-                const stdioMcpServers = yield* readStdioMcpServers(undefined);
+                const stdioMcpServers = yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd);
                 yield* resumeNativeThread(threadId, {
                   threadId: threadInput.providerThread.appThreadId,
                   mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
                   stdioMcpServers,
+                  ...(threadInput.runtimePolicy === undefined
+                    ? {}
+                    : { runtimePolicy: threadInput.runtimePolicy }),
                 });
               }
               const response = yield* ensureInitialized.pipe(

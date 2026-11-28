@@ -1,4 +1,5 @@
 import {
+  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ThreadId,
@@ -16,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
+import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as McpAppModelContext from "./McpAppModelContext.ts";
 import * as McpAppRequests from "./McpAppRequests.ts";
@@ -23,6 +25,7 @@ import * as McpAppRequests from "./McpAppRequests.ts";
 const threadId = ThreadId.make("thread-app");
 const itemId = TurnItemId.make("item-app");
 const providerThreadId = ProviderThreadId.make("provider-thread-app");
+const providerInstanceId = ProviderInstanceId.make("codex-app");
 const providerSessionId = ProviderSessionId.make("provider-session-app");
 const forkId = ThreadId.make("thread-fork");
 const unrelatedId = ThreadId.make("thread-unrelated");
@@ -72,6 +75,17 @@ function makeLayer(input: {
   return McpAppRequests.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+          resolve: ({ thread, modelSelection }) =>
+            Effect.sync(() => {
+              assert.equal(modelSelection.instanceId, providerInstanceId);
+              return {
+                runtimeMode: thread.runtimeMode,
+                interactionMode: "default",
+                cwd: thread.worktreePath,
+              };
+            }),
+        }),
         Layer.mock(McpAppModelContext.McpAppModelContext)({
           set: (entry) =>
             Effect.sync(() => {
@@ -87,6 +101,9 @@ function makeLayer(input: {
           getThreadRecords: (id: ThreadId) =>
             Effect.succeed({
               thread: {
+                modelSelection: { model: "codex-model" },
+                runtimeMode: "approval-required",
+                worktreePath: "/app-worktree",
                 lineage:
                   deepParent(id) !== null
                     ? {
@@ -116,6 +133,8 @@ function makeLayer(input: {
                     (input.mcpApps === undefined
                       ? {}
                       : {
+                          driver: "codex",
+                          instanceId: providerInstanceId,
                           mcpApps: input.mcpApps,
                         }) as ProviderAdapter.ProviderAdapterV2SessionRuntime,
                   ),
@@ -133,7 +152,11 @@ const reason = <A, R>(effect: Effect.Effect<A, McpAppRequestError, R>) =>
   );
 
 describe("McpAppRequests", () => {
-  const calls: Array<{ server: string; tool: string }> = [];
+  const calls: Array<{
+    server: string;
+    tool: string;
+    runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined;
+  }> = [];
   const mcpApps: ProviderAdapter.ProviderAdapterV2McpApps = {
     listTools: () =>
       Effect.succeed([
@@ -146,7 +169,7 @@ describe("McpAppRequests", () => {
       ]),
     callTool: (input) =>
       Effect.sync(() => {
-        calls.push({ server: input.server, tool: input.tool });
+        calls.push({ server: input.server, tool: input.tool, runtimePolicy: input.runtimePolicy });
         return { content: [{ type: "text", text: "ok" }] };
       }),
     readResource: () => Effect.succeed({ contents: [] }),
@@ -162,7 +185,15 @@ describe("McpAppRequests", () => {
         arguments: {},
       });
       assert.deepEqual(result, { content: [{ type: "text", text: "ok" }] });
-      assert.deepEqual(calls.at(-1), { server: "weather", tool: "refresh" });
+      assert.deepEqual(calls.at(-1), {
+        server: "weather",
+        tool: "refresh",
+        runtimePolicy: {
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: "/app-worktree",
+        },
+      });
       assert.deepEqual(yield* requests.toolInfo({ threadId, itemId, name: "refresh" }), {
         callable: true,
         readOnly: true,
