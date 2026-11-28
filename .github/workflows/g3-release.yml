@@ -15,7 +15,6 @@ on:
     workflows: [G3 CI]
     types: [completed]
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,27 +24,26 @@ permissions:
 # older one, which is fine because it carries the older commit too.
 concurrency:
   group: >-
-    g3-release-${{ (github.repository == 'uitgwilliams/t3code' && (
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'workflow_dispatch' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == github.repository))) && 'main' || github.run_id }}
+    g3-release-${{ (github.repository == 'uitgwilliams/t3code' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository) && 'main' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   prepare:
     name: Resolve version
     # workflow_run's branch filter matches a fork PR's head branch named main too,
-    # so require a dispatch, which only writers to this repository can start.
+    # so require a dispatched run, which only writers to this repository can start.
+    # There's no direct dispatch: every release follows a passing G3 CI run.
     # Keep this in step with the concurrency group above.
     if: >-
-      github.repository == 'uitgwilliams/t3code' && (
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-        (github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.event == 'workflow_dispatch' &&
-          github.event.workflow_run.head_branch == 'main' &&
-          github.event.workflow_run.head_repository.full_name == github.repository))
+      github.repository == 'uitgwilliams/t3code' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 5
     outputs:
@@ -55,7 +53,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
           sparse-checkout: /apps/desktop/package.json
           sparse-checkout-cone-mode: false
@@ -66,7 +64,7 @@ jobs:
       - name: Resolve version
         id: version
         env:
-          REF: ${{ github.event.workflow_run.head_sha || github.sha }}
+          REF: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           base="$(jq -r .version apps/desktop/package.json)"
@@ -77,6 +75,17 @@ jobs:
           echo "Releasing $REF as $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/release-ref"
+          echo "$REF" > "$RUNNER_TEMP/release-ref/ref"
+          echo "$version" > "$RUNNER_TEMP/release-ref/version"
+
+      # G3 Mac Release checks the draft against this run's ref and Linux archive.
+      - name: Upload release ref
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-ref
+          path: ${{ runner.temp }}/release-ref
+          if-no-files-found: error
 
   bundle:
     name: Build JS bundle
@@ -257,18 +266,22 @@ jobs:
             echo "tag $tag already exists ($existing), not commit $REF" >&2
             exit 1
           fi
-          # A rerun finds what an earlier attempt left. A published release is
-          # complete; a draft is rebuilt from this run's assets.
+          # A rerun finds what an earlier attempt left. Once a draft has its Linux
+          # archive, G3 Mac Release may be finishing it, so it is never changed here.
+          archive="$(cd release-assets && ls t3-*-linux-x64.tar.gz)"
           releases="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-            --jq ".[] | select(.tag_name == \"$tag\") | (.id | tostring) + \" \" + (.draft | tostring)")"
-          while read -r id draft; do
-            [[ -n "$id" ]] || continue
-            if [[ "$draft" == false ]]; then
-              echo "$tag is already published from $REF."
+            --jq ".[] | select(.tag_name == \"$tag\") | (.id | tostring) + \" \" + (.draft | tostring)
+              + \" \" + ([.assets[] | select(.name == \"$archive\" and .state == \"uploaded\")] | length | tostring)")"
+          if [[ -n "$releases" ]]; then
+            [[ "$releases" != *$'\n'* ]] || { echo "more than one release uses $tag" >&2; exit 1; }
+            read -r id draft has_archive <<< "$releases"
+            if [[ "$draft" == false || "$has_archive" != 0 ]]; then
+              echo "$tag already has its Linux archive (release $id, draft $draft)."
               exit 0
             fi
-            gh api -X DELETE "repos/$GH_REPO/releases/$id"
-          done <<< "$releases"
+            gh release upload "$tag" release-assets/* --clobber
+            exit 0
+          fi
           gh release create "$tag" release-assets/* --draft \
             --target "$REF" --prerelease --latest=false \
             --title "G3 Code $VERSION" \

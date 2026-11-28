@@ -14,10 +14,10 @@ permissions:
 
 # A newer run for the same PR cancels the older one. Every job boots its own
 # throwaway VM on the shared bair-ci host, so superseded runs would otherwise
-# hold its few slots while every other repo waits. Dispatches on main queue
-# instead, so a manual run can't cancel the nightly one G3 Release waits on.
+# hold its few slots while every other repo waits. Each dispatch gets its own
+# group, so no run can cancel or replace the nightly one G3 Release waits on.
 concurrency:
-  group: g3-ci-${{ github.event.pull_request.number || github.ref }}
+  group: g3-ci-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
