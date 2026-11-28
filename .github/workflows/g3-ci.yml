@@ -12,12 +12,13 @@ on:
 permissions:
   contents: read
 
-# A newer run for the same PR or branch cancels the older one. Every job boots
-# its own throwaway VM on the shared bair-ci host, so superseded runs would
-# otherwise hold its few slots while every other repo waits.
+# A newer run for the same PR cancels the older one. Every job boots its own
+# throwaway VM on the shared bair-ci host, so superseded runs would otherwise
+# hold its few slots while every other repo waits. Dispatches on main queue
+# instead, so a manual run can't cancel the nightly one G3 Release waits on.
 concurrency:
   group: g3-ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Skips jobs a pull request cannot affect: a web change does not run the
