@@ -198,7 +198,7 @@ jobs:
   mac:
     name: macOS arm64 app and CLI archive
     needs: [prepare, bundle]
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: [self-hosted, macOS, ARM64, g3-mac-mini]
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -280,7 +280,10 @@ jobs:
           config="$HOME/.config/g3-signing"
           keychain="$HOME/Library/Keychains/g3-signing.keychain-db"
           identity="$(tr -d '[:space:]' < "$config/identity")"
-          security unlock-keychain -p "$(cat "$config/keychain-password")" "$keychain"
+          # security -i reads the command on stdin, so the password never reaches argv.
+          printf 'unlock-keychain -p "%s" "%s"\n' "$(tr -d '\n' < "$config/keychain-password")" "$keychain" \
+            | security -i >/dev/null
+          security show-keychain-info "$keychain" 2>/dev/null || { echo "keychain is still locked" >&2; exit 1; }
           echo "G3_MAC_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
           echo "G3_MAC_SIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
 
