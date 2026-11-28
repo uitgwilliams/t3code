@@ -284,6 +284,8 @@ jobs:
             gh release upload "$tag" release-assets/* --clobber
             exit 0
           fi
+          # GitHub can refuse this if main's workflow files changed after REF, and G3 Mac
+          # Release skips such drafts. Dispatching G3 CI on main again makes a usable one.
           gh release create "$tag" release-assets/* --draft \
             --target "$REF" --prerelease --latest=false \
             --title "G3 Code $VERSION" \
