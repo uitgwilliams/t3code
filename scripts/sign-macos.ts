@@ -6,7 +6,7 @@ export default async function sign(options: SignOptions): Promise<void> {
     await signApplication({ ...options, batchCodesignCalls: true });
     return;
   }
-  // electron-builder finds no trusted identity for a self-signed cert, so it passes none.
+  // The build config passes the ad-hoc identity "-" so electron-builder reaches this hook.
   const optionsForFile = options.optionsForFile;
   await signApplication({
     ...options,

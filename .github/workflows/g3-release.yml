@@ -18,8 +18,17 @@ on:
 permissions:
   contents: read
 
+# Releases queue one at a time. Runs that prepare will skip get their own group,
+# so they can't displace a pending release; a newer pending release replaces an
+# older one, which is fine because it carries the older commit too.
 concurrency:
-  group: g3-release
+  group: >-
+    g3-release-${{ (github.repository == 'uitgwilliams/t3code' && (
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))) && 'main' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -27,6 +36,7 @@ jobs:
     name: Resolve version
     # workflow_run's branch filter matches a fork PR's head branch named main too,
     # so require a dispatch, which only writers to this repository can start.
+    # Keep this in step with the concurrency group above.
     if: >-
       github.repository == 'uitgwilliams/t3code' && (
         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
@@ -50,6 +60,7 @@ jobs:
 
       # Same shape as upstream nightlies (next patch, -nightly.YYYYMMDD.N), so
       # the desktop updater's nightly channel and `t3 update --channel nightly` match it.
+      # The date is the commit's, so a rerun on a later day resolves the same version.
       - name: Resolve version
         id: version
         env:
@@ -59,7 +70,8 @@ jobs:
           base="$(jq -r .version apps/desktop/package.json)"
           base="${base%%-*}"
           IFS=. read -r major minor patch <<< "$base"
-          version="$major.$minor.$((patch + 1))-nightly.$(date -u +%Y%m%d).$GITHUB_RUN_NUMBER"
+          day="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d "$REF")"
+          version="$major.$minor.$((patch + 1))-nightly.$day.$GITHUB_RUN_NUMBER"
           echo "Releasing $REF as $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
@@ -375,7 +387,20 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get update
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gh
           fi
-          gh release create "v$VERSION" release-assets/* \
+          tag="v$VERSION"
+          # A rerun finds what an earlier attempt left. gh publishes only after every
+          # upload succeeds, so a draft is unfinished and a published release is complete.
+          if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$draft" == true ]]; then
+              gh release delete "$tag" --yes
+            else
+              target="$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)"
+              [[ "$target" == "$REF" ]] || { echo "$tag already points at $target, not $REF" >&2; exit 1; }
+              echo "$tag is already published from $REF."
+              exit 0
+            fi
+          fi
+          gh release create "$tag" release-assets/* \
             --target "$REF" --prerelease --latest=false \
             --title "G3 Code $VERSION" \
             --notes "G3 Code nightly from $REF: upstream T3 Code with this fork's changes."

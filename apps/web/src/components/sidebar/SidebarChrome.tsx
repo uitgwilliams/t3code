@@ -31,7 +31,6 @@ import {
   SidebarTrigger,
   useSidebar,
 } from "../ui/sidebar";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
 import { SidebarUsageCounters } from "./SidebarUsageCounters";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";

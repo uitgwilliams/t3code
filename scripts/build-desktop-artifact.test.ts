@@ -572,6 +572,33 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }),
   );
 
+  it.effect("routes self-signed macOS builds through the custom sign hook", () =>
+    Effect.gen(function* () {
+      const mac = (macSelfSigned: boolean) =>
+        createBuildConfig(
+          "mac",
+          "dmg",
+          "0.0.33",
+          true,
+          false,
+          undefined,
+          undefined,
+          false,
+          "arm64",
+          macSelfSigned,
+        ).pipe(Effect.map((config) => config.mac as Record<string, unknown>));
+
+      // electron-builder skips the sign hook when it finds no Developer ID, unless identity is "-".
+      const selfSigned = yield* mac(true);
+      assert.strictEqual(selfSigned.identity, "-");
+      assert.strictEqual(selfSigned.notarize, false);
+      assert.match(String(selfSigned.sign), /scripts\/sign-macos\.ts$/);
+      const developerId = yield* mac(false);
+      assert.notProperty(developerId, "identity");
+      assert.notProperty(developerId, "notarize");
+    }),
+  );
+
   it.effect("packages every platform with Node inspector flags off and run-as-Node left on", () =>
     Effect.gen(function* () {
       const fuses = (platform: "mac" | "linux" | "win", target: string, signed: boolean) =>
