@@ -287,5 +287,4 @@ jobs:
           gh release create "$tag" release-assets/* --draft \
             --target "$REF" --prerelease --latest=false \
             --title "G3 Code $VERSION" \
-            --notes "G3 Code nightly from $REF: upstream T3 Code with this fork's changes." \
-            || { echo "Couldn't create the $tag draft. If main's workflow files changed after $REF, dispatch G3 CI on main again." >&2; exit 1; }
+            --notes "G3 Code nightly from $REF: upstream T3 Code with this fork's changes."
