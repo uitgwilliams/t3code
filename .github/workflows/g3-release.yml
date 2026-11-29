@@ -59,20 +59,23 @@ jobs:
           sparse-checkout: /apps/desktop/package.json
           sparse-checkout-cone-mode: false
 
-      # Same shape as upstream nightlies (next patch, -nightly.YYYYMMDD.N), so
-      # the desktop updater's nightly channel and `t3 update --channel nightly` match it.
-      # The date is the commit's, so a rerun on a later day resolves the same version.
+      # Upstream dates its nightlies by build day, which can be after the commit day.
+      # The triggering CI run's creation date stays fixed across release reruns.
       - name: Resolve version
         id: version
         env:
           REF: ${{ github.event.workflow_run.head_sha }}
+          CI_CREATED_AT: ${{ github.event.workflow_run.created_at }}
         run: |
           set -euo pipefail
           base="$(jq -r .version apps/desktop/package.json)"
           base="${base%%-*}"
           IFS=. read -r major minor patch <<< "$base"
-          day="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d "$REF")"
-          version="$major.$minor.$((patch + 1))-nightly.$day.$GITHUB_RUN_NUMBER"
+          day="$(date -u -d "${CI_CREATED_AT:?missing triggering CI creation time}" +%Y%m%d)"
+          # Keep the numeric nightly suffix and leave room for upstream run numbers.
+          # G3 Mac Release must subtract this offset to find the producing workflow run.
+          build=$((1000000 + GITHUB_RUN_NUMBER))
+          version="$major.$minor.$((patch + 1))-nightly.$day.$build"
           echo "Releasing $REF as $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
