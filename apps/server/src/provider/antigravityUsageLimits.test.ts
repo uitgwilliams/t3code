@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Real temporary files exercise no-follow opens.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -7,6 +8,7 @@ import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FiberHandle from "effect/FiberHandle";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -14,6 +16,7 @@ import {
   antigravityLogEmail,
   makeAntigravityUsageProbe,
   parseAntigravityUsage,
+  runCommand,
 } from "./antigravityUsageLimits.ts";
 
 const sample = {
@@ -72,6 +75,14 @@ it.each([{ status: "ERROR" }, { num_turns: 1 }, { command: { ...sample.command, 
   (override) =>
     expect(parseAntigravityUsage(JSON.stringify({ ...sample, ...override }))).toBeUndefined(),
 );
+
+it("rejects output with no window it recognizes so the probe reports it as unreadable", () => {
+  const renamed = structuredClone(sample);
+  for (const group of renamed.command.data.groups) {
+    for (const bucket of group.buckets) bucket.window = bucket.window === "5h" ? "short" : "long";
+  }
+  expect(parseAntigravityUsage(JSON.stringify(renamed))).toBeUndefined();
+});
 
 it("takes the last account from an authentication log and normalizes case", () => {
   expect(
@@ -249,5 +260,25 @@ it.effect("reports Windows usage as unavailable without invoking the CLI", () =>
     expect(limits.unavailable?.message).toBe(
       "Antigravity usage limits are not supported on Windows yet.",
     );
+  }),
+);
+
+it.effect("interrupting a probe does not wait for processes the CLI left running", () =>
+  Effect.gen(function* () {
+    const root = yield* withFixtures;
+    const [ready, release] = [NodePath.join(root, "ready"), NodePath.join(root, "release")];
+    NodeChildProcess.execFileSync("mkfifo", [ready, release]);
+    // The background reader holds the CLI's output pipes open until the test releases it.
+    const script = 'read _ < "$2" & echo > "$1"; exec sleep 30';
+    const fiber = yield* Effect.forkChild(
+      runCommand("/bin/sh", ["-c", script, "sh", ready, release], {
+        encoding: "utf8",
+        timeout: 60_000,
+        killSignal: "SIGKILL",
+      }),
+    );
+    yield* Effect.promise(() => NodeFSP.readFile(ready));
+    yield* Fiber.interrupt(fiber);
+    yield* Effect.promise(() => NodeFSP.writeFile(release, "\n"));
   }),
 );
