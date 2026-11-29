@@ -26,11 +26,17 @@ export function useSidebarUsagePreferences() {
 
 export function sidebarUsageCounters(pools: readonly LimitPool[]) {
   return pools.flatMap((pool) =>
-    displayLimitWindows(pool).map((window) => ({
-      id: JSON.stringify([pool.driver, window.kind, window.id]),
-      driver: pool.driver,
-      window,
-    })),
+    displayLimitWindows(pool)
+      .filter(
+        (window) =>
+          !window.members.some(({ window }) => window.disabled) &&
+          (pool.driver !== "antigravity" || window.id.startsWith("gemini-")),
+      )
+      .map((window) => ({
+        id: JSON.stringify([pool.driver, window.kind, window.id]),
+        driver: pool.driver,
+        window,
+      })),
   );
 }
 

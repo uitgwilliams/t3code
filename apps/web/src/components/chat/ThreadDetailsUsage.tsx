@@ -12,7 +12,7 @@ import {
   paceRemainingPercent,
   remainingPercent,
 } from "@t3tools/shared/usageLimits";
-import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+import { formatDuration, limitsNotice, usageWindowLabel } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import { msg, useGT, useLocale, useMessages } from "gt-react";
 import type { ReactNode } from "react";
@@ -200,7 +200,7 @@ function LimitRow({
   const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
   return (
     <UsageRow
-      label={window.label}
+      label={usageWindowLabel(window, m)}
       fill={left}
       tone={limitTone(left)}
       tick={timeLeft}
@@ -210,7 +210,7 @@ function LimitRow({
       tooltip={
         <>
           <span className="text-foreground">
-            {gt("{label}: {left}% left", { label: window.label, left })}
+            {gt("{label}: {left}% left", { label: usageWindowLabel(window, m), left })}
           </span>
           {accountLabel ? <span className="text-muted-foreground">{accountLabel}</span> : null}
           {pace && timeLeft !== null ? (
@@ -251,7 +251,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
       : null;
   return (
     <UsageRow
-      label={window.label}
+      label={usageWindowLabel(window, m)}
       fill={left}
       tone={limitTone(left)}
       tick={window.paceRemainingPercent}
@@ -263,11 +263,11 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
           <span className="text-foreground">
             {accounts > 1
               ? gt("{label}: {left}% left across {accounts} accounts", {
-                  label: window.label,
+                  label: usageWindowLabel(window, m),
                   left,
                   accounts,
                 })
-              : gt("{label}: {left}% left", { label: window.label, left })}
+              : gt("{label}: {left}% left", { label: usageWindowLabel(window, m), left })}
           </span>
           {window.pace ? (
             <span className="text-muted-foreground">{m(PACE_LABEL[window.pace])}</span>

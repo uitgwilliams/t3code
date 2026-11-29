@@ -9,6 +9,7 @@ import {
   ProviderInstanceId,
   ProviderSetupError,
   type RuntimeMode,
+  type ServerProviderUsageLimits,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -139,6 +140,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly auth?: { readonly type: string; readonly label: string };
     readonly enabled?: boolean;
     readonly safe?: boolean;
+    readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
   } = {},
 ) {
@@ -155,6 +157,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     {
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
       ...(options.auth ? { auth: options.auth } : {}),
+      ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
       ...(options.rememberedRuntimeModes
         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
         : {}),
@@ -362,6 +365,69 @@ describe("Antigravity model catalog", () => {
 });
 
 it.layer(layerTest)("Antigravity provider snapshots", (it) => {
+  it.effect("publishes quota readings asynchronously and removes old bars on failure", () =>
+    Effect.gen(function* () {
+      const limits: ServerProviderUsageLimits = {
+        source: "agy-cli",
+        checkedAt: "2026-11-29T12:00:00Z",
+        windows: [
+          { id: "gemini-weekly", label: "Gemini weekly", kind: "weekly", usedPercent: 100 },
+        ],
+      };
+      const failed: ServerProviderUsageLimits = {
+        ...limits,
+        windows: [],
+        unavailable: { reason: "probeFailed" },
+      };
+      const reading = yield* Deferred.make<ServerProviderUsageLimits>();
+      const usage = yield* Ref.make(Deferred.await(reading));
+      const harness = yield* makeHarness({ probeUsage: Ref.get(usage).pipe(Effect.flatten) });
+      const published = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
+      yield* harness.initialize;
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toBeUndefined();
+      yield* Deferred.succeed(reading, limits);
+      expect((yield* published)?.usageLimits).toEqual(limits);
+
+      const failedPublish = yield* harness.nextPublish(
+        (snapshot) => !!snapshot.usageLimits?.unavailable,
+      );
+      yield* Ref.set(usage, Effect.succeed(failed));
+      yield* harness.provider.snapshot.refresh;
+      expect((yield* failedPublish)?.usageLimits).toEqual(failed);
+      yield* harness.provider.onSignedOut;
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toBeUndefined();
+    }),
+  );
+
+  it.effect("keeps identical unavailable readings stable without another health check", () =>
+    Effect.gen(function* () {
+      const limits: ServerProviderUsageLimits = {
+        source: "agy-cli",
+        checkedAt: "2026-11-29T12:00:00Z",
+        windows: [],
+        unavailable: { reason: "probeFailed", message: "Could not read usage." },
+      };
+      const usageCalls = yield* Ref.make(0);
+      const harness = yield* makeHarness({
+        probeUsage: Ref.getAndUpdate(usageCalls, (count) => count + 1).pipe(
+          Effect.map((count) =>
+            count === 0 ? limits : { ...limits, checkedAt: "2026-11-29T12:05:00Z" },
+          ),
+        ),
+      });
+      const published = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
+      yield* harness.initialize;
+      expect((yield* published)?.usageLimits).toEqual(limits);
+      yield* TestClock.adjust("1 millis");
+      const previousHealthChecks = yield* Ref.get(harness.probeCalls);
+      yield* harness.provider.snapshot.refresh;
+      yield* TestClock.adjust("1 millis");
+      expect(yield* Ref.get(usageCalls)).toBe(2);
+      expect(yield* Ref.get(harness.probeCalls)).toBe(previousHealthChecks + 1);
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toEqual(limits);
+    }),
+  );
+
   it.effect("does not probe or run helper safety checks while disabled", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ enabled: false });

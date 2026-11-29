@@ -462,9 +462,9 @@ it.each([
     accounts: [
       { windows: [spent("five_hour", 1)] },
       {
-        driver: "antigravity",
+        driver: "codex",
         models: ["claude-sonnet-4-6"],
-        windows: [spent("3p-5h", 8)],
+        windows: [spent("five_hour", 8)],
       },
     ],
     model: "claude-sonnet-4-6",

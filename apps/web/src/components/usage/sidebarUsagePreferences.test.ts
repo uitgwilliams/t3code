@@ -20,6 +20,7 @@ it("keeps saved order and unpins when a provider's weekly quota arrives later", 
     paceRemainingPercent: null,
     resets: [],
   });
+  const geminiShort = window("gemini-5h", "session");
   const counters = sidebarUsageCounters([
     {
       driver: codex,
@@ -30,9 +31,29 @@ it("keeps saved order and unpins when a provider's weekly quota arrives later", 
     {
       driver: antigravity,
       accounts: [],
-      windows: [window("3p-weekly", "weekly"), window("gemini-weekly", "weekly")],
+      windows: [
+        window("3p-weekly", "weekly"),
+        window("gemini-weekly", "weekly"),
+        {
+          ...geminiShort,
+          members: [
+            {
+              account: {} as LimitPoolWindow["members"][number]["account"],
+              refillPercent: 0,
+              window: {
+                id: geminiShort.id,
+                kind: "session",
+                label: geminiShort.label,
+                usedPercent: 0,
+                disabled: true,
+              },
+            },
+          ],
+        },
+      ],
     },
   ]);
+  expect(counters).toHaveLength(4);
   const [codexSession, codexWeekly, claudeWeekly, geminiWeekly] = counters;
   if (!codexSession || !codexWeekly || !claudeWeekly || !geminiWeekly) {
     throw new Error("Expected quota windows for all three providers.");

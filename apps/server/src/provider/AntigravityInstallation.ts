@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest or free-space query.
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ModelManifest from "./ModelManifest.ts";
+import { makeAntigravityUsageProbe } from "./antigravityUsageLimits.ts";
 import { cliArchiveTarCommand } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import {
@@ -100,6 +101,7 @@ export interface AntigravityExecutable {
 
 interface AntigravityInstallationService {
   readonly managedDirectory: string;
+  readonly probeUsage: Effect.Success<ReturnType<typeof makeAntigravityUsageProbe>>;
   readonly resolve: (
     binaryPath?: string,
     environment?: NodeJS.ProcessEnv,
@@ -189,6 +191,8 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
   const environment = yield* HostProcess.Environment;
+  const home = yield* HostProcess.HomeDirectory;
+  const probeUsage = yield* makeAntigravityUsageProbe(home, environment);
   let releaseAsset = options.releaseAsset ?? null;
   const supported =
     options.releaseAsset === undefined
@@ -1512,6 +1516,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
 
   return AntigravityInstallation.of({
     managedDirectory,
+    probeUsage,
     resolve,
     acquire,
     compatibility,
