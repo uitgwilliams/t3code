@@ -117,7 +117,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
      previewMiniPlayerLayout.ts), then dialogs and popovers (50 and up). */
   --z-sheet: 46;
   --glass-blur: 12px;
-  --glass-opacity: 80%;
+  --glass-opacity: 95%;
   --glass-saturation: 1.14;
   --desktop-window-right-resize-inset: 0px;
   --workspace-topbar-height: 52px;
@@ -398,6 +398,17 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
+@utility sidebar-glass {
+  background-color: var(--sidebar);
+  background-color: rgb(from var(--sidebar) r g b / 1);
+
+  @media (prefers-reduced-transparency: no-preference) {
+    html[data-desktop-glass="macos"] [data-app-sidebar] & {
+      background-color: rgb(from var(--sidebar) r g b / var(--glass-opacity));
+    }
+  }
+}
+
 @utility alert-glass {
   --alert-glass-tint: transparent;
   background:
@@ -556,6 +567,16 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --stage-fade: var(--sidebar-stage-fade, var(--app-chrome-background));
   mask-image: linear-gradient(to bottom, black 0%, black 55%, transparent 92%);
   -webkit-mask-image: linear-gradient(to bottom, black 0%, black 55%, transparent 92%);
+
+  @media (prefers-reduced-transparency: no-preference) {
+    html[data-desktop-glass="macos"] [data-app-sidebar] & {
+      opacity: var(--glass-opacity);
+
+      &::after {
+        display: none;
+      }
+    }
+  }
 
   &::after {
     content: "";
@@ -762,6 +783,41 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   body {
     @apply text-foreground relative;
   }
+
+  html[data-desktop-glass="macos"] {
+    background-color: light-dark(#ffffff, #000000) !important;
+  }
+
+  @media (prefers-reduced-transparency: no-preference) {
+    /* Boot and standalone routes still need their canvas behind the page. */
+    html[data-desktop-glass="macos"]:has([data-app-sidebar] [data-slot="sidebar-inner"]):has(
+        [data-slot="sidebar-inset"]
+      ) {
+      &,
+      & body {
+        background-color: transparent !important;
+        background-image: none !important;
+      }
+    }
+  }
+}
+
+@media (prefers-reduced-transparency: no-preference) {
+  html[data-desktop-glass="macos"] [data-slot="sidebar-inset"] {
+    background-color: light-dark(#ffffff, #000000);
+    background-image:
+      var(--surface-grain), linear-gradient(var(--background), var(--background)),
+      linear-gradient(var(--app-chrome-background), var(--app-chrome-background));
+    background-size:
+      var(--surface-grain-size),
+      100% 100%,
+      100% 100%;
+  }
+}
+
+[data-slot="sidebar"][data-mobile="true"] {
+  background-color: var(--sidebar);
+  background-color: rgb(from var(--sidebar) r g b / 1);
 }
 
 @layer components {
