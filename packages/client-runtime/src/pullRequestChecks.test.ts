@@ -1,7 +1,22 @@
 import type { PullRequestCheck, PullRequestDetail } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolvePullRequestDetailChecks } from "./pullRequestChecks.ts";
+import {
+  pullRequestCheckDisplayName,
+  resolvePullRequestDetailChecks,
+} from "./pullRequestChecks.ts";
+
+describe("pullRequestCheckDisplayName", () => {
+  it.each([
+    ["Test Web ${{ matrix.shard }}", "Test Web"],
+    ["Build (${{ matrix.os }})", "Build"],
+    ["Test ${{ matrix.os }} on (${{ matrix.version }}) release", "Test on release"],
+    ["Build (ubuntu)  ()", "Build (ubuntu)  ()"],
+    ["Test Web (1)", "Test Web (1)"],
+  ])("formats %s as %s", (name, expected) => {
+    expect(pullRequestCheckDisplayName(name)).toBe(expected);
+  });
+});
 
 const detail = (overrides: Partial<PullRequestDetail> = {}): PullRequestDetail =>
   ({ title: "Cache the title", state: "open", checks: [], ...overrides }) as PullRequestDetail;

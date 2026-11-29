@@ -1,5 +1,14 @@
 import type { PullRequestCheck, PullRequestChecks, PullRequestDetail } from "@t3tools/contracts";
 
+export function pullRequestCheckDisplayName(name: string): string {
+  const withoutExpressions = name.replace(/\$\{\{[\s\S]*?\}\}/g, "");
+  if (withoutExpressions === name) return name;
+  return withoutExpressions
+    .replace(/\(\s*\)/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function resolvePullRequestDetailChecks(
   detail: PullRequestDetail | null,
   checks: PullRequestChecks | null,

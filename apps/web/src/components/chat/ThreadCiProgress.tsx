@@ -1,3 +1,4 @@
+import { pullRequestCheckDisplayName } from "@t3tools/client-runtime/pull-request-checks";
 import { resolveThreadCurrentPullRequestLink } from "@t3tools/client-runtime/thread-pull-requests";
 import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId, ProjectId, ThreadPullRequestLink } from "@t3tools/contracts";
@@ -112,10 +113,11 @@ export function ThreadCiProgress({
                 const occurrence = occurrences.get(identity) ?? 0;
                 occurrences.set(identity, occurrence + 1);
                 const timing = estimateCiJob(check, observedAt);
+                const name = pullRequestCheckDisplayName(check.name);
                 return (
                   <li key={`${identity}:${occurrence}`} className="flex justify-between gap-2">
                     {check.url === null ? (
-                      check.name
+                      name
                     ) : (
                       <a
                         href={check.url}
@@ -123,7 +125,7 @@ export function ThreadCiProgress({
                         rel="noreferrer"
                         className="hover:underline"
                       >
-                        {check.name}
+                        {name}
                       </a>
                     )}
                     <span className="shrink-0 text-muted-foreground">
