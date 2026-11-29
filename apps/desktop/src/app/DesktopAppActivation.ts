@@ -162,7 +162,7 @@ export async function startDesktopAppControlServer(input: {
       activeRequestId = parsed.requestId;
       void input.handle(parsed).then(finish, () => {
         finish(
-          invalidResponse(parsed.requestId, "T3 Code could not process the desktop app request."),
+          invalidResponse(parsed.requestId, "G3 Code could not process the desktop app request."),
         );
       });
     });
@@ -374,9 +374,11 @@ export const make = Effect.gen(function* () {
           if (event.isMainFrame && !event.isSameDocument) clearRegisteredRenderer();
         };
         webContents.on("did-start-navigation", onNavigation);
+        webContents.on("render-process-gone", onUnavailable);
         webContents.once("destroyed", onUnavailable);
         detachRendererListeners = () => {
           webContents.removeListener("did-start-navigation", onNavigation);
+          webContents.removeListener("render-process-gone", onUnavailable);
           webContents.removeListener("destroyed", onUnavailable);
         };
       }
