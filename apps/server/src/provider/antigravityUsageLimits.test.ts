@@ -271,16 +271,18 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       const root = yield* withFixtures;
       const [ready, release] = [NodePath.join(root, "ready"), NodePath.join(root, "release")];
       NodeChildProcess.execFileSync("mkfifo", [ready, release]);
+      // r+ never blocks on a fifo. Runs before the fixture directory is removed.
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => NodeFSP.writeFile(release, "\n", { flag: "r+" })),
+      );
       // The background reader holds the CLI's output pipes open until the test releases it.
+      // It opens release before signalling ready, so the release write cannot be lost.
       // No execFile timeout: one would close those pipes and let a close-based wait finish.
-      const script = 'read _ < "$2" & echo > "$1"; exec sleep 30';
+      const script = '{ exec 3<>"$2"; echo > "$1"; read _ <&3; } & exec sleep 30';
       const fiber = yield* Effect.forkChild(
         runCommand("/bin/sh", ["-c", script, "sh", ready, release], { encoding: "utf8" }),
       );
       yield* Effect.promise(() => NodeFSP.readFile(ready));
-      yield* Fiber.interrupt(fiber).pipe(
-        // r+ never blocks on a fifo, so releasing works even if the reader is already gone.
-        Effect.ensuring(Effect.promise(() => NodeFSP.writeFile(release, "\n", { flag: "r+" }))),
-      );
+      yield* Fiber.interrupt(fiber);
     }),
 );
