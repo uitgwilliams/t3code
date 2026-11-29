@@ -46,6 +46,7 @@ import {
   formatDuration,
   formatResetsIn,
   resetCreditChoices,
+  usageWindowLabel,
 } from "@t3tools/shared/usageLimitsCopy";
 
 function accountInitials(email: string): string {
@@ -612,7 +613,9 @@ function PoolWindowCard({
     <div className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-border/60 p-4 md:grid-cols-[11rem_minmax(0,1fr)]">
       <div className="flex flex-col gap-1">
         {label !== null ? (
-          <span className="text-sm font-medium text-foreground">{label ?? pool.label}</span>
+          <span className="text-sm font-medium text-foreground">
+            {label ?? usageWindowLabel(pool, m)}
+          </span>
         ) : null}
         <span className="flex items-baseline gap-2">
           <span className="text-3xl font-semibold text-foreground tabular-nums">
@@ -737,7 +740,7 @@ export function UsageLimitsPooled({
                     key={window.id}
                     className="flex justify-between gap-3 text-sm text-muted-foreground"
                   >
-                    <span>{window.label}</span>
+                    <span>{usageWindowLabel(window, m)}</span>
                     <span>
                       {gt("{remaining}% left", { remaining: remainingPercent(window) })}
                       {reset ? ` · ${reset}` : ""}

@@ -15,6 +15,7 @@ import {
 } from "@t3tools/shared/nodeRuntime";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -46,6 +47,7 @@ import {
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
+  resolveAntigravityGeminiHome,
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
@@ -578,7 +580,10 @@ export const AntigravityDriver: ProviderDriver<
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       makeRuntime: makeDisposableRuntime,
-      onAuthenticated: publishCatalog,
+      onAuthenticated: (started, runtime) =>
+        Effect.suspend(() => provider.onSignedIn).pipe(
+          Effect.andThen(publishCatalog(started, runtime)),
+        ),
       onSignedOut: Effect.suspend(() => provider.onSignedOut),
       usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
       codeLogin,
@@ -650,10 +655,34 @@ export const AntigravityDriver: ProviderDriver<
       };
     });
 
+    const probeUsage = Effect.gen(function* () {
+      const executable = yield* installation.resolve(settings.binaryPath, processEnvironment);
+      return yield* installation.probeUsage(
+        executable.executablePath,
+        resolveAntigravityGeminiHome(path, profileDirectory),
+      );
+    }).pipe(
+      Effect.catch(() =>
+        DateTime.now.pipe(
+          Effect.map((now) => ({
+            source: "agy-cli" as const,
+            checkedAt: DateTime.formatIso(now),
+            windows: [],
+            unavailable: {
+              reason: "probeFailed" as const,
+              message: "Could not read usage from the Antigravity CLI.",
+            },
+          })),
+        ),
+      ),
+    );
     const provider = yield* makeAntigravityProvider(settings, {
       environment: processEnvironment,
       stampIdentity: classifyModels,
       probe,
+      ...(enabled && (auth.authMethod === "oauth-personal" || auth.authMethod === "oauth-business")
+        ? { probeUsage }
+        : {}),
       auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
       ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
       rememberRuntimeModes: (modes) =>

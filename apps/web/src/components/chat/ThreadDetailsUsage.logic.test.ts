@@ -176,3 +176,23 @@ describe("resolveThreadHttpQuotas", () => {
     expect(resolveThreadHttpQuotas(null, [source])).toEqual([]);
   });
 });
+
+it("shows both Antigravity quota families in instance details", () => {
+  const limits: ServerProviderUsageLimits = {
+    source: "agy-cli",
+    checkedAt,
+    windows: [
+      { id: "gemini-weekly", kind: "weekly", label: "Gemini weekly", usedPercent: 100 },
+      { id: "3p-weekly", kind: "weekly", label: "Claude and GPT weekly", usedPercent: 25 },
+    ],
+  };
+  const provider: ServerProvider = {
+    ...claudeInstance(limits),
+    driver: ProviderDriverKind.make("antigravity"),
+    auth: { status: "authenticated", type: "oauth-personal" },
+  };
+  expect(resolveThreadDetailsLimits(instanceId, "gemini-3.1", [provider], [], now)).toEqual({
+    kind: "instance",
+    limits,
+  });
+});

@@ -65,6 +65,32 @@ export function collectExternalUsageLinks(
   );
 }
 
+const ANTIGRAVITY_WINDOW_LABELS = {
+  "gemini-5h": msg("Gemini 5h"),
+  "gemini-weekly": msg("Gemini weekly"),
+  "3p-5h": msg("Claude and GPT 5h"),
+  "3p-weekly": msg("Claude and GPT weekly"),
+};
+
+const ANTIGRAVITY_NOTICE_COPY = [
+  msg("Could not verify the Antigravity instance account."),
+  msg("Antigravity usage was sampled with a different CLI executable."),
+  msg("Could not read usage from the Antigravity CLI."),
+  msg("Could not verify the Antigravity CLI account."),
+  msg("Antigravity CLI is signed into a different account."),
+];
+
+/** @public */
+export function usageWindowLabel(
+  window: Pick<ServerProviderUsageWindow, "id" | "label">,
+  resolve: MFunctionType = mFallback,
+): string {
+  const label = Object.hasOwn(ANTIGRAVITY_WINDOW_LABELS, window.id)
+    ? ANTIGRAVITY_WINDOW_LABELS[window.id as keyof typeof ANTIGRAVITY_WINDOW_LABELS]
+    : undefined;
+  return label && mFallback(label) === window.label ? resolve(label) : window.label;
+}
+
 /** @public */
 export function limitsNotice(
   limits: ServerProviderUsageLimits,
@@ -74,7 +100,12 @@ export function limitsNotice(
     return limits.unavailable.message ?? resolve(msg("This account has no subscription limits."));
   }
   if (limits.unavailable?.reason === "probeFailed") {
-    return limits.unavailable.message ?? resolve(msg("Could not read limits."));
+    const message = limits.unavailable.message;
+    if (limits.source === "agy-cli") {
+      const copy = ANTIGRAVITY_NOTICE_COPY.find((entry) => mFallback(entry) === message);
+      if (copy) return resolve(copy);
+    }
+    return message ?? resolve(msg("Could not read limits."));
   }
   return limits.windows.length === 0 ? resolve(msg("No limits reported.")) : null;
 }

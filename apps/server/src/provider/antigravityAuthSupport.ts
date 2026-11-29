@@ -91,6 +91,10 @@ export interface AntigravityProfile {
   readonly caBundlePath?: string;
 }
 
+export function resolveAntigravityGeminiHome(path: Path.Path, profileDirectory: string) {
+  return path.resolve(profileDirectory);
+}
+
 export interface AntigravityAuthConfig {
   readonly authMethod: AntigravityAuthMethod;
   readonly apiKey: string;
@@ -439,7 +443,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     );
   }
 
-  const geminiHome = path.resolve(input.profileDirectory);
+  const geminiHome = resolveAntigravityGeminiHome(path, input.profileDirectory);
   const acpDirectory = path.join(geminiHome, "antigravity-acp");
   const tempDirectory = input.tempDirectory ?? path.join(acpDirectory, "tmp");
   let caBundlePath: string | undefined;

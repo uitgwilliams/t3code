@@ -163,6 +163,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
 
   const layerInstallation = Layer.mock(AntigravityInstallation.AntigravityInstallation)({
     managedDirectory: root,
+    probeUsage: () =>
+      Effect.succeed({ checkedAt: "2026-11-29T12:00:00.000Z", windows: [], source: "agy-cli" }),
     compatibility: (version) =>
       Effect.succeed(
         resolveProviderCompatibility(

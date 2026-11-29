@@ -1,5 +1,6 @@
+import { usageWindowLabel } from "@t3tools/shared/usageLimitsCopy";
 import { type LimitPool } from "@t3tools/shared/usageLimits";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import { PinIcon, PinOffIcon } from "lucide-react";
 
 import { providerClients } from "../settings/providerDriverMeta";
@@ -14,6 +15,7 @@ import {
 
 export function SidebarUsageSettings({ pools }: { readonly pools: readonly LimitPool[] }) {
   const gt = useGT();
+  const m = useMessages();
   const [preferences, setPreferences] = useSidebarUsagePreferences();
   const counters = sidebarUsageCounters(pools);
   const pins = sidebarUsagePins(counters, preferences);
@@ -70,15 +72,17 @@ export function SidebarUsageSettings({ pools }: { readonly pools: readonly Limit
               const pinned = pins.includes(id);
               return (
                 <div key={id} className="flex items-center justify-between gap-2 pl-3">
-                  <span className="text-xs text-muted-foreground">{window.label}</span>
+                  <span className="text-xs text-muted-foreground">
+                    {usageWindowLabel(window, m)}
+                  </span>
                   <Button
                     size="xs"
                     variant={pinned ? "secondary" : "ghost"}
                     aria-pressed={pinned}
                     aria-label={
                       pinned
-                        ? gt("Unpin {window}", { window: window.label })
-                        : gt("Pin {window}", { window: window.label })
+                        ? gt("Unpin {window}", { window: usageWindowLabel(window, m) })
+                        : gt("Pin {window}", { window: usageWindowLabel(window, m) })
                     }
                     onClick={() =>
                       setPreferences((current) => {

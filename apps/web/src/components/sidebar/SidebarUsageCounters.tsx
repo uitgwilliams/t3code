@@ -1,3 +1,4 @@
+import { usageWindowLabel } from "@t3tools/shared/usageLimitsCopy";
 import { useAtomValue } from "@effect/atom-react";
 import {
   closestCenter,
@@ -17,7 +18,7 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { collectLimitAccounts, collectLimitPools } from "@t3tools/shared/usageLimits";
-import { useGT, useLocale } from "gt-react";
+import { useGT, useLocale, useMessages } from "gt-react";
 import type { ReactNode } from "react";
 
 import { environmentPresentations } from "../../state/presentation";
@@ -43,6 +44,7 @@ function Counter({
   readonly onClick: () => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const locale = useLocale();
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: counter.id,
@@ -54,12 +56,12 @@ function Counter({
   const label = spent
     ? gt("{provider} · {window} · {percent} spent", {
         provider,
-        window: counter.window.label,
+        window: usageWindowLabel(counter.window, m),
         percent,
       })
     : gt("{provider} · {window} · {percent} remaining", {
         provider,
-        window: counter.window.label,
+        window: usageWindowLabel(counter.window, m),
         percent,
       });
   return (
