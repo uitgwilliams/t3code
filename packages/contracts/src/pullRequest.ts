@@ -118,7 +118,7 @@ export const PullRequestCheck = Schema.Struct({
   url: Schema.NullOr(Schema.String),
   required: Schema.optional(Schema.Boolean),
   queued: Schema.optional(Schema.Boolean),
-  startedAt: Schema.optional(Schema.String),
+  startedAt: Schema.optional(IsoDateTime),
   estimatedDurationMs: Schema.optional(PositiveInt),
   /**
    * Not a check: it stands for ones the host could not list, such as workflow runs awaiting

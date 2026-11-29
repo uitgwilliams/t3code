@@ -482,7 +482,7 @@ const sameRepositoryChecks = [
   },
 ];
 
-it.effect("adds unstarted same-repository workflow runs as pending, not as approvals", () =>
+it.effect("marks unstarted same-repository workflow runs as queued", () =>
   Effect.gen(function* () {
     const provider = yield* make;
     const detail = yield* provider.getChangeRequest({
@@ -499,6 +499,7 @@ it.effect("adds unstarted same-repository workflow runs as pending, not as appro
         name: "CI",
         status: "pending",
         description: "This workflow run has not finished.",
+        queued: true,
         url: "https://github.com/acme/web/actions/runs/202",
       },
     ]);
@@ -520,6 +521,7 @@ it.effect("adds unstarted same-repository workflow runs as pending, not as appro
             {
               pullRequestNumbers: [],
               id: 202,
+              queued: true,
               name: "CI",
               url: "https://github.com/acme/web/actions/runs/202",
             },

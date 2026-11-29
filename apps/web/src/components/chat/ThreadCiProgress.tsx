@@ -4,11 +4,15 @@ import type { EnvironmentId, ProjectId, ThreadPullRequestLink } from "@t3tools/c
 import { ChevronDownIcon } from "lucide-react";
 import { useGT, useMessages } from "gt-react";
 
-import { usePullRequestChecksRefresh } from "~/hooks/usePullRequestChecksRefresh";
+import {
+  isSettledWithoutChecks,
+  usePullRequestChecksRefresh,
+} from "~/hooks/usePullRequestChecksRefresh";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useEnvironmentQueryRefresh, useEnvironmentQuerySelector } from "~/state/query";
 
 import { pullRequestCheckStatusLabel } from "../pullRequest/pullRequestPresentation";
+import { ComposerBanner } from "./ComposerBanner";
 import { estimateCiJob, estimateThreadCiProgress } from "./threadCiProgress.logic";
 
 export function ThreadCiProgress({
@@ -31,18 +35,21 @@ export function ThreadCiProgress({
           input: { projectId, host: link.host, repository: link.repository, number: link.number },
         });
   const result = useEnvironmentQuerySelector(atom, selectEnvironmentQueryData);
+  const checksSettledEmpty = useEnvironmentQuerySelector(atom, isSettledWithoutChecks);
   const query = useEnvironmentQueryRefresh(atom);
   const checks = result?.checks ?? [];
-  const key = `thread-ci:${environmentId}:${projectId}:${link?.url ?? ""}`;
+  const key = `workspace-pr-checks:${environmentId}:${projectId}:${link?.host}:${link?.repository}:${link?.number}`;
+  const enabled =
+    atom !== null && !checksSettledEmpty && (result === null || result.state === "open");
   usePullRequestChecksRefresh({
     refresh: () => {
       if (!query.isPending()) query.refresh();
     },
-    enabled: atom !== null && (result === null || result.state === "open"),
+    enabled,
     key,
     checks,
   });
-  if (atom === null || link === null || (result !== null && result.state !== "open")) return null;
+  if (!enabled || link === null) return null;
   const observedAt = result?.observedAt ?? 0;
   const estimate = estimateThreadCiProgress(checks, observedAt);
   const state = {
@@ -64,59 +71,73 @@ export function ThreadCiProgress({
               minutes: Math.max(1, Math.ceil(estimate.remainingMs / 60_000)),
             });
 
+  const occurrences = new Map<string, number>();
   return (
-    <details className="mb-1 rounded-lg border border-border bg-card text-xs">
-      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 [&::-webkit-details-marker]:hidden">
-        <span className="font-medium">#{link.number}</span>
-        <span className="text-muted-foreground">{state}</span>
-        <span className="ml-auto flex items-center gap-2 tabular-nums">
-          {estimate.percent === null ? null : (
-            <>
-              <progress
-                className="h-1.5 w-16 overflow-hidden rounded-full border-0 bg-muted accent-info [&::-moz-progress-bar]:bg-info [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:bg-info"
-                aria-label={gt("Estimated CI progress")}
-                max={100}
-                value={estimate.percent}
-              />
-              <span>{estimate.percent}%</span>
-            </>
+    <ComposerBanner.Root detached className="mb-1">
+      <details className="group/ci">
+        <ComposerBanner.Row
+          render={<summary />}
+          className="cursor-pointer list-none [&::-webkit-details-marker]:hidden"
+        >
+          <ComposerBanner.Content>
+            <span className="font-medium">#{link.number}</span>
+            <span className="text-muted-foreground">{state}</span>
+          </ComposerBanner.Content>
+          <ComposerBanner.Actions className="pr-2 tabular-nums">
+            {estimate.percent === null ? null : (
+              <>
+                <progress
+                  className="h-1.5 w-16 overflow-hidden rounded-full border-0 bg-muted accent-info [&::-moz-progress-bar]:bg-info [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:bg-info"
+                  aria-label={gt("Estimated CI progress")}
+                  max={100}
+                  value={estimate.percent}
+                />
+                <span>{estimate.percent}%</span>
+              </>
+            )}
+            {timing === null ? null : <span>{timing}</span>}
+            <ChevronDownIcon
+              aria-hidden
+              className="size-3 text-muted-foreground group-open/ci:rotate-180"
+            />
+          </ComposerBanner.Actions>
+        </ComposerBanner.Row>
+        <div className="max-h-48 overflow-y-auto border-t border-border px-3 py-2">
+          {checks.length === 0 ? (
+            state
+          ) : (
+            <ul className="space-y-1">
+              {checks.map((check) => {
+                const identity = JSON.stringify([check.name, check.url]);
+                const occurrence = occurrences.get(identity) ?? 0;
+                occurrences.set(identity, occurrence + 1);
+                const timing = estimateCiJob(check, observedAt);
+                return (
+                  <li key={`${identity}:${occurrence}`} className="flex justify-between gap-2">
+                    {check.url === null ? (
+                      check.name
+                    ) : (
+                      <a
+                        href={check.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="hover:underline"
+                      >
+                        {check.name}
+                      </a>
+                    )}
+                    <span className="shrink-0 text-muted-foreground">
+                      {timing === null || timing.remainingMs < 0
+                        ? pullRequestCheckStatusLabel(check, messages)
+                        : `${timing.percent}%`}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
           )}
-          {timing === null ? null : <span>{timing}</span>}
-          <ChevronDownIcon aria-hidden className="size-3 text-muted-foreground" />
-        </span>
-      </summary>
-      <div className="max-h-48 overflow-y-auto border-t border-border px-3 py-2">
-        {checks.length === 0 ? (
-          state
-        ) : (
-          <ul className="space-y-1">
-            {checks.map((check) => {
-              const timing = estimateCiJob(check, observedAt);
-              return (
-                <li key={`${check.name}:${check.url ?? ""}`} className="flex justify-between gap-2">
-                  {check.url === null ? (
-                    check.name
-                  ) : (
-                    <a
-                      href={check.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="hover:underline"
-                    >
-                      {check.name}
-                    </a>
-                  )}
-                  <span className="shrink-0 text-muted-foreground">
-                    {timing === null || timing.remainingMs < 0
-                      ? pullRequestCheckStatusLabel(check, messages)
-                      : `${timing.percent}%`}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
-    </details>
+        </div>
+      </details>
+    </ComposerBanner.Root>
   );
 }

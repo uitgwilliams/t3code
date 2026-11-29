@@ -2,6 +2,7 @@ import * as Clock from "effect/Clock";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -28,6 +29,7 @@ class ChecksUnavailable extends Schema.TaggedError<ChecksUnavailable>()("ChecksU
 const WorkflowRunSchema = Schema.Struct({
   pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
   id: Schema.Int,
+  workflow_id: Schema.optional(PositiveInt),
   name: Schema.optional(Schema.NullOr(Schema.String)),
   html_url: Schema.optional(Schema.NullOr(Schema.String)),
   status: Schema.optional(Schema.NullOr(Schema.String)),
@@ -54,9 +56,6 @@ const UNSUPPORTED_STATUSES = new Set([404, 405, 501]);
 const decodeSuccessfulRuns = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Struct({ workflow_runs: Schema.Array(WorkflowRunSchema) })),
 );
-const decodeWorkflowId = Schema.decodeEffect(
-  Schema.fromJsonString(Schema.Struct({ workflow_id: PositiveInt })),
-);
 const decodeJobs = Schema.decodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -77,24 +76,24 @@ const makeCheckEstimates = Effect.gen(function* () {
   const histories = yield* Cache.makeWith(
     (key: string) =>
       Effect.gen(function* () {
-        const [, host = "", repository = "", runId = ""] = key.split("\0");
+        const [, host = "", repository = "", workflowId = ""] = key.split("\0");
         const root = `repos/${repository}/actions`;
         const get = (path: string) =>
           api.rest({ host, path: `${root}/${path}`, operation: "readCheckEstimates" });
-        const run = yield* get(`runs/${runId}`);
-        const { workflow_id } = yield* decodeWorkflowId(run.body);
-        const history = yield* get(`workflows/${workflow_id}/runs?status=success&per_page=1`);
+        const history = yield* get(`workflows/${workflowId}/runs?status=success&per_page=1`);
         const { workflow_runs } = yield* decodeSuccessfulRuns(history.body);
         const previous = workflow_runs[0];
         if (previous === undefined) return [];
         const jobs = yield* get(`runs/${previous.id}/jobs?filter=latest&per_page=100`);
         return (yield* decodeJobs(jobs.body)).jobs;
-      }).pipe(Effect.orElseSucceed(() => [])),
-    { capacity: 128, timeToLive: () => "1 hour" },
+      }),
+    { capacity: 128, timeToLive: (exit) => (Exit.isSuccess(exit) ? "1 hour" : 0) },
   );
   return Effect.fn("GitHubPullRequestApi.addCheckEstimates")(function* (
     input: ProviderRepositoryRef,
     checks: PullRequestChecks["checks"],
+    runs: ReadonlyArray<KnownWorkflowRun>,
+    fingerprint: string,
   ) {
     const runIdFor = (check: PullRequestChecks["checks"][number]) => {
       if (check.status !== "pending" || check.startedAt === undefined || check.url === null) {
@@ -112,33 +111,31 @@ const makeCheckEstimates = Effect.gen(function* () {
       }
       return match[2];
     };
-    const runIds = checks.map(runIdFor);
-    if (runIds.every((runId) => runId === undefined)) return checks;
-    const credential = yield* api.credential(input.host).pipe(Effect.option);
-    if (Option.isNone(credential)) return checks;
-    const { token, fingerprint, source } = credential.value;
-    return yield* Effect.forEach(checks, (check, index) => {
-      const runId = runIds[index];
-      if (runId === undefined) return Effect.succeed(check);
-      return Cache.get(
-        histories,
-        `${fingerprint}\0${input.host}\0${input.repository}\0${runId}`,
-      ).pipe(
-        Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
-          host: input.host,
-          token,
-          credentialFingerprint: fingerprint,
-          ...(source === undefined ? {} : { source }),
-        }),
-        Effect.map((jobs) => {
-          const job = jobs.find((job) => job.name === check.name && job.conclusion === "success");
-          const duration =
-            job?.started_at && job.completed_at
-              ? Date.parse(job.completed_at) - Date.parse(job.started_at)
-              : 0;
-          return duration > 0 ? { ...check, estimatedDurationMs: duration } : check;
-        }),
-      );
+    const workflowByRun = new Map(runs.map((run) => [String(run.id), run.workflow_id]));
+    const workflowIds = checks.map((check) => workflowByRun.get(runIdFor(check) ?? ""));
+    const uniqueWorkflowIds = new Set(workflowIds.filter((id) => id !== undefined));
+    const historyByWorkflow = new Map(
+      yield* Effect.forEach(
+        uniqueWorkflowIds,
+        (id) =>
+          Cache.get(histories, `${fingerprint}\0${input.host}\0${input.repository}\0${id}`).pipe(
+            Effect.orElseSucceed(() => []),
+            Effect.map((jobs) => [id, jobs] as const),
+          ),
+        { concurrency: 3 },
+      ),
+    );
+    return checks.map((check, index) => {
+      const id = workflowIds[index];
+      if (id === undefined) return check;
+      const job = historyByWorkflow
+        .get(id)
+        ?.find((job) => job.name === check.name && job.conclusion === "success");
+      const duration =
+        job?.started_at && job.completed_at
+          ? Date.parse(job.completed_at) - Date.parse(job.started_at)
+          : 0;
+      return duration > 0 ? { ...check, estimatedDurationMs: duration } : check;
     });
   });
 });
@@ -152,7 +149,10 @@ export const makeChecksRevalidator = Effect.gen(function* () {
         gate: Semaphore.makeUnsafe(1),
         validators: new Map<string, Validator>(),
         head: null as typeof HeadSchema.Type | null,
-        value: null as PullRequestChecks | null,
+        cached: null as {
+          value: PullRequestChecks;
+          runs: ReadonlyArray<KnownWorkflowRun>;
+        } | null,
         readAt: 0,
         supported: true,
       })),
@@ -170,11 +170,12 @@ export const makeChecksRevalidator = Effect.gen(function* () {
     Effect.gen(function* () {
       const credential = yield* GitHubRequestPolicy.PinnedGitHubCredential;
       if (credential === null) return yield* read;
+      const fallback = read.pipe(Effect.map((value) => ({ value, runs: [] })));
       const key = `${credential.credentialFingerprint}\0${input.host}\0${input.repository}\0${input.number}`;
       const entry = yield* Cache.get(entries, key);
-      return yield* entry.gate.withPermit(
+      const { value, runs } = yield* entry.gate.withPermit(
         Effect.gen(function* () {
-          if (!entry.supported) return yield* read;
+          if (!entry.supported) return yield* fallback;
           const fail = (status: number) =>
             new GitHubRequestPolicy.GitHubApiResponseError({
               host: input.host,
@@ -208,14 +209,14 @@ export const makeChecksRevalidator = Effect.gen(function* () {
                 }),
               );
             if (response === null) {
-              entry.value = null;
+              entry.cached = null;
               return null;
             }
             if (response.status === 304 && previous) return previous.next;
             if (response.status !== 200 || response.truncated) {
               return yield* fail(response.status);
             }
-            entry.value = null;
+            entry.cached = null;
             if (head) {
               const decoded = yield* decodeHead(response.body).pipe(
                 Effect.mapError(() => fail(response.status)),
@@ -232,7 +233,7 @@ export const makeChecksRevalidator = Effect.gen(function* () {
             return validator.next;
           });
           const root = `repos/${input.repository}`;
-          if ((yield* get(`${root}/pulls/${input.number}`, true)) === null) return yield* read;
+          if ((yield* get(`${root}/pulls/${input.number}`, true)) === null) return yield* fallback;
           const head = entry.head;
           if (head === null) return yield* fail(200);
           const runsEndpoint = `${root}/actions/runs?head_sha=${head.head.sha}&event=pull_request`;
@@ -261,9 +262,9 @@ export const makeChecksRevalidator = Effect.gen(function* () {
             Effect.as(true),
             Effect.catchTags({ ChecksUnavailable: () => Effect.succeed(false) }),
           );
-          if (!available) return yield* read;
+          if (!available) return yield* fallback;
           const now = yield* Clock.currentTimeMillis;
-          if (entry.value !== null && now - entry.readAt < 5 * 60_000) return entry.value;
+          if (entry.cached !== null && now - entry.readAt < 5 * 60_000) return entry.cached;
           const pages = runPages.map((endpoint) =>
             decodeWorkflowRuns(entry.validators.get(endpoint)?.body ?? ""),
           );
@@ -283,17 +284,24 @@ export const makeChecksRevalidator = Effect.gen(function* () {
               ? {}
               : { workflowApprovalsRequired: fresh.workflowApprovalsRequired }),
           };
-          entry.value =
+          const result = { value, runs: known?.runs ?? [] };
+          entry.cached =
             fresh.workflowApprovalsRequired !== undefined && fresh.headSha === head.head.sha
-              ? value
+              ? result
               : null;
           entry.readAt = now;
-          return value;
+          return result;
         }),
       );
-    }).pipe(
-      Effect.flatMap((value) =>
-        addCheckEstimates(input, value.checks).pipe(Effect.map((checks) => ({ ...value, checks }))),
-      ),
-    );
+      if (runs.length === 0) return value;
+      const checks = yield* addCheckEstimates(
+        input,
+        value.checks,
+        runs,
+        credential.credentialFingerprint,
+      ).pipe(
+        Effect.timeoutOrElse({ duration: "2 seconds", orElse: () => Effect.succeed(value.checks) }),
+      );
+      return { ...value, checks };
+    });
 });

@@ -16,12 +16,14 @@ import {
   GitBranchIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { AsyncResult } from "effect/reactivity";
 import { useState, type MouseEvent as ReactMouseEvent } from "react";
 
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
-import { usePullRequestChecksRefresh } from "~/hooks/usePullRequestChecksRefresh";
+import {
+  isSettledWithoutChecks,
+  usePullRequestChecksRefresh,
+} from "~/hooks/usePullRequestChecksRefresh";
 import { cn } from "~/lib/utils";
 import { useServerConfigs } from "~/state/entities";
 import { pullRequestEnvironment } from "~/state/pullRequests";
@@ -81,10 +83,6 @@ import {
   THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS,
   THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS,
 } from "./threadDetailsPanelStyles";
-
-// A null checks response is settled; polling cannot find checks.
-const isSettledWithoutChecks = (result: AsyncResult.AsyncResult<unknown, unknown>) =>
-  result._tag === "Success" && result.value === null;
 
 export function ThreadDetailsPrRow({
   environmentId,

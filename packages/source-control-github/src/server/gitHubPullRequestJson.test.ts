@@ -664,6 +664,14 @@ describe("pull request detail decoding", () => {
     }
   });
 
+  it.each(["QUEUED", "WAITING", "PENDING", "REQUESTED"])(
+    "marks %s check runs as queued",
+    (status) => {
+      const detail = detailOf([inWorkflow({ name: "build", workflowName: "CI", status })]);
+      expect(detail.checks).toMatchObject([{ name: "build", status: "pending", queued: true }]);
+    },
+  );
+
   it("drops a cancelled check whose workflow run was superseded by a newer run on the head", () => {
     const superseded = {
       workflowName: "CI",
