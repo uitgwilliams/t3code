@@ -5,8 +5,15 @@ name: G3 CI
 
 # main runs once a night: the upstream sync on uit-gwserver dispatches this
 # workflow on main after it merges, instead of a run on every push.
+#
+# Draft pull requests run only Changes and Lint, and Check fails so a draft
+# head never looks green. Agents push several review rounds to one PR, and
+# each push used to cancel a half-finished full run. Marking the PR ready
+# (ready_for_review) runs the full suite on the same head; the newer Check
+# result then supersedes the draft one.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -143,7 +150,7 @@ jobs:
       id-token: write
     name: Build and Typecheck
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 25
     steps:
@@ -272,7 +279,7 @@ jobs:
       id-token: write
     name: Test
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.test != 'false' }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 30
     steps:
@@ -341,7 +348,7 @@ jobs:
       id-token: write
     name: Test Web ${{ matrix.shard }}
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.test_web != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.test_web != 'false' }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 25
     strategy:
@@ -427,6 +434,7 @@ jobs:
       contents: read
       id-token: write
     name: Test Server ${{ matrix.shard }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: [self-hosted, linux, bair-h1]
     # Eight shards took 2-5 minutes each; four take roughly twice as long. When
     # the shared task cache throttles reads, each failed fetch stalls vp for
@@ -563,7 +571,7 @@ jobs:
   rust:
     name: Rust
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.rust != 'false' }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 20
     steps:
@@ -605,7 +613,7 @@ jobs:
       id-token: write
     name: Release Smoke
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.release_smoke != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.release_smoke != 'false' }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 20
     steps:
@@ -643,6 +651,12 @@ jobs:
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 5
     steps:
+      - name: Require a ready pull request
+        if: github.event.pull_request.draft
+        run: |
+          echo "::error::Draft PR: only Lint ran. Mark the PR ready for review to run the full G3 CI suite."
+          exit 1
+
       - name: Require every job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
