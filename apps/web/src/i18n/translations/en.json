@@ -12240,6 +12240,7 @@
   "bcda2ccaa871dc46": "New thread in current project: Shift+click ({shortcut})",
   "aa5c379423baace1": "New thread in current project: Shift+click",
   "9d9d32b401d2931a": "{count, plural, one {{count} terminal process running} other {{count} terminal processes running}}",
+  "5cc34d69151829fc": "{count, plural, one {{count} subagent working} other {{count} subagents working}}",
   "ade06f6723949b39": "Error occurred",
   "021fe65858278fe9": "Snooze thread",
   "e7c18f33bc1326f7": "Setting up",

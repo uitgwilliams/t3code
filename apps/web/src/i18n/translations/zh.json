@@ -12255,6 +12255,7 @@
   "bcda2ccaa871dc46": "在当前项目中新建会话：Shift+点击（{shortcut}）",
   "aa5c379423baace1": "在当前项目中新建会话：Shift+单击",
   "9d9d32b401d2931a": "{count, plural, other {{count} 个终端进程正在运行}}",
+  "5cc34d69151829fc": "{count, plural, other {{count} 个子智能体正在工作}}",
   "ade06f6723949b39": "发生错误",
   "021fe65858278fe9": "暂缓会话",
   "e7c18f33bc1326f7": "正在设置",
