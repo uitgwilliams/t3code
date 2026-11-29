@@ -6,11 +6,12 @@ name: G3 CI
 # main runs once a night: the upstream sync on uit-gwserver dispatches this
 # workflow on main after it merges, instead of a run on every push.
 #
-# Draft pull requests run only Changes and Lint, and Check fails so a draft
-# head never looks green. Agents push several review rounds to one PR, and
-# each push used to cancel a half-finished full run. Marking the PR ready
-# (ready_for_review) runs the full suite on the same head; the newer Check
-# result then supersedes the draft one.
+# Draft pull requests skip every job, so they boot no VMs. Agents push several
+# review rounds to one PR, and each push used to cancel a half-finished full
+# run. Marking the PR ready (ready_for_review) runs the full suite on the same
+# head. uit-safe-merge refuses a head whose checks are all skipped, so a draft
+# never looks mergeable. converted_to_draft is not a trigger on purpose:
+# cancelling a ready run would leave cancelled checks on that head.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -23,9 +24,11 @@ permissions:
 # throwaway VM on the shared bair-ci host, so superseded runs would otherwise
 # hold its few slots while every other repo waits. Each dispatch gets its own
 # group, so no run can cancel or replace the nightly one G3 Release waits on.
+# A ready_for_review run waits rather than cancels: the run it would replace
+# is on the same head, and its cancelled checks would block the merge gate.
 concurrency:
   group: g3-ci-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'ready_for_review' }}
 
 jobs:
   # Skips jobs a pull request cannot affect: a web change does not run the
@@ -35,6 +38,7 @@ jobs:
   # open: if the diff cannot be resolved, everything runs.
   changes:
     name: Changes
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 5
     outputs:
@@ -77,6 +81,7 @@ jobs:
       contents: read
       id-token: write
     name: Lint
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 20
     steps:
@@ -644,19 +649,14 @@ jobs:
   # or resharding jobs needs no ruleset change. Add every new job to `needs`.
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
+# Drafts skip it with every other job.
   check:
     name: Check
-    if: ${{ always() }}
+    if: ${{ always() && !github.event.pull_request.draft }}
     needs: [changes, lint, build, test, test_web, test_server, rust, release_smoke]
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 5
     steps:
-      - name: Require a ready pull request
-        if: github.event.pull_request.draft
-        run: |
-          echo "::error::Draft PR: only Lint ran. Mark the PR ready for review to run the full G3 CI suite."
-          exit 1
-
       - name: Require every job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
