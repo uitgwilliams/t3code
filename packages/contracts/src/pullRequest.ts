@@ -117,6 +117,9 @@ export const PullRequestCheck = Schema.Struct({
   description: Schema.NullOr(Schema.String),
   url: Schema.NullOr(Schema.String),
   required: Schema.optional(Schema.Boolean),
+  queued: Schema.optional(Schema.Boolean),
+  startedAt: Schema.optional(IsoDateTime),
+  estimatedDurationMs: Schema.optional(PositiveInt),
   /**
    * Not a check: it stands for ones the host could not list, such as workflow runs awaiting
    * approval when that read fails, so nothing waits on it or counts it as passing.

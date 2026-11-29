@@ -4296,6 +4296,16 @@
       "v": "v"
     }
   ],
+  "779182f1a6be4e1a": "Aguardando verificações",
+  "daaf51c167d72eba": "CI na fila",
+  "2f1ccf9c753c9815": "CI falhou",
+  "684038505b5a7c27": "CI aprovada",
+  "f2258e0b7c98d61e": "Aguardando aprovação",
+  "f127b2c1c6d043c4": "CI em execução",
+  "b3920ac583edc90b": "+{minutes} min além da estimativa",
+  "dd63f110b02bd3ad": "Estimando…",
+  "14b7161e10467bd6": "Cerca de {minutes} min restantes",
+  "b672c2b77478f500": "Progresso estimado da CI",
   "e58a1d884fa1d8f2": "Detalhes da thread",
   "43c5fbd02c6f330a": "Mostrar menos",
   "de45b075b016cb14": [
@@ -7411,7 +7421,7 @@
   "7dcd14ee08b43979": "Cancelada",
   "5bd0c8ebc7aead57": "Pulada",
   "772b31166e7735a8": "Neutra",
-  "f2258e0b7c98d61e": "Aguardando aprovação",
+  "58c3f07a9ca79400": "Na fila",
   "946ddffdd47b1c97": "Todas as verificações passaram",
   "10dbe042b6721c00": "Algumas verificações não tiveram sucesso",
   "32e13d3adfc51725": "Algumas verificações ainda não terminaram",

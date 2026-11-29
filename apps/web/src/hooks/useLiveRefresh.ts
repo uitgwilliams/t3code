@@ -34,9 +34,12 @@ function shouldRefreshOnInterval(input: {
   readonly now: number;
   readonly lastRefreshedAt: number;
   readonly lastInteractedAt: number;
+  readonly minIntervalMs: number;
 }): boolean {
   return (
-    input.now - input.lastInteractedAt < LIVE_REFRESH_IDLE_AFTER_MS && shouldLiveRefresh(input)
+    input.now - input.lastInteractedAt < LIVE_REFRESH_IDLE_AFTER_MS &&
+    input.now - input.lastRefreshedAt >= input.minIntervalMs &&
+    shouldLiveRefresh(input)
   );
 }
 
@@ -83,6 +86,7 @@ export function useLiveRefresh(
      * long stale when shown.
      */
     readonly refreshOnShow?: boolean;
+    readonly coalesceInterval?: boolean;
   } = {},
 ): void {
   const {
@@ -90,6 +94,7 @@ export function useLiveRefresh(
     key,
     intervalMs = LIVE_REFRESH_INTERVAL_MS,
     refreshOnShow = false,
+    coalesceInterval = false,
   } = options;
   const runRefresh = useEffectEvent((viewId: string, now: number) => {
     if (refresh === null) return;
@@ -117,7 +122,15 @@ export function useLiveRefresh(
     const onInterval = () => {
       const now = Date.now();
       const lastRefreshedAt = lastRefreshedAtByView.get(viewId) ?? now;
-      if (shouldRefreshOnInterval({ visible: visible(), now, lastRefreshedAt, lastInteractedAt })) {
+      if (
+        shouldRefreshOnInterval({
+          visible: visible(),
+          now,
+          lastRefreshedAt,
+          lastInteractedAt,
+          minIntervalMs: coalesceInterval ? (intervalMs ?? 0) - LIVE_REFRESH_MIN_INTERVAL_MS : 0,
+        })
+      ) {
         read(now);
       }
     };
@@ -152,5 +165,5 @@ export function useLiveRefresh(
       document.removeEventListener("visibilitychange", onVisibilityChange);
       stopWatchingInteraction();
     };
-  }, [enabled, viewId, intervalMs, refreshOnShow]);
+  }, [enabled, viewId, intervalMs, refreshOnShow, coalesceInterval]);
 }

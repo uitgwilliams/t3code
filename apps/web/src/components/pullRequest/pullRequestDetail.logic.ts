@@ -345,12 +345,20 @@ export function describePullRequestChecks(
   const failed = checks.filter(
     (check) => check.status === "failure" || check.status === "cancelled",
   ).length;
-  const pending = checks.filter((check) => check.status === "pending").length;
+  const pending = checks.filter((check) => check.status === "pending" && !check.queued).length;
+  const queued = checks.filter((check) => check.status === "pending" && check.queued).length;
   const actionRequired = checks.filter((check) => check.status === "action-required").length;
   const passed = checks.filter((check) => check.status === "success").length;
   const parts: string[] = [];
   const total = checks.length;
   if (pending > 0) parts.push(resolve(msg("{pending} of {total} running", { pending, total })));
+  if (queued > 0) {
+    parts.push(
+      resolve(
+        msg("{count, plural, one {{count} queued} other {{count} queued}}", { count: queued }),
+      ),
+    );
+  }
   if (actionRequired > 0) {
     parts.push(
       resolve(msg("{actionRequired} of {total} awaiting action", { actionRequired, total })),

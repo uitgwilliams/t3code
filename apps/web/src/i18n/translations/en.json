@@ -4297,6 +4297,16 @@
       "v": "v"
     }
   ],
+  "779182f1a6be4e1a": "Waiting for checks",
+  "daaf51c167d72eba": "CI queued",
+  "2f1ccf9c753c9815": "CI failed",
+  "684038505b5a7c27": "CI passed",
+  "f2258e0b7c98d61e": "Awaiting approval",
+  "f127b2c1c6d043c4": "CI running",
+  "b3920ac583edc90b": "+{minutes} min over estimate",
+  "dd63f110b02bd3ad": "Estimating…",
+  "14b7161e10467bd6": "~{minutes} min left",
+  "b672c2b77478f500": "Estimated CI progress",
   "e58a1d884fa1d8f2": "Thread details",
   "43c5fbd02c6f330a": "Show less",
   "de45b075b016cb14": [
@@ -7418,7 +7428,7 @@
   "7dcd14ee08b43979": "Cancelled",
   "5bd0c8ebc7aead57": "Skipped",
   "772b31166e7735a8": "Neutral",
-  "f2258e0b7c98d61e": "Awaiting approval",
+  "58c3f07a9ca79400": "Queued",
   "946ddffdd47b1c97": "All checks have passed",
   "10dbe042b6721c00": "Some checks were not successful",
   "32e13d3adfc51725": "Some checks haven't completed yet",

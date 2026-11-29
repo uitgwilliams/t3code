@@ -3189,6 +3189,100 @@ layer("GitHubPullRequestApi.layer", (it) => {
     ),
   );
 
+  it.effect.each(["pinned", "unpinned", "unavailable"] as const)(
+    "retries failed and retains slow workflow history lookups ($0)",
+    (mode) =>
+      Effect.gen(function* () {
+        const sha = "a".repeat(40);
+        let historyReads = 0;
+        mockedExecute.mockImplementation((call) => {
+          if (call.kind !== "rest") return Effect.die("Expected REST");
+          if (call.ifNoneMatch) return Effect.succeed(output("", false, false, {}, 304));
+          let body: unknown = {};
+          if (call.path.endsWith("/pulls/7")) {
+            body = { head: { sha, repo: { id: 1 } }, base: { repo: { id: 1 } } };
+          } else if (call.path.includes("actions/runs?")) {
+            if (mode === "unavailable") {
+              return Effect.fail(
+                new GitHubRequestPolicy.GitHubApiNotFoundError({
+                  host: call.host,
+                  operation: call.operation,
+                }),
+              );
+            }
+            body = { workflow_runs: [{ id: 42, workflow_id: 8 }] };
+          } else if (call.path.endsWith("/actions/runs/42")) {
+            body = { id: 42, workflow_id: 8 };
+          } else if (call.path.includes("actions/workflows/8/runs?")) {
+            if (++historyReads === 1) return Effect.succeed(output("invalid JSON"));
+            return Effect.succeed(output(encodeJson({ workflow_runs: [{ id: 41 }] }))).pipe(
+              Effect.delay("3 seconds"),
+            );
+          } else if (call.path.includes("actions/runs/41/jobs?")) {
+            body = {
+              jobs: ["Integration tests", "Unit tests"].map((name) => ({
+                name,
+                conclusion: "success",
+                started_at: "2026-11-27T18:50:00Z",
+                completed_at: "2026-11-27T19:00:00Z",
+              })),
+            };
+          }
+          return Effect.succeed(output(encodeJson(body), false, false, { etag: "same" }));
+        });
+        const revalidate = yield* makeChecksRevalidator;
+        const read = revalidate(
+          pullRequestInput,
+          Effect.succeed({
+            state: "open",
+            headSha: sha,
+            workflowApprovalsRequired: 0,
+            checks: ["Integration tests", "Unit tests"].map((name, index) => ({
+              name,
+              status: "pending" as const,
+              startedAt: "2026-11-27T19:10:00Z",
+              url: `https://github.com/acme/web/actions/runs/42/job/${43 + index}`,
+              description: null,
+            })),
+          }),
+        ).pipe(
+          Effect.provideService(
+            GitHubRequestPolicy.PinnedGitHubCredential,
+            mode === "unpinned"
+              ? null
+              : {
+                  host: "github.com",
+                  token: Redacted.make("token"),
+                  credentialFingerprint: "same-repository-cache",
+                },
+          ),
+        );
+        expect((yield* read).checks.map((check) => check.estimatedDurationMs)).toEqual([
+          undefined,
+          undefined,
+        ]);
+        const waiting = yield* Effect.forkChild(read);
+        yield* TestClock.adjust("2 seconds");
+        expect(
+          (yield* Fiber.join(waiting)).checks.map((check) => check.estimatedDurationMs),
+        ).toEqual([undefined, undefined]);
+        yield* TestClock.adjust("1 second");
+        expect((yield* read).checks.map((check) => check.estimatedDurationMs)).toEqual([
+          600_000, 600_000,
+        ]);
+        expect((yield* read).checks[0]?.estimatedDurationMs).toBe(600_000);
+        expect(
+          restCallsTo("/actions/")
+            .map((call) => call.path)
+            .filter((path) => !path.includes("head_sha") && !path.endsWith("/runs/42")),
+        ).toEqual([
+          "repos/acme/web/actions/workflows/8/runs?status=success&per_page=1",
+          "repos/acme/web/actions/workflows/8/runs?status=success&per_page=1",
+          "repos/acme/web/actions/runs/41/jobs?filter=latest&per_page=100",
+        ]);
+      }),
+  );
+
   it.effect("counts revalidated runs that wait on a maintainer as GitHub reports them", () =>
     Effect.gen(function* () {
       workflowApprovalRoutes(() => workflowApprovalDetail(), heads([7]), workflowRuns([]));
@@ -3325,8 +3419,8 @@ layer("GitHubPullRequestApi.layer", (it) => {
         "repos/acme/web/actions/runs?head_sha=abc123&per_page=100",
       );
       expect(runs).toEqual([
-        { pullRequestNumbers: [], id: 0, name: "queued", url: null },
-        { pullRequestNumbers: [], id: 1, name: "in_progress", url: null },
+        { pullRequestNumbers: [], id: 0, name: "queued", url: null, queued: true },
+        { pullRequestNumbers: [], id: 1, name: "in_progress", url: null, queued: false },
       ]);
     }),
   );

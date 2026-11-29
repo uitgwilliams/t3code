@@ -4295,6 +4295,16 @@
       "v": "v"
     }
   ],
+  "779182f1a6be4e1a": "Esperando comprobaciones",
+  "daaf51c167d72eba": "CI en cola",
+  "2f1ccf9c753c9815": "CI fallida",
+  "684038505b5a7c27": "CI superada",
+  "f2258e0b7c98d61e": "Esperando aprobación",
+  "f127b2c1c6d043c4": "CI en ejecución",
+  "b3920ac583edc90b": "+{minutes} min sobre lo previsto",
+  "dd63f110b02bd3ad": "Calculando…",
+  "14b7161e10467bd6": "Quedan unos {minutes} min",
+  "b672c2b77478f500": "Progreso estimado de CI",
   "e58a1d884fa1d8f2": "Detalles del hilo",
   "43c5fbd02c6f330a": "Mostrar menos",
   "de45b075b016cb14": [
@@ -7411,7 +7421,7 @@
   "7dcd14ee08b43979": "Cancelada",
   "5bd0c8ebc7aead57": "Omitida",
   "772b31166e7735a8": "Neutral",
-  "f2258e0b7c98d61e": "Esperando aprobación",
+  "58c3f07a9ca79400": "En cola",
   "946ddffdd47b1c97": "Todas las comprobaciones se superaron",
   "10dbe042b6721c00": "Algunas comprobaciones no se superaron",
   "32e13d3adfc51725": "Algunas comprobaciones aún no han terminado",

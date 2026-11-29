@@ -393,6 +393,7 @@ export interface GitHubWorkflowRunApproval {
   readonly id: number;
   readonly name: string;
   readonly url: string | null;
+  readonly queued?: boolean;
 }
 
 export interface GitHubPullRequestHead {
@@ -670,6 +671,7 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
       const replacedBy = check.isRequired === true ? `${lineageOf(run)} ${name}` : lineageOf(run);
       if (run.runNumber < (newestRunNumber.get(replacedBy) ?? run.runNumber)) return [];
     }
+    const startedAt = check.status === "IN_PROGRESS" ? realTimestamp(check.startedAt) : null;
     return [
       {
         check: {
@@ -677,6 +679,10 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
           status,
           description: trimmed(check.description),
           url: trimmed(check.detailsUrl) ?? trimmed(check.targetUrl),
+          ...(["QUEUED", "WAITING", "PENDING", "REQUESTED"].includes(check.status ?? "")
+            ? { queued: true }
+            : {}),
+          ...(startedAt === null ? {} : { startedAt }),
           ...(typeof check.isRequired === "boolean" ? { required: check.isRequired } : {}),
         },
         workflowName: trimmed(check.workflowName),
@@ -1209,6 +1215,7 @@ export function decodeUnfinishedWorkflowRunsJson(
         id: run.id,
         name: trimmed(run.name) ?? `Workflow run ${run.id}`,
         url: trimmed(run.html_url),
+        queued: run.status !== "in_progress",
       })),
   );
 }

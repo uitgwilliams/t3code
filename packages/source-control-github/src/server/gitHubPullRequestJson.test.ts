@@ -628,6 +628,7 @@ describe("pull request detail decoding", () => {
     expect(detail.checks.map((check) => [check.name, check.status])).toEqual([
       ["Prepare PR size config", "pending"],
     ]);
+    expect(detail.checks[0]?.startedAt).toBe("2026-08-11T17:01:04Z");
     expect(detail.checksState).toBe("pending");
   });
 
@@ -662,6 +663,14 @@ describe("pull request detail decoding", () => {
       expect(checksOf(rollup)).toEqual([[["check", "pending"]], "pending"]);
     }
   });
+
+  it.each(["QUEUED", "WAITING", "PENDING", "REQUESTED"])(
+    "marks %s check runs as queued",
+    (status) => {
+      const detail = detailOf([inWorkflow({ name: "build", workflowName: "CI", status })]);
+      expect(detail.checks).toMatchObject([{ name: "build", status: "pending", queued: true }]);
+    },
+  );
 
   it("drops a cancelled check whose workflow run was superseded by a newer run on the head", () => {
     const superseded = {

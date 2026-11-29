@@ -1,7 +1,12 @@
 import type { PullRequestCheck } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { pullRequestChecksCountLabel } from "./pullRequestPresentation";
+import { describePullRequestChecks } from "./pullRequestDetail.logic";
+import {
+  pullRequestCheckStatusLabel,
+  pullRequestChecksCountLabel,
+  summarizePullRequestChecks,
+} from "./pullRequestPresentation";
 
 const checks = (...statuses: ReadonlyArray<PullRequestCheck["status"]>): PullRequestCheck[] =>
   statuses.map((status) => ({ name: "ci", status, description: null, url: null }));
@@ -19,6 +24,20 @@ describe("pullRequestChecksCountLabel", () => {
     expect(pullRequestChecksCountLabel(checks("pending", "pending", "success", "skipped"))).toBe(
       "2 running",
     );
+  });
+
+  it("reports a queued check consistently in summaries and individual rows", () => {
+    const queued = {
+      name: "CI",
+      status: "pending",
+      queued: true,
+      description: null,
+      url: null,
+    } as const;
+    expect(pullRequestCheckStatusLabel(queued)).toBe("Queued");
+    expect(pullRequestChecksCountLabel([queued])).toBe("1 queued");
+    expect(summarizePullRequestChecks([queued])).toBe("1 queued");
+    expect(describePullRequestChecks([queued])).toBe("1 queued");
   });
 
   it("shows nothing once no check is failed, waiting or running", () => {
