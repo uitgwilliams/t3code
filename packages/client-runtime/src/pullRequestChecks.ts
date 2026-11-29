@@ -1,12 +1,33 @@
 import type { PullRequestCheck, PullRequestChecks, PullRequestDetail } from "@t3tools/contracts";
 
 export function pullRequestCheckDisplayName(name: string): string {
-  const withoutExpressions = name.replace(/\$\{\{[\s\S]*?\}\}/g, "");
-  if (withoutExpressions === name) return name;
-  return withoutExpressions
-    .replace(/\(\s*\)/g, "")
+  let cursor = 0;
+  let marked = "";
+  let start = name.indexOf("${{");
+  while (start !== -1) {
+    const end = name.indexOf("}}", start + 3);
+    if (end === -1) break;
+    marked += name.slice(cursor, start).replaceAll("\0", "\0l") + "\0p";
+    cursor = end + 2;
+    start = name.indexOf("${{", cursor);
+  }
+  if (cursor === 0) return name;
+
+  marked += name.slice(cursor, start === -1 ? name.length : start).replaceAll("\0", "\0l");
+  // Keep a marker until punctuation cleanup so literal empty groups survive.
+  const cleaned = marked
+    .replace(/\((?:[\s,]|\0p)*\)|\[(?:[\s,]|\0p)*\]/g, (group) =>
+      group.includes("\0p") ? "\0p" : group,
+    )
+    .replace(/\s[/-](?:\s|\0p)*$/, (suffix) =>
+      start === -1 && suffix.includes("\0p") ? "" : suffix,
+    )
+    .replace(/\0[lp]/g, (marker) => (marker === "\0p" ? "" : "\0"))
     .replace(/\s+/g, " ")
     .trim();
+  const displayName =
+    start === -1 ? cleaned : [cleaned, name.slice(start)].filter(Boolean).join(" ");
+  return displayName || name;
 }
 
 export function resolvePullRequestDetailChecks(

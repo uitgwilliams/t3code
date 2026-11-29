@@ -13,6 +13,17 @@ describe("pullRequestCheckDisplayName", () => {
     ["Test ${{ matrix.os }} on (${{ matrix.version }}) release", "Test on release"],
     ["Build (ubuntu)  ()", "Build (ubuntu)  ()"],
     ["Test Web (1)", "Test Web (1)"],
+    ["${{ matrix.name }}", "${{ matrix.name }}"],
+    ["(${{ matrix.os }})", "(${{ matrix.os }})"],
+    ["Test (${{ matrix.os }}, ${{ matrix.node }})", "Test"],
+    ["Lint / ${{ matrix.pkg }}", "Lint"],
+    ["Lint - ${{ matrix.pkg }}", "Lint"],
+    ["Build [${{ matrix.os }}]", "Build"],
+    ["Call foo() ${{ matrix.x }}", "Call foo()"],
+    ["Build [] (,) ${{ matrix.os }}", "Build [] (,)"],
+    ["Lint ${{ matrix.pkg }} /", "Lint /"],
+    ["Build  ${{ matrix.os", "Build  ${{ matrix.os"],
+    ["Build ${{ matrix.os }} ${{  matrix.node", "Build ${{  matrix.node"],
   ])("formats %s as %s", (name, expected) => {
     expect(pullRequestCheckDisplayName(name)).toBe(expected);
   });
