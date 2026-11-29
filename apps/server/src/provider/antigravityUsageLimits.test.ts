@@ -269,20 +269,34 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
   () =>
     Effect.gen(function* () {
       const root = yield* withFixtures;
-      const [ready, release] = [NodePath.join(root, "ready"), NodePath.join(root, "release")];
-      NodeChildProcess.execFileSync("mkfifo", [ready, release]);
-      // r+ never blocks on a fifo. Runs before the fixture directory is removed.
-      yield* Effect.addFinalizer(() =>
-        Effect.promise(() => NodeFSP.writeFile(release, "\n", { flag: "r+" })),
+      const ready = NodePath.join(root, "ready");
+      NodeChildProcess.execFileSync("mkfifo", [ready]);
+      // Holding ready open read-write keeps the script's write from blocking or being lost,
+      // and lets cleanup unblock a pending read by writing to it.
+      const handle = yield* Effect.acquireRelease(
+        Effect.promise(() => NodeFSP.open(ready, "r+")),
+        (handle) => Effect.promise(() => handle.write("\n").then(() => handle.close())),
       );
-      // The background reader holds the CLI's output pipes open until the test releases it.
-      // It opens release before signalling ready, so the release write cannot be lost.
+      // The background sleep holds the CLI's output pipes open after the CLI exits. It is
+      // killed by pid below; its own duration only bounds a run cancelled before that.
       // No execFile timeout: one would close those pipes and let a close-based wait finish.
-      const script = '{ exec 3<>"$2"; echo > "$1"; read _ <&3; } & exec sleep 30';
+      const script = 'sleep 300 & echo "$!" > "$1"; exec sleep 30';
       const fiber = yield* Effect.forkChild(
-        runCommand("/bin/sh", ["-c", script, "sh", ready, release], { encoding: "utf8" }),
+        runCommand("/bin/sh", ["-c", script, "sh", ready], { encoding: "utf8" }),
       );
-      yield* Effect.promise(() => NodeFSP.readFile(ready));
+      const { buffer, bytesRead } = yield* Effect.promise(() =>
+        handle.read(Buffer.alloc(32), 0, 32, null),
+      );
+      const holder = Number(buffer.subarray(0, bytesRead).toString().trim());
+      // Guard against 0 or negatives, which would signal a whole process group.
+      expect(Number.isInteger(holder) && holder > 1).toBe(true);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          try {
+            process.kill(holder, "SIGKILL");
+          } catch {}
+        }),
+      );
       yield* Fiber.interrupt(fiber);
     }),
 );
