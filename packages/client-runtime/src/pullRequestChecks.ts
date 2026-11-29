@@ -1,7 +1,8 @@
 import type { PullRequestCheck, PullRequestChecks, PullRequestDetail } from "@t3tools/contracts";
 
 const EMPTIED_GROUP = /\((?:[ ,]|\0p)*\)|\[(?:[ ,]|\0p)*\]/g;
-const SEPARATOR_BEFORE_PLACEHOLDER = / ?(?:[,/|:\u2013-] ?)+(?=\0p)/g;
+// The lookbehind starts each separator run once, keeping every pass linear.
+const SEPARATOR_BEFORE_PLACEHOLDER = /(?<![ ,/|:\u2013-]) ?(?:[,/|:\u2013-] ?)+(?=\0p)/g;
 const SEPARATOR_AFTER_LEADING_PLACEHOLDER = /(^|[([])((?: ?\0p)+) ?(?:[,/|:\u2013-] ?)+/g;
 // Real check names are short; the cleanup passes are quadratic on pathological input.
 const MAX_CLEANED_NAME_LENGTH = 1_000;
@@ -34,7 +35,8 @@ export function pullRequestCheckDisplayName(name: string): string {
       const before = text[offset - 1];
       const after = text[offset + run.length];
       const edge = before === undefined || before === "(" || before === "[";
-      return edge || after === undefined || after === ")" || after === "]" ? "" : " ";
+      if (edge || after === undefined || after === ")" || after === "]") return "";
+      return run.includes(" ") ? " " : "";
     })
     .replaceAll("\0l", "\0")
     .trim();

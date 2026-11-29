@@ -35,6 +35,8 @@ describe("pullRequestCheckDisplayName", () => {
     ["- ${{ matrix.a }}", "- ${{ matrix.a }}"],
     ["Deploy-${{ env.name }}", "Deploy"],
     ["Build (ubuntu ${{ matrix.node }})", "Build (ubuntu)"],
+    ["Build(${{ matrix.os }}): release", "Build: release"],
+    ["Lint / ${{ matrix.pkg }} on main", "Lint on main"],
   ])("formats %s as %s", (name, expected) => {
     expect(pullRequestCheckDisplayName(name)).toBe(expected);
   });
