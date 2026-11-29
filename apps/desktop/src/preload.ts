@@ -47,8 +47,6 @@ try {
 const clientPlatform = process.platform;
 
 if (clientPlatform === "darwin") {
-  document.documentElement?.setAttribute("data-desktop-glass", "macos");
-
   // Native buttons ignore Chromium zoom; reserve native points even after reload.
   const syncWindowControlInset = () => {
     document.documentElement.style.setProperty(
@@ -56,7 +54,15 @@ if (clientPlatform === "darwin") {
       `${90 / webFrame.getZoomFactor()}px`,
     );
   };
-  window.addEventListener("DOMContentLoaded", syncWindowControlInset, { once: true });
+  // Preload runs before the parser creates <html>, so documentElement is still null here.
+  window.addEventListener(
+    "DOMContentLoaded",
+    () => {
+      document.documentElement.setAttribute("data-desktop-glass", "macos");
+      syncWindowControlInset();
+    },
+    { once: true },
+  );
   window.addEventListener("resize", syncWindowControlInset);
 }
 
