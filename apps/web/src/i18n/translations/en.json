@@ -7428,6 +7428,7 @@
   "7dcd14ee08b43979": "Cancelled",
   "5bd0c8ebc7aead57": "Skipped",
   "772b31166e7735a8": "Neutral",
+  "58c3f07a9ca79400": "Queued",
   "946ddffdd47b1c97": "All checks have passed",
   "10dbe042b6721c00": "Some checks were not successful",
   "32e13d3adfc51725": "Some checks haven't completed yet",

@@ -9,9 +9,11 @@ function Probe(props: {
   readonly enabled?: boolean;
   readonly intervalMs?: number | null;
   readonly refreshOnShow?: boolean;
+  readonly coalesceInterval?: boolean;
 }) {
   useLiveRefresh(props.refresh, {
     key: props.viewKey,
+    coalesceInterval: props.coalesceInterval ?? false,
     enabled: props.enabled ?? true,
     ...(props.intervalMs !== undefined ? { intervalMs: props.intervalMs } : {}),
     ...(props.refreshOnShow !== undefined ? { refreshOnShow: props.refreshOnShow } : {}),
@@ -40,6 +42,18 @@ describe("useLiveRefresh", () => {
     await act(() => vi.advanceTimersByTime(1));
     await screen.rerender(probe(true));
     expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces overlapping timers without skipping a tick that comes slightly early", async () => {
+    const refresh = vi.fn();
+    using _timers = fakeTimers({ now: 1_000_000 });
+    await using _screen = await render(
+      <Probe refresh={refresh} viewKey="coalesced" intervalMs={45_000} coalesceInterval />,
+      { router: false },
+    );
+    vi.setSystemTime(Date.now() - 2);
+    await act(() => vi.advanceTimersByTime(45_000));
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 
   it("with intervalMs null, never refreshes on a timer", async () => {

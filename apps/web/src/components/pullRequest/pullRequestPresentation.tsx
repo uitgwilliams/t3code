@@ -265,9 +265,12 @@ function isWorkflowApprovalCheck(check: Pick<PullRequestCheck, "status" | "url">
 }
 
 export function pullRequestCheckStatusLabel(
-  check: Pick<PullRequestCheck, "status" | "url">,
+  check: Pick<PullRequestCheck, "status" | "url" | "queued">,
   resolve: MessageResolver = m,
 ): string {
+  if (check.status === "pending" && check.queued) {
+    return resolve(msg("Queued", { $context: "check status" }));
+  }
   return isWorkflowApprovalCheck(check)
     ? resolve(msg("Awaiting approval"))
     : resolve(CHECK_STATUS_PRESENTATION[check.status].label);
@@ -628,13 +631,20 @@ export function pullRequestChecksCountLabel(
       }),
     );
   }
-  const running = count(["pending"]);
+  const running = checks.filter((check) => check.status === "pending" && !check.queued).length;
   if (running > 0) {
     return resolve(
       msg("{count, plural, one {{count} running} other {{count} running}}", { count: running }),
     );
   }
-  return null;
+  return queuedChecksLabel(checks, resolve);
+}
+
+function queuedChecksLabel(checks: ReadonlyArray<PullRequestCheck>, resolve: MessageResolver) {
+  const count = checks.filter((check) => check.status === "pending" && check.queued).length;
+  return count === 0
+    ? null
+    : resolve(msg("{count, plural, one {{count} queued} other {{count} queued}}", { count }));
 }
 
 export function summarizePullRequestChecks(
@@ -648,7 +658,7 @@ export function summarizePullRequestChecks(
   const failed = checks.filter(
     (check) => check.status === "failure" || check.status === "cancelled",
   ).length;
-  const pending = checks.filter((check) => check.status === "pending").length;
+  const pending = checks.filter((check) => check.status === "pending" && !check.queued).length;
   const passed = checks.filter((check) => check.status === "success").length;
   if (failed > 0)
     return resolve(msg("{failed} of {total} failing", { failed, total: checks.length }));
@@ -678,6 +688,8 @@ export function summarizePullRequestChecks(
   }
   if (pending > 0)
     return resolve(msg("{pending} of {total} running", { pending, total: checks.length }));
+  const queued = queuedChecksLabel(checks, resolve);
+  if (queued !== null) return queued;
   return passed === checks.length
     ? resolve(msg("All checks passed"))
     : resolve(msg("{passed} of {total} passing", { passed, total: checks.length }));

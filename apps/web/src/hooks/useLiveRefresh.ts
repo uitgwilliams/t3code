@@ -128,7 +128,7 @@ export function useLiveRefresh(
           now,
           lastRefreshedAt,
           lastInteractedAt,
-          minIntervalMs: coalesceInterval ? (intervalMs ?? 0) : 0,
+          minIntervalMs: coalesceInterval ? (intervalMs ?? 0) - LIVE_REFRESH_MIN_INTERVAL_MS : 0,
         })
       ) {
         read(now);
