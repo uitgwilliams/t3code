@@ -97,6 +97,23 @@ function runIdFor(input: ProviderRepositoryRef, check: PullRequestChecks["checks
 
 const makeCheckEstimates = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
+  const workflowIdsByRun = yield* Cache.makeWith(
+    (key: string) =>
+      Effect.gen(function* () {
+        const [, host = "", repository = "", runId = ""] = key.split("\0");
+        const response = yield* api.rest({
+          host,
+          path: `repos/${repository}/actions/runs/${runId}`,
+          operation: "readCheckEstimates",
+        });
+        const run = yield* decodeWorkflowRun(response.body);
+        if (String(run.id) !== runId || run.workflow_id === undefined) {
+          return yield* new ChecksUnavailable();
+        }
+        return run.workflow_id;
+      }),
+    { capacity: 256, timeToLive: (exit) => (Exit.isSuccess(exit) ? "24 hours" : 0) },
+  );
   const histories = yield* Cache.makeWith(
     (key: string) =>
       Effect.gen(function* () {
@@ -122,25 +139,20 @@ const makeCheckEstimates = Effect.gen(function* () {
     runs: ReadonlyArray<KnownWorkflowRun> | null,
     fingerprint: string,
   ) {
+    const cacheKeyPrefix = `${fingerprint}\0${input.host}\0${input.repository}\0`;
     const workflowByRun = new Map(runs?.map((run) => [String(run.id), run.workflow_id]));
     if (runs === null) {
       const fetched = yield* Effect.forEach(
         new Set(runIds.filter((id) => id !== undefined)),
         (id) =>
-          api
-            .rest({
-              host: input.host,
-              path: `repos/${input.repository}/actions/runs/${id}`,
-              operation: "readCheckEstimates",
-            })
-            .pipe(
-              Effect.flatMap((response) => decodeWorkflowRun(response.body)),
-              Effect.option,
-            ),
+          Cache.get(workflowIdsByRun, `${cacheKeyPrefix}${id}`).pipe(
+            Effect.option,
+            Effect.map((workflowId) => [id, workflowId] as const),
+          ),
         { concurrency: 3 },
       );
-      for (const run of fetched) {
-        if (Option.isSome(run)) workflowByRun.set(String(run.value.id), run.value.workflow_id);
+      for (const [id, workflowId] of fetched) {
+        if (Option.isSome(workflowId)) workflowByRun.set(id, workflowId.value);
       }
     }
     const workflowIds = runIds.map((id) => workflowByRun.get(id ?? ""));
@@ -149,7 +161,7 @@ const makeCheckEstimates = Effect.gen(function* () {
       yield* Effect.forEach(
         uniqueWorkflowIds,
         (id) =>
-          Cache.get(histories, `${fingerprint}\0${input.host}\0${input.repository}\0${id}`).pipe(
+          Cache.get(histories, `${cacheKeyPrefix}${id}`).pipe(
             Effect.orElseSucceed(() => []),
             Effect.map((jobs) => [id, jobs] as const),
           ),

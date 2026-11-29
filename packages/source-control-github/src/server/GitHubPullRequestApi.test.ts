@@ -3189,12 +3189,13 @@ layer("GitHubPullRequestApi.layer", (it) => {
     ),
   );
 
-  it.effect.each(["pinned", "unpinned", "unavailable"] as const)(
-    "retries failed and retains slow workflow history lookups ($0)",
+  it.effect.each(["pinned", "unpinned", "unavailable", "missing workflow id"] as const)(
+    "caches workflow IDs and retries failed workflow history lookups ($0)",
     (mode) =>
       Effect.gen(function* () {
         const sha = "a".repeat(40);
         let historyReads = 0;
+        let runReads = 0;
         mockedExecute.mockImplementation((call) => {
           if (call.kind !== "rest") return Effect.die("Expected REST");
           if (call.ifNoneMatch) return Effect.succeed(output("", false, false, {}, 304));
@@ -3212,7 +3213,11 @@ layer("GitHubPullRequestApi.layer", (it) => {
             }
             body = { workflow_runs: [{ id: 42, workflow_id: 8 }] };
           } else if (call.path.endsWith("/actions/runs/42")) {
-            body = { id: 42, workflow_id: 8 };
+            runReads++;
+            body =
+              mode === "missing workflow id" && runReads === 1
+                ? { id: 42 }
+                : { id: 42, workflow_id: 8 };
           } else if (call.path.includes("actions/workflows/8/runs?")) {
             if (++historyReads === 1) return Effect.succeed(output("invalid JSON"));
             return Effect.succeed(output(encodeJson({ workflow_runs: [{ id: 41 }] }))).pipe(
@@ -3248,7 +3253,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         ).pipe(
           Effect.provideService(
             GitHubRequestPolicy.PinnedGitHubCredential,
-            mode === "unpinned"
+            mode === "unpinned" || mode === "missing workflow id"
               ? null
               : {
                   host: "github.com",
@@ -3257,6 +3262,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
                 },
           ),
         );
+        if (mode === "missing workflow id") {
+          expect((yield* read).checks[0]?.estimatedDurationMs).toBeUndefined();
+          expect(historyReads).toBe(0);
+        }
         expect((yield* read).checks.map((check) => check.estimatedDurationMs)).toEqual([
           undefined,
           undefined,
@@ -3274,8 +3283,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
         expect(
           restCallsTo("/actions/")
             .map((call) => call.path)
-            .filter((path) => !path.includes("head_sha") && !path.endsWith("/runs/42")),
+            .filter((path) => !path.includes("head_sha")),
         ).toEqual([
+          ...(mode === "pinned" ? [] : ["repos/acme/web/actions/runs/42"]),
+          ...(mode === "missing workflow id" ? ["repos/acme/web/actions/runs/42"] : []),
           "repos/acme/web/actions/workflows/8/runs?status=success&per_page=1",
           "repos/acme/web/actions/workflows/8/runs?status=success&per_page=1",
           "repos/acme/web/actions/runs/41/jobs?filter=latest&per_page=100",
