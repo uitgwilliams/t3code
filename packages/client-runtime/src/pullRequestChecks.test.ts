@@ -24,6 +24,17 @@ describe("pullRequestCheckDisplayName", () => {
     ["Lint ${{ matrix.pkg }} /", "Lint /"],
     ["Build  ${{ matrix.os", "Build  ${{ matrix.os"],
     ["Build ${{ matrix.os }} ${{  matrix.node", "Build ${{  matrix.node"],
+    ["Lint / ${{ matrix.a }} / ${{ matrix.b }}", "Lint"],
+    ["Build ((${{ matrix.os }}))", "Build"],
+    ["Build ([${{ matrix.os }}])", "Build"],
+    ["Build (${{ matrix.os }}, ubuntu)", "Build (ubuntu)"],
+    ["Build (ubuntu, ${{ matrix.os }})", "Build (ubuntu)"],
+    ["Test (${{ matrix.a }} - ${{ matrix.b }})", "Test"],
+    ["${{ matrix.os }} / test", "test"],
+    ["${{ matrix.a }} - ${{ matrix.b }} / test", "test"],
+    ["- ${{ matrix.a }}", "- ${{ matrix.a }}"],
+    ["Deploy-${{ env.name }}", "Deploy"],
+    ["Build (ubuntu ${{ matrix.node }})", "Build (ubuntu)"],
   ])("formats %s as %s", (name, expected) => {
     expect(pullRequestCheckDisplayName(name)).toBe(expected);
   });

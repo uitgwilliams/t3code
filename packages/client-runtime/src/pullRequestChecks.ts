@@ -1,5 +1,11 @@
 import type { PullRequestCheck, PullRequestChecks, PullRequestDetail } from "@t3tools/contracts";
 
+const EMPTIED_GROUP = /\((?:[ ,]|\0p)*\)|\[(?:[ ,]|\0p)*\]/g;
+const SEPARATOR_BEFORE_PLACEHOLDER = / ?(?:[,/|:\u2013-] ?)+(?=\0p)/g;
+const SEPARATOR_AFTER_LEADING_PLACEHOLDER = /(^|[([])((?: ?\0p)+) ?(?:[,/|:\u2013-] ?)+/g;
+// Real check names are short; the cleanup passes are quadratic on pathological input.
+const MAX_CLEANED_NAME_LENGTH = 1_000;
+
 export function pullRequestCheckDisplayName(name: string): string {
   let cursor = 0;
   let marked = "";
@@ -11,19 +17,26 @@ export function pullRequestCheckDisplayName(name: string): string {
     cursor = end + 2;
     start = name.indexOf("${{", cursor);
   }
-  if (cursor === 0) return name;
+  if (cursor === 0 || name.length > MAX_CLEANED_NAME_LENGTH) return name;
 
   marked += name.slice(cursor, start === -1 ? name.length : start).replaceAll("\0", "\0l");
-  // Keep a marker until punctuation cleanup so literal empty groups survive.
-  const cleaned = marked
-    .replace(/\((?:[\s,]|\0p)*\)|\[(?:[\s,]|\0p)*\]/g, (group) =>
-      group.includes("\0p") ? "\0p" : group,
-    )
-    .replace(/\s[/-](?:\s|\0p)*$/, (suffix) =>
-      start === -1 && suffix.includes("\0p") ? "" : suffix,
-    )
-    .replace(/\0[lp]/g, (marker) => (marker === "\0p" ? "" : "\0"))
-    .replace(/\s+/g, " ")
+  // Placeholders stay as markers while their separators and emptied groups are dropped.
+  let cleaned = marked.replace(/\s+/g, " ");
+  for (let previous = ""; previous !== cleaned;) {
+    previous = cleaned;
+    cleaned = cleaned
+      .replace(EMPTIED_GROUP, (group) => (group.includes("\0p") ? "\0p" : group))
+      .replace(SEPARATOR_BEFORE_PLACEHOLDER, "")
+      .replace(SEPARATOR_AFTER_LEADING_PLACEHOLDER, "$1$2");
+  }
+  cleaned = cleaned
+    .replace(/ ?(?:\0p ?)+/g, (run, offset: number, text: string) => {
+      const before = text[offset - 1];
+      const after = text[offset + run.length];
+      const edge = before === undefined || before === "(" || before === "[";
+      return edge || after === undefined || after === ")" || after === "]" ? "" : " ";
+    })
+    .replaceAll("\0l", "\0")
     .trim();
   const displayName =
     start === -1 ? cleaned : [cleaned, name.slice(start)].filter(Boolean).join(" ");
