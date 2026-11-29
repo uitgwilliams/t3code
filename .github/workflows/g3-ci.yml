@@ -24,13 +24,13 @@ permissions:
 # throwaway VM on the shared bair-ci host, so superseded runs would otherwise
 # hold its few slots while every other repo waits. Each dispatch gets its own
 # group, so no run can cancel or replace the nightly one G3 Release waits on.
-# A ready_for_review run waits rather than cancels: the run it would replace
-# is on the same head, and its cancelled checks would block the merge gate.
-# Draft runs skip every job and get their own group, so a late draft push
-# event can never cancel or replace a ready run on the same head.
+# Draft runs skip every job, and ready_for_review runs cover a head another run
+# may already be testing, so both get their own per-run group: they never
+# cancel or replace another run, and no run cancels them. A ready head can
+# occasionally run twice; cancelled checks on it would block the merge gate.
 concurrency:
-  group: g3-ci-${{ github.event.pull_request.number && !github.event.pull_request.draft && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'ready_for_review' }}
+  group: g3-ci-${{ github.event.pull_request.number && !github.event.pull_request.draft && github.event.action != 'ready_for_review' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Skips jobs a pull request cannot affect: a web change does not run the
