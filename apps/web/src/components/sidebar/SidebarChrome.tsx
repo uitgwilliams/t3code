@@ -201,13 +201,15 @@ function SidebarUtilityItem({
   icon,
   label,
   onClick,
+  className,
 }: {
   icon: ReactNode;
   label: string;
   onClick: () => void;
+  className?: string;
 }) {
   return (
-    <SidebarMenuItem className="shrink-0">
+    <SidebarMenuItem className={cn("shrink-0", className)}>
       <SharedTooltipTrigger
         render={
           <SidebarMenuButton aria-label={label} onClick={onClick} size="icon">
@@ -262,26 +264,27 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
           </SidebarMenuButton>
         </SidebarMenuItem>
       ) : (
-        <>
-          <SidebarUtilityItem
-            icon={<SettingsIcon />}
-            label={gt("Settings")}
-            onClick={handleSettingsClick}
-          />
-          <SidebarUsageCounters
-            onClick={() => handleUsageClick(true)}
-            fallback={
-              <SidebarUtilityItem
-                icon={<ChartNoAxesColumnIcon />}
-                label={gt("Usage")}
-                onClick={() => handleUsageClick(false)}
-              />
-            }
-          />
-        </>
+        <SidebarUsageCounters
+          onClick={() => handleUsageClick(true)}
+          fallback={
+            <SidebarUtilityItem
+              className="mr-auto"
+              icon={<ChartNoAxesColumnIcon />}
+              label={gt("Usage")}
+              onClick={() => handleUsageClick(false)}
+            />
+          }
+        />
       )}
       <SidebarThreadUndoNotice />
       <SidebarUpdatePill />
+      {isOnUtilityPage ? null : (
+        <SidebarUtilityItem
+          icon={<SettingsIcon />}
+          label={gt("Settings")}
+          onClick={handleSettingsClick}
+        />
+      )}
     </SidebarMenu>
   );
 });
