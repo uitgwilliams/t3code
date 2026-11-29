@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Real temporary files exercise no-follow opens.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -7,6 +8,7 @@ import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FiberHandle from "effect/FiberHandle";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -14,6 +16,7 @@ import {
   antigravityLogEmail,
   makeAntigravityUsageProbe,
   parseAntigravityUsage,
+  runCommand,
 } from "./antigravityUsageLimits.ts";
 
 const sample = {
@@ -72,6 +75,14 @@ it.each([{ status: "ERROR" }, { num_turns: 1 }, { command: { ...sample.command, 
   (override) =>
     expect(parseAntigravityUsage(JSON.stringify({ ...sample, ...override }))).toBeUndefined(),
 );
+
+it("rejects output with no window it recognizes so the probe reports it as unreadable", () => {
+  const renamed = structuredClone(sample);
+  for (const group of renamed.command.data.groups) {
+    for (const bucket of group.buckets) bucket.window = bucket.window === "5h" ? "short" : "long";
+  }
+  expect(parseAntigravityUsage(JSON.stringify(renamed))).toBeUndefined();
+});
 
 it("takes the last account from an authentication log and normalizes case", () => {
   expect(
@@ -250,4 +261,42 @@ it.effect("reports Windows usage as unavailable without invoking the CLI", () =>
       "Antigravity usage limits are not supported on Windows yet.",
     );
   }),
+);
+
+// The fixture needs POSIX fifos, and the probe itself is not supported on Windows.
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "interrupting a probe does not wait for processes the CLI left running",
+  () =>
+    Effect.gen(function* () {
+      const root = yield* withFixtures;
+      const ready = NodePath.join(root, "ready");
+      NodeChildProcess.execFileSync("mkfifo", [ready]);
+      // Holding ready open read-write keeps the script's write from blocking or being lost,
+      // and lets cleanup unblock a pending read by writing to it.
+      const handle = yield* Effect.acquireRelease(
+        Effect.promise(() => NodeFSP.open(ready, "r+")),
+        (handle) => Effect.promise(() => handle.write("\n").then(() => handle.close())),
+      );
+      // The background sleep holds the CLI's output pipes open after the CLI exits. It is
+      // killed by pid below; its own duration only bounds a run cancelled before that.
+      // No execFile timeout: one would close those pipes and let a close-based wait finish.
+      const script = 'sleep 300 & echo "$!" > "$1"; exec sleep 30';
+      const fiber = yield* Effect.forkChild(
+        runCommand("/bin/sh", ["-c", script, "sh", ready], { encoding: "utf8" }),
+      );
+      const { buffer, bytesRead } = yield* Effect.promise(() =>
+        handle.read(Buffer.alloc(32), 0, 32, null),
+      );
+      const holder = Number(buffer.subarray(0, bytesRead).toString().trim());
+      // Guard against 0 or negatives, which would signal a whole process group.
+      expect(Number.isInteger(holder) && holder > 1).toBe(true);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          try {
+            process.kill(holder, "SIGKILL");
+          } catch {}
+        }),
+      );
+      yield* Fiber.interrupt(fiber);
+    }),
 );

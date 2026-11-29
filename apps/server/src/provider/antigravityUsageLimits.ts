@@ -51,10 +51,11 @@ export function parseAntigravityUsage(stdout: string) {
   const response = Option.getOrUndefined(decode(stdout));
   if (!response) return undefined;
   const windows = new Map<string, ServerProviderUsageLimits["windows"][number]>();
+  let recognized = false;
   for (const group of response.command.data.groups) {
     for (const bucket of group.buckets) {
       const weekly = bucket.window === "weekly";
-      if (bucket.disabled || (!weekly && bucket.window !== "5h")) continue;
+      if (!weekly && bucket.window !== "5h") continue;
       const family =
         bucket.id === `gemini-${bucket.window}`
           ? "Gemini"
@@ -62,6 +63,8 @@ export function parseAntigravityUsage(stdout: string) {
             ? "Claude and GPT"
             : null;
       if (!family) continue;
+      recognized = true;
+      if (bucket.disabled) continue;
       const reset = Date.parse(bucket.reset_time ?? "");
       windows.set(bucket.id, {
         id: bucket.id,
@@ -73,7 +76,7 @@ export function parseAntigravityUsage(stdout: string) {
       });
     }
   }
-  return [...windows.values()];
+  return recognized ? [...windows.values()] : undefined;
 }
 
 export function antigravityLogEmail(text: string): string | undefined {
@@ -126,7 +129,7 @@ async function profileEmail(geminiHome: AntigravityProfile["geminiHome"]) {
 
 class UsageSampleError extends Schema.TaggedError<UsageSampleError>()("UsageSampleError", {}) {}
 
-function runCommand(
+export function runCommand(
   executable: string,
   args: readonly string[],
   options: NodeChildProcess.ExecFileOptionsWithStringEncoding,
@@ -135,11 +138,16 @@ function runCommand(
     const child = NodeChildProcess.execFile(executable, args, options, (error, stdout) => {
       resume(Effect.succeed(error ? undefined : { stdout }));
     });
-    const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    // Wait for exit, not close: processes the CLI started can keep its output pipes open.
+    // A failed spawn emits error instead of exit.
+    const exited = new Promise<void>((resolve) => {
+      child.once("exit", () => resolve());
+      child.once("error", () => resolve());
+    });
     child.stdin?.end();
     return Effect.promise(() => {
       child.kill("SIGKILL");
-      return closed;
+      return exited;
     });
   });
 }
