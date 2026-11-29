@@ -17,6 +17,7 @@ it("keeps saved order and unpins when a provider's weekly quota arrives later", 
     usedPercent: 30,
     remainingPercent: 70,
     pace: null,
+    paceRemainingPercent: null,
     resets: [],
   });
   const counters = sidebarUsageCounters([
