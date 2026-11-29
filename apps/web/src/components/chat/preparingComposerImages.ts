@@ -8,10 +8,12 @@ import {
   composerDraftHasUserContent,
   composerTargetKey,
   type ComposerThreadDraftState,
+  type ComposerImageAttachment,
   type ComposerThreadTarget,
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { composerImageDedupKey } from "./composerAttachmentFiles";
 import { composerDraftContentChanged } from "./composerSend.logic";
 
 export interface PreparingComposerImage {
@@ -21,6 +23,64 @@ export interface PreparingComposerImage {
   readonly file: File;
   /** Looks like an image the draft already has: it holds its slot but shows no tile. */
   readonly hidden: boolean;
+}
+
+type PreparedSendImage = { file: File } | { error: string };
+const submittedImages = new WeakMap<PreparingComposerImage, (result: PreparedSendImage) => void>();
+
+/** Transfers the tiles and their eventual compression results from the draft to one send. */
+export function takePreparingComposerImages(
+  targetKey: string,
+  existing: ReadonlyArray<ComposerImageAttachment>,
+) {
+  const images = getPreparingComposerImages(targetKey);
+  const previews = images.map((image) => ({
+    type: "image" as const,
+    id: image.id,
+    name: image.name,
+    file: image.file,
+    mimeType: image.file.type,
+    sizeBytes: image.file.size,
+    previewUrl: URL.createObjectURL(image.file),
+  }));
+  const ready = Promise.all(
+    images.map(
+      (image) => new Promise<PreparedSendImage>((resolve) => submittedImages.set(image, resolve)),
+    ),
+  ).then((results) => {
+    const seen = new Set(existing.map(composerImageDedupKey));
+    const prepared: ComposerImageAttachment[] = [];
+    let error: string | undefined;
+    for (const [index, result] of results.entries()) {
+      if ("error" in result) {
+        error = result.error;
+        continue;
+      }
+      const { file } = result;
+      const image = {
+        ...previews[index]!,
+        file,
+        name: file.name,
+        mimeType: file.type,
+        sizeBytes: file.size,
+      };
+      const key = composerImageDedupKey(image);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      prepared.push(image);
+    }
+    return { prepared, error };
+  });
+  removePreparingComposerImages(targetKey, new Set(images.map((image) => image.id)));
+  return { previews, ready };
+}
+
+export function preparingImageWasSubmitted(image: PreparingComposerImage) {
+  return submittedImages.has(image);
+}
+
+export function finishSubmittedImage(image: PreparingComposerImage, result: PreparedSendImage) {
+  submittedImages.get(image)?.(result);
 }
 
 const NO_PREPARING_IMAGES: ReadonlyArray<PreparingComposerImage> = [];

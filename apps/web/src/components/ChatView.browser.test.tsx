@@ -71,7 +71,10 @@ function acceptAttachmentUploads(): Disposable {
   const send = vi.spyOn(XMLHttpRequest.prototype, "send").mockImplementation(function (
     this: XMLHttpRequest,
   ) {
-    queueMicrotask(() => this.dispatchEvent(new ProgressEvent("load")));
+    queueMicrotask(() => {
+      this.dispatchEvent(new ProgressEvent("load"));
+      this.dispatchEvent(new ProgressEvent("loadend"));
+    });
   });
   return {
     [Symbol.dispose]: () => {
@@ -507,7 +510,7 @@ it("a failed image-only first send of a new thread keeps the new draft", async (
 });
 
 it.each(["new", "existing"] as const)(
-  "Enter while an image compresses shows a cancellable banner, cancels on edit or Esc, and still sends after leaving a %s thread",
+  "Enter while an image compresses queues the screenshot and preserves the next draft in the %s thread",
   async (kind) => {
     const thread = threadWithHistory(`upload-wait-${kind}`, 1);
     const other = threadWithHistory(`upload-wait-other-${kind}`, 1);
@@ -554,27 +557,14 @@ it.each(["new", "existing"] as const)(
         new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
       );
 
-    // Enter arms the send and shows the banner plus a disabled spinner button.
     await userEvent.keyboard("check image{Enter}");
-    await expect.element(page.getByText("Sending once image is ready")).toBeVisible();
-    const waitingButton = page.getByRole("button", { name: "Sending when ready", exact: true });
-    await expect.element(waitingButton).toBeDisabled();
-    await expect.element(waitingButton).toHaveAttribute("aria-busy", "true");
+    await expect.element(editor).not.toHaveTextContent("check image");
+    await expect.element(page.getByText("check image", { exact: true })).toBeVisible();
+    expect(launch.calls).toHaveLength(0);
+    expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
 
-    // Typing disarms the queued send and keeps the edit.
-    await userEvent.keyboard(" now");
-    await expect.element(page.getByText("Sending once image is ready")).not.toBeInTheDocument();
-    await expect.element(editor).toHaveTextContent("check image now");
-
-    // Enter arms again; Esc cancels cleanly.
-    await userEvent.keyboard("{Enter}");
-    await expect.element(page.getByText("Sending once image is ready")).toBeVisible();
-    await userEvent.keyboard("{Escape}");
-    await expect.element(page.getByText("Sending once image is ready")).not.toBeInTheDocument();
-
-    // Enter arms again; leaving the thread still sends once the image is ready.
-    await userEvent.keyboard("{Enter}");
-    await expect.element(page.getByText("Sending once image is ready")).toBeVisible();
+    await userEvent.keyboard("next draft");
+    await expect.element(editor).toHaveTextContent("next draft");
     await router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
     await expect.element(page.getByText(`Answer 0 for upload-wait-other-${kind}.`)).toBeVisible();
 

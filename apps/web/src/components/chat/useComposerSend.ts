@@ -109,6 +109,7 @@ import {
   multipleModelSendBlock,
   referencedThreadContexts,
 } from "./composerSend.logic";
+import { pendingDraftWork } from "./pendingDraftWork";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
 import { type ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -124,6 +125,8 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
 import {
   countPreparingComposerImages,
   holdComposerSend,
+  getPreparingComposerImages,
+  takePreparingComposerImages,
   watchComposerSendEdits,
 } from "./preparingComposerImages";
 import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
@@ -556,7 +559,17 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return;
     }
-    const heldForImages = directAnnotation ? null : holdComposerSend(composerDraftTarget);
+    const targetKey = composerTargetKey(composerDraftTarget);
+    const takesPreparingImages =
+      !directAnnotation &&
+      !answeringQuestion &&
+      !startsSideChat &&
+      !queuedRunEdit.isEditing &&
+      sendCtx?.multipleModelSelections === null &&
+      sendCtx.shownPendingApprovalIds.length === 0;
+    const preparingImages = takesPreparingImages ? getPreparingComposerImages(targetKey) : [];
+    const heldForImages =
+      directAnnotation || takesPreparingImages ? null : holdComposerSend(composerDraftTarget);
     if (heldForImages) {
       if ((await heldForImages).status === "cancelled") return;
       const draftAfterHold = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
@@ -868,7 +881,7 @@ export function useComposerSend(input: ComposerSendInput) {
       hasSendableContent,
     } = deriveComposerSendState({
       prompt: promptForSend,
-      imageCount: composerImages.length + composerFiles.length,
+      imageCount: composerImages.length + composerFiles.length + preparingImages.length,
       terminalContexts: composerTerminalContexts,
       elementContextCount:
         composerPreviewAnnotations.length +
@@ -878,6 +891,7 @@ export function useComposerSend(input: ComposerSendInput) {
     });
     const feedbackCommand =
       ctxSelectedProvider === "codex" &&
+      preparingImages.length === 0 &&
       composerImages.length === 0 &&
       composerFiles.length === 0 &&
       sendableComposerTerminalContexts.length === 0 &&
@@ -939,6 +953,7 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const composerHoldsOnlyText =
+      preparingImages.length === 0 &&
       composerImages.length === 0 &&
       composerFiles.length === 0 &&
       sendableComposerTerminalContexts.length === 0 &&
@@ -1037,10 +1052,20 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return;
     }
+    const approvalAfterUploads =
+      baseBranchForWorktree &&
+      takesPreparingImages &&
+      preparingImages.length + composerAttachmentsSnapshot.length > 0;
+    const approveWorktreeLayout = () =>
+      ensureWorktreeLayoutApproved({
+        environmentId,
+        projectId: activeProject.id,
+        projectTitle: activeProject.title,
+      });
     // A project may set its worktrees up with its own commands, which run only once a person
     // has approved their text. Asking takes as long as the user does, so the draft is compared
     // across it like any other wait before a send.
-    if (baseBranchForWorktree || multipleModelSelections !== null) {
+    if (!approvalAfterUploads && (baseBranchForWorktree || multipleModelSelections !== null)) {
       const draftBeforeApproval = useComposerDraftStore
         .getState()
         .getComposerDraft(composerDraftTarget);
@@ -1056,11 +1081,7 @@ export function useComposerSend(input: ComposerSendInput) {
               : submissionIntent,
         });
       }
-      const layoutApproval = await ensureWorktreeLayoutApproved({
-        environmentId,
-        projectId: activeProject.id,
-        projectTitle: activeProject.title,
-      }).finally(() => {
+      const layoutApproval = await approveWorktreeLayout().finally(() => {
         sendInFlightRef.current = false;
         if (showsWait && isCurrentRouteThread()) resetLocalDispatch();
       });
@@ -1142,7 +1163,10 @@ export function useComposerSend(input: ComposerSendInput) {
       .getState()
       .getComposerDraft(composerDraftTarget);
     const draftChangedDuringPreparation = () => {
-      if (isCurrentRouteThread() && composerRef.current?.hasPendingAttachments() === true)
+      if (
+        pendingDraftWork.has(targetKey) ||
+        getPreparingComposerImages(targetKey).some((image) => !preparingImages.includes(image))
+      )
         return true;
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       return composerDraftContentChanged(draftBeforePreparation, draft);
@@ -1174,7 +1198,12 @@ export function useComposerSend(input: ComposerSendInput) {
           setDockedDraftHeroThreadKey(activeThreadKey);
         },
         {
-          active: panelAnimationsActive,
+          active:
+            panelAnimationsActive &&
+            !(
+              takesPreparingImages &&
+              preparingImages.length + composerAttachmentsSnapshot.length > 0
+            ),
           durationMs: panelAnimationDurationMs,
         },
       );
@@ -1394,12 +1423,26 @@ export function useComposerSend(input: ComposerSendInput) {
       );
     }
 
-    const turnAttachmentsPromise = prepareTurnAttachments({
-      environmentId,
-      attachments: composerAttachmentsSnapshot,
-      usesAttachmentUploads: turnUsesAttachmentUploads,
-      draftTarget: composerDraftTarget,
-    });
+    const submitted = preparingImages.length
+      ? takePreparingComposerImages(targetKey, sendSnapshot.images)
+      : null;
+    const uploadAttachments = () =>
+      prepareTurnAttachments({
+        environmentId,
+        attachments: composerAttachmentsSnapshot,
+        usesAttachmentUploads: turnUsesAttachmentUploads,
+        draftTarget: composerDraftTarget,
+      });
+    const prepareAttachments = async () => {
+      if (!submitted) return uploadAttachments();
+      const { prepared, error } = await submitted.ready;
+      sendSnapshot.images.push(...prepared);
+      composerAttachmentsSnapshot.push(...prepared);
+      if (error) throw new Error(error);
+      if (turnUsesAttachmentUploads) startDraftAttachmentUploads(composerAttachmentsSnapshot);
+      return uploadAttachments();
+    };
+    const turnAttachmentsPromise = prepareAttachments();
     if (multipleModelSelections !== null) {
       await sendToMultipleModels({
         threadId: threadIdForSend,
@@ -1418,7 +1461,22 @@ export function useComposerSend(input: ComposerSendInput) {
       });
       return;
     }
-    const optimisticAttachments = optimisticMessageAttachments(composerAttachmentsSnapshot);
+    const checkAttachments = async (promise: typeof turnAttachmentsPromise) => {
+      const attachments = await promise;
+      if (approvalAfterUploads) {
+        const approval = await approveWorktreeLayout();
+        if (approval.status === "blocked") throw new Error(approval.message);
+        if (approval.status === "cancelled") throw new Error(m(msg("Message not sent")));
+      }
+      const reason = readLiveAttachmentCapabilities().fileBlockReason;
+      if (reason !== null) throw new Error(reason);
+      return attachments;
+    };
+    const settledAttachments = settlePromise(() => checkAttachments(turnAttachmentsPromise));
+    const optimisticAttachments = optimisticMessageAttachments([
+      ...composerAttachmentsSnapshot,
+      ...(submitted?.previews ?? []),
+    ]);
     if (!shouldQueueBehindActiveRun) {
       anchorNewTurn(
         scopedThreadKey(scopeThreadRef(activeThread.environmentId, threadIdForSend)),
@@ -1475,7 +1533,6 @@ export function useComposerSend(input: ComposerSendInput) {
       composerRef.current?.resetCursorState();
     }
 
-    const title = deriveComposerSendTitle(sendSnapshot);
     const threadCreateModelSelection = createModelSelection(
       ctxSelectedModelSelection.instanceId,
       ctxSelectedModel || activeProjectDefaultModelSelection?.model || DEFAULT_MODEL,
@@ -1499,14 +1556,46 @@ export function useComposerSend(input: ComposerSendInput) {
       }
     }
 
-    const turnAttachmentsResult = await settlePromise(async () => {
-      const turnAttachments = await turnAttachmentsPromise;
-      const liveFileBlockReason = readLiveAttachmentCapabilities().fileBlockReason;
-      if (liveFileBlockReason !== null) {
-        throw new Error(liveFileBlockReason);
+    let turnAttachmentsResult = await settledAttachments;
+    let editingFailedUpload = false;
+    while (turnAttachmentsResult._tag === "Failure") {
+      const failedUpload = composerAttachmentsSnapshot
+        .map(({ id }) => readAttachmentUpload(id))
+        .find((upload) => upload?.status === "failed");
+      // A transfer retry cannot recover an image that failed to compress.
+      if (failure !== null || !failedUpload || (submitted && (await submitted.ready).error)) break;
+      const choice = Promise.withResolvers<"retry" | "edit" | "dismiss">();
+      const alert = toastManager.add({
+        ...stackedThreadToast({
+          type: "error",
+          title: m(msg("Message not sent")),
+          description: [
+            thrownErrorMessage(squashAtomCommandFailure(turnAttachmentsResult), m),
+            failedUpload.reason,
+          ]
+            .filter(Boolean)
+            .join(" "),
+          timeout: 0,
+          actionProps: { children: m(msg("Retry")), onClick: () => choice.resolve("retry") },
+          data: {
+            threadRef: scopeThreadRef(environmentId, threadIdForSend),
+            secondaryActionProps: {
+              children: m(msg("Edit")),
+              onClick: () => choice.resolve("edit"),
+            },
+          },
+        }),
+        onClose: () => choice.resolve("dismiss"),
+      });
+      const action = await choice.promise;
+      toastManager.close(alert);
+      if (action !== "retry") {
+        editingFailedUpload = action === "edit";
+        break;
       }
-      return turnAttachments;
-    });
+      startDraftAttachmentUploads(composerAttachmentsSnapshot);
+      turnAttachmentsResult = await settlePromise(() => checkAttachments(uploadAttachments()));
+    }
     if (failure === null && turnAttachmentsResult._tag === "Failure") {
       failure = turnAttachmentsResult;
     }
@@ -1536,6 +1625,7 @@ export function useComposerSend(input: ComposerSendInput) {
     let backgroundDraftOpened = false;
     let turnStartSucceeded = false;
     if (failure === null && turnAttachmentsResult._tag === "Success") {
+      const title = deriveComposerSendTitle(sendSnapshot);
       const bootstrap =
         isLocalDraftThread || baseBranchForWorktree
           ? {
@@ -1698,6 +1788,7 @@ export function useComposerSend(input: ComposerSendInput) {
       // A restored draft clones its images, so the sent copies are no longer used.
       optimisticBlobPreviews.release(optimisticMessage);
       if (
+        !editingFailedUpload &&
         composerDraftHasUserContent(
           useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
         )
@@ -1737,18 +1828,16 @@ export function useComposerSend(input: ComposerSendInput) {
           }),
         );
       } else {
-        const retryComposerImages = restoreComposerDraft(composerDraftTarget, sendSnapshot);
-        if (currentRouteThreadKeyRef.current === routeThreadKey) {
-          promptRef.current = sendSnapshot.draftText;
-          composerImagesRef.current = retryComposerImages;
-          composerFilesRef.current = composerFilesSnapshot;
-          composerTerminalContextsRef.current = composerTerminalContextsSnapshot;
+        restoreComposerDraft(composerDraftTarget, sendSnapshot);
+        const restored = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+        if (restored && isCurrentRouteThread()) {
+          promptRef.current = restored.prompt;
+          composerImagesRef.current = restored.images;
+          composerFilesRef.current = restored.files;
+          composerTerminalContextsRef.current = restored.terminalContexts;
           composerRef.current?.resetCursorState({
-            cursor: collapseExpandedComposerCursor(
-              sendSnapshot.draftText,
-              sendSnapshot.draftText.length,
-            ),
-            prompt: sendSnapshot.draftText,
+            cursor: collapseExpandedComposerCursor(restored.prompt, restored.prompt.length),
+            prompt: restored.prompt,
             detectTrigger: true,
           });
         }

@@ -41,7 +41,7 @@ import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentU
 import { m } from "../i18n/messages";
 
 const MAX_UPLOADS_PER_ENVIRONMENT = 3;
-const UPLOAD_TIMEOUT_MS = 5 * 60_000;
+const UPLOAD_STALL_MS = 60_000;
 
 interface AttachmentUploadStore {
   readonly uploadsByImageId: Readonly<Record<string, AttachmentUploadState>>;
@@ -152,9 +152,24 @@ function uploadBytes(input: {
   const xhr = new XMLHttpRequest();
   return new Promise<void>((resolve, reject) => {
     xhr.open("POST", input.url, true);
-    xhr.timeout = UPLOAD_TIMEOUT_MS;
+    let bytesSent = 0;
+    const abort = () => xhr.abort();
+    const onStall = () => {
+      reject(new Error(m(msg("Upload timed out"))));
+      abort();
+    };
+    let timer = setTimeout(onStall, UPLOAD_STALL_MS);
+    const cleanup = () => {
+      clearTimeout(timer);
+      input.signal.removeEventListener("abort", abort);
+    };
     xhr.setRequestHeader("Content-Type", input.mimeType);
     xhr.upload.addEventListener("progress", (event) => {
+      if (event.loaded > bytesSent) {
+        bytesSent = event.loaded;
+        clearTimeout(timer);
+        timer = setTimeout(onStall, UPLOAD_STALL_MS);
+      }
       if (event.lengthComputable && event.total > 0) {
         input.onProgress(event.loaded / event.total);
       }
@@ -169,8 +184,14 @@ function uploadBytes(input: {
     xhr.addEventListener("error", () => reject(new Error(m(msg("Upload failed")))));
     xhr.addEventListener("timeout", () => reject(new Error(m(msg("Upload timed out")))));
     xhr.addEventListener("abort", () => reject(new Error(m(msg("Upload cancelled")))));
-    input.signal.addEventListener("abort", () => xhr.abort(), { once: true });
-    xhr.send(input.file);
+    xhr.addEventListener("loadend", cleanup);
+    input.signal.addEventListener("abort", abort, { once: true });
+    try {
+      xhr.send(input.file);
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
   });
 }
 
