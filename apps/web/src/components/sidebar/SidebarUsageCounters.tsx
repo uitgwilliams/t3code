@@ -147,7 +147,7 @@ export function SidebarUsageCounters({
         }}
       >
         <SortableContext items={visiblePins} strategy={horizontalListSortingStrategy}>
-          <div className="flex w-max min-w-full items-center justify-evenly gap-1">
+          <div className="flex w-max min-w-full items-center gap-0.5">
             {visiblePins.map((id) => {
               const counter = byId.get(id);
               return counter ? (
