@@ -8,6 +8,13 @@ import * as ProcessRunner from "../processRunner.ts";
 // Git Bash, which runs Claude Code's Bash tool on Windows, prints `C:\x` as `/c/x`.
 const GIT_BASH_DRIVE_PATTERN = /^\/([a-zA-Z])(?:\/|$)/;
 
+let warned = false;
+const warnOnce = (message: string, detail?: object) => {
+  if (warned) return Effect.logDebug(message, detail);
+  warned = true;
+  return Effect.logWarning(message, detail);
+};
+
 // Maps a drive path written for the other side of a Windows host to this host's form.
 // WSL mounts Windows drives under a configurable automount root, so only wslpath knows where.
 // No WSL env check: servers started by systemd lack WSL_DISTRO_NAME, and off WSL the spawn just fails.
@@ -29,6 +36,8 @@ export const toHostDrivePath = Effect.fnUntraced(function* (requestedPath: strin
       command: "wslpath",
       args: ["-u", requestedPath],
       env: yield* HostProcess.Environment,
+      maxOutputBytes: 8 * 1024,
+      outputMode: "truncate",
       timeout: "5 seconds",
     })
     .pipe(Effect.result);
@@ -38,20 +47,26 @@ export const toHostDrivePath = Effect.fnUntraced(function* (requestedPath: strin
       error._tag === "ProcessSpawnError" && PlatformError.isPlatformError(error.cause)
         ? error.cause.reason._tag
         : undefined;
-    const log = reason === "NotFound" ? Effect.logDebug : Effect.logWarning;
+    const log = reason === "NotFound" ? Effect.logDebug : warnOnce;
     yield* log("wslpath failed", { error: error.message, reason });
     return requestedPath;
   }
-  const { stdout, stderr, code } = result.success;
+  const { stdout, stderr, stdoutTruncated, stderrTruncated, code } = result.success;
   const linuxPath = stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
-  if (code === 0 && linuxPath.startsWith("/")) return linuxPath;
+  if (code === 0 && !stdoutTruncated && linuxPath.startsWith("/")) return linuxPath;
   if (code !== 0) {
-    yield* Effect.logWarning("wslpath exited unsuccessfully", {
+    yield* warnOnce("wslpath exited unsuccessfully", {
       exitCode: code,
-      detail: stderr.replaceAll(requestedPath, "<path>").trim().slice(0, 512),
+      detail: stderrTruncated
+        ? "(stderr truncated)"
+        : stderr
+            .replaceAll("\\", "/")
+            .replaceAll(requestedPath.replaceAll("\\", "/"), "<path>")
+            .trim()
+            .slice(0, 512),
     });
   } else {
-    yield* Effect.logWarning("wslpath did not return an absolute path");
+    yield* warnOnce("wslpath did not return a complete absolute path");
   }
   return requestedPath;
 });

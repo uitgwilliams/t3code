@@ -613,13 +613,13 @@ describe("AssetAccess", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "resolves a Windows drive media path under WSL to where wslpath mounts it",
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "resolves a Windows drive media path when wslpath takes over one second",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const { mountRoot, underWsl } = yield* makeFakeWslHost;
+        const { mountRoot, underWsl } = yield* makeFakeWslHost({ slow: true });
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-media-wsl-root-" });
         const filePath = path.join(mountRoot, "c", "Users", "me", "Pictures", "shot.png");
         yield* fs.makeDirectory(path.dirname(filePath), { recursive: true });

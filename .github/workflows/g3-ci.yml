@@ -347,7 +347,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        include:
+          - shard: 1
+            browser-workers: 1
+          # Sidebar tests on this shard share browser state at lower concurrency.
+          - shard: 2
+            browser-workers: 3
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -394,10 +399,17 @@ jobs:
           fi
 
       - name: Test
+        working-directory: apps/web
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          BROWSER_WORKERS: ${{ matrix.browser-workers }}
         run: |
           set -o pipefail
-          # Shard 1 exhausted the 10 GiB guest at Vitest's default concurrency.
-          vp run --filter @t3tools/web test ${{ matrix.shard == 1 && '--maxWorkers 2' || '' }} --shard ${{ matrix.shard }}/${{ strategy.job-total }} 2>&1 | python3 -u .github/scripts/runner-safe-output.py
+          # Release the unit module graph before Chromium starts. Concurrent browser
+          # workers also raise the Vitest coordinator's RSS in a cold 10 GiB guest.
+          output="$GITHUB_WORKSPACE/.github/scripts/runner-safe-output.py"
+          vp test run --passWithNoTests --project unit --shard "$SHARD" 2>&1 | python3 -u "$output"
+          vp test run --passWithNoTests --project browser --maxWorkers "$BROWSER_WORKERS" --shard "$SHARD" 2>&1 | python3 -u "$output"
 
   # apps/server sets `fileParallelism: false`, so its test files run strictly
   # one at a time. Sharding spreads them over separate runners instead of

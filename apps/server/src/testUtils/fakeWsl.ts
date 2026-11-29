@@ -4,7 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 // `wslpath` honours the distro's configurable automount root, so the fake maps drives under a temp dir.
-export const makeFakeWslHost = Effect.gen(function* () {
+export const makeFakeWslHost = Effect.fnUntraced(function* (options?: { slow?: boolean }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const mountRoot = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-wsl-mnt-" });
@@ -15,6 +15,7 @@ export const makeFakeWslHost = Effect.gen(function* () {
       wslpath,
       [
         "#!/bin/sh",
+        ...(options?.slow ? ["sleep 1.5"] : []),
         '[ "$1" = "-u" ] || exit 1',
         "p=$(printf '%s' \"$2\" | tr '\\\\' '/')",
         "drive=$(printf '%s' \"$p\" | cut -c1 | tr 'A-Z' 'a-z')",
