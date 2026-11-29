@@ -104,6 +104,15 @@ describe("versionSkew", () => {
     expect(resolveVersionMismatch("0.0.35-nightly.20260818.1124")).toBeNull();
   });
 
+  it("accepts a G3 nightly on the same build day as the upstream client", () => {
+    branding.APP_VERSION = "0.1.14-nightly.20261129.5438";
+
+    expect(resolveVersionMismatch("0.1.14-nightly.20261129.3")).toMatchObject({
+      clientVersion: branding.APP_VERSION,
+    });
+    expect(resolveVersionMismatch("0.1.14-nightly.20261129.1000004")).toBeNull();
+  });
+
   it("still warns when a nightly client outruns the server by a release", () => {
     branding.APP_VERSION = "0.0.35-nightly.20260818.1124";
 
