@@ -263,22 +263,24 @@ it.effect("reports Windows usage as unavailable without invoking the CLI", () =>
   }),
 );
 
-it.effect("interrupting a probe does not wait for processes the CLI left running", () =>
-  Effect.gen(function* () {
-    const root = yield* withFixtures;
-    const [ready, release] = [NodePath.join(root, "ready"), NodePath.join(root, "release")];
-    NodeChildProcess.execFileSync("mkfifo", [ready, release]);
-    // The background reader holds the CLI's output pipes open until the test releases it.
-    const script = 'read _ < "$2" & echo > "$1"; exec sleep 30';
-    const fiber = yield* Effect.forkChild(
-      runCommand("/bin/sh", ["-c", script, "sh", ready, release], {
-        encoding: "utf8",
-        timeout: 60_000,
-        killSignal: "SIGKILL",
-      }),
-    );
-    yield* Effect.promise(() => NodeFSP.readFile(ready));
-    yield* Fiber.interrupt(fiber);
-    yield* Effect.promise(() => NodeFSP.writeFile(release, "\n"));
-  }),
+// The fixture needs POSIX fifos, and the probe itself is not supported on Windows.
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "interrupting a probe does not wait for processes the CLI left running",
+  () =>
+    Effect.gen(function* () {
+      const root = yield* withFixtures;
+      const [ready, release] = [NodePath.join(root, "ready"), NodePath.join(root, "release")];
+      NodeChildProcess.execFileSync("mkfifo", [ready, release]);
+      // The background reader holds the CLI's output pipes open until the test releases it.
+      // No execFile timeout: one would close those pipes and let a close-based wait finish.
+      const script = 'read _ < "$2" & echo > "$1"; exec sleep 30';
+      const fiber = yield* Effect.forkChild(
+        runCommand("/bin/sh", ["-c", script, "sh", ready, release], { encoding: "utf8" }),
+      );
+      yield* Effect.promise(() => NodeFSP.readFile(ready));
+      yield* Fiber.interrupt(fiber).pipe(
+        // r+ never blocks on a fifo, so releasing works even if the reader is already gone.
+        Effect.ensuring(Effect.promise(() => NodeFSP.writeFile(release, "\n", { flag: "r+" }))),
+      );
+    }),
 );
