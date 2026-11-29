@@ -98,7 +98,7 @@ const writeTextFile = Effect.fn("writeTextFile")(function* (
 });
 
 const makeWslHost = Effect.gen(function* () {
-  const { mountRoot, underWsl } = yield* makeFakeWslHost;
+  const { mountRoot, underWsl } = yield* makeFakeWslHost();
   const service = yield* underWsl(
     WorkspaceFileSystem.make.pipe(Effect.provide(layerKnownWorkspacesTest)),
   );

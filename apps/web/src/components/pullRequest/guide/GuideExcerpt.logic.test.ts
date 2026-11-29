@@ -6,6 +6,7 @@ import { expect, it } from "vite-plus/test";
 
 import { createGitDiffFileContentsLoader } from "~/lib/diffFileContents";
 import { getRenderablePatch } from "~/lib/diffRendering";
+import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
 import { excerptLoader } from "./GuideExcerpt.logic";
 
 function parse(patch: string): FileDiffMetadata {
@@ -66,7 +67,10 @@ it("expands an excerpt whose file has another hunk that changes its length", asy
   const hydrated = hydratePartialDiff("clone", excerptDiff, files);
 
   await expect(
-    new DiffHunksRenderer({ expandUnchanged: true }).asyncRender(hydrated),
+    new DiffHunksRenderer({
+      expandUnchanged: true,
+      preferredHighlighter: PREFERRED_HIGHLIGHTER,
+    }).asyncRender(hydrated),
   ).resolves.toBeDefined();
 });
 

@@ -1,11 +1,19 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsDrivePath } from "@t3tools/shared/path";
 import * as Effect from "effect/Effect";
-import * as ChildProcess from "effect/process/ChildProcess";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as PlatformError from "effect/PlatformError";
+
+import * as ProcessRunner from "../processRunner.ts";
 
 // Git Bash, which runs Claude Code's Bash tool on Windows, prints `C:\x` as `/c/x`.
 const GIT_BASH_DRIVE_PATTERN = /^\/([a-zA-Z])(?:\/|$)/;
+
+let warned = false;
+const warnOnce = (message: string, detail?: object) => {
+  if (warned) return Effect.logDebug(message, detail);
+  warned = true;
+  return Effect.logWarning(message, detail);
+};
 
 // Maps a drive path written for the other side of a Windows host to this host's form.
 // WSL mounts Windows drives under a configurable automount root, so only wslpath knows where.
@@ -22,19 +30,43 @@ export const toHostDrivePath = Effect.fnUntraced(function* (requestedPath: strin
   // spawn throws on a NUL byte instead of failing.
   if (!isWindowsDrivePath(requestedPath) || requestedPath.includes("\0")) return requestedPath;
   if (platform !== "linux") return requestedPath;
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const output = yield* spawner
-    .string(
-      ChildProcess.make("wslpath", ["-u", requestedPath], {
-        env: yield* HostProcess.Environment,
-        stdin: "ignore",
-        stderr: "ignore",
-      }),
-    )
-    .pipe(
-      Effect.timeout("1 second"),
-      Effect.orElseSucceed(() => ""),
-    );
-  const linuxPath = output.endsWith("\n") ? output.slice(0, -1) : output;
-  return linuxPath.startsWith("/") ? linuxPath : requestedPath;
+  const runner = yield* ProcessRunner.make();
+  const result = yield* runner
+    .run({
+      command: "wslpath",
+      args: ["-u", requestedPath],
+      env: yield* HostProcess.Environment,
+      maxOutputBytes: 8 * 1024,
+      outputMode: "truncate",
+      timeout: "5 seconds",
+    })
+    .pipe(Effect.result);
+  if (result._tag === "Failure") {
+    const error = result.failure;
+    const reason =
+      error._tag === "ProcessSpawnError" && PlatformError.isPlatformError(error.cause)
+        ? error.cause.reason._tag
+        : undefined;
+    const log = reason === "NotFound" ? Effect.logDebug : warnOnce;
+    yield* log("wslpath failed", { error: error.message, reason });
+    return requestedPath;
+  }
+  const { stdout, stderr, stdoutTruncated, stderrTruncated, code } = result.success;
+  const linuxPath = stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+  if (code === 0 && !stdoutTruncated && linuxPath.startsWith("/")) return linuxPath;
+  if (code !== 0) {
+    yield* warnOnce("wslpath exited unsuccessfully", {
+      exitCode: code,
+      detail: stderrTruncated
+        ? "(stderr truncated)"
+        : stderr
+            .replaceAll("\\", "/")
+            .replaceAll(requestedPath.replaceAll("\\", "/"), "<path>")
+            .trim()
+            .slice(0, 512),
+    });
+  } else {
+    yield* warnOnce("wslpath did not return a complete absolute path");
+  }
+  return requestedPath;
 });
