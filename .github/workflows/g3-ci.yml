@@ -22,8 +22,7 @@ concurrency:
 
 jobs:
   # Skips jobs a pull request cannot affect: a web change does not run the
-  # server shards, a server change does not run the mobile tests, and the macOS
-  # lint (~6.7x a Linux minute) runs only for native mobile sources.
+  # server shards, and a server change does not run the mobile tests.
   # .github/scripts/ci-changes.cjs maps changed files to workspace packages and
   # their dependents. Dispatched runs on main run every Linux job. Detection fails
   # open: if the diff cannot be resolved, everything runs.
