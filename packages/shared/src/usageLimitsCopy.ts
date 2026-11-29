@@ -74,7 +74,7 @@ const ANTIGRAVITY_WINDOW_LABELS = {
 
 const ANTIGRAVITY_NOTICE_COPY = [
   msg("Could not verify the Antigravity instance account."),
-  msg("Antigravity usage was sampled with a different CLI executable."),
+  msg("Antigravity usage limits are not supported on Windows yet."),
   msg("Could not read usage from the Antigravity CLI."),
   msg("Could not verify the Antigravity CLI account."),
   msg("Antigravity CLI is signed into a different account."),

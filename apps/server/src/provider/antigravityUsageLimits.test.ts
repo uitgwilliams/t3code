@@ -4,7 +4,10 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FiberHandle from "effect/FiberHandle";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
@@ -49,21 +52,15 @@ const sample = {
   },
 };
 
-it("maps both model families, preserves disabled values and omits epoch resets", () => {
-  const [weekly, short, thirdPartyWeekly, thirdPartyShort] = parseAntigravityUsage(
-    JSON.stringify(sample),
-  );
+it("maps both model families, omits disabled buckets and omits epoch resets", () => {
+  const windows = parseAntigravityUsage(JSON.stringify(sample))!;
+  expect(windows.map((window) => window.id)).toEqual(["gemini-weekly", "3p-weekly", "3p-5h"]);
+  const [weekly, thirdPartyWeekly, thirdPartyShort] = windows;
   expect(weekly).toMatchObject({
     id: "gemini-weekly",
     usedPercent: 100,
     windowDurationMins: 10080,
     resetsAt: "2026-12-03T12:48:47Z",
-  });
-  expect(short).toMatchObject({
-    id: "gemini-5h",
-    usedPercent: 0,
-    disabled: true,
-    windowDurationMins: 300,
   });
   expect(thirdPartyWeekly).toMatchObject({ id: "3p-weekly", usedPercent: 0 });
   expect(thirdPartyWeekly).not.toHaveProperty("resetsAt");
@@ -73,7 +70,7 @@ it("maps both model families, preserves disabled values and omits epoch resets",
 it.each([{ status: "ERROR" }, { num_turns: 1 }, { command: { ...sample.command, name: "help" } }])(
   "rejects output that is not a successful zero-turn usage command (%j)",
   (override) =>
-    expect(parseAntigravityUsage(JSON.stringify({ ...sample, ...override }))).toEqual([]),
+    expect(parseAntigravityUsage(JSON.stringify({ ...sample, ...override }))).toBeUndefined(),
 );
 
 it("takes the last account from an authentication log and normalizes case", () => {
@@ -118,16 +115,21 @@ it.effect("shares one invocation across profiles and publishes only matching acc
     const probe = yield* makeAntigravityUsageProbe(
       root,
       { PATH: "/test/bin", GEMINI_HOME: match, GOOGLE_API_KEY: "test" },
-      async (exe, args, options) => {
-        expect(exe).toBe("/test/bin/agy");
-        expect(args.slice(2)).toEqual(["-p", "/usage", "--output-format", "json"]);
-        expect(options).toMatchObject({ timeout: 20_000, killSignal: "SIGKILL" });
-        expect(options.env).toEqual({ HOME: root, PATH: "/test/bin" });
-        const log = args[1]!;
-        calls.push(log);
-        await NodeFSP.writeFile(log, "applyAuthResult: email=one@example.test");
-        return { stdout: JSON.stringify(sample) };
-      },
+      (exe, args, options) =>
+        Effect.promise(async () => {
+          expect(exe).toBe("/test/bin/agy");
+          expect(args.slice(2)).toEqual(["-p", "/usage", "--output-format", "json"]);
+          expect(options).toMatchObject({ timeout: 20_000, killSignal: "SIGKILL" });
+          expect(options.env).toEqual({
+            HOME: root,
+            PATH: "/test/bin",
+            AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+          });
+          const log = args[1]!;
+          calls.push(log);
+          await NodeFSP.writeFile(log, "applyAuthResult: email=one@example.test");
+          return { stdout: JSON.stringify(sample) };
+        }),
     );
     const [matched, rejected, unverified] = yield* Effect.forEach(
       [match, mismatch, unknown],
@@ -158,19 +160,94 @@ it.effect("shares one invocation across profiles and publishes only matching acc
   }),
 );
 
-it.effect("fails closed for timeouts, command failures and an unsigned CLI log", () =>
+it.effect("fails closed when a command fails or lacks an account", () =>
   Effect.gen(function* () {
     const root = yield* withFixtures;
     const home = yield* Effect.promise(() => profile(root, "profile", "one@example.test"));
-    for (const failure of ["ETIMEDOUT", "ENOENT", "unsigned"]) {
-      const probe = yield* makeAntigravityUsageProbe(root, {}, async () => {
-        if (failure === "unsigned") return { stdout: JSON.stringify(sample) };
-        throw Object.assign(new Error("One@Example.test"), { code: failure });
-      });
+    for (const failure of ["failed", "unsigned"]) {
+      const probe = yield* makeAntigravityUsageProbe(root, {}, () =>
+        failure === "unsigned"
+          ? Effect.succeed({ stdout: JSON.stringify(sample) })
+          : Effect.undefined,
+      );
       const reading = yield* probe("agy", home);
       expect(reading.windows).toEqual([]);
       expect(reading.unavailable?.reason).toBe("probeFailed");
       expect(JSON.stringify(reading)).not.toContain("@Example.test");
     }
+  }),
+);
+
+it.effect("uses the head of a long ACP log when the tail has no account", () =>
+  Effect.gen(function* () {
+    const root = yield* withFixtures;
+    const home = yield* Effect.promise(() => profile(root, "profile", "one@example.test"));
+    const log = NodePath.join(home, "antigravity-acp", "log", "acp-server-20261129_120001-2.log");
+    yield* Effect.promise(() => NodeFSP.appendFile(log, "\n" + "x".repeat(4 * 1024 * 1024)));
+    const probe = yield* makeAntigravityUsageProbe(root, {}, (_exe, args) =>
+      Effect.promise(async () => {
+        await NodeFSP.writeFile(args[1]!, "applyAuthResult: email=one@example.test");
+        return { stdout: JSON.stringify(sample) };
+      }),
+    );
+    expect((yield* probe("agy", home)).windows).toEqual(
+      parseAntigravityUsage(JSON.stringify(sample)),
+    );
+    yield* Effect.promise(() =>
+      NodeFSP.appendFile(log, "\napplyAuthResult: email=two@example.test"),
+    );
+    expect((yield* probe("agy", home)).unavailable?.message).toBe(
+      "Antigravity CLI is signed into a different account.",
+    );
+  }),
+);
+
+it.effect("caches samples separately for different executable paths", () =>
+  Effect.gen(function* () {
+    const root = yield* withFixtures;
+    const home = yield* Effect.promise(() => profile(root, "profile", "one@example.test"));
+    const calls: string[] = [];
+    const probe = yield* makeAntigravityUsageProbe(root, {}, (executable, args) =>
+      Effect.promise(async () => {
+        calls.push(executable);
+        await NodeFSP.writeFile(args[1]!, "applyAuthResult: email=one@example.test");
+        return { stdout: JSON.stringify(sample) };
+      }),
+    );
+    for (const executable of ["/first/agy", "/second/agy", "/first/agy", "/second/agy"]) {
+      expect((yield* probe(executable, home)).unavailable).toBeUndefined();
+    }
+    expect(calls).toEqual(["/first/agy", "/second/agy"]);
+  }),
+);
+
+it.effect("clears a running probe and removes its temporary directory", () =>
+  Effect.gen(function* () {
+    const root = yield* withFixtures;
+    const home = yield* Effect.promise(() => profile(root, "profile", "one@example.test"));
+    const running = yield* Deferred.make<string>();
+    const probe = yield* makeAntigravityUsageProbe(root, {}, (_exe, args) =>
+      Deferred.succeed(running, args[1]!).pipe(Effect.andThen(Effect.never)),
+    );
+    const handle = yield* FiberHandle.make();
+    yield* FiberHandle.run(handle, probe("agy", home));
+    const log = yield* Deferred.await(running);
+    yield* FiberHandle.clear(handle);
+    yield* Effect.promise(async () => {
+      await expect(NodeFSP.stat(log)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+  }),
+);
+
+it.effect("reports Windows usage as unavailable without invoking the CLI", () =>
+  Effect.gen(function* () {
+    const probe = yield* makeAntigravityUsageProbe("/unused", {}, () =>
+      Effect.die("Unexpected command on Windows"),
+    ).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+    const limits = yield* probe("agy", "/unused");
+    expect(limits.windows).toEqual([]);
+    expect(limits.unavailable?.message).toBe(
+      "Antigravity usage limits are not supported on Windows yet.",
+    );
   }),
 );

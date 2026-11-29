@@ -1333,7 +1333,7 @@
   "38ff63cc1eb6bb1c": "Claude と GPT（5時間）",
   "8bcce6049fded4d4": "Claude と GPT（週次）",
   "02b21d07eb925606": "Antigravity インスタンスのアカウントを確認できませんでした。",
-  "120c700934498e7a": "Antigravity の使用量は別の CLI 実行ファイルで取得されました。",
+  "322c88b6c3f72394": "Windows では Antigravity の使用量上限はまだサポートされていません。",
   "9eb8ebc8969a5c21": "Antigravity CLI から使用量を取得できませんでした。",
   "41d3e56263367d5a": "Antigravity CLI のアカウントを確認できませんでした。",
   "2d5a19619782e3da": "Antigravity CLI は別のアカウントにログインしています。",

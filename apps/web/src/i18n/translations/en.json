@@ -1333,7 +1333,7 @@
   "38ff63cc1eb6bb1c": "Claude and GPT 5h",
   "8bcce6049fded4d4": "Claude and GPT weekly",
   "02b21d07eb925606": "Could not verify the Antigravity instance account.",
-  "120c700934498e7a": "Antigravity usage was sampled with a different CLI executable.",
+  "322c88b6c3f72394": "Antigravity usage limits are not supported on Windows yet.",
   "9eb8ebc8969a5c21": "Could not read usage from the Antigravity CLI.",
   "41d3e56263367d5a": "Could not verify the Antigravity CLI account.",
   "2d5a19619782e3da": "Antigravity CLI is signed into a different account.",

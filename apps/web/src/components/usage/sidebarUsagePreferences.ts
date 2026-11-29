@@ -27,15 +27,11 @@ export function useSidebarUsagePreferences() {
 export function sidebarUsageCounters(pools: readonly LimitPool[]) {
   return pools.flatMap((pool) =>
     displayLimitWindows(pool)
-      .filter((window) => {
-        if (pool.driver !== "antigravity") return true;
-        if (!window.id.startsWith("gemini-")) return false;
-        return !(
-          window.kind === "session" &&
-          window.members.some(({ window }) => window.disabled) &&
-          pool.windows.some((weekly) => weekly.id === "gemini-weekly" && weekly.usedPercent >= 100)
-        );
-      })
+      .filter(
+        (window) =>
+          !window.members.some(({ window }) => window.disabled) &&
+          (pool.driver !== "antigravity" || window.id.startsWith("gemini-")),
+      )
       .map((window) => ({
         id: JSON.stringify([pool.driver, window.kind, window.id]),
         driver: pool.driver,

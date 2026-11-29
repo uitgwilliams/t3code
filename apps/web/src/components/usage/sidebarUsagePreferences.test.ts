@@ -33,7 +33,7 @@ it("keeps saved order and unpins when a provider's weekly quota arrives later", 
       accounts: [],
       windows: [
         window("3p-weekly", "weekly"),
-        { ...window("gemini-weekly", "weekly"), usedPercent: 100 },
+        window("gemini-weekly", "weekly"),
         {
           ...geminiShort,
           members: [

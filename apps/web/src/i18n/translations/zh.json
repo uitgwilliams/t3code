@@ -1333,7 +1333,7 @@
   "38ff63cc1eb6bb1c": "Claude 和 GPT（5 小时）",
   "8bcce6049fded4d4": "Claude 和 GPT（每周）",
   "02b21d07eb925606": "无法验证 Antigravity 实例的账号。",
-  "120c700934498e7a": "Antigravity 用量由另一个 CLI 可执行文件采集。",
+  "322c88b6c3f72394": "Windows 尚不支持 Antigravity 用量限制。",
   "9eb8ebc8969a5c21": "无法从 Antigravity CLI 读取用量。",
   "41d3e56263367d5a": "无法验证 Antigravity CLI 的账号。",
   "2d5a19619782e3da": "Antigravity CLI 已登录另一个账号。",

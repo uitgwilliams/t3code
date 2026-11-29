@@ -328,21 +328,30 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       usageRead,
       options.probeUsage.pipe(
         Effect.flatMap((probed) =>
-          SubscriptionRef.modifySome(metadata, (state) => [
-            undefined,
-            state.authRevision === before.authRevision
-              ? Option.some({ ...state, draft: { ...state.draft, usageLimits: probed } })
-              : Option.none(),
-          ]),
+          SubscriptionRef.modifySome(metadata, (state) => {
+            const previous = state.draft.usageLimits;
+            if (
+              state.authRevision !== before.authRevision ||
+              (previous && Equal.equals(previous, { ...probed, checkedAt: previous.checkedAt }))
+            ) {
+              return [false, Option.none()];
+            }
+            return [
+              true,
+              Option.some({ ...state, draft: { ...state.draft, usageLimits: probed } }),
+            ];
+          }),
         ),
         // Enrichment cannot change published limits; a health check publishes them.
-        Effect.andThen(
-          Deferred.await(republish).pipe(
-            Effect.flatten,
-            Effect.provideService(PublishingUsage, true),
-            Effect.ignoreCause({ log: true }),
-            Effect.forkIn(scope),
-          ),
+        Effect.flatMap((changed) =>
+          changed
+            ? Deferred.await(republish).pipe(
+                Effect.flatten,
+                Effect.provideService(PublishingUsage, true),
+                Effect.ignoreCause({ log: true }),
+                Effect.forkIn(scope),
+              )
+            : Effect.void,
         ),
       ),
       // Store the fiber before it runs, so a sign-out during the read can interrupt it.

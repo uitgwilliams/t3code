@@ -399,6 +399,35 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
     }),
   );
 
+  it.effect("keeps identical unavailable readings stable without another health check", () =>
+    Effect.gen(function* () {
+      const limits: ServerProviderUsageLimits = {
+        source: "agy-cli",
+        checkedAt: "2026-11-29T12:00:00Z",
+        windows: [],
+        unavailable: { reason: "probeFailed", message: "Could not read usage." },
+      };
+      const usageCalls = yield* Ref.make(0);
+      const harness = yield* makeHarness({
+        probeUsage: Ref.getAndUpdate(usageCalls, (count) => count + 1).pipe(
+          Effect.map((count) =>
+            count === 0 ? limits : { ...limits, checkedAt: "2026-11-29T12:05:00Z" },
+          ),
+        ),
+      });
+      const published = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
+      yield* harness.initialize;
+      expect((yield* published)?.usageLimits).toEqual(limits);
+      yield* TestClock.adjust("1 millis");
+      const previousHealthChecks = yield* Ref.get(harness.probeCalls);
+      yield* harness.provider.snapshot.refresh;
+      yield* TestClock.adjust("1 millis");
+      expect(yield* Ref.get(usageCalls)).toBe(2);
+      expect(yield* Ref.get(harness.probeCalls)).toBe(previousHealthChecks + 1);
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toEqual(limits);
+    }),
+  );
+
   it.effect("does not probe or run helper safety checks while disabled", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ enabled: false });
