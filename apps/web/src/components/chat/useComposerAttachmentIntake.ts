@@ -59,6 +59,8 @@ import {
   isPreparingComposerImage,
   joinPreparedImagesToDraft,
   movedPreparingImageThread,
+  preparingImageWasSubmitted,
+  finishSubmittedImage,
   removePreparingComposerImages,
 } from "./preparingComposerImages";
 
@@ -293,6 +295,7 @@ export function useComposerAttachmentIntake(input: {
       const movedThread = movedPreparingImageThread(image);
       // Removed from the strip while an earlier image was compressing.
       if (
+        !preparingImageWasSubmitted(image) &&
         !isPreparingComposerImage(
           movedThread ? composerTargetKey(movedThread) : attachmentTargetKey,
           id,
@@ -337,6 +340,11 @@ export function useComposerAttachmentIntake(input: {
         previewUrl: URL.createObjectURL(file),
         file,
       }));
+    for (const image of preparingImages) {
+      if (!preparingImageWasSubmitted(image)) continue;
+      const file = compressed.find(({ id }) => id === image.id)?.file;
+      finishSubmittedImage(image, file ? { file } : { error: compressionErrors.get(image.id)! });
+    }
     const unrestoredImageNames: string[] = [];
     const draftStore = useComposerDraftStore.getState();
     const storedImageIds = joinPreparedImagesToDraft(

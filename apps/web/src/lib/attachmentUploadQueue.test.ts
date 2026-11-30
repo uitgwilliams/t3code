@@ -137,6 +137,7 @@ class TestXmlHttpRequest {
 
   abort(): void {
     this.listeners.get("abort")?.();
+    this.listeners.get("loadend")?.();
   }
 
   progress(loaded: number, total: number): void {
@@ -146,6 +147,7 @@ class TestXmlHttpRequest {
   complete(status = 204): void {
     this.status = status;
     this.listeners.get("load")?.();
+    this.listeners.get("loadend")?.();
   }
 }
 
@@ -235,6 +237,25 @@ describe("attachmentUploadQueue", () => {
       releaseAttachmentUpload(imageId);
     }
     vi.unstubAllGlobals();
+  });
+
+  it("aborts after 60 seconds without advancing bytes, even after earlier progress", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const image = makeImage("stalled");
+      startAttachmentUpload({ environmentId: firstEnvironment, image });
+      await vi.advanceTimersByTimeAsync(0);
+      const request = TestXmlHttpRequest.requests[0]!;
+      await vi.advanceTimersByTimeAsync(59_999);
+      request.progress(1, 10);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(readAttachmentUpload(image.id)?.status).toBe("uploading");
+      request.progress(1, 10);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(readAttachmentUpload(image.id)?.status).toBe("failed");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reuploads an expired image while retaining other ready images", async () => {

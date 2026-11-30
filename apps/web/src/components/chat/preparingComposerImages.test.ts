@@ -1,6 +1,6 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ProviderDriverKind, ThreadId } from "@t3tools/contracts";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 
 import { composerTargetKey, useComposerDraftStore } from "../../composerDraftStore";
 import {
@@ -10,12 +10,33 @@ import {
   holdComposerSend,
   joinPreparedImagesToDraft,
   removePreparingComposerImages,
+  takePreparingComposerImages,
   watchComposerSendEdits,
 } from "./preparingComposerImages";
 
 function preparingImage(id: string) {
   return { id, name: `${id}.png`, file: new File(["png"], `${id}.png`), hidden: false };
 }
+
+it("releases a send when a hidden image never finishes preparing and retains its source", async () => {
+  const image = { ...preparingImage("duplicate"), hidden: true };
+  const target = "stalled-preparation";
+  vi.useFakeTimers();
+  try {
+    addPreparingComposerImages(target, [image]);
+    const submitted = takePreparingComposerImages(target, []);
+    expect(submitted.previews).toEqual([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await expect(submitted.ready).resolves.toEqual({
+      error: "Upload timed out",
+      prepared: [],
+      rejected: [image.file],
+    });
+  } finally {
+    vi.useRealTimers();
+    cancelPreparingComposerImages(target);
+  }
+});
 
 it("holds a message send until its images join the draft, and cancels on edit, cancel, or new paste", async () => {
   const draftTarget = scopeThreadRef(EnvironmentId.make("environment-held"), ThreadId.make("held"));
