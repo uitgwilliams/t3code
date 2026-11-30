@@ -9,8 +9,7 @@ name: G3 CI
 # Draft pull requests skip every job, so they boot no VMs. Agents push several
 # review rounds to one PR, and each push used to cancel a half-finished full
 # run. Marking the PR ready (ready_for_review) runs the full suite on the same
-# head. uit-safe-merge refuses a head whose checks are all skipped, so a draft
-# never looks mergeable. converted_to_draft is not a trigger on purpose:
+# head. uit-safe-merge refuses draft PRs. converted_to_draft is not a trigger on purpose:
 # cancelling a ready run would leave cancelled checks on that head.
 on:
   pull_request:
@@ -648,7 +647,7 @@ jobs:
 
   # Add every new job to `needs` so Check catches failures and unexpected skips.
   # Skip Check on cancellation. main is unprotected, and uit-safe-merge rejects
-  # cancelled checks and all-skipped heads. If Check becomes a required status
+  # draft PRs and cancelled or failed checks. If Check becomes a required status
   # check, revisit `!cancelled()` because GitHub accepts skipped required checks.
   # Drafts skip it with every other job.
   check:
