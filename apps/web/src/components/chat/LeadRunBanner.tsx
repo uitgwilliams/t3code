@@ -1,7 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { T, Var } from "gt-react";
-import { CrownIcon } from "lucide-react";
+import { CrownIcon, TriangleAlertIcon } from "lucide-react";
 
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { Button } from "../ui/button";
@@ -20,55 +20,70 @@ export function LeadRunBanner(props: {
 }) {
   return (
     <ComposerBanner.Root detached density="comfortable">
-      <ComposerBanner.Row>
-        <ComposerBanner.Icon>
+      <ComposerBanner.Row layout="wrap-actions" className="gap-y-2 px-2 py-1">
+        <ComposerBanner.Icon className="size-8 rounded-md bg-primary/10 text-primary [&>svg]:size-4">
           <CrownIcon />
         </ComposerBanner.Icon>
-        <ComposerBanner.Content>
-          <T>
-            Run by{" "}
-            <Link
-              to="/$environmentId/$threadId"
-              params={buildThreadRouteParams(props.lead)}
-              className="font-medium underline"
-            >
-              <Var>{props.title}</Var>
-            </Link>
-          </T>
+        <ComposerBanner.Content className="flex-col items-start gap-0">
+          <span className="font-medium">
+            <T>
+              Run by{" "}
+              <Link
+                to="/$environmentId/$threadId"
+                params={buildThreadRouteParams(props.lead)}
+                className="font-medium underline"
+              >
+                <Var>{props.title}</Var>
+              </Link>
+            </T>
+          </span>
+          <span className="text-muted-foreground">
+            <T>Messages here go to the lead.</T>
+          </span>
         </ComposerBanner.Content>
+        <ComposerBanner.Actions>
+          <Button size="sm" variant="outline" onClick={props.onUnlock}>
+            <T>Send here anyway</T>
+          </Button>
+          <CollapsedComposerStopAction
+            labeled
+            canInterrupt={props.canInterrupt}
+            canOperateThread={props.canOperateThread}
+            runId={props.runId}
+            hasSendableContent={false}
+            isEditingQueuedMessage={false}
+            onInterrupt={props.onInterrupt}
+          >
+            {null}
+          </CollapsedComposerStopAction>
+          <Button size="sm" onClick={props.onMessageLead}>
+            <T>Message lead</T>
+          </Button>
+        </ComposerBanner.Actions>
       </ComposerBanner.Row>
-      <div className="flex flex-wrap items-center justify-end gap-2 px-2 pb-1">
-        <Button size="sm" variant="outline" onClick={props.onUnlock}>
-          <T>Send here anyway</T>
-        </Button>
-        <CollapsedComposerStopAction
-          canInterrupt={props.canInterrupt}
-          canOperateThread={props.canOperateThread}
-          runId={props.runId}
-          hasSendableContent={false}
-          isEditingQueuedMessage={false}
-          onInterrupt={props.onInterrupt}
-        >
-          {null}
-        </CollapsedComposerStopAction>
-        <Button size="sm" onClick={props.onMessageLead}>
-          <T>Message lead</T>
-        </Button>
-      </div>
     </ComposerBanner.Root>
   );
 }
 
 export function LeadDirectNotice({ onLock }: { onLock: () => void }) {
   return (
-    <div className="flex flex-wrap items-center gap-2 px-3 py-1 text-xs text-muted-foreground">
-      <T>
-        Direct to this thread: messages you send now go with !direct. Queued and dictated messages
-        still go to the lead.
-      </T>
-      <Button size="xs" variant="ghost" onClick={onLock}>
-        <T>Back to lead</T>
-      </Button>
-    </div>
+    <ComposerBanner.Root detached variant="warning">
+      <ComposerBanner.Row layout="wrap-actions">
+        <ComposerBanner.Icon className="text-warning-foreground">
+          <TriangleAlertIcon />
+        </ComposerBanner.Icon>
+        <ComposerBanner.Content className="text-warning-foreground">
+          <T>
+            Direct to this thread: messages you send here go with !direct. Dictated messages still
+            go to the lead.
+          </T>
+        </ComposerBanner.Content>
+        <ComposerBanner.Actions>
+          <Button size="xs" variant="ghost" onClick={onLock}>
+            <T>Back to lead</T>
+          </Button>
+        </ComposerBanner.Actions>
+      </ComposerBanner.Row>
+    </ComposerBanner.Root>
   );
 }

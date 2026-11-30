@@ -1,4 +1,6 @@
-import { displayWorkerTitle } from "./projectLead.logic";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import type { SidebarLeadRowDetails } from "./SidebarLeadGroup";
+import { displayWorkerTitle, leadMemberNeedsInput } from "./projectLead.logic";
 import { EffortGlyph } from "../chat/EffortGlyph";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
@@ -698,11 +700,14 @@ type SidebarThreadRowProps = {
   nested?: boolean | undefined;
   nestedUnderLeadTitle?: string | undefined;
   leadLabel?: ReactNode;
+  leadDetails?: SidebarLeadRowDetails | undefined;
   thread: SidebarThreadSummary;
   // "folder" is a one-line row inside a boring sidebar project folder;
   // "folder-multiline" adds the card's top and bottom line items under it.
   variant: "card" | "slim" | "folder" | "folder-multiline";
   layout: SidebarRowLayout;
+  navigationKey?: string | undefined;
+  leadRelated?: boolean;
   navigationParent?: string | undefined;
   variantAction: SidebarSweepAction;
   settlementSupported: boolean;
@@ -1043,34 +1048,48 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const nestedEffort = props.nested
     ? thread.modelSelection.options?.find(({ id }) => id === "effort" || id === "reasoningEffort")
     : undefined;
-  const nestedMetadata = props.nested ? (
-    <span className="flex min-w-0 items-center gap-1 text-2xs text-muted-foreground">
-      {nestedProvider ? (
-        <ProviderInstanceIcon
-          driverKind={nestedProvider.driverKind}
-          displayName={nestedProvider.displayName}
-          accentColor={nestedProvider.accentColor}
-          acpRegistryAgentId={nestedProvider.acpRegistryAgentId}
-          acpRegistryIconUrl={nestedProvider.acpRegistryIconUrl}
-          size="compact"
-        />
-      ) : null}
-      <span className="truncate">
-        {nestedModel
-          ? getTriggerDisplayModelName(nestedModel, nestedProvider?.driverKind)
-          : thread.modelSelection.model}
-      </span>
-      {nestedEffort ? (
-        <SharedTooltipTrigger render={<span />} label={String(nestedEffort.value)}>
-          <EffortGlyph
-            count={4}
-            filled={["low", "medium", "high", "xhigh"].indexOf(String(nestedEffort.value)) + 1 || 4}
-            size="xs"
+  const nestedMetadata =
+    props.nested && thread.settledOverride !== "settled" ? (
+      <SharedTooltipTrigger
+        render={
+          <span className="inline-flex min-w-0 items-center gap-1 rounded bg-muted/40 px-1 text-2xs text-muted-foreground" />
+        }
+        label={[
+          nestedProvider?.displayName,
+          nestedModel?.name ?? thread.modelSelection.model,
+          nestedEffort?.value,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      >
+        {nestedProvider ? (
+          <ProviderInstanceIcon
+            driverKind={nestedProvider.driverKind}
+            displayName={nestedProvider.displayName}
+            accentColor={nestedProvider.accentColor}
+            acpRegistryAgentId={nestedProvider.acpRegistryAgentId}
+            acpRegistryIconUrl={nestedProvider.acpRegistryIconUrl}
+            size="compact"
           />
-        </SharedTooltipTrigger>
-      ) : null}
-    </span>
-  ) : null;
+        ) : null}
+        <span className="truncate">
+          {nestedModel
+            ? getTriggerDisplayModelName(nestedModel, nestedProvider?.driverKind)
+            : thread.modelSelection.model}
+        </span>
+        {nestedEffort ? (
+          <span aria-hidden>
+            <EffortGlyph
+              count={4}
+              filled={
+                ["low", "medium", "high", "xhigh"].indexOf(String(nestedEffort.value)) + 1 || 4
+              }
+              size="xs"
+            />
+          </span>
+        ) : null}
+      </SharedTooltipTrigger>
+    ) : null;
   const detailsTooltip = (
     <SidebarThreadTooltip
       thread={checkoutThread}
@@ -1296,7 +1315,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     props.nestedUnderLeadTitle === undefined
       ? thread.title
       : displayWorkerTitle(props.nestedUnderLeadTitle, thread.title);
-  const title = isRenaming ? (
+  const titleContent = isRenaming ? (
     <ThreadRenameInput
       title={renamingTitle}
       onTitleChange={onRenameTitleChange}
@@ -1343,6 +1362,16 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       ) : null}
     </span>
   );
+
+  const title =
+    props.nested && !isRenaming ? (
+      <Tooltip>
+        <TooltipTrigger render={titleContent} />
+        <TooltipPopup>{thread.title}</TooltipPopup>
+      </Tooltip>
+    ) : (
+      titleContent
+    );
 
   const prBadgeShape = supportsMultiplePullRequests
     ? resolveThreadPullRequestBadge(thread.pullRequests)
@@ -1511,9 +1540,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   );
   // Components are created here rather than in itemNode, where the compiler cannot cache them:
   // a fresh element would re-render each one whenever the row does.
-  const projectFavicon = props.project ? (
-    <ProjectFavicon project={props.project} className="size-4 shrink-0" />
-  ) : null;
+  const projectFavicon =
+    props.project && !props.leadRelated ? (
+      <ProjectFavicon project={props.project} className="size-4 shrink-0" />
+    ) : null;
   const compactEnvironment =
     props.environmentLabel === null ? null : (
       <SharedTooltipTrigger
@@ -1558,6 +1588,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       providerEntryByInstanceId={props.providerEntryByInstanceId}
     />
   );
+  const leadIcons = props.leadRelated ? (
+    <span className="ms-auto flex">{compactEnvironment}</span>
+  ) : null;
   const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
   const runningSubagents = thread.pendingBackgroundTasks.filter(
     (task) => task.kind === "subagent",
@@ -1642,18 +1675,21 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       case "projectIcon":
         return projectFavicon;
       case "projectName":
-        return props.projectDisplayName ? (
-          <span
-            className={cn(
-              "truncate font-normal text-secondary-label text-xs",
-              sidebarRowItemFlexClassName(token, titleStretches),
-            )}
-          >
-            {props.projectDisplayName}
-          </span>
+        return props.projectDisplayName || props.leadDetails ? (
+          <>
+            <span
+              className={cn(
+                "truncate font-normal text-secondary-label text-xs",
+                sidebarRowItemFlexClassName(token, titleStretches),
+              )}
+            >
+              {props.projectDisplayName}
+            </span>
+            {props.layout.top.includes(token) ? props.leadDetails?.marker : null}
+          </>
         ) : null;
       case "environment":
-        if (props.environmentLabel === null) return null;
+        if (props.environmentLabel === null || props.leadRelated) return null;
         return token.form === "compact" ? (
           compactEnvironment
         ) : (
@@ -1691,6 +1727,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       case "issues":
         return issueBadge;
       case "agents":
+        if (props.leadDetails) return null;
         return (
           <span aria-hidden className="pointer-events-none inline-flex shrink-0 items-center gap-1">
             {providerIcon}
@@ -1778,7 +1815,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         },
   );
   const middleFolds = resolvedLines.middle === null;
-  const bottomFolds = resolvedLines.bottom === null;
+  const bottomFolds = resolvedLines.bottom === null && !props.leadDetails;
   const tokensFor = (line: "top" | "middle" | "bottom") => resolvedLines[line] ?? [];
   // A time that ends the top line sits in the status slot, where hover swaps it for row controls.
   // Read from the layout: agents folded in from another line join after it.
@@ -1799,7 +1836,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           (titleWraps ? (titleGrows ? "min-h-5 items-start" : "h-10 items-start") : "h-5"),
       )}
     >
-      {renderLine("bottom", tokensFor("bottom"))}
+      {props.leadDetails?.summary ?? renderLine("bottom", tokensFor("bottom"))}
+      {leadIcons}
     </div>
   );
   const titleLineItems = renderLine("middle", tokensFor("middle"));
@@ -1838,7 +1876,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               ref={rowRef}
               role="button"
               tabIndex={0}
-              data-sidebar-row={threadKey}
+              data-sidebar-row={props.navigationKey ?? threadKey}
               data-sidebar-parent={props.navigationParent}
               aria-label={accessibility.label}
               aria-current={accessibility.current}
@@ -1850,7 +1888,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   ? "flex flex-col justify-center px-2.5 py-1.5"
                   : "flex h-9 items-center gap-2.5 px-2.5",
                 // Lines titles up with the folder name, past its chevron and icon.
-                inFolder && !props.nested && "ps-9",
+                inFolder && !props.nested && !props.leadDetails && "ps-9",
               )}
               onClick={handleClick}
               onPointerEnter={intentPrefetch.onPointerEnter}
@@ -1863,8 +1901,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           }
         >
           {/* `contents` keeps one-line rows a single flex row. */}
-          <div className={multiline ? "flex h-6 min-w-0 items-center gap-2.5" : "contents"}>
-            {inFolder ? null : (
+          <div
+            className={
+              multiline
+                ? cn("flex h-6 min-w-0 items-center", props.leadRelated ? "gap-1.5" : "gap-2.5")
+                : "contents"
+            }
+          >
+            {inFolder || props.leadRelated ? null : (
               <span
                 className={cn(
                   "flex shrink-0 items-center transition-opacity",
@@ -1877,18 +1921,36 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 ) : null}
               </span>
             )}
+            {props.leadDetails?.toggle}
             {draftIndicator}
-            {title}
-            {props.leadLabel}
             {props.nested ? (
-              <>
-                {statusNode}
-                {prBadge}
-              </>
-            ) : multiline ? (
-              titleLineItems
+              <TopStatusIcon
+                icon={topStatus?.icon ?? "done"}
+                className={cn(
+                  "size-3.5",
+                  leadMemberNeedsInput(thread)
+                    ? "text-warning-foreground"
+                    : (topStatus?.className ?? "text-muted-foreground"),
+                )}
+              />
             ) : null}
-            {pinIndicator}
+            {title}
+            {props.leadDetails?.marker}
+            {props.nested && leadMemberNeedsInput(thread) ? (
+              <span className="shrink-0 text-2xs font-medium text-warning-foreground">
+                <T>Needs input</T>
+              </span>
+            ) : null}
+            {props.nested && !multiline ? (
+              <>
+                {prBadge}
+                {props.leadLabel}
+              </>
+            ) : null}
+            {!props.nested ? props.leadLabel : null}
+            {!props.nested && multiline && !props.leadDetails ? titleLineItems : null}
+            {props.leadDetails ? null : pinIndicator}
+            {props.leadRelated ? compactEnvironment : null}
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
             {multiline || !shows("issues") ? null : issueBadge}
@@ -2035,7 +2097,19 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             )}
             {props.sweepAction !== null ? dragDestination : null}
           </div>
-          {props.nested ? nestedMetadata : multiline ? metaLine : null}
+          {props.nested && multiline ? (
+            <div className="flex min-w-0 items-center gap-1.5 ps-4">
+              {prBadge}
+              {nestedMetadata}
+              {props.leadLabel}
+            </div>
+          ) : props.leadDetails ? (
+            <div className="flex min-w-0 items-center gap-1.5 ps-4 text-2xs text-secondary-label">
+              {props.leadDetails.summary}
+            </div>
+          ) : multiline ? (
+            metaLine
+          ) : null}
         </ThreadHoverCardTrigger>
       </li>
     );
@@ -2062,7 +2136,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             ref={rowRef}
             role="button"
             tabIndex={0}
-            data-sidebar-row={threadKey}
+            data-sidebar-row={props.navigationKey ?? threadKey}
             data-sidebar-parent={props.navigationParent}
             aria-label={accessibility.label}
             aria-current={accessibility.current}
@@ -2097,6 +2171,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             {/* Clipped, so a crowded line cannot push the status slot and its hover controls out of
                 the card. */}
             <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+              {props.leadDetails?.toggle}
               {draftIndicator}
               {renderLine("top", topTokens.slice(0, leadingTopTokens))}
               {/* Left of the status slot, the pin would slide when hover swaps the
@@ -2105,6 +2180,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {pinButton}
               {hostPressureIcon}
               {renderLine("top", topTokens.slice(leadingTopTokens))}
+              {!topTokens.some((token) => token.id === "projectName")
+                ? props.leadDetails?.marker
+                : null}
             </div>
             {sortable?.isDragging ? (
               dragDestination

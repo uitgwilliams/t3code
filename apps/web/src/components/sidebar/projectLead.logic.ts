@@ -105,22 +105,20 @@ export function leadMemberOutcome(thread: LeadThread) {
   if (thread.pullRequests.some((link) => link.snapshot?.state === "merged")) return "merged";
   const status: string | undefined = thread.latestRun?.status;
   if (status === "failed" || status === "errored" || status === "interrupted") return "failed";
+  if (
+    thread.pullRequests.some(
+      (link) =>
+        link.snapshot?.reviewDecision === "approved" ||
+        link.snapshot?.reviewDecision === "changes-requested",
+    )
+  )
+    return "reviewed";
   return "reported";
 }
 
-export function compareLeadMembers(
-  a: LeadThread,
-  b: LeadThread,
-  hasSchedule: (thread: LeadThread) => boolean,
-) {
+export function compareLeadMembers(a: LeadThread, b: LeadThread) {
   const rank = (thread: LeadThread) =>
-    leadMemberBlocker(thread, hasSchedule(thread)) !== null
-      ? 2
-      : leadMemberNeedsInput(thread)
-        ? 0
-        : isThreadWorking(thread)
-          ? 1
-          : 3;
+    leadMemberNeedsInput(thread) ? 0 : isThreadWorking(thread) ? 1 : 2;
   return rank(a) - rank(b) || b.updatedAt.localeCompare(a.updatedAt);
 }
 
@@ -155,7 +153,9 @@ export function planSidebarLeadGroups(input: {
   const memberKeys = new Set<string>();
   const staleProjects = new Set<string>();
   const warnings = new Set<string>();
-  if (input.configuredProjects.length === 0) return { byLead, memberKeys, staleProjects, warnings };
+  const unmanagedKeys = new Set<string>();
+  if (input.configuredProjects.length === 0)
+    return { byLead, memberKeys, staleProjects, warnings, unmanagedKeys };
   const renderedKeys = new Set(input.renderedThreads.map(projectLeadThreadKey));
   const threadsByKey = new Map(
     input.threads.map((thread) => [projectLeadThreadKey(thread), thread]),
@@ -192,6 +192,10 @@ export function planSidebarLeadGroups(input: {
           : projectGroup;
       if (!group) continue;
       const kind = leadMemberKind(group.lead, thread, input.now);
+      if (kind === "unmanaged" && input.folderMode) {
+        unmanagedKeys.add(key);
+        continue;
+      }
       if (
         kind === "worker" ||
         (kind === "unmanaged" && (thread.settledOverride === "settled" || inbox.has(key)))
@@ -209,5 +213,5 @@ export function planSidebarLeadGroups(input: {
       }
     }
   }
-  return { byLead, memberKeys, staleProjects, warnings };
+  return { byLead, memberKeys, staleProjects, warnings, unmanagedKeys };
 }

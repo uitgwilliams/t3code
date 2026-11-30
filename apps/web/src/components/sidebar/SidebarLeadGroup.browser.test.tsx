@@ -24,10 +24,12 @@ it("collapses the lead, keeps the current worker, and starts Done closed", async
         members={[worker, peer, done]}
         currentThreadKey={`${worker.environmentId}:${worker.id}`}
         memberKind={(thread) => (thread.id === peer.id ? "unmanaged" : "worker")}
-        renderLead={(label) => (
+        renderLead={({ marker, toggle, summary }) => (
           <li>
             <span>{lead.title}</span>
-            {label}
+            {marker}
+            {toggle}
+            {summary}
           </li>
         )}
         renderMember={(thread, label) => (
@@ -41,20 +43,20 @@ it("collapses the lead, keeps the current worker, and starts Done closed", async
     </ul>,
   );
   await expect
-    .element(screen.getByRole("button", { name: "Done (1)" }))
+    .element(screen.getByRole("button", { name: /^Done · 1/ }))
     .toHaveAttribute("aria-expanded", "false");
   await expect.element(screen.getByText("Settled worker")).not.toBeInTheDocument();
-  await screen.getByRole("button", { name: "Done (1)" }).click();
+  await screen.getByRole("button", { name: /^Done · 1/ }).click();
   await expect.element(screen.getByText("Settled worker")).toBeVisible();
   await screen.getByRole("button", { name: "Toggle project lead group" }).click();
   await expect.element(screen.getByText("Open worker")).toBeVisible();
   await expect.element(screen.getByText("Unmanaged thread")).not.toBeInTheDocument();
-  await expect.element(screen.getByText(/1 done/)).toBeVisible();
+  await expect.element(screen.getByText("1 done", { exact: true })).toBeVisible();
   await screen.getByRole("button", { name: "Toggle project lead group" }).click();
-  await screen.getByRole("button", { name: "Done (1)" }).click();
+  await screen.getByRole("button", { name: /^Done · 1/ }).click();
 });
 
 it("renders the missing project lead warning", async () => {
   await using screen = await render(<LeadMissingBadge />);
-  await expect.element(screen.getByText("Lead thread not found")).toBeVisible();
+  await expect.element(screen.getByText("Lead missing")).toBeVisible();
 });

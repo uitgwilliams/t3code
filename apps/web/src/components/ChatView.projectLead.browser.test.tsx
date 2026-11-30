@@ -30,6 +30,30 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
   return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
 });
 
+const dictation = vi.hoisted(() => ({
+  active: false,
+  submit: null as ((transcript: string) => void) | null,
+}));
+
+vi.mock("../speech/useEnvironmentSpeechInput", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../speech/useEnvironmentSpeechInput")>();
+  return {
+    ...actual,
+    useEnvironmentSpeechInput: (...args: Parameters<typeof actual.useEnvironmentSpeechInput>) => {
+      const speech = actual.useEnvironmentSpeechInput(...args);
+      return dictation.active
+        ? {
+            ...speech,
+            blocksSubmission: true,
+            submitAfterDictation: (submit: (transcript: string) => void) => {
+              dictation.submit = submit;
+            },
+          }
+        : speech;
+    },
+  };
+});
+
 it("prefills the project lead without sending and prefixes an explicit worker message", async () => {
   const lead = threadWithHistory("project-lead-chat", 1);
   const worker = threadWithHistory("project-lead-worker", 1);
@@ -50,6 +74,8 @@ it("prefills the project lead without sending and prefixes an explicit worker me
     createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worker.id}`] }),
   );
   const leadRef = scopeThreadRef(ENVIRONMENT_ID, lead.id);
+  const workerRef = scopeThreadRef(ENVIRONMENT_ID, worker.id);
+  useComposerDraftStore.getState().setPrompt(workerRef, "Restored worker draft");
   useComposerDraftStore.getState().setPrompt(leadRef, "Existing draft");
   await router.load();
   await using _app = await render(<AppRoot router={router} />, {
@@ -73,8 +99,10 @@ it("prefills the project lead without sending and prefixes an explicit worker me
   });
   await page.getByRole("button", { name: "Send here anyway" }).click();
   await expect.element(editor).toBeVisible();
+  await expect.element(editor).toHaveTextContent("Restored worker draft");
+  expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
   await userEvent.click(editor);
-  await userEvent.keyboard("Explicit worker prompt{Enter}");
+  await userEvent.keyboard("{Control>}a{/Control}Explicit worker prompt{Enter}");
   await vi.waitFor(() =>
     expect(dispatchedCommands()).toContainEqual(
       expect.objectContaining({
@@ -97,16 +125,57 @@ it("prefills the project lead without sending and prefixes an explicit worker me
         type: "message.dispatch",
         threadId: worker.id,
         dispatchMode: { type: "queue_after_active" },
-        text: "Queued worker prompt",
+        text: "!direct Queued worker prompt",
       }),
     ),
   );
+  dictation.active = true;
+  try {
+    await userEvent.click(editor);
+    await userEvent.keyboard("Dictated worker prompt{Enter}");
+    await vi.waitFor(() => expect(dictation.submit).not.toBeNull());
+    await act(() => dictation.submit?.("Dictated worker prompt"));
+    await vi.waitFor(() =>
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({
+          type: "message.dispatch",
+          threadId: worker.id,
+          text: "Dictated worker prompt",
+        }),
+      ),
+    );
+    dictation.submit = null;
+    await userEvent.click(editor);
+    await userEvent.keyboard("Detached dictation{Enter}");
+    await vi.waitFor(() => expect(dictation.submit).not.toBeNull());
+    await router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: ENVIRONMENT_ID, threadId: lead.id },
+    });
+    await act(() => dictation.submit?.("Detached dictation"));
+    await vi.waitFor(() =>
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({
+          type: "message.dispatch",
+          threadId: worker.id,
+          text: "Detached dictation",
+        }),
+      ),
+    );
+    await router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: ENVIRONMENT_ID, threadId: worker.id },
+    });
+  } finally {
+    dictation.active = false;
+    dictation.submit = null;
+  }
   await page.getByRole("button", { name: "Back to lead" }).click();
   await expect.element(editor).not.toBeInTheDocument();
   await userEvent.keyboard("{Enter}");
   expect(
     dispatchedCommands().filter((command) => command.type === "message.dispatch"),
-  ).toHaveLength(2);
+  ).toHaveLength(4);
   await page.getByRole("button", { name: "Message lead" }).click();
   await expect.element(editor).toHaveFocus();
   useComposerDraftStore.getState().setPrompt(leadRef, "Prompt to lead");

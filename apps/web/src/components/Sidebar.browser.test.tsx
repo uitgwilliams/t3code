@@ -1213,27 +1213,34 @@ it.each(["folder", "settled"] as const)(
         ? { settledOverride: "settled" as const, settledAt: "2026-01-02T00:00:00.000Z" }
         : {}),
     }));
-    const unrelated = {
-      ...threadShell(active.id, 70),
-      title: "Older unrelated thread",
-      // A settled thread delegated elsewhere does not belong to this lead.
-      delegatedFrom: {
-        environmentId: lead.environmentId,
-        threadId: ThreadId.make("other-lead"),
-        title: "Other lead",
-      },
+    const olderProject = project("older-lead-project");
+    const olderLead = {
+      ...threadShell(olderProject.id, 70),
+      title: "Older settled lead",
       settledOverride: "settled" as const,
       settledAt: "2026-01-01T00:00:00.000Z",
+    };
+    const olderWorker = {
+      ...threadShell(olderProject.id, 71),
+      title: "Worker of older lead",
+      delegatedFrom: {
+        environmentId: lead.environmentId,
+        threadId: olderLead.id,
+        title: olderLead.title,
+      },
     };
     const threadRef = scopeThreadRef(lead.environmentId, lead.id);
     const previousSettings = getClientSettings();
     using _settings = { [Symbol.dispose]: () => __setClientSettingsForTests(previousSettings) };
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: !settled });
-    vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: lead.id }]);
+    vi.mocked(useProjects).mockReturnValue([
+      { ...active, leadThreadId: lead.id },
+      ...(settled ? [{ ...olderProject, leadThreadId: olderLead.id }] : []),
+    ]);
     vi.mocked(useQuietThreadShells).mockReturnValue([
       lead,
       ...workers,
-      ...(settled ? [unrelated] : []),
+      ...(settled ? [olderLead, olderWorker] : []),
     ]);
     vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
     vi.mocked(useHandleNewThread).mockReturnValue({
@@ -1266,8 +1273,17 @@ it.each(["folder", "settled"] as const)(
         '[data-sidebar-row="shelf:settled"]',
       )!;
       if (shelf.getAttribute("aria-expanded") === "false") await act(() => shelf.click());
-      await expect.element(screen.getByText(unrelated.title, { exact: true })).toBeInTheDocument();
-      await expect.element(screen.getByRole("button", { name: "Done (10)" })).toBeInTheDocument();
+      await expect.element(screen.getByText(olderLead.title, { exact: true })).toBeInTheDocument();
+      await expect.element(screen.getByRole("button", { name: /^Done · 10/ })).toBeInTheDocument();
+      await expect
+        .element(screen.getByText(olderWorker.title, { exact: true }))
+        .toBeInTheDocument();
+      const workerRow = screen.container.querySelector(
+        `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(olderWorker.environmentId, olderWorker.id))}"]`,
+      );
+      expect(workerRow?.getAttribute("data-sidebar-parent")).toBe(
+        scopedThreadKey(scopeThreadRef(olderLead.environmentId, olderLead.id)),
+      );
     } else {
       await expect
         .element(screen.getByText(workers[6]!.title, { exact: true }))
@@ -1347,12 +1363,16 @@ it.each([false, true])(
       title: "Router PM",
       pinnedAt: pinned ? "2026-11-30T18:00:00.000Z" : null,
     };
-    const worker = { ...threadShell(active.id, 42), title: "Router · Fix routing" };
+    const worker = {
+      ...threadShell(active.id, 42),
+      title: "Router · Fix routing",
+      delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
+    };
     const threadRef = scopeThreadRef(worker.environmentId, worker.id);
     const projectRef = scopeProjectRef(active.environmentId, active.id);
     const previousSettings = getClientSettings();
     using _settings = { [Symbol.dispose]: () => __setClientSettingsForTests(previousSettings) };
-    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: false });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
     vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: lead.id }]);
     vi.mocked(useQuietThreadShells).mockReturnValue([lead, worker]);
     vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
@@ -1375,13 +1395,16 @@ it.each([false, true])(
     const workerTitle = screen.getByText("Fix routing", { exact: true });
     await expect.element(workerTitle).toBeInTheDocument();
     await expect
-      .element(screen.getByRole("button", { name: /Router · Fix routing/ }))
+      .element(screen.getByRole("button", { name: /^Router · Fix routing,/ }))
       .toBeInTheDocument();
     const leadRow = toggle.element().closest("[data-thread-item]");
     const workerRow = workerTitle.element().closest("[data-thread-item]");
     expect(leadRow?.nextElementSibling).toBe(workerRow);
-    expect(
-      leadRow?.compareDocumentPosition(screen.getByTestId("sidebar-pinned-divider").element()),
-    ).toBe(pinned ? Node.DOCUMENT_POSITION_FOLLOWING : Node.DOCUMENT_POSITION_PRECEDING);
+    const folder = screen.container.querySelector('[data-testid="sidebar-project-folder"]')!;
+    expect(folder.compareDocumentPosition(leadRow!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    const leadTitles = screen.container.querySelectorAll("[data-thread-item]");
+    expect([...leadTitles].filter((row) => row.textContent?.includes(lead.title))).toHaveLength(
+      pinned ? 2 : 1,
+    );
   },
 );

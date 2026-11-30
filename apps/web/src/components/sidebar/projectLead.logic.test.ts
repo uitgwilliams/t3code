@@ -115,7 +115,7 @@ describe("project lead groups", () => {
     expect(leadMemberBlocker(completed, false)).toBeNull();
     expect(leadMemberBlocker({ ...completed, settledOverride: "settled" }, true)).toBeNull();
     const question = { ...unmanaged, hasPendingUserInput: true };
-    expect(compareLeadMembers(question, completed, () => true)).toBeLessThan(0);
+    expect(compareLeadMembers(question, completed)).toBeLessThan(0);
   });
 });
 
@@ -130,10 +130,10 @@ it.each([
 
 it.each([
   ["valid", "hello", "hello", "!direct hello"],
-  ["stale after lock", "hello", "hello", "hello"],
-  ["stale after unlock", "hello", "hello", "hello"],
+  ["captured before lock", "hello", "hello", "hello"],
+  ["captured before re-unlock", "hello", "hello", "hello"],
   ["missing", "hello", "hello", "hello"],
-  ["different thread", "hello", "hello", "hello"],
+  ["other thread", "hello", "hello", "hello"],
   ["valid", "!directive", "!directive", "!direct !directive"],
   ["valid", "!direct hello", "formatted !direct hello", "formatted !direct hello"],
 ] as const)("handles a %s submission for %s", (state, original, text, expected) => {
@@ -141,15 +141,15 @@ it.each([
   setProjectLeadUnlocked(key, true);
   const unlocked = useProjectLeadUnlocks.getState().get(key);
   try {
-    if (state === "stale after lock" || state === "stale after unlock") {
+    if (state !== "valid" && state !== "other thread") {
       setProjectLeadUnlocked(key, false);
     }
-    if (state === "stale after unlock") setProjectLeadUnlocked(key, true);
+    if (state === "captured before re-unlock") setProjectLeadUnlocked(key, true);
     expect(
       directMessageForSubmission(
         text,
-        state === "different thread" ? "other-worker" : key,
-        state === "missing" ? undefined : unlocked,
+        state === "other thread" ? "other-worker" : key,
+        state === "missing" ? useProjectLeadUnlocks.getState().get(key) : unlocked,
         original,
       ),
     ).toBe(expected);

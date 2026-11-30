@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { Fragment, useState } from "react";
 import { T, msg, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, ClockIcon, CrownIcon } from "lucide-react";
+import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import * as Schema from "effect/Schema";
 
 import { useLocalStorage } from "../../hooks/useLocalStorage";
@@ -23,6 +24,7 @@ const PAGE_SIZE = 20;
 const outcomes = {
   merged: msg("Merged", { $context: "project lead worker outcome" }),
   failed: msg("Failed", { $context: "project lead worker outcome" }),
+  reviewed: msg("Reviewed", { $context: "project lead worker outcome" }),
   reported: msg("Reported", { $context: "project lead worker outcome" }),
 };
 const blockers = {
@@ -31,20 +33,40 @@ const blockers = {
   schedule: msg("Has a scheduled task"),
 };
 
+export interface SidebarLeadRowDetails {
+  marker: ReactNode;
+  toggle: ReactNode;
+  summary: ReactNode;
+}
+
+const outcomeClasses = {
+  failed: "text-error-foreground",
+  merged: "text-success-foreground",
+  reviewed: "text-info-foreground",
+  reported: "text-muted-foreground",
+};
+
 export function LeadMissingBadge() {
+  const gt = useGT();
   return (
-    <span className="truncate rounded bg-warning/10 px-1.5 text-2xs text-warning">
-      <T>Lead thread not found</T>
-    </span>
+    <SharedTooltipTrigger
+      render={
+        <span className="truncate rounded bg-warning/10 px-1.5 text-2xs text-warning-foreground" />
+      }
+      label={gt("The configured lead thread could not be found.")}
+    >
+      <T>Lead missing</T>
+    </SharedTooltipTrigger>
   );
 }
 
 export function SidebarLeadGroup(props: {
   lead: LeadThread;
+  compact?: boolean;
   members: readonly LeadThread[];
   currentThreadKey: string | null;
   memberKind: (thread: LeadThread) => "worker" | "unmanaged" | null;
-  renderLead: (label: ReactNode) => ReactNode;
+  renderLead: (details: SidebarLeadRowDetails) => ReactNode;
   renderMember: (thread: LeadThread, label: ReactNode) => ReactNode;
   onOpenAutomations: () => void;
 }) {
@@ -76,7 +98,37 @@ export function SidebarLeadGroup(props: {
   const { active, done } = splitLeadMembers(members);
   const doneCount = done.length;
   const current = (thread: LeadThread) => projectLeadThreadKey(thread) === props.currentThreadKey;
-  const workers = active.filter((thread) => props.memberKind(thread) === "worker").length;
+  const working = active.filter(
+    (thread) => !leadMemberNeedsInput(thread) && isThreadWorking(thread),
+  ).length;
+  const notSettled = active.filter(
+    (thread) =>
+      !leadMemberNeedsInput(thread) && leadMemberBlocker(thread, hasSchedule(thread)) !== null,
+  ).length;
+  const outcomeCounts = { failed: 0, merged: 0, reviewed: 0, reported: 0 };
+  for (const thread of done) outcomeCounts[leadMemberOutcome(thread)] += 1;
+  const outcomeLabels = [
+    {
+      count: outcomeCounts.failed,
+      label: gt("{count} failed", { count: outcomeCounts.failed }),
+      kind: "failed",
+    },
+    {
+      count: outcomeCounts.merged,
+      label: gt("{count} merged", { count: outcomeCounts.merged }),
+      kind: "merged",
+    },
+    {
+      count: outcomeCounts.reviewed,
+      label: gt("{count} reviewed", { count: outcomeCounts.reviewed }),
+      kind: "reviewed",
+    },
+    {
+      count: outcomeCounts.reported,
+      label: gt("{count} reported", { count: outcomeCounts.reported }),
+      kind: "reported",
+    },
+  ] as const;
   const needsInput = active.filter(leadMemberNeedsInput).length;
   const renderNested = (thread: LeadThread, doneRow = false) => {
     const blocker = doneRow ? null : leadMemberBlocker(thread, hasSchedule(thread));
@@ -86,24 +138,30 @@ export function SidebarLeadGroup(props: {
           thread,
           <>
             {doneRow ? (
-              <span className="shrink-0 text-2xs text-muted-foreground">
+              <span
+                className={`shrink-0 rounded border border-sidebar-border px-1 text-2xs ${outcomeClasses[leadMemberOutcome(thread)]}`}
+              >
                 {m(outcomes[leadMemberOutcome(thread)])}
               </span>
             ) : null}
             {blocker ? (
               <SharedTooltipTrigger
-                render={<span className="shrink-0 text-2xs text-muted-foreground" />}
-                label={m(blockers[blocker])}
+                render={
+                  <span className="shrink-0 rounded border border-sidebar-border px-1 text-2xs text-muted-foreground" />
+                }
+                label={gt("Done, not settled: {blocker}", { blocker: m(blockers[blocker]) })}
               >
-                <T>Done, not settled</T>
+                <T>Not settled</T>
               </SharedTooltipTrigger>
             ) : null}
             {!doneRow && props.memberKind(thread) === "unmanaged" ? (
               <SharedTooltipTrigger
-                render={<span className="shrink-0 text-2xs text-muted-foreground" />}
+                render={
+                  <span className="shrink-0 rounded border border-sidebar-border px-1 text-2xs text-muted-foreground" />
+                }
                 label={gt("Not started by the lead")}
               >
-                <T>unmanaged</T>
+                <T>Unmanaged</T>
               </SharedTooltipTrigger>
             ) : null}
           </>,
@@ -112,47 +170,57 @@ export function SidebarLeadGroup(props: {
     );
   };
 
+  const summaryParts = [
+    { count: needsInput, text: gt("{count} needs input", { count: needsInput }), warning: true },
+    { count: working, text: gt("{count} working", { count: working }) },
+    { count: notSettled, text: gt("{count} not settled", { count: notSettled }) },
+    { count: bound.length, text: gt("{count} scheduled", { count: bound.length }) },
+    { count: doneCount, text: gt("{count} done", { count: doneCount }) },
+  ].filter(({ count }) => count > 0);
+  const summaryText = summaryParts.map(({ text }) => text).join(" · ");
+  const leadRow = props.renderLead({
+    marker: (
+      <span className="inline-flex shrink-0 items-center gap-1 rounded bg-primary/10 px-1 text-2xs text-primary">
+        <CrownIcon className="size-3" aria-hidden />
+        <T>Lead</T>
+      </span>
+    ),
+    toggle: props.compact ? null : (
+      <button
+        type="button"
+        aria-label={gt("Toggle project lead group")}
+        aria-expanded={expanded}
+        className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-sidebar-row-hover"
+        onClick={(event) => {
+          event.stopPropagation();
+          setExpanded(!expanded);
+        }}
+      >
+        <ChevronDownIcon aria-hidden className={expanded ? "size-3" : "size-3 -rotate-90"} />
+      </button>
+    ),
+    summary: summaryText ? (
+      <SharedTooltipTrigger
+        render={<span className="block min-w-0 truncate text-2xs text-sidebar-muted-foreground" />}
+        label={summaryText}
+      >
+        {summaryParts.map(({ text, warning }, index) => (
+          <Fragment key={text}>
+            {index > 0 ? " · " : null}
+            <span className={warning ? "text-warning-foreground" : undefined}>{text}</span>
+          </Fragment>
+        ))}
+      </SharedTooltipTrigger>
+    ) : null,
+  });
+  if (props.compact) return leadRow;
+
   return (
     <>
-      {props.renderLead(
-        <>
-          <span className="inline-flex shrink-0 items-center gap-1 text-2xs text-muted-foreground">
-            <CrownIcon className="size-3" aria-hidden />
-            <T>Lead</T>
-          </span>
-          <button
-            type="button"
-            aria-label={gt("Toggle project lead group")}
-            aria-expanded={expanded}
-            className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-sidebar-row-hover"
-            onClick={(event) => {
-              event.stopPropagation();
-              setExpanded(!expanded);
-            }}
-          >
-            <ChevronDownIcon aria-hidden className={expanded ? "size-3" : "size-3 -rotate-90"} />
-          </button>
-          {!expanded ? (
-            <span className="truncate text-2xs text-muted-foreground">
-              {gt("{count, plural, one {{count} worker} other {{count} workers}}", {
-                count: workers,
-              })}
-              {" · "}
-              {gt("{count} needs input", { count: needsInput })}
-              {bound.length > 0 ? ` · ⏱${bound.length}` : null}
-              {doneCount > 0 ? (
-                <>
-                  {" · "}
-                  {gt("{count} done", { count: doneCount })}
-                </>
-              ) : null}
-            </span>
-          ) : null}
-        </>,
-      )}
+      {leadRow}
       {active
         .filter((thread) => expanded || current(thread))
-        .toSorted((a, b) => compareLeadMembers(a, b, hasSchedule))
+        .toSorted((a, b) => compareLeadMembers(a, b))
         .map((thread) => renderNested(thread))}
       {expanded
         ? bound.map((task) => (
@@ -181,7 +249,16 @@ export function SidebarLeadGroup(props: {
               className={doneExpanded ? "size-3" : "size-3 -rotate-90"}
               aria-hidden
             />
-            {gt("Done ({count})", { count: doneCount })}
+            {gt("Done · {count}", { count: doneCount })}
+            <span className="ms-auto flex items-center gap-1 text-2xs">
+              {outcomeLabels
+                .filter(({ count }) => count > 0)
+                .map(({ kind, label }) => (
+                  <span key={kind} className={outcomeClasses[kind]}>
+                    {label}
+                  </span>
+                ))}
+            </span>
           </button>
         </li>
       ) : null}
