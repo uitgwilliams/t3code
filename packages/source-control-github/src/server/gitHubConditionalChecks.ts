@@ -223,7 +223,12 @@ const makeCheckEstimates = Effect.gen(function* () {
       // One slow workflow history should not hide estimates that are already cached.
       Effect.timeoutOrElse({
         duration: "2 seconds",
-        orElse: () => enrich(true).pipe(Effect.orElseSucceed(() => checks)),
+        // An unpinned request still resolves its credential, which must not stretch the wait.
+        orElse: () =>
+          enrich(true).pipe(
+            Effect.timeoutOrElse({ duration: "100 millis", orElse: () => Effect.succeed(checks) }),
+            Effect.orElseSucceed(() => checks),
+          ),
       }),
     );
   });

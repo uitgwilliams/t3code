@@ -3451,6 +3451,35 @@ layer("GitHubPullRequestApi.layer", (it) => {
     ),
   );
 
+  it.effect("answers within the estimate wait while the credential lookup is slow", () =>
+    Effect.gen(function* () {
+      mockedCredential.mockImplementation((host) =>
+        defaultCredential(host).pipe(Effect.delay("10 seconds")),
+      );
+      const check = {
+        name: "Test",
+        status: "pending" as const,
+        description: null,
+        url: "https://github.com/acme/web/actions/runs/42/job/43",
+        startedAt: "2026-11-27T19:10:00Z",
+      };
+      const revalidate = yield* makeChecksRevalidator;
+      const waiting = yield* Effect.forkChild(
+        revalidate(
+          pullRequestInput,
+          Effect.succeed({
+            state: "open",
+            headSha: "a".repeat(40),
+            workflowApprovalsRequired: 0,
+            checks: [check],
+          }),
+        ),
+      );
+      yield* TestClock.adjust("3 seconds");
+      expect(waiting.pollUnsafe()?._tag).toBe("Success");
+    }),
+  );
+
   it.effect("counts revalidated runs that wait on a maintainer as GitHub reports them", () =>
     Effect.gen(function* () {
       workflowApprovalRoutes(() => workflowApprovalDetail(), heads([7]), workflowRuns([]));
