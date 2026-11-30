@@ -24,6 +24,7 @@ import {
   attachmentUploadFailureText,
   type AttachmentUploadState,
 } from "~/lib/attachmentUploadState";
+import { useAttachmentUploadProgress } from "~/hooks/useAttachmentUploadProgress";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import {
   fileContextReference,
@@ -225,10 +226,15 @@ function ContextChip(props: {
   );
 }
 
-// Progress shows on the attachment's tile; repeating it on the inline chip read as two uploads.
-function useUploadStatusSuffix(upload: AttachmentUploadState | undefined): string | null {
+function useUploadStatusSuffix(
+  key: string,
+  upload: AttachmentUploadState | undefined,
+  showProgress: boolean,
+): string | null {
   const gt = useGT();
-  return upload?.status === "failed" ? gt("upload failed") : null;
+  const progress = useAttachmentUploadProgress(key, showProgress ? upload : undefined);
+  if (upload?.status === "failed") return gt("upload failed");
+  return progress;
 }
 
 function attachmentTooltip(
@@ -247,7 +253,8 @@ function ImageContextChip(props: {
 }) {
   const actions = use(ComposerContextActionsContext);
   const messages = useMessages();
-  const suffix = useUploadStatusSuffix(props.upload);
+  // The image's tile already shows progress; repeating it on the chip read as two uploads.
+  const suffix = useUploadStatusSuffix(props.record.id, props.upload, false);
   return (
     <SharedTooltipTrigger
       render={
@@ -274,7 +281,7 @@ function FileContextChip(props: {
   const actions = use(ComposerContextActionsContext);
   const { resolvedTheme } = useTheme();
   const needsReattach = composerFileNeedsReattach(props.record);
-  const uploadSuffix = useUploadStatusSuffix(props.upload);
+  const uploadSuffix = useUploadStatusSuffix(props.record.id, props.upload, true);
   const suffix = needsReattach ? gt("attach again") : uploadSuffix;
   const size = formatAttachmentSize(props.record.sizeBytes, messages);
   const isVideo = videoMimeType(props.record) !== null;
