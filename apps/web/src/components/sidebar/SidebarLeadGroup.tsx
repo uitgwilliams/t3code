@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { Fragment, useState } from "react";
 import { T, msg, useGT, useMessages } from "gt-react";
-import { ChevronDownIcon, ClockIcon, CrownIcon } from "lucide-react";
+import { BotMessageSquareIcon, ChevronDownIcon, ClockIcon } from "lucide-react";
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import * as Schema from "effect/Schema";
 
@@ -21,7 +21,7 @@ import {
 } from "./projectLead.logic";
 
 const PAGE_SIZE = 20;
-const LeadIcon = CrownIcon;
+const LeadIcon = BotMessageSquareIcon;
 const outcomes = {
   merged: msg("Merged", { $context: "project lead worker outcome" }),
   failed: msg("Failed", { $context: "project lead worker outcome" }),
