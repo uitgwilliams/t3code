@@ -19,8 +19,8 @@ export interface SidebarThreadHeaderProps {
   onNewThread: (event: ReactMouseEvent) => void;
   newThreadDisabled: boolean;
   newThreadShortcutLabel: string | null | undefined;
-  newThreadInProjectShortcutLabel: string | null | undefined;
-  showNewThreadInProjectHint: boolean;
+  pickProjectShortcutLabel: string | null | undefined;
+  showPickProjectHint: boolean;
   searchInputRef: RefObject<HTMLInputElement | null>;
   searchQuery: string;
   onSearchQueryChange: (value: string) => void;
@@ -37,8 +37,8 @@ export function SidebarThreadHeader({
   onNewThread,
   newThreadDisabled,
   newThreadShortcutLabel,
-  newThreadInProjectShortcutLabel,
-  showNewThreadInProjectHint,
+  pickProjectShortcutLabel,
+  showPickProjectHint,
   searchInputRef,
   searchQuery,
   onSearchQueryChange,
@@ -101,15 +101,15 @@ export function SidebarThreadHeader({
         <SidebarHeaderIconButton
           label={gt("New thread")}
           tooltip={
-            showNewThreadInProjectHint ? (
+            showPickProjectHint ? (
               <span className="flex flex-col gap-0.5">
                 <span>{newThreadLabel}</span>
                 <span className="text-muted-foreground">
-                  {newThreadInProjectShortcutLabel
-                    ? gt("New thread in current project: Shift+click ({shortcut})", {
-                        shortcut: newThreadInProjectShortcutLabel,
+                  {pickProjectShortcutLabel
+                    ? gt("Choose a project: Shift+click ({shortcut})", {
+                        shortcut: pickProjectShortcutLabel,
                       })
-                    : gt("New thread in current project: Shift+click")}
+                    : gt("Choose a project: Shift+click")}
                 </span>
               </span>
             ) : (
