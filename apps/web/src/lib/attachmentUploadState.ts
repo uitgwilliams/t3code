@@ -66,3 +66,19 @@ export function formatAttachmentUploadProgress(progress: number): string {
   const bounded = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
   return `${Math.floor(bounded * 100)}%`;
 }
+
+/** Uploads still in flight for a sent message, with their mean progress as a whole percent. */
+export function summarizeMessageUploads(
+  attachmentIds: ReadonlyArray<string>,
+  uploadsByImageId: Readonly<Record<string, AttachmentUploadState>>,
+): { readonly pending: number; readonly percent: number } | null {
+  let pending = 0;
+  let progress = 0;
+  for (const id of attachmentIds) {
+    const upload = uploadsByImageId[id];
+    if (upload?.status !== "uploading") continue;
+    pending += 1;
+    progress += Math.max(0, Math.min(1, Number.isFinite(upload.progress) ? upload.progress : 0));
+  }
+  return pending === 0 ? null : { pending, percent: Math.floor((progress / pending) * 100) };
+}

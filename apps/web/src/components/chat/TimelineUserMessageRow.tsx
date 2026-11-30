@@ -101,10 +101,76 @@ import {
   userMessageFileLabel,
 } from "./TimelineUserMessageRow.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { useShallow } from "zustand/react/shallow";
+import { useAttachmentUploadStore } from "../../lib/attachmentUploadQueue";
+import { summarizeMessageUploads } from "../../lib/attachmentUploadState";
+import { useAttachmentUploadProgress } from "../../hooks/useAttachmentUploadProgress";
+import { useDelayedStatus } from "../../hooks/useDelayedStatus";
 
 // Drawn inside the media so dark screenshots keep an edge on the dark background.
 const MEDIA_EDGE_CLASS_NAME =
   "relative after:pointer-events-none after:absolute after:inset-0 after:z-10 after:rounded-[inherit] after:ring-1 after:ring-inset after:ring-black/9 dark:after:ring-white/12";
+
+// A sent message's attachments keep their composer ids until the turn starts, so the
+// upload store only knows the optimistic row.
+function SentImageUploadOverlay({ id }: { id: string }) {
+  const upload = useAttachmentUploadStore((state) => state.uploadsByImageId[id]);
+  const label = useAttachmentUploadProgress(id, upload);
+  if (label === null || upload?.status !== "uploading") return null;
+  return (
+    <span className="pointer-events-none absolute inset-x-0 bottom-0 z-20 overflow-hidden bg-background/85 px-1 py-0.5 text-center text-2xs text-foreground tabular-nums">
+      <span
+        aria-hidden
+        className="absolute inset-y-0 start-0 bg-primary/20"
+        style={{ width: `${Math.floor(Math.max(0, Math.min(1, upload.progress)) * 100)}%` }}
+      />
+      <span className="relative">{label}</span>
+    </span>
+  );
+}
+
+function SentMessageUploadStatus({
+  messageId,
+  attachmentIds,
+  imagesOnly,
+}: {
+  messageId: string;
+  attachmentIds: ReadonlyArray<string>;
+  imagesOnly: boolean;
+}) {
+  const gt = useGT();
+  const summary = useAttachmentUploadStore(
+    useShallow((state) => summarizeMessageUploads(attachmentIds, state.uploadsByImageId)),
+  );
+  const shown = useDelayedStatus(`sent-upload:${messageId}`, summary === null ? null : true, 150);
+  if (summary === null || !shown) return null;
+  const count = summary.pending;
+  const percent = `${summary.percent}%`;
+  const label =
+    summary.percent === 0
+      ? imagesOnly
+        ? gt("Sending · uploading {count, plural, =1 {1 image} other {{count} images}}…", {
+            count,
+          })
+        : gt(
+            "Sending · uploading {count, plural, =1 {1 attachment} other {{count} attachments}}…",
+            { count },
+          )
+      : imagesOnly
+        ? gt(
+            "Sending · uploading {count, plural, =1 {1 image} other {{count} images}} ({percent})",
+            { count, percent },
+          )
+        : gt(
+            "Sending · uploading {count, plural, =1 {1 attachment} other {{count} attachments}} ({percent})",
+            { count, percent },
+          );
+  return (
+    <p role="status" className="me-1 text-muted-foreground text-xs tabular-nums">
+      {label}
+    </p>
+  );
+}
 
 const BUBBLE_CHIP_CLASS_NAME =
   "[&_[data-slot=context-chip]]:[--context-chip-message-ink:var(--context-chip-message)]";
@@ -547,6 +613,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   const unknownAttachments = (row.message.attachments ?? []).filter(
     (attachment) => !isImageAttachment(attachment) && !isFileAttachment(attachment),
   );
+  const sentAttachmentIds = (row.message.attachments ?? []).map((attachment) => attachment.id);
   const userMessage = resolveUserMessagePresentation(row.message);
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
   const folded = userMessage.attribution === "agent";
@@ -808,7 +875,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           <div
             key={image.id}
             className={cn(
-              "bg-background/70",
+              "relative bg-background/70",
               image.source?.kind === "snap-shot" && image.previewUrl
                 ? cn(
                     "col-span-2",
@@ -876,6 +943,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                 {image.name}
               </div>
             )}
+            <SentImageUploadOverlay id={image.id} />
             {image.previewUrl && image.source?.kind === "snap-shot" ? (
               <SnapShotAttachmentDetails
                 source={image.source}
@@ -1175,6 +1243,13 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         ) : null}
       </div>
       <UserMessageProjectedStatus row={row} />
+      {sentAttachmentIds.length > 0 ? (
+        <SentMessageUploadStatus
+          messageId={row.message.id}
+          attachmentIds={sentAttachmentIds}
+          imagesOnly={(row.message.attachments ?? []).every(isImageAttachment)}
+        />
+      ) : null}
       {!folded || expanded ? (
         <div
           className={cn(
