@@ -73,7 +73,8 @@ const decodeJobs = Schema.decodeEffect(
   ),
 );
 
-// Every job in an unfinished run gets an estimate, so progress can weigh the whole run's work.
+// While any Actions job is unfinished, every Actions job gets an estimate so progress can weigh
+// finished workflows too.
 function runIdFor(input: ProviderRepositoryRef, check: PullRequestChecks["checks"][number]) {
   if (check.url === null) return undefined;
   const url = URL.parse(check.url);
@@ -181,12 +182,10 @@ const makeCheckEstimates = Effect.gen(function* () {
     checks: PullRequestChecks["checks"],
     runs: ReadonlyArray<KnownWorkflowRun> | null,
   ) {
-    const allRunIds = checks.map((check) => runIdFor(input, check));
-    const unfinishedRuns = new Set(
-      allRunIds.filter((id, index) => id !== undefined && checks[index]?.status === "pending"),
-    );
-    const runIds = allRunIds.map((id) => (unfinishedRuns.has(id) ? id : undefined));
-    if (runIds.every((id) => id === undefined)) return checks;
+    const runIds = checks.map((check) => runIdFor(input, check));
+    if (!runIds.some((id, index) => id !== undefined && checks[index]?.status === "pending")) {
+      return checks;
+    }
 
     const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
     const enrich = Effect.gen(function* () {

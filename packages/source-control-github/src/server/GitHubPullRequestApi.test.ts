@@ -3298,7 +3298,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
       }),
   );
 
-  it.effect("estimates queued and finished jobs only while the run is unfinished", () =>
+  it.effect("estimates queued and finished jobs only while an Actions job is unfinished", () =>
     Effect.gen(function* () {
       const sha = "a".repeat(40);
       mockedExecute.mockImplementation((call) => {
@@ -3308,8 +3308,13 @@ layer("GitHubPullRequestApi.layer", (it) => {
         if (call.path.endsWith("/pulls/7")) {
           body = { head: { sha, repo: { id: 1 } }, base: { repo: { id: 1 } } };
         } else if (call.path.includes("actions/runs?")) {
-          body = { workflow_runs: [{ id: 42, workflow_id: 8 }] };
-        } else if (call.path.includes("actions/workflows/8/runs?")) {
+          body = {
+            workflow_runs: [
+              { id: 42, workflow_id: 8 },
+              { id: 52, workflow_id: 9 },
+            ],
+          };
+        } else if (/actions\/workflows\/[89]\/runs\?/.test(call.path)) {
           body = { workflow_runs: [{ id: 41 }] };
         } else if (call.path.includes("actions/runs/41/jobs?")) {
           body = {
@@ -3358,6 +3363,16 @@ layer("GitHubPullRequestApi.layer", (it) => {
       expect((yield* read(unfinished)).checks.map((check) => check.estimatedDurationMs)).toEqual([
         600_000, 600_000, 600_000,
       ]);
+      // A finished workflow keeps its estimates while another workflow is still queued.
+      const otherWorkflow = {
+        ...job("Build", 2, "pending", true),
+        url: "https://github.com/acme/web/actions/runs/52/job/60",
+      };
+      expect(
+        (yield* read([...finished, otherWorkflow])).checks.map(
+          (check) => check.estimatedDurationMs,
+        ),
+      ).toEqual([600_000, 600_000, 600_000]);
     }).pipe(
       Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
         host: "github.com",
