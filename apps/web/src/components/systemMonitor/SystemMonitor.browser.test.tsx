@@ -47,6 +47,34 @@ it("saves each host change as it happens", async () => {
     hosts: [{ alias: "laptop", name: "Work" }],
   });
 });
+it("saves a quick reversal after the pending save finishes", async () => {
+  let release = () => {};
+  const save = vi.fn(
+    (_config: unknown) => new Promise<boolean>((resolve) => (release = () => resolve(true))),
+  );
+  await using screen = await render(
+    <MonitorForm
+      allowed
+      options={{
+        owner: true,
+        hostname: "server",
+        aliases: [],
+        config: { enabled: false, hosts: [{ alias: null, name: "server" }] },
+      }}
+      onSave={save}
+    />,
+  );
+  const toggle = screen.getByRole("switch", { name: "Enable system monitor" });
+  await userEvent.click(toggle);
+  await userEvent.click(toggle);
+  release();
+  await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+  release();
+  expect(save).toHaveBeenLastCalledWith({
+    enabled: false,
+    hosts: [{ alias: null, name: "server" }],
+  });
+});
 it("keeps controls inert without terminal access", async () => {
   await using screen = await render(
     <MonitorForm

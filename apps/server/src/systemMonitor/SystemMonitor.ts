@@ -135,7 +135,9 @@ const make = Effect.gen(function* () {
       });
     yield* lock.withPermit(
       Effect.gen(function* () {
-        const allowed = yield* aliases;
+        // Aliases already saved stay allowed so a retired one can still be removed; sampling rechecks.
+        const saved = (yield* SubscriptionRef.get(config)).hosts.flatMap((h) => h.alias ?? []);
+        const allowed = [...(yield* aliases), ...saved];
         yield* Effect.try({
           try: () => assertAliases(value.hosts, allowed),
           catch: () => new MonitorError({ message: "Invalid monitor host selection." }),

@@ -10,7 +10,7 @@ import * as ServerConfig from "../config.ts";
 import * as SystemMonitor from "./SystemMonitor.ts";
 
 it.effect(
-  "only an owner can persist a validated host list and disabled monitors emit no frame",
+  "only an owner can persist a validated host list, retired hosts stay removable, and disabled monitors emit no frame",
   () =>
     Effect.gen(function* () {
       const service = yield* SystemMonitor.SystemMonitor;
@@ -39,7 +39,12 @@ it.effect(
       yield* fs.remove(configPath);
       const frame = Option.getOrThrow(yield* Stream.runHead(service.frames(true)));
       assert.equal(frame?.hosts[0]?.online, false);
-      assert.equal((yield* Effect.flip(service.save(selection, true)))._tag, "MonitorError");
+      yield* service.save({ ...selection, enabled: false }, true);
+      const retiredPlusNew = [...selection.hosts, { alias: "not-a-real-host", name: "x" }];
+      assert.equal(
+        (yield* Effect.flip(service.save({ enabled: true, hosts: retiredPlusNew }, true)))._tag,
+        "MonitorError",
+      );
       yield* service.save(disabled, true);
       assert.deepEqual(
         JSON.parse(yield* fs.readFileString(stateDir + "/system-monitor.json")),

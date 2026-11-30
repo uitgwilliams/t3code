@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, MonitorConfig, MonitorOptions } from "@t3tools/contracts";
 import { ArrowDownIcon, ArrowUpIcon } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { T, useGT } from "gt-react";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -41,7 +41,6 @@ function ConnectedSettings({ environmentId }: { environmentId: EnvironmentId }) 
   const save = useAtomCommand(serverEnvironment.monitorSave);
   return state._tag === "Success" ? (
     <MonitorForm
-      key={JSON.stringify(state.value)}
       options={state.value}
       allowed={allowed && state.value.owner}
       onSave={async (input) => (await save({ environmentId, input }))._tag === "Success"}
@@ -65,16 +64,31 @@ export function MonitorForm({
 }) {
   const gt = useGT();
   const [draft, setDraft] = useState(options.config);
-  const [saved, setSaved] = useState(options.config);
   const [failed, setFailed] = useState(false);
-  const commit = async (next: MonitorConfig) => {
+  const confirmed = useRef(options.config);
+  const submitted = useRef(options.config);
+  const queue = useRef(Promise.resolve());
+  const commit = (edit: MonitorConfig) => {
+    const next = {
+      ...edit,
+      hosts: edit.hosts.map((h) =>
+        h.name.trim() ? h : { ...h, name: h.alias ?? options.hostname },
+      ),
+    };
     setDraft(next);
-    if (next.hosts.some((h) => !h.name.trim()) || JSON.stringify(next) === JSON.stringify(saved))
-      return;
-    const ok = await onSave(next).catch(() => false);
-    setFailed(!ok);
-    if (ok) setSaved(next);
-    else setDraft(saved);
+    if (JSON.stringify(next) === JSON.stringify(submitted.current)) return queue.current;
+    submitted.current = next;
+    queue.current = queue.current.then(async () => {
+      const ok = await onSave(next).catch(() => false);
+      if (ok) confirmed.current = next;
+      if (submitted.current !== next) return;
+      setFailed(!ok);
+      if (!ok) {
+        submitted.current = confirmed.current;
+        setDraft(confirmed.current);
+      }
+    });
+    return queue.current;
   };
   const choices = [
     ...draft.hosts,
