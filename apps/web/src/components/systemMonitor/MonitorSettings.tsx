@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, MonitorConfig, MonitorOptions } from "@t3tools/contracts";
 import { ArrowDownIcon, ArrowUpIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { T, useGT } from "gt-react";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -63,35 +63,28 @@ export function MonitorForm({
   onSave: (config: MonitorConfig) => Promise<boolean>;
 }) {
   const gt = useGT();
-  const [stream, setStream] = useState({ config: options.config, revision: 0 });
-  const [submission, setSubmission] = useState<{
-    config: MonitorConfig;
-    revision: number;
-    failed: boolean;
-  } | null>(null);
-  const queue = useRef(Promise.resolve());
-  if (stream.config !== options.config) {
-    setStream({ config: options.config, revision: stream.revision + 1 });
-  }
-  const config =
-    submission && !submission.failed && submission.revision === stream.revision
-      ? submission.config
-      : options.config;
+  const [submission, setSubmission] = useState<
+    | { status: "pending" | "acknowledged"; config: MonitorConfig; previous: MonitorConfig }
+    | { status: "failed" }
+    | null
+  >(null);
+  const receivedConfig =
+    submission?.status === "acknowledged" && submission.previous !== options.config;
+  if (receivedConfig) setSubmission(null);
 
-  function commit(operation: (base: MonitorConfig) => MonitorConfig) {
+  const active = submission?.status !== "failed" && !receivedConfig ? submission : null;
+  const config = active?.config ?? options.config;
+  const disabled = !allowed || active !== null;
+
+  async function commit(operation: (base: MonitorConfig) => MonitorConfig) {
+    if (disabled) return;
     const next = operation(config);
     if (JSON.stringify(next) === JSON.stringify(config)) return;
 
-    const submitted = { config: next, revision: stream.revision, failed: false };
-    setSubmission(submitted);
-    queue.current = queue.current.then(async () => {
-      const ok = await onSave(next).catch(() => false);
-      if (!ok) {
-        setSubmission((current) =>
-          current === submitted ? { ...submitted, failed: true } : current,
-        );
-      }
-    });
+    const previous = options.config;
+    setSubmission({ status: "pending", config: next, previous });
+    const ok = await onSave(next).catch(() => false);
+    setSubmission(ok ? { status: "acknowledged", config: next, previous } : { status: "failed" });
   }
 
   const choices = [
@@ -123,7 +116,7 @@ export function MonitorForm({
             <Switch
               aria-label={gt("Enable system monitor")}
               checked={config.enabled}
-              disabled={!allowed}
+              disabled={disabled}
               onCheckedChange={(enabled) => commit((base) => ({ ...base, enabled }))}
             />
           }
@@ -141,7 +134,7 @@ export function MonitorForm({
                   <Checkbox
                     aria-label={label}
                     checked={selected}
-                    disabled={!allowed}
+                    disabled={disabled}
                     onCheckedChange={(checked) =>
                       commit((base) => ({
                         ...base,
@@ -163,11 +156,9 @@ export function MonitorForm({
                         host: h.alias ?? options.hostname,
                       })}
                       name={h.name}
-                      disabled={!allowed}
+                      disabled={disabled}
                       onRename={(text) => {
-                        const name = text.trim()
-                          ? text
-                          : (h.alias ?? options.hostname).slice(0, 80);
+                        const name = text.trim() || (h.alias ?? options.hostname).slice(0, 80);
                         commit((base) => ({
                           ...base,
                           hosts: base.hosts.map((host) =>
@@ -180,7 +171,7 @@ export function MonitorForm({
                       size="icon-sm"
                       variant="ghost"
                       aria-label={gt("Move {host} up", { host: h.name })}
-                      disabled={!allowed || i === 0}
+                      disabled={disabled || i === 0}
                       onClick={() => move(h.alias, -1)}
                     >
                       <ArrowUpIcon />
@@ -189,7 +180,7 @@ export function MonitorForm({
                       size="icon-sm"
                       variant="ghost"
                       aria-label={gt("Move {host} down", { host: h.name })}
-                      disabled={!allowed || i + 1 === config.hosts.length}
+                      disabled={disabled || i + 1 === config.hosts.length}
                       onClick={() => move(h.alias, 1)}
                     >
                       <ArrowDownIcon />
@@ -204,7 +195,7 @@ export function MonitorForm({
           <T>Machines come from the Host entries in this server&apos;s SSH config.</T>
         </p>
       </SettingsSection>
-      {submission?.failed && (
+      {submission?.status === "failed" && (
         <p role="alert" className="px-4 text-destructive text-sm">
           <T>Could not save monitor settings. Check the selected hosts.</T>
         </p>
@@ -242,7 +233,7 @@ function MonitorNameInput({
         if (edit.text !== edit.original) onRename(edit.text);
       }}
       onKeyDown={(event) => {
-        if (event.key === "Enter") event.currentTarget.blur();
+        if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
       }}
     />
   );

@@ -1,6 +1,7 @@
+import type { MonitorConfig } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
 import { FrameChip } from "./SystemMonitor";
 import { MonitorForm } from "./MonitorSettings";
 import "~/index.css";
@@ -20,26 +21,37 @@ it("opens the monitor from the footer", async () => {
   await userEvent.click(screen.getByRole("button", { name: "System monitor" }));
   expect(open).toHaveBeenCalledOnce();
 });
+const hostOptions = {
+  owner: true,
+  hostname: "server",
+  aliases: ["laptop"],
+  config: { enabled: false, hosts: [{ alias: null, name: "server" }] },
+};
+
 it("saves each host change as it happens", async () => {
-  const save = vi.fn(async (_config: unknown) => true);
-  await using screen = await render(
-    <MonitorForm
-      allowed
-      options={{
-        owner: true,
-        hostname: "server",
-        aliases: ["laptop"],
-        config: { enabled: false, hosts: [{ alias: null, name: "server" }] },
-      }}
-      onSave={save}
-    />,
-  );
+  const save = vi.fn(async (_config: MonitorConfig) => true);
+  await using screen = await render(<MonitorForm allowed options={hostOptions} onSave={save} />);
+  async function echo() {
+    await screen.rerender(
+      <MonitorForm
+        allowed
+        options={{ ...hostOptions, config: save.mock.lastCall![0] }}
+        onSave={save}
+      />,
+    );
+    await expect.element(screen.getByRole("switch")).toBeEnabled();
+  }
+
   await userEvent.click(screen.getByRole("switch", { name: "Enable system monitor" }));
+  await echo();
   await userEvent.click(screen.getByRole("checkbox", { name: "laptop" }));
+  await echo();
   const name = screen.getByRole("textbox", { name: "Display name for laptop" });
   await userEvent.clear(name);
-  await userEvent.type(name, "Work{Enter}");
+  await userEvent.type(name, "  Work  {Enter}");
+  await echo();
   await userEvent.click(screen.getByRole("button", { name: "Move Work up" }));
+  await echo();
   await userEvent.click(screen.getByRole("checkbox", { name: "This server" }));
   expect(save).toHaveBeenCalledTimes(5);
   expect(save).toHaveBeenLastCalledWith({
@@ -47,33 +59,86 @@ it("saves each host change as it happens", async () => {
     hosts: [{ alias: "laptop", name: "Work" }],
   });
 });
-it("saves a quick reversal after the pending save finishes", async () => {
-  let release = () => {};
-  const save = vi.fn(
-    (_config: unknown) => new Promise<boolean>((resolve) => (release = () => resolve(true))),
-  );
-  await using screen = await render(
+
+it("disables all controls and keeps the submitted edit until the response and echo arrive", async () => {
+  const response = Promise.withResolvers<boolean>();
+  const save = vi.fn((_config: MonitorConfig) => response.promise);
+  await using screen = await render(<MonitorForm allowed options={hostOptions} onSave={save} />);
+  const laptop = screen.getByRole("checkbox", { name: "laptop" });
+  const toggle = screen.getByRole("switch");
+  const move = screen.getByRole("button", { name: "Move server down" });
+  const name = screen.getByRole("textbox", { name: "Display name for server" });
+
+  await userEvent.click(laptop);
+  await expect.element(laptop).toBeChecked();
+  await expect.element(laptop).toBeDisabled();
+  await expect.element(screen.getByRole("checkbox", { name: "This server" })).toBeDisabled();
+  await expect.element(toggle).toBeDisabled();
+  await expect.element(move).toBeDisabled();
+  await expect.element(name).toBeDisabled();
+
+  await act(() => response.resolve(true));
+  await expect.element(laptop).toBeChecked();
+  await expect.element(laptop).toBeDisabled();
+
+  await screen.rerender(
     <MonitorForm
       allowed
-      options={{
-        owner: true,
-        hostname: "server",
-        aliases: [],
-        config: { enabled: false, hosts: [{ alias: null, name: "server" }] },
-      }}
+      options={{ ...hostOptions, config: save.mock.lastCall![0] }}
       onSave={save}
     />,
   );
-  const toggle = screen.getByRole("switch", { name: "Enable system monitor" });
+  await expect.element(laptop).toBeChecked();
+  await expect.element(laptop).toBeEnabled();
+  await expect.element(toggle).toBeEnabled();
+  await expect.element(move).toBeEnabled();
+  await expect.element(name).toBeEnabled();
+});
+
+it("waits for the save response after a stream echo arrives first", async () => {
+  const response = Promise.withResolvers<boolean>();
+  const save = vi.fn((_config: MonitorConfig) => response.promise);
+  await using screen = await render(<MonitorForm allowed options={hostOptions} onSave={save} />);
+  const toggle = screen.getByRole("switch");
   await userEvent.click(toggle);
+  await screen.rerender(
+    <MonitorForm
+      allowed
+      options={{ ...hostOptions, config: save.mock.lastCall![0] }}
+      onSave={save}
+    />,
+  );
+  await expect.element(toggle).toBeChecked();
+  await expect.element(toggle).toBeDisabled();
+
+  response.resolve(true);
+  await expect.element(toggle).toBeEnabled();
+  await expect.element(toggle).toBeChecked();
+});
+
+it("ignores a second toggle during a save and accepts it after saving ends", async () => {
+  const response = Promise.withResolvers<boolean>();
+  const save = vi.fn((_config: MonitorConfig) => response.promise);
+  await using screen = await render(<MonitorForm allowed options={hostOptions} onSave={save} />);
+  const toggle = screen.getByRole("switch");
   await userEvent.click(toggle);
-  release();
-  await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(2));
-  release();
-  expect(save).toHaveBeenLastCalledWith({
-    enabled: false,
-    hosts: [{ alias: null, name: "server" }],
-  });
+  toggle.element().dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  await expect.element(toggle).toBeChecked();
+  expect(save).toHaveBeenCalledOnce();
+
+  response.resolve(true);
+  await screen.rerender(
+    <MonitorForm
+      allowed
+      options={{ ...hostOptions, config: { ...hostOptions.config, enabled: true } }}
+      onSave={save}
+    />,
+  );
+  await expect.element(toggle).toBeEnabled();
+  expect(save).toHaveBeenCalledOnce();
+  await userEvent.click(toggle);
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(save).toHaveBeenLastCalledWith(hostOptions.config);
 });
 it("shows another client's change while idle", async () => {
   const options = (enabled: boolean) => ({
@@ -141,13 +206,19 @@ it("rolls back a failing toggle after a name input is blurred without typing", a
     />,
   );
   const toggle = screen.getByRole("switch", { name: "Enable system monitor" });
-  await userEvent.click(toggle);
-  await userEvent.click(screen.getByRole("textbox", { name: "Display name for server" }));
+  const name = screen.getByRole("textbox", { name: "Display name for server" });
+  await userEvent.click(name);
   await userEvent.tab();
+  expect(save).not.toHaveBeenCalled();
+  await userEvent.click(toggle);
+  await expect.element(toggle).toBeChecked();
+  await expect.element(toggle).toBeDisabled();
   response.resolve(false);
 
   await expect.element(screen.getByRole("alert")).toBeVisible();
   await expect.element(toggle).not.toBeChecked();
+  await expect.element(toggle).toBeEnabled();
+  await expect.element(name).toBeEnabled();
   expect(save).toHaveBeenCalledOnce();
 });
 it("keeps a streamed toggle when committing a name typed across the update", async () => {
@@ -168,28 +239,6 @@ it("keeps a streamed toggle when committing a name typed across the update", asy
     enabled: true,
     hosts: [{ alias: null, name: "server box" }],
   });
-});
-it("keeps typing made while a failing save was pending", async () => {
-  let release = (_ok: boolean) => {};
-  const save = vi.fn((_config: unknown) => new Promise<boolean>((resolve) => (release = resolve)));
-  await using screen = await render(
-    <MonitorForm
-      allowed
-      options={{
-        owner: true,
-        hostname: "server",
-        aliases: [],
-        config: { enabled: false, hosts: [{ alias: null, name: "server" }] },
-      }}
-      onSave={save}
-    />,
-  );
-  await userEvent.click(screen.getByRole("switch", { name: "Enable system monitor" }));
-  const name = screen.getByRole("textbox", { name: "Display name for server" });
-  await userEvent.type(name, " box");
-  release(false);
-  await expect.element(screen.getByRole("alert")).toBeVisible();
-  await expect.element(name).toHaveValue("server box");
 });
 it("keeps controls inert without terminal access", async () => {
   await using screen = await render(
