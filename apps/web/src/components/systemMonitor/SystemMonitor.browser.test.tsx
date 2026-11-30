@@ -75,6 +75,49 @@ it("saves a quick reversal after the pending save finishes", async () => {
     hosts: [{ alias: null, name: "server" }],
   });
 });
+it("shows another client's change while idle", async () => {
+  const options = (enabled: boolean) => ({
+    owner: true,
+    hostname: "server",
+    aliases: ["laptop"],
+    config: { enabled, hosts: [{ alias: null, name: "server" }] },
+  });
+  const save = vi.fn(async (_config: unknown) => true);
+  await using screen = await render(<MonitorForm allowed options={options(false)} onSave={save} />);
+  await screen.rerender(<MonitorForm allowed options={options(true)} onSave={save} />);
+  const toggle = screen.getByRole("switch", { name: "Enable system monitor" });
+  await expect.element(toggle).toBeChecked();
+  await userEvent.click(screen.getByRole("checkbox", { name: "laptop" }));
+  expect(save).toHaveBeenLastCalledWith({
+    enabled: true,
+    hosts: [
+      { alias: null, name: "server" },
+      { alias: "laptop", name: "laptop" },
+    ],
+  });
+});
+it("keeps typing made while a failing save was pending", async () => {
+  let release = (_ok: boolean) => {};
+  const save = vi.fn((_config: unknown) => new Promise<boolean>((resolve) => (release = resolve)));
+  await using screen = await render(
+    <MonitorForm
+      allowed
+      options={{
+        owner: true,
+        hostname: "server",
+        aliases: [],
+        config: { enabled: false, hosts: [{ alias: null, name: "server" }] },
+      }}
+      onSave={save}
+    />,
+  );
+  await userEvent.click(screen.getByRole("switch", { name: "Enable system monitor" }));
+  const name = screen.getByRole("textbox", { name: "Display name for server" });
+  await userEvent.type(name, " box");
+  release(false);
+  await expect.element(screen.getByRole("alert")).toBeVisible();
+  await expect.element(name).toHaveValue("server box");
+});
 it("keeps controls inert without terminal access", async () => {
   await using screen = await render(
     <MonitorForm

@@ -63,30 +63,51 @@ export function MonitorForm({
   onSave: (config: MonitorConfig) => Promise<boolean>;
 }) {
   const gt = useGT();
-  const [draft, setDraft] = useState(options.config);
-  const [failed, setFailed] = useState(false);
-  const confirmed = useRef(options.config);
-  const submitted = useRef(options.config);
+  const [form, setForm] = useState({
+    draft: options.config,
+    seen: options.config,
+    pending: 0,
+    dirty: false,
+    failed: false,
+  });
+  const sent = useRef(options.config);
+  const edits = useRef(0);
+  const commits = useRef(0);
   const queue = useRef(Promise.resolve());
+  const { draft, failed } = form;
+  if (JSON.stringify(options.config) !== JSON.stringify(form.seen)) {
+    // Another client or our own save changed the server config; adopt it unless edits are in flight.
+    const idle = form.pending === 0 && !form.dirty;
+    setForm({ ...form, seen: options.config, draft: idle ? options.config : form.draft });
+  }
+  const setDraft = (next: MonitorConfig) => {
+    edits.current++;
+    setForm((s) => ({ ...s, draft: next, dirty: true }));
+  };
   const commit = (edit: MonitorConfig) => {
     const next = {
       ...edit,
       hosts: edit.hosts.map((h) =>
-        h.name.trim() ? h : { ...h, name: h.alias ?? options.hostname },
+        h.name.trim() ? h : { ...h, name: (h.alias ?? options.hostname).slice(0, 80) },
       ),
     };
-    setDraft(next);
-    if (JSON.stringify(next) === JSON.stringify(submitted.current)) return queue.current;
-    submitted.current = next;
+    const same = JSON.stringify(next) === JSON.stringify(form.pending ? sent.current : form.seen);
+    const ownEdit = ++edits.current;
+    setForm((s) => ({ ...s, draft: next, dirty: false, pending: s.pending + (same ? 0 : 1) }));
+    if (same) return queue.current;
+    const ownCommit = ++commits.current;
+    sent.current = next;
     queue.current = queue.current.then(async () => {
       const ok = await onSave(next).catch(() => false);
-      if (ok) confirmed.current = next;
-      if (submitted.current !== next) return;
-      setFailed(!ok);
-      if (!ok) {
-        submitted.current = confirmed.current;
-        setDraft(confirmed.current);
-      }
+      const latest = commits.current === ownCommit;
+      // Roll back only when nothing was edited after this save was submitted.
+      const rollback = !ok && edits.current === ownEdit;
+      setForm((s) => ({
+        ...s,
+        pending: s.pending - 1,
+        failed: latest ? !ok : s.failed,
+        draft: rollback ? s.seen : s.draft,
+      }));
     });
     return queue.current;
   };
