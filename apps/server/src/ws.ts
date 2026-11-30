@@ -1595,11 +1595,8 @@ export const layerWsRpc = (
       const config = yield* ServerConfig.ServerConfig;
       const lifecycleEvents = yield* ServerLifecycleEvents.ServerLifecycleEvents;
       const monitor = yield* SystemMonitor.SystemMonitor;
-      const monitorOwner =
-        currentSession.subject === "desktop-bootstrap" ||
-        currentSession.subject === EnvironmentAuth.INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT ||
-        currentSession.subject === EnvironmentAuth.CLOUD_CONNECT_SUBJECT ||
-        currentSession.subject === "reusable-dev-token-child";
+      // Monitoring runs ssh to aliases in this server's ~/.ssh/config, which a terminal can already do.
+      const monitorOwner = currentSession.scopes.includes(AuthTerminalOperateScope);
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
       const serverSettings = yield* ServerSettings.ServerSettingsService;

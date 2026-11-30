@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, MonitorHost, MonitorFrame } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
+import { Fragment } from "react";
 import { usePrimaryEnvironment } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useNowSecond } from "../../hooks/useNowSecond";
@@ -54,9 +55,9 @@ export function FrameChip({ data, onOpen }: { data: MonitorFrame; onOpen: () => 
     <SharedTooltipTrigger
       side="top"
       label={
-        <div className="space-y-1 text-xs">
+        <div className="grid grid-cols-[auto_auto_auto] items-center gap-x-2 gap-y-1 whitespace-nowrap text-xs">
           {data.hosts.map((h) => (
-            <div key={h.alias ?? ""} className="flex items-center gap-2">
+            <Fragment key={h.alias ?? ""}>
               <MiniBar host={h} />
               <b>{h.name}</b>
               <span>
@@ -68,9 +69,9 @@ export function FrameChip({ data, onOpen }: { data: MonitorFrame; onOpen: () => 
                     })
                   : offline(h, data.updated, gt)}
               </span>
-            </div>
+            </Fragment>
           ))}
-          <div className="border-t pt-1">
+          <div className="col-span-3 border-t pt-1">
             {data.queue ? (
               <>
                 {gt("CI · {n} running", { n: c.running })} ·{" "}
