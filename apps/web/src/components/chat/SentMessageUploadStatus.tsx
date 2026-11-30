@@ -52,7 +52,8 @@ export function SentMessageUploadStatus({
     150,
   );
   const label = summary === null || !shown ? null : uploadStatusLabel(gt, summary, imagesOnly);
-  // Percent steps would be re-announced every 5%; the live region only states the phase.
+  // Percent steps would be re-announced every 5%; the live region only states the phase,
+  // while the visible line (outside it) keeps the current percent readable on demand.
   // It stays mounted so screen readers announce its first update.
   const phase =
     summary === null || !shown
@@ -64,9 +65,7 @@ export function SentMessageUploadStatus({
         {phase}
       </span>
       {label === null ? null : (
-        <p aria-hidden className="me-1 text-muted-foreground text-xs tabular-nums">
-          {label}
-        </p>
+        <p className="me-1 text-muted-foreground text-xs tabular-nums">{label}</p>
       )}
     </>
   );
