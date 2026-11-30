@@ -1,3 +1,4 @@
+import { MonitorConfig, MonitorError, MonitorFrame, MonitorOptions } from "./systemMonitor.ts";
 import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
@@ -632,6 +633,9 @@ export const WS_METHODS = {
   peerLinksThreadItem: "peerLinks.threadItem",
   peerLinksPairClient: "peerLinks.pairClient",
   peerLinksPairLink: "peerLinks.pairLink",
+  serverMonitorFrames: "server.monitorFrames",
+  serverMonitorOptions: "server.monitorOptions",
+  serverMonitorSave: "server.monitorSave",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -2629,6 +2633,22 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerRunStorageCleanupRpc,
   WsServerGetStorageCleanupReportRpc,
   WsServerGetDatabaseStorageRpc,
+  Rpc.make(WS_METHODS.serverMonitorFrames, {
+    payload: Schema.Struct({ details: Schema.Boolean }),
+    success: Schema.NullOr(MonitorFrame),
+    stream: true,
+    error: EnvironmentAuthorizationError,
+  }),
+  Rpc.make(WS_METHODS.serverMonitorOptions, {
+    payload: Schema.Struct({}),
+    success: MonitorOptions,
+    stream: true,
+    error: EnvironmentAuthorizationError,
+  }),
+  Rpc.make(WS_METHODS.serverMonitorSave, {
+    payload: MonitorConfig,
+    error: Schema.Union([EnvironmentAuthorizationError, MonitorError]),
+  }),
   WsServerGetSettingsRpc,
   WsServerReclaimDatabaseSpaceRpc,
   WsServerUpdateSettingsRpc,

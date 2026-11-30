@@ -32,6 +32,7 @@ import {
   useSidebarMobile,
 } from "../ui/sidebar";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
+import { MonitorChip } from "../systemMonitor/SystemMonitor";
 import { SidebarUsageCounters } from "./SidebarUsageCounters";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
 import { SidebarHostPressureWarning } from "./SidebarHostPressureWarning";
@@ -277,6 +278,12 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
           }
         />
       )}
+      <MonitorChip
+        onOpen={() => {
+          closeMobileSidebar();
+          void navigate({ to: "/system-monitor" });
+        }}
+      />
       <SidebarThreadUndoNotice />
       <SidebarUpdatePill />
       {isOnUtilityPage ? null : (
