@@ -73,8 +73,6 @@ const decodeJobs = Schema.decodeEffect(
   ),
 );
 
-// While any Actions job is unfinished, every Actions job gets an estimate so progress can weigh
-// finished workflows too.
 function runIdFor(input: ProviderRepositoryRef, check: PullRequestChecks["checks"][number]) {
   if (check.url === null) return undefined;
   const url = URL.parse(check.url);
@@ -184,6 +182,8 @@ const makeCheckEstimates = Effect.gen(function* () {
     runs: ReadonlyArray<KnownWorkflowRun> | null,
   ) {
     const runIds = checks.map((check) => runIdFor(input, check));
+    // While any Actions job is unfinished, every Actions job gets an estimate so progress can
+    // weigh finished workflows too.
     if (!runIds.some((id, index) => id !== undefined && checks[index]?.status === "pending")) {
       return checks;
     }
