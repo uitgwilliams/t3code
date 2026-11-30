@@ -134,15 +134,17 @@ const makeCheckEstimates = Effect.gen(function* () {
     runIds: ReadonlyArray<string | undefined>,
     runs: ReadonlyArray<KnownWorkflowRun> | null,
     fingerprint: string,
+    cachedOnly: boolean,
   ) {
+    const read = <A, E, R>(cache: Cache.Cache<string, A, E, R>, key: string) =>
+      cachedOnly ? Cache.getSuccess(cache, key) : Effect.option(Cache.get(cache, key));
     const cacheKeyPrefix = `${fingerprint}\0${input.host}\0${input.repository}\0`;
     const workflowByRun = new Map(runs?.map((run) => [String(run.id), run.workflow_id]));
     if (runs === null) {
       const fetched = yield* Effect.forEach(
         new Set(runIds.filter((id) => id !== undefined)),
         (id) =>
-          Cache.get(workflowIdsByRun, `${cacheKeyPrefix}${id}`).pipe(
-            Effect.option,
+          read(workflowIdsByRun, `${cacheKeyPrefix}${id}`).pipe(
             Effect.map((workflowId) => [id, workflowId] as const),
           ),
         { concurrency: 3 },
@@ -157,9 +159,8 @@ const makeCheckEstimates = Effect.gen(function* () {
       yield* Effect.forEach(
         uniqueWorkflowIds,
         (id) =>
-          Cache.get(histories, `${cacheKeyPrefix}${id}`).pipe(
-            Effect.orElseSucceed(() => []),
-            Effect.map((jobs) => [id, jobs] as const),
+          read(histories, `${cacheKeyPrefix}${id}`).pipe(
+            Effect.map((jobs) => [id, Option.getOrElse(jobs, () => [])] as const),
           ),
         { concurrency: 3 },
       ),
@@ -188,7 +189,7 @@ const makeCheckEstimates = Effect.gen(function* () {
     }
 
     const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
-    const enrich = Effect.gen(function* () {
+    const enrich = Effect.fnUntraced(function* (cachedOnly: boolean) {
       const credential =
         pinned ??
         (yield* api.credential(input.host).pipe(
@@ -199,14 +200,19 @@ const makeCheckEstimates = Effect.gen(function* () {
             ...(held.source === undefined ? {} : { source: held.source }),
           })),
         ));
-      return yield* estimate(input, checks, runIds, runs, credential.credentialFingerprint).pipe(
-        Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, credential),
-      );
+      return yield* estimate(
+        input,
+        checks,
+        runIds,
+        runs,
+        credential.credentialFingerprint,
+        cachedOnly,
+      ).pipe(Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, credential));
     });
     // The request can stop waiting while the service still owns the history lookup.
     const worker = yield* workers
       .withPermitsIfAvailable(1)(
-        enrich.pipe(
+        enrich(false).pipe(
           Effect.timeoutOrElse({ duration: "20 seconds", orElse: () => Effect.succeed(checks) }),
           Effect.orElseSucceed(() => checks),
         ),
@@ -214,7 +220,11 @@ const makeCheckEstimates = Effect.gen(function* () {
       .pipe(Effect.forkIn(scope));
     return yield* Fiber.join(worker).pipe(
       Effect.map((result) => Option.getOrElse(result, () => checks)),
-      Effect.timeoutOrElse({ duration: "2 seconds", orElse: () => Effect.succeed(checks) }),
+      // One slow workflow history should not hide estimates that are already cached.
+      Effect.timeoutOrElse({
+        duration: "2 seconds",
+        orElse: () => enrich(true).pipe(Effect.orElseSucceed(() => checks)),
+      }),
     );
   });
 });

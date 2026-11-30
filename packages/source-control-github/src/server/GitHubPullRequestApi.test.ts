@@ -3382,6 +3382,75 @@ layer("GitHubPullRequestApi.layer", (it) => {
     ),
   );
 
+  it.effect("keeps cached estimates when another workflow's history is slow", () =>
+    Effect.gen(function* () {
+      const sha = "a".repeat(40);
+      mockedExecute.mockImplementation((call) => {
+        if (call.kind !== "rest") return Effect.die("Expected REST");
+        if (call.ifNoneMatch) return Effect.succeed(output("", false, false, {}, 304));
+        let body: unknown = {};
+        if (call.path.endsWith("/pulls/7")) {
+          body = { head: { sha, repo: { id: 1 } }, base: { repo: { id: 1 } } };
+        } else if (call.path.includes("actions/runs?")) {
+          body = {
+            workflow_runs: [
+              { id: 42, workflow_id: 8 },
+              { id: 52, workflow_id: 9 },
+            ],
+          };
+        } else if (call.path.includes("actions/workflows/8/runs?")) {
+          body = { workflow_runs: [{ id: 41 }] };
+        } else if (call.path.includes("actions/workflows/9/runs?")) {
+          return Effect.succeed(output(encodeJson({ workflow_runs: [{ id: 51 }] }))).pipe(
+            Effect.delay("3 seconds"),
+          );
+        } else if (/actions\/runs\/[45]1\/jobs\?/.test(call.path)) {
+          body = {
+            jobs: ["Test", "Lint"].map((name) => ({
+              name,
+              conclusion: "success",
+              started_at: "2026-11-27T18:50:00Z",
+              completed_at: "2026-11-27T19:00:00Z",
+            })),
+          };
+        }
+        return Effect.succeed(output(encodeJson(body), false, false, { etag: "same" }));
+      });
+      const test = {
+        name: "Test",
+        status: "pending" as const,
+        description: null,
+        url: "https://github.com/acme/web/actions/runs/42/job/43",
+        startedAt: "2026-11-27T19:10:00Z",
+      };
+      const lint = {
+        name: "Lint",
+        status: "success" as const,
+        description: null,
+        url: "https://github.com/acme/web/actions/runs/52/job/53",
+      };
+      const revalidate = yield* makeChecksRevalidator;
+      const read = (checks: ReadonlyArray<typeof test | typeof lint>) =>
+        revalidate(
+          pullRequestInput,
+          Effect.succeed({ state: "open", headSha: sha, workflowApprovalsRequired: 0, checks }),
+        );
+      expect((yield* read([test])).checks[0]?.estimatedDurationMs).toBe(600_000);
+      yield* TestClock.adjust("6 minutes");
+      const waiting = yield* Effect.forkChild(read([test, lint]));
+      yield* TestClock.adjust("2 seconds");
+      expect((yield* Fiber.join(waiting)).checks.map((check) => check.estimatedDurationMs)).toEqual(
+        [600_000, undefined],
+      );
+    }).pipe(
+      Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+        host: "github.com",
+        token: Redacted.make("token"),
+        credentialFingerprint: "slow-workflow-history",
+      }),
+    ),
+  );
+
   it.effect("counts revalidated runs that wait on a maintainer as GitHub reports them", () =>
     Effect.gen(function* () {
       workflowApprovalRoutes(() => workflowApprovalDetail(), heads([7]), workflowRuns([]));
