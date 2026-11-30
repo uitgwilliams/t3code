@@ -37,6 +37,19 @@ describe("estimateThreadCiProgress", () => {
     expect(started).toMatchObject({ state: "running", percent: 92, remainingMs: 600_000 });
   });
 
+  it("gives finished checks without history no weight", () => {
+    const { startedAt: _, estimatedDurationMs: __, ...unstarted } = running;
+    const quick = ["Size", "Budget", "Vouch"].map((name) => ({
+      ...unstarted,
+      name,
+      status: "success" as const,
+    }));
+    const { startedAt: ___, ...queuedJob } = running;
+    expect(estimateThreadCiProgress([...quick, { ...queuedJob, queued: true }], now)).toMatchObject(
+      { state: "queued", percent: 0 },
+    );
+  });
+
   it("leaves skipped jobs and unexpanded workflows out of the count", () => {
     const { startedAt: _, ...unstarted } = running;
     const skipped = Array.from({ length: 12 }, (_, index) => ({

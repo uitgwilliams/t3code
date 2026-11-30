@@ -67,7 +67,8 @@ function workDonePercent(checks: ReadonlyArray<PullRequestCheck>, now: number) {
   let total = 0;
   let done = 0;
   for (const check of jobs) {
-    const weight = check.estimatedDurationMs ?? typical;
+    // A finished check with no history (e.g. a non-Actions status) carries no measurable work.
+    const weight = check.estimatedDurationMs ?? (check.status === "pending" ? typical : 0);
     total += weight;
     if (check.status !== "pending") done += weight;
     else if (check.queued !== true) {
