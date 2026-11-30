@@ -26,7 +26,45 @@ describe("estimateThreadCiProgress", () => {
         [running, { name: "Build", status: "pending", queued: true, description: null, url: null }],
         now,
       ),
-    ).toMatchObject({ state: "running", percent: null, remainingMs: null });
+    ).toMatchObject({ state: "running", percent: 30, remainingMs: null, queuedCount: 1 });
+  });
+
+  it("weighs queued and finished jobs by their history while runners are busy", () => {
+    const queued: PullRequestCheck = {
+      name: "Test Web",
+      status: "pending",
+      queued: true,
+      description: null,
+      url: null,
+      estimatedDurationMs: 400_000,
+    };
+    const lint: PullRequestCheck = { ...queued, name: "Lint", status: "success", queued: false };
+    // Done: lint 400s + 360s of the running job; total: 400 + 600 + 400.
+    expect(estimateThreadCiProgress([lint, running, queued], now)).toMatchObject({
+      state: "running",
+      percent: 54,
+      remainingMs: null,
+      queuedCount: 1,
+    });
+    // Between jobs on a single runner, finished work still shows.
+    expect(estimateThreadCiProgress([lint, queued], now)).toMatchObject({
+      state: "queued",
+      percent: 50,
+      queuedCount: 1,
+    });
+  });
+
+  it("has no percent when no job has history", () => {
+    const { estimatedDurationMs: _, startedAt: __, ...unstarted } = running;
+    expect(
+      estimateThreadCiProgress(
+        [
+          { ...unstarted, startedAt: running.startedAt },
+          { ...unstarted, queued: true },
+        ],
+        now,
+      ),
+    ).toMatchObject({ state: "running", percent: null, queuedCount: 1 });
   });
 
   it("holds below 100 percent when a job runs long", () => {
