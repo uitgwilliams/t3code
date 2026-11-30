@@ -3906,14 +3906,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         );
                       }
                       const { lead, members } = group;
-                      const folderLeadCopy = section !== "pinned" && lead.pinnedAt != null;
+                      const folderLeadCopy = folderRow !== undefined && lead.pinnedAt != null;
                       const leadRowKey = folderLeadCopy
                         ? `project-lead:${threadShellKey(lead)}`
                         : threadShellKey(lead);
                       return (
                         <SidebarLeadGroup
                           key={folderLeadCopy ? leadRowKey : key}
-                          compact={section === "pinned"}
+                          compact={section === "pinned" && projectFolders !== null}
                           lead={lead}
                           members={members}
                           currentThreadKey={routeThreadKey}
@@ -4059,11 +4059,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               isDropTarget={dragTargetSection === "active"}
                             />,
                           );
-                          for (const lead of pinnedThreads) {
-                            if (byLead.has(projectLeadThreadKey(lead))) {
-                              items.push(renderLeadAwareRow(lead, "active"));
-                            }
-                          }
                           break;
                         case "working-header":
                           items.push(

@@ -1354,9 +1354,14 @@ it("only loads in-scope lead families and omits nested workers from Working", as
   );
 });
 
-it.each([false, true])(
-  "keeps the project lead and its workers together with pinned=%s",
-  async (pinned) => {
+it.each([
+  { folders: false, pinned: false },
+  { folders: false, pinned: true },
+  { folders: true, pinned: false },
+  { folders: true, pinned: true },
+])(
+  "renders one lead group with folders=$folders and pinned=$pinned",
+  async ({ folders, pinned }) => {
     const active = project("lead-project");
     const lead = {
       ...threadShell(active.id, pinned ? 40 : 41),
@@ -1372,7 +1377,7 @@ it.each([false, true])(
     const projectRef = scopeProjectRef(active.environmentId, active.id);
     const previousSettings = getClientSettings();
     using _settings = { [Symbol.dispose]: () => __setClientSettingsForTests(previousSettings) };
-    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: folders });
     vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: lead.id }]);
     vi.mocked(useQuietThreadShells).mockReturnValue([lead, worker]);
     vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
@@ -1400,11 +1405,24 @@ it.each([false, true])(
     const leadRow = toggle.element().closest("[data-thread-item]");
     const workerRow = workerTitle.element().closest("[data-thread-item]");
     expect(leadRow?.nextElementSibling).toBe(workerRow);
-    const folder = screen.container.querySelector('[data-testid="sidebar-project-folder"]')!;
-    expect(folder.compareDocumentPosition(leadRow!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    const leadTitles = screen.container.querySelectorAll("[data-thread-item]");
-    expect([...leadTitles].filter((row) => row.textContent?.includes(lead.title))).toHaveLength(
-      pinned ? 2 : 1,
-    );
+    const leadRows = [...screen.container.querySelectorAll(`[data-thread-item$=":${lead.id}"]`)];
+    const folder = screen.container.querySelector('[data-testid="sidebar-project-folder"]');
+    if (folders && pinned) {
+      expect(leadRows).toHaveLength(2);
+      expect(leadRows[0]?.querySelector("[aria-expanded]")).toBeNull();
+      expect(leadRows[0]?.compareDocumentPosition(folder!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(leadRows[1]).toBe(leadRow);
+    } else {
+      expect(leadRows).toEqual([leadRow]);
+    }
+    if (folders) {
+      expect(folder?.compareDocumentPosition(leadRow!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    } else if (pinned) {
+      expect(
+        leadRow?.compareDocumentPosition(
+          screen.container.querySelector('[data-testid="sidebar-active-placeholder"]')!,
+        ),
+      ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    }
   },
 );
