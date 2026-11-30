@@ -74,7 +74,7 @@ it("shows reset details, toggles auto-order, and preserves manual drag order", a
 
   const codex = screen.getByRole("button", { name: /Codex.*Weekly.*68% remaining/ });
   const claude = screen.getByRole("button", { name: /Claude.*Weekly.*41% remaining/ });
-  const autoOrder = page.getByRole("menuitemradio", { name: "Auto-order by remaining" });
+  const autoOrder = page.getByRole("menuitemcheckbox", { name: "Auto-order by remaining" });
 
   await expect.element(screen.getByRole("button").first()).toHaveTextContent("41%");
   await userEvent.dragAndDrop(claude, codex, { steps: 12 });
