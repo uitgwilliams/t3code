@@ -36,7 +36,9 @@ export function estimateThreadCiProgress(checks: ReadonlyArray<PullRequestCheck>
     null,
   );
   const overrunMs = Math.max(0, ...timings.map((job) => -job.remainingMs));
-  const queuedCount = pending.filter((check) => check.queued === true).length;
+  const queuedCount = pending.filter(
+    (check) => check.queued === true && check.placeholder !== true,
+  ).length;
   const completeEstimate =
     state === "running" && timings.length === pending.length ? longest : null;
   return {
@@ -45,7 +47,7 @@ export function estimateThreadCiProgress(checks: ReadonlyArray<PullRequestCheck>
       state === "passed"
         ? 100
         : state === "running" || state === "queued"
-          ? (completeEstimate?.percent ?? workDonePercent(checks, now))
+          ? workDonePercent(checks, now)
           : null,
     remainingMs: overrunMs > 0 ? null : (completeEstimate?.remainingMs ?? null),
     overrunMs,
@@ -58,7 +60,7 @@ export function estimateThreadCiProgress(checks: ReadonlyArray<PullRequestCheck>
  * queued jobs count as work still to do instead of hiding progress until the queue drains.
  */
 function workDonePercent(checks: ReadonlyArray<PullRequestCheck>, now: number) {
-  const jobs = checks.filter((check) => check.placeholder !== true);
+  const jobs = checks.filter((check) => check.placeholder !== true && check.status !== "skipped");
   const known = jobs.flatMap((check) => check.estimatedDurationMs ?? []);
   if (known.length === 0) return null;
   const typical = known.reduce((sum, duration) => sum + duration, 0) / known.length;

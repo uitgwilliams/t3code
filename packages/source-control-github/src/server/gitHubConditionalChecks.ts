@@ -73,7 +73,7 @@ const decodeJobs = Schema.decodeEffect(
   ),
 );
 
-// Queued and finished jobs get estimates too, so progress can weigh the whole run's work.
+// Every job in an unfinished run gets an estimate, so progress can weigh the whole run's work.
 function runIdFor(input: ProviderRepositoryRef, check: PullRequestChecks["checks"][number]) {
   if (check.url === null) return undefined;
   const url = URL.parse(check.url);
@@ -106,7 +106,7 @@ const makeCheckEstimates = Effect.gen(function* () {
         }
         return run.workflow_id;
       }),
-    { capacity: 256, timeToLive: (exit) => (Exit.isSuccess(exit) ? "24 hours" : 0) },
+    { capacity: 256, timeToLive: (exit) => (Exit.isSuccess(exit) ? "24 hours" : "1 minute") },
   );
   const histories = yield* Cache.makeWith(
     (key: string) =>
@@ -122,7 +122,8 @@ const makeCheckEstimates = Effect.gen(function* () {
         const jobs = yield* get(`runs/${previous.id}/jobs?filter=latest&per_page=100`);
         return (yield* decodeJobs(jobs.body)).jobs;
       }),
-    { capacity: 128, timeToLive: (exit) => (Exit.isSuccess(exit) ? "1 hour" : 0) },
+    // Estimates are optional, so a failing lookup backs off instead of retrying every refresh.
+    { capacity: 128, timeToLive: (exit) => (Exit.isSuccess(exit) ? "1 hour" : "1 minute") },
   );
   const scope = yield* Effect.scope;
   const workers = Semaphore.makeUnsafe(8);
@@ -180,8 +181,11 @@ const makeCheckEstimates = Effect.gen(function* () {
     checks: PullRequestChecks["checks"],
     runs: ReadonlyArray<KnownWorkflowRun> | null,
   ) {
-    if (!checks.some((check) => check.status === "pending")) return checks;
-    const runIds = checks.map((check) => runIdFor(input, check));
+    const allRunIds = checks.map((check) => runIdFor(input, check));
+    const unfinishedRuns = new Set(
+      allRunIds.filter((id, index) => id !== undefined && checks[index]?.status === "pending"),
+    );
+    const runIds = allRunIds.map((id) => (unfinishedRuns.has(id) ? id : undefined));
     if (runIds.every((id) => id === undefined)) return checks;
 
     const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;

@@ -14,10 +14,40 @@ const running: PullRequestCheck = {
 };
 
 describe("estimateThreadCiProgress", () => {
-  it("uses the longest remaining parallel job", () => {
+  it("weighs parallel jobs together and takes the ETA from the longest one", () => {
+    // Done: 360s of each job; total: 600 + 420.
     expect(
       estimateThreadCiProgress([running, { ...running, estimatedDurationMs: 420_000 }], now),
-    ).toMatchObject({ state: "running", percent: 60, remainingMs: 240_000 });
+    ).toMatchObject({ state: "running", percent: 70, remainingMs: 240_000 });
+  });
+
+  it("keeps progress when the last queued job starts", () => {
+    const finished = Array.from({ length: 12 }, (_, index) => ({
+      ...running,
+      name: `Job ${index}`,
+      status: "success" as const,
+    }));
+    const { startedAt: _, ...last } = running;
+    const queued = estimateThreadCiProgress([...finished, { ...last, queued: true }], now);
+    const started = estimateThreadCiProgress(
+      [...finished, { ...last, startedAt: "2026-11-27T19:00:00Z" }],
+      now,
+    );
+    expect(queued).toMatchObject({ state: "queued", percent: 92 });
+    expect(started).toMatchObject({ state: "running", percent: 92, remainingMs: 600_000 });
+  });
+
+  it("leaves skipped jobs and unexpanded workflows out of the count", () => {
+    const { startedAt: _, ...unstarted } = running;
+    const skipped = Array.from({ length: 12 }, (_, index) => ({
+      ...unstarted,
+      name: `Matrix ${index}`,
+      status: "skipped" as const,
+    }));
+    const placeholder = { ...unstarted, name: "Release", queued: true, placeholder: true };
+    expect(
+      estimateThreadCiProgress([...skipped, { ...unstarted, queued: true }, placeholder], now),
+    ).toMatchObject({ state: "queued", percent: 0, queuedCount: 1 });
   });
 
   it("withholds an ETA if another job is still queued", () => {

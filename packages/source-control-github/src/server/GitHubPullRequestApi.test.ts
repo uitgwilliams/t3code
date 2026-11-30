@@ -3190,7 +3190,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
   );
 
   it.effect.each(["pinned", "unpinned", "unavailable", "missing workflow id"] as const)(
-    "caches workflow IDs and retries failed workflow history lookups ($0)",
+    "caches workflow IDs and retries failed workflow history lookups after a minute ($0)",
     (mode) =>
       Effect.gen(function* () {
         const sha = "a".repeat(40);
@@ -3265,11 +3265,15 @@ layer("GitHubPullRequestApi.layer", (it) => {
         if (mode === "missing workflow id") {
           expect((yield* read).checks[0]?.estimatedDurationMs).toBeUndefined();
           expect(historyReads).toBe(0);
+          yield* TestClock.adjust("1 minute");
         }
         expect((yield* read).checks.map((check) => check.estimatedDurationMs)).toEqual([
           undefined,
           undefined,
         ]);
+        yield* read;
+        expect(historyReads).toBe(1);
+        yield* TestClock.adjust("1 minute");
         const waiting = yield* Effect.forkChild(read);
         yield* TestClock.adjust("2 seconds");
         expect(
@@ -3323,7 +3327,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         name,
         status,
         description: null,
-        url: `https://github.com/acme/web/actions/runs/42/job/${43 + index}`,
+        url: `https://github.com/acme/web/actions/runs/42/job/${43 + index}` as string | null,
         ...(queued ? { queued: true } : {}),
         ...(status === "pending" && !queued ? { startedAt: "2026-11-27T19:10:00Z" } : {}),
       });
@@ -3340,6 +3344,11 @@ layer("GitHubPullRequestApi.layer", (it) => {
         undefined,
         undefined,
       ]);
+      expect(restCallsTo("/actions/workflows/")).toEqual([]);
+      const external = { ...job("Deploy", 3, "pending"), url: null };
+      expect(
+        (yield* read([...finished, external])).checks.map((check) => check.estimatedDurationMs),
+      ).toEqual([undefined, undefined, undefined]);
       expect(restCallsTo("/actions/workflows/")).toEqual([]);
       const unfinished = [
         job("Lint", 0, "success"),
