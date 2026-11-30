@@ -1,3 +1,4 @@
+import { pullRequestCheckDisplayName } from "@t3tools/client-runtime/pull-request-checks";
 import { pullRequestCommentPreview } from "./pullRequestMarkdown.logic";
 import { parsePullRequestAnchor } from "@t3tools/shared/pullRequestAnchor";
 import { holdLinkedNodeInView, holdScrollTop } from "./holdLinkedNodeInView";
@@ -1157,7 +1158,9 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
                       )}
                     >
                       <PullRequestCheckStatusIcon status={check.status} />
-                      <span className="min-w-0 flex-1 wrap-anywhere">{check.name}</span>
+                      <span className="min-w-0 flex-1 wrap-anywhere">
+                        {pullRequestCheckDisplayName(check.name)}
+                      </span>
                       <span className="shrink-0 text-muted-foreground">
                         {pullRequestCheckStatusLabel(check, resolve)}
                       </span>

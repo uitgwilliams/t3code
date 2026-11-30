@@ -1,3 +1,4 @@
+import { pullRequestCheckDisplayName } from "@t3tools/client-runtime/pull-request-checks";
 import { parsePullRequestAnchor } from "@t3tools/shared/pullRequestAnchor";
 import { usePullRequestConnected } from "./usePullRequestConnected";
 import { useAtomValue } from "@effect/atom-react";
@@ -179,7 +180,7 @@ export function PullRequestChecksRow(props: RowProps) {
               return (
                 <PullRequestCardRow
                   key={`${check.name}:${url}`}
-                  title={check.name}
+                  title={pullRequestCheckDisplayName(check.name)}
                   icon={status.icon}
                   tint={status.tint}
                   value={status.label}

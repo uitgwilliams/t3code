@@ -23,6 +23,18 @@ vi.mock(import("~/state/query"), async (original) => ({
                 startedAt: "2026-11-27T18:54:00Z",
                 estimatedDurationMs: 600_000,
               },
+              {
+                name: "Test Web ${{ matrix.shard }}",
+                status: "skipped",
+                description: null,
+                url: null,
+              },
+              {
+                name: "Test Web (${{ matrix.browser }})",
+                status: "skipped",
+                description: null,
+                url: null,
+              },
             ],
           }),
     )) as never,
@@ -68,4 +80,14 @@ it("hides the strip when the provider returns a settled null checks response", a
   await using _screen = await render(strip());
   await expect.element(page.getByText("Waiting for checks")).not.toBeInTheDocument();
   await expect.element(page.getByText("#7")).not.toBeInTheDocument();
+});
+
+it("keeps skipped matrix jobs with the same display name as separate rows", async () => {
+  queryResult.settledNull = false;
+  await using _screen = await render(strip());
+  await userEvent.tab();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("Test Web", { exact: false }).first()).toBeVisible();
+  await expect.element(page.getByText("Test Web", { exact: false })).toHaveLength(2);
+  await expect.element(page.getByText("matrix.", { exact: false })).not.toBeInTheDocument();
 });

@@ -1,3 +1,4 @@
+import { pullRequestCheckDisplayName } from "@t3tools/client-runtime/pull-request-checks";
 import type * as React from "react";
 import type {
   EnvironmentId,
@@ -98,8 +99,12 @@ function ChecksBody({
               >
                 <PullRequestCheckStatusIcon status={check.status} />
                 <SharedTooltipTrigger
-                  render={<span className="min-w-0 truncate">{check.name}</span>}
-                  label={check.description ?? check.name}
+                  render={
+                    <span className="min-w-0 truncate">
+                      {pullRequestCheckDisplayName(check.name)}
+                    </span>
+                  }
+                  label={check.description ?? pullRequestCheckDisplayName(check.name)}
                 />
                 <span className="justify-self-end whitespace-nowrap text-muted-foreground">
                   {pullRequestCheckStatusLabel(check, resolve)}
