@@ -182,7 +182,6 @@ function uploadBytes(input: {
       }
     });
     xhr.addEventListener("error", () => reject(new Error(m(msg("Upload failed")))));
-    xhr.addEventListener("timeout", () => reject(new Error(m(msg("Upload timed out")))));
     xhr.addEventListener("abort", () => reject(new Error(m(msg("Upload cancelled")))));
     xhr.addEventListener("loadend", cleanup);
     input.signal.addEventListener("abort", abort, { once: true });

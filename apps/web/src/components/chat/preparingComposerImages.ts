@@ -2,6 +2,8 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
 import { useEffect, useRef } from "react";
+import { msg } from "gt-react";
+import { m } from "../../i18n/messages";
 import { create } from "zustand";
 
 import {
@@ -41,19 +43,28 @@ export function takePreparingComposerImages(
     file: image.file,
     mimeType: image.file.type,
     sizeBytes: image.file.size,
-    previewUrl: URL.createObjectURL(image.file),
+    previewUrl: image.hidden ? "" : URL.createObjectURL(image.file),
   }));
   const ready = Promise.all(
     images.map(
-      (image) => new Promise<PreparedSendImage>((resolve) => submittedImages.set(image, resolve)),
+      (image) =>
+        new Promise<PreparedSendImage>((resolve) => {
+          const timer = setTimeout(() => resolve({ error: m(msg("Upload timed out")) }), 60_000);
+          submittedImages.set(image, (result) => {
+            clearTimeout(timer);
+            resolve(result);
+          });
+        }),
     ),
   ).then((results) => {
     const seen = new Set(existing.map(composerImageDedupKey));
     const prepared: ComposerImageAttachment[] = [];
+    const rejected: File[] = [];
     let error: string | undefined;
     for (const [index, result] of results.entries()) {
       if ("error" in result) {
         error = result.error;
+        rejected.push(images[index]!.file);
         continue;
       }
       const { file } = result;
@@ -67,12 +78,12 @@ export function takePreparingComposerImages(
       const key = composerImageDedupKey(image);
       if (seen.has(key)) continue;
       seen.add(key);
-      prepared.push(image);
+      prepared.push(image.previewUrl ? image : { ...image, previewUrl: URL.createObjectURL(file) });
     }
-    return { prepared, error };
+    return { prepared, rejected, error };
   });
   removePreparingComposerImages(targetKey, new Set(images.map((image) => image.id)));
-  return { previews, ready };
+  return { previews: previews.filter((image) => image.previewUrl), ready };
 }
 
 export function preparingImageWasSubmitted(image: PreparingComposerImage) {

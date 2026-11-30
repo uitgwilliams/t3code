@@ -17,6 +17,8 @@ import {
   planComposerTurn,
   deriveComposerSendTitle,
   snapshotComposerSend,
+  cloneComposerImageForRetry,
+  type ComposerSendSnapshot,
   withMessageContext,
   makeThreadErrorSetter,
 } from "../ChatView.logic";
@@ -304,6 +306,25 @@ interface ComposerSendInput {
   readonly linkCheckoutPullRequest: (threadRef: ScopedThreadRef, url: string) => void;
 }
 
+type DetachedSend = {
+  readonly prompt: string;
+  readonly sendContext: ReturnType<NonNullable<ComposerHandleRef["current"]>["getSendContext"]>;
+  readonly retry?: { replyTo: ComposerSendSnapshot["replyTo"]; accept: () => void };
+};
+
+// Toast actions can outlive the ChatView that originally submitted the message.
+const mountedComposers = new Map<
+  string,
+  {
+    retrySend: (
+      mode: ComposerDispatchMode,
+      intent: ComposerSubmissionIntent,
+      input: DetachedSend,
+    ) => Promise<void>;
+    composerRef: ComposerHandleRef;
+  }
+>();
+
 /**
  * Everything the composer's send button can start: a turn on this thread or a new one,
  * a multiple-model start, a queued or steering message, a plan follow-up or implementation
@@ -432,16 +453,17 @@ export function useComposerSend(input: ComposerSendInput) {
       annotation: PreviewAnnotationPayload;
       image: ComposerImageAttachment | null;
     },
-    detachedOverride?: {
-      readonly prompt: string;
-      readonly sendContext: ReturnType<NonNullable<ComposerHandleRef["current"]>["getSendContext"]>;
-    },
-  ) => {
+    detachedOverride?: DetachedSend,
+  ): Promise<void> => {
     e?.preventDefault();
+    const retry = detachedOverride?.retry;
+    if (retry && (activePendingUserInput || queuedRunEdit.isEditing || pendingApprovals.length))
+      return;
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
     let promptAtSend = detachedOverride ? detachedOverride.prompt : promptRef.current;
     if (
+      !retry &&
       usageLimitsOffered &&
       usageLimitsKey !== null &&
       !directAnnotation &&
@@ -561,6 +583,7 @@ export function useComposerSend(input: ComposerSendInput) {
     }
     const targetKey = composerTargetKey(composerDraftTarget);
     const takesPreparingImages =
+      !retry &&
       !directAnnotation &&
       !answeringQuestion &&
       !startsSideChat &&
@@ -569,7 +592,9 @@ export function useComposerSend(input: ComposerSendInput) {
       sendCtx.shownPendingApprovalIds.length === 0;
     const preparingImages = takesPreparingImages ? getPreparingComposerImages(targetKey) : [];
     const heldForImages =
-      directAnnotation || takesPreparingImages ? null : holdComposerSend(composerDraftTarget);
+      retry || directAnnotation || takesPreparingImages
+        ? null
+        : holdComposerSend(composerDraftTarget);
     if (heldForImages) {
       if ((await heldForImages).status === "cancelled") return;
       const draftAfterHold = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
@@ -836,8 +861,9 @@ export function useComposerSend(input: ComposerSendInput) {
           previewAnnotationContextReference(directAnnotation.annotation),
         ])
       : promptAtSend;
-    const replyTo =
-      useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null;
+    const replyTo = retry
+      ? retry.replyTo
+      : (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null);
     const promptForSend = withReplyReference(draftPrompt, replyTo);
     if (warnStrandedThreadContext(promptForSend, composerThreadContexts)) return;
     if (queuedRunEdit.isEditing) {
@@ -1052,10 +1078,7 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return;
     }
-    const approvalAfterUploads =
-      baseBranchForWorktree &&
-      takesPreparingImages &&
-      preparingImages.length + composerAttachmentsSnapshot.length > 0;
+    const approvalAfterUploads = baseBranchForWorktree && preparingImages.length > 0;
     const approveWorktreeLayout = () =>
       ensureWorktreeLayoutApproved({
         environmentId,
@@ -1526,11 +1549,15 @@ export function useComposerSend(input: ComposerSendInput) {
       : null;
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
-    clearComposerDraftContent(composerDraftTarget);
-    // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
-    if (currentRouteThreadKeyRef.current === routeThreadKey) {
-      promptRef.current = "";
-      composerRef.current?.resetCursorState();
+    if (retry) {
+      retry.accept();
+    } else {
+      clearComposerDraftContent(composerDraftTarget);
+      // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
+      if (currentRouteThreadKeyRef.current === routeThreadKey) {
+        promptRef.current = "";
+        composerRef.current?.resetCursorState();
+      }
     }
 
     const threadCreateModelSelection = createModelSelection(
@@ -1556,46 +1583,11 @@ export function useComposerSend(input: ComposerSendInput) {
       }
     }
 
-    let turnAttachmentsResult = await settledAttachments;
-    let editingFailedUpload = false;
-    while (turnAttachmentsResult._tag === "Failure") {
-      const failedUpload = composerAttachmentsSnapshot
-        .map(({ id }) => readAttachmentUpload(id))
-        .find((upload) => upload?.status === "failed");
-      // A transfer retry cannot recover an image that failed to compress.
-      if (failure !== null || !failedUpload || (submitted && (await submitted.ready).error)) break;
-      const choice = Promise.withResolvers<"retry" | "edit" | "dismiss">();
-      const alert = toastManager.add({
-        ...stackedThreadToast({
-          type: "error",
-          title: m(msg("Message not sent")),
-          description: [
-            thrownErrorMessage(squashAtomCommandFailure(turnAttachmentsResult), m),
-            failedUpload.reason,
-          ]
-            .filter(Boolean)
-            .join(" "),
-          timeout: 0,
-          actionProps: { children: m(msg("Retry")), onClick: () => choice.resolve("retry") },
-          data: {
-            threadRef: scopeThreadRef(environmentId, threadIdForSend),
-            secondaryActionProps: {
-              children: m(msg("Edit")),
-              onClick: () => choice.resolve("edit"),
-            },
-          },
-        }),
-        onClose: () => choice.resolve("dismiss"),
-      });
-      const action = await choice.promise;
-      toastManager.close(alert);
-      if (action !== "retry") {
-        editingFailedUpload = action === "edit";
-        break;
-      }
-      startDraftAttachmentUploads(composerAttachmentsSnapshot);
-      turnAttachmentsResult = await settlePromise(() => checkAttachments(uploadAttachments()));
-    }
+    const turnAttachmentsResult = await settledAttachments;
+    const failedUpload = composerAttachmentsSnapshot
+      .map(({ id }) => readAttachmentUpload(id))
+      .find((upload) => upload?.status === "failed");
+    const preparation = submitted ? await submitted.ready : null;
     if (failure === null && turnAttachmentsResult._tag === "Failure") {
       failure = turnAttachmentsResult;
     }
@@ -1787,8 +1779,95 @@ export function useComposerSend(input: ComposerSendInput) {
       });
       // A restored draft clones its images, so the sent copies are no longer used.
       optimisticBlobPreviews.release(optimisticMessage);
-      if (
-        !editingFailedUpload &&
+      const restoreDraft = () => {
+        const store = useComposerDraftStore.getState();
+        const target = draftId
+          ? (store.getPromotedDraftRedirect(draftId) ?? composerDraftTarget)
+          : composerDraftTarget;
+        restoreComposerDraft(target, sendSnapshot);
+        const restored = store.getComposerDraft(target);
+        if (restored && isCurrentRouteThread()) {
+          promptRef.current = restored.prompt;
+          composerImagesRef.current = restored.images;
+          composerFilesRef.current = restored.files;
+          composerTerminalContextsRef.current = restored.terminalContexts;
+          composerRef.current?.resetCursorState({
+            cursor: collapseExpandedComposerCursor(restored.prompt, restored.prompt.length),
+            prompt: restored.prompt,
+            detectTrigger: true,
+          });
+        }
+      };
+      if (turnAttachmentsResult._tag === "Failure" && (failedUpload || preparation?.error)) {
+        const failedContext = sendCtx;
+        let handled = false;
+        const recover = (resend: boolean) => {
+          if (handled) return;
+          handled = true;
+          const mounted = mountedComposers.get(routeThreadKey);
+          if (!resend || !mounted || preparation?.error) {
+            restoreDraft();
+            if (preparation?.rejected.length)
+              mounted?.composerRef.current?.addDroppedFiles(preparation.rejected);
+            return;
+          }
+          let accepted = false;
+          const images = sendSnapshot.images.map(cloneComposerImageForRetry);
+          void mounted
+            .retrySend(dispatchMode, submissionIntent, {
+              prompt: sendSnapshot.draftText,
+              sendContext: {
+                ...failedContext,
+                prompt: sendSnapshot.draftText,
+                images,
+                files: sendSnapshot.files,
+                terminalContexts: sendSnapshot.terminalContexts,
+                reviewComments: sendSnapshot.reviewComments,
+                previewAnnotations: sendSnapshot.previewAnnotations,
+                threadContexts: sendSnapshot.threadContexts,
+                environmentContexts: sendSnapshot.environmentContexts,
+              },
+              retry: {
+                replyTo: sendSnapshot.replyTo,
+                accept: () => {
+                  accepted = true;
+                },
+              },
+            })
+            .finally(() => {
+              if (accepted) return;
+              for (const image of images) URL.revokeObjectURL(image.previewUrl);
+              restoreDraft();
+            });
+        };
+        const alert = toastManager.add({
+          ...stackedThreadToast({
+            type: "error",
+            title: m(msg("Message not sent")),
+            description: preparation?.error ?? failedUpload?.reason,
+            timeout: 0,
+            actionProps: {
+              children: preparation?.error ? m(msg("Edit")) : m(msg("Retry")),
+              onClick: () => {
+                recover(true);
+                toastManager.close(alert);
+              },
+            },
+            data: {
+              threadRef: scopeThreadRef(environmentId, threadIdForSend),
+              ...(preparation?.error
+                ? {}
+                : {
+                    secondaryActionProps: {
+                      children: m(msg("Edit")),
+                      onClick: () => toastManager.close(alert),
+                    },
+                  }),
+            },
+          }),
+          onClose: () => recover(false),
+        });
+      } else if (
         composerDraftHasUserContent(
           useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
         )
@@ -1828,19 +1907,7 @@ export function useComposerSend(input: ComposerSendInput) {
           }),
         );
       } else {
-        restoreComposerDraft(composerDraftTarget, sendSnapshot);
-        const restored = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
-        if (restored && isCurrentRouteThread()) {
-          promptRef.current = restored.prompt;
-          composerImagesRef.current = restored.images;
-          composerFilesRef.current = restored.files;
-          composerTerminalContextsRef.current = restored.terminalContexts;
-          composerRef.current?.resetCursorState({
-            cursor: collapseExpandedComposerCursor(restored.prompt, restored.prompt.length),
-            prompt: restored.prompt,
-            detectTrigger: true,
-          });
-        }
+        restoreDraft();
       }
       if (!isAtomCommandInterrupted(failure)) {
         const error = squashAtomCommandFailure(failure);
@@ -1882,6 +1949,21 @@ export function useComposerSend(input: ComposerSendInput) {
   };
 
   const onSendLatest = useStableCallback(onSend);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- routes delayed toast actions to the mounted composer after navigation
+  useLayoutEffect(() => {
+    const mounted = {
+      composerRef,
+      retrySend: (
+        mode: ComposerDispatchMode,
+        intent: ComposerSubmissionIntent,
+        input: DetachedSend,
+      ) => onSendLatest(undefined, mode, intent, undefined, input),
+    };
+    mountedComposers.set(routeThreadKey, mounted);
+    return () => {
+      if (mountedComposers.get(routeThreadKey) === mounted) mountedComposers.delete(routeThreadKey);
+    };
+  }, [composerRef, onSendLatest, routeThreadKey]);
   const reportDraftChangedBeforeSend = () => {
     if (currentRouteThreadKeyRef.current !== routeThreadKey || !activeThread) return;
     setThreadError(

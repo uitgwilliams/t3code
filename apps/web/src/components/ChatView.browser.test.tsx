@@ -59,7 +59,7 @@ const PNG = Uint8Array.from(
 );
 
 /** Accepts every attachment upload without sending its bytes, until disposed. */
-function acceptAttachmentUploads(): Disposable {
+function acceptAttachmentUploads(firstFailure?: Promise<void>): Disposable {
   const mint = answerRpc(WS_METHODS.attachmentsCreateUploadUrl, () =>
     Effect.succeed({ attachmentId: "upload-1", relativeUrl: "/upload", expiresAt: 0 }),
   );
@@ -71,6 +71,14 @@ function acceptAttachmentUploads(): Disposable {
   const send = vi.spyOn(XMLHttpRequest.prototype, "send").mockImplementation(function (
     this: XMLHttpRequest,
   ) {
+    if (firstFailure) {
+      void firstFailure.then(() => {
+        this.dispatchEvent(new ProgressEvent("error"));
+        this.dispatchEvent(new ProgressEvent("loadend"));
+      });
+      firstFailure = undefined;
+      return;
+    }
     queueMicrotask(() => {
       this.dispatchEvent(new ProgressEvent("load"));
       this.dispatchEvent(new ProgressEvent("loadend"));
@@ -582,7 +590,80 @@ it.each(["new", "existing"] as const)(
         );
       }
     });
+    const target = kind === "new" ? draftId : scopeThreadRef(ENVIRONMENT_ID, thread.id);
+    expect(useComposerDraftStore.getState().getComposerDraft(target)?.prompt).toBe("next draft");
     launch.release();
+  },
+);
+
+it.each(["Retry", "Edit", "Dismiss notification"] as const)(
+  "an upload failure leaves Enter available before %s",
+  async (action) => {
+    const thread = threadWithHistory(`failed-upload-${action.split(" ")[0]}`, 1);
+    using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    await using _app = await render(<AppRoot router={router} />, { router: false });
+    const compressed = Promise.withResolvers<void>();
+    compression.gate = compressed.promise;
+    using _compression = { [Symbol.dispose]: () => (compression.gate = null) };
+    const transfer = Promise.withResolvers<void>();
+    using _uploads = acceptAttachmentUploads(transfer.promise);
+    await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+    const editor = page.getByTestId("composer-editor");
+    await editor.click();
+    const clipboardData = new DataTransfer();
+    clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
+    editor
+      .element()
+      .dispatchEvent(
+        new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+      );
+    await userEvent.keyboard("failed screenshot{Enter}");
+    await expect.element(editor).not.toHaveTextContent("failed screenshot");
+    await insertText("next draft");
+    compressed.resolve();
+    transfer.resolve();
+    const alert = page.getByRole("dialog", { name: "Message not sent" });
+    const button = alert.getByRole("button", { name: action, exact: true });
+    await expect.element(button).toBeVisible();
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() =>
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({ type: "message.dispatch", text: "next draft" }),
+      ),
+    );
+    const nextRun = threadWithHistory(thread.id, 2).runs[1]!;
+    await act(() => emitThreadEvent(thread.id, { type: "run.updated", payload: nextRun }));
+    await insertText("another draft");
+    await button.click();
+    if (action === "Retry") {
+      await vi.waitFor(() =>
+        expect(dispatchedCommands()).toContainEqual(
+          expect.objectContaining({
+            type: "message.dispatch",
+            text: "failed screenshot",
+            attachments: [expect.objectContaining({ type: "image", id: "upload-1" })],
+          }),
+        ),
+      );
+    } else {
+      await vi.waitFor(() => {
+        const restored = useComposerDraftStore
+          .getState()
+          .getComposerDraft(scopeThreadRef(ENVIRONMENT_ID, thread.id));
+        expect(restored?.prompt).toBe("another draft\n\nfailed screenshot");
+        expect(restored?.images.map((image) => image.name)).toEqual(["shot.png"]);
+      });
+      await vi.waitFor(() => expect(editor.element().textContent).toContain("failed screenshot"));
+    }
+    if (action === "Retry") await expect.element(editor).toHaveTextContent("another draft");
   },
 );
 
@@ -1081,6 +1162,9 @@ it("/side sends the draft's attachments and context, and keeps them when it does
   const editor = page.getByRole("textbox", { name: `Message ${thread.title}`, exact: true });
   const image = page.getByRole("img", { name: "shot.png" });
   const sendImageToSideChat = async () => {
+    const compressed = Promise.withResolvers<void>();
+    compression.gate = compressed.promise;
+    using _compression = { [Symbol.dispose]: () => (compression.gate = null) };
     await userEvent.click(editor);
     const clipboardData = new DataTransfer();
     clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
@@ -1089,9 +1173,12 @@ it("/side sends the draft's attachments and context, and keeps them when it does
       .dispatchEvent(
         new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
       );
-    await expect.element(image).toBeVisible();
+
     await insertText("/side what is this?");
     await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByText("Sending once image is ready")).toBeVisible();
+    compressed.resolve();
+    await expect.element(page.getByText("Sending once image is ready")).not.toBeInTheDocument();
     await expect.element(image).not.toBeInTheDocument();
   };
   // The tab opens once the start finished; until then `/side` refuses another side chat.
