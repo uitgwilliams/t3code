@@ -63,65 +63,55 @@ export function MonitorForm({
   onSave: (config: MonitorConfig) => Promise<boolean>;
 }) {
   const gt = useGT();
-  const [form, setForm] = useState({
-    draft: options.config,
-    seen: options.config,
-    pending: 0,
-    dirty: false,
-    failed: false,
-  });
-  const sent = useRef(options.config);
-  const edits = useRef(0);
-  const commits = useRef(0);
+  const [stream, setStream] = useState({ config: options.config, revision: 0 });
+  const [submission, setSubmission] = useState<{
+    config: MonitorConfig;
+    revision: number;
+    failed: boolean;
+  } | null>(null);
   const queue = useRef(Promise.resolve());
-  const { draft, failed } = form;
-  if (JSON.stringify(options.config) !== JSON.stringify(form.seen)) {
-    // Another client or our own save changed the server config; adopt it unless edits are in flight.
-    const idle = form.pending === 0 && !form.dirty;
-    setForm({ ...form, seen: options.config, draft: idle ? options.config : form.draft });
+  if (stream.config !== options.config) {
+    setStream({ config: options.config, revision: stream.revision + 1 });
   }
-  const setDraft = (next: MonitorConfig) => {
-    edits.current++;
-    setForm((s) => ({ ...s, draft: next, dirty: true }));
-  };
-  const commit = (edit: MonitorConfig) => {
-    const next = {
-      ...edit,
-      hosts: edit.hosts.map((h) =>
-        h.name.trim() ? h : { ...h, name: (h.alias ?? options.hostname).slice(0, 80) },
-      ),
-    };
-    const same = JSON.stringify(next) === JSON.stringify(form.pending ? sent.current : form.seen);
-    const ownEdit = ++edits.current;
-    setForm((s) => ({ ...s, draft: next, dirty: false, pending: s.pending + (same ? 0 : 1) }));
-    if (same) return queue.current;
-    const ownCommit = ++commits.current;
-    sent.current = next;
+  const config =
+    submission && !submission.failed && submission.revision === stream.revision
+      ? submission.config
+      : options.config;
+
+  function commit(operation: (base: MonitorConfig) => MonitorConfig) {
+    const next = operation(config);
+    if (JSON.stringify(next) === JSON.stringify(config)) return;
+
+    const submitted = { config: next, revision: stream.revision, failed: false };
+    setSubmission(submitted);
     queue.current = queue.current.then(async () => {
       const ok = await onSave(next).catch(() => false);
-      const latest = commits.current === ownCommit;
-      // Roll back only when nothing was edited after this save was submitted.
-      const rollback = !ok && edits.current === ownEdit;
-      setForm((s) => ({
-        ...s,
-        pending: s.pending - 1,
-        failed: latest ? !ok : s.failed,
-        draft: rollback ? s.seen : s.draft,
-      }));
+      if (!ok) {
+        setSubmission((current) =>
+          current === submitted ? { ...submitted, failed: true } : current,
+        );
+      }
     });
-    return queue.current;
-  };
+  }
+
   const choices = [
-    ...draft.hosts,
+    ...config.hosts,
     ...[null, ...options.aliases]
-      .filter((alias) => !draft.hosts.some((h) => h.alias === alias))
+      .filter((alias) => !config.hosts.some((host) => host.alias === alias))
       .map((alias) => ({ alias, name: alias ?? options.hostname })),
   ];
-  const move = (index: number, direction: number) => {
-    const hosts = [...draft.hosts];
-    [hosts[index], hosts[index + direction]] = [hosts[index + direction]!, hosts[index]!];
-    return commit({ ...draft, hosts });
-  };
+
+  function move(alias: string | null, direction: number) {
+    commit((base) => {
+      const index = base.hosts.findIndex((host) => host.alias === alias);
+      const target = index + direction;
+      if (index < 0 || target < 0 || target >= base.hosts.length) return base;
+
+      const hosts = [...base.hosts];
+      [hosts[index], hosts[target]] = [hosts[target]!, hosts[index]!];
+      return { ...base, hosts };
+    });
+  }
   return (
     <>
       <SettingsSection id="system-monitor" title={gt("System monitor")}>
@@ -132,16 +122,16 @@ export function MonitorForm({
           control={
             <Switch
               aria-label={gt("Enable system monitor")}
-              checked={draft.enabled}
+              checked={config.enabled}
               disabled={!allowed}
-              onCheckedChange={(enabled) => commit({ ...draft, enabled })}
+              onCheckedChange={(enabled) => commit((base) => ({ ...base, enabled }))}
             />
           }
         />
       </SettingsSection>
       <SettingsSection id="system-monitor-hosts" title={gt("Machines")}>
         {choices.map((h, i) => {
-          const selected = i < draft.hosts.length;
+          const selected = i < config.hosts.length;
           const label = h.alias ?? gt("This server");
           return (
             <SettingsRow
@@ -152,13 +142,13 @@ export function MonitorForm({
                     aria-label={label}
                     checked={selected}
                     disabled={!allowed}
-                    onCheckedChange={() =>
-                      commit({
-                        ...draft,
-                        hosts: selected
-                          ? draft.hosts.filter((v) => v.alias !== h.alias)
-                          : [...draft.hosts, h],
-                      })
+                    onCheckedChange={(checked) =>
+                      commit((base) => ({
+                        ...base,
+                        hosts: checked
+                          ? [...base.hosts, { alias: h.alias, name: h.name.slice(0, 80) }]
+                          : base.hosts.filter((host) => host.alias !== h.alias),
+                      }))
                     }
                   />
                   {label}
@@ -168,26 +158,22 @@ export function MonitorForm({
               control={
                 selected ? (
                   <div className="flex items-center gap-1">
-                    <Input
-                      aria-label={gt("Display name for {host}", {
+                    <MonitorNameInput
+                      label={gt("Display name for {host}", {
                         host: h.alias ?? options.hostname,
                       })}
-                      className="w-44"
-                      size="sm"
-                      value={h.name}
-                      maxLength={80}
+                      name={h.name}
                       disabled={!allowed}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          hosts: draft.hosts.map((v, n) =>
-                            n === i ? { ...v, name: e.target.value } : v,
+                      onRename={(text) => {
+                        const name = text.trim()
+                          ? text
+                          : (h.alias ?? options.hostname).slice(0, 80);
+                        commit((base) => ({
+                          ...base,
+                          hosts: base.hosts.map((host) =>
+                            host.alias === h.alias ? { ...host, name } : host,
                           ),
-                        })
-                      }
-                      onBlur={() => commit(draft)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") e.currentTarget.blur();
+                        }));
                       }}
                     />
                     <Button
@@ -195,7 +181,7 @@ export function MonitorForm({
                       variant="ghost"
                       aria-label={gt("Move {host} up", { host: h.name })}
                       disabled={!allowed || i === 0}
-                      onClick={() => move(i, -1)}
+                      onClick={() => move(h.alias, -1)}
                     >
                       <ArrowUpIcon />
                     </Button>
@@ -203,8 +189,8 @@ export function MonitorForm({
                       size="icon-sm"
                       variant="ghost"
                       aria-label={gt("Move {host} down", { host: h.name })}
-                      disabled={!allowed || i + 1 === draft.hosts.length}
-                      onClick={() => move(i, 1)}
+                      disabled={!allowed || i + 1 === config.hosts.length}
+                      onClick={() => move(h.alias, 1)}
                     >
                       <ArrowDownIcon />
                     </Button>
@@ -218,11 +204,46 @@ export function MonitorForm({
           <T>Machines come from the Host entries in this server&apos;s SSH config.</T>
         </p>
       </SettingsSection>
-      {failed && (
+      {submission?.failed && (
         <p role="alert" className="px-4 text-destructive text-sm">
           <T>Could not save monitor settings. Check the selected hosts.</T>
         </p>
       )}
     </>
+  );
+}
+
+function MonitorNameInput({
+  label,
+  name,
+  disabled,
+  onRename,
+}: {
+  label: string;
+  name: string;
+  disabled: boolean;
+  onRename: (name: string) => void;
+}) {
+  const [edit, setEdit] = useState<{ original: string; text: string } | null>(null);
+  return (
+    <Input
+      aria-label={label}
+      className="w-44"
+      size="sm"
+      value={edit?.text ?? name}
+      maxLength={80}
+      disabled={disabled}
+      onChange={(event) =>
+        setEdit({ original: edit?.original ?? name, text: event.currentTarget.value })
+      }
+      onBlur={() => {
+        if (!edit) return;
+        setEdit(null);
+        if (edit.text !== edit.original) onRename(edit.text);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") event.currentTarget.blur();
+      }}
+    />
   );
 }
