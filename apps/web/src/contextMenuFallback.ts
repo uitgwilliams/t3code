@@ -464,7 +464,10 @@ export function showContextMenuFallback<T extends string>(
         }
 
         if (typeof item.checked === "boolean") {
-          button.setAttribute("role", "menuitemradio");
+          button.setAttribute(
+            "role",
+            item.checkedRole === "radio" ? "menuitemradio" : "menuitemcheckbox",
+          );
           button.setAttribute("aria-checked", item.checked ? "true" : "false");
           const check = item.checked ? createIconElement("check", "neutral") : null;
           if (check) {

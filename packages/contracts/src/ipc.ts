@@ -34,6 +34,7 @@ export interface ContextMenuItem<T extends string = string> {
   iconImage?: string;
   separatorBefore?: boolean;
   checked?: boolean;
+  checkedRole?: "checkbox" | "radio";
   children?: readonly ContextMenuItem<T>[];
 }
 
@@ -52,6 +53,7 @@ export interface ContextMenuItemSchemaType {
   readonly iconImage?: string;
   readonly separatorBefore?: boolean;
   readonly checked?: boolean;
+  readonly checkedRole?: "checkbox" | "radio";
   readonly children?: readonly ContextMenuItemSchemaType[];
 }
 
@@ -66,6 +68,7 @@ export const ContextMenuItemSchema: Schema.Codec<ContextMenuItemSchemaType> = Sc
   iconImage: Schema.optionalKey(Schema.String),
   separatorBefore: Schema.optionalKey(Schema.Boolean),
   checked: Schema.optionalKey(Schema.Boolean),
+  checkedRole: Schema.optionalKey(Schema.Literals(["checkbox", "radio"])),
   children: Schema.optionalKey(
     Schema.Array(
       Schema.suspend((): Schema.Codec<ContextMenuItemSchemaType> => ContextMenuItemSchema),

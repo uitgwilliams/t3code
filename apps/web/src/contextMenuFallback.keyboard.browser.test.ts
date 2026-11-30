@@ -12,6 +12,7 @@ const items = [
   { id: "disabled", label: "Unavailable", disabled: true },
   { id: "rename", label: "Rename" },
   { id: "pin", label: "Pinned", checked: true, separatorBefore: true },
+  { id: "choice", label: "Choice", checked: false, checkedRole: "radio" as const },
   {
     id: "copy",
     label: "Copy",
@@ -128,4 +129,15 @@ it("starts a keyboard-sourced menu on its first action when the opener was focus
   expect(fixture.origin.matches(":focus-visible")).toBe(false);
   void createLocalApi().contextMenu.show(items, { x: 0, y: 0 }, "keyboard");
   expect(label()).toBe("Rename");
+});
+
+it("exposes checked items as checkboxes by default and radios when specified", () => {
+  using _fixture = setup();
+  void showContextMenuFallback(items);
+  expect(document.querySelector('[role="menuitemcheckbox"]')?.getAttribute("aria-checked")).toBe(
+    "true",
+  );
+  expect(document.querySelector('[role="menuitemradio"]')?.getAttribute("aria-checked")).toBe(
+    "false",
+  );
 });
