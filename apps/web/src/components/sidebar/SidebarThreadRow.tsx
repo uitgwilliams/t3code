@@ -1131,7 +1131,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                   ? "text-secondary-label"
                   : props.isActive || isWoke || status === "input" || status === "request"
                     ? "text-foreground"
-                    : isUnread || status === "preparing" || status === "working"
+                    : isUnread ||
+                        status === "preparing" ||
+                        status === "working" ||
+                        status === "waiting"
                       ? "text-muted-foreground"
                       : "text-secondary-label/70",
               ),
