@@ -139,6 +139,16 @@ export function clientRpcRequiredScopes(
     const held = mcpClientScopes(decodeLinkPairing(input).access);
     return [AuthAccessWriteScope, ...held];
   }
+  // The caller input and the transport mutation both carry scripts at the top level.
+  if (
+    method === WS_METHODS.projectsMutate &&
+    typeof input === "object" &&
+    input !== null &&
+    "scripts" in input &&
+    input.scripts !== undefined
+  ) {
+    return [AuthOrchestrationOperateScope, AuthSettingsWriteScope];
+  }
   if (method === WS_METHODS.guestShareCreate) {
     return [AuthAccessWriteScope, AuthOrchestrationReadScope];
   }

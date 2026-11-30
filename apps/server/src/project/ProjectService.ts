@@ -681,7 +681,7 @@ export const make = Effect.gen(function* () {
                   }),
               ),
             );
-            if (thread?.projectId !== input.projectId) {
+            if (thread?.projectId !== input.projectId || thread.archivedAt !== null) {
               return yield* new ProjectInvalidError({
                 projectId: input.projectId,
                 detail: "The project lead must be an existing thread in this project.",

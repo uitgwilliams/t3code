@@ -62,7 +62,10 @@ export function LeadRunBanner(props: {
 export function LeadDirectNotice({ onLock }: { onLock: () => void }) {
   return (
     <div className="flex flex-wrap items-center gap-2 px-3 py-1 text-xs text-muted-foreground">
-      <T>Direct to this thread: messages are sent with !direct</T>
+      <T>
+        Direct to this thread: messages you send now go with !direct. Queued and dictated messages
+        still go to the lead.
+      </T>
       <Button size="xs" variant="ghost" onClick={onLock}>
         <T>Back to lead</T>
       </Button>

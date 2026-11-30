@@ -105,13 +105,6 @@ export function leadMemberOutcome(thread: LeadThread) {
   if (thread.pullRequests.some((link) => link.snapshot?.state === "merged")) return "merged";
   const status: string | undefined = thread.latestRun?.status;
   if (status === "failed" || status === "errored" || status === "interrupted") return "failed";
-  if (
-    (thread.delegatedFrom &&
-      "role" in thread.delegatedFrom &&
-      thread.delegatedFrom.role === "review") ||
-    ("role" in thread.lineage && thread.lineage.role === "review")
-  )
-    return "reviewed";
   return "reported";
 }
 
@@ -164,30 +157,49 @@ export function planSidebarLeadGroups(input: {
   const warnings = new Set<string>();
   if (input.configuredProjects.length === 0) return { byLead, memberKeys, staleProjects, warnings };
   const renderedKeys = new Set(input.renderedThreads.map(projectLeadThreadKey));
-  const leads = input.configuredProjects.flatMap((project) => {
-    const lead = resolveProjectLead(project, input.threads);
-    if (lead) return [lead];
-    staleProjects.add(`${project.environmentId}:${project.id}`);
-    return [];
-  });
-  const leadKeys = new Set(leads.map(projectLeadThreadKey));
-  const inbox = new Set(
-    [...input.activeThreads, ...input.workingThreads].map(projectLeadThreadKey),
+  const threadsByKey = new Map(
+    input.threads.map((thread) => [projectLeadThreadKey(thread), thread]),
   );
-  for (const lead of leads) {
-    const key = projectLeadThreadKey(lead);
-    if (!renderedKeys.has(key)) continue;
-    const members = input.threads.filter((thread) => {
-      const kind = leadMemberKind(lead, thread, input.now);
-      const threadKey = projectLeadThreadKey(thread);
-      return (
-        kind !== null &&
-        !leadKeys.has(threadKey) &&
-        (kind === "worker" || thread.settledOverride === "settled" || inbox.has(threadKey))
-      );
-    });
-    byLead.set(key, { lead, members });
-    for (const member of members) memberKeys.add(projectLeadThreadKey(member));
+  const leadKeys = new Set<string>();
+  const groupsByProject = new Map<string, { lead: LeadThread; members: LeadThread[] }>();
+  for (const project of input.configuredProjects) {
+    const projectKey = `${project.environmentId}:${project.id}`;
+    const key = `${project.environmentId}:${project.leadThreadId}`;
+    const thread = threadsByKey.get(key);
+    const lead = resolveProjectLead(project, thread ? [thread] : []);
+    if (!lead) {
+      staleProjects.add(projectKey);
+      continue;
+    }
+    leadKeys.add(key);
+    if (renderedKeys.has(key)) {
+      const group = { lead, members: [] };
+      byLead.set(key, group);
+      groupsByProject.set(projectKey, group);
+    }
+  }
+  if (byLead.size > 0) {
+    const inbox = new Set(
+      [...input.activeThreads, ...input.workingThreads].map(projectLeadThreadKey),
+    );
+    for (const thread of input.threads) {
+      const key = projectLeadThreadKey(thread);
+      if (leadKeys.has(key)) continue;
+      const projectGroup = groupsByProject.get(`${thread.environmentId}:${thread.projectId}`);
+      const group =
+        thread.delegatedFrom != null
+          ? byLead.get(`${thread.delegatedFrom.environmentId}:${thread.delegatedFrom.threadId}`)
+          : projectGroup;
+      if (!group) continue;
+      const kind = leadMemberKind(group.lead, thread, input.now);
+      if (
+        kind === "worker" ||
+        (kind === "unmanaged" && (thread.settledOverride === "settled" || inbox.has(key)))
+      ) {
+        group.members.push(thread);
+        memberKeys.add(key);
+      }
+    }
   }
   if (!input.folderMode) {
     const remaining = new Set(staleProjects);

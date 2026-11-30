@@ -5,7 +5,6 @@ import { ChevronDownIcon, ClockIcon, CrownIcon } from "lucide-react";
 import * as Schema from "effect/Schema";
 
 import { useLocalStorage } from "../../hooks/useLocalStorage";
-import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -24,7 +23,6 @@ const PAGE_SIZE = 20;
 const outcomes = {
   merged: msg("Merged", { $context: "project lead worker outcome" }),
   failed: msg("Failed", { $context: "project lead worker outcome" }),
-  reviewed: msg("Reviewed", { $context: "project lead worker outcome" }),
   reported: msg("Reported", { $context: "project lead worker outcome" }),
 };
 const blockers = {
@@ -76,13 +74,7 @@ export function SidebarLeadGroup(props: {
   const hasSchedule = (thread: LeadThread) =>
     thread.environmentId === lead.environmentId && scheduledThreads.has(thread.id);
   const { active, done } = splitLeadMembers(members);
-  const olderDone = useOlderSettledShelf({
-    scopes: [{ environmentId: lead.environmentId, projectIds: [lead.projectId] }],
-    expanded: expanded && doneExpanded,
-    visibleCount: doneLimit,
-  });
-  useOlderSettledShelfGrowth(olderDone, done);
-  const doneCount = done.length + olderDone.unloadedCount(members);
+  const doneCount = done.length;
   const current = (thread: LeadThread) => projectLeadThreadKey(thread) === props.currentThreadKey;
   const workers = active.filter((thread) => props.memberKind(thread) === "worker").length;
   const needsInput = active.filter(leadMemberNeedsInput).length;

@@ -14,11 +14,12 @@ import { getRouter } from "~/router";
 import {
   ENVIRONMENT_ID,
   dispatchedCommands,
+  emitThreadEvent,
   installFakeEnvironment,
   threadWithHistory,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
-import { render } from "../../test/render";
+import { act, render } from "../../test/render";
 
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
   const [actual, { fakeDriver }, Layer] = await Promise.all([
@@ -41,6 +42,7 @@ it("prefills the project lead without sending and prefixes an explicit worker me
   });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
+    followUpBehavior: "queue",
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
   await page.viewport(1400, 900);
@@ -83,6 +85,40 @@ it("prefills the project lead without sending and prefixes an explicit worker me
   );
   expect(useComposerDraftStore.getState().getComposerDraft(leadRef)?.prompt).toContain(
     "Existing draft",
+  );
+  const running = { ...worker.runs[0]!, status: "running" as const, completedAt: null };
+  await act(() => emitThreadEvent(worker.id, { type: "run.updated", payload: running }));
+  await expect.element(page.getByRole("button", { name: "Stop generation" })).toBeVisible();
+  await userEvent.click(editor);
+  await userEvent.keyboard("Queued worker prompt{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: worker.id,
+        dispatchMode: { type: "queue_after_active" },
+        text: "Queued worker prompt",
+      }),
+    ),
+  );
+  await page.getByRole("button", { name: "Back to lead" }).click();
+  await expect.element(editor).not.toBeInTheDocument();
+  await userEvent.keyboard("{Enter}");
+  expect(
+    dispatchedCommands().filter((command) => command.type === "message.dispatch"),
+  ).toHaveLength(2);
+  await page.getByRole("button", { name: "Message lead" }).click();
+  await expect.element(editor).toHaveFocus();
+  useComposerDraftStore.getState().setPrompt(leadRef, "Prompt to lead");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: lead.id,
+        text: "Prompt to lead",
+      }),
+    ),
   );
   await router.navigate({
     to: "/$environmentId/$threadId",

@@ -6,6 +6,9 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import * as shelfHooks from "../state/olderSettledShelf";
+import { threadFamilies } from "../state/threads";
+import { useUiStateStore } from "../uiStateStore";
+import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../lib/workspaceFocus";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -1190,6 +1193,149 @@ describe("sidebar thread card layout", () => {
       expect(overflowingParts(card), `${state} hovered`).toEqual([]);
     }
   });
+});
+
+it.each(["folder", "settled"] as const)(
+  "fits only top-level threads in the %s preview",
+  async (mode) => {
+    const active = project(`lead-${mode}`);
+    const settled = mode === "settled";
+    const lead = {
+      ...threadShell(active.id, 50),
+      title: "Routing lead",
+      pinnedAt: settled ? "2026-01-03T00:00:00.000Z" : null,
+    };
+    const workers = Array.from({ length: settled ? 10 : 7 }, (_, index) => ({
+      ...threadShell(active.id, 51 + index),
+      title: `Routing worker ${index}`,
+      delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
+      ...(settled
+        ? { settledOverride: "settled" as const, settledAt: "2026-01-02T00:00:00.000Z" }
+        : {}),
+    }));
+    const unrelated = {
+      ...threadShell(active.id, 70),
+      title: "Older unrelated thread",
+      // A settled thread delegated elsewhere does not belong to this lead.
+      delegatedFrom: {
+        environmentId: lead.environmentId,
+        threadId: ThreadId.make("other-lead"),
+        title: "Other lead",
+      },
+      settledOverride: "settled" as const,
+      settledAt: "2026-01-01T00:00:00.000Z",
+    };
+    const threadRef = scopeThreadRef(lead.environmentId, lead.id);
+    const previousSettings = getClientSettings();
+    using _settings = { [Symbol.dispose]: () => __setClientSettingsForTests(previousSettings) };
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: !settled });
+    vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: lead.id }]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      lead,
+      ...workers,
+      ...(settled ? [unrelated] : []),
+    ]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(active.environmentId, active.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn(),
+      routeDraftId: null,
+      routeThreadRef: threadRef,
+    });
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          active.environmentId,
+          {
+            scratchWorkspaceRoot: null,
+            shellThreadFamilies: false,
+          } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    if (settled) {
+      const shelf = screen.container.querySelector<HTMLElement>(
+        '[data-sidebar-row="shelf:settled"]',
+      )!;
+      if (shelf.getAttribute("aria-expanded") === "false") await act(() => shelf.click());
+      await expect.element(screen.getByText(unrelated.title, { exact: true })).toBeInTheDocument();
+      await expect.element(screen.getByRole("button", { name: "Done (10)" })).toBeInTheDocument();
+    } else {
+      await expect
+        .element(screen.getByText(workers[6]!.title, { exact: true }))
+        .toBeInTheDocument();
+    }
+    await expect
+      .element(screen.getByRole("button", { name: /^Show \d+ more$/ }))
+      .not.toBeInTheDocument();
+  },
+);
+
+it("only loads in-scope lead families and omits nested workers from Working", async () => {
+  const active = project("working-lead");
+  const hidden = project("hidden-lead");
+  const lead = threadShell(active.id, 80);
+  const hiddenLead = threadShell(hidden.id, 81);
+  const worker = {
+    ...threadShell(active.id, 82),
+    delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
+    runtime: {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerName: "Codex",
+      lastError: null,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  };
+  const threadRef = scopeThreadRef(lead.environmentId, lead.id);
+  const previousSettings = getClientSettings();
+  const { sidebarProjectScopeKeys, setSidebarProjectScopeKeys } = useUiStateStore.getState();
+  using _restore = {
+    [Symbol.dispose]: () => {
+      setSidebarProjectScopeKeys(sidebarProjectScopeKeys);
+      __setClientSettingsForTests(previousSettings);
+    },
+  };
+  setSidebarProjectScopeKeys([derivePhysicalProjectKey(active)]);
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: false });
+  vi.mocked(useProjects).mockReturnValue([
+    { ...active, leadThreadId: lead.id },
+    { ...hidden, leadThreadId: hiddenLead.id },
+  ]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([lead, hiddenLead, worker]);
+  vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+  vi.mocked(useHandleNewThread).mockReturnValue({
+    activeDraftThread: null,
+    activeThread: null,
+    defaultProjectRef: scopeProjectRef(active.environmentId, active.id),
+    defaultProjectFallbackReady: true,
+    handleNewThread: vi.fn(),
+    routeDraftId: null,
+    routeThreadRef: threadRef,
+  });
+  using mount = vi.spyOn(threadFamilies, "mount");
+  await using screen = await render(
+    <SidebarProvider>
+      <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+    </SidebarProvider>,
+  );
+  await expect.element(screen.getByText(worker.title, { exact: true })).toBeInTheDocument();
+  expect(screen.container.querySelector('[data-testid="sidebar-working-header"]')).toBeNull();
+  expect(mount).toHaveBeenCalledWith(expect.anything(), lead.environmentId, lead.id);
+  expect(mount).not.toHaveBeenCalledWith(
+    expect.anything(),
+    hiddenLead.environmentId,
+    hiddenLead.id,
+  );
 });
 
 it.each([false, true])(

@@ -106,7 +106,7 @@ describe("project lead groups", () => {
     expect(
       leadMemberOutcome({ ...completed, latestRun: { ...completed.latestRun, status: "failed" } }),
     ).toBe("failed");
-    expect(leadMemberOutcome(completed)).toBe("reported");
+    expect(leadMemberOutcome({ ...worker, latestRun: completed.latestRun })).toBe("reported");
     expect(leadMemberBlocker({ ...completed, hasPendingApprovals: true }, false)).toBe("question");
     expect(leadMemberBlocker({ ...completed, pullRequests: [pullRequest("open")] }, false)).toBe(
       "pull-request",
@@ -119,18 +119,43 @@ describe("project lead groups", () => {
   });
 });
 
-it("prefixes only a submission holding the current explicit unlock", () => {
+it.each([
+  ["hello", "!direct hello"],
+  ["!directive", "!direct !directive"],
+  ["!direct", "!direct"],
+  ["!direct hello", "!direct hello"],
+])("prefixes %s only when it lacks the direct token", (text, expected) => {
+  expect(prefixDirectMessage(text)).toBe(expected);
+});
+
+it.each([
+  ["valid", "hello", "hello", "!direct hello"],
+  ["stale after lock", "hello", "hello", "hello"],
+  ["stale after unlock", "hello", "hello", "hello"],
+  ["missing", "hello", "hello", "hello"],
+  ["different thread", "hello", "hello", "hello"],
+  ["valid", "!directive", "!directive", "!direct !directive"],
+  ["valid", "!direct hello", "formatted !direct hello", "formatted !direct hello"],
+] as const)("handles a %s submission for %s", (state, original, text, expected) => {
   const key = "test-worker";
   setProjectLeadUnlocked(key, true);
   const unlocked = useProjectLeadUnlocks.getState().get(key);
-  expect(directMessageForSubmission("hello", key, undefined)).toBe("hello");
-  expect(directMessageForSubmission("hello", key, unlocked)).toBe("!direct hello");
-  expect(prefixDirectMessage("!direct hello")).toBe("!direct hello");
-  setProjectLeadUnlocked(key, false);
-  expect(directMessageForSubmission("hello", key, unlocked)).toBe("hello");
-  setProjectLeadUnlocked(key, true);
-  expect(directMessageForSubmission("hello", key, unlocked)).toBe("hello");
-  setProjectLeadUnlocked(key, false);
+  try {
+    if (state === "stale after lock" || state === "stale after unlock") {
+      setProjectLeadUnlocked(key, false);
+    }
+    if (state === "stale after unlock") setProjectLeadUnlocked(key, true);
+    expect(
+      directMessageForSubmission(
+        text,
+        state === "different thread" ? "other-worker" : key,
+        state === "missing" ? undefined : unlocked,
+        original,
+      ),
+    ).toBe(expected);
+  } finally {
+    setProjectLeadUnlocked(key, false);
+  }
 });
 
 it("shortens only the exact worker prefix for the current lead", () => {

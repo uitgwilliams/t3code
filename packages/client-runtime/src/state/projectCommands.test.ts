@@ -1,6 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
+  type ProjectMutation,
   EnvironmentId,
   ProjectId,
   ProjectReadFileError,
@@ -48,6 +50,7 @@ const PROJECT = {
 
 const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const metadataRequests: string[][] = [];
+  const mutations: ProjectMutation[] = [];
   const file = { byteLength: 5 };
   const readResponse = {
     wait: Effect.void as Effect.Effect<void, ProjectReadFileError>,
@@ -63,6 +66,11 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
     session: yield* SubscriptionRef.make(
       Option.some({
         client: {
+          [WS_METHODS.projectsMutate]: (mutation: ProjectMutation) =>
+            Effect.sync(() => {
+              mutations.push(mutation);
+              return PROJECT;
+            }),
           [WS_METHODS.projectsEnsureScratch]: () => Effect.succeed({ projectId: PROJECT_ID }),
           [WS_METHODS.projectsReadFile]: () =>
             Effect.gen(function* () {
@@ -142,15 +150,43 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
         sessionMethods: [],
         sessionCookieName: "test",
       },
-      scopes: [AuthFilesystemWriteScope],
-      permissions: [AuthFilesystemWriteScope],
+      scopes: [AuthFilesystemWriteScope, AuthOrchestrationOperateScope],
+      permissions: [AuthFilesystemWriteScope, AuthOrchestrationOperateScope],
     }),
   );
   const openScratch = Effect.exit(
     commands.openScratch.run(registry, { environmentId: ENVIRONMENT_ID, input: {} }),
   );
-  return { registry, storedProject, openScratch, commands, metadataRequests, readResponse };
+  return {
+    registry,
+    storedProject,
+    openScratch,
+    commands,
+    metadataRequests,
+    readResponse,
+    mutations,
+  };
 });
+
+it.effect("allows project metadata edits but requires settings-write to change scripts", () =>
+  Effect.gen(function* () {
+    const { commands, registry, mutations } = yield* makeHarness();
+    const target = {
+      environmentId: ENVIRONMENT_ID,
+      input: { projectId: PROJECT_ID, title: "New title" },
+    };
+    const withScripts = { ...target, input: { ...target.input, scripts: [] } };
+    expect(registry.get(commands.update.permissionAtom(ENVIRONMENT_ID, target.input))).toBe(true);
+    expect(registry.get(commands.update.permissionAtom(ENVIRONMENT_ID, withScripts.input))).toBe(
+      false,
+    );
+    yield* commands.update.run(registry, target);
+    yield* commands.update.run(registry, withScripts).pipe(Effect.flip);
+    expect(mutations).toEqual([
+      expect.objectContaining({ type: "project.update", title: "New title" }),
+    ]);
+  }),
+);
 
 describe("readFile", () => {
   it.effect("reads the file afresh when it is reopened after another client changed it", () =>

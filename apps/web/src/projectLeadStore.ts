@@ -9,8 +9,10 @@ export function setProjectLeadUnlocked(threadKey: string, unlocked: boolean) {
   useProjectLeadUnlocks.setState(keys, true);
 }
 
+const DIRECT_PREFIX = /^!direct(\s|$)/;
+
 export function prefixDirectMessage(text: string): string {
-  return text.startsWith("!direct") ? text : `!direct ${text}`;
+  return DIRECT_PREFIX.test(text) ? text : `!direct ${text}`;
 }
 
 export function directMessageForSubmission(
@@ -20,8 +22,8 @@ export function directMessageForSubmission(
   originalText: string = text,
 ) {
   return permission !== undefined && useProjectLeadUnlocks.getState().get(threadKey) === permission
-    ? originalText.startsWith("!direct")
-      ? originalText
+    ? DIRECT_PREFIX.test(originalText)
+      ? text
       : prefixDirectMessage(text)
     : text;
 }

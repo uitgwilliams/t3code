@@ -1296,6 +1296,7 @@ it.effect("validates, persists and clears the project's lead thread", () =>
     const otherProject = ProjectId.make("project:other");
     const leadId = ThreadId.make("thread:lead");
     const foreignId = ThreadId.make("thread:foreign");
+    const archivedId = ThreadId.make("thread:archived-lead");
     const now = DateTime.makeUnsafe("2026-11-30T18:00:00.000Z");
     const providerInstanceId = ProviderInstanceId.make("codex");
     for (const id of [projectId, otherProject]) {
@@ -1309,6 +1310,7 @@ it.effect("validates, persists and clears the project's lead thread", () =>
     for (const [id, owner] of [
       [leadId, projectId],
       [foreignId, otherProject],
+      [archivedId, projectId],
     ] as const) {
       yield* projection.apply({
         id: EventId.make(`create:${id}`),
@@ -1332,7 +1334,7 @@ it.effect("validates, persists and clears the project's lead thread", () =>
           creationSource: "web",
           createdAt: now,
           updatedAt: now,
-          archivedAt: null,
+          archivedAt: id === archivedId ? now : null,
           settledOverride: null,
           settledAt: null,
           lastVisitedAt: null,
@@ -1351,6 +1353,10 @@ it.effect("validates, persists and clears the project's lead thread", () =>
     );
     assert.equal(
       (yield* updateLead("missing-lead", ThreadId.make("missing")).pipe(Effect.flip))._tag,
+      "ProjectInvalidError",
+    );
+    assert.equal(
+      (yield* updateLead("set-archived-lead", archivedId).pipe(Effect.flip))._tag,
       "ProjectInvalidError",
     );
     assert.isNull((yield* updateLead("clear-lead", null)).leadThreadId);

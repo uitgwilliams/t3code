@@ -1722,7 +1722,11 @@ export function useComposerSend(input: ComposerSendInput) {
             attachments: turnAttachmentsResult.value,
             ...withMessageContext({
               text:
-                messageTextForSend.trim() !== "" && input.directToWorker && !detachedOverride
+                messageTextForSend.trim() !== "" &&
+                input.directToWorker &&
+                !detachedOverride &&
+                !shouldQueueBehindActiveRun &&
+                turnDispatchMode !== "queue"
                   ? directMessageForSubmission(
                       outgoingMessageText,
                       routeThreadKey,
