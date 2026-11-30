@@ -101,6 +101,7 @@ import {
   userMessageFileLabel,
 } from "./TimelineUserMessageRow.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { SentImageUploadOverlay, SentMessageUploadStatus } from "./SentMessageUploadStatus";
 
 // Drawn inside the media so dark screenshots keep an edge on the dark background.
 const MEDIA_EDGE_CLASS_NAME =
@@ -547,6 +548,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   const unknownAttachments = (row.message.attachments ?? []).filter(
     (attachment) => !isImageAttachment(attachment) && !isFileAttachment(attachment),
   );
+  const sentAttachmentIds = (row.message.attachments ?? []).map((attachment) => attachment.id);
   const userMessage = resolveUserMessagePresentation(row.message);
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
   const folded = userMessage.attribution === "agent";
@@ -808,7 +810,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           <div
             key={image.id}
             className={cn(
-              "bg-background/70",
+              "relative bg-background/70",
               image.source?.kind === "snap-shot" && image.previewUrl
                 ? cn(
                     "col-span-2",
@@ -876,6 +878,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                 {image.name}
               </div>
             )}
+            <SentImageUploadOverlay id={image.id} atTop={image.source?.kind === "snap-shot"} />
             {image.previewUrl && image.source?.kind === "snap-shot" ? (
               <SnapShotAttachmentDetails
                 source={image.source}
@@ -1175,6 +1178,12 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         ) : null}
       </div>
       <UserMessageProjectedStatus row={row} />
+      {sentAttachmentIds.length > 0 ? (
+        <SentMessageUploadStatus
+          attachmentIds={sentAttachmentIds}
+          imagesOnly={(row.message.attachments ?? []).every(isImageAttachment)}
+        />
+      ) : null}
       {!folded || expanded ? (
         <div
           className={cn(

@@ -43,7 +43,12 @@ import { threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from "../../types";
+import {
+  isImageAttachment,
+  type ChatAttachment,
+  type ChatImageAttachment,
+  type ChatMessage,
+} from "../../types";
 import { cn } from "~/lib/utils";
 import { Button, InlineButton } from "../ui/button";
 import { toastManager } from "../ui/toast";
@@ -55,6 +60,7 @@ import { GuestMessageName } from "./guestMessageStyle";
 import { TimelineRowTimestamp } from "./TimelineRowParts";
 import { FoldedMessageHeader, useScheduledTaskTitle } from "./TimelineUserMessageRow";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
+import { SentMessageUploadStatus } from "./SentMessageUploadStatus";
 
 export interface EditQueuedRunRequest {
   readonly runId: RunId;
@@ -164,6 +170,7 @@ export function QueuedRunsControl({
         };
       }),
       pending: false,
+      uploadAttachments: [] as ReadonlyArray<ChatAttachment>,
     })),
     ...optimisticQueued.map((message) => ({
       key: message.id,
@@ -178,6 +185,7 @@ export function QueuedRunsControl({
       attachments: [] as ReadonlyArray<ContractChatAttachment>,
       thumbnails: (message.attachments ?? []).filter(isImageAttachment),
       pending: true,
+      uploadAttachments: message.attachments ?? [],
     })),
   ];
 
@@ -305,6 +313,7 @@ export function QueuedRunsControl({
                 message={item.message}
                 previewText={previewText}
                 thumbnails={item.thumbnails}
+                uploadAttachments={item.uploadAttachments}
                 isEditing={isEditing}
                 timestampFormat={props.timestampFormat}
                 onOpenThread={props.onOpenThread}
@@ -493,6 +502,7 @@ function QueuedMessage(props: {
   readonly message: QueuedRunMessage | undefined;
   readonly previewText: string;
   readonly thumbnails: ReadonlyArray<ChatImageAttachment>;
+  readonly uploadAttachments: ReadonlyArray<ChatAttachment>;
   readonly isEditing: boolean;
   readonly timestampFormat: TimestampFormat;
   readonly onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
@@ -613,6 +623,12 @@ function QueuedMessage(props: {
         ) : null}
       </div>
       <div className="flex items-center gap-0.5 pe-1 text-xs text-muted-foreground">
+        {props.uploadAttachments.length > 0 ? (
+          <SentMessageUploadStatus
+            attachmentIds={props.uploadAttachments.map((attachment) => attachment.id)}
+            imagesOnly={props.uploadAttachments.every(isImageAttachment)}
+          />
+        ) : null}
         {props.message ? (
           <span className="me-1 flex items-center gap-2 px-1 opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/queued:opacity-100">
             {attribution === "agent" &&

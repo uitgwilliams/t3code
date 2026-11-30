@@ -41,7 +41,7 @@ it("skips fast uploads and delays each attempt without delaying later progress o
   await screen.rerender(<Probe upload={uploading(0)} />);
   await expect.element(screen.getByText("hidden")).toBeInTheDocument();
   await act(() => vi.advanceTimersByTime(150));
-  await expect.element(screen.getByText("0%")).toBeInTheDocument();
+  await expect.element(screen.getByText("Uploading…")).toBeInTheDocument();
   await screen.rerender(<Probe id="another-image" upload={uploading(0)} />);
   await expect.element(screen.getByText("hidden")).toBeInTheDocument();
 });
