@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { PositiveInt, type PullRequestChecks } from "@t3tools/contracts";
@@ -189,30 +190,28 @@ const makeCheckEstimates = Effect.gen(function* () {
     }
 
     const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
-    const enrich = Effect.fnUntraced(function* (cachedOnly: boolean) {
-      const credential =
-        pinned ??
-        (yield* api.credential(input.host).pipe(
-          Effect.map((held) => ({
-            host: input.host,
-            token: held.token,
-            credentialFingerprint: held.fingerprint,
-            ...(held.source === undefined ? {} : { source: held.source }),
-          })),
-        ));
-      return yield* estimate(
-        input,
-        checks,
-        runIds,
-        runs,
-        credential.credentialFingerprint,
-        cachedOnly,
-      ).pipe(Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, credential));
-    });
+    const resolved = yield* Ref.make(Option.fromNullishOr(pinned));
+    const enrich = (credential: NonNullable<typeof pinned>, cachedOnly: boolean) =>
+      estimate(input, checks, runIds, runs, credential.credentialFingerprint, cachedOnly).pipe(
+        Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, credential),
+      );
     // The request can stop waiting while the service still owns the history lookup.
     const worker = yield* workers
       .withPermitsIfAvailable(1)(
-        enrich(false).pipe(
+        Effect.gen(function* () {
+          const credential =
+            pinned ??
+            (yield* api.credential(input.host).pipe(
+              Effect.map((held) => ({
+                host: input.host,
+                token: held.token,
+                credentialFingerprint: held.fingerprint,
+                ...(held.source === undefined ? {} : { source: held.source }),
+              })),
+            ));
+          yield* Ref.set(resolved, Option.some(credential));
+          return yield* enrich(credential, false);
+        }).pipe(
           Effect.timeoutOrElse({ duration: "20 seconds", orElse: () => Effect.succeed(checks) }),
           Effect.orElseSucceed(() => checks),
         ),
@@ -220,13 +219,18 @@ const makeCheckEstimates = Effect.gen(function* () {
       .pipe(Effect.forkIn(scope));
     return yield* Fiber.join(worker).pipe(
       Effect.map((result) => Option.getOrElse(result, () => checks)),
-      // One slow workflow history should not hide estimates that are already cached.
+      // One slow workflow history should not hide estimates that are already cached. The fallback
+      // reuses the worker's credential so it never starts (and abandons) a sign-in refresh.
       Effect.timeoutOrElse({
         duration: "2 seconds",
-        // An unpinned request still resolves its credential, which must not stretch the wait.
         orElse: () =>
-          enrich(true).pipe(
-            Effect.timeoutOrElse({ duration: "100 millis", orElse: () => Effect.succeed(checks) }),
+          Ref.get(resolved).pipe(
+            Effect.flatMap(
+              Option.match({
+                onNone: () => Effect.succeed(checks),
+                onSome: (credential) => enrich(credential, true),
+              }),
+            ),
             Effect.orElseSucceed(() => checks),
           ),
       }),

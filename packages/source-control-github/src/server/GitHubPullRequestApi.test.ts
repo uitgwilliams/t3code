@@ -3477,6 +3477,8 @@ layer("GitHubPullRequestApi.layer", (it) => {
       );
       yield* TestClock.adjust("3 seconds");
       expect(waiting.pollUnsafe()?._tag).toBe("Success");
+      // A second lookup could start a sign-in refresh the fallback would then abandon.
+      expect(mockedCredential).toHaveBeenCalledTimes(1);
     }),
   );
 
