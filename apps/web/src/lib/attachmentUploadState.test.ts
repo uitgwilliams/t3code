@@ -24,7 +24,7 @@ describe("attachmentUploadBlockReason", () => {
 });
 
 describe("summarizeMessageUploads", () => {
-  it("counts only this message's uploads still in flight and averages their progress", () => {
+  it("counts this message's uploads in flight and counts finished ones as done", () => {
     const uploading = (progress: number) => ({
       status: "uploading" as const,
       environmentId,
@@ -38,7 +38,7 @@ describe("summarizeMessageUploads", () => {
     };
     expect(summarizeMessageUploads(["a", "b", "c"], uploadsByImageId)).toEqual({
       pending: 2,
-      percent: 37,
+      percent: 58,
     });
     expect(summarizeMessageUploads(["c", "missing"], uploadsByImageId)).toBeNull();
   });
