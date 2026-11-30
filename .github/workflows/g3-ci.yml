@@ -5,8 +5,16 @@ name: G3 CI
 
 # main runs once a night: the upstream sync on uit-gwserver dispatches this
 # workflow on main after it merges, instead of a run on every push.
+#
+# Draft pull requests skip every job, so they boot no VMs. Agents push several
+# review rounds to one PR, and each push used to cancel a half-finished full
+# run. Marking the PR ready (ready_for_review) runs the full suite on the same
+# head. uit-safe-merge refuses a head whose checks are all skipped, so a draft
+# never looks mergeable. converted_to_draft is not a trigger on purpose:
+# cancelling a ready run would leave cancelled checks on that head.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -16,8 +24,12 @@ permissions:
 # throwaway VM on the shared bair-ci host, so superseded runs would otherwise
 # hold its few slots while every other repo waits. Each dispatch gets its own
 # group, so no run can cancel or replace the nightly one G3 Release waits on.
+# Draft runs skip every job, and ready_for_review runs cover a head another run
+# may already be testing, so both get their own per-run group: they never
+# cancel or replace another run, and no run cancels them. A ready head can
+# occasionally run twice; cancelled checks on it would block the merge gate.
 concurrency:
-  group: g3-ci-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  group: g3-ci-${{ github.event.pull_request.number && !github.event.pull_request.draft && github.event.action != 'ready_for_review' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -28,6 +40,7 @@ jobs:
   # open: if the diff cannot be resolved, everything runs.
   changes:
     name: Changes
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 5
     outputs:
@@ -70,6 +83,7 @@ jobs:
       contents: read
       id-token: write
     name: Lint
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 20
     steps:
@@ -143,7 +157,7 @@ jobs:
       id-token: write
     name: Build and Typecheck
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 25
     steps:
@@ -272,7 +286,7 @@ jobs:
       id-token: write
     name: Test
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.test != 'false' }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 30
     steps:
@@ -341,7 +355,7 @@ jobs:
       id-token: write
     name: Test Web ${{ matrix.shard }}
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.test_web != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.test_web != 'false' }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 25
     strategy:
@@ -427,6 +441,7 @@ jobs:
       contents: read
       id-token: write
     name: Test Server ${{ matrix.shard }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: [self-hosted, linux, bair-h1]
     # Eight shards took 2-5 minutes each; four take roughly twice as long. When
     # the shared task cache throttles reads, each failed fetch stalls vp for
@@ -563,7 +578,7 @@ jobs:
   rust:
     name: Rust
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.rust != 'false' }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 20
     steps:
@@ -605,7 +620,7 @@ jobs:
       id-token: write
     name: Release Smoke
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.release_smoke != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.release_smoke != 'false' }}
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 20
     steps:
@@ -636,9 +651,10 @@ jobs:
   # or resharding jobs needs no ruleset change. Add every new job to `needs`.
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
+  # Drafts skip it with every other job.
   check:
     name: Check
-    if: ${{ always() }}
+    if: ${{ always() && !github.event.pull_request.draft }}
     needs: [changes, lint, build, test, test_web, test_server, rust, release_smoke]
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 5
