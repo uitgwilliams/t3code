@@ -331,6 +331,7 @@ export function threadListV2RowAccessibilityLabel(
     readonly timeLabel: string;
     readonly snoozeWakeLabel: string | undefined;
     readonly providerNameLabel: string | null;
+    readonly activeSubagentsLabel: string | null;
     readonly hasQueuedMessages: boolean;
     readonly regeneratingTitle: boolean;
   },
@@ -347,6 +348,7 @@ export function threadListV2RowAccessibilityLabel(
     input.title,
     meta,
     input.providerNameLabel,
+    input.activeSubagentsLabel,
     input.hasQueuedMessages ? resolve(msg("messages queued to send")) : null,
     input.regeneratingTitle ? resolve(msg("regenerating title")) : null,
   ]

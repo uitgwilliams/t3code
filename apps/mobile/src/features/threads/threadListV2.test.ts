@@ -265,6 +265,7 @@ describe("threadListV2RowAccessibilityLabel", () => {
     timeLabel: "5m",
     snoozeWakeLabel: undefined,
     providerNameLabel: "Codex",
+    activeSubagentsLabel: null,
     hasQueuedMessages: false,
     regeneratingTitle: false,
   } as const;
@@ -285,6 +286,12 @@ describe("threadListV2RowAccessibilityLabel", () => {
         snoozeWakeLabel: "in 2h",
       }),
     ).toBe("Fix login, in 2h, Codex");
+  });
+
+  it("includes the active subagent count in the row announcement", () => {
+    expect(
+      threadListV2RowAccessibilityLabel({ ...row, activeSubagentsLabel: "4 subagents working" }),
+    ).toBe("Fix login, 5m, Codex, 4 subagents working");
   });
 });
 

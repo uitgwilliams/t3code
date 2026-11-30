@@ -888,6 +888,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const timeLabel = pendingSync ? gt("Waiting to sync") : props.timeLabel && m(props.timeLabel);
   const snoozeWakeLabelText =
     props.snoozeWakeLabelText === undefined ? undefined : m(props.snoozeWakeLabelText);
+  const activeSubagentCount = thread.activeSubagents.length;
+  const activeSubagentsLabel =
+    activeSubagentCount > 0
+      ? gt("{count, plural, one {{count} subagent working} other {{count} subagents working}}", {
+          count: activeSubagentCount,
+        })
+      : null;
   const rowAccessibilityLabel = threadListV2RowAccessibilityLabel(
     {
       title: thread.title,
@@ -903,6 +910,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       timeLabel,
       snoozeWakeLabel: snoozedRow && !pendingSync ? snoozeWakeLabelText : undefined,
       providerNameLabel,
+      activeSubagentsLabel,
       hasQueuedMessages: props.hasQueuedMessages === true,
       regeneratingTitle: isRegeneratingTitle,
     },
@@ -1372,6 +1380,52 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       : primaryAction.swipeSnoozeHint;
 
   const titleTextInset = props.project ? projectIconSize + 8 : 0;
+  const visibleSubagentLimit = 3;
+  const hiddenSubagentCount = activeSubagentCount - visibleSubagentLimit;
+  const subagentStack = activeSubagentCount > 0 && (
+    <View className="shrink-0 flex-row items-center" aria-hidden>
+      {thread.activeSubagents.slice(0, visibleSubagentLimit).map((agent, index) => (
+        <View
+          key={agent.id}
+          className={cn(
+            "size-5 items-center justify-center rounded-full border border-border-subtle",
+            index > 0 && "-ml-1",
+          )}
+          style={{ backgroundColor: rowAppearance.providerIconSurfaceColor }}
+        >
+          <ProviderIcon
+            provider={agent.driver}
+            iconUrl={
+              agent.remoteChild
+                ? undefined
+                : props.providers?.find(
+                    (provider) => provider.instanceId === agent.providerInstanceId,
+                  )?.iconUrl
+            }
+            size={12}
+          />
+        </View>
+      ))}
+      {hiddenSubagentCount > 0 && (
+        <View
+          className="-ml-1 min-h-5 min-w-5 items-center justify-center rounded-full border border-border-subtle px-0.5"
+          style={{ backgroundColor: rowAppearance.providerIconSurfaceColor }}
+        >
+          <Text
+            className={cn(
+              "text-xs tabular-nums",
+              selected
+                ? selectedThreadRowColors.mutedForegroundClassName
+                : rowAppearance.mutedForegroundClassName,
+            )}
+          >
+            {`+${hiddenSubagentCount}`}
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+
   const cardContent = (
     <>
       <View className="flex-row items-start gap-2">
@@ -1551,6 +1605,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         ) : (
           <View className="flex-1" />
         )}
+        {subagentStack}
         {pr ? (
           <Pressable
             // Padding cancelled by negative margin grows the touch target into
@@ -1736,6 +1791,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               />
             ) : null}
           </View>
+          {subagentStack}
           {props.hasQueuedMessages ? <QueuedMessageIcon selected={selected} /> : null}
           <Text
             className={cn(
