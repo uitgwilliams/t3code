@@ -42,6 +42,8 @@ it("collapses the lead, keeps the current worker, and starts Done closed", async
       />
     </ul>,
   );
+  await expect.element(screen.getByRole("img", { name: "Project lead" })).toBeVisible();
+  await expect.element(screen.getByText("Lead", { exact: true })).not.toBeInTheDocument();
   await expect
     .element(screen.getByRole("button", { name: /^Done · 1/ }))
     .toHaveAttribute("aria-expanded", "false");

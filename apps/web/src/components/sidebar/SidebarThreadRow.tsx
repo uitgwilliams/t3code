@@ -943,6 +943,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     isActive: props.isActive,
     isSelected,
   });
+  const wokeLabel = gt("Woke", { $context: "thread status: woke from snooze" });
   const runStatus =
     status === "preparing" || status === "working"
       ? {
@@ -993,7 +994,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     }
                   : isWoke
                     ? {
-                        label: gt("Woke", { $context: "thread status: woke from snooze" }),
+                        label: wokeLabel,
                         icon: "woke" as const,
                         className: "text-warning-foreground",
                       }
@@ -1363,7 +1364,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     </span>
   );
 
-  const title =
+  const threadTitle =
     props.nested && !isRenaming ? (
       <Tooltip>
         <TooltipTrigger render={titleContent} />
@@ -1372,6 +1373,37 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     ) : (
       titleContent
     );
+
+  const needsInput = props.nested && leadMemberNeedsInput(thread);
+  const iconStatus = props.leadRelated && !pendingSync && !isWokeStatus ? topStatus : null;
+  const iconStatusLabel = needsInput
+    ? gt("Needs input")
+    : (iconStatus?.label ?? gt("Done", { $context: "thread status" }));
+  const title = (
+    <>
+      {iconStatus || (props.nested && !isWokeStatus && !pendingSync) ? (
+        <SharedTooltipTrigger
+          render={
+            <span
+              role="img"
+              aria-label={iconStatusLabel}
+              className={cn(
+                "shrink-0",
+                needsInput
+                  ? "text-warning-foreground"
+                  : (iconStatus?.className ?? "text-muted-foreground"),
+              )}
+            />
+          }
+          label={iconStatusLabel}
+        >
+          <TopStatusIcon icon={iconStatus?.icon ?? "done"} className="size-3.5" />
+        </SharedTooltipTrigger>
+      ) : null}
+      {props.leadDetails?.marker}
+      {threadTitle}
+    </>
+  );
 
   const prBadgeShape = supportsMultiplePullRequests
     ? resolveThreadPullRequestBadge(thread.pullRequests)
@@ -1621,14 +1653,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   // The status takes the time's place, wherever the layout puts the time.
   const statusNode = pendingSync ? (
     <PendingSyncLabel />
-  ) : topStatus ? (
+  ) : topStatus && !iconStatus ? (
     isWokeStatus ? (
       <SharedTooltipTrigger
         holdPositionOnExit
         render={
           <button
             type="button"
-            aria-label={gt("Dismiss Woke notification")}
+            aria-label={props.leadRelated ? wokeLabel : gt("Dismiss Woke notification")}
             onClick={handleAcknowledgeWokeClick}
             className={cn(
               "inline-flex cursor-pointer items-center gap-1 rounded-sm font-medium outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -1636,14 +1668,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             )}
           >
             <AlarmClockIcon aria-hidden className="size-4 shrink-0" />
-            <span role="status">{topStatus.label}</span>
+            {props.leadRelated ? null : <span role="status">{topStatus.label}</span>}
           </button>
         }
-        label={
-          <>
-            <T>Dismiss Woke notification</T>
-          </>
-        }
+        label={props.leadRelated ? wokeLabel : <T>Dismiss Woke notification</T>}
       />
     ) : (
       <span className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}>
@@ -1675,18 +1703,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       case "projectIcon":
         return projectFavicon;
       case "projectName":
-        return props.projectDisplayName || props.leadDetails ? (
-          <>
-            <span
-              className={cn(
-                "truncate font-normal text-secondary-label text-xs",
-                sidebarRowItemFlexClassName(token, titleStretches),
-              )}
-            >
-              {props.projectDisplayName}
-            </span>
-            {props.layout.top.includes(token) ? props.leadDetails?.marker : null}
-          </>
+        return props.projectDisplayName ? (
+          <span
+            className={cn(
+              "truncate font-normal text-secondary-label text-xs",
+              sidebarRowItemFlexClassName(token, titleStretches),
+            )}
+          >
+            {props.projectDisplayName}
+          </span>
         ) : null;
       case "environment":
         if (props.environmentLabel === null || props.leadRelated) return null;
@@ -1923,24 +1948,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             )}
             {props.leadDetails?.toggle}
             {draftIndicator}
-            {props.nested ? (
-              <TopStatusIcon
-                icon={topStatus?.icon ?? "done"}
-                className={cn(
-                  "size-3.5",
-                  leadMemberNeedsInput(thread)
-                    ? "text-warning-foreground"
-                    : (topStatus?.className ?? "text-muted-foreground"),
-                )}
-              />
-            ) : null}
             {title}
-            {props.leadDetails?.marker}
-            {props.nested && leadMemberNeedsInput(thread) ? (
-              <span className="shrink-0 text-2xs font-medium text-warning-foreground">
-                <T>Needs input</T>
-              </span>
-            ) : null}
             {props.nested && !multiline ? (
               <>
                 {prBadge}
@@ -1991,23 +1999,23 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       render={
                         <button
                           type="button"
-                          aria-label={gt("Dismiss Woke notification")}
+                          aria-label={
+                            props.leadRelated ? wokeLabel : gt("Dismiss Woke notification")
+                          }
                           onClick={handleAcknowledgeWokeClick}
                           className="inline-flex cursor-pointer items-center gap-1 rounded-sm text-xs font-medium text-warning-foreground outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                         >
                           <AlarmClockIcon aria-hidden className="size-3" />
-                          <span role="status">
-                            <T context="thread status: woke from snooze">Woke</T>
-                          </span>
+                          {props.leadRelated ? null : (
+                            <span role="status">
+                              <T context="thread status: woke from snooze">Woke</T>
+                            </span>
+                          )}
                         </button>
                       }
-                      label={
-                        <>
-                          <T>Dismiss Woke notification</T>
-                        </>
-                      }
+                      label={props.leadRelated ? wokeLabel : <T>Dismiss Woke notification</T>}
                     />
-                  ) : inFolder && topStatus ? (
+                  ) : iconStatus ? null : inFolder && topStatus ? (
                     // Folder rows have no status line, so the status takes the time slot.
                     <span
                       className={cn(
@@ -2180,9 +2188,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {pinButton}
               {hostPressureIcon}
               {renderLine("top", topTokens.slice(leadingTopTokens))}
-              {!topTokens.some((token) => token.id === "projectName")
-                ? props.leadDetails?.marker
-                : null}
             </div>
             {sortable?.isDragging ? (
               dragDestination

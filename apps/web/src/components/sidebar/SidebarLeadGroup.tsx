@@ -178,12 +178,15 @@ export function SidebarLeadGroup(props: {
     { count: doneCount, text: gt("{count} done", { count: doneCount }) },
   ].filter(({ count }) => count > 0);
   const summaryText = summaryParts.map(({ text }) => text).join(" · ");
+  const leadLabel = gt("Project lead");
   const leadRow = props.renderLead({
     marker: (
-      <span className="inline-flex shrink-0 items-center gap-1 rounded bg-primary/10 px-1 text-2xs text-primary">
+      <SharedTooltipTrigger
+        render={<span role="img" aria-label={leadLabel} className="shrink-0 text-primary" />}
+        label={leadLabel}
+      >
         <CrownIcon className="size-3" aria-hidden />
-        <T>Lead</T>
-      </span>
+      </SharedTooltipTrigger>
     ),
     toggle: props.compact ? null : (
       <button
