@@ -90,14 +90,15 @@ vi.mock(import("~/state/projects"), async (original) => {
     ...actual,
     projectEnvironment: {
       ...actual.projectEnvironment,
-      update: "update",
+      update: { ...actual.projectEnvironment.update, label: "update" },
       delete: "delete",
     } as unknown as typeof actual.projectEnvironment,
   };
 });
 vi.mock(import("~/state/use-atom-command"), async (original) => ({
   ...(await original()),
-  useAtomCommand: ((command: "update" | "delete") => state[command]) as never,
+  useAtomCommand: ((command: { label: "update" } | "delete") =>
+    state[typeof command === "string" ? command : command.label]) as never,
 }));
 vi.mock(import("~/hooks/useSettings"), async (original) => ({
   ...(await original()),

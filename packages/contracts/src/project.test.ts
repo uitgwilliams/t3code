@@ -6,6 +6,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 
 import {
+  Project,
   ProjectFaviconPath,
   ReceivedProjectIcon,
   StoredProjectIcon,
@@ -220,3 +221,22 @@ effectIt.effect("an icon kind from a newer server shows the default icon", () =>
     assert.strictEqual(broken._tag, "Failure");
   }),
 );
+
+it("keeps a project lead optional and accepts an explicit clear", () => {
+  const legacy = {
+    id: "project",
+    title: "Project",
+    workspaceRoot: "/work/project",
+    defaultModelSelection: null,
+    scripts: [],
+    createdAt: "2026-11-30T18:00:00.000Z",
+    updatedAt: "2026-11-30T18:00:00.000Z",
+    deletedAt: null,
+  };
+  const decodeProject = Schema.decodeUnknownSync(Project);
+  expect(decodeProject(legacy)).not.toHaveProperty("leadThreadId");
+  expect(decodeProject({ ...legacy, leadThreadId: "lead" }).leadThreadId).toBe("lead");
+  expect(decodeProjectUpdatePayload({})).not.toHaveProperty("leadThreadId");
+  expect(decodeProjectUpdatePayload({ leadThreadId: "lead" }).leadThreadId).toBe("lead");
+  expect(decodeProjectUpdatePayload({ leadThreadId: null }).leadThreadId).toBeNull();
+});

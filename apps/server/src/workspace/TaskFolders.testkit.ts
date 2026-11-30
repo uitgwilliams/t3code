@@ -81,6 +81,7 @@ export const layerTaskFoldersWithGit = (
     defaultModelSelection: null,
     defaultThreadEnvMode: null,
     autoPull: false,
+    leadThreadId: null,
     faviconPath: null,
     projectIcon: null,
     scripts: [],

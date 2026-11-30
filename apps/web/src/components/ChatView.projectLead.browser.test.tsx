@@ -1,0 +1,94 @@
+import { createMemoryHistory } from "@tanstack/react-router";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { ProjectId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import type * as Context from "effect/Context";
+import { expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import { AppRoot } from "~/AppRoot";
+import "~/components/ChatView";
+import { useComposerDraftStore } from "~/composerDraftStore";
+import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { getRouter } from "~/router";
+import {
+  ENVIRONMENT_ID,
+  dispatchedCommands,
+  installFakeEnvironment,
+  threadWithHistory,
+  type FakeDriver,
+} from "../../test/fakeEnvironment";
+import { render } from "../../test/render";
+
+vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
+  const [actual, { fakeDriver }, Layer] = await Promise.all([
+    importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
+    import("../../test/fakeEnvironment"),
+    import("effect/Layer"),
+  ]);
+  return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
+});
+
+it("prefills the project lead without sending and prefixes an explicit worker message", async () => {
+  const lead = threadWithHistory("project-lead-chat", 1);
+  const worker = threadWithHistory("project-lead-worker", 1);
+  const ordinaryProject = { id: ProjectId.make("ordinary-project"), title: "No Lead" };
+  const ordinary = { ...threadWithHistory("ordinary-thread", 1), projectId: ordinaryProject.id };
+  using _environment = installFakeEnvironment([lead, worker, ordinary], {
+    acceptCommands: true,
+    leadThreadId: lead.id,
+    extraProjects: [ordinaryProject],
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  await page.viewport(1400, 900);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worker.id}`] }),
+  );
+  const leadRef = scopeThreadRef(ENVIRONMENT_ID, lead.id);
+  useComposerDraftStore.getState().setPrompt(leadRef, "Existing draft");
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${worker.id}.`)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
+  await expect.element(page.getByTestId("composer-editor")).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Message lead" }).click();
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toHaveFocus();
+  expect(useComposerDraftStore.getState().getComposerDraft(leadRef)?.prompt).toMatch(
+    /^Existing draft\n\nRe: \[.*\]\(.*project-lead-worker.*\)\n$/,
+  );
+  expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
+  await expect.element(page.getByRole("button", { name: "Message lead" })).not.toBeInTheDocument();
+  await router.navigate({
+    to: "/$environmentId/$threadId",
+    params: { environmentId: ENVIRONMENT_ID, threadId: worker.id },
+  });
+  await page.getByRole("button", { name: "Send here anyway" }).click();
+  await expect.element(editor).toBeVisible();
+  await userEvent.click(editor);
+  await userEvent.keyboard("Explicit worker prompt{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        text: "!direct Explicit worker prompt",
+      }),
+    ),
+  );
+  expect(useComposerDraftStore.getState().getComposerDraft(leadRef)?.prompt).toContain(
+    "Existing draft",
+  );
+  await router.navigate({
+    to: "/$environmentId/$threadId",
+    params: { environmentId: ENVIRONMENT_ID, threadId: ordinary.id },
+  });
+  await expect.element(page.getByText(`Answer 0 for ${ordinary.id}.`)).toBeVisible();
+  await expect.element(editor).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Message lead" })).not.toBeInTheDocument();
+});

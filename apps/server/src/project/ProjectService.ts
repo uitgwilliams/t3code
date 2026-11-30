@@ -124,6 +124,7 @@ export class ProjectOperationError extends Schema.TaggedError<ProjectOperationEr
       "read-project",
       "list-projects",
       "list-threads",
+      "read-lead-thread",
       "delete-thread",
       "dispatch-project-command",
     ]),
@@ -224,6 +225,7 @@ export const make = Effect.gen(function* () {
     defaultModelSelection: row.defaultModelSelection,
     defaultThreadEnvMode: row.defaultThreadEnvMode,
     autoPull: row.autoPull,
+    leadThreadId: row.leadThreadId,
     projectIcon: row.projectIcon,
     scripts: row.scripts,
     trackedFolders: row.trackedFolders,
@@ -652,6 +654,7 @@ export const make = Effect.gen(function* () {
           ? {}
           : { defaultModelSelection: input.defaultModelSelection }),
         ...(input.autoPull === undefined ? {} : { autoPull: input.autoPull }),
+        ...(input.leadThreadId === undefined ? {} : { leadThreadId: input.leadThreadId }),
         ...(input.projectIcon === undefined ? {} : { projectIcon: input.projectIcon }),
         ...(input.faviconPath === undefined ? {} : { faviconPath: input.faviconPath }),
         ...(input.defaultThreadEnvMode === undefined
@@ -667,6 +670,24 @@ export const make = Effect.gen(function* () {
         command,
         Effect.fnUntraced(function* (current) {
           if (current === undefined || current.deletedAt !== null) return command;
+          if (command.leadThreadId != null) {
+            const thread = yield* threadProjections.getThreadShell(command.leadThreadId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProjectOperationError({
+                    operation: "read-lead-thread",
+                    projectId: input.projectId,
+                    cause,
+                  }),
+              ),
+            );
+            if (thread?.projectId !== input.projectId) {
+              return yield* new ProjectInvalidError({
+                projectId: input.projectId,
+                detail: "The project lead must be an existing thread in this project.",
+              });
+            }
+          }
           const root = command.workspaceRoot ?? current.workspaceRoot;
           // Moving the project's folder re-checks the folders it keeps tracking.
           const untracked = new Set(

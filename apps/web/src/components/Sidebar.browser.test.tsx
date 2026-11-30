@@ -1191,3 +1191,51 @@ describe("sidebar thread card layout", () => {
     }
   });
 });
+
+it.each([false, true])(
+  "keeps the project lead and its workers together with pinned=%s",
+  async (pinned) => {
+    const active = project("lead-project");
+    const lead = {
+      ...threadShell(active.id, pinned ? 40 : 41),
+      title: "Router PM",
+      pinnedAt: pinned ? "2026-11-30T18:00:00.000Z" : null,
+    };
+    const worker = { ...threadShell(active.id, 42), title: "Router · Fix routing" };
+    const threadRef = scopeThreadRef(worker.environmentId, worker.id);
+    const projectRef = scopeProjectRef(active.environmentId, active.id);
+    const previousSettings = getClientSettings();
+    using _settings = { [Symbol.dispose]: () => __setClientSettingsForTests(previousSettings) };
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: false });
+    vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: lead.id }]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([lead, worker]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: projectRef,
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn(),
+      routeDraftId: null,
+      routeThreadRef: threadRef,
+    });
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
+    await expect.element(toggle).toBeInTheDocument();
+    const workerTitle = screen.getByText("Fix routing", { exact: true });
+    await expect.element(workerTitle).toBeInTheDocument();
+    await expect
+      .element(screen.getByRole("button", { name: /Router · Fix routing/ }))
+      .toBeInTheDocument();
+    const leadRow = toggle.element().closest("[data-thread-item]");
+    const workerRow = workerTitle.element().closest("[data-thread-item]");
+    expect(leadRow?.nextElementSibling).toBe(workerRow);
+    expect(
+      leadRow?.compareDocumentPosition(screen.getByTestId("sidebar-pinned-divider").element()),
+    ).toBe(pinned ? Node.DOCUMENT_POSITION_FOLLOWING : Node.DOCUMENT_POSITION_PRECEDING);
+  },
+);

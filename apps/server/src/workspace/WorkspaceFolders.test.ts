@@ -31,6 +31,7 @@ const layerFor = (project?: {
                 defaultModelSelection: null,
                 defaultThreadEnvMode: null,
                 autoPull: false,
+                leadThreadId: null,
                 faviconPath: null,
                 projectIcon: null,
                 scripts: [],

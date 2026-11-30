@@ -1,3 +1,4 @@
+import { projectLeadAction, useUpdateProjectLead } from "../components/sidebar/projectLeadActions";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { requestCustomSnooze } from "../components/CustomSnoozeDialog";
@@ -77,6 +78,7 @@ export function useThreadActionMenu(input: {
 }) {
   const { threadRef, projectCwd, onStartRename, onFind, canShareWithGuest } = input;
   const router = useRouter();
+  const updateProjectLead = useUpdateProjectLead();
   const projects = useProjects();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
@@ -157,6 +159,7 @@ export function useThreadActionMenu(input: {
       canContinueElsewhere:
         threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
       canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+      projectLeadActions: projectLeadAction(thread),
     });
     const run = async (action: ThreadActionMenuId) => {
       const api = readLocalApi();
@@ -200,6 +203,10 @@ export function useThreadActionMenu(input: {
         }
       };
       switch (action) {
+        case "make-project-lead":
+        case "clear-project-lead":
+          updateProjectLead(thread, action);
+          return;
         case "find":
           onFind?.(threadRef);
           return;

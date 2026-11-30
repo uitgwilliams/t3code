@@ -49,6 +49,7 @@ let enteredThreadKey: string | null = null;
 // Drawer visibility reruns reuse the root; a remounted chat must not inherit parked requests.
 const lastEnteredThreadByRoot = new WeakMap<HTMLElement, string>();
 let navigationRequestThreadKey: string | null = null;
+let composerNavigationRequestThreadKey: string | null = null;
 
 function isPending(threadKey: string, terminalId: string): boolean {
   return pendingFocus?.threadKey === threadKey && pendingFocus.terminalId === terminalId;
@@ -126,12 +127,18 @@ export function focusTerminalOnNavigation(threadRef: ScopedThreadRef, terminalId
   focusTerminal(threadRef, terminalId);
 }
 
+export function requestComposerFocusOnNavigation(threadRef: ScopedThreadRef): void {
+  composerNavigationRequestThreadKey = scopedThreadKey(threadRef);
+}
+
 /** Restores composer or terminal focus; explicit terminal navigation takes precedence. */
 export function restoreFocusOnThreadEnter(
   threadRef: ScopedThreadRef,
-  content: { readonly root: HTMLElement; readonly focusComposer: () => void },
+  content: { readonly root: HTMLElement; readonly focusComposer: (explicit?: boolean) => void },
 ): () => void {
   const threadKey = scopedThreadKey(threadRef);
+  const composerRequested = composerNavigationRequestThreadKey === threadKey;
+  if (composerRequested) composerNavigationRequestThreadKey = null;
   const requestedByHandler =
     navigationRequestThreadKey === threadKey ||
     (lastEnteredThreadByRoot.get(content.root) === threadKey &&
@@ -156,7 +163,9 @@ export function restoreFocusOnThreadEnter(
     }
   };
   content.root.ownerDocument.addEventListener("focusin", remember);
-  if (!requestedByHandler) {
+  if (composerRequested) {
+    content.focusComposer(true);
+  } else if (!requestedByHandler) {
     const drawer = selectThreadTerminalUiState(
       useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
       threadRef,

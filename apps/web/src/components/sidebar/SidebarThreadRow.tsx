@@ -1,3 +1,5 @@
+import { displayWorkerTitle } from "./projectLead.logic";
+import { EffortGlyph } from "../chat/EffortGlyph";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
 import { ThreadHoverCard, ThreadHoverCardTrigger } from "../ThreadHoverCard";
@@ -693,6 +695,9 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className: 
 }
 
 type SidebarThreadRowProps = {
+  nested?: boolean | undefined;
+  nestedUnderLeadTitle?: string | undefined;
+  leadLabel?: ReactNode;
   thread: SidebarThreadSummary;
   // "folder" is a one-line row inside a boring sidebar project folder;
   // "folder-multiline" adds the card's top and bottom line items under it.
@@ -1029,6 +1034,43 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     ? getTriggerDisplayModelName(selectedModel, providerEntry?.driverKind)
     : thread.modelSelection.model;
 
+  const nestedProvider = props.nested
+    ? props.providerEntryByInstanceId.get(thread.modelSelection.instanceId)
+    : undefined;
+  const nestedModel = nestedProvider?.models.find(
+    (model) => model.slug === thread.modelSelection.model,
+  );
+  const nestedEffort = props.nested
+    ? thread.modelSelection.options?.find(({ id }) => id === "effort" || id === "reasoningEffort")
+    : undefined;
+  const nestedMetadata = props.nested ? (
+    <span className="flex min-w-0 items-center gap-1 text-2xs text-muted-foreground">
+      {nestedProvider ? (
+        <ProviderInstanceIcon
+          driverKind={nestedProvider.driverKind}
+          displayName={nestedProvider.displayName}
+          accentColor={nestedProvider.accentColor}
+          acpRegistryAgentId={nestedProvider.acpRegistryAgentId}
+          acpRegistryIconUrl={nestedProvider.acpRegistryIconUrl}
+          size="compact"
+        />
+      ) : null}
+      <span className="truncate">
+        {nestedModel
+          ? getTriggerDisplayModelName(nestedModel, nestedProvider?.driverKind)
+          : thread.modelSelection.model}
+      </span>
+      {nestedEffort ? (
+        <SharedTooltipTrigger render={<span />} label={String(nestedEffort.value)}>
+          <EffortGlyph
+            count={4}
+            filled={["low", "medium", "high", "xhigh"].indexOf(String(nestedEffort.value)) + 1 || 4}
+            size="xs"
+          />
+        </SharedTooltipTrigger>
+      ) : null}
+    </span>
+  ) : null;
   const detailsTooltip = (
     <SidebarThreadTooltip
       thread={checkoutThread}
@@ -1250,6 +1292,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     (["top", "middle", "bottom"] as const).some((line) =>
       props.layout[line].some((token) => token.id === "title" && token.form === "wrap"),
     );
+  const visibleTitle =
+    props.nestedUnderLeadTitle === undefined
+      ? thread.title
+      : displayWorkerTitle(props.nestedUnderLeadTitle, thread.title);
   const title = isRenaming ? (
     <ThreadRenameInput
       title={renamingTitle}
@@ -1289,11 +1335,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       : "text-secondary-label/70",
               ),
       )}
-      dir={textDirection(thread.title)}
+      dir={textDirection(visibleTitle)}
     >
-      {thread.title}
+      {visibleTitle}
       {isRegeneratingTitle ? (
-        <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
+        <ActivityShimmerOverlay className="truncate">{visibleTitle}</ActivityShimmerOverlay>
       ) : null}
     </span>
   );
@@ -1663,6 +1709,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         return (
           <>
             {title}
+            {props.leadLabel}
             {isRegeneratingTitle ? (
               <span role="status" className="sr-only">
                 <T>Regenerating title</T>
@@ -1778,6 +1825,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {...(fileDropHandlers ?? {})}
         className={cn(
           "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(9)]",
+          props.nested && "ms-5 border-s border-sidebar-border",
           metaLine !== null && multiline && "[contain-intrinsic-size:auto_--spacing(13.5)]",
           sortable?.isDragging && "relative z-20",
         )}
@@ -1802,7 +1850,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   ? "flex flex-col justify-center px-2.5 py-1.5"
                   : "flex h-9 items-center gap-2.5 px-2.5",
                 // Lines titles up with the folder name, past its chevron and icon.
-                inFolder && "ps-9",
+                inFolder && !props.nested && "ps-9",
               )}
               onClick={handleClick}
               onPointerEnter={intentPrefetch.onPointerEnter}
@@ -1831,7 +1879,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             )}
             {draftIndicator}
             {title}
-            {multiline ? titleLineItems : null}
+            {props.leadLabel}
+            {props.nested ? (
+              <>
+                {statusNode}
+                {prBadge}
+              </>
+            ) : multiline ? (
+              titleLineItems
+            ) : null}
             {pinIndicator}
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
@@ -1979,7 +2035,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             )}
             {props.sweepAction !== null ? dragDestination : null}
           </div>
-          {multiline ? metaLine : null}
+          {props.nested ? nestedMetadata : multiline ? metaLine : null}
         </ThreadHoverCardTrigger>
       </li>
     );
