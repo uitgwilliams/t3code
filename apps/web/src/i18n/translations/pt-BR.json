@@ -12541,6 +12541,7 @@
   ],
   "40d02d44ca834b47": "{provider} · {window} · {percent} usado",
   "030a24a81140c65e": "{provider} · {window} · {percent} restante",
+  "7cebb2f7bace7940": "Ordenar pela cota restante",
   "e7f35f60e6229cf5": "App desktop",
   "77be1b7e2a1d3d31": "{count, plural, one {Atualizar {count} máquina?} other {Atualizar {count} máquinas?}}",
   "e4892b21e88abb60": "{count, plural, one {{count} atualização de provedor} other {{count} atualizações de provedores}}",

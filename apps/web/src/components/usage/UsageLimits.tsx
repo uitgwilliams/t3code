@@ -43,6 +43,7 @@ import {
 import { Button } from "../ui/button";
 import { SidebarUsageSettings } from "./SidebarUsageSettings";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
+import { usageResetLabel } from "./usageResetCopy";
 import {
   formatResetsIn,
   resetCreditChoices,
@@ -193,7 +194,7 @@ function WindowBar({
               <span className="text-muted-foreground">
                 {resetsIn
                   ? gt("Resets {resetsAt} · {resetsIn}", { resetsAt, resetsIn })
-                  : gt("Resets {resetsAt}", { resetsAt })}
+                  : usageResetLabel(resetsAt, m)}
               </span>
             ) : null}
           </div>

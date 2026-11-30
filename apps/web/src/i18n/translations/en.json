@@ -12550,6 +12550,7 @@
   ],
   "40d02d44ca834b47": "{provider} · {window} · {percent} spent",
   "030a24a81140c65e": "{provider} · {window} · {percent} remaining",
+  "7cebb2f7bace7940": "Auto-order by remaining",
   "e7f35f60e6229cf5": "Desktop app",
   "77be1b7e2a1d3d31": "{count, plural, one {Update {count} machine?} other {Update {count} machines?}}",
   "e4892b21e88abb60": "{count, plural, one {{count} provider update} other {{count} provider updates}}",

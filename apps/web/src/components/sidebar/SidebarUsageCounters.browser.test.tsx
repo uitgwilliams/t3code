@@ -1,8 +1,11 @@
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../../test/render";
+import { formatDateTimeTimestamp } from "../../timestampFormat";
 import { SidebarUsageCounters } from "./SidebarUsageCounters";
+
+const { resetsAt } = vi.hoisted(() => ({ resetsAt: "2026-12-03T19:00:00Z" }));
 
 vi.mock("../../state/presentation", async (importOriginal) => {
   const original = await importOriginal<typeof import("../../state/presentation")>();
@@ -32,7 +35,15 @@ vi.mock("../../state/presentation", async (importOriginal) => {
                   auth: { status: "authenticated" },
                   usageLimits: {
                     checkedAt,
-                    windows: [{ id: "weekly", label: "Weekly", kind: "weekly", usedPercent }],
+                    windows: [
+                      {
+                        id: "weekly",
+                        label: "Weekly",
+                        kind: "weekly",
+                        usedPercent,
+                        resetsAt: driver === "codex" ? resetsAt : "invalid",
+                      },
+                    ],
                   },
                 })),
               },
@@ -44,7 +55,7 @@ vi.mock("../../state/presentation", async (importOriginal) => {
   };
 });
 
-it("saves the reordered usage counters and still opens Usage on click", async () => {
+it("shows reset details, toggles auto-order, and preserves manual drag order", async () => {
   const key = "t3code:sidebar-usage:v1";
   const initial = localStorage.getItem(key);
   using _storage = {
@@ -62,6 +73,27 @@ it("saves the reordered usage counters and still opens Usage on click", async ()
   );
 
   const codex = screen.getByRole("button", { name: /Codex.*Weekly.*68% remaining/ });
+  const claude = screen.getByRole("button", { name: /Claude.*Weekly.*41% remaining/ });
+  const autoOrder = page.getByRole("menuitemradio", { name: "Auto-order by remaining" });
+
+  await expect.element(screen.getByRole("button").first()).toHaveTextContent("41%");
+  await userEvent.dragAndDrop(claude, codex, { steps: 12 });
+  await expect.element(screen.getByRole("button").first()).toHaveTextContent("41%");
+  expect(localStorage.getItem(key)).toBeNull();
+
+  await codex.hover();
+  const resetLabel = page.getByText(`Resets ${formatDateTimeTimestamp(resetsAt, "locale")}`);
+  await expect.element(resetLabel).toBeVisible();
+  await claude.hover();
+  await expect.element(page.getByText("Claude · Weekly · 41% remaining")).toBeVisible();
+  await expect.element(resetLabel).not.toBeInTheDocument();
+
+  await userEvent.click(codex, { button: "right" });
+  await expect.element(autoOrder).toHaveAttribute("aria-checked", "true");
+  await autoOrder.click();
+  await expect.element(screen.getByRole("button").first()).toHaveTextContent("68%");
+  expect(JSON.parse(localStorage.getItem(key) ?? "{}")).toMatchObject({ autoOrder: false });
+
   // dnd-kit swallows clicks for 50 ms after a pointer drag, so click before dragging.
   await codex.click();
   expect(onClick).toHaveBeenCalledOnce();
@@ -72,8 +104,16 @@ it("saves the reordered usage counters and still opens Usage on click", async ()
   await userEvent.keyboard(" ");
   await expect.element(screen.getByRole("button").first()).toHaveTextContent("41%");
 
-  const claude = screen.getByRole("button", { name: /Claude.*Weekly.*41% remaining/ });
   await userEvent.dragAndDrop(claude, codex, { steps: 12 });
+  await expect.element(screen.getByRole("button").first()).toHaveTextContent("68%");
+
+  await userEvent.click(codex, { button: "right" });
+  await expect.element(autoOrder).toHaveAttribute("aria-checked", "false");
+  await autoOrder.click();
+  await expect.element(screen.getByRole("button").first()).toHaveTextContent("41%");
+
+  await userEvent.click(codex, { button: "right" });
+  await autoOrder.click();
   await expect.element(screen.getByRole("button").first()).toHaveTextContent("68%");
   expect(onClick).toHaveBeenCalledOnce();
 });
