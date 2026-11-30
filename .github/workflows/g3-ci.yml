@@ -651,7 +651,7 @@ jobs:
   # or resharding jobs needs no ruleset change. Add every new job to `needs`.
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
-# Drafts skip it with every other job.
+  # Drafts skip it with every other job.
   check:
     name: Check
     if: ${{ always() && !github.event.pull_request.draft }}
