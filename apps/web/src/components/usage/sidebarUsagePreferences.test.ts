@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";
 
 import {
+  nextSidebarUsageReset,
   sidebarUsageCounters,
   sidebarUsagePins,
   SidebarUsagePreferences,
@@ -146,4 +147,21 @@ it("orders visible counters by remaining quota and preserves manual order for ti
     tiedSecond,
     empty,
   ]);
+});
+
+it("shows the earliest reset that has not passed yet", () => {
+  const member = (resetsAt: string) =>
+    ({ window: { resetsAt } }) as LimitPoolWindow["resets"][number]["member"];
+  const reset = (resetsAt: string) => ({
+    member: member(resetsAt),
+    at: Date.parse(resetsAt),
+    restoresPercent: 50,
+  });
+  const window = {
+    resets: [reset("2026-11-29T12:00:00Z"), reset("2026-12-03T12:00:00Z")],
+  };
+  const now = Date.parse("2026-11-30T12:00:00Z");
+
+  expect(nextSidebarUsageReset(window, now)).toBe("2026-12-03T12:00:00Z");
+  expect(nextSidebarUsageReset(window, Date.parse("2026-12-04T00:00:00Z"))).toBeUndefined();
 });

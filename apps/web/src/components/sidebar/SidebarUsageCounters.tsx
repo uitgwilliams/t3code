@@ -23,6 +23,7 @@ import { useGT, useLocale, useMessages } from "gt-react";
 import type { MouseEvent, ReactNode } from "react";
 
 import { contextMenuSourceOf, openContextMenuFromKeyboard } from "../../contextMenuSource";
+import { useNowMinute } from "../../hooks/useNowMinute";
 import { useClientSettings } from "../../hooks/useSettings";
 import { readLocalApi } from "../../localApi";
 import { environmentPresentations } from "../../state/presentation";
@@ -32,6 +33,7 @@ import { providerClients } from "../settings/providerDriverMeta";
 import { SidebarMenuItem } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
+  nextSidebarUsageReset,
   sidebarUsageCounters,
   sidebarUsagePins,
   useSidebarUsagePreferences,
@@ -75,7 +77,8 @@ function Counter({
         window: usageWindowLabel(counter.window, m),
         percent,
       });
-  const reset = counter.window.resets[0]?.member.window.resetsAt;
+  const nowMinute = useNowMinute();
+  const reset = nextSidebarUsageReset(counter.window, Date.parse(`${nowMinute}Z`));
   const resetsAt = reset ? formatDateTimeTimestamp(reset, timestampFormat) : "";
   return (
     <Tooltip>

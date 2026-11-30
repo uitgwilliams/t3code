@@ -1,5 +1,9 @@
 import { ProviderDriverKind } from "@t3tools/contracts";
-import { displayLimitWindows, type LimitPool } from "@t3tools/shared/usageLimits";
+import {
+  displayLimitWindows,
+  type LimitPool,
+  type LimitPoolWindow,
+} from "@t3tools/shared/usageLimits";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -71,4 +75,8 @@ export function visibleSidebarUsageCounters(
   return preferences.autoOrder
     ? visible.sort((left, right) => left.window.remainingPercent - right.window.remainingPercent)
     : visible;
+}
+
+export function nextSidebarUsageReset(window: Pick<LimitPoolWindow, "resets">, now: number) {
+  return window.resets.find(({ at }) => at > now)?.member.window.resetsAt;
 }
