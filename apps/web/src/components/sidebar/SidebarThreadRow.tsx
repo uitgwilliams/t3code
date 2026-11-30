@@ -1316,6 +1316,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     props.nestedUnderLeadTitle === undefined
       ? thread.title
       : displayWorkerTitle(props.nestedUnderLeadTitle, thread.title);
+  const titleFlexClassName = sidebarRowItemFlexClassName(
+    { id: "title", form: null, key: "title" },
+    titleStretches,
+  );
+  const leadMarker = props.leadDetails?.marker;
   const titleContent = isRenaming ? (
     <ThreadRenameInput
       title={renamingTitle}
@@ -1328,7 +1333,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       ref={isRegeneratingTitle ? observeVisibleAnimation : undefined}
       className={cn(
         "min-w-0 text-start text-sm transition-opacity motion-reduce:transition-none",
-        sidebarRowItemFlexClassName({ id: "title", form: null, key: "title" }, titleStretches),
+        !leadMarker && titleFlexClassName,
         shouldRecede ? "font-normal" : "font-medium",
         isRegeneratingTitle
           ? "relative truncate text-muted-foreground"
@@ -1400,8 +1405,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           <TopStatusIcon icon={iconStatus?.icon ?? "done"} className="size-3.5" />
         </SharedTooltipTrigger>
       ) : null}
-      {props.leadDetails?.marker}
-      {threadTitle}
+      {leadMarker ? (
+        <span className={cn("flex items-center gap-1", titleFlexClassName)}>
+          {threadTitle}
+          {leadMarker}
+        </span>
+      ) : (
+        threadTitle
+      )}
     </>
   );
 

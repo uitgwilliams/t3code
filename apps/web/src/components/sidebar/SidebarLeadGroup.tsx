@@ -21,6 +21,7 @@ import {
 } from "./projectLead.logic";
 
 const PAGE_SIZE = 20;
+const LeadIcon = CrownIcon;
 const outcomes = {
   merged: msg("Merged", { $context: "project lead worker outcome" }),
   failed: msg("Failed", { $context: "project lead worker outcome" }),
@@ -185,7 +186,7 @@ export function SidebarLeadGroup(props: {
         render={<span role="img" aria-label={leadLabel} className="shrink-0 text-primary" />}
         label={leadLabel}
       >
-        <CrownIcon className="size-3" aria-hidden />
+        <LeadIcon className="size-3" aria-hidden />
       </SharedTooltipTrigger>
     ),
     toggle: props.compact ? null : (
