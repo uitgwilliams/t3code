@@ -9,8 +9,7 @@ name: G3 CI
 # Draft pull requests skip every job, so they boot no VMs. Agents push several
 # review rounds to one PR, and each push used to cancel a half-finished full
 # run. Marking the PR ready (ready_for_review) runs the full suite on the same
-# head. uit-safe-merge refuses a head whose checks are all skipped, so a draft
-# never looks mergeable. converted_to_draft is not a trigger on purpose:
+# head. uit-safe-merge refuses draft PRs. converted_to_draft is not a trigger on purpose:
 # cancelling a ready run would leave cancelled checks on that head.
 on:
   pull_request:
@@ -646,15 +645,14 @@ jobs:
       - name: Exercise release-only workflow steps
         run: node scripts/release-smoke.ts
 
-  # Branch protection requires this job by its name, `Check`. It fails when any
-  # other job fails, is cancelled, or is skipped without a reason, so splitting
-  # or resharding jobs needs no ruleset change. Add every new job to `needs`.
-  # `always()` rather than `!cancelled()`: a skipped job reports success to
-  # branch protection, so a cancelled run must still produce a failing check.
+  # Add every new job to `needs` so Check catches failures and unexpected skips.
+  # Skip Check on cancellation. main is unprotected, and uit-safe-merge rejects
+  # draft PRs and cancelled or failed checks. If Check becomes a required status
+  # check, revisit `!cancelled()` because GitHub accepts skipped required checks.
   # Drafts skip it with every other job.
   check:
     name: Check
-    if: ${{ always() && !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft }}
     needs: [changes, lint, build, test, test_web, test_server, rust, release_smoke]
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 5
