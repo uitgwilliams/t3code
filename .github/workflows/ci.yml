@@ -86,9 +86,10 @@ jobs:
           fi
 
       - name: Install Linux build dependencies
+        timeout-minutes: 8
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends libatomic1 build-essential
 
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
@@ -148,9 +149,10 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Install Linux build dependencies
+        timeout-minutes: 8
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential pkg-config libsecret-1-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends libatomic1 build-essential pkg-config libsecret-1-dev
 
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
@@ -186,10 +188,11 @@ jobs:
           apps/server/dist-exe/t3 --version
 
       - name: Install Electron launch dependencies
+        timeout-minutes: 8
         id: electron_deps
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.desktop_launch != 'false' }}
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth fonts-liberation libgtk-3-0t64 libnss3 libnspr4 libatk1.0-0t64 \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends xvfb xauth fonts-liberation libgtk-3-0t64 libnss3 libnspr4 libatk1.0-0t64 \
             libatk-bridge2.0-0t64 libcups2t64 libdrm2 libgbm1 libasound2t64 libxkbcommon0 \
             libxcomposite1 libxdamage1 libxfixes3 libxrandr2
 
@@ -277,9 +280,10 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Install Linux build dependencies
+        timeout-minutes: 8
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential pkg-config libsecret-1-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends libatomic1 build-essential pkg-config libsecret-1-dev
 
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
@@ -350,9 +354,10 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Install Linux build dependencies
+        timeout-minutes: 8
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends libatomic1 build-essential
 
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
@@ -425,10 +430,11 @@ jobs:
         uses: ./.github/actions/ci-changes
 
       - name: Install Linux build dependencies
+        timeout-minutes: 8
         if: steps.changes.outputs.test_server != 'false'
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends libatomic1 build-essential
 
       - name: Setup Vite+
         if: steps.changes.outputs.test_server != 'false'
@@ -549,9 +555,10 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Install Linux build dependencies
+        timeout-minutes: 8
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends build-essential
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -621,9 +628,10 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Install Linux build dependencies
+        timeout-minutes: 8
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends libatomic1 build-essential
 
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
