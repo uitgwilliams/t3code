@@ -32,6 +32,7 @@ import type {
   OrchestrationV2ExecutionNode,
   OrchestrationV2PlanArtifact,
   OrchestrationV2PendingRuntimeRequestSummary,
+  OrchestrationV2ShellActiveSubagent,
   PlanId,
   OrchestrationV2ConversationMessage,
   OrchestrationV2ContextTransfer,
@@ -96,6 +97,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -1875,6 +1877,25 @@ const linkCardStillAsks = (
   latestUserAuthoredMessageAt === null ||
   !DateTime.isGreaterThan(latestUserAuthoredMessageAt, item.startedAt ?? item.updatedAt);
 
+const ACTIVE_SUBAGENT_STATUSES: ReadonlySet<OrchestrationV2Subagent["status"]> = new Set([
+  "pending",
+  "running",
+  "waiting",
+]);
+
+function activeSubagentsForShell(
+  subagents: ReadonlyArray<OrchestrationV2Subagent>,
+): ReadonlyArray<OrchestrationV2ShellActiveSubagent> {
+  return subagents
+    .filter((subagent) => ACTIVE_SUBAGENT_STATUSES.has(subagent.status))
+    .map((subagent) => ({
+      id: subagent.id,
+      driver: subagent.driver,
+      providerInstanceId: subagent.providerInstanceId,
+      ...(subagent.remoteChild === undefined ? {} : { remoteChild: subagent.remoteChild }),
+    }));
+}
+
 export function threadShellFromProjection(
   projection: OrchestrationV2ThreadProjection,
 ): OrchestrationV2ThreadShell {
@@ -2020,6 +2041,7 @@ export function threadShellFromProjection(
       (plan) => plan.kind === "proposed_plan" && plan.status === "active",
     ),
     pendingBackgroundTasks: [...pendingBackgroundTasks],
+    ...optionalActiveSubagents(activeSubagentsForShell(projection.subagents)),
     providerInstanceHistory: providerInstanceHistoryForShell({
       threadId: projection.thread.id,
       providerThreads: projection.providerThreads,
@@ -2150,6 +2172,7 @@ type ShellThreadState = {
   readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
   readonly hasActionableProposedPlan: boolean;
   readonly pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"];
+  readonly activeSubagents: ReadonlyArray<OrchestrationV2ShellActiveSubagent>;
   readonly providerInstanceHistory: OrchestrationV2ThreadShell["providerInstanceHistory"];
   readonly goal: OrchestrationV2ThreadShell["goal"];
   readonly itemCount: number;
@@ -2267,6 +2290,11 @@ function visibleItemCountForShell(input: {
   );
 }
 
+// Most threads have none; leaving the field off keeps every other shell row unchanged on the wire.
+const optionalActiveSubagents = (
+  activeSubagents: ReadonlyArray<OrchestrationV2ShellActiveSubagent>,
+) => (activeSubagents.length === 0 ? {} : { activeSubagents: [...activeSubagents] });
+
 function shellFromState(input: {
   readonly state: ShellThreadState;
   readonly visibleItemCount: number;
@@ -2331,6 +2359,7 @@ function shellFromState(input: {
     latestUserAuthoredMessageAt: input.state.latestUserAuthoredMessageAt,
     hasActionableProposedPlan: input.state.hasActionableProposedPlan,
     pendingBackgroundTasks: input.state.pendingBackgroundTasks,
+    ...optionalActiveSubagents(input.state.activeSubagents),
     providerInstanceHistory: input.state.providerInstanceHistory,
     goal: input.state.goal,
     itemCount: input.state.itemCount,
@@ -8836,6 +8865,39 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
           `;
 
+    const selectShellActiveSubagentRows = (threadIds: ReadonlyArray<ThreadId>) => sql<
+      PayloadRow & { readonly thread_id: string }
+    >`
+      SELECT thread_id, payload_json
+      FROM orchestration_v2_projection_subagents
+        INDEXED BY orchestration_v2_projection_subagents_settled_idx
+      WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
+        AND status IN ('pending', 'running', 'waiting')
+      ORDER BY thread_id, COALESCE(started_at, ''), subagent_id
+    `;
+
+    const activeSubagentsByThreadId = Effect.fn("ProjectionStore.activeSubagentsByThreadId")(
+      function* (rows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>) {
+        const byThreadId = new Map<ThreadId, Array<OrchestrationV2Subagent>>();
+        for (const row of rows) {
+          // A row this list indicator can't read must not fail the whole shell read.
+          const decoded = yield* Effect.option(decodeSubagentPayload(row.payload_json));
+          if (Option.isNone(decoded)) continue;
+          const subagent = decoded.value;
+          const threadId = ThreadId.make(row.thread_id);
+          const existing = byThreadId.get(threadId) ?? [];
+          existing.push(subagent);
+          byThreadId.set(threadId, existing);
+        }
+        return new Map(
+          [...byThreadId].map(([threadId, subagents]) => [
+            threadId,
+            activeSubagentsForShell(subagents),
+          ]),
+        );
+      },
+    );
+
     const selectShellPendingTurnItemRows = (
       threadIds?: ReadonlyArray<ThreadId>,
       activeRunIds: ReadonlyArray<string> = [],
@@ -9204,6 +9266,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ThreadId,
           ReadonlyArray<OrchestrationV2TurnItem>
         >;
+        readonly activeSubagentsByThreadId: ReadonlyMap<
+          ThreadId,
+          ReadonlyArray<OrchestrationV2ShellActiveSubagent>
+        >;
       }) {
         const {
           row,
@@ -9212,6 +9278,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           shellItemCountsByThreadId,
           providerThreadsByThreadId,
           pendingTurnItemsByThreadId,
+          activeSubagentsByThreadId,
         } = input;
         const thread = yield* decodeThreadPayload(row.payload_json);
         const latestUserAuthoredMessageAt =
@@ -9362,6 +9429,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           latestUserAuthoredMessageAt,
           hasActionableProposedPlan: row.has_actionable_proposed_plan === 1,
           pendingBackgroundTasks,
+          activeSubagents: activeSubagentsByThreadId.get(thread.id) ?? [],
           providerInstanceHistory: providerInstanceHistoryForShell({
             threadId: thread.id,
             providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
@@ -9431,6 +9499,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         sequenceRows,
         providerThreadRows,
         pendingTurnItemRows,
+        activeSubagentRows,
       ] = yield* Effect.all([
         readForThreadIds(selectShellRunRows, forkSourceIds),
         readForThreadIds(selectShellRunItemCounts, forkSourceIds),
@@ -9452,6 +9521,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ),
           ),
         ),
+        readForThreadIds(selectShellActiveSubagentRows, [...targetThreadIds]),
       ]);
       return {
         targetThreadIds,
@@ -9462,6 +9532,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         sequenceRows,
         providerThreadRows,
         pendingTurnItemRows,
+        activeSubagentRows,
       };
     });
 
@@ -9474,7 +9545,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       sequenceRows,
       providerThreadRows,
       pendingTurnItemRows,
+      activeSubagentRows,
     }: Effect.Success<ReturnType<typeof readShellSnapshotRows>>) {
+      const activeSubagentsMap = yield* activeSubagentsByThreadId(activeSubagentRows);
       const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
         runRows,
         itemCountRows,
@@ -9490,6 +9563,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           shellItemCountsByThreadId,
           providerThreadsByThreadId,
           pendingTurnItemsByThreadId,
+          activeSubagentsByThreadId: activeSubagentsMap,
         }),
       );
       const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));
@@ -9596,6 +9670,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             shellItemCountsByThreadId: new Map(),
             providerThreadsByThreadId,
             pendingTurnItemsByThreadId,
+            activeSubagentsByThreadId: new Map(),
           }).pipe(
             Effect.map((state): AgentAwarenessThread => ({
               id: state.thread.id,
@@ -9955,6 +10030,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               shellItemCountRows,
               providerThreadRows,
               pendingTurnItemRows,
+              activeSubagentRows,
             ] = yield* Effect.all([
               forkSourceIds.length === 0
                 ? Effect.succeed([] as ReadonlyArray<ShellRunRow>)
@@ -9972,6 +10048,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     : [],
                 ),
               ),
+              selectShellActiveSubagentRows([threadId]),
             ]);
             const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
               runRows,
@@ -9980,6 +10057,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             const shellItemCountsByThreadId = shellItemCountMap(shellItemCountRows);
             const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
               yield* pendingBackgroundDataByThreadId({ providerThreadRows, pendingTurnItemRows });
+            const activeSubagentsMap = yield* activeSubagentsByThreadId(activeSubagentRows);
 
             const states = yield* Effect.forEach([...rowsByThreadId.values()], (row) =>
               shellThreadStateFromRow({
@@ -9989,6 +10067,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 shellItemCountsByThreadId,
                 providerThreadsByThreadId,
                 pendingTurnItemsByThreadId,
+                activeSubagentsByThreadId: activeSubagentsMap,
               }),
             );
             const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));

@@ -15,6 +15,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2TurnItem,
   type OrchestrationV2ThreadHistoryPage,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
   NodeId,
   PlanId,
@@ -2906,6 +2907,78 @@ const subagentRecordsSelectById = Effect.gen(function* () {
   assert.deepEqual(yield* read([]), []);
 });
 
+const shellsListActiveSubagents = Effect.gen(function* () {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const threadId = yield* addRolledBackRecoveryCandidate("shell-active-subagents");
+  const now = yield* DateTime.now;
+  const update = (key: string, status: "running" | "waiting" | "completed") => {
+    const id = NodeId.make(`node:shell-active-subagents:${key}`);
+    return store.apply({
+      id: EventId.make(`event:shell-active-subagents:${key}:${status}`),
+      type: "subagent.updated",
+      threadId,
+      nodeId: id,
+      driver,
+      providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id,
+        threadId,
+        runId: null,
+        parentNodeId: NodeId.make("node:shell-active-subagents:parent"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver,
+        providerInstanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        nativeTaskRef: null,
+        prompt: "Do the work",
+        title: key,
+        model: null,
+        status,
+        result: null,
+        startedAt: now,
+        completedAt: status === "completed" ? now : null,
+        updatedAt: now,
+      },
+    });
+  };
+  const shells = Effect.gen(function* () {
+    const listed = (yield* store.getShellSnapshot()).threads.find((row) => row.id === threadId);
+    return [
+      yield* store.getThreadShell(threadId),
+      listed,
+      ProjectionStore.threadShellFromProjection(yield* store.getThreadProjection(threadId)),
+    ];
+  });
+  const activeIds = (shell: OrchestrationV2ThreadShell | null | undefined) =>
+    shell?.activeSubagents?.map((agent) => agent.id);
+
+  yield* update("a", "running");
+  yield* update("b", "waiting");
+  yield* update("c", "completed");
+  for (const shell of yield* shells) {
+    assert.deepEqual(activeIds(shell), [
+      NodeId.make("node:shell-active-subagents:a"),
+      NodeId.make("node:shell-active-subagents:b"),
+    ]);
+    assert.deepEqual(shell?.activeSubagents?.[0], {
+      id: NodeId.make("node:shell-active-subagents:a"),
+      driver,
+      providerInstanceId,
+    });
+  }
+
+  // Once every subagent settles the field drops off the wire.
+  yield* update("a", "completed");
+  yield* update("b", "completed");
+  for (const shell of yield* shells) {
+    assert.isDefined(shell);
+    assert.notProperty(shell, "activeSubagents");
+  }
+});
+
 const recordsAt = (second: number) => DateTime.makeUnsafe(Date.UTC(2026, 0, 1, 0, 0, second));
 const recordsThreadCreated = (threadId: ThreadId) =>
   ({
@@ -4123,6 +4196,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
   it.effect("record reads select subagents by id", () => subagentRecordsSelectById);
+  it.effect("shells list pending, running and waiting subagents", () => shellsListActiveSubagents);
   it.effect(
     "command reads skip finished leaf nodes of finished runs",
     () => commandReadsSkipSettledLeafNodes,

@@ -2417,6 +2417,15 @@ export const OrchestrationV2LatestVisibleMessageSummary = Schema.Struct({
 export type OrchestrationV2LatestVisibleMessageSummary =
   typeof OrchestrationV2LatestVisibleMessageSummary.Type;
 
+/** A subagent still working for a thread, enough for a list row to draw its avatar. */
+export const OrchestrationV2ShellActiveSubagent = Schema.Struct({
+  id: NodeId,
+  driver: ProviderDriverKind,
+  providerInstanceId: ProviderInstanceId,
+  remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
+});
+export type OrchestrationV2ShellActiveSubagent = typeof OrchestrationV2ShellActiveSubagent.Type;
+
 export const OrchestrationV2ThreadShell = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -2472,6 +2481,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   providerInstanceHistory: Schema.optional(Schema.Array(ProviderInstanceId)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  /** Pending, running or waiting subagents; absent from older servers. */
+  activeSubagents: Schema.optional(Schema.Array(OrchestrationV2ShellActiveSubagent)),
   goal: Schema.optional(Schema.NullOr(OrchestrationV2ProviderGoal)),
   itemCount: NonNegativeInt,
   visibleItemCount: NonNegativeInt,

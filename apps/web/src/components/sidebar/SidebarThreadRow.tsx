@@ -42,6 +42,7 @@ import {
   AlarmClockIcon,
   AlarmClockOffIcon,
   ArrowRightLeftIcon,
+  BotIcon,
   CheckIcon,
   CircleAlertIcon,
   CircleCheckIcon,
@@ -128,6 +129,7 @@ import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import { ThreadSearchMatchExcerpt } from "../ThreadSearchMatch";
 import { makeWorkspaceFileDropHandlers } from "../chat/workspaceFileDrop";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { EnvironmentSubagentAvatar } from "../chat/V2LifecycleRow";
 import { getTriggerDisplayModelName } from "../chat/providerIconUtils";
 import { shouldShowInstanceBadge, type ProviderInstanceEntry } from "../../providerInstances";
 import { useThreadRunningTerminalIds } from "../../state/terminalSessions";
@@ -226,6 +228,44 @@ function terminalProcessLabel(count: number, resolve: MessageResolver): string {
       "{count, plural, one {{count} terminal process running} other {{count} terminal processes running}}",
       { count },
     ),
+  );
+}
+
+const SUBAGENT_STACK_LIMIT = 3;
+
+function SidebarSubagentStack(props: { thread: SidebarThreadSummary }) {
+  const gt = useGT();
+  const agents = props.thread.activeSubagents;
+  if (agents.length === 0) return null;
+  const hidden = agents.length - SUBAGENT_STACK_LIMIT;
+  return (
+    <span
+      role="img"
+      aria-label={gt(
+        "{count, plural, one {{count} subagent working} other {{count} subagents working}}",
+        {
+          count: agents.length,
+        },
+      )}
+      className="inline-flex shrink-0 items-center -space-x-1"
+    >
+      {agents.slice(0, SUBAGENT_STACK_LIMIT).map((agent) => (
+        <EnvironmentSubagentAvatar
+          key={agent.id}
+          environmentId={props.thread.environmentId}
+          providerInstanceId={agent.providerInstanceId}
+          driver={agent.driver}
+          remote={agent.remoteChild}
+          className="size-4 ring-1"
+          iconClassName="size-2.5"
+        />
+      ))}
+      {hidden > 0 ? (
+        <span className="relative inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-muted px-0.5 text-3xs font-medium text-muted-foreground ring-1 ring-background">
+          +{hidden}
+        </span>
+      ) : null}
+    </span>
   );
 }
 
@@ -404,6 +444,17 @@ function SidebarThreadTooltip({
             />
             <div className="min-w-0 truncate text-foreground/75">
               {terminalProcessLabel(terminalProcessCount, m)}
+            </div>
+          </div>
+        ) : null}
+        {thread.activeSubagents.length > 0 ? (
+          <div className="flex min-w-0 items-center gap-2">
+            <BotIcon aria-hidden className="size-3 shrink-0 text-info" />
+            <div className="min-w-0 truncate text-foreground/75">
+              {gt(
+                "{count, plural, one {{count} subagent working} other {{count} subagents working}}",
+                { count: thread.activeSubagents.length },
+              )}
             </div>
           </div>
         ) : null}
@@ -1287,7 +1338,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     prBadge === null &&
     issueBadge === null &&
     diff === null &&
-    runningTerminalIds.length === 0;
+    runningTerminalIds.length === 0 &&
+    thread.activeSubagents.length === 0;
   const metaLine = metaLineEmpty ? null : (
     <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-secondary-label text-xs">
       {props.environmentLabel !== null ? (
@@ -1297,11 +1349,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             kind={props.environmentMachine}
             className="size-3.5 shrink-0 text-icon-muted"
           />
-          <span className="min-w-0 flex-1 truncate">{props.environmentLabel}</span>
+          <span className="min-w-0 truncate">{props.environmentLabel}</span>
         </>
-      ) : (
-        <span className="flex-1" />
-      )}
+      ) : null}
+      <SidebarSubagentStack thread={thread} />
+      <span className="flex-1" />
       {terminalStatusIcon}
       {prBadge}
       {issueBadge}

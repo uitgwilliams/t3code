@@ -248,6 +248,7 @@ function SubagentAvatar({
   anyInstanceBadge,
   status,
   className,
+  iconClassName = "size-3.5",
 }: {
   driver?: ProviderDriverKind | undefined;
   displayName?: string | undefined;
@@ -257,6 +258,7 @@ function SubagentAvatar({
   anyInstanceBadge: boolean;
   status?: OrchestrationV2TurnItem["status"] | undefined;
   className?: string;
+  iconClassName?: string;
 }) {
   return (
     <span
@@ -275,10 +277,10 @@ function SubagentAvatar({
           showBadge={showBadge}
           size="compact"
           className="z-auto"
-          iconClassName="size-3.5"
+          iconClassName={iconClassName}
         />
       ) : (
-        <BotIcon className="size-3.5 text-muted-foreground" />
+        <BotIcon className={cn(iconClassName, "text-muted-foreground")} />
       )}
       {status ? (
         <span
@@ -307,6 +309,8 @@ export function EnvironmentSubagentAvatar({
   /** A task in a linked environment runs a provider instance there; its driver here is only a label. */
   remote?: OrchestrationV2RemoteTaskChild | undefined;
   status?: OrchestrationV2TurnItem["status"] | undefined;
+  className?: string;
+  iconClassName?: string;
 }) {
   const providerEnvironmentId = remote?.environmentId ?? environmentId;
   const providersAtom = serverEnvironment.providersValueAtom(providerEnvironmentId);

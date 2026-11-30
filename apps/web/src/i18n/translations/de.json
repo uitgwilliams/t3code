@@ -12233,6 +12233,7 @@
   "bcda2ccaa871dc46": "Neuer Thread im aktuellen Projekt: Shift+Klick ({shortcut})",
   "aa5c379423baace1": "Neuer Thread im aktuellen Projekt: Shift+Klick",
   "9d9d32b401d2931a": "{count, plural, one {{count} Terminal-Prozess läuft} other {{count} Terminal-Prozesse laufen}}",
+  "5cc34d69151829fc": "{count, plural, one {{count} Subagent arbeitet} other {{count} Subagenten arbeiten}}",
   "ade06f6723949b39": "Fehler aufgetreten",
   "021fe65858278fe9": "Thread zurückstellen",
   "e7c18f33bc1326f7": "Wird eingerichtet",

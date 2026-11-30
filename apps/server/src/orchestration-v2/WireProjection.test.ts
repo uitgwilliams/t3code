@@ -149,6 +149,7 @@ describe("orchestration V2 wire projection", () => {
       providerThreads: [],
       turnItems: [],
       visibleTurnItems: [],
+      subagents: [],
       plans: [],
       updatedAt: now,
     } as unknown as OrchestrationV2ThreadProjection;
