@@ -12487,6 +12487,7 @@
   ],
   "40d02d44ca834b47": "{provider} · {window} · {percent} 사용",
   "030a24a81140c65e": "{provider} · {window} · {percent} 남음",
+  "7cebb2f7bace7940": "남은 사용량 기준으로 자동 정렬",
   "e7f35f60e6229cf5": "데스크톱 앱",
   "77be1b7e2a1d3d31": "{count, plural, other {머신 {count}대를 업데이트할까요?}}",
   "e4892b21e88abb60": "{count, plural, other {제공자 업데이트 {count}개}}",

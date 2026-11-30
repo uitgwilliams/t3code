@@ -12566,6 +12566,7 @@
   ],
   "40d02d44ca834b47": "{provider} · {window} · 已用 {percent}",
   "030a24a81140c65e": "{provider} · {window} · 剩余 {percent}",
+  "7cebb2f7bace7940": "按剩余额度自动排序",
   "e7f35f60e6229cf5": "桌面应用",
   "77be1b7e2a1d3d31": "{count, plural, other {更新 {count} 台机器？}}",
   "e4892b21e88abb60": "{count, plural, other {{count} 个提供方更新}}",

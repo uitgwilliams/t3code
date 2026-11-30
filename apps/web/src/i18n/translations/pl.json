@@ -12550,6 +12550,7 @@
   ],
   "40d02d44ca834b47": "{provider} · {window} · {percent} spent",
   "030a24a81140c65e": "{provider} · {window} · {percent} remaining",
+  "7cebb2f7bace7940": "Sortuj według pozostałego limitu",
   "e7f35f60e6229cf5": "Aplikacja desktopowa",
   "77be1b7e2a1d3d31": "{count, plural, one {Zaktualizować {count} maszynę?} few {Zaktualizować {count} maszyny?} many {Zaktualizować {count} maszyn?} other {Zaktualizować {count} maszyn?}}",
   "e4892b21e88abb60": "{count, plural, one {{count} aktualizacja dostawcy} few {{count} aktualizacje dostawców} many {{count} aktualizacji dostawców} other {{count} aktualizacji dostawców}}",

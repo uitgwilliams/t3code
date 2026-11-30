@@ -12549,6 +12549,7 @@
   ],
   "40d02d44ca834b47": "{provider} · {window} · {percent} använt",
   "030a24a81140c65e": "{provider} · {window} · {percent} kvar",
+  "7cebb2f7bace7940": "Sortera efter återstående kvot",
   "e7f35f60e6229cf5": "Skrivbordsapp",
   "77be1b7e2a1d3d31": "{count, plural, one {Uppdatera {count} dator?} other {Uppdatera {count} datorer?}}",
   "e4892b21e88abb60": "{count, plural, one {{count} leverantörsuppdatering} other {{count} leverantörsuppdateringar}}",

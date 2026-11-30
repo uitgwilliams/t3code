@@ -12541,6 +12541,7 @@
   ],
   "40d02d44ca834b47": "{provider} · {window} · использовано {percent}",
   "030a24a81140c65e": "{provider} · {window} · осталось {percent}",
+  "7cebb2f7bace7940": "Сортировать по оставшейся квоте",
   "e7f35f60e6229cf5": "Десктопное приложение",
   "77be1b7e2a1d3d31": "{count, plural, one {Обновить {count} машину?} few {Обновить {count} машины?} many {Обновить {count} машин?} other {Обновить {count} машины?}}",
   "e4892b21e88abb60": "{count, plural, one {{count} обновление провайдера} few {{count} обновления провайдеров} many {{count} обновлений провайдеров} other {{count} обновления провайдеров}}",
