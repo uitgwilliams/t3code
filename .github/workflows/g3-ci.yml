@@ -646,15 +646,14 @@ jobs:
       - name: Exercise release-only workflow steps
         run: node scripts/release-smoke.ts
 
-  # Branch protection requires this job by its name, `Check`. It fails when any
-  # other job fails, is cancelled, or is skipped without a reason, so splitting
-  # or resharding jobs needs no ruleset change. Add every new job to `needs`.
-  # `always()` rather than `!cancelled()`: a skipped job reports success to
-  # branch protection, so a cancelled run must still produce a failing check.
+  # Add every new job to `needs` so Check catches failures and unexpected skips.
+  # Skip Check on cancellation. main is unprotected, and uit-safe-merge rejects
+  # cancelled checks and all-skipped heads. If Check becomes a required status
+  # check, revisit `!cancelled()` because GitHub accepts skipped required checks.
   # Drafts skip it with every other job.
   check:
     name: Check
-    if: ${{ always() && !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft }}
     needs: [changes, lint, build, test, test_web, test_server, rust, release_smoke]
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 5
