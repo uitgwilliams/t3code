@@ -409,41 +409,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
-/* Glass sheen layered over the row's themed fill. No backdrop blur, so it holds up
-   with Reduce transparency on and on every theme. */
-@utility sidebar-row-glass {
-  --sidebar-row-tint: color-mix(in oklab, var(--primary) 9%, transparent);
-  --sidebar-row-sheen: rgb(255 255 255 / 90%);
-  --sidebar-row-sheen-end: rgb(255 255 255 / 40%);
-  --sidebar-row-edge: rgb(255 255 255);
-  --sidebar-row-drop: rgb(0 0 0 / 18%);
-  @variant dark {
-    --sidebar-row-tint: color-mix(in oklab, var(--primary) 16%, transparent);
-    --sidebar-row-sheen: color-mix(in srgb, var(--sidebar-foreground) 9%, transparent);
-    --sidebar-row-sheen-end: color-mix(in srgb, var(--sidebar-foreground) 3%, transparent);
-    --sidebar-row-edge: color-mix(in srgb, var(--sidebar-foreground) 12%, transparent);
-    --sidebar-row-hairline: color-mix(in srgb, var(--sidebar-foreground) 8%, transparent);
-    --sidebar-row-drop: rgb(0 0 0 / 50%);
-  }
-  background-image:
-    radial-gradient(120% 140% at 0% 0%, var(--sidebar-row-tint), transparent 65%),
-    linear-gradient(var(--sidebar-row-sheen), var(--sidebar-row-sheen-end));
-  @apply inset-shadow-[0_1px_var(--sidebar-row-edge)] shadow-[0_4px_12px_-6px_var(--sidebar-row-drop)] dark:inset-ring dark:inset-ring-(--sidebar-row-hairline);
-}
-
-@utility sidebar-row-glass-hover {
-  --sidebar-row-sheen: rgb(255 255 255 / 80%);
-  --sidebar-row-sheen-end: rgb(255 255 255 / 30%);
-  --sidebar-row-edge: rgb(255 255 255 / 70%);
-  @variant dark {
-    --sidebar-row-sheen: color-mix(in srgb, var(--sidebar-foreground) 5%, transparent);
-    --sidebar-row-sheen-end: color-mix(in srgb, var(--sidebar-foreground) 1.5%, transparent);
-    --sidebar-row-edge: color-mix(in srgb, var(--sidebar-foreground) 5%, transparent);
-  }
-  background-image: linear-gradient(var(--sidebar-row-sheen), var(--sidebar-row-sheen-end));
-  @apply inset-shadow-[0_1px_var(--sidebar-row-edge)];
-}
-
 @utility alert-glass {
   --alert-glass-tint: transparent;
   background:
