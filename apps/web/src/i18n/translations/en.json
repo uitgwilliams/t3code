@@ -12536,7 +12536,6 @@
   "9e8a30593cf1dc7d": "Needs input",
   "f31a95961de19433": "Issue {key}: {title}, {state}",
   "2dd9d295c882ef65": "{count, plural, one {{count} linked issue} other {{count} linked issues}}",
-  "8cf699ae75fd8067": "Pinned",
   "6a9f6e062d32e334": "{count, plural, one {# subagent running} other {# subagents running}}",
   "be451f475c514b37": "Dismiss Woke notification",
   "e9ced65134f2f36c": "Wake thread now",

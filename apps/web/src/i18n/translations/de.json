@@ -12529,7 +12529,6 @@
   "9e8a30593cf1dc7d": "Eingabe erforderlich",
   "f31a95961de19433": "Issue {key}: {title}, {state}",
   "2dd9d295c882ef65": "{count, plural, one {{count} verknüpftes Issue} other {{count} verknüpfte Issues}}",
-  "8cf699ae75fd8067": "Angeheftet",
   "6a9f6e062d32e334": "{count, plural, one {# Subagent läuft} other {# Subagenten laufen}}",
   "be451f475c514b37": "Aufgeweckt-Hinweis schließen",
   "e9ced65134f2f36c": "Thread jetzt aufwecken",

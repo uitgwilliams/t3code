@@ -12522,7 +12522,6 @@
   "9e8a30593cf1dc7d": "Requiere intervención",
   "f31a95961de19433": "Incidencia {key}: {title}, {state}",
   "2dd9d295c882ef65": "{count, plural, one {{count} incidencia vinculada} other {{count} incidencias vinculadas}}",
-  "8cf699ae75fd8067": "Fijados",
   "6a9f6e062d32e334": "{count, plural, one {# subagente en ejecución} other {# subagentes en ejecución}}",
   "be451f475c514b37": "Descartar notificación de reactivación",
   "e9ced65134f2f36c": "Reactivar hilo ahora",

@@ -12473,7 +12473,6 @@
   "9e8a30593cf1dc7d": "입력 필요",
   "f31a95961de19433": "이슈 {key}: {title}, {state}",
   "2dd9d295c882ef65": "{count, plural, other {연결된 이슈 {count}개}}",
-  "8cf699ae75fd8067": "고정됨",
   "6a9f6e062d32e334": "{count, plural, other {하위 에이전트 #개 실행 중}}",
   "be451f475c514b37": "깨어남 알림 닫기",
   "e9ced65134f2f36c": "지금 스레드 깨우기",

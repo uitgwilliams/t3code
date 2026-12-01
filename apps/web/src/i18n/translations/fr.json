@@ -12527,7 +12527,6 @@
   "9e8a30593cf1dc7d": "Intervention requise",
   "f31a95961de19433": "Ticket {key} : {title}, {state}",
   "2dd9d295c882ef65": "{count, plural, one {{count} ticket lié} other {{count} tickets liés}}",
-  "8cf699ae75fd8067": "Épinglés",
   "6a9f6e062d32e334": "{count, plural, one {# sous-agent en cours} other {# sous-agents en cours}}",
   "be451f475c514b37": "Ignorer la notification Réveillé",
   "e9ced65134f2f36c": "Réveiller le fil maintenant",
