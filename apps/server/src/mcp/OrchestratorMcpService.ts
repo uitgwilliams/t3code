@@ -186,6 +186,20 @@ type TerminalTaskStatus = Extract<
   "completed" | "failed" | "cancelled" | "interrupted"
 >;
 
+type TaskStatusResult = OrchestratorMcpDelegateTaskResult & {
+  readonly summaryAlreadyRead?: true;
+};
+
+function taskSummaryWasRead(task: OrchestrationV2Subagent, reportReadState: boolean) {
+  // A wake can omit the result when its inline budget runs out.
+  return reportReadState &&
+    task.status === "completed" &&
+    task.result !== null &&
+    task.completionDelivery?.state === "acknowledged"
+    ? { summaryAlreadyRead: true as const }
+    : {};
+}
+
 export interface OrchestratorMcpServiceShape {
   readonly capabilities: (
     scope: McpInvocationScope,
@@ -198,7 +212,8 @@ export interface OrchestratorMcpServiceShape {
   readonly taskStatus: (
     scope: McpInvocationScope,
     taskId: NodeId,
-  ) => Effect.Effect<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>;
+    reportReadState?: boolean,
+  ) => Effect.Effect<TaskStatusResult, OrchestratorMcpFailure>;
   readonly cancelTask: (
     scope: McpInvocationScope,
     input: OrchestratorMcpTaskCancelInput,
@@ -1931,7 +1946,8 @@ const make = Effect.gen(function* () {
     waitTimedOut = false,
     acknowledgeTerminal = false,
     acknowledgementOperation = "task-status-acknowledge",
-  ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
+    reportReadState = false,
+  ): Effect.fn.Return<TaskStatusResult, OrchestratorMcpFailure> {
     yield* requireCapability(scope);
     const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
       (candidate) =>
@@ -1943,7 +1959,7 @@ const make = Effect.gen(function* () {
       return yield* taskNotFound(scope, taskId);
     }
     if (task.childThreadId === null) {
-      return yield* readRemoteTask(scope, task, waitTimedOut, acknowledgeTerminal);
+      return yield* readRemoteTask(scope, task, waitTimedOut, acknowledgeTerminal, reportReadState);
     }
     const childControls = yield* threadManagement
       .getThreadRecords(
@@ -2160,7 +2176,7 @@ const make = Effect.gen(function* () {
           ),
         );
     }
-    return response;
+    return { ...response, ...taskSummaryWasRead(task, reportReadState) };
   });
 
   /**
@@ -2233,7 +2249,8 @@ const make = Effect.gen(function* () {
     task: OrchestrationV2Subagent,
     waitTimedOut: boolean,
     acknowledgeTerminal: boolean,
-  ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
+    reportReadState: boolean,
+  ): Effect.fn.Return<TaskStatusResult, OrchestratorMcpFailure> {
     const status: OrchestratorMcpDelegateTaskResult["status"] =
       task.result === null
         ? (yield* remoteDelegation.runStatus(scope, task)) === "starting"
@@ -2308,7 +2325,8 @@ const make = Effect.gen(function* () {
       hasPendingQuestion: false,
       pendingApproval: null,
       waitTimedOut,
-    } satisfies OrchestratorMcpDelegateTaskResult;
+      ...taskSummaryWasRead(task, reportReadState),
+    } satisfies TaskStatusResult;
   });
 
   const waitForTask = Effect.fn("OrchestratorMcpService.waitForTask")(
@@ -3168,10 +3186,19 @@ const make = Effect.gen(function* () {
         }),
       );
     }),
-    taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
-      const scope = yield* requireThreadScope(callerScope, "task_status");
-      return yield* readTask(scope, taskId, false, true);
-    }),
+    taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(
+      function* (callerScope, taskId, reportReadState) {
+        const scope = yield* requireThreadScope(callerScope, "task_status");
+        return yield* readTask(
+          scope,
+          taskId,
+          false,
+          true,
+          "task-status-acknowledge",
+          reportReadState,
+        );
+      },
+    ),
     cancelTask: Effect.fn("OrchestratorMcpService.cancelTask")(function* (callerScope, input) {
       const scope = yield* requireThreadScope(callerScope, "task_cancel");
       const current = yield* readTask(scope, input.taskId);
@@ -3752,9 +3779,14 @@ const make = Effect.gen(function* () {
               target,
               returnedRunIds,
             );
-      // A read past the end of an item's text shows the agent nothing to acknowledge.
-      const readPastEnd = (input.textOffset ?? 0) > 0 && items.every((item) => !item.text);
-      if (parent !== undefined && scope.thread !== undefined && tasks.length > 0 && !readPastEnd) {
+      // A continuation can finish the item without showing the beginning of the result.
+      const startsAtBeginningOfText = input.itemId === undefined || (input.textOffset ?? 0) === 0;
+      if (
+        parent !== undefined &&
+        scope.thread !== undefined &&
+        tasks.length > 0 &&
+        startsAtBeginningOfText
+      ) {
         for (const task of tasks) {
           const transfer = taskResultTransfer(parent.thread.id, target, task);
           const resultRunId = transfer?.sourcePoint.runId ?? delegatedTaskRun(target, task)?.id;

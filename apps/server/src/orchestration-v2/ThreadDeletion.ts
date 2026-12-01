@@ -3,6 +3,7 @@ import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
+import { pullRequestWatchHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
@@ -60,6 +61,17 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     occurredAt: now,
     payload: {
       ...projection.thread,
+      pullRequests: projection.thread.pullRequests?.map((link) => {
+        const { watch, ...ended } = link;
+        if (watch === undefined) return link;
+        return {
+          ...ended,
+          endedWatch:
+            watch.delegatedTaskId !== undefined && pullRequestWatchHoldsCompletion([link])
+              ? { ...watch, stopped: true }
+              : watch,
+        };
+      }),
       deletedAt: projection.thread.deletedAt ?? now,
       titleRegeneration: null,
       updatedAt: now,

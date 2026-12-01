@@ -5332,6 +5332,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND json_extract(child.payload_json, '$.lineage.parentThreadId') IS NOT NULL
                   AND json_extract(child.payload_json, '$.forkedFrom.type') = 'node'
                   ELSE 0 END
+                  -- A deleted child can still owe its live parent a result after its watch ends.
+                  AND (child.deleted_at IS NULL OR EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_subagents AS task
+                    JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
+                    WHERE task.child_thread_id = child.thread_id
+                      AND parent.deleted_at IS NULL
+                      AND task.origin = 'app_owned'
+                      AND task.status IN ('idle', 'pending', 'running', 'waiting')
+                  ))
                   AND (EXISTS (
                     SELECT 1 FROM orchestration_v2_projection_runs AS requested
                     JOIN orchestration_v2_projection_subagents AS task
@@ -5485,8 +5494,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         })();
         const rows = yield* sql<{ readonly thread_id: string }>`
           SELECT thread_id FROM orchestration_v2_projection_threads
-          WHERE deleted_at IS NULL
-            AND thread_id IN (${candidates})
+          WHERE thread_id IN (${candidates})
+            ${kind === "subagent-results" ? sql`` : sql`AND deleted_at IS NULL`}
             ${projects?.include === undefined ? sql`` : sql`AND project_id IN (SELECT value FROM json_each(${encodeIdList(projects.include)}))`}
             ${projects?.exclude === undefined ? sql`` : sql`AND project_id NOT IN (SELECT value FROM json_each(${encodeIdList(projects.exclude)}))`}
             ${kind === "queued-runs" ? sql`AND archived_at IS NULL` : sql``}

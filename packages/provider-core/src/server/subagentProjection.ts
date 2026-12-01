@@ -247,13 +247,15 @@ type MonitorNotice = Pick<OrchestrationV2ConversationMessage, "runId" | "notific
 export function monitorUpdateRunIds(
   messages: ReadonlyArray<MonitorNotice>,
   runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "status">>,
+  options?: { readonly includePullRequestUpdates: boolean },
 ) {
   const updateRunIds = new Set(
     messages
       .filter(
         (message) =>
           message.notification?.source.kind === "monitor" &&
-          message.notification.source.pullRequest === undefined &&
+          (options?.includePullRequestUpdates === true ||
+            message.notification.source.pullRequest === undefined) &&
           message.notification.outcome === "updated",
       )
       .map((message) => message.runId),
@@ -419,7 +421,7 @@ export function subagentHoldsCompletion(
 export function delegatedTaskProgress(
   projection: {
     readonly thread?:
-      | (Pick<OrchestrationV2AppThread, "pullRequests"> & {
+      | (Pick<OrchestrationV2AppThread, "pullRequests" | "delegatedFrom"> & {
           readonly forkedFrom?: OrchestrationV2AppThread["forkedFrom"] | undefined;
         })
       | undefined;
@@ -438,11 +440,13 @@ export function delegatedTaskProgress(
 ) {
   const terminal = (status: string) =>
     ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(status);
+  const linkedDelegate = projection.thread?.delegatedFrom != null;
   const monitorRuns = monitorUpdateRunIds(
     projection.messages,
     options?.unsettled === true
       ? projection.runs.filter((run) => run.status === "queued")
       : projection.runs,
+    { includePullRequestUpdates: linkedDelegate },
   );
   const workRuns = projection.runs.filter(
     (run) => !monitorRuns.has(run.id) && run.status !== "rolled_back",
@@ -479,7 +483,7 @@ export function delegatedTaskProgress(
     projection.providerThreads.some((thread) =>
       backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
     ) ||
-    pullRequestWatchHoldsCompletion(scopedPullRequests);
+    (!linkedDelegate && pullRequestWatchHoldsCompletion(scopedPullRequests));
   return {
     state:
       active || awaitsUserRun || resultRun === undefined

@@ -446,6 +446,15 @@ it.effect("an agent here works on a linked environment's threads within its own 
       expect(threads.isError).toBe(false);
       expect(threads.structuredContent).toMatchObject({
         projectId: boxProject,
+        threads: [{ threadId: boxThread }],
+      });
+      expect(threads.structuredContent).not.toHaveProperty("threads.0.runtimeMode");
+      const detailed = yield* a.call("thread:laptop-full", "t3_thread_list", {
+        environmentId: box.environmentId,
+        projectId: boxProject,
+        detail: "full",
+      });
+      expect(detailed.structuredContent).toMatchObject({
         threads: [{ threadId: boxThread, runtimeMode: "auto" }],
       });
 
@@ -680,10 +689,11 @@ it.effect("runs any tool that takes a linked environment there", () =>
       const clientRead = yield* a.callAsClient("t3_thread_read", {
         environmentId: box.environmentId,
         threadId: boxThread,
+        detail: "full",
       });
       expect(clientRead.isError).toBe(false);
       expect((yield* Ref.get(seen)).reads).toEqual([
-        { beforePosition: Number.MAX_SAFE_INTEGER, limit: 10, view: "messages" },
+        { beforePosition: Number.MAX_SAFE_INTEGER, limit: 5, view: "messages" },
         { beforePosition: Number.MAX_SAFE_INTEGER, limit: 10, view: "messages" },
       ]);
 
