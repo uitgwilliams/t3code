@@ -5,6 +5,10 @@ inputs:
     description: Read-only credential for the private maintainer task cache
     required: false
     default: ""
+  use-baked-caches:
+    description: Prefer matching caches in the disposable G3 runner image
+    required: false
+    default: "false"
   install:
     description: Set to "false" to set up Vite+ only, with no pnpm store or install
     required: false
@@ -31,12 +35,26 @@ runs:
         echo "node=$(jq -r '.engines.node' package.json)" >> "$GITHUB_OUTPUT"
         echo "pnpm=$(jq -r '.packageManager' package.json)" >> "$GITHUB_OUTPUT"
 
+    - name: Detect baked Vite+
+      id: baked_vp
+      if: inputs.use-baked-caches == 'true' && steps.vp.outputs.version != ''
+      shell: bash
+      env:
+        VP_VERSION: ${{ steps.vp.outputs.version }}
+        NODE_VERSION: ${{ steps.vp.outputs.node }}
+        PNPM_VERSION: ${{ steps.vp.outputs.pnpm }}
+      run: |
+        if [[ -x "$HOME/.vite-plus/bin/vp" ]] &&
+          printf '%s\n' "$VP_VERSION" "$NODE_VERSION" "$PNPM_VERSION" | cmp -s - "$HOME/.cache/bair-g3/vite-plus"; then
+          echo 'hit=true' >> "$GITHUB_OUTPUT"
+        fi
+
     # Restore only: "Save Vite+" below writes the toolchain before this job
     # installs or runs project code.
     # Pinned because release-desktop.yml signs builds with this action in the job.
     - name: Restore Vite+
       id: vp_cache
-      if: steps.vp.outputs.version != ''
+      if: steps.vp.outputs.version != '' && steps.baked_vp.outputs.hit != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.vite-plus
@@ -47,7 +65,7 @@ runs:
     # skip setup-vp and do its remaining work here. This keeps npm outages from
     # failing jobs.
     - name: Use cached Vite+
-      if: steps.vp_cache.outputs.cache-hit == 'true'
+      if: steps.vp_cache.outputs.cache-hit == 'true' || steps.baked_vp.outputs.hit == 'true'
       shell: bash
       run: |
         echo "$HOME/.vite-plus/bin" >> "$GITHUB_PATH"
@@ -57,7 +75,7 @@ runs:
     # stalled stream holds the job that long. It retries 3 times and resumes
     # partial bytes, so a shorter limit costs a slow download only a retry.
     - name: Setup Vite+
-      if: steps.vp_cache.outputs.cache-hit != 'true'
+      if: steps.baked_vp.outputs.hit != 'true' && steps.vp_cache.outputs.cache-hit != 'true'
       uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
       env:
         VP_DOWNLOAD_TIMEOUT: "120"
@@ -68,12 +86,12 @@ runs:
 
     # vp downloads pnpm on first use, which would otherwise be after the save.
     - name: Fetch pnpm
-      if: steps.vp.outputs.version != '' && steps.vp_cache.outputs.cache-hit != 'true'
+      if: steps.vp.outputs.version != '' && steps.baked_vp.outputs.hit != 'true' && steps.vp_cache.outputs.cache-hit != 'true'
       shell: bash
       run: vp pm cache dir
 
     - name: Save Vite+
-      if: steps.vp.outputs.version != '' && steps.vp_cache.outputs.cache-hit != 'true'
+      if: steps.vp.outputs.version != '' && steps.baked_vp.outputs.hit != 'true' && steps.vp_cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.vite-plus
@@ -98,6 +116,18 @@ runs:
           echo "namespace=filtered-$(printf '%s' "$INSTALL_ARGS" | cksum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
         fi
 
+    - name: Detect baked pnpm store
+      id: baked_pnpm
+      if: inputs.use-baked-caches == 'true' && inputs.install == 'true'
+      shell: bash
+      env:
+        STORE_PATH: ${{ steps.pnpm_store.outputs.path }}
+      run: |
+        if [[ -d "$STORE_PATH" ]] &&
+          sha256sum pnpm-lock.yaml pnpm-workspace.yaml package.json | cmp -s - "$HOME/.cache/bair-g3/pnpm"; then
+          echo 'hit=true' >> "$GITHUB_OUTPUT"
+        fi
+
     # Filtered installs prefer the current full store, which holds every package,
     # over an older store of their own.
     # The pnpm store stays a cache tarball on the runner's own disk. A store on a
@@ -106,7 +136,7 @@ runs:
     # against 9s plus an 11s restore.
     - name: Restore pnpm store
       id: pnpm_cache
-      if: inputs.install == 'true'
+      if: inputs.install == 'true' && steps.baked_pnpm.outputs.hit != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm_store.outputs.path }}
@@ -150,7 +180,7 @@ runs:
       if: >-
         inputs.install == 'true' && inputs.save-pnpm-store == 'true' &&
         (github.event_name != 'pull_request' || github.base_ref == github.event.repository.default_branch) &&
-        steps.pnpm_cache.outputs.cache-hit != 'true' &&
+        steps.baked_pnpm.outputs.hit != 'true' && steps.pnpm_cache.outputs.cache-hit != 'true' &&
         (steps.pnpm_store.outputs.namespace == 'full' ||
           steps.pnpm_cache.outputs.cache-matched-key != format('pnpm-full-v1-{0}-{1}-{2}', runner.os, runner.arch, hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json')))
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
