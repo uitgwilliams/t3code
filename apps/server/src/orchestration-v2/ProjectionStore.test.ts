@@ -147,6 +147,7 @@ const assertShellIndexCoversShells = Effect.fnUntraced(function* () {
       .pipe(Effect.withTracer(tracer));
     assert.deepEqual(targeted.threads.map(awareness), [awareness(shell)]);
     assert.deepEqual(targeted.threads[0]?.archivedAt, shell.archivedAt);
+    assert.equal(targeted.threads[0]?.createdBy, shell.createdBy);
   }
   assert.isFalse(statements.some((statement) => /COUNT\(\*\)|GROUP BY/i.test(statement)));
 

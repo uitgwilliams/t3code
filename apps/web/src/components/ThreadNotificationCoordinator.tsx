@@ -9,6 +9,7 @@ import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import { isLiveProjectLead, isProjectWorker } from "@t3tools/shared/agentAwareness";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
@@ -48,6 +49,9 @@ interface NotificationState extends ThreadNotificationObservation {
   readonly subagentRequest: PendingSubagentRequest | null;
   readonly thread: EnvironmentThreadShell;
   readonly status: SidebarThreadStatus;
+  // Decided once per finished run, like the relay, so a lead change during the wake grace
+  // cannot flip it.
+  readonly workerOutcome: { readonly runId: string | null; readonly silenced: boolean } | null;
 }
 
 type ToastId = ReturnType<typeof toastManager.add>;
@@ -140,6 +144,11 @@ export function startThreadNotifications(
       registry
         .get(environmentThreadShells.hiddenThreadKeysAtom)
         .has(threadKey({ environmentId, threadId: thread.id }))
+    )
+      return;
+    if (
+      (kind === "completion" || status === "failed" || status === "limited") &&
+      state.workerOutcome?.silenced
     )
       return;
     const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
@@ -244,6 +253,9 @@ export function startThreadNotifications(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
     );
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
+    const projects =
+      Option.getOrUndefined(registry.get(environmentShell.stateValueAtom(environmentId)).snapshot)
+        ?.projects ?? [];
     const changed: Array<[NotificationState | undefined, NotificationState]> = [];
     for (const rawThread of threads) {
       if (
@@ -286,8 +298,27 @@ export function startThreadNotifications(
       const settled = completed && !monitorHoldsWakeCompletion(rawThread);
       const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
       const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
+      const runId = thread.latestRun?.runId ?? null;
+      const finished = completed || status === "failed" || status === "limited";
+      const project = projects.find((entry) => entry.id === rawThread.projectId);
+      const workerOutcome =
+        prior?.workerOutcome && prior.workerOutcome.runId === runId
+          ? prior.workerOutcome
+          : finished
+            ? {
+                runId,
+                silenced:
+                  project !== undefined &&
+                  isProjectWorker(project, rawThread) &&
+                  isLiveProjectLead(
+                    project,
+                    threads.find((candidate) => candidate.id === project.leadThreadId),
+                  ),
+              }
+            : null;
       const state = {
         raw: rawThread,
+        workerOutcome,
         subagentRequest,
         thread,
         status,

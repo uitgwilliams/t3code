@@ -172,6 +172,8 @@ const makeTestRelay = Effect.fnUntraced(function* (
     readonly readShell?: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null>;
     readonly domainEvents?: Stream.Stream<OrchestrationV2DomainEvent>;
     readonly catchUpThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+    readonly leadThreadId?: ThreadId | null;
+    readonly leadShell?: OrchestrationV2ThreadShell | null;
   } = {},
 ) {
   const values = new Map<string, Uint8Array>(
@@ -217,7 +219,12 @@ const makeTestRelay = Effect.fnUntraced(function* (
             return { snapshotSequence: 1, threads: options.catchUpThreads ?? [] };
           })
         : Effect.sync(() => shellReads.push(threadId)).pipe(
-            Effect.andThen(options.readShell?.(threadId) ?? Ref.get(currentShell)),
+            Effect.andThen(
+              options.readShell?.(threadId) ??
+                (threadId === SECOND_THREAD_ID && "leadShell" in options
+                  ? Effect.succeed(options.leadShell ?? null)
+                  : Ref.get(currentShell)),
+            ),
             Effect.map((thread) => ({
               snapshotSequence: 1,
               threads: thread === null ? [] : [thread],
@@ -302,11 +309,13 @@ const makeTestRelay = Effect.fnUntraced(function* (
     },
     { preconnect: () => {} },
   );
+  const leadThreadId = yield* Ref.make(options.leadThreadId ?? null);
   const project = {
     id: PROJECT_ID,
     title: "Project",
     workspaceRoot: "/workspace",
     defaultModelSelection: null,
+    leadThreadId: options.leadThreadId ?? null,
     scripts: [],
     createdAt: NOW,
     updatedAt: NOW,
@@ -331,12 +340,24 @@ const makeTestRelay = Effect.fnUntraced(function* (
       listPage: unused,
       getShell: unused,
       listShells: unused,
-      getById: () => Effect.succeedSome(project),
+      getById: () =>
+        Ref.get(leadThreadId).pipe(
+          Effect.map((id) => Option.some({ ...project, leadThreadId: id })),
+        ),
     }),
     Effect.provideService(FetchHttpClient.Fetch, fetch),
     Effect.provide(NodeCrypto.layer),
   );
-  return { relay, secrets, secretReads, currentShell, shellReads, publications, catchUp };
+  return {
+    relay,
+    secrets,
+    secretReads,
+    currentShell,
+    shellReads,
+    publications,
+    catchUp,
+    leadThreadId,
+  };
 });
 
 describe("AgentAwarenessRelay", () => {
@@ -730,6 +751,205 @@ describe("AgentAwarenessRelay", () => {
         assert.equal(publications.length, 3);
         assert.equal(publications[2]?.state, null);
       }),
+  );
+
+  const liveLead = shell({ id: SECOND_THREAD_ID });
+  const workerOrigin = { createdBy: "agent", creationSource: "mcp" } as const;
+
+  it.effect.each([
+    {
+      name: "archived lead",
+      leadShell: { ...liveLead, archivedAt: DateTime.makeUnsafe(NOW) },
+      worker: true,
+    },
+    {
+      name: "deleted lead",
+      leadShell: { ...liveLead, deletedAt: DateTime.makeUnsafe(NOW) },
+      worker: true,
+    },
+    { name: "missing lead", leadShell: null, worker: true },
+    {
+      name: "lead in another project",
+      leadShell: { ...liveLead, projectId: ProjectId.make("other") },
+      worker: true,
+    },
+    { name: "unmanaged thread", leadShell: liveLead, worker: false },
+  ])("alerts completion with $name", ({ leadShell, worker }) =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications, shellReads } = yield* makeTestRelay({
+        leadThreadId: SECOND_THREAD_ID,
+        leadShell,
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.deepEqual(shellReads, [THREAD_ID]);
+      yield* Ref.set(currentShell, shell({ status: "completed", ...(worker ? workerOrigin : {}) }));
+      yield* relay.publishThread(THREAD_ID);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map(({ state }) => state?.phase),
+        ["running", "completed"],
+      );
+    }),
+  );
+
+  it.effect.each([
+    { name: "worker completion", leadThreadId: SECOND_THREAD_ID, status: "completed", phase: null },
+    { name: "worker failure", leadThreadId: SECOND_THREAD_ID, status: "failed", phase: null },
+    { name: "lead completion", leadThreadId: THREAD_ID, status: "completed", phase: "completed" },
+    {
+      name: "completion without a lead",
+      leadThreadId: null,
+      status: "completed",
+      phase: "completed",
+    },
+  ] as const)("publishes the expected relay state for $name", ({ leadThreadId, status, phase }) =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay({
+        leadThreadId,
+        leadShell: liveLead,
+      });
+      yield* relay.publishThread(THREAD_ID);
+      yield* Ref.set(
+        currentShell,
+        shell({ status, ...(leadThreadId === SECOND_THREAD_ID ? workerOrigin : {}) }),
+      );
+      yield* relay.publishThread(THREAD_ID);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map(({ state }) => state?.phase ?? null),
+        ["running", phase],
+      );
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "old lead",
+      before: THREAD_ID,
+      after: SECOND_THREAD_ID,
+      status: "completed",
+      phase: "completed",
+    },
+    {
+      name: "old worker",
+      before: SECOND_THREAD_ID,
+      after: THREAD_ID,
+      status: "completed",
+      phase: null,
+    },
+    {
+      name: "failed worker",
+      before: SECOND_THREAD_ID,
+      after: THREAD_ID,
+      status: "failed",
+      phase: null,
+    },
+  ] as const)(
+    "keeps the $name's alert decision through a lead change during the hold",
+    ({ before, after, status, phase }) =>
+      Effect.gen(function* () {
+        const { relay, currentShell, leadThreadId, publications } = yield* makeTestRelay({
+          leadThreadId: before,
+          leadShell: liveLead,
+        });
+        yield* relay.publishThread(THREAD_ID);
+        yield* Ref.set(currentShell, shell({ status, ...workerOrigin }));
+        yield* relay.publishThread(THREAD_ID);
+        assert.equal(publications.length, 1);
+        yield* Ref.set(leadThreadId, after);
+        yield* TestClock.adjust("5 seconds");
+        yield* relay.drain;
+        assert.deepEqual(
+          publications.map(({ state }) => state?.phase ?? null),
+          ["running", phase],
+        );
+      }),
+  );
+
+  it.effect.each([
+    ["user_input", "waiting_for_input"],
+    ["command", "waiting_for_approval"],
+  ] as const)("publishes a project worker's pending %s request", ([kind, phase]) =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay({
+        leadThreadId: SECOND_THREAD_ID,
+        leadShell: liveLead,
+      });
+      yield* Ref.set(
+        currentShell,
+        shell({
+          ...workerOrigin,
+          pendingRuntimeRequest: {
+            id: RuntimeRequestId.make("worker-request"),
+            ...(kind === "user_input" ? { kind, blocking: true, userOnly: true } : { kind }),
+            createdAt: DateTime.makeUnsafe(NOW),
+          },
+        }),
+      );
+      yield* relay.publishThread(THREAD_ID);
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        [phase],
+      );
+    }),
+  );
+
+  it.effect("keeps a cleared worker run silent after a lead change and rename", () =>
+    Effect.gen(function* () {
+      const { relay, currentShell, leadThreadId, publications, shellReads } = yield* makeTestRelay({
+        leadThreadId: SECOND_THREAD_ID,
+        leadShell: liveLead,
+      });
+      const latestRunId = RunId.make("worker-run");
+      yield* Ref.set(currentShell, shell({ ...workerOrigin, latestRunId }));
+      yield* relay.publishThread(THREAD_ID);
+      yield* Ref.update(
+        currentShell,
+        (thread) =>
+          thread && {
+            ...thread,
+            status: "completed" as const,
+            latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:01.000Z"),
+          },
+      );
+      yield* relay.publishThread(THREAD_ID);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map(({ state }) => state?.phase ?? null),
+        ["running", null],
+      );
+
+      yield* Ref.set(leadThreadId, null);
+      yield* Ref.update(currentShell, (thread) => thread && { ...thread, title: "Renamed" });
+      yield* relay.publishThread(THREAD_ID);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map(({ state }) => state?.phase ?? null),
+        ["running", null],
+      );
+      assert.deepEqual(
+        shellReads.filter((id) => id === SECOND_THREAD_ID),
+        [SECOND_THREAD_ID],
+      );
+
+      yield* Ref.set(currentShell, shell({ ...workerOrigin, latestRunId: RunId.make("next-run") }));
+      yield* relay.publishThread(THREAD_ID);
+      yield* Ref.update(
+        currentShell,
+        (thread) => thread && { ...thread, status: "completed" as const },
+      );
+      yield* relay.publishThread(THREAD_ID);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map(({ state }) => state?.phase ?? null),
+        ["running", null, "running", "completed"],
+      );
+    }),
   );
 
   it.effect("holds a completion through a continuation gap, then publishes it once", () =>

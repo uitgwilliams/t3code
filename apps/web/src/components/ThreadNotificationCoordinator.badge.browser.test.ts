@@ -1,5 +1,6 @@
+import { threadKey } from "@t3tools/client-runtime/state/entities";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import type { AnyRouter } from "@tanstack/react-router";
-import { EnvironmentId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -62,7 +63,7 @@ vi.mock(import("../state/threads"), async (original) => {
       ...actual.environmentThreadShells,
       pendingSubagentRequestsAtom: (() => noRequestsAtom) as never,
       get delegatedUnderParentAtom() {
-        return noDelegatedAtom as never;
+        return delegatedUnderParentAtom as never;
       },
     },
   };
@@ -91,7 +92,7 @@ let registry: AtomRegistry.AtomRegistry;
 const shellAtom = Atom.family((_id: string) => Atom.make<unknown>(null));
 const environmentIdsAtom = Atom.make<ReadonlyArray<string>>([]);
 const noRequestsAtom = Atom.make(new Map());
-const noDelegatedAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
+const delegatedUnderParentAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
 state.shells = { set: (id, value) => registry.set(shellAtom(id), value) };
 
 class TestNotification extends EventTarget {
@@ -117,6 +118,7 @@ const thread = {
   hasPendingApprovals: false,
   hasPendingUserInput: false,
   pendingRequestId: "request-1",
+  lastErrorClass: null as "usage_limit" | null,
   session: null as { status: string } | null,
   latestTurn: { turnId: "turn", state: "running", completedAt: null as string | null },
 };
@@ -148,6 +150,7 @@ function toV2ThreadShell(input: typeof thread) {
     creationSource: "web",
     latestRunId: latestTurn.turnId,
     activeRunId: null,
+    lastErrorClass: input.lastErrorClass,
     status:
       latestTurn.state === "completed"
         ? "completed"
@@ -183,6 +186,7 @@ function shell(overrides: Partial<typeof thread> = {}, ...others: Partial<typeof
   return {
     status: "live",
     snapshot: Option.some({
+      projects: [{ id: "project", leadThreadId: null as string | null }],
       threads: [overrides, ...others].map((override) =>
         toV2ThreadShell({ ...thread, ...override }),
       ),
@@ -200,6 +204,7 @@ function setup() {
   state.mode = "notifications";
   state.inApp = false;
   state.settingsListeners.clear();
+  registry.set(delegatedUnderParentAtom, new Set());
   registry.set(environmentIdsAtom, ["one", "two"]);
   state.shells.set("one", shell());
   state.shells.set("two", shell());
@@ -294,6 +299,166 @@ it("presents completion notifications and sound as soon as the shell completes",
   expect(state.sound).toHaveBeenCalledWith("completion", expect.any(Function));
 });
 
+const notificationScenarios: ReadonlyArray<{
+  name: string;
+  leadThreadId: string | null;
+  leadCase?: string;
+  turnState?: string;
+  lastErrorClass?: "usage_limit";
+  hasPendingUserInput?: boolean;
+  hasPendingApprovals?: boolean;
+  titles: string[];
+}> = [
+  {
+    name: "completion without a lead",
+    leadThreadId: null,
+    turnState: "completed",
+    titles: ["Thread completed"],
+  },
+  ...["archived", "deleted", "missing", "other-project", "linked-environment", "unmanaged"].map(
+    (leadCase) => ({
+      name: `completion with ${leadCase} lead membership`,
+      leadThreadId: "lead",
+      leadCase,
+      turnState: "completed",
+      titles: ["Thread completed"],
+    }),
+  ),
+  {
+    name: "delegated task under a linked lead",
+    leadThreadId: "lead",
+    leadCase: "delegated",
+    turnState: "completed",
+    titles: [],
+  },
+  { name: "worker completion", leadThreadId: "lead", turnState: "completed", titles: [] },
+  { name: "worker failure", leadThreadId: "lead", turnState: "error", titles: [] },
+  {
+    name: "worker usage-limit failure",
+    leadThreadId: "lead",
+    turnState: "error",
+    lastErrorClass: "usage_limit" as const,
+    titles: [],
+  },
+  {
+    name: "lead completion",
+    leadThreadId: "thread",
+    turnState: "completed",
+    titles: ["Thread completed"],
+  },
+  { name: "lead failure", leadThreadId: "thread", turnState: "error", titles: ["Thread failed"] },
+  {
+    name: "worker input",
+    leadThreadId: "lead",
+    hasPendingUserInput: true,
+    titles: ["Input needed"],
+  },
+  {
+    name: "worker approval",
+    leadThreadId: "lead",
+    hasPendingApprovals: true,
+    titles: ["Approval needed"],
+  },
+];
+
+it.each(
+  notificationScenarios.flatMap((scenario) =>
+    [false, true].map((inApp) => ({ ...scenario, inApp })),
+  ),
+)(
+  "presents the expected alerts for $name (in-app: $inApp)",
+  async ({
+    leadThreadId,
+    leadCase,
+    turnState,
+    lastErrorClass,
+    hasPendingUserInput,
+    hasPendingApprovals,
+    titles,
+    inApp,
+  }) => {
+    await using app = setup();
+    state.mode = "notifications-and-sound";
+    state.inApp = inApp;
+    focused = inApp;
+    const delegated = leadCase === "delegated";
+    const linked = delegated || leadCase === "linked-environment";
+    const scenarioShell = (overrides: Partial<typeof thread> = {}) => {
+      const update = shell(overrides);
+      return {
+        ...update,
+        snapshot: Option.map(update.snapshot, (snapshot) => ({
+          ...snapshot,
+          projects: [{ id: "project", leadThreadId }],
+          threads: [
+            ...snapshot.threads.map((thread) => ({
+              ...thread,
+              ...(leadCase === "unmanaged" ? {} : { createdBy: "agent", creationSource: "mcp" }),
+              ...(delegated
+                ? { delegatedFrom: { threadId: "lead", environmentId: "two", title: "Lead" } }
+                : {}),
+            })),
+            ...(leadThreadId === "lead" && leadCase !== "missing" && !linked
+              ? [
+                  {
+                    ...toV2ThreadShell({ ...thread, id: "lead" }),
+                    archivedAt: leadCase === "archived" ? SHELL_NOW : null,
+                    deletedAt: leadCase === "deleted" ? SHELL_NOW : null,
+                    projectId: leadCase === "other-project" ? "other" : "project",
+                  },
+                ]
+              : []),
+          ],
+        })),
+      };
+    };
+    if (linked) {
+      state.shells.set("two", {
+        status: "live",
+        snapshot: Option.some({
+          projects: [{ id: "project", leadThreadId: "lead" }],
+          threads: [{ ...toV2ThreadShell({ ...thread, id: "lead" }), projectId: "project" }],
+        }),
+      });
+    }
+    if (delegated) {
+      registry.set(
+        delegatedUnderParentAtom,
+        new Set([
+          threadKey({
+            environmentId: EnvironmentId.make("one"),
+            threadId: ThreadId.make("thread"),
+          }),
+        ]),
+      );
+    }
+    state.shells.set("one", scenarioShell());
+    app.start();
+    state.shells.set(
+      "one",
+      scenarioShell({
+        hasPendingUserInput: hasPendingUserInput ?? false,
+        hasPendingApprovals: hasPendingApprovals ?? false,
+        lastErrorClass: lastErrorClass ?? null,
+        ...(turnState === undefined
+          ? {}
+          : {
+              latestTurn: {
+                turnId: "turn",
+                state: turnState,
+                completedAt: "2026-09-13T07:00:01.000Z",
+              },
+            }),
+      }),
+    );
+    expect(TestNotification.sent.map(({ title }) => title)).toEqual(inApp ? [] : titles);
+    expect(state.toast.mock.calls.map(([toast]) => toast.title)).toEqual(inApp ? titles : []);
+    expect(state.sound.mock.calls.map(([kind]) => kind)).toEqual(
+      titles.length === 0 ? [] : [turnState === "completed" ? "completion" : "input"],
+    );
+  },
+);
+
 it.each([
   { client: "desktop app", when: "at startup", bridge: {}, beforeGesture: 1 },
   { client: "browser", when: "on the first gesture", bridge: undefined, beforeGesture: 0 },
@@ -323,6 +488,7 @@ it.each([false, true])(
     ) => ({
       status: "live",
       snapshot: Option.some({
+        projects: [],
         threads: [
           {
             ...toV2ThreadShell({
@@ -369,6 +535,40 @@ it.each([false, true])(
     expect(state.sound).toHaveBeenCalledTimes(2);
   },
 );
+
+it("keeps a worker's wake completion silent when its lead goes away during the grace", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  state.mode = "notifications-and-sound";
+  const workerShell = (
+    turnId: string,
+    turnState: string,
+    completedAt: string | null,
+    lead: boolean,
+  ) => ({
+    status: "live",
+    snapshot: Option.some({
+      projects: [{ id: "project", leadThreadId: lead ? "lead" : null }],
+      threads: [
+        {
+          ...toV2ThreadShell({ ...thread, latestTurn: { turnId, state: turnState, completedAt } }),
+          createdBy: "agent",
+          creationSource: "mcp",
+          latestRunBackgroundWake: turnId === "wake",
+        },
+        toV2ThreadShell({ ...thread, id: "lead" }),
+      ],
+    }),
+  });
+  state.shells.set("one", workerShell("turn", "completed", "2026-09-13T07:00:01.000Z", true));
+  app.start();
+  state.shells.set("one", workerShell("wake", "running", null, true));
+  state.shells.set("one", workerShell("wake", "completed", "2026-09-13T07:00:09.000Z", true));
+  state.shells.set("one", workerShell("wake", "completed", "2026-09-13T07:00:09.000Z", false));
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toEqual([]);
+  expect(state.sound).not.toHaveBeenCalled();
+});
 
 it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
   "notifies for offline completion and %s once across reconnects",

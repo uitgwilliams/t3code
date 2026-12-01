@@ -81,6 +81,33 @@ function buildAgentAwarenessDeepLink(input: {
   return `/threads/${encodeURIComponent(input.environmentId)}/${encodeURIComponent(input.threadId)}`;
 }
 
+export function isLiveProjectLead(
+  project: Pick<Project, "id" | "leadThreadId">,
+  candidate:
+    | Pick<OrchestrationV2ThreadShell, "id" | "projectId" | "archivedAt" | "deletedAt">
+    | null
+    | undefined,
+): boolean {
+  return (
+    candidate != null &&
+    candidate.id === project.leadThreadId &&
+    candidate.projectId === project.id &&
+    candidate.archivedAt === null &&
+    candidate.deletedAt === null
+  );
+}
+
+export function isProjectWorker(
+  project: Pick<Project, "leadThreadId">,
+  thread: Pick<OrchestrationV2ThreadShell, "id" | "createdBy">,
+): boolean {
+  return (
+    project.leadThreadId != null &&
+    project.leadThreadId !== thread.id &&
+    thread.createdBy === "agent"
+  );
+}
+
 export interface ProjectThreadAwarenessV2Input {
   readonly environmentId: EnvironmentId;
   readonly project: Pick<Project, "title">;
