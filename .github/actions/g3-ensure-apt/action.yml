@@ -1,0 +1,49 @@
+name: Ensure APT packages
+description: Skip apt-get update/install when every requested Debian package is already installed.
+inputs:
+  packages:
+    description: Space-separated Debian package names to ensure are installed.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check installed APT packages
+      id: check
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -euo pipefail
+        arch=$(dpkg --print-architecture)
+        missing=()
+        for pkg in $PACKAGES; do
+          # Only a native or arch-independent install counts; a foreign-arch copy must not satisfy it.
+          if ! dpkg-query -W -f='${Status} ${Architecture}\n' "$pkg" 2>/dev/null |
+            grep -qxE "install ok installed ($arch|all)"; then
+            missing+=("$pkg")
+          fi
+        done
+        if ((${#missing[@]} == 0)); then
+          echo "All APT packages already installed: $PACKAGES"
+          echo "missing=" >> "$GITHUB_OUTPUT"
+        else
+          echo "Missing APT packages: ${missing[*]}"
+          echo "missing=${missing[*]}" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Configure APT mirror failover
+      if: steps.check.outputs.missing != ''
+      uses: ./.github/actions/setup-apt-mirrors
+
+    - name: Install missing APT packages
+      if: steps.check.outputs.missing != ''
+      shell: bash
+      env:
+        MISSING: ${{ steps.check.outputs.missing }}
+      run: |
+        set -euo pipefail
+        if [[ ! -f "$RUNNER_TEMP/.g3-apt-updated" ]]; then
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          touch "$RUNNER_TEMP/.g3-apt-updated"
+        fi
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $MISSING
