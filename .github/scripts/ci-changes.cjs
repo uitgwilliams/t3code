@@ -173,15 +173,18 @@ function decide(files, packages, full) {
     );
 
   const buildDesktop = has("@t3tools/desktop") || desktopLaunch;
-  const buildServer = has("t3");
+  const testServer = has("t3");
   const buildWeb = has("@t3tools/web");
+  // The server package copies the web build and replaces its icons.
+  const buildServer = testServer || buildWeb;
 
   return {
     affected: [...affected].sort(),
     outputs: {
       typecheck: affected.size > 0,
-      build: buildDesktop || buildServer || buildWeb,
+      build: buildDesktop || buildServer,
       build_desktop: buildDesktop,
+      build_server: buildServer,
       i18n:
         has("@t3tools/desktop") ||
         has("@t3tools/mobile") ||
@@ -192,7 +195,7 @@ function decide(files, packages, full) {
       // Empty means every package the Test job covers.
       test_packages: everything ? "" : tested.map((pkg) => pkg.name).join(" "),
       test_web: buildWeb,
-      test_server: buildServer,
+      test_server: testServer,
       rust: everything || rust,
       release_smoke: scriptsChanged,
       mobile_native: files === null || files.some((file) => MOBILE_NATIVE.test(file)),

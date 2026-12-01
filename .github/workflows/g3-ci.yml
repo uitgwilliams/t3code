@@ -163,22 +163,17 @@ jobs:
           fi
           vp run -r --cache --concurrency-limit 4 typecheck
 
-      # The desktop build packages the server and web. Build them separately when desktop is skipped.
+      # The desktop build includes the server package, which builds and bundles the web client.
       - name: Build desktop pipeline
         id: build_desktop
         if: steps.changes.outputs.build_desktop != 'false'
         timeout-minutes: 5
         run: vp run --filter @t3tools/desktop build
 
-      - name: Build server bundle
-        if: steps.changes.outputs.build_desktop == 'false' && steps.changes.outputs.test_server != 'false'
+      - name: Build server package
+        if: steps.changes.outputs.build_desktop == 'false' && steps.changes.outputs.build_server != 'false'
         timeout-minutes: 5
-        run: vp run --filter t3 build:bundle
-
-      - name: Build web client
-        if: steps.changes.outputs.build_desktop == 'false' && steps.changes.outputs.test_web != 'false'
-        timeout-minutes: 5
-        run: vp run --filter @t3tools/web build
+        run: vp run --filter t3 build
 
       - name: Verify preload bundle output
         if: steps.build_desktop.outcome == 'success'
