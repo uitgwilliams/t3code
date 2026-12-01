@@ -20,5 +20,5 @@ it("shows the project lead marker beside the link to the lead", async () => {
   );
 
   await expect.element(screen.getByRole("link", { name: "Router PM" })).toBeVisible();
-  expect(screen.container.querySelector("svg.lucide-bot-message-square")).toBeInTheDocument();
+  expect(screen.container.querySelector("svg.lucide-network")).toBeInTheDocument();
 });

@@ -2,12 +2,12 @@ import type { ReactNode } from "react";
 import { Fragment, useState } from "react";
 import { T, msg, useGT, useMessages } from "gt-react";
 import {
-  BotMessageSquareIcon,
   ChevronDownIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   ClockIcon,
   FileCheckIcon,
+  NetworkIcon,
 } from "lucide-react";
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import * as Schema from "effect/Schema";
@@ -29,7 +29,7 @@ import {
 } from "./projectLead.logic";
 
 const PAGE_SIZE = 20;
-export const LeadIcon = BotMessageSquareIcon;
+export const LeadIcon = NetworkIcon;
 const outcomes = {
   merged: msg("Merged", { $context: "project lead worker outcome" }),
   failed: msg("Failed", { $context: "project lead worker outcome" }),
