@@ -385,6 +385,7 @@ export function buildProjectGroups<TProject extends EnvironmentProject>(
     readonly settings: ProjectGroupingSettings;
     readonly preferredEnvironmentId?: EnvironmentId | null;
     readonly groupScratchProjects?: boolean;
+    readonly scratchProjectLabel?: string | undefined;
   },
   resolve: MFunctionType = mFallback,
 ): ReadonlyArray<ProjectGroup<TProject>> {
@@ -454,7 +455,7 @@ export function buildProjectGroups<TProject extends EnvironmentProject>(
       key,
       label:
         input.groupScratchProjects && representative.isScratch
-          ? resolve(msg("No project"))
+          ? (input.scratchProjectLabel ?? resolve(msg("No project")))
           : members.length > 1
             ? deriveProjectGroupLabel({
                 groupKey: key,

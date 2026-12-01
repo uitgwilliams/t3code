@@ -589,6 +589,12 @@ export function applyClaudePromptEffortPrefix(
   if (effort !== "ultrathink" || /^\/[^\s/]+(?:\s|$)/u.test(trimmed)) {
     return trimmed;
   }
+  const direct = /^!direct(?:\s+|$)/u.exec(trimmed);
+  if (direct) {
+    const body = trimmed.slice(direct[0].length);
+    if (body.startsWith("Ultrathink:")) return trimmed;
+    return body === "" ? "!direct Ultrathink:" : `!direct Ultrathink:\n${body}`;
+  }
   if (trimmed.startsWith("Ultrathink:")) {
     return trimmed;
   }

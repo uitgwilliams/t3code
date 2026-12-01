@@ -13,7 +13,7 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import { msg } from "gt-react";
 
-import { m, type MessageResolver } from "./i18n/messages";
+import { m } from "./i18n/messages";
 import type { Project } from "./types";
 
 export const PROJECT_GROUPING_MODE_LABELS: Record<SidebarProjectGroupingMode, string> = {
@@ -142,26 +142,25 @@ export function buildPhysicalToLogicalProjectKeyMap(input: {
   return mapping;
 }
 
-export function buildSidebarProjectSnapshots(
-  input: {
-    projects: ReadonlyArray<Project>;
-    settings: ProjectGroupingSettings;
-    groupScratchProjects?: boolean;
-    primaryEnvironmentId: EnvironmentId | null;
-    resolveEnvironmentLabel: (environmentId: EnvironmentId) => string | null;
-    isDesktopLocalEnvironment?: (environmentId: EnvironmentId) => boolean;
-    isWslEnvironment?: (environmentId: EnvironmentId) => boolean;
-  },
-  resolve: MessageResolver = m,
-): SidebarProjectSnapshot[] {
+export function buildSidebarProjectSnapshots(input: {
+  projects: ReadonlyArray<Project>;
+  settings: ProjectGroupingSettings;
+  groupScratchProjects?: boolean;
+  scratchProjectLabel?: string;
+  primaryEnvironmentId: EnvironmentId | null;
+  resolveEnvironmentLabel: (environmentId: EnvironmentId) => string | null;
+  isDesktopLocalEnvironment?: (environmentId: EnvironmentId) => boolean;
+  isWslEnvironment?: (environmentId: EnvironmentId) => boolean;
+}): SidebarProjectSnapshot[] {
   return buildProjectGroups(
     {
       projects: input.projects,
       groupScratchProjects: input.groupScratchProjects ?? false,
       settings: input.settings,
       preferredEnvironmentId: input.primaryEnvironmentId,
+      scratchProjectLabel: input.scratchProjectLabel,
     },
-    resolve,
+    m,
   ).map((group): SidebarProjectSnapshot => {
     const members = group.members.map(
       ({ physicalProjectKey, project }): SidebarProjectGroupMember => ({

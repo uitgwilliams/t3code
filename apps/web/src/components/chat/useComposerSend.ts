@@ -1727,7 +1727,6 @@ export function useComposerSend(input: ComposerSendInput) {
                       outgoingMessageText,
                       scopedThreadKey(scopeThreadRef(environmentId, threadIdForSend)),
                       directPermission,
-                      messageTextForSend,
                     )
                   : outgoingMessageText,
               context: buildOutgoingMessageContext(

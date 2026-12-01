@@ -19,11 +19,7 @@ export function directMessageForSubmission(
   text: string,
   threadKey: string,
   permission: symbol | undefined,
-  originalText: string = text,
 ) {
-  if (DIRECT_PREFIX.test(originalText.trimStart())) {
-    return text.replace(/^Ultrathink:\n!direct(?:\s+|$)/, "!direct Ultrathink:\n");
-  }
   return permission !== undefined && useProjectLeadUnlocks.getState().get(threadKey) === permission
     ? prefixDirectMessage(text)
     : text;

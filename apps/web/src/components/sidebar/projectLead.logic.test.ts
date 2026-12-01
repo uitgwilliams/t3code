@@ -130,26 +130,20 @@ it.each([
 });
 
 it.each([
-  ["valid", "hello", "hello", "!direct hello"],
-  ["captured before lock", "hello", "hello", "hello"],
-  ["captured before re-unlock", "hello", "hello", "hello"],
-  ["missing", "hello", "hello", "hello"],
-  ["other thread", "hello", "hello", "hello"],
-  ["valid", "!directive", "!directive", "!direct !directive"],
-  ["valid", "!direct hello", "!direct hello", "!direct hello"],
+  ["valid", "hello", "!direct hello"],
+  ["captured before lock", "hello", "hello"],
+  ["captured before re-unlock", "hello", "hello"],
+  ["missing", "hello", "hello"],
+  ["other thread", "hello", "hello"],
+  ["valid", "!directive", "!direct !directive"],
+  ["valid", "!direct hello", "!direct hello"],
   [
     "valid",
-    "!direct hello",
     applyClaudePromptEffortPrefix("!direct hello", "ultrathink"),
     "!direct Ultrathink:\nhello",
   ],
-  [
-    "valid",
-    "hello",
-    applyClaudePromptEffortPrefix("hello", "ultrathink"),
-    "!direct Ultrathink:\nhello",
-  ],
-] as const)("handles a %s submission for %s", (state, original, text, expected) => {
+  ["valid", applyClaudePromptEffortPrefix("hello", "ultrathink"), "!direct Ultrathink:\nhello"],
+] as const)("handles a %s submission for %s", (state, text, expected) => {
   const key = "test-worker";
   setProjectLeadUnlocked(key, true);
   const unlocked = useProjectLeadUnlocks.getState().get(key);
@@ -163,7 +157,6 @@ it.each([
         text,
         state === "other thread" ? "other-worker" : key,
         state === "missing" ? useProjectLeadUnlocks.getState().get(key) : unlocked,
-        original,
       ),
     ).toBe(expected);
   } finally {

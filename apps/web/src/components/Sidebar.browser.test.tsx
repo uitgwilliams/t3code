@@ -1,3 +1,5 @@
+import { Atom } from "effect/reactivity";
+import { environmentSnapshotAtom } from "../state/shell";
 import appCss from "../index.css?inline";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
@@ -48,6 +50,7 @@ import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
+import { planSidebarLeadGroups } from "./sidebar/projectLead.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
 import { SidebarProvider, useSidebar } from "./ui/sidebar";
 
@@ -56,11 +59,13 @@ vi.mock(import("../state/olderSettledShelf"), async (original) => {
   return { ...actual, useOlderSettledShelf: vi.fn(actual.useOlderSettledShelf) };
 });
 vi.mock("../state/entities", { spy: true });
+vi.mock("../state/shell", { spy: true });
 vi.mock("../state/environments", { spy: true });
 vi.mock("../hooks/useHandleNewThread", { spy: true });
 vi.mock("../hooks/useNowMinute", { spy: true });
 vi.mock("../hooks/useThreadRouteTarget", { spy: true });
 vi.mock("./sidebar/SidebarThreadRow", { spy: true });
+vi.mock("./sidebar/projectLead.logic", { spy: true });
 vi.mock("../state/session", { spy: true });
 vi.mock("../state/use-orchestration-command", { spy: true });
 vi.mock("../localApi", { spy: true });
@@ -1305,6 +1310,48 @@ it.each(["folder", "settled"] as const)(
   },
 );
 
+it.each([false, true])("loads omitted leads with folders=%s", async (folders) => {
+  const active = project("omitted-lead-project");
+  const lead = threadShell(active.id, 84);
+  const worker = threadShell(active.id, 85);
+  const previousSettings = getClientSettings();
+  const { projectExpandedById, setProjectExpanded } = useUiStateStore.getState();
+  using _restore = {
+    [Symbol.dispose]: () => {
+      useUiStateStore.setState({ projectExpandedById });
+      vi.mocked(environmentSnapshotAtom).mockRestore();
+      __setClientSettingsForTests(previousSettings);
+    },
+  };
+  setProjectExpanded(derivePhysicalProjectKey(active), false);
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: folders });
+  vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: lead.id }]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([worker]);
+  const snapshot = Atom.make({
+    schemaVersion: 1,
+    snapshotSequence: 1,
+    threads: [],
+    archivedThreads: [],
+    projects: [],
+    olderSettled: { before: lead.updatedAt, asOfSequence: 1, counts: [] },
+  });
+  vi.mocked(environmentSnapshotAtom).mockReturnValue(snapshot);
+  using mount = vi.spyOn(threadFamilies, "mount").mockReturnValue(() => {});
+  await using screen = await render(
+    <SidebarProvider>
+      <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+    </SidebarProvider>,
+  );
+  if (folders) {
+    expect(
+      screen.container
+        .querySelector('[data-testid="sidebar-project-folder"] > button')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+  }
+  expect(mount).toHaveBeenCalledWith(expect.anything(), lead.environmentId, lead.id);
+});
+
 it("loads only the opened lead family and omits nested workers from Working", async () => {
   const active = project("working-lead");
   const hidden = project("hidden-lead");
@@ -1399,6 +1446,9 @@ it.each([
     vi.mocked(useQuietThreadShells).mockReturnValue([
       lead,
       worker,
+      ...(folders && pinned
+        ? [{ ...threadShell(active.id, 44), pinnedAt: "2026-11-29T18:00:00.000Z" }]
+        : []),
       {
         ...worker,
         ...threadShell(active.id, 43),
@@ -1452,9 +1502,22 @@ it.each([
       const selection = useThreadSelectionStore.getState();
       selection.clearSelection();
       using _clearSelection = { [Symbol.dispose]: selection.clearSelection };
+      {
+        using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+        await screen
+          .getByText(lead.title, { exact: true })
+          .last()
+          .click({
+            modifiers: ["Shift"],
+          });
+        expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
+        expect(navigate).toHaveBeenCalledOnce();
+      }
       await expect.element(screen.getByText("Thread 43", { exact: true })).not.toBeInTheDocument();
       await toggle.click();
+      vi.mocked(planSidebarLeadGroups).mockClear();
       await screen.getByRole("button", { name: /^Done · 1/ }).click();
+      expect(planSidebarLeadGroups).not.toHaveBeenCalled();
       await screen.getByText("Thread 43", { exact: true }).click({ modifiers: ["Shift"] });
       expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([
         scopedThreadKey(threadRef),
