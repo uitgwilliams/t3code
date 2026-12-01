@@ -2884,6 +2884,15 @@ describe("ClaudeAdapterV2 attachments", () => {
       resumed: false,
       budget: "none",
     },
+    ...["!direct hello", "!direct Ultrathink:\nhello"].map((prompt) => ({
+      name: prompt,
+      prompt,
+      expectedText: "!direct Ultrathink:\nhello",
+      command: undefined,
+      ultrathink: true,
+      resumed: false,
+      budget: "none",
+    })),
     {
       name: "mid-sentence skill",
       prompt: "please $implement fixes\n\nThen report the result",

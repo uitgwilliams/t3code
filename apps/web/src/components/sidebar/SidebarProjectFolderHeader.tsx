@@ -1,7 +1,8 @@
+import { LeadMissingBadge } from "./SidebarLeadGroup";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-grouping";
-import type { ContextMenuSource } from "@t3tools/contracts";
+import type { ContextMenuSource, EnvironmentMachineKind } from "@t3tools/contracts";
 import { ChevronDownIcon, SquarePenIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { memo } from "react";
@@ -11,6 +12,7 @@ import { contextMenuSourceOf } from "../../contextMenuSource";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import { useUiStateStore } from "../../uiStateStore";
 import { resolveSidebarFolderDot, resolveThreadLastVisitedAt } from "../Sidebar.logic";
+import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -42,6 +44,8 @@ export function sidebarFolderRowId(projectKey: string) {
 export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHeader(props: {
   group: SidebarProjectSnapshot;
   collapsed: boolean;
+  leadMissing?: boolean;
+  leadHosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
   hiddenThreads: readonly EnvironmentThreadShell[];
   onToggle: (group: SidebarProjectSnapshot) => void;
   onNewThread: (group: SidebarProjectSnapshot) => void;
@@ -91,17 +95,48 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         }}
         className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
-        <ProjectFavicon
-          project={group}
-          fallbackProjects={groupIconFallbacks(group.memberProjects, group)}
-          className="size-4 shrink-0"
-        />
-        <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
+        {props.leadMissing || props.leadHosts?.length ? null : (
+          <ProjectFavicon
+            project={group}
+            fallbackProjects={groupIconFallbacks(group.memberProjects, group)}
+            className="size-4 shrink-0"
+          />
+        )}
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90",
+            props.leadHosts?.length && "pe-8",
+          )}
+        >
           {group.displayName}
         </span>
+        {props.leadMissing ? <LeadMissingBadge /> : null}
         {dot ? (
-          <span className={cn("size-1.5 shrink-0 rounded-full", FOLDER_DOT_CLASS_NAME[dot])}>
+          <span
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              props.leadHosts?.length && "me-8",
+              FOLDER_DOT_CLASS_NAME[dot],
+            )}
+          >
             <span className="sr-only">{m(FOLDER_DOT_LABEL[dot])}</span>
+          </span>
+        ) : null}
+        {props.leadHosts?.length ? (
+          <span className="absolute end-[2.875rem] flex items-center gap-1">
+            {props.leadHosts.map(({ id, name, kind }) => (
+              <SharedTooltipTrigger
+                key={id}
+                render={<span role="img" aria-label={name} />}
+                label={name}
+              >
+                <EnvironmentMachineIcon
+                  kind={kind}
+                  aria-hidden
+                  className="size-3.5 text-sidebar-muted-foreground"
+                />
+              </SharedTooltipTrigger>
+            ))}
           </span>
         ) : null}
         {/* Widens to the new-thread button while it shows; empty, it also gives back its flex gap. */}

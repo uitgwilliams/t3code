@@ -496,6 +496,11 @@ export interface ChatComposerProps {
   onMoveEditingQueuedMessageToStash?: (() => void) | undefined;
 
   onCompactContext: () => void;
+  onExplicitSend?: (
+    event?: { preventDefault: () => void },
+    dispatchMode?: ComposerDispatchMode,
+    submissionIntent?: ComposerSubmissionIntent,
+  ) => void;
   onSend: (
     e?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
@@ -617,6 +622,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onPageScrollRelease,
     onCompactContext,
     onSend,
+    onExplicitSend,
     onSteerNextQueuedMessage,
     captureDetachedSend,
     onResume,
@@ -2354,14 +2360,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (
       dispatchMode?: ComposerDispatchMode,
       submissionIntent?: ComposerSubmissionIntent,
-      options?: { readonly afterDictation?: boolean },
+      options?: { readonly afterDictation?: boolean; readonly deferred?: boolean },
     ) => void
   >(() => {});
   const submitComposer = (
     event?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
     submissionIntent?: ComposerSubmissionIntent,
-    options?: { readonly afterDictation?: boolean; readonly fromShortcut?: boolean },
+    options?: {
+      readonly afterDictation?: boolean;
+      readonly fromShortcut?: boolean;
+      readonly deferred?: boolean;
+    },
   ) => {
     if (voiceInputActive && !options?.afterDictation) {
       event?.preventDefault();
@@ -2441,7 +2451,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (
       activeThreadId &&
       questionAttachmentTarget &&
-      submitAfterPreparingImages(() => submitComposerRef.current(dispatchMode, submissionIntent))
+      submitAfterPreparingImages(() =>
+        submitComposerRef.current(dispatchMode, submissionIntent, { deferred: true }),
+      )
     ) {
       event?.preventDefault();
       return false;
@@ -2481,7 +2493,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       event,
       onSend: (sendEvent) => {
         providerInputRejectedRef.current = false;
-        onSend(
+        const send =
+          options?.afterDictation || options?.deferred ? onSend : (onExplicitSend ?? onSend);
+        send(
           sendEvent,
           dispatchMode ??
             resolveComposerDispatchMode({

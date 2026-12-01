@@ -9,7 +9,7 @@ export function useFocusComposerOnThreadOpen(
   root: HTMLElement | null,
   enabled: boolean,
   terminalOpen: boolean,
-  focusComposer: () => void,
+  focusComposer: (explicit?: boolean) => void,
 ) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores DOM focus on thread entry and after the drawer opens or closes
   useEffect(() => {
@@ -17,11 +17,11 @@ export function useFocusComposerOnThreadOpen(
     let frame: number | undefined;
     const leave = restoreFocusOnThreadEnter(threadRef, {
       root,
-      focusComposer: () => {
+      focusComposer: (explicit) => {
         frame = window.requestAnimationFrame(() => {
           // Double-clicking a sidebar row opens its thread and its rename field in one gesture.
           if (document.activeElement?.matches("[data-sidebar-row] input")) return;
-          focusComposer();
+          focusComposer(explicit);
         });
       },
     });

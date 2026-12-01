@@ -1,3 +1,4 @@
+import type { ProjectLeadAction } from "./sidebar/projectLeadActions";
 import type { ContextMenuItem } from "@t3tools/contracts";
 import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
 import { msg } from "gt-react";
@@ -5,6 +6,7 @@ import { msg } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
 
 export type ThreadActionMenuId =
+  | ProjectLeadAction
   | "find"
   | "new-thread-on-branch"
   | "filter-by-project"
@@ -130,6 +132,7 @@ export interface ThreadActionMenuState {
   readonly canContinueElsewhere?: boolean;
   /** A No project thread with its own folder, on a server that can promote it. */
   readonly canTurnIntoProject?: boolean;
+  readonly projectLeadActions?: readonly ContextMenuItem<ProjectLeadAction>[];
 }
 
 /** Local navigation, read markers, and copying remain available to read-only clients. */
@@ -336,6 +339,7 @@ export function buildThreadActionMenuItems(
       ],
     },
     { id: "project-settings", label: resolve(msg("Project settings")), icon: "settings" },
+    ...(state.projectLeadActions ?? []),
     {
       id: "archive",
       label: resolve(msg("Archive thread")),

@@ -1581,7 +1581,7 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
   }),
 );
 
-it.effect("reading a project shows the default model and actions saved in Settings", () =>
+it.effect("updating and reading a project preserves the lead alongside Settings defaults", () =>
   Effect.gen(function* () {
     const overrideModel = {
       instanceId: ProviderInstanceId.make("claudeAgent"),
@@ -1596,27 +1596,29 @@ it.effect("reading a project shows the default model and actions saved in Settin
       overrideScripts,
       launched: [],
     });
+    const leadThreadId = ThreadId.make("project-lead");
+    const project: ProjectRecord = {
+      id: harness.projectId,
+      title: "Client target",
+      workspaceRoot: "/projects/client-target",
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      deletedAt: null,
+    };
+    let current = project;
     const dependencies = Layer.merge(
       harness.dependencies,
       Layer.mock(Project.ProjectService)({
-        getById: (projectId) =>
-          Effect.succeedSome({
-            id: projectId,
-            title: "Client target",
-            workspaceRoot: "/projects/client-target",
-            defaultModelSelection: null,
-            scripts: [
-              {
-                id: "stale",
-                name: "Stale",
-                command: "true",
-                icon: "play",
-                runOnWorktreeCreate: false,
-              },
-            ],
-            createdAt: "2026-01-01T00:00:00.000Z",
-            updatedAt: "2026-01-01T00:00:00.000Z",
-            deletedAt: null,
+        getById: () => Effect.sync(() => Option.some(current)),
+        update: (input) =>
+          Effect.sync(() => {
+            current =
+              input.leadThreadId === undefined
+                ? current
+                : { ...current, leadThreadId: input.leadThreadId };
+            return current;
           }),
       }),
     );
@@ -1626,11 +1628,17 @@ it.effect("reading a project shows the default model and actions saved in Settin
       ),
     );
 
+    const updated = yield* toolkit
+      .handle("t3_project_update", { projectId: harness.projectId, leadThreadId })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(updated.at(-1)?.result).toMatchObject({ leadThreadId });
+
     const read = yield* toolkit
       .handle("t3_project_read", { projectId: harness.projectId })
       .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
 
     expect(read.at(-1)?.result).toMatchObject({
+      leadThreadId,
       defaultModelSelection: overrideModel,
       scripts: overrideScripts,
     });

@@ -1,6 +1,15 @@
+import {
+  resolveSidebarRowLayout,
+  WEB_DEFAULT_CARD_STORED_LAYOUT,
+} from "@t3tools/client-runtime/thread-row-layout";
 import type { SidebarRowToken } from "@t3tools/client-runtime/thread-row-layout";
 
 export * from "@t3tools/client-runtime/thread-row-layout";
+
+export const DEFAULT_THREAD_CARD_LAYOUT = resolveSidebarRowLayout(
+  {},
+  WEB_DEFAULT_CARD_STORED_LAYOUT,
+);
 
 const SHARED_TEXT_CLASS_NAME = "min-w-0 max-w-max basis-0 grow-[100]";
 

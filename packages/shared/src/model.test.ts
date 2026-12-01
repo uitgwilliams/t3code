@@ -126,6 +126,15 @@ describe("descriptor helpers", () => {
 });
 
 describe("applyClaudePromptEffortPrefix", () => {
+  it.each([
+    ["!direct hello", "!direct Ultrathink:\nhello"],
+    ["!direct Ultrathink:\nhello", "!direct Ultrathink:\nhello"],
+    ["!directive hello", "Ultrathink:\n!directive hello"],
+    ["!direct", "!direct Ultrathink:"],
+  ])("preserves a leading direct token in %s", (text, expected) => {
+    expect(applyClaudePromptEffortPrefix(text, "ultrathink")).toBe(expected);
+  });
+
   it("keeps slash commands intact when ultrathink is selected", () => {
     expect(applyClaudePromptEffortPrefix("/compact", "ultrathink")).toBe("/compact");
     expect(applyClaudePromptEffortPrefix(" /compact keep recent errors ", "ultrathink")).toBe(

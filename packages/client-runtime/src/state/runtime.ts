@@ -1104,11 +1104,21 @@ export function createEnvironmentRpcSubscriptionAtomFamily<
   });
 }
 
+type EnvironmentRpcCommandExecutor<TTag extends EnvironmentUnaryRpcTag, Input, R> = (
+  input: Input,
+  registry: AtomRegistry.AtomRegistry,
+  environmentId: EnvironmentIdType,
+) => Effect.Effect<
+  EnvironmentRpcSuccess<TTag>,
+  EnvironmentRpcFailure<TTag> | EnvironmentRpcUnavailableError,
+  EnvironmentSupervisor.EnvironmentSupervisor | EnvironmentRegistry.EnvironmentRegistry | R
+>;
+
 export function createEnvironmentRpcCommand<
   R,
   ER,
   TTag extends EnvironmentUnaryRpcTag,
-  Input extends EnvironmentRpcInput<TTag> = EnvironmentRpcInput<TTag>,
+  Input = EnvironmentRpcInput<TTag>,
   Started = undefined,
 >(
   runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, ER>,
@@ -1123,15 +1133,7 @@ export function createEnvironmentRpcCommand<
       },
       registry: AtomRegistry.AtomRegistry,
     ) => Started;
-    readonly execute?: (
-      input: Input,
-      registry: AtomRegistry.AtomRegistry,
-      environmentId: EnvironmentIdType,
-    ) => Effect.Effect<
-      EnvironmentRpcSuccess<TTag>,
-      EnvironmentRpcFailure<TTag> | EnvironmentRpcUnavailableError,
-      EnvironmentSupervisor.EnvironmentSupervisor | EnvironmentRegistry.EnvironmentRegistry
-    >;
+    readonly execute?: EnvironmentRpcCommandExecutor<TTag, Input, NoInfer<R>>;
     readonly scheduler?: AtomCommandScheduler;
     readonly concurrency?: AtomCommandConcurrency<{
       readonly environmentId: EnvironmentIdType;
@@ -1154,7 +1156,9 @@ export function createEnvironmentRpcCommand<
       registry: AtomRegistry.AtomRegistry,
       exit: Exit.Exit<EnvironmentRpcSuccess<TTag>, unknown>,
     ) => Effect.Effect<void, never, R>;
-  },
+  } & ([Input] extends [EnvironmentRpcInput<TTag>]
+    ? object
+    : { readonly execute: EnvironmentRpcCommandExecutor<TTag, Input, NoInfer<R>> }),
 ) {
   const permissions = createCommandPermissions(runtime, options.tag);
   const command = createEnvironmentCommand(runtime, {
@@ -1173,7 +1177,8 @@ export function createEnvironmentRpcCommand<
         Effect.andThen(() => {
           started = options.onStart?.(target, registry);
           return (
-            options.execute?.(input, registry, environmentId) ?? requestGuarded(options.tag, input)
+            options.execute?.(input, registry, environmentId) ??
+            requestGuarded(options.tag, input as EnvironmentRpcInput<TTag>)
           );
         }),
         Effect.provideService(RpcPermissionGuard, {

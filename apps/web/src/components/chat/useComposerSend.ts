@@ -1,3 +1,4 @@
+import { directMessageForSubmission, useProjectLeadUnlocks } from "../../projectLeadStore";
 import * as Equal from "effect/Equal";
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -214,6 +215,7 @@ type UsageLimitsPanel = ReturnType<typeof useUsageLimitsPanel>;
 type TimelineFollow = ReturnType<typeof useTimelineFollow>;
 
 interface ComposerSendInput {
+  readonly directToWorker?: boolean;
   readonly environmentId: EnvironmentId;
   readonly routeThreadKey: string;
   readonly currentRouteThreadKeyRef: { readonly current: string | null };
@@ -466,6 +468,7 @@ export function useComposerSend(input: ComposerSendInput) {
       image: ComposerImageAttachment | null;
     },
     detachedOverride?: DetachedSend,
+    directPermission?: symbol,
   ): Promise<void> => {
     e?.preventDefault();
     const retry = detachedOverride?.retry;
@@ -500,7 +503,7 @@ export function useComposerSend(input: ComposerSendInput) {
     const isCurrentRouteThread = () => currentRouteThreadKeyRef.current === routeThreadKey;
     // `/side` beats an open question and a plan follow-up, which would send the text to main.
     const sideChatCommand =
-      sendCtx && !directAnnotation && !queuedRunEdit.isEditing
+      sendCtx && directPermission === undefined && !directAnnotation && !queuedRunEdit.isEditing
         ? parseSideChatCommand(promptAtSend)
         : null;
     const answeringQuestion =
@@ -1718,7 +1721,14 @@ export function useComposerSend(input: ComposerSendInput) {
             role: "user",
             attachments: turnAttachmentsResult.value,
             ...withMessageContext({
-              text: outgoingMessageText,
+              text:
+                messageTextForSend.trim() !== "" && input.directToWorker && !detachedOverride
+                  ? directMessageForSubmission(
+                      outgoingMessageText,
+                      scopedThreadKey(scopeThreadRef(environmentId, threadIdForSend)),
+                      directPermission,
+                    )
+                  : outgoingMessageText,
               context: buildOutgoingMessageContext(
                 boundAttachmentIds(turnAttachmentsResult.value, composerAttachmentsSnapshot),
               ),
@@ -2076,5 +2086,20 @@ export function useComposerSend(input: ComposerSendInput) {
   // No load-balancing refresh: it bails once the draft is no longer displayed, which is the
   // only time a detached send runs, so the draft keeps the environment it was dictated for.
   const captureDetachedSend = useStableCallback(() => onSend);
-  return { onSend: onSendWithRouting, captureDetachedSend };
+  const onExplicitSend = (
+    event?: { preventDefault: () => void },
+    mode?: ComposerDispatchMode,
+    intent?: ComposerSubmissionIntent,
+  ) => {
+    const directPermission =
+      input.directToWorker &&
+      !activePendingUserInput &&
+      pendingApprovals.length === 0 &&
+      !queuedRunEdit.isEditing &&
+      promptRef.current.trim() !== ""
+        ? useProjectLeadUnlocks.getState().get(routeThreadKey)
+        : undefined;
+    return onSendWithRouting(event, mode, intent, undefined, undefined, directPermission);
+  };
+  return { onSend: onSendWithRouting, onExplicitSend, captureDetachedSend };
 }

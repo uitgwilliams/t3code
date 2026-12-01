@@ -1,4 +1,4 @@
-import { useMessages } from "gt-react";
+import { useGT } from "gt-react";
 
 import { orderItemsByPreferredIds, sortSidebarV2ProjectGroups } from "../components/Sidebar.logic";
 import {
@@ -11,7 +11,13 @@ import { useDelegatedUnderParent, useProjects, useQuietThreadShells } from "../s
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
 import { useClientSettings } from "./useSettings";
 
+function useScratchProjectLabel() {
+  const gt = useGT();
+  return gt("No project");
+}
+
 export function useSidebarProjectGroups() {
+  const scratchProjectLabel = useScratchProjectLabel();
   const projects = useProjects();
   // Activity order lags a running thread's streaming ticks until its next
   // real change; reading every tick re-rendered the whole sidebar with it.
@@ -22,7 +28,6 @@ export function useSidebarProjectGroups() {
   const groupingSettings = useClientSettings(selectProjectGroupingSettings);
   const environments = useEnvironmentIdentities();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const resolve = useMessages();
   const orderedProjects = orderItemsByPreferredIds({
     items: projects,
     preferredIds: projectOrder,
@@ -35,15 +40,13 @@ export function useSidebarProjectGroups() {
   const labels = new Map(
     environments.map((environment) => [environment.environmentId, environment.label] as const),
   );
-  const unsortedGroups = buildSidebarProjectSnapshots(
-    {
-      projects: sortOrder === "manual" ? orderedProjects : projects,
-      groupScratchProjects: true,
-      settings: groupingSettings,
-      primaryEnvironmentId,
-      resolveEnvironmentLabel: (environmentId) => labels.get(environmentId) ?? null,
-    },
-    resolve,
-  );
+  const unsortedGroups = buildSidebarProjectSnapshots({
+    projects: sortOrder === "manual" ? orderedProjects : projects,
+    groupScratchProjects: true,
+    scratchProjectLabel,
+    settings: groupingSettings,
+    primaryEnvironmentId,
+    resolveEnvironmentLabel: (environmentId) => labels.get(environmentId) ?? null,
+  });
   return sortSidebarV2ProjectGroups(unsortedGroups, threads, sortOrder, delegatedUnderParent);
 }

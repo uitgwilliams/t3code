@@ -123,6 +123,7 @@ const layerWithPolicy = (
             defaultThreadEnvMode: null,
             hasCustomTitle: false,
             autoPull: false,
+            leadThreadId: null,
             faviconPath: null,
             projectIcon: null,
             scripts: [],

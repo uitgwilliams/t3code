@@ -1,3 +1,7 @@
+import { resolveProjectLead } from "./sidebar/projectLead.logic";
+import { formatThreadLink } from "@t3tools/shared/threadLinks";
+import { LeadDirectNotice, LeadRunBanner } from "./chat/LeadRunBanner";
+import { setProjectLeadUnlocked, useProjectLeadUnlocks } from "../projectLeadStore";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -260,7 +264,7 @@ import { useWorktreeRepositoryChoices } from "../hooks/useWorktreeRepositoryChoi
 import { useRememberedWorktreeRepositories } from "../worktreeRepositoryChoiceStore";
 import { useOpenPanelPullRequestUrl } from "../hooks/useOpenPanelPullRequestUrl";
 import { isPreviewFocused } from "../lib/previewFocus";
-import { getTerminalFocusOwner } from "../lib/terminalFocus";
+import { getTerminalFocusOwner, requestComposerFocusOnNavigation } from "../lib/terminalFocus";
 import { draftModelSelectionApplies, threadHasStarted } from "../lib/chatThreadActions";
 import {
   deriveLogicalProjectKeyFromSettings,
@@ -305,6 +309,7 @@ import {
   resolveThreadDetailRef,
   useEnvironmentSupportsServerBrowser,
   useProject,
+  useThreadShell,
   useQuietThreadProjection,
   useThreadUpdatedAt,
   useThreadLastVisitedAt,
@@ -483,8 +488,6 @@ type ChatViewProps =
     };
 
 const DismissedFallbackWindowSchema = Schema.NullOr(Schema.String);
-
-const ignoreComposerFocus = () => {};
 
 export default function ChatView(props: ChatViewProps) {
   const gt = useGT();
@@ -1243,6 +1246,31 @@ export default function ChatView(props: ChatViewProps) {
       ? scopeProjectRef(activeThreadEnvironmentId, activeThreadProjectId)
       : null;
   const activeProject = useProject(activeProjectRef);
+  const projectLeadId = activeProject?.leadThreadId;
+  const projectLeadRef =
+    projectLeadId == null || !isServerThread || projectLeadId === threadId
+      ? null
+      : scopeThreadRef(environmentId, projectLeadId);
+  const projectLead = useThreadShell(projectLeadRef);
+  const workerLead =
+    activeProject && projectLead
+      ? (resolveProjectLead(activeProject, [projectLead]) ?? null)
+      : null;
+  const unlockedForLead = useProjectLeadUnlocks((keys) => keys.has(routeThreadKey));
+  const directToWorker = workerLead !== null && unlockedForLead;
+  function messageProjectLead() {
+    if (!projectLeadRef || !workerLead || !activeThread) return;
+    const store = useComposerDraftStore.getState();
+    const previous = store.getComposerDraft(projectLeadRef)?.prompt ?? "";
+    const reference = formatThreadLink(routeThreadRef, activeThread.title);
+    requestComposerFocusOnNavigation(projectLeadRef);
+    store.setPrompt(projectLeadRef, `${previous ? `${previous}\n\n` : ""}Re: ${reference}\n`);
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(projectLeadRef),
+    });
+  }
+
   const activeProjectSettings = resolveProjectSettings(
     settings,
     activeProject?.id ?? null,
@@ -2329,12 +2357,15 @@ export default function ChatView(props: ChatViewProps) {
     setTimelineAnchor,
   });
 
+  const focusOnThreadOpen = useStableCallback((explicit?: boolean) => {
+    if (explicit || !isCoarsePointer) focusComposerStable();
+  });
   useFocusComposerOnThreadOpen(
     activeThreadRef,
     workspaceLayoutElement,
     !embedded,
     terminalUiState.terminalOpen,
-    isCoarsePointer ? ignoreComposerFocus : focusComposerStable,
+    focusOnThreadOpen,
   );
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window focus listener that refocuses the composer after the window regains focus on a fine pointer
@@ -3176,7 +3207,13 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     setThreadError,
   });
-  const { onSend, captureDetachedSend } = useComposerSend({
+  const showLeadRunBanner =
+    workerLead !== null &&
+    !directToWorker &&
+    pendingApprovals.length === 0 &&
+    pendingUserInputs.length === 0;
+  const { onSend, onExplicitSend, captureDetachedSend } = useComposerSend({
+    directToWorker,
     environmentId,
     routeThreadKey,
     currentRouteThreadKeyRef,
@@ -3265,7 +3302,13 @@ export default function ChatView(props: ChatViewProps) {
     });
   };
   const onWorktreeSetupWorkLocallyStable = useStableCallback(onWorktreeSetupWorkLocally);
+  const messageProjectLeadStable = useStableCallback(messageProjectLead);
+  const unlockProjectLeadStable = useStableCallback(() => {
+    setProjectLeadUnlocked(routeThreadKey, true);
+    scheduleComposerFocusStable();
+  });
   const onComposerSendStable = useStableCallback(onSend);
+  const onExplicitComposerSendStable = useStableCallback(onExplicitSend);
   const sendPreviewAnnotation = (
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
@@ -3919,7 +3962,27 @@ export default function ChatView(props: ChatViewProps) {
                                 links={visiblePullRequests}
                               />
                             ) : null}
-                            {!composerMounted ? null : (
+                            {directToWorker &&
+                            pendingApprovals.length === 0 &&
+                            pendingUserInputs.length === 0 ? (
+                              <LeadDirectNotice
+                                onLock={() => setProjectLeadUnlocked(routeThreadKey, false)}
+                              />
+                            ) : null}
+                            {!composerMounted ? null : showLeadRunBanner &&
+                              workerLead &&
+                              projectLeadRef ? (
+                              <LeadRunBanner
+                                lead={projectLeadRef}
+                                title={workerLead.title}
+                                onMessageLead={messageProjectLeadStable}
+                                onUnlock={unlockProjectLeadStable}
+                                onInterrupt={onInterruptStable}
+                                canInterrupt={canInterruptRunningThread}
+                                canOperateThread={canOperateThread}
+                                runId={activeLatestRun?.runId ?? null}
+                              />
+                            ) : (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
@@ -4046,6 +4109,7 @@ export default function ChatView(props: ChatViewProps) {
                                 onPageScrollRelease={onComposerPageScrollReleaseStable}
                                 onCompactContext={onComposerCompactContextStable}
                                 onSend={onComposerSendStable}
+                                onExplicitSend={onExplicitComposerSendStable}
                                 onSteerNextQueuedMessage={steerNextQueuedMessageStable}
                                 captureDetachedSend={captureDetachedSend}
                                 onResume={onComposerResumeStable}

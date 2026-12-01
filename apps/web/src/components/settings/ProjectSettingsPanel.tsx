@@ -1,3 +1,8 @@
+import { useProjectLeadFamilies } from "../sidebar/useProjectLeadFamilies";
+import { resolveProjectLead } from "../sidebar/projectLead.logic";
+import { useAtomValue } from "@effect/atom-react";
+import { isListedThreadLineage } from "@t3tools/contracts";
+import { LeadMissingBadge } from "../sidebar/SidebarLeadGroup";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useComposerMenuState } from "../chat/useComposerMenuState";
 import { m as resolveMessage } from "../../i18n/messages";
@@ -285,6 +290,7 @@ function ProjectDetail({
     group.memberProjects.find(
       (member) => environmentById.get(member.environmentId)?.serverConfig != null,
     ) ?? group.memberProjects[0]!;
+  useProjectLeadFamilies(group.memberProjects);
   const threads = useThreadShells();
   const deleteProject = useOrchestrationCommand(projectEnvironment.delete, {
     reportFailure: false,
@@ -596,6 +602,14 @@ function ProjectDetail({
               />
             }
           />
+          {group.memberProjects.map((member) => (
+            <LeadThreadSetting
+              key={member.physicalProjectKey}
+              project={member}
+              threads={threads}
+              showCheckout={hasMultipleCheckouts}
+            />
+          ))}
           <SettingsRow
             title={gt("Project icon")}
             description={
@@ -760,5 +774,79 @@ function ProjectDetail({
         </Suspense>
       ) : null}
     </>
+  );
+}
+
+function LeadThreadSetting({
+  project,
+  threads,
+  showCheckout,
+}: {
+  project: SidebarProjectGroupMember;
+  threads: ReturnType<typeof useThreadShells>;
+  showCheckout: boolean;
+}) {
+  const gt = useGT();
+  const update = useOrchestrationCommand(projectEnvironment.update);
+  const canEdit = useAtomValue(projectEnvironment.update.permissionAtom(project.environmentId));
+  const candidates = threads.filter(
+    (thread) =>
+      thread.environmentId === project.environmentId &&
+      thread.projectId === project.id &&
+      thread.archivedAt === null &&
+      isListedThreadLineage(thread.lineage) &&
+      thread.delegatedFrom === null,
+  );
+  const lead = resolveProjectLead(project, threads);
+  const title = showCheckout
+    ? gt("Lead thread on {checkout}", {
+        checkout: project.environmentLabel ?? project.workspaceRoot,
+      })
+    : gt("Lead thread");
+  const none = gt("None", { $context: "no lead thread selected" });
+  const unavailable = gt("The configured lead thread could not be found.");
+  const selectedLabel = lead?.title ?? (project.leadThreadId == null ? none : unavailable);
+  return (
+    <SettingsRow
+      title={title}
+      description={gt(
+        "Other threads in this project show under the lead, and their composer points you to it.",
+      )}
+      control={
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {project.leadThreadId != null && !lead ? <LeadMissingBadge /> : null}
+          <Select
+            value={project.leadThreadId ?? ""}
+            disabled={!canEdit}
+            onValueChange={(value) => {
+              const thread = candidates.find((candidate) => candidate.id === value);
+              if (value !== "" && !thread) return;
+              void update({
+                environmentId: project.environmentId,
+                input: { projectId: project.id, leadThreadId: thread?.id ?? null },
+              });
+            }}
+          >
+            <SelectTrigger size="sm" aria-label={title}>
+              <SelectValue>{selectedLabel}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup>
+              <SelectItem value="">{none}</SelectItem>
+              {project.leadThreadId != null &&
+              !candidates.some((thread) => thread.id === project.leadThreadId) ? (
+                <SelectItem value={project.leadThreadId} disabled>
+                  {selectedLabel}
+                </SelectItem>
+              ) : null}
+              {candidates.map((thread) => (
+                <SelectItem key={thread.id} value={thread.id}>
+                  {thread.title}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        </div>
+      }
+    />
   );
 }

@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Queue from "effect/Queue";
@@ -7,6 +8,9 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
+  EventId,
+  EnvironmentId,
+  ThreadId,
   type Project,
   ProjectId,
   type ProjectTrackedFolder,
@@ -1283,4 +1287,104 @@ it.effect("rejects an update that waited on the lock while its project was delet
       "Update race",
     );
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect("validates, persists and clears the project's lead thread", () =>
+  Effect.gen(function* () {
+    const service = yield* ProjectService.ProjectService;
+    const projection = yield* ProjectionStore.ProjectionStoreV2;
+    const projectId = ProjectId.make("project:lead");
+    const otherProject = ProjectId.make("project:other");
+    const leadId = ThreadId.make("thread:lead");
+    const foreignId = ThreadId.make("thread:foreign");
+    const archivedId = ThreadId.make("thread:archived-lead");
+    const delegatedId = ThreadId.make("thread:delegated-lead");
+    const childId = ThreadId.make("thread:child-lead");
+    const now = DateTime.makeUnsafe("2026-11-30T18:00:00.000Z");
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    for (const id of [projectId, otherProject]) {
+      yield* service.create({
+        projectId: id,
+        commandId: CommandId.make(`create:${id}`),
+        title: id,
+        workspaceRoot: `/work/${id}`,
+      });
+    }
+    for (const [id, owner] of [
+      [leadId, projectId],
+      [foreignId, otherProject],
+      [archivedId, projectId],
+      [delegatedId, projectId],
+      [childId, projectId],
+    ] as const) {
+      yield* projection.apply({
+        id: EventId.make(`create:${id}`),
+        type: "thread.created",
+        threadId: id,
+        occurredAt: now,
+        payload: {
+          id,
+          projectId: owner,
+          title: id,
+          providerInstanceId,
+          modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage:
+            id === childId
+              ? { rootThreadId: leadId, parentThreadId: leadId, relationshipToParent: "subagent" }
+              : { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+          ...(id === delegatedId
+            ? {
+                delegatedFrom: {
+                  environmentId: EnvironmentId.make("environment:parent"),
+                  threadId: leadId,
+                  title: "Lead",
+                },
+              }
+            : {}),
+          forkedFrom: null,
+          createdBy: "user",
+          creationSource: "web",
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: id === archivedId ? now : null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+    }
+    const updateLead = (command: string, leadThreadId: ThreadId | null) =>
+      service.update({ commandId: CommandId.make(command), projectId, leadThreadId });
+    assert.equal((yield* updateLead("set-lead", leadId)).leadThreadId, leadId);
+    const reloadedStore = yield* ProjectStore.make;
+    assert.equal(Option.getOrThrow(yield* reloadedStore.getShell(projectId)).leadThreadId, leadId);
+    assert.equal(
+      (yield* updateLead("foreign-lead", foreignId).pipe(Effect.flip))._tag,
+      "ProjectInvalidError",
+    );
+    assert.equal(
+      (yield* updateLead("missing-lead", ThreadId.make("missing")).pipe(Effect.flip))._tag,
+      "ProjectInvalidError",
+    );
+    assert.equal(
+      (yield* updateLead("set-archived-lead", archivedId).pipe(Effect.flip))._tag,
+      "ProjectInvalidError",
+    );
+    for (const id of [delegatedId, childId]) {
+      assert.equal(
+        (yield* updateLead(`reject:${id}`, id).pipe(Effect.flip))._tag,
+        "ProjectInvalidError",
+      );
+    }
+    assert.isNull((yield* updateLead("clear-lead", null)).leadThreadId);
+    assert.isNull(Option.getOrThrow(yield* reloadedStore.get(projectId)).leadThreadId);
+  }).pipe(
+    Effect.provide(Layer.provideMerge(ProjectService.layer, layerProjectServiceDependencies)),
+  ),
 );
