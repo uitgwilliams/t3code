@@ -297,37 +297,45 @@ it("presents completion notifications and sound as soon as the shell completes",
   expect(state.sound).toHaveBeenCalledWith("completion", expect.any(Function));
 });
 
-it.each([
-  { name: "worker completion", leadThreadId: "lead", turnState: "completed", titles: [] },
-  { name: "worker failure", leadThreadId: "lead", turnState: "error", titles: [] },
-  {
-    name: "worker usage-limit failure",
-    leadThreadId: "lead",
-    turnState: "error",
-    lastErrorClass: "usage_limit" as const,
-    titles: [],
-  },
-  {
-    name: "lead completion",
-    leadThreadId: "thread",
-    turnState: "completed",
-    titles: ["Thread completed"],
-  },
-  { name: "lead failure", leadThreadId: "thread", turnState: "error", titles: ["Thread failed"] },
-  {
-    name: "worker input",
-    leadThreadId: "lead",
-    hasPendingUserInput: true,
-    titles: ["Input needed"],
-  },
-  {
-    name: "worker approval",
-    leadThreadId: "lead",
-    hasPendingApprovals: true,
-    titles: ["Approval needed"],
-  },
-])(
-  "presents the expected OS notifications for $name",
+it.each(
+  [
+    {
+      name: "completion without a lead",
+      leadThreadId: null,
+      turnState: "completed",
+      titles: ["Thread completed"],
+    },
+    { name: "worker completion", leadThreadId: "lead", turnState: "completed", titles: [] },
+    { name: "worker failure", leadThreadId: "lead", turnState: "error", titles: [] },
+    {
+      name: "worker usage-limit failure",
+      leadThreadId: "lead",
+      turnState: "error",
+      lastErrorClass: "usage_limit" as const,
+      titles: [],
+    },
+    {
+      name: "lead completion",
+      leadThreadId: "thread",
+      turnState: "completed",
+      titles: ["Thread completed"],
+    },
+    { name: "lead failure", leadThreadId: "thread", turnState: "error", titles: ["Thread failed"] },
+    {
+      name: "worker input",
+      leadThreadId: "lead",
+      hasPendingUserInput: true,
+      titles: ["Input needed"],
+    },
+    {
+      name: "worker approval",
+      leadThreadId: "lead",
+      hasPendingApprovals: true,
+      titles: ["Approval needed"],
+    },
+  ].flatMap((scenario) => [false, true].map((inApp) => ({ ...scenario, inApp }))),
+)(
+  "presents the expected alerts for $name (in-app: $inApp)",
   async ({
     leadThreadId,
     turnState,
@@ -335,8 +343,12 @@ it.each([
     hasPendingUserInput,
     hasPendingApprovals,
     titles,
+    inApp,
   }) => {
     await using app = setup();
+    state.mode = "notifications-and-sound";
+    state.inApp = inApp;
+    focused = inApp;
     app.start();
     const update = shell({
       hasPendingUserInput: hasPendingUserInput ?? false,
@@ -359,7 +371,11 @@ it.each([
         projects: [{ id: "project", leadThreadId }],
       })),
     });
-    expect(TestNotification.sent.map(({ title }) => title)).toEqual(titles);
+    expect(TestNotification.sent.map(({ title }) => title)).toEqual(inApp ? [] : titles);
+    expect(state.toast.mock.calls.map(([toast]) => toast.title)).toEqual(inApp ? titles : []);
+    expect(state.sound.mock.calls.map(([kind]) => kind)).toEqual(
+      titles.length === 0 ? [] : [turnState === "completed" ? "completion" : "input"],
+    );
   },
 );
 
