@@ -2,9 +2,10 @@ import { createMemoryHistory } from "@tanstack/react-router";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
-import { expect, it, vi } from "vite-plus/test";
+import { expect, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
+import { testWithCleanComposerDrafts as it } from "../../test/cleanComposerDrafts";
 import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.

@@ -332,11 +332,10 @@ jobs:
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          # Run each suite in its own process so memory releases between unit and browser shards,
-          # keeping shard 1 at 1 browser worker for sidebar state isolation.
+          # Run each suite in its own process to release the module graph between shards.
           output="$GITHUB_WORKSPACE/.github/scripts/runner-safe-output.py"
           vp test run --passWithNoTests --project unit 2>&1 | python3 -u "$output"
-          vp test run --passWithNoTests --project browser --maxWorkers 1 --shard 1/2 2>&1 | python3 -u "$output"
+          vp test run --passWithNoTests --project browser --maxWorkers 2 --shard 1/2 2>&1 | python3 -u "$output"
           vp test run --passWithNoTests --project browser --maxWorkers 3 --shard 2/2 2>&1 | python3 -u "$output"
 
   # Runs in its own VM gated on `ci` detecting a server-affecting change, instead of
