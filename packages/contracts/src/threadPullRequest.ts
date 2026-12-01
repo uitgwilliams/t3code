@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import {
   GitRefName,
   IsoDateTime,
+  NodeId,
   NonNegativeInt,
   PositiveInt,
   ProjectId,
@@ -124,6 +125,10 @@ export const ThreadPullRequestWatch = Schema.Struct({
   checksPending: Schema.optional(Schema.Boolean),
   /** How long the watch holds its thread. Absent means until every check finished. */
   until: Schema.optional(Schema.Literal("merged")),
+  /** The delegated task on a child thread that started or refreshed this watch. */
+  delegatedTaskId: Schema.optional(NodeId),
+  /** Set on an ended watch when Stop cleared a watch that was still holding its task. */
+  stopped: Schema.optional(Schema.Literal(true)),
 });
 export type ThreadPullRequestWatch = typeof ThreadPullRequestWatch.Type;
 

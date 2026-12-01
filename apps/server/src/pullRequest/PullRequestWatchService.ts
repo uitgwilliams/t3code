@@ -1,5 +1,7 @@
 import {
   CommandId,
+  isProviderNativeSubagentThread,
+  type RunId,
   ThreadId,
   type OrchestrationV2ThreadShell,
   type PullRequestChecksState,
@@ -40,7 +42,7 @@ export class PullRequestWatchFromSubagentError extends Schema.TaggedError<PullRe
   {},
 ) {
   override get message(): string {
-    return "This thread is a subagent, so it cannot watch pull requests. Its parent thread owns the pull request: finish your task and report back instead.";
+    return "This thread is a provider-native subagent, so it cannot watch pull requests.";
   }
 }
 
@@ -105,6 +107,22 @@ const make = Effect.gen(function* () {
   }) {
     const { watching } = input;
     const thread = yield* requireThread(input.threadId);
+    if (watching && isProviderNativeSubagentThread(thread)) {
+      return yield* new PullRequestWatchFromSubagentError();
+    }
+    let expectedRunId: RunId | null | undefined;
+    if (
+      watching &&
+      thread.lineage.relationshipToParent === "subagent" &&
+      thread.forkedFrom?.type === "node"
+    ) {
+      const {
+        runs: [latest],
+      } = yield* engine
+        .getThreadRecords(thread.id, ["runs"], { runStatuses: [], includeLatestExecutedRun: true })
+        .pipe(Effect.mapError((cause) => new PullRequestWatchFailedError({ cause })));
+      expectedRunId = latest?.id ?? null;
+    }
     const project = yield* pullRequests
       .addressedProject(thread.projectId)
       .pipe(Effect.mapError((cause) => new PullRequestWatchFailedError({ cause })));
@@ -113,9 +131,6 @@ const make = Effect.gen(function* () {
       threadPullRequestsOf(shell).find(
         (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, target),
       );
-    if (watching && thread.lineage.relationshipToParent === "subagent") {
-      return yield* new PullRequestWatchFromSubagentError();
-    }
     const before = watchedLink(thread);
     const wasWatching = before?.watch !== undefined;
     // A watch on an ended PR could only report that it ended, so report it now instead.
@@ -164,6 +179,7 @@ const make = Effect.gen(function* () {
         number: target.number,
         watching,
         ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
+        ...(expectedRunId !== undefined && { expectedRunId }),
         ...(watching && input.until !== undefined && { until: input.until }),
         ...(watching && checksPendingAtStart !== undefined
           ? { checksPending: checksPendingAtStart }

@@ -1,4 +1,5 @@
 import type {
+  NodeId,
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ProviderThread,
   OrchestrationV2Run,
@@ -124,6 +125,24 @@ const PULL_REQUEST_WATCH_TASK_ID = "pull-request-watch:";
 
 export const isPullRequestWatchTask = (task: Pick<PendingBackgroundWorkTask, "taskId">) =>
   task.taskId.startsWith(PULL_REQUEST_WATCH_TASK_ID);
+
+export function pullRequestWatchHoldsCompletion(
+  pullRequests: ReadonlyArray<PendingBackgroundWorkPullRequest> | undefined,
+): boolean {
+  return backgroundWorkHoldsCompletion(pullRequestWatchTasks(pullRequests));
+}
+
+export function pullRequestWatchStoppedForTask(
+  pullRequests: ReadonlyArray<Pick<ThreadPullRequestLink, "watch" | "endedWatch">> | undefined,
+  taskId: NodeId,
+): boolean {
+  return (pullRequests ?? []).some(
+    (link) =>
+      link.watch === undefined &&
+      link.endedWatch?.stopped === true &&
+      link.endedWatch.delegatedTaskId === taskId,
+  );
+}
 
 /**
  * A monitor wakes the agent once per line, so a progress wake run's completion waits for the

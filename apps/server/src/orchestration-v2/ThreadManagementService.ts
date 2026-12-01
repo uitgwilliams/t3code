@@ -1203,10 +1203,17 @@ const make = Effect.gen(function* () {
             "run.updated",
             "thread.deleted",
             ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
-            // What delegated work reads besides runs: tasks and their
-            // deliveries, and a provider thread's background tasks.
+            // Delegated work also reads task deliveries and provider background work.
             ...(untilDelegatedWorkSettled
               ? (["subagent.updated", "provider-thread.updated"] as const)
+              : []),
+            ...(untilDelegatedWorkSettled && target.thread.delegatedFrom == null
+              ? ([
+                  "thread.pull-request-synced",
+                  "thread.pull-request-link-updated",
+                  "thread.settled",
+                  "thread.archived",
+                ] as const)
               : []),
           ] as const
         ).map((eventType) =>

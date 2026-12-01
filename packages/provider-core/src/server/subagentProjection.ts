@@ -18,7 +18,10 @@ import type {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  pullRequestWatchHoldsCompletion,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -244,12 +247,15 @@ type MonitorNotice = Pick<OrchestrationV2ConversationMessage, "runId" | "notific
 export function monitorUpdateRunIds(
   messages: ReadonlyArray<MonitorNotice>,
   runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "status">>,
+  options?: { readonly includePullRequestUpdates: boolean },
 ) {
   const updateRunIds = new Set(
     messages
       .filter(
         (message) =>
           message.notification?.source.kind === "monitor" &&
+          (options?.includePullRequestUpdates === true ||
+            message.notification.source.pullRequest === undefined) &&
           message.notification.outcome === "updated",
       )
       .map((message) => message.runId),
@@ -414,6 +420,11 @@ export function subagentHoldsCompletion(
  */
 export function delegatedTaskProgress(
   projection: {
+    readonly thread?:
+      | (Pick<OrchestrationV2AppThread, "pullRequests" | "delegatedFrom"> & {
+          readonly forkedFrom?: OrchestrationV2AppThread["forkedFrom"] | undefined;
+        })
+      | undefined;
     readonly runs: OrchestrationV2ThreadProjection["runs"];
     readonly messages: ReadonlyArray<
       Pick<OrchestrationV2ConversationMessage, "runId" | "notification" | "createdBy">
@@ -425,15 +436,17 @@ export function delegatedTaskProgress(
       Pick<OrchestrationV2ThreadProjection["providerThreads"][number], "pendingBackgroundTasks">
     >;
   },
-  options?: { readonly unsettled?: boolean },
+  options?: { readonly unsettled?: boolean; readonly taskId?: NodeId | undefined },
 ) {
   const terminal = (status: string) =>
     ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(status);
+  const linkedDelegate = projection.thread?.delegatedFrom != null;
   const monitorRuns = monitorUpdateRunIds(
     projection.messages,
     options?.unsettled === true
       ? projection.runs.filter((run) => run.status === "queued")
       : projection.runs,
+    { includePullRequestUpdates: linkedDelegate },
   );
   const workRuns = projection.runs.filter(
     (run) => !monitorRuns.has(run.id) && run.status !== "rolled_back",
@@ -449,14 +462,28 @@ export function delegatedTaskProgress(
     ),
   );
   const awaitsUserRun = workRuns.some((run) => held(run) && userRunIds.has(run.id));
+  const resultRun = workRuns
+    .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
+    .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
+  const scopedTaskId =
+    options?.taskId ??
+    resultRun?.delegatedTaskId ??
+    (projection.thread?.forkedFrom?.type === "node"
+      ? projection.thread.forkedFrom.nodeId
+      : undefined);
+  const scopedPullRequests = (projection.thread?.pullRequests ?? []).filter(
+    (link) =>
+      link.watch !== undefined &&
+      (scopedTaskId !== undefined
+        ? link.watch.delegatedTaskId === scopedTaskId
+        : link.watch.delegatedTaskId === undefined),
+  );
   const children =
     projection.subagents.some(subagentHoldsCompletion) ||
     projection.providerThreads.some((thread) =>
       backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
-    );
-  const resultRun = workRuns
-    .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
-    .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
+    ) ||
+    (!linkedDelegate && pullRequestWatchHoldsCompletion(scopedPullRequests));
   return {
     state:
       active || awaitsUserRun || resultRun === undefined

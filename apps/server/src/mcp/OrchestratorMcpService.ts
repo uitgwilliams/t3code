@@ -68,13 +68,17 @@ import {
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  pullRequestWatchStoppedForTask,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
 import {
   normalizeThreadPullRequestKey,
+  threadPullRequestKeyOf,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
 import * as Clock from "effect/Clock";
@@ -157,6 +161,10 @@ const TASK_WAKE_EVENTS = [
   { thread: "child", eventType: "subagent.updated" },
   { thread: "child", eventType: "provider-thread.updated" },
   { thread: "child", eventType: "runtime-request.updated" },
+  { thread: "child", eventType: "thread.pull-request-synced" },
+  { thread: "child", eventType: "thread.pull-request-link-updated" },
+  { thread: "child", eventType: "thread.settled" },
+  { thread: "child", eventType: "thread.archived" },
 ] as const;
 const SECRET_REQUEST_POLL_INTERVAL_MS = 500;
 const MAX_LISTED_TASKS = 10;
@@ -1974,6 +1982,7 @@ const make = Effect.gen(function* () {
     const childRun = delegatedTaskRun(childControls, task);
     const progress = delegatedTaskProgress(childControls, {
       unsettled: task.result === null && task.cancelledRunId === undefined,
+      taskId: task.id,
     });
     const followupRuns =
       childRun?.delegatedTaskId === task.id ? delegatedTaskRuns(childControls, task.id) : undefined;
@@ -2042,8 +2051,10 @@ const make = Effect.gen(function* () {
               : childRun,
           )
         : workState === "result_available"
-          ? // A cancelled task's finished turn settles it as interrupted.
-            task.cancelledRunId !== undefined && runStatus === "completed"
+          ? // A cancelled or watch-stopped task's finished turn settles it as interrupted.
+            (task.cancelledRunId !== undefined ||
+              pullRequestWatchStoppedForTask(childControls.thread.pullRequests, task.id)) &&
+            runStatus === "completed"
             ? "interrupted"
             : runStatus
           : runStatus === "queued" || runStatus === "starting"
@@ -3298,16 +3309,53 @@ const make = Effect.gen(function* () {
             .filter((message) => message.senderThreadId === scope.thread.threadId)
             .map((message) => message.id),
         );
+        const watchStampKey = (stamp: {
+          readonly host: string;
+          readonly repository: string;
+          readonly number: number;
+          readonly watchStartedAt: string;
+        }) => `${threadPullRequestKeyOf(stamp)}\u0000${stamp.watchStartedAt}`;
+        const cancelledWatchKeys = new Set(
+          (stopped.thread.pullRequests ?? []).flatMap((link) => {
+            const watch =
+              link.watch?.delegatedTaskId === input.taskId
+                ? link.watch
+                : link.endedWatch?.delegatedTaskId === input.taskId
+                  ? link.endedWatch
+                  : undefined;
+            return watch === undefined
+              ? []
+              : [
+                  watchStampKey({
+                    host: link.host,
+                    repository: link.repository,
+                    number: link.number,
+                    watchStartedAt: watch.startedAt,
+                  }),
+                ];
+          }),
+        );
+        const prWatchWakeMessageIds = new Set(
+          stopped.messages
+            .filter((message) => {
+              const source = message.notification?.source;
+              if (source?.kind !== "monitor" || source.pullRequest === undefined) return false;
+              const stamps = [source.pullRequest, ...(source.otherPullRequests ?? [])];
+              return stamps.every((stamp) => cancelledWatchKeys.has(watchStampKey(stamp)));
+            })
+            .map((message) => message.id),
+        );
         for (const run of stopped.runs) {
           if (
             run.status !== "queued" ||
             (run.delegatedTaskId !== input.taskId &&
               run.id !== current.childRunId &&
-              !parentMessageIds.has(run.userMessageId))
+              !parentMessageIds.has(run.userMessageId) &&
+              !(run.delegatedTaskId === undefined && prWatchWakeMessageIds.has(run.userMessageId)))
           )
             continue;
           // Stop preserves the queue for Resume. Cancelling a task must also
-          // remove its queued turns, including the parent's follow-ups and held ones.
+          // remove its queued turns, including parent follow-ups, PR watch wakes, and held ones.
           yield* threadManagement
             .dispatch({
               type: "queued-run.cancel",
