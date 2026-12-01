@@ -404,7 +404,45 @@ const delegatedWatchFixture = Effect.fnUntraced(function* (fixtureId: string) {
       });
       const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
       const childThreadId = task.childThreadId!;
-      return { parentThreadId, childThreadId, taskId: task.id };
+      const cancel = (owner: NodeId) =>
+        Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* service.cancelTask(
+            {
+              environmentId: EnvironmentId.make("delegated-watch"),
+              requestNamespace: `delegated-watch-${fixtureId}`,
+              thread: {
+                threadId: parentThreadId,
+                providerSessionId: "delegated-watch-parent",
+                providerInstanceId: modelSelection.instanceId,
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"]),
+              issuedAt: 1,
+            },
+            { taskId: owner, clientRequestId: "cancel" },
+          );
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  NodeCrypto.layer,
+                  ServerSettings.layerTest(),
+                  layerProjectServiceTest,
+                  Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+                  Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+                  Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                  Layer.mock(SecretRequests.SecretRequests)({}),
+                  Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                ),
+              ),
+            ),
+          ),
+        );
+      return { parentThreadId, childThreadId, taskId: task.id, cancel };
     });
 
   const completeChildRun = (
@@ -9245,6 +9283,57 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect("holds a human queued message when cancelling the original delegated task", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { spawnChild } = yield* delegatedWatchFixture("human-queued");
+      const { parentThreadId, childThreadId, taskId, cancel } = yield* spawnChild("original");
+      const child = orchestrator.getThreadProjection(childThreadId);
+      const initial = (yield* child).runs[0]!;
+      assert.equal(initial.status, "starting");
+
+      const messageId = MessageId.make("delegated-watch-human-queued");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("delegated-watch-human-queued"),
+        threadId: childThreadId,
+        messageId,
+        text: "Human follow-up",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const queued = (yield* child).runs.find((run) => run.userMessageId === messageId);
+      assert.isDefined(queued);
+      assert.equal(queued.status, "queued");
+      assert.isUndefined(queued.delegatedTaskId);
+      assert.notEqual(queued.queueHeld, true);
+
+      yield* cancel(taskId);
+
+      const after = yield* child;
+      const preserved = after.runs.find((run) => run.id === queued.id);
+      assert.equal(preserved?.status, "queued");
+      assert.isTrue(preserved?.queueHeld);
+      assert.equal(
+        after.messages.find((message) => message.id === messageId)?.text,
+        "Human follow-up",
+      );
+      assert.equal(after.runs.find((run) => run.id === initial.id)?.status, "interrupted");
+      const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+      assert.equal(parent.subagents.find((task) => task.id === taskId)?.status, "interrupted");
+
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("delegated-watch-human-resume"),
+        threadId: childThreadId,
+      });
+      assert.equal((yield* child).runs.find((run) => run.id === queued.id)?.status, "starting");
+    }),
+  );
+
   const delegatedWatchScenarios = [
     "cancel with a live sibling",
     "cancel with a queued sibling",
@@ -9258,7 +9347,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const { projectId, spawnChild, completeChildRun } = yield* delegatedWatchFixture(scenario);
-        const { parentThreadId, childThreadId, taskId } = yield* spawnChild("followups");
+        const { parentThreadId, childThreadId, taskId, cancel } = yield* spawnChild("followups");
         const child = orchestrator.getThreadProjection(childThreadId);
         const initial = (yield* child).runs[0]!;
         yield* completeChildRun(childThreadId, initial, "Initial task done.", scenario);
@@ -9310,45 +9399,6 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* watchPr(81, "a");
         const watchA = (yield* linkOf(81))!.watch!;
         assert.equal(watchA.delegatedTaskId, a.owner);
-        const cancel = (owner: NodeId) =>
-          Effect.gen(function* () {
-            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-            return yield* service.cancelTask(
-              {
-                environmentId: EnvironmentId.make("delegated-watch"),
-                requestNamespace: `delegated-watch-${scenario}`,
-                thread: {
-                  threadId: parentThreadId,
-                  providerSessionId: "delegated-watch-parent",
-                  providerInstanceId: modelSelection.instanceId,
-                },
-                client: undefined,
-                capabilities: new Set(["orchestration"]),
-                issuedAt: 1,
-              },
-              { taskId: owner, clientRequestId: "cancel" },
-            );
-          }).pipe(
-            Effect.provide(
-              OrchestratorMcpService.layer.pipe(
-                Layer.provide(
-                  Layer.mergeAll(
-                    NodeCrypto.layer,
-                    ServerSettings.layerTest(),
-                    layerProjectServiceTest,
-                    Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-                    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-                    Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
-                    Layer.mock(GitVcsDriver.GitVcsDriver)({}),
-                    Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-                    Layer.mock(SecretRequests.SecretRequests)({}),
-                    Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-                  ),
-                ),
-              ),
-            ),
-          );
-
         if (scenario === "cancel with a queued sibling") {
           const b = yield* followUp("b", "queue_after_active");
           assert.notEqual(b.owner, a.owner);

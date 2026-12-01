@@ -1397,6 +1397,7 @@ type DelegatedChildControls = ProjectionRecords<
 type DelegatedTaskStop = {
   readonly taskId: NodeId;
   readonly runIds: ReadonlySet<RunId>;
+  readonly holdUnownedQueue: boolean;
 };
 
 function stopsRun(scope: DelegatedTaskStop | undefined, runId: RunId | null | undefined): boolean {
@@ -14249,10 +14250,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const pullRequests = threadPullRequestsOf(thread);
     const stopsWatch = (watch: ThreadPullRequestWatch) =>
       delegatedTask === undefined || watch.delegatedTaskId === delegatedTask.taskId;
-    for (const run of runs) {
+    for (const run of delegatedTask?.holdUnownedQueue === true ? projection.runs : runs) {
+      const inScope = stopsRun(delegatedTask, run.id);
       // A resumed queue can have a lower ordinal than a pending continuation source.
       // Stop must reach those sources even when interrupting the resumed run succeeds.
       if (
+        inScope &&
         (run.status === "cancelled" ||
           (run.status === "failed" && run.restartContinuationOfRunId !== undefined)) &&
         (yield* awaitsRestartContinuation(run).pipe(mapDispatchError(input.command)))
@@ -14262,7 +14265,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (run.status !== "queued") continue;
       const message = queuedMessagesById.get(run.userMessageId);
       if (
-        delegatedTask !== undefined ||
+        (delegatedTask !== undefined && inScope) ||
         (message !== undefined && isBufferedProviderNotification(message))
       ) {
         yield* dispatchQueuedRunCancel(
@@ -18137,21 +18140,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const original =
               child.thread.forkedFrom?.type === "node" &&
               child.thread.forkedFrom.nodeId === input.taskId;
+            const originalRunId = original ? child.runs[0]?.id : undefined;
             const firstFollowUp = child.runs.find((run) => run.delegatedTaskId !== undefined);
             const messages = new Map(child.messages.map((message) => [message.id, message]));
             const links = threadPullRequestsOf(child.thread);
             for (const run of child.runs) {
               if (run.delegatedTaskId !== undefined) continue;
-              const stamps = monitorPullRequestStamps(
-                messages.get(run.userMessageId)?.notification?.source,
-              );
+              const message = messages.get(run.userMessageId);
+              const stamps = monitorPullRequestStamps(message?.notification?.source);
               if (
                 stamps.length > 0
                   ? stamps.every(
                       (stamp) => pullRequestWatchOwnerForStamp(links, stamp) === input.taskId,
                     )
-                  : // The original task's runs predate explicit follow-up bindings.
-                    original && (firstFollowUp === undefined || run.ordinal < firstFollowUp.ordinal)
+                  : run.id === originalRunId ||
+                    (original &&
+                      message?.senderThreadId === input.parentThreadId &&
+                      (firstFollowUp === undefined || run.ordinal < firstFollowUp.ordinal))
               ) {
                 runIds.add(run.id);
               }
@@ -18182,11 +18187,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ? { ...task, cancelledRunId: cancelledRun.id, updatedAt: now }
                 : undefined;
             const latestRun = child.runs.findLast(isLiveRun) ?? latestExecutedRun(child.runs);
+            const stopsLatestRun = latestRun !== null && runIds.has(latestRun.id);
             // The marker, Stop receipt and interrupt outbox commit together under both locks.
             yield* dispatchWithReceiptEffect(command, [], {
-              scope: { taskId: input.taskId, runIds },
+              scope: {
+                taskId: input.taskId,
+                runIds,
+                holdUnownedQueue: original && firstFollowUp === undefined && stopsLatestRun,
+              },
               marker: cancelledTask,
-              stopWorkspaceRetries: latestRun !== null && runIds.has(latestRun.id),
+              stopWorkspaceRetries: stopsLatestRun,
             });
           }),
         );
