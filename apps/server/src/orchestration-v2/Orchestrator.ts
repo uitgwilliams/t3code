@@ -18144,6 +18144,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const firstFollowUp = child.runs.find((run) => run.delegatedTaskId !== undefined);
             const messages = new Map(child.messages.map((message) => [message.id, message]));
             const links = threadPullRequestsOf(child.thread);
+            const taskRunIds = new Map(child.subagents.map((task) => [task.id, task.runId]));
             for (const run of child.runs) {
               const message = messages.get(run.userMessageId);
               if (run.status === "queued" && message?.createdBy === "user") {
@@ -18161,7 +18162,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 continue;
               }
 
-              const stamps = monitorPullRequestStamps(message?.notification?.source);
+              const completion = message?.delegatedCompletion;
+              if (completion !== undefined) {
+                if (runIds.has(completion.parentRunId)) runIds.add(run.id);
+                continue;
+              }
+              const notice = message?.notification?.source;
+              if (notice?.kind === "delegated_task") {
+                if (
+                  notice.taskIds.length > 0 &&
+                  notice.taskIds.every((id) => {
+                    const source = taskRunIds.get(id);
+                    return source != null && runIds.has(source);
+                  })
+                ) {
+                  runIds.add(run.id);
+                }
+                continue;
+              }
+
+              const stamps = monitorPullRequestStamps(notice);
+              const beforeFollowUp =
+                firstFollowUp === undefined || run.ordinal < firstFollowUp.ordinal;
+              // Workspace handoffs and provider mailbox notices can be persisted without a run link.
+              const implicitWake =
+                message?.createdBy === "agent" &&
+                message.senderThreadId === undefined &&
+                message.linkedSender === undefined &&
+                message.scheduledTaskId === undefined &&
+                ((message.creationSource === "mcp" && notice === undefined) ||
+                  isBufferedProviderNotification(message));
               if (
                 stamps.length > 0
                   ? stamps.every(
@@ -18170,8 +18200,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   : run.id === originalRunId ||
                     (original &&
                       (message?.senderThreadId === command.threadId ||
-                        (message?.senderThreadId === input.parentThreadId &&
-                          (firstFollowUp === undefined || run.ordinal < firstFollowUp.ordinal))))
+                        (beforeFollowUp &&
+                          (message?.senderThreadId === input.parentThreadId || implicitWake))))
               ) {
                 runIds.add(run.id);
               }

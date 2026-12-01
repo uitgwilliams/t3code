@@ -9331,6 +9331,172 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect.each(["live completion", "queued question"] as const)(
+    "cancels a delegated task's %s wake",
+    (scenario) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const { spawnChild, completeChildRun } = yield* delegatedWatchFixture(scenario);
+        const { childThreadId, taskId, cancel } = yield* spawnChild("wake");
+        const child = orchestrator.getThreadProjection(childThreadId);
+        const source = (yield* child).runs[0]!;
+        const delegate = (run: OrchestrationV2Run) =>
+          orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${run.id}:delegate`),
+            parentThreadId: childThreadId,
+            parentRunId: run.id,
+            parentNodeId: run.rootNodeId!,
+            task: "Investigate the issue.",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+          });
+        yield* delegate(source);
+        const grandchildThreadId = (yield* child).subagents[0]!.childThreadId!;
+        const grandchild = yield* orchestrator.getThreadProjection(grandchildThreadId);
+        const grandchildRun = grandchild.runs[0]!;
+        let wakeMessageId: MessageId;
+        if (scenario === "queued question") {
+          const now = yield* DateTime.now;
+          const requestId = RuntimeRequestId.make(`${grandchildThreadId}:question`);
+          const question = {
+            id: EventId.make(`${requestId}:event`),
+            type: "runtime-request.updated",
+            threadId: grandchildThreadId,
+            runId: grandchildRun.id,
+            occurredAt: now,
+            payload: {
+              id: requestId,
+              nodeId: grandchildRun.rootNodeId!,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "user_input",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: now,
+              resolvedAt: null,
+            },
+          } satisfies OrchestrationV2DomainEvent;
+          yield* sink.write({ events: [question] });
+          yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor.pipe(
+            Effect.flatMap((reactor) => reactor.handle(question)),
+            Effect.provide(DelegatedTaskQuestionReactor.layer),
+          );
+          wakeMessageId = MessageId.make(
+            `message:delegated-task-question:${childThreadId}:${requestId}`,
+          );
+        } else {
+          yield* completeChildRun(
+            childThreadId,
+            (yield* child).runs[0]!,
+            "Research delegated.",
+            "source",
+          );
+          yield* completeChildRun(
+            grandchildThreadId,
+            grandchildRun,
+            "Research complete.",
+            "grandchild",
+          );
+          const delivery = (yield* child).runs[0]!.delegatedCompletion!.delivery!;
+          wakeMessageId = delivery.messageId;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make(`${childThreadId}:completion`),
+            threadId: childThreadId,
+            messageId: wakeMessageId,
+            text: "Delegated task completed.",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: {
+              parentRunId: source.id,
+              generation: delivery.generation,
+              taskIds: delivery.taskIds,
+            },
+          });
+        }
+        const live = scenario === "live completion";
+        const wake = (yield* child).runs.find((run) => run.userMessageId === wakeMessageId)!;
+        assert.equal(wake?.status, live ? "starting" : "queued");
+        if (live) yield* delegate(wake);
+
+        yield* cancel(taskId);
+
+        const after = yield* child;
+        assert.equal(
+          after.runs.find((run) => run.id === wake.id)?.status,
+          live ? "interrupted" : "cancelled",
+        );
+        if (live) {
+          const descendant = after.subagents.find((task) => task.runId === wake.id)!;
+          assert.equal(descendant.status, "interrupted");
+        } else {
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`${childThreadId}:resume`),
+            threadId: childThreadId,
+          });
+          assert.equal((yield* child).runs.find((run) => run.id === wake.id)?.status, "cancelled");
+        }
+      }),
+  );
+
+  it.effect.each(["buffered provider notice", "workspace continuation"] as const)(
+    "cancels a delegated task's queued %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { spawnChild } = yield* delegatedWatchFixture(scenario);
+        const { childThreadId, taskId, cancel } = yield* spawnChild("queue");
+        const child = orchestrator.getThreadProjection(childThreadId);
+        const messageId = MessageId.make(`${childThreadId}:queued`);
+        const commandId = CommandId.make(`${childThreadId}:queue`);
+        yield* orchestrator.dispatch(
+          scenario === "buffered provider notice"
+            ? {
+                type: "message.dispatch",
+                createdBy: "agent",
+                creationSource: "provider",
+                commandId,
+                threadId: childThreadId,
+                messageId,
+                text: "Background activity updated.",
+                attachments: [],
+                dispatchMode: { type: "queue_after_active" },
+                notification: {
+                  source: { kind: "background_task" },
+                  outcome: "updated",
+                  summary: "Background activity updated",
+                },
+              }
+            : {
+                type: "thread.metadata.update",
+                commandId,
+                threadId: childThreadId,
+                continuation: { messageId, text: "Continue in the worktree." },
+              },
+        );
+        assert.equal(
+          (yield* child).runs.find((run) => run.userMessageId === messageId)?.status,
+          "queued",
+        );
+
+        yield* cancel(taskId);
+
+        assert.equal(
+          (yield* child).runs.find((run) => run.userMessageId === messageId)?.status,
+          "cancelled",
+        );
+      }),
+  );
+
   it.effect(
     "cancels self-queued work and holds a human message when cancelling the original delegated task",
     () =>
