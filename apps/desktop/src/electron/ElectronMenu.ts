@@ -86,6 +86,7 @@ function normalizeContextMenuItems(source: readonly ContextMenuItem[]): ContextM
       disabled: sourceItem.disabled === true,
       ...(sourceItem.separatorBefore === true ? { separatorBefore: true } : {}),
       ...(typeof sourceItem.checked === "boolean" ? { checked: sourceItem.checked } : {}),
+      ...(sourceItem.checkedRole === "radio" ? { checkedRole: "radio" as const } : {}),
       ...(typeof sourceItem.iconImage === "string" ? { iconImage: sourceItem.iconImage } : {}),
     };
 
@@ -185,7 +186,9 @@ export const make = Effect.gen(function* () {
         // Electron reads a single & as a mnemonic marker and drops it.
         label: item.label.replaceAll("&", "&&"),
         enabled: !item.disabled,
-        ...(typeof item.checked === "boolean" ? { type: "checkbox", checked: item.checked } : {}),
+        ...(typeof item.checked === "boolean"
+          ? { type: item.checkedRole === "radio" ? "radio" : "checkbox", checked: item.checked }
+          : {}),
       };
       if (item.children && item.children.length > 0) {
         itemOption.submenu = buildTemplate(item.children, complete);

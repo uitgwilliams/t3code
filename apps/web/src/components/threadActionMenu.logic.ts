@@ -295,11 +295,13 @@ export function buildThreadActionMenuItems(
                 id: "auto-settle:enabled" as const,
                 label: resolve(msg("Follow settings")),
                 checked: state.autoSettleEnabled,
+                checkedRole: "radio" as const,
               },
               {
                 id: "auto-settle:disabled" as const,
                 label: resolve(msg("Never", { $context: "auto-settle never" })),
                 checked: !state.autoSettleEnabled,
+                checkedRole: "radio" as const,
               },
             ],
           },

@@ -42,4 +42,31 @@ describe("ElectronMenu", () => {
       assert.equal(submenu[0]!.label, "C &&&& D");
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   );
+  it.effect("maps checked items to checkbox and radio menu types", () =>
+    Effect.gen(function* () {
+      const electronMenu = yield* ElectronMenu.make;
+      yield* electronMenu.showContextMenu({
+        window: { webContents: { getZoomFactor: () => 1 } } as Electron.BrowserWindow,
+        items: [
+          { id: "toggle", label: "Toggle", checked: true },
+          {
+            id: "choices",
+            label: "Choices",
+            children: [
+              { id: "a", label: "A", checked: true, checkedRole: "radio" },
+              { id: "b", label: "B", checked: false, checkedRole: "radio" },
+            ],
+          },
+        ],
+        position: Option.none(),
+        source: Option.none(),
+      });
+      assert.equal(menu.template[0]!.type, "checkbox");
+      const submenu = menu.template[1]!.submenu as Electron.MenuItemConstructorOptions[];
+      assert.deepEqual(
+        submenu.map((item) => item.type),
+        ["radio", "radio"],
+      );
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
 });
