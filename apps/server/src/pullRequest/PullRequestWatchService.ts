@@ -113,8 +113,8 @@ const make = Effect.gen(function* () {
     let expectedRunId: RunId | null | undefined;
     if (
       watching &&
-      thread.lineage.relationshipToParent === "subagent" &&
-      thread.forkedFrom?.type === "node"
+      ((thread.lineage.relationshipToParent === "subagent" && thread.forkedFrom?.type === "node") ||
+        thread.delegatedFrom?.taskOwnedPullRequestWatches === true)
     ) {
       const {
         runs: [latest],

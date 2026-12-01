@@ -3974,7 +3974,11 @@ const make = Effect.gen(function* () {
         ...(result.resultRun === undefined
           ? {}
           : {
-              resultRun: { runId: result.resultRun.id, status: runOutcome(result.resultRun) },
+              resultRun: {
+                runId: result.resultRun.id,
+                status: runOutcome(result.resultRun),
+                ...(result.linkedWatchResult === true && { linkedWatchResult: true as const }),
+              },
             }),
         ...(result.run?.output === undefined ? {} : { output: result.run.output.value }),
       } satisfies OrchestratorMcpThreadWaitResult;
@@ -3987,7 +3991,20 @@ const make = Effect.gen(function* () {
       // A peer from before `stop` drops it when decoding, so it interrupts
       // the run instead, as this call did then.
       if (input.stop === true) {
-        const commandId = stableCommandId({ scope, requestKey: key, operation: "thread-stop" });
+        const sender = scope.client?.senderThread;
+        const delegatedFrom = target.thread.delegatedFrom;
+        const linkedRunId =
+          sender !== undefined &&
+          delegatedFrom?.taskOwnedPullRequestWatches === true &&
+          sender.environmentId === delegatedFrom.environmentId &&
+          sender.threadId === delegatedFrom.threadId
+            ? input.runId
+            : undefined;
+        const commandId = stableCommandId({
+          scope,
+          requestKey: key,
+          operation: linkedRunId === undefined ? "thread-stop" : "linked-task-stop",
+        });
         const reason = agentStopReason(input.reason);
         // The cause goes to the log; the caller learns only that the stop failed.
         const stopFailed = (error: unknown) =>
@@ -4002,17 +4019,24 @@ const make = Effect.gen(function* () {
             ),
           );
         const stopped = yield* threadManagement
-          .dispatch({
-            type: "thread.stop",
-            commandId,
-            threadId: input.threadId,
-            reason,
-          })
+          .dispatch(
+            linkedRunId === undefined
+              ? { type: "thread.stop", commandId, threadId: input.threadId, reason }
+              : {
+                  type: "thread.linked-task.stop",
+                  commandId,
+                  threadId: input.threadId,
+                  runId: linkedRunId,
+                  reason,
+                },
+          )
           .pipe(Effect.catch(stopFailed));
         // A retry with the same clientRequestId repeats only the stops that failed.
-        yield* threadManagement
-          .stopDelegatedTasks({ threadId: input.threadId, commandId, reason })
-          .pipe(Effect.catch(stopFailed));
+        if (linkedRunId === undefined) {
+          yield* threadManagement
+            .stopDelegatedTasks({ threadId: input.threadId, commandId, reason })
+            .pipe(Effect.catch(stopFailed));
+        }
         // The run this stop interrupted, from its own events, so a retry
         // reports the same run even if another has started since. Stop also
         // holds queued runs and marks runs it could not interrupt, with no

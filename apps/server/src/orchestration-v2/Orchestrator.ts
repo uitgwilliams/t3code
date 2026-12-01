@@ -731,6 +731,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.background-work.settle":
     case "thread.interrupt.unresponsive":
     case "thread.stop":
+    case "thread.linked-task.stop":
     case "thread.handoff.update":
     case "thread.link-origin.adopt":
     case "provider.switch":
@@ -4514,7 +4515,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         createdBy: "agent",
         creationSource: "server",
       } as const satisfies Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
-      yield* dispatchMessage(wakeDispatch, events, effects);
+      const owner = thread.delegatedFrom?.taskOwnedPullRequestWatches
+        ? entries[0]?.link?.watch?.delegatedTaskId
+        : undefined;
+      yield* dispatchMessage(
+        wakeDispatch,
+        events,
+        effects,
+        owner !== undefined && entries.every(({ link }) => link?.watch?.delegatedTaskId === owner)
+          ? owner
+          : undefined,
+      );
       return wakeDispatch;
     },
   );
@@ -4732,6 +4743,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         thread.forkedFrom?.type === "node"
       ) {
         watchDelegatedTaskId = latest?.delegatedTaskId ?? thread.forkedFrom.nodeId;
+      } else if (thread.delegatedFrom?.taskOwnedPullRequestWatches === true) {
+        watchDelegatedTaskId = latest?.delegatedTaskId;
       }
     }
     if (
@@ -7517,6 +7530,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    watchOwner?: NodeId,
   ) {
     // A compacted thread reads every run, but attempts, nodes, messages, provider turns and prompts
     // only for its recent runs and the runs this command names. An idle compaction reads in full:
@@ -7736,11 +7750,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     // A run the thread queues for itself continues the task of the run that sent it.
-    const continuedTaskId = projection.runs.find((run) =>
-      command.restartContinuationOfRunId === undefined
-        ? command.senderThreadId === command.threadId && isActiveRun(run)
-        : run.id === command.restartContinuationOfRunId,
-    )?.delegatedTaskId;
+    const linkedDelegate = projection.thread.delegatedFrom?.taskOwnedPullRequestWatches === true;
+    const taskContinuationRunId =
+      command.restartContinuationOfRunId ??
+      (linkedDelegate ? command.usageLimitContinuationOfRunId : undefined);
+    const continuedTaskId =
+      watchOwner ??
+      projection.runs.find((run) =>
+        taskContinuationRunId === undefined
+          ? command.senderThreadId === command.threadId && isActiveRun(run)
+          : run.id === taskContinuationRunId,
+      )?.delegatedTaskId;
+    // The peer records the run remotely. Its root node is the local identity for its watch work.
+    const runTask = (rootNodeId: NodeId) => {
+      const delegatedTaskId =
+        continuedTaskId ??
+        (linkedDelegate && command.notification === undefined ? rootNodeId : undefined);
+      return delegatedTaskId === undefined ? {} : { delegatedTaskId };
+    };
 
     if (projection.thread.settledOverride !== null) {
       const now = yield* DateTime.now;
@@ -8566,7 +8593,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
-        ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
+        ...runTask(rootNodeId),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
       };
@@ -8996,7 +9023,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
           : {}),
-        ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
+        ...runTask(rootNodeId),
         ...wakeWorkStartedAt(projection, command),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
@@ -9819,7 +9846,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.usageLimitContinuationOfRunId === undefined
         ? {}
         : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
-      ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
+      ...runTask(rootNodeId),
       ...wakeWorkStartedAt(projection, command),
       ...output,
     };
@@ -14097,7 +14124,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const markStoppedRun = Effect.fnUntraced(function* (input: {
     readonly command: Extract<
       OrchestrationV2ServerCommand,
-      { readonly type: "run.interrupt" | "thread.stop" }
+      { readonly type: "run.interrupt" | "thread.stop" | "thread.linked-task.stop" }
     >;
     readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
     readonly thread: OrchestrationV2AppThread;
@@ -14142,6 +14169,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedAt: now,
         type: "run_interrupt_request",
         message: command.reason ?? RUN_STOPPED_BY_USER_REASON,
+      },
+    });
+  });
+
+  const stopPullRequestWatches = Effect.fn("Orchestrator.stopPullRequestWatches")(function* (
+    command: OrchestrationV2ServerCommand,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    thread: OrchestrationV2AppThread,
+    now: DateTime.Utc,
+    owner: NodeId | undefined,
+  ) {
+    const links = threadPullRequestsOf(thread);
+    const stops = (watch: ThreadPullRequestWatch | undefined) =>
+      watch !== undefined && (owner === undefined || watch.delegatedTaskId === owner);
+    if (!links.some((link) => stops(link.watch))) return;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "thread.pull-request-synced",
+      threadId: thread.id,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt: now,
+      payload: {
+        ...thread,
+        pullRequests: links.map((link) => {
+          if (link.watch === undefined || !stops(link.watch)) return link;
+          const stopped =
+            link.watch.delegatedTaskId !== undefined && pullRequestWatchHoldsCompletion([link]);
+          return withPullRequestWatch(
+            stopped ? { ...link, watch: { ...link.watch, stopped: true } } : link,
+            undefined,
+          );
+        }),
       },
     });
   });
@@ -14216,9 +14277,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )).messages;
     const queuedMessagesById = new Map(queuedMessages.map((message) => [message.id, message]));
     const pullRequests = threadPullRequestsOf(thread);
-    const stopsWatch = (watch: ThreadPullRequestWatch) =>
-      input.pullRequestWatchOwner === undefined ||
-      watch.delegatedTaskId === input.pullRequestWatchOwner;
     for (const run of runs) {
       // A resumed queue can have a lower ordinal than a pending continuation source.
       // Stop must reach those sources even when interrupting the resumed run succeeds.
@@ -14266,28 +14324,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...run, queueHeld: true },
       });
     }
-    if (pullRequests.some((link) => link.watch !== undefined && stopsWatch(link.watch))) {
-      yield* emitEvent({
-        type: "thread.pull-request-synced",
-        threadId: thread.id,
-        providerInstanceId: thread.providerInstanceId,
-        occurredAt: input.now,
-        payload: {
-          ...thread,
-          pullRequests: pullRequests.map((link) =>
-            link.watch === undefined || !stopsWatch(link.watch)
-              ? link
-              : withPullRequestWatch(
-                  link.watch.delegatedTaskId !== undefined &&
-                    pullRequestWatchHoldsCompletion([link])
-                    ? { ...link, watch: { ...link.watch, stopped: true } }
-                    : link,
-                  undefined,
-                ),
-          ),
-        },
-      });
-    }
+    yield* stopPullRequestWatches(
+      input.command,
+      input.events,
+      thread,
+      input.now,
+      input.pullRequestWatchOwner,
+    );
     const cohortRunIds = new Set(input.cohortRunIds);
     for (const run of runs) {
       if (run.delegatedCompletion?.delivery != null) cohortRunIds.add(run.id);
@@ -15254,6 +15297,59 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return interrupted.value;
     },
   );
+
+  const dispatchLinkedTaskStop = Effect.fn("Orchestrator.dispatchLinkedTaskStop")(function* (
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.linked-task.stop" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  ) {
+    const { thread, runs } = yield* projectionStore
+      .getThreadRecords(command.threadId, ["runs"])
+      .pipe(mapDispatchError(command));
+    if (thread.deletedAt !== null) return undefined;
+    const requestedRun = runs.find((run) => run.id === command.runId);
+    if (requestedRun === undefined || thread.delegatedFrom?.taskOwnedPullRequestWatches !== true) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Run ${command.runId} does not identify a linked task on this thread.`,
+      });
+    }
+    const owner = requestedRun.delegatedTaskId;
+    const ownedRuns = runs.filter(
+      (run) => run.id === requestedRun.id || (owner !== undefined && run.delegatedTaskId === owner),
+    );
+    const now = yield* DateTime.now;
+    if (owner !== undefined) yield* stopPullRequestWatches(command, events, thread, now, owner);
+    const active = ownedRuns.findLast(isLiveRun);
+    for (const run of ownedRuns) {
+      if (run.status === "queued") {
+        yield* dispatchQueuedRunCancel(
+          {
+            type: "queued-run.cancel",
+            commandId: command.commandId,
+            threadId: thread.id,
+            runId: run.id,
+          },
+          events,
+        );
+      } else if (run.id !== active?.id) {
+        yield* markStoppedRun({ command, events, thread, run, now });
+      }
+    }
+    if (active === undefined || (yield* stopReachedRun(command, thread.id, active.id))) return;
+    return yield* dispatchRunInterrupt(
+      {
+        type: "run.interrupt",
+        commandId: command.commandId,
+        threadId: thread.id,
+        runId: active.id,
+        ...(command.reason === undefined ? {} : { reason: command.reason }),
+      },
+      events,
+      effects,
+    );
+  });
 
   const dispatchThreadStop = Effect.fn("Orchestrator.dispatchThreadStop")(function* (
     command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.stop" }>,
@@ -16979,6 +17075,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           pullRequestWatchOwner,
         );
         break;
+      case "thread.linked-task.stop":
+        cancelUnsettledEffects = yield* dispatchLinkedTaskStop(command, events, effects);
+        break;
       case "queued-message.promote-to-steer":
         cancelUnsettledEffects = yield* dispatchQueuedMessagePromoteToSteer(
           command,
@@ -17288,6 +17387,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.type === "thread.pull-request-watch.checks-reopen" ||
           command.type === "thread.interrupt.unresponsive" ||
           command.type === "thread.stop" ||
+          command.type === "thread.linked-task.stop" ||
           command.type === "subagent.stop" ||
           // Closing a share again, or after it ended, is not an error.
           command.type === "thread.guest-share.close" ||

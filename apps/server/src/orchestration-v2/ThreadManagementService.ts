@@ -45,7 +45,10 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts";
 import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
-import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  derivePendingBackgroundWork,
+  pullRequestWatchStoppedForTask,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
@@ -209,6 +212,7 @@ export interface ThreadManagementWaitResult {
   readonly timedOut: boolean;
   /** With `untilDelegatedWorkSettled`, once settled: the run with the thread's final answer. */
   readonly resultRun?: OrchestrationV2Run;
+  readonly linkedWatchResult?: true;
 }
 
 export interface ThreadManagementInterruptInput {
@@ -1155,41 +1159,104 @@ const make = Effect.gen(function* () {
       return { run, pending, settled: isTerminalRunStatus(run.status) && !pending && !owesOutput };
     });
     const untilDelegatedWorkSettled = input.untilDelegatedWorkSettled === true;
+    const supportsLinkedWatches = target.thread.delegatedFrom?.taskOwnedPullRequestWatches === true;
+    const linkedOwner =
+      supportsLinkedWatches && input.runId !== undefined ? selectedRun.delegatedTaskId : undefined;
     const delegatedWorkResult = Effect.gen(function* () {
       const records = yield* getProjectThreadRecords(
         input,
         ["runs", "messages", "subagents", "providerThreads"],
         { messageRoles: ["user"], monitorNotificationsOnly: true },
       );
+      if (linkedOwner !== undefined) {
+        const pullRequests = threadPullRequestsOf(records.thread).filter(
+          (link) =>
+            link.watch?.delegatedTaskId === linkedOwner ||
+            link.endedWatch?.delegatedTaskId === linkedOwner,
+        );
+        const runs = records.runs.filter((run) => run.delegatedTaskId === linkedOwner);
+        const runIds = new Set(runs.map((run) => run.id));
+        const hasWatchWake = records.messages.some(
+          (message) =>
+            message.runId !== null &&
+            runIds.has(message.runId) &&
+            message.notification?.source.kind === "monitor" &&
+            message.notification.source.pullRequest !== undefined,
+        );
+        if (pullRequests.length > 0 || hasWatchWake) {
+          const progress = delegatedTaskProgress(
+            {
+              ...records,
+              thread: { pullRequests },
+              runs,
+              subagents: records.subagents.filter(
+                (task) => task.runId === null || runIds.has(task.runId),
+              ),
+              providerThreads: records.providerThreads.map((thread) => ({
+                pendingBackgroundTasks: (thread.pendingBackgroundTasks ?? []).filter(
+                  (task) => task.runId === undefined || runIds.has(task.runId),
+                ),
+              })),
+            },
+            { taskId: linkedOwner, unsettled: true },
+          );
+          const run = progress.resultRun;
+          if (
+            progress.state !== "result_available" ||
+            run === undefined ||
+            (yield* orchestrator.restartContinuationPending(run))
+          )
+            return undefined;
+          return {
+            resultRun:
+              run.status === "completed" &&
+              pullRequestWatchStoppedForTask(pullRequests, linkedOwner)
+                ? { ...run, status: "interrupted" as const }
+                : run,
+            linkedWatchResult: true as const,
+          };
+        }
+      }
       const progress = delegatedTaskProgress(records);
       // A thread rolled back past all its work, with nothing left running, has no answer to wait for.
       if (
         progress.resultRun === undefined &&
         records.runs.every((run) => isTerminalRunStatus(run.status))
       ) {
-        return latestRun(records);
+        const resultRun = latestRun(records);
+        return resultRun === undefined ? undefined : { resultRun };
       }
       if (progress.state !== "result_available") return undefined;
       const pending = yield* orchestrator
         .delegatedTaskResultPending(input.threadId)
         .pipe(Effect.mapError(loadError));
-      return pending ? undefined : progress.resultRun;
+      return pending || progress.resultRun === undefined
+        ? undefined
+        : { resultRun: progress.resultRun };
     });
     const evaluate = Effect.fn("orchestrationV2.threadManagement.evaluate")(function* (
       runs: ReadonlyArray<OrchestrationV2Run>,
     ) {
       const current = yield* outcome(runs);
       if (!current.settled || !untilDelegatedWorkSettled) {
-        return { ...current, resultRun: undefined };
+        return { ...current, resultRun: undefined, linkedWatchResult: undefined };
       }
-      const resultRun = yield* delegatedWorkResult;
-      return { ...current, settled: resultRun !== undefined, resultRun };
+      const result = yield* delegatedWorkResult;
+      return {
+        ...current,
+        settled: result !== undefined,
+        resultRun: result?.resultRun,
+        linkedWatchResult: result?.linkedWatchResult,
+      };
     });
     const settledResult = (current: Effect.Success<ReturnType<typeof evaluate>>) => ({
       threadId: input.threadId,
       run: current.run,
       timedOut: !current.settled,
       ...(current.resultRun === undefined ? {} : { resultRun: current.resultRun }),
+      ...(current.linkedWatchResult === undefined
+        ? {}
+        : { linkedWatchResult: current.linkedWatchResult }),
     });
     const initial = yield* evaluate(target.runs);
     if (initial.settled) return settledResult(initial);
@@ -1207,7 +1274,8 @@ const make = Effect.gen(function* () {
             ...(untilDelegatedWorkSettled
               ? (["subagent.updated", "provider-thread.updated"] as const)
               : []),
-            ...(untilDelegatedWorkSettled && target.thread.delegatedFrom == null
+            ...(untilDelegatedWorkSettled &&
+            (target.thread.delegatedFrom == null || supportsLinkedWatches)
               ? ([
                   "thread.pull-request-synced",
                   "thread.pull-request-link-updated",
