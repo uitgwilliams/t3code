@@ -49,6 +49,9 @@ interface NotificationState extends ThreadNotificationObservation {
   readonly subagentRequest: PendingSubagentRequest | null;
   readonly thread: EnvironmentThreadShell;
   readonly status: SidebarThreadStatus;
+  // Decided once per finished run, like the relay, so a lead change during the wake grace
+  // cannot flip it.
+  readonly workerOutcome: { readonly runId: string | null; readonly silenced: boolean } | null;
 }
 
 type ToastId = ReturnType<typeof toastManager.add>;
@@ -143,21 +146,11 @@ export function startThreadNotifications(
         .has(threadKey({ environmentId, threadId: thread.id }))
     )
       return;
-    if (kind === "completion" || status === "failed" || status === "limited") {
-      const snapshot = Option.getOrUndefined(
-        registry.get(environmentShell.stateValueAtom(environmentId)).snapshot,
-      );
-      const project = snapshot?.projects.find((project) => project.id === thread.projectId);
-      if (
-        project &&
-        isProjectWorker(project, state.raw) &&
-        isLiveProjectLead(
-          project,
-          snapshot?.threads.find((candidate) => candidate.id === project.leadThreadId),
-        )
-      )
-        return;
-    }
+    if (
+      (kind === "completion" || status === "failed" || status === "limited") &&
+      state.workerOutcome?.silenced
+    )
+      return;
     const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
     const active = activeThread();
     const title =
@@ -260,6 +253,9 @@ export function startThreadNotifications(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
     );
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
+    const projects =
+      Option.getOrUndefined(registry.get(environmentShell.stateValueAtom(environmentId)).snapshot)
+        ?.projects ?? [];
     const changed: Array<[NotificationState | undefined, NotificationState]> = [];
     for (const rawThread of threads) {
       if (
@@ -302,8 +298,27 @@ export function startThreadNotifications(
       const settled = completed && !monitorHoldsWakeCompletion(rawThread);
       const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
       const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
+      const runId = thread.latestRun?.runId ?? null;
+      const finished = completed || status === "failed" || status === "limited";
+      const project = projects.find((entry) => entry.id === rawThread.projectId);
+      const workerOutcome =
+        prior?.workerOutcome && prior.workerOutcome.runId === runId
+          ? prior.workerOutcome
+          : finished
+            ? {
+                runId,
+                silenced:
+                  project !== undefined &&
+                  isProjectWorker(project, rawThread) &&
+                  isLiveProjectLead(
+                    project,
+                    threads.find((candidate) => candidate.id === project.leadThreadId),
+                  ),
+              }
+            : null;
       const state = {
         raw: rawThread,
+        workerOutcome,
         subagentRequest,
         thread,
         status,

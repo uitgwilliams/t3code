@@ -536,6 +536,40 @@ it.each([false, true])(
   },
 );
 
+it("keeps a worker's wake completion silent when its lead goes away during the grace", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  state.mode = "notifications-and-sound";
+  const workerShell = (
+    turnId: string,
+    turnState: string,
+    completedAt: string | null,
+    lead: boolean,
+  ) => ({
+    status: "live",
+    snapshot: Option.some({
+      projects: [{ id: "project", leadThreadId: lead ? "lead" : null }],
+      threads: [
+        {
+          ...toV2ThreadShell({ ...thread, latestTurn: { turnId, state: turnState, completedAt } }),
+          createdBy: "agent",
+          creationSource: "mcp",
+          latestRunBackgroundWake: turnId === "wake",
+        },
+        toV2ThreadShell({ ...thread, id: "lead" }),
+      ],
+    }),
+  });
+  state.shells.set("one", workerShell("turn", "completed", "2026-09-13T07:00:01.000Z", true));
+  app.start();
+  state.shells.set("one", workerShell("wake", "running", null, true));
+  state.shells.set("one", workerShell("wake", "completed", "2026-09-13T07:00:09.000Z", true));
+  state.shells.set("one", workerShell("wake", "completed", "2026-09-13T07:00:09.000Z", false));
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toEqual([]);
+  expect(state.sound).not.toHaveBeenCalled();
+});
+
 it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
   "notifies for offline completion and %s once across reconnects",
   async (flag) => {
