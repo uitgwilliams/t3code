@@ -3675,6 +3675,8 @@ export const OrchestrationV2Command = Schema.Union([
     until: Schema.optional(PullRequestWatchUntil),
     /** Whether CI was pending with no failure yet when the watch started, so any failure is news. */
     checksPending: Schema.optional(Schema.Boolean),
+    /** For a delegated watch, the latest executed run before reading the forge. */
+    expectedRunId: Schema.optional(Schema.NullOr(RunId)),
     link: Schema.optional(
       Schema.Struct({
         url: TrimmedNonEmptyString,

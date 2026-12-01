@@ -558,6 +558,21 @@ it("waits for nested work and retains the report across monitor acknowledgements
       summary: "#42: new comments",
     },
   };
+  const linkedProgress = delegatedTaskProgress({
+    ...projection,
+    thread: {
+      delegatedFrom: {
+        environmentId: EnvironmentId.make("linked-parent"),
+        threadId: parentThreadId,
+        title: "Linked parent",
+      },
+      pullRequests: [prLink({ ...baseWatch, until: "merged" })],
+    },
+    runs: [run, report, prWake],
+    messages: [prWakeMessage],
+  });
+  assert.equal(linkedProgress.state, "result_available");
+  assert.equal(linkedProgress.resultRun?.id, report.id);
   assert.equal(
     delegatedTaskProgress({
       ...projection,

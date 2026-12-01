@@ -91,6 +91,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
 import { PULL_REQUEST_WATCH_WAKE_LIMIT } from "./pullRequestWatch.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
@@ -9383,6 +9384,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   const delegatedWatchScenarios = [
+    "stop and replace during registration",
     "cancel with a live sibling",
     "cancel with a queued sibling",
     "merge notices",
@@ -9444,6 +9446,52 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             thread.pullRequests?.find((link) => link.number === number),
           );
         const a = yield* followUp("a");
+        if (scenario === "stop and replace during registration") {
+          const reading = yield* Deferred.make<void>();
+          const releaseRead = yield* Deferred.make<void>();
+          const watches = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+            Effect.provide(
+              PullRequestWatchService.layer.pipe(
+                Layer.provide(NodeCrypto.layer),
+                Layer.provide(
+                  Layer.mock(PullRequestService.PullRequestService)({
+                    addressedProject: () => Effect.succeed(undefined),
+                    summary: () =>
+                      Deferred.succeed(reading, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseRead)),
+                        Effect.as(
+                          watchedPullRequestDetail({
+                            projectId,
+                            number: 81,
+                            at: "2026-10-02T12:00:00.000Z",
+                          }),
+                        ),
+                      ),
+                  }),
+                ),
+              ),
+            ),
+          );
+          const registration = yield* watches
+            .setWatching({
+              threadId: childThreadId,
+              target: { url: "https://github.com/pingdotgg/t3code/pull/81" },
+              watching: true,
+              until: "merged",
+            })
+            .pipe(Effect.forkChild);
+          yield* Effect.raceFirst(Deferred.await(reading), Fiber.await(registration));
+          yield* cancel(a.owner);
+          const b = yield* followUp("b");
+          assert.notEqual(b.owner, a.owner);
+          assert.equal(b.run.status, "starting");
+          yield* Deferred.succeed(releaseRead, undefined);
+          const result = yield* Fiber.await(registration);
+
+          assert.isUndefined((yield* linkOf(81))?.watch);
+          assert.equal(result._tag, "Failure");
+          return;
+        }
         yield* watchPr(81, "a");
         const watchA = (yield* linkOf(81))!.watch!;
         assert.equal(watchA.delegatedTaskId, a.owner);

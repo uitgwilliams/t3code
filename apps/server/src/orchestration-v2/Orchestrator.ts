@@ -4691,19 +4691,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} is settled or archived and cannot watch pull requests.`,
       });
     }
-    // Agent watches use the latest executed run to catch calls racing Stop and bind the watch
-    // to the delegated task that started it; users can still watch without binding a task.
+    // Recheck the run under the dispatch lock so a forge read cannot hand its watch to a new task.
     let watchDelegatedTaskId: NodeId | undefined;
     if (
       command.type === "thread.pull-request.watch" &&
       command.watching &&
       command.link?.source === "agent"
     ) {
-      const { runs } = yield* projectionStore
-        .getThreadRecords(command.threadId, ["runs"])
+      const {
+        runs: [latest],
+      } = yield* projectionStore
+        .getThreadRecords(command.threadId, ["runs"], {
+          runStatuses: [],
+          includeLatestExecutedRun: true,
+        })
         .pipe(mapDispatchError(command));
-      const latest = latestExecutedRun(runs);
-      if (latest !== null && (yield* stopReachedRun(command, command.threadId, latest.id))) {
+      if (command.expectedRunId !== undefined && command.expectedRunId !== (latest?.id ?? null)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${command.threadId} started another run while the pull request was read.`,
+        });
+      }
+      if (
+        latest !== undefined &&
+        ((command.expectedRunId !== undefined &&
+          (latest.status === "interrupted" ||
+            latest.status === "cancelled" ||
+            latest.status === "rolled_back")) ||
+          (yield* stopReachedRun(command, command.threadId, latest.id)))
+      ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -14261,7 +14278,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             link.watch === undefined || !stopsWatch(link.watch)
               ? link
               : withPullRequestWatch(
-                  pullRequestWatchHoldsCompletion([link])
+                  link.watch.delegatedTaskId !== undefined &&
+                    pullRequestWatchHoldsCompletion([link])
                     ? { ...link, watch: { ...link.watch, stopped: true } }
                     : link,
                   undefined,
