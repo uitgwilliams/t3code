@@ -172,6 +172,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     readonly readShell?: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null>;
     readonly domainEvents?: Stream.Stream<OrchestrationV2DomainEvent>;
     readonly catchUpThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+    readonly leadThreadId?: ThreadId | null;
   } = {},
 ) {
   const values = new Map<string, Uint8Array>(
@@ -307,6 +308,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     title: "Project",
     workspaceRoot: "/workspace",
     defaultModelSelection: null,
+    leadThreadId: options.leadThreadId ?? null,
     scripts: [],
     createdAt: NOW,
     updatedAt: NOW,
@@ -730,6 +732,56 @@ describe("AgentAwarenessRelay", () => {
         assert.equal(publications.length, 3);
         assert.equal(publications[2]?.state, null);
       }),
+  );
+
+  it.effect.each([
+    { name: "worker completion", leadThreadId: SECOND_THREAD_ID, status: "completed", phase: null },
+    { name: "worker failure", leadThreadId: SECOND_THREAD_ID, status: "failed", phase: null },
+    { name: "lead completion", leadThreadId: THREAD_ID, status: "completed", phase: "completed" },
+    {
+      name: "completion without a lead",
+      leadThreadId: null,
+      status: "completed",
+      phase: "completed",
+    },
+  ] as const)("publishes the expected relay state for $name", ({ leadThreadId, status, phase }) =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay({ leadThreadId });
+      yield* relay.publishThread(THREAD_ID);
+      yield* Ref.set(currentShell, shell({ status }));
+      yield* relay.publishThread(THREAD_ID);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase ?? null),
+        ["running", phase],
+      );
+    }),
+  );
+
+  it.effect("publishes a project worker's pending input request", () =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay({
+        leadThreadId: SECOND_THREAD_ID,
+      });
+      yield* Ref.set(
+        currentShell,
+        shell({
+          pendingRuntimeRequest: {
+            id: RuntimeRequestId.make("worker-input"),
+            kind: "user_input",
+            createdAt: DateTime.makeUnsafe(NOW),
+            blocking: true,
+            userOnly: true,
+          },
+        }),
+      );
+      yield* relay.publishThread(THREAD_ID);
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["waiting_for_input"],
+      );
+    }),
   );
 
   it.effect("holds a completion through a continuation gap, then publishes it once", () =>
