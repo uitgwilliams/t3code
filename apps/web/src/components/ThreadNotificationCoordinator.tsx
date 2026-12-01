@@ -260,9 +260,6 @@ export function startThreadNotifications(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
     );
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
-    const snapshot = Option.getOrUndefined(
-      registry.get(environmentShell.stateValueAtom(environmentId)).snapshot,
-    );
     const changed: Array<[NotificationState | undefined, NotificationState]> = [];
     for (const rawThread of threads) {
       if (
@@ -272,18 +269,7 @@ export function startThreadNotifications(
           delegatedUnderParent,
         )
       ) {
-        const parent = rawThread.delegatedFrom;
-        const project =
-          parent && snapshot?.projects.find((entry) => entry.id === rawThread.projectId);
-        if (
-          !project ||
-          project.leadThreadId !== parent?.threadId ||
-          isLiveProjectLead(
-            project,
-            threads.find((candidate) => candidate.id === project.leadThreadId),
-          )
-        )
-          continue;
+        continue;
       }
       const prior = previous.get(rawThread.id);
       const subagentRequest = subagentRequests.get(rawThread.id) ?? null;

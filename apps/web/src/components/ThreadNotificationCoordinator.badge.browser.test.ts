@@ -315,7 +315,7 @@ const notificationScenarios: ReadonlyArray<{
     turnState: "completed",
     titles: ["Thread completed"],
   },
-  ...["archived", "deleted", "missing", "other-project", "linked-other-project", "unmanaged"].map(
+  ...["archived", "deleted", "missing", "other-project", "linked-environment", "unmanaged"].map(
     (leadCase) => ({
       name: `completion with ${leadCase} lead membership`,
       leadThreadId: "lead",
@@ -324,6 +324,13 @@ const notificationScenarios: ReadonlyArray<{
       titles: ["Thread completed"],
     }),
   ),
+  {
+    name: "delegated task under a linked lead",
+    leadThreadId: "lead",
+    leadCase: "delegated",
+    turnState: "completed",
+    titles: [],
+  },
   { name: "worker completion", leadThreadId: "lead", turnState: "completed", titles: [] },
   { name: "worker failure", leadThreadId: "lead", turnState: "error", titles: [] },
   {
@@ -374,7 +381,8 @@ it.each(
     state.mode = "notifications-and-sound";
     state.inApp = inApp;
     focused = inApp;
-    const linked = leadCase === "linked-other-project";
+    const delegated = leadCase === "delegated";
+    const linked = delegated || leadCase === "linked-environment";
     const scenarioShell = (overrides: Partial<typeof thread> = {}) => {
       const update = shell(overrides);
       return {
@@ -386,11 +394,8 @@ it.each(
             ...snapshot.threads.map((thread) => ({
               ...thread,
               ...(leadCase === "unmanaged" ? {} : { createdBy: "agent", creationSource: "mcp" }),
-              ...(linked
-                ? {
-                    linkOrigin: { sessionId: "session:linked", label: "Linked environment" },
-                    delegatedFrom: { threadId: "lead", environmentId: "two", title: "Lead" },
-                  }
+              ...(delegated
+                ? { delegatedFrom: { threadId: "lead", environmentId: "two", title: "Lead" } }
                 : {}),
             })),
             ...(leadThreadId === "lead" && leadCase !== "missing" && !linked
@@ -411,10 +416,12 @@ it.each(
       state.shells.set("two", {
         status: "live",
         snapshot: Option.some({
-          projects: [{ id: "other", leadThreadId: null }],
-          threads: [{ ...toV2ThreadShell({ ...thread, id: "lead" }), projectId: "other" }],
+          projects: [{ id: "project", leadThreadId: "lead" }],
+          threads: [{ ...toV2ThreadShell({ ...thread, id: "lead" }), projectId: "project" }],
         }),
       });
+    }
+    if (delegated) {
       registry.set(
         delegatedUnderParentAtom,
         new Set([
