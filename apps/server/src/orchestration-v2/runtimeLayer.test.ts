@@ -9245,7 +9245,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect.each(["cancel", "merge notices", "in-flight read"] as const)(
+  const delegatedWatchScenarios = [
+    "cancel with a live sibling",
+    "cancel with a queued sibling",
+    "merge notices",
+    "untagged merge notices",
+    "in-flight read",
+  ] as const;
+  it.effect.each(delegatedWatchScenarios)(
     "isolates delegated follow-up PR watches: %s",
     (scenario) =>
       Effect.gen(function* () {
@@ -9256,7 +9263,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const initial = (yield* child).runs[0]!;
         yield* completeChildRun(childThreadId, initial, "Initial task done.", scenario);
 
-        const followUp = (label: string) =>
+        const followUp = (
+          label: string,
+          dispatchType: "start_immediately" | "queue_after_active" = "start_immediately",
+        ) =>
           Effect.gen(function* () {
             yield* orchestrator.dispatch({
               type: "message.dispatch",
@@ -9269,7 +9279,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               text: `Follow-up ${label}`,
               attachments: [],
               modelSelection,
-              dispatchMode: { type: "start_immediately" },
+              dispatchMode: { type: dispatchType },
             });
             const run = (yield* child).runs.at(-1)!;
             const owner = run.delegatedTaskId!;
@@ -9300,7 +9310,107 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* watchPr(81, "a");
         const watchA = (yield* linkOf(81))!.watch!;
         assert.equal(watchA.delegatedTaskId, a.owner);
+        const cancel = (owner: NodeId) =>
+          Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service.cancelTask(
+              {
+                environmentId: EnvironmentId.make("delegated-watch"),
+                requestNamespace: `delegated-watch-${scenario}`,
+                thread: {
+                  threadId: parentThreadId,
+                  providerSessionId: "delegated-watch-parent",
+                  providerInstanceId: modelSelection.instanceId,
+                },
+                client: undefined,
+                capabilities: new Set(["orchestration"]),
+                issuedAt: 1,
+              },
+              { taskId: owner, clientRequestId: "cancel" },
+            );
+          }).pipe(
+            Effect.provide(
+              OrchestratorMcpService.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    NodeCrypto.layer,
+                    ServerSettings.layerTest(),
+                    layerProjectServiceTest,
+                    Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+                    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+                    Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+                    Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+                    Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                    Layer.mock(SecretRequests.SecretRequests)({}),
+                    Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+        if (scenario === "cancel with a queued sibling") {
+          const b = yield* followUp("b", "queue_after_active");
+          assert.notEqual(b.owner, a.owner);
+          assert.equal(b.run.status, "queued");
+
+          yield* cancel(a.owner);
+
+          const after = yield* child;
+          assert.equal(after.runs.find((run) => run.id === a.run.id)?.status, "interrupted");
+          const queued = after.runs.find((run) => run.id === b.run.id)!;
+          assert.notEqual(queued.status, "cancelled");
+          assert.notEqual(queued.queueHeld, true);
+          assert.equal(
+            after.messages.find((message) => message.id === b.run.userMessageId)?.text,
+            "Follow-up b",
+          );
+
+          const sink = yield* EventSink.EventSinkV2;
+          const started = yield* sink
+            .stream({ threadId: childThreadId, eventType: "run.updated" })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.id === b.run.id &&
+                  event.payload.status === "starting",
+              ),
+              Stream.runHead,
+            );
+          assert.isTrue(Option.isSome(started));
+          return;
+        }
+
         yield* completeChildRun(childThreadId, a.run, "Watching PR #81.", `${scenario}-a`);
+
+        if (scenario === "cancel with a live sibling") {
+          const b = yield* followUp("b");
+          assert.equal(b.run.status, "starting");
+          yield* watchPr(82, "b");
+          const watchB = (yield* linkOf(82))!.watch!;
+          assert.equal(watchB.delegatedTaskId, b.owner);
+          yield* watchPr(83, "unowned", "manual");
+          const unowned = (yield* linkOf(83))!.watch!;
+          assert.isUndefined(unowned.delegatedTaskId);
+
+          yield* cancel(a.owner);
+
+          assert.equal((yield* child).runs.find((run) => run.id === b.run.id)?.status, "starting");
+          const cancelled = (yield* orchestrator.getThreadProjection(
+            parentThreadId,
+          )).subagents.find((task) => task.id === a.owner);
+          assert.equal(cancelled?.cancelledRunId, a.run.id);
+          assert.equal(cancelled?.status, "interrupted");
+          const ended = yield* linkOf(81);
+          assert.isUndefined(ended?.watch);
+          assert.isTrue(ended?.endedWatch?.stopped);
+          const surviving = yield* linkOf(82);
+          assert.deepEqual(surviving?.watch, watchB);
+          assert.isUndefined(surviving?.endedWatch);
+          assert.deepEqual((yield* linkOf(83))?.watch, unowned);
+          return;
+        }
 
         const readStarted = yield* Deferred.make<void>();
         const releaseRead = yield* Deferred.make<void>();
@@ -9376,32 +9486,6 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const watchB = (yield* linkOf(82))!.watch!;
         assert.equal(watchB.delegatedTaskId, b.owner);
 
-        if (scenario === "cancel") {
-          yield* watchPr(83, "unowned", "manual");
-          const unowned = (yield* linkOf(83))!.watch!;
-          assert.isUndefined(unowned.delegatedTaskId);
-          yield* completeChildRun(childThreadId, b.run, "Watching PR #82.", "cancel-b");
-          yield* orchestrator.cancelDelegatedTask({
-            parentThreadId,
-            taskId: a.owner,
-            command: {
-              type: "thread.stop",
-              commandId: CommandId.make("delegated-watch-cancel-stop-a"),
-              threadId: childThreadId,
-              stopDelegatedTasks: false,
-            },
-            stopDescendants: () => Effect.void,
-          });
-          const ended = yield* linkOf(81);
-          assert.isUndefined(ended?.watch);
-          assert.isTrue(ended?.endedWatch?.stopped);
-          const surviving = yield* linkOf(82);
-          assert.deepEqual(surviving?.watch, watchB);
-          assert.isUndefined(surviving?.endedWatch);
-          assert.deepEqual((yield* linkOf(83))?.watch, unowned);
-          return;
-        }
-
         yield* reactor.sweep;
         const notices = Effect.map(child, ({ runs, messages }) =>
           messages.flatMap((message) => {
@@ -9419,60 +9503,35 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               : [];
           }),
         );
+        const queuedNotices = (yield* notices).filter(({ run }) => run.status === "queued");
         assert.sameMembers(
-          (yield* notices)
-            .filter(({ run }) => run.status === "queued")
-            .flatMap(({ numbers }) => numbers),
+          queuedNotices.flatMap(({ numbers }) => numbers),
           [81, 82],
         );
-        const cancel = Effect.gen(function* () {
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          return yield* service.cancelTask(
-            {
-              environmentId: EnvironmentId.make("delegated-watch"),
-              requestNamespace: "delegated-watch",
-              thread: {
-                threadId: parentThreadId,
-                providerSessionId: "delegated-watch-parent",
-                providerInstanceId: modelSelection.instanceId,
-              },
-              client: undefined,
-              capabilities: new Set(["orchestration"]),
-              issuedAt: 1,
-            },
-            { taskId: b.owner, clientRequestId: "cancel-b" },
-          );
-        }).pipe(
-          Effect.provide(
-            OrchestratorMcpService.layer.pipe(
-              Layer.provide(
-                Layer.mergeAll(
-                  NodeCrypto.layer,
-                  ServerSettings.layerTest(),
-                  layerProjectServiceTest,
-                  Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-                  Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
-                  Layer.mock(GitVcsDriver.GitVcsDriver)({}),
-                  Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-                  Layer.mock(SecretRequests.SecretRequests)({}),
-                  Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-                ),
-              ),
-            ),
-          ),
-        );
-        yield* cancel;
+        const sink = yield* EventSink.EventSinkV2;
+        if (scenario === "untagged merge notices") {
+          const now = yield* DateTime.now;
+          yield* sink.write({
+            events: queuedNotices.map(({ run: { delegatedTaskId: _owner, ...run } }) => ({
+              type: "run.updated",
+              id: EventId.make(`untagged-watch-wake:${run.id}`),
+              threadId: childThreadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: run,
+            })),
+          });
+        }
+        yield* cancel(b.owner);
         const surviving = (yield* notices).filter(({ run }) => run.status !== "cancelled");
         assert.deepEqual(
           surviving.map(({ numbers }) => numbers),
           [[81]],
         );
         const delivered = surviving[0]!.run;
-        assert.equal(delivered.delegatedTaskId, a.owner);
+        if (scenario === "merge notices") assert.equal(delivered.delegatedTaskId, a.owner);
         assert.notEqual(delivered.queueHeld, true);
 
-        const sink = yield* EventSink.EventSinkV2;
         yield* sink.stream({ threadId: childThreadId, eventType: "run.updated" }).pipe(
           Stream.filter(
             ({ event }) =>
