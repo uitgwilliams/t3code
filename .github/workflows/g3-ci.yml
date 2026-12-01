@@ -146,6 +146,10 @@ jobs:
         if: steps.changes.outputs.typecheck != 'false'
         timeout-minutes: 5
         run: |
+          export NO_PROXY="${NO_PROXY:+$NO_PROXY,}10.0.2.2"
+          if [[ -v no_proxy ]]; then
+            export no_proxy="${no_proxy:+$no_proxy,}10.0.2.2"
+          fi
           cache_url=http://10.0.2.2:18874
           if curl --noproxy '*' -fsS --connect-timeout 1 --max-time 2 "$cache_url/health" >/dev/null 2>&1; then
             export VP_REMOTE_CACHE_URL="$cache_url/projects/t3code-v1"
