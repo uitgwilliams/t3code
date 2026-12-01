@@ -209,6 +209,13 @@ export function startThreadNotifications(
       Notification.permission !== "granted"
     )
       return;
+    if (kind === "completion" || status === "failed" || status === "limited") {
+      const { snapshot } = registry.get(environmentShell.stateValueAtom(environmentId));
+      const leadThreadId = Option.getOrUndefined(snapshot)?.projects.find(
+        (project) => project.id === thread.projectId,
+      )?.leadThreadId;
+      if (leadThreadId != null && leadThreadId !== thread.id) return;
+    }
     try {
       const notification = new Notification(title, {
         body: thread.title,

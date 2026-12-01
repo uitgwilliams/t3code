@@ -117,6 +117,7 @@ const thread = {
   hasPendingApprovals: false,
   hasPendingUserInput: false,
   pendingRequestId: "request-1",
+  lastErrorClass: null as "usage_limit" | null,
   session: null as { status: string } | null,
   latestTurn: { turnId: "turn", state: "running", completedAt: null as string | null },
 };
@@ -148,6 +149,7 @@ function toV2ThreadShell(input: typeof thread) {
     creationSource: "web",
     latestRunId: latestTurn.turnId,
     activeRunId: null,
+    lastErrorClass: input.lastErrorClass,
     status:
       latestTurn.state === "completed"
         ? "completed"
@@ -183,6 +185,7 @@ function shell(overrides: Partial<typeof thread> = {}, ...others: Partial<typeof
   return {
     status: "live",
     snapshot: Option.some({
+      projects: [{ id: "project", leadThreadId: null as string | null }],
       threads: [overrides, ...others].map((override) =>
         toV2ThreadShell({ ...thread, ...override }),
       ),
@@ -295,6 +298,72 @@ it("presents completion notifications and sound as soon as the shell completes",
 });
 
 it.each([
+  { name: "worker completion", leadThreadId: "lead", turnState: "completed", titles: [] },
+  { name: "worker failure", leadThreadId: "lead", turnState: "error", titles: [] },
+  {
+    name: "worker usage-limit failure",
+    leadThreadId: "lead",
+    turnState: "error",
+    lastErrorClass: "usage_limit" as const,
+    titles: [],
+  },
+  {
+    name: "lead completion",
+    leadThreadId: "thread",
+    turnState: "completed",
+    titles: ["Thread completed"],
+  },
+  { name: "lead failure", leadThreadId: "thread", turnState: "error", titles: ["Thread failed"] },
+  {
+    name: "worker input",
+    leadThreadId: "lead",
+    hasPendingUserInput: true,
+    titles: ["Input needed"],
+  },
+  {
+    name: "worker approval",
+    leadThreadId: "lead",
+    hasPendingApprovals: true,
+    titles: ["Approval needed"],
+  },
+])(
+  "presents the expected OS notifications for $name",
+  async ({
+    leadThreadId,
+    turnState,
+    lastErrorClass,
+    hasPendingUserInput,
+    hasPendingApprovals,
+    titles,
+  }) => {
+    await using app = setup();
+    app.start();
+    const update = shell({
+      hasPendingUserInput: hasPendingUserInput ?? false,
+      hasPendingApprovals: hasPendingApprovals ?? false,
+      lastErrorClass: lastErrorClass ?? null,
+      ...(turnState === undefined
+        ? {}
+        : {
+            latestTurn: {
+              turnId: "turn",
+              state: turnState,
+              completedAt: "2026-09-13T07:00:01.000Z",
+            },
+          }),
+    });
+    state.shells.set("one", {
+      ...update,
+      snapshot: Option.map(update.snapshot, (snapshot) => ({
+        ...snapshot,
+        projects: [{ id: "project", leadThreadId }],
+      })),
+    });
+    expect(TestNotification.sent.map(({ title }) => title)).toEqual(titles);
+  },
+);
+
+it.each([
   { client: "desktop app", when: "at startup", bridge: {}, beforeGesture: 1 },
   { client: "browser", when: "on the first gesture", bridge: undefined, beforeGesture: 0 },
 ])("readies notification sound in the $client $when", async ({ bridge, beforeGesture }) => {
@@ -323,6 +392,7 @@ it.each([false, true])(
     ) => ({
       status: "live",
       snapshot: Option.some({
+        projects: [],
         threads: [
           {
             ...toV2ThreadShell({
