@@ -3,7 +3,9 @@ import { AsyncResult } from "effect/reactivity";
 import { page, userEvent } from "vite-plus/test/browser";
 import { expect, it, vi } from "vite-plus/test";
 
-const { queryResult } = vi.hoisted(() => ({ queryResult: { settledNull: false } }));
+const { queryResult } = vi.hoisted(() => ({
+  queryResult: { settledNull: false, withQueuedJob: false },
+}));
 
 vi.mock(import("~/state/query"), async (original) => ({
   ...(await original()),
@@ -23,6 +25,18 @@ vi.mock(import("~/state/query"), async (original) => ({
                 startedAt: "2026-11-27T18:54:00Z",
                 estimatedDurationMs: 600_000,
               },
+              ...(queryResult.withQueuedJob
+                ? [
+                    {
+                      name: "Build",
+                      status: "pending",
+                      queued: true,
+                      description: null,
+                      url: "https://github.com/owner/repo/actions/runs/42/job/44",
+                      estimatedDurationMs: 600_000,
+                    },
+                  ]
+                : []),
               {
                 name: "Test Web ${{ matrix.shard }}",
                 status: "skipped",
@@ -73,6 +87,15 @@ it("opens the linked CI job with the keyboard", async () => {
   await expect
     .element(page.getByRole("link", { name: "Integration tests" }))
     .toHaveAttribute("href", "https://github.com/owner/repo/actions/runs/42/job/43");
+});
+
+it("shows work-weighted progress while a job waits for a runner", async () => {
+  queryResult.settledNull = false;
+  queryResult.withQueuedJob = true;
+  await using _screen = await render(strip());
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "30");
+  await expect.element(page.getByText("1 job queued")).toBeVisible();
+  queryResult.withQueuedJob = false;
 });
 
 it("hides the strip when the provider returns a settled null checks response", async () => {

@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { PositiveInt, type PullRequestChecks } from "@t3tools/contracts";
@@ -74,14 +75,7 @@ const decodeJobs = Schema.decodeEffect(
 );
 
 function runIdFor(input: ProviderRepositoryRef, check: PullRequestChecks["checks"][number]) {
-  if (
-    check.status !== "pending" ||
-    check.queued ||
-    check.startedAt === undefined ||
-    check.url === null
-  ) {
-    return undefined;
-  }
+  if (check.url === null) return undefined;
   const url = URL.parse(check.url);
   const match = /^\/([^/]+\/[^/]+)\/actions\/runs\/([0-9]+)\/job\/[0-9]+$/.exec(
     url?.pathname ?? "",
@@ -112,7 +106,7 @@ const makeCheckEstimates = Effect.gen(function* () {
         }
         return run.workflow_id;
       }),
-    { capacity: 256, timeToLive: (exit) => (Exit.isSuccess(exit) ? "24 hours" : 0) },
+    { capacity: 256, timeToLive: (exit) => (Exit.isSuccess(exit) ? "24 hours" : "1 minute") },
   );
   const histories = yield* Cache.makeWith(
     (key: string) =>
@@ -128,7 +122,8 @@ const makeCheckEstimates = Effect.gen(function* () {
         const jobs = yield* get(`runs/${previous.id}/jobs?filter=latest&per_page=100`);
         return (yield* decodeJobs(jobs.body)).jobs;
       }),
-    { capacity: 128, timeToLive: (exit) => (Exit.isSuccess(exit) ? "1 hour" : 0) },
+    // Estimates are optional, so a failing lookup backs off instead of retrying every refresh.
+    { capacity: 128, timeToLive: (exit) => (Exit.isSuccess(exit) ? "1 hour" : "1 minute") },
   );
   const scope = yield* Effect.scope;
   const workers = Semaphore.makeUnsafe(8);
@@ -138,15 +133,17 @@ const makeCheckEstimates = Effect.gen(function* () {
     runIds: ReadonlyArray<string | undefined>,
     runs: ReadonlyArray<KnownWorkflowRun> | null,
     fingerprint: string,
+    cachedOnly: boolean,
   ) {
+    const read = <A, E, R>(cache: Cache.Cache<string, A, E, R>, key: string) =>
+      cachedOnly ? Cache.getSuccess(cache, key) : Effect.option(Cache.get(cache, key));
     const cacheKeyPrefix = `${fingerprint}\0${input.host}\0${input.repository}\0`;
     const workflowByRun = new Map(runs?.map((run) => [String(run.id), run.workflow_id]));
     if (runs === null) {
       const fetched = yield* Effect.forEach(
         new Set(runIds.filter((id) => id !== undefined)),
         (id) =>
-          Cache.get(workflowIdsByRun, `${cacheKeyPrefix}${id}`).pipe(
-            Effect.option,
+          read(workflowIdsByRun, `${cacheKeyPrefix}${id}`).pipe(
             Effect.map((workflowId) => [id, workflowId] as const),
           ),
         { concurrency: 3 },
@@ -161,9 +158,8 @@ const makeCheckEstimates = Effect.gen(function* () {
       yield* Effect.forEach(
         uniqueWorkflowIds,
         (id) =>
-          Cache.get(histories, `${cacheKeyPrefix}${id}`).pipe(
-            Effect.orElseSucceed(() => []),
-            Effect.map((jobs) => [id, jobs] as const),
+          read(histories, `${cacheKeyPrefix}${id}`).pipe(
+            Effect.map((jobs) => [id, Option.getOrElse(jobs, () => [])] as const),
           ),
         { concurrency: 3 },
       ),
@@ -187,28 +183,35 @@ const makeCheckEstimates = Effect.gen(function* () {
     runs: ReadonlyArray<KnownWorkflowRun> | null,
   ) {
     const runIds = checks.map((check) => runIdFor(input, check));
-    if (runIds.every((id) => id === undefined)) return checks;
+    // While any Actions job is unfinished, every Actions job gets an estimate so progress can
+    // weigh finished workflows too.
+    if (!runIds.some((id, index) => id !== undefined && checks[index]?.status === "pending")) {
+      return checks;
+    }
 
     const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
-    const enrich = Effect.gen(function* () {
-      const credential =
-        pinned ??
-        (yield* api.credential(input.host).pipe(
-          Effect.map((held) => ({
-            host: input.host,
-            token: held.token,
-            credentialFingerprint: held.fingerprint,
-            ...(held.source === undefined ? {} : { source: held.source }),
-          })),
-        ));
-      return yield* estimate(input, checks, runIds, runs, credential.credentialFingerprint).pipe(
+    const resolved = yield* Ref.make(Option.fromNullishOr(pinned));
+    const enrich = (credential: NonNullable<typeof pinned>, cachedOnly: boolean) =>
+      estimate(input, checks, runIds, runs, credential.credentialFingerprint, cachedOnly).pipe(
         Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, credential),
       );
-    });
     // The request can stop waiting while the service still owns the history lookup.
     const worker = yield* workers
       .withPermitsIfAvailable(1)(
-        enrich.pipe(
+        Effect.gen(function* () {
+          const credential =
+            pinned ??
+            (yield* api.credential(input.host).pipe(
+              Effect.map((held) => ({
+                host: input.host,
+                token: held.token,
+                credentialFingerprint: held.fingerprint,
+                ...(held.source === undefined ? {} : { source: held.source }),
+              })),
+            ));
+          yield* Ref.set(resolved, Option.some(credential));
+          return yield* enrich(credential, false);
+        }).pipe(
           Effect.timeoutOrElse({ duration: "20 seconds", orElse: () => Effect.succeed(checks) }),
           Effect.orElseSucceed(() => checks),
         ),
@@ -216,7 +219,21 @@ const makeCheckEstimates = Effect.gen(function* () {
       .pipe(Effect.forkIn(scope));
     return yield* Fiber.join(worker).pipe(
       Effect.map((result) => Option.getOrElse(result, () => checks)),
-      Effect.timeoutOrElse({ duration: "2 seconds", orElse: () => Effect.succeed(checks) }),
+      // One slow workflow history should not hide estimates that are already cached. The fallback
+      // reuses the worker's credential so it never starts (and abandons) a sign-in refresh.
+      Effect.timeoutOrElse({
+        duration: "2 seconds",
+        orElse: () =>
+          Ref.get(resolved).pipe(
+            Effect.flatMap(
+              Option.match({
+                onNone: () => Effect.succeed(checks),
+                onSome: (credential) => enrich(credential, true),
+              }),
+            ),
+            Effect.orElseSucceed(() => checks),
+          ),
+      }),
     );
   });
 });

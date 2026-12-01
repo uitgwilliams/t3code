@@ -36,12 +36,45 @@ export function estimateThreadCiProgress(checks: ReadonlyArray<PullRequestCheck>
     null,
   );
   const overrunMs = Math.max(0, ...timings.map((job) => -job.remainingMs));
+  const queuedCount = pending.filter(
+    (check) => check.queued === true && check.placeholder !== true,
+  ).length;
   const completeEstimate =
     state === "running" && timings.length === pending.length ? longest : null;
   return {
     state,
-    percent: state === "passed" ? 100 : (completeEstimate?.percent ?? null),
+    percent:
+      state === "passed"
+        ? 100
+        : state === "running" || state === "queued"
+          ? workDonePercent(checks, now)
+          : null,
     remainingMs: overrunMs > 0 ? null : (completeEstimate?.remainingMs ?? null),
     overrunMs,
+    queuedCount,
   };
+}
+
+/**
+ * Share of the run's estimated job time already spent. Jobs share a few self-hosted runners, so
+ * queued jobs count as work still to do instead of hiding progress until the queue drains.
+ */
+function workDonePercent(checks: ReadonlyArray<PullRequestCheck>, now: number) {
+  const jobs = checks.filter((check) => check.placeholder !== true && check.status !== "skipped");
+  const known = jobs.flatMap((check) => check.estimatedDurationMs ?? []);
+  if (known.length === 0) return null;
+  const typical = known.reduce((sum, duration) => sum + duration, 0) / known.length;
+  let total = 0;
+  let done = 0;
+  for (const check of jobs) {
+    // A finished check with no history (e.g. a non-Actions status) carries no measurable work.
+    const weight = check.estimatedDurationMs ?? (check.status === "pending" ? typical : 0);
+    total += weight;
+    if (check.status !== "pending") done += weight;
+    else if (check.queued !== true) {
+      const start = Date.parse(check.startedAt ?? "");
+      if (Number.isFinite(start)) done += Math.min(weight, Math.max(0, now - start));
+    }
+  }
+  return Math.min(99, Math.floor((100 * done) / total));
 }

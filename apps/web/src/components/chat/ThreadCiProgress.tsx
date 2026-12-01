@@ -62,15 +62,21 @@ export function ThreadCiProgress({
     running: gt("CI running"),
   }[estimate.state];
   const timing =
-    estimate.state !== "running"
+    estimate.state !== "running" && estimate.state !== "queued"
       ? null
       : estimate.overrunMs > 0
         ? gt("+{minutes} min over estimate", { minutes: Math.ceil(estimate.overrunMs / 60_000) })
-        : estimate.remainingMs === null
-          ? gt("Estimating…")
-          : gt("~{minutes} min left", {
+        : estimate.remainingMs !== null
+          ? gt("~{minutes} min left", {
               minutes: Math.max(1, Math.ceil(estimate.remainingMs / 60_000)),
-            });
+            })
+          : estimate.queuedCount > 0
+            ? gt("{count, plural, one {{count} job queued} other {{count} jobs queued}}", {
+                count: estimate.queuedCount,
+              })
+            : estimate.percent === null
+              ? gt("Estimating…")
+              : null;
 
   const occurrences = new Map<string, number>();
   return (
