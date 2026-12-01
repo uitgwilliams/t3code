@@ -131,6 +131,29 @@ export function splitLeadMembers(threads: readonly LeadThread[]) {
   };
 }
 
+export const LEAD_DONE_PAGE_SIZE = 20;
+
+export function visibleLeadMembers(
+  members: readonly LeadThread[],
+  currentThreadKey: string | null,
+  expanded: boolean,
+  doneExpanded: boolean,
+  doneLimit: number,
+) {
+  const { active, done } = splitLeadMembers(members);
+  const current = (thread: LeadThread) => projectLeadThreadKey(thread) === currentThreadKey;
+  return {
+    active,
+    done,
+    visibleActive: active
+      .filter((thread) => expanded || current(thread))
+      .toSorted(compareLeadMembers),
+    visibleDone: done.filter(
+      (thread, index) => (expanded && doneExpanded && index < doneLimit) || current(thread),
+    ),
+  };
+}
+
 export function displayWorkerTitle(leadTitle: string, workerTitle: string): string {
   const short = /^(.+?)\s+PM$/.exec(leadTitle.trim())?.[1];
   if (!short) return workerTitle;

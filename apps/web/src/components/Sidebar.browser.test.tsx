@@ -1204,7 +1204,7 @@ it.each(["folder", "settled"] as const)(
     const active = project(`lead-${mode}`);
     const settled = mode === "settled";
     const lead = {
-      ...threadShell(active.id, 50),
+      ...threadShell(active.id, settled ? 90 : 50),
       title: "Routing lead",
       pinnedAt: settled ? "2026-01-03T00:00:00.000Z" : null,
     };
@@ -1277,6 +1277,12 @@ it.each(["folder", "settled"] as const)(
       )!;
       if (shelf.getAttribute("aria-expanded") === "false") await act(() => shelf.click());
       await expect.element(screen.getByText(olderLead.title, { exact: true })).toBeInTheDocument();
+      for (const id of [lead.id, olderLead.id]) {
+        const toggle = screen.container.querySelector<HTMLButtonElement>(
+          `[data-thread-item$=":${id}"] [aria-label="Toggle project lead group"]`,
+        )!;
+        if (toggle.getAttribute("aria-expanded") !== "true") await act(() => toggle.click());
+      }
       await expect.element(screen.getByRole("button", { name: /^Done · 10/ })).toBeInTheDocument();
       await expect
         .element(screen.getByText(olderWorker.title, { exact: true }))
@@ -1288,6 +1294,7 @@ it.each(["folder", "settled"] as const)(
         scopedThreadKey(scopeThreadRef(olderLead.environmentId, olderLead.id)),
       );
     } else {
+      await screen.getByRole("button", { name: "Toggle project lead group" }).click();
       await expect
         .element(screen.getByText(workers[6]!.title, { exact: true }))
         .toBeInTheDocument();
@@ -1298,7 +1305,7 @@ it.each(["folder", "settled"] as const)(
   },
 );
 
-it("only loads in-scope lead families and omits nested workers from Working", async () => {
+it("loads only the opened lead family and omits nested workers from Working", async () => {
   const active = project("working-lead");
   const hidden = project("hidden-lead");
   const lead = threadShell(active.id, 80);
@@ -1347,8 +1354,11 @@ it("only loads in-scope lead families and omits nested workers from Working", as
       <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
     </SidebarProvider>,
   );
-  await expect.element(screen.getByText(worker.title, { exact: true })).toBeInTheDocument();
+  expect(mount).not.toHaveBeenCalled();
+  await expect.element(screen.getByText(worker.title, { exact: true })).not.toBeInTheDocument();
   expect(screen.container.querySelector('[data-testid="sidebar-working-header"]')).toBeNull();
+  await screen.getByRole("button", { name: "Toggle project lead group" }).click();
+  await expect.element(screen.getByText(worker.title, { exact: true })).toBeInTheDocument();
   expect(mount).toHaveBeenCalledWith(expect.anything(), lead.environmentId, lead.id);
   expect(mount).not.toHaveBeenCalledWith(
     expect.anything(),
@@ -1421,8 +1431,7 @@ it.each([
     const leadRow = toggle.element().closest("[data-thread-item]");
     const workerRow = workerTitle.element().closest("[data-thread-item]");
     for (const row of [leadRow, workerRow]) {
-      const host = row?.querySelector('[role="img"][aria-label="local"]');
-      expect(host?.querySelector(".lucide-server")).toBeInTheDocument();
+      expect(row?.querySelector('[role="img"][aria-label="local"]')).toBeNull();
       expect(row?.textContent).not.toContain("local");
     }
     expect(leadRow?.nextElementSibling).toBe(workerRow);
@@ -1438,6 +1447,19 @@ it.each([
       expect(pinnedCard?.querySelector('[aria-label="Toggle project lead group"]')).toBeNull();
       expect(leadRows[0]?.compareDocumentPosition(folder!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
       expect(leadRows[1]).toBe(leadRow);
+      expect(leadRow?.querySelector('[aria-label="Unpin thread"]')).toBeNull();
+
+      const selection = useThreadSelectionStore.getState();
+      selection.clearSelection();
+      using _clearSelection = { [Symbol.dispose]: selection.clearSelection };
+      await expect.element(screen.getByText("Thread 43", { exact: true })).not.toBeInTheDocument();
+      await toggle.click();
+      await screen.getByRole("button", { name: /^Done · 1/ }).click();
+      await screen.getByText("Thread 43", { exact: true }).click({ modifiers: ["Shift"] });
+      expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([
+        scopedThreadKey(threadRef),
+        scopedThreadKey(scopeThreadRef(worker.environmentId, ThreadId.make("thread-43"))),
+      ]);
     } else {
       expect(leadRows).toEqual([leadRow]);
     }

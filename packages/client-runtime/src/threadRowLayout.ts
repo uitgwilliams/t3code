@@ -91,6 +91,12 @@ const DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
   hidden: ["branch:wide"],
 };
 
+export const WEB_DEFAULT_CARD_STORED_LAYOUT: DefaultStoredLayout = {
+  ...DEFAULT_STORED_LAYOUT,
+  top: ["projectIcon", "title", "spacer", "time"],
+  middle: ["projectName"],
+};
+
 const ITEM_IDS = new Set<string>(SIDEBAR_ROW_ITEMS.map((item) => item.id));
 
 function parseToken(stored: string): Omit<SidebarRowToken, "key"> | null {

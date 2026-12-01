@@ -17,6 +17,12 @@ describe("SidebarRowLayoutRow", () => {
     const dialog = page.getByRole("dialog", { name: "Sidebar thread rows" });
     await expect.element(dialog).toBeVisible();
 
+    const topLine = () =>
+      [...dialog.element().querySelectorAll<HTMLElement>("[data-layout-item-line=top]")].map(
+        (item) => item.dataset.layoutKey,
+      );
+    expect(topLine()).toEqual(["projectIcon", "title", "spacer-0", "time"]);
+
     const releases: EventTarget[] = [];
     const record = (event: MouseEvent) => {
       if (event.target) releases.push(event.target);
@@ -25,22 +31,14 @@ describe("SidebarRowLayoutRow", () => {
     try {
       await userEvent.dragAndDrop(
         dialog.getByRole("button", { name: "Move Spacer" }).first(),
-        dialog.getByRole("button", { name: "Move Project name" }),
+        dialog.getByRole("button", { name: "Move Thread title", exact: true }),
         { steps: 10 },
       );
     } finally {
       document.removeEventListener("mouseup", record, true);
     }
 
-    const topLine = [
-      ...dialog.element().querySelectorAll<HTMLElement>("[data-layout-item-line=top]"),
-    ];
-    expect(topLine.map((item) => item.dataset.layoutKey)).toEqual([
-      "projectIcon",
-      "spacer-0",
-      "projectName",
-      "time",
-    ]);
+    expect(topLine()).toEqual(["projectIcon", "spacer-0", "title", "time"]);
     expect(releases).toHaveLength(1);
     expect(dialog.element().contains(releases[0] as Node)).toBe(true);
   });

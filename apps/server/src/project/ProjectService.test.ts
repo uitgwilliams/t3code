@@ -9,6 +9,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
   EventId,
+  EnvironmentId,
   ThreadId,
   type Project,
   ProjectId,
@@ -1297,6 +1298,8 @@ it.effect("validates, persists and clears the project's lead thread", () =>
     const leadId = ThreadId.make("thread:lead");
     const foreignId = ThreadId.make("thread:foreign");
     const archivedId = ThreadId.make("thread:archived-lead");
+    const delegatedId = ThreadId.make("thread:delegated-lead");
+    const childId = ThreadId.make("thread:child-lead");
     const now = DateTime.makeUnsafe("2026-11-30T18:00:00.000Z");
     const providerInstanceId = ProviderInstanceId.make("codex");
     for (const id of [projectId, otherProject]) {
@@ -1311,6 +1314,8 @@ it.effect("validates, persists and clears the project's lead thread", () =>
       [leadId, projectId],
       [foreignId, otherProject],
       [archivedId, projectId],
+      [delegatedId, projectId],
+      [childId, projectId],
     ] as const) {
       yield* projection.apply({
         id: EventId.make(`create:${id}`),
@@ -1328,7 +1333,19 @@ it.effect("validates, persists and clears the project's lead thread", () =>
           branch: null,
           worktreePath: null,
           activeProviderThreadId: null,
-          lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+          lineage:
+            id === childId
+              ? { rootThreadId: leadId, parentThreadId: leadId, relationshipToParent: "subagent" }
+              : { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+          ...(id === delegatedId
+            ? {
+                delegatedFrom: {
+                  environmentId: EnvironmentId.make("environment:parent"),
+                  threadId: leadId,
+                  title: "Lead",
+                },
+              }
+            : {}),
           forkedFrom: null,
           createdBy: "user",
           creationSource: "web",
@@ -1359,6 +1376,12 @@ it.effect("validates, persists and clears the project's lead thread", () =>
       (yield* updateLead("set-archived-lead", archivedId).pipe(Effect.flip))._tag,
       "ProjectInvalidError",
     );
+    for (const id of [delegatedId, childId]) {
+      assert.equal(
+        (yield* updateLead(`reject:${id}`, id).pipe(Effect.flip))._tag,
+        "ProjectInvalidError",
+      );
+    }
     assert.isNull((yield* updateLead("clear-lead", null)).leadThreadId);
     assert.isNull(Option.getOrThrow(yield* reloadedStore.get(projectId)).leadThreadId);
   }).pipe(

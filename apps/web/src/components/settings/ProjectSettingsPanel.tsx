@@ -804,6 +804,8 @@ function LeadThreadSetting({
       })
     : gt("Lead thread");
   const none = gt("None", { $context: "no lead thread selected" });
+  const unavailable = gt("The configured lead thread could not be found.");
+  const selectedLabel = lead?.title ?? (project.leadThreadId == null ? none : unavailable);
   return (
     <SettingsRow
       title={title}
@@ -814,7 +816,7 @@ function LeadThreadSetting({
         <div className="flex flex-wrap items-center justify-end gap-2">
           {project.leadThreadId != null && !lead ? <LeadMissingBadge /> : null}
           <Select
-            value={lead?.id ?? ""}
+            value={project.leadThreadId ?? ""}
             disabled={!canEdit}
             onValueChange={(value) => {
               const thread = candidates.find((candidate) => candidate.id === value);
@@ -826,13 +828,14 @@ function LeadThreadSetting({
             }}
           >
             <SelectTrigger size="sm" aria-label={title}>
-              <SelectValue>{lead?.title ?? none}</SelectValue>
+              <SelectValue>{selectedLabel}</SelectValue>
             </SelectTrigger>
             <SelectPopup>
               <SelectItem value="">{none}</SelectItem>
-              {lead && !candidates.some((thread) => thread.id === lead.id) ? (
-                <SelectItem value={lead.id} disabled>
-                  {lead.title}
+              {project.leadThreadId != null &&
+              !candidates.some((thread) => thread.id === project.leadThreadId) ? (
+                <SelectItem value={project.leadThreadId} disabled>
+                  {selectedLabel}
                 </SelectItem>
               ) : null}
               {candidates.map((thread) => (

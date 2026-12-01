@@ -1,3 +1,4 @@
+import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import { ProjectId, RunId, ThreadId, type ThreadPullRequestLink } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -135,7 +136,19 @@ it.each([
   ["missing", "hello", "hello", "hello"],
   ["other thread", "hello", "hello", "hello"],
   ["valid", "!directive", "!directive", "!direct !directive"],
-  ["valid", "!direct hello", "formatted !direct hello", "formatted !direct hello"],
+  ["valid", "!direct hello", "!direct hello", "!direct hello"],
+  [
+    "valid",
+    "!direct hello",
+    applyClaudePromptEffortPrefix("!direct hello", "ultrathink"),
+    "!direct Ultrathink:\nhello",
+  ],
+  [
+    "valid",
+    "hello",
+    applyClaudePromptEffortPrefix("hello", "ultrathink"),
+    "!direct Ultrathink:\nhello",
+  ],
 ] as const)("handles a %s submission for %s", (state, original, text, expected) => {
   const key = "test-worker";
   setProjectLeadUnlocked(key, true);

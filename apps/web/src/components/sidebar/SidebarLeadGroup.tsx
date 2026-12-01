@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
-import { Fragment, useState } from "react";
+import { Fragment } from "react";
+import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId, ScheduledTask, ThreadId } from "@t3tools/contracts";
 import { T, msg, useGT, useMessages } from "gt-react";
 import {
   ChevronDownIcon,
@@ -10,25 +12,20 @@ import {
   NetworkIcon,
 } from "lucide-react";
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
-import * as Schema from "effect/Schema";
-
-import { useLocalStorage } from "../../hooks/useLocalStorage";
-import { useEnvironmentQuery } from "../../state/query";
-import { serverEnvironment } from "../../state/server";
+import { environmentSnapshotAtom } from "../../state/shell";
+import { useProjectLeadFamilies } from "./useProjectLeadFamilies";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { ScheduledRelativeLabel } from "../settings/ScheduledTasksSettings";
 import {
-  compareLeadMembers,
   leadMemberBlocker,
   leadMemberNeedsInput,
   leadMemberOutcome,
   projectLeadThreadKey,
-  splitLeadMembers,
+  type visibleLeadMembers,
   type LeadThread,
 } from "./projectLead.logic";
 
-const PAGE_SIZE = 20;
 export const LeadIcon = NetworkIcon;
 const outcomes = {
   merged: msg("Merged", { $context: "project lead worker outcome" }),
@@ -76,11 +73,32 @@ export function LeadMissingBadge() {
   );
 }
 
+export function LoadOmittedProjectLead(props: {
+  environmentId: EnvironmentId;
+  leadThreadId: ThreadId;
+}) {
+  const snapshot = useAtomValue(environmentSnapshotAtom(props.environmentId));
+  useProjectLeadFamilies(
+    snapshot?.olderSettled != null &&
+      !snapshot.threads.some((thread) => thread.id === props.leadThreadId)
+      ? [props]
+      : [],
+  );
+  return null;
+}
+
 export function SidebarLeadGroup(props: {
   lead: LeadThread;
   compact?: boolean;
-  members: readonly LeadThread[];
-  currentThreadKey: string | null;
+  display: ReturnType<typeof visibleLeadMembers> & {
+    expanded: boolean;
+    doneExpanded: boolean;
+    doneLimit: number;
+  };
+  tasks: readonly ScheduledTask[];
+  onToggle: () => void;
+  onToggleDone: () => void;
+  onShowMoreDone: () => void;
   memberKind: (thread: LeadThread) => "worker" | "unmanaged" | null;
   renderLead: (details: SidebarLeadRowDetails) => ReactNode;
   renderMember: (thread: LeadThread, label: ReactNode) => ReactNode;
@@ -88,32 +106,19 @@ export function SidebarLeadGroup(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
-  const { lead, members } = props;
-  const leadKey = projectLeadThreadKey(lead);
-  const [expanded, setExpanded] = useLocalStorage(
-    `t3code:sidebar:lead:${leadKey}`,
-    true,
-    Schema.Boolean,
+  const { lead, display, tasks } = props;
+  const { active, done, visibleActive, visibleDone, expanded, doneExpanded, doneLimit } = display;
+  useProjectLeadFamilies(
+    expanded && !props.compact
+      ? [{ environmentId: lead.environmentId, leadThreadId: lead.id }]
+      : [],
   );
-  const [doneExpanded, setDoneExpanded] = useLocalStorage(
-    `t3code:sidebar:lead-done:${leadKey}`,
-    false,
-    Schema.Boolean,
-  );
-  const [doneLimit, setDoneLimit] = useState(PAGE_SIZE);
-  const tasks =
-    useEnvironmentQuery(
-      serverEnvironment.scheduledTasksLive({ environmentId: lead.environmentId, input: {} }),
-      m,
-    ).data?.tasks ?? [];
   const enabled = tasks.filter((task) => task.enabled);
   const bound = enabled.filter((task) => task.threadId === lead.id);
   const scheduledThreads = new Set(enabled.map((task) => task.threadId));
   const hasSchedule = (thread: LeadThread) =>
     thread.environmentId === lead.environmentId && scheduledThreads.has(thread.id);
-  const { active, done } = splitLeadMembers(members);
   const doneCount = done.length;
-  const current = (thread: LeadThread) => projectLeadThreadKey(thread) === props.currentThreadKey;
   const working = active.filter(
     (thread) => !leadMemberNeedsInput(thread) && isThreadWorking(thread),
   ).length;
@@ -221,7 +226,7 @@ export function SidebarLeadGroup(props: {
         className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-sidebar-row-hover"
         onClick={(event) => {
           event.stopPropagation();
-          setExpanded(!expanded);
+          props.onToggle();
         }}
       >
         <ChevronDownIcon aria-hidden className={expanded ? "size-3" : "size-3 -rotate-90"} />
@@ -246,10 +251,7 @@ export function SidebarLeadGroup(props: {
   return (
     <>
       {leadRow}
-      {active
-        .filter((thread) => expanded || current(thread))
-        .toSorted((a, b) => compareLeadMembers(a, b))
-        .map((thread) => renderNested(thread))}
+      {visibleActive.map((thread) => renderNested(thread))}
       {expanded
         ? bound.map((task) => (
             <li key={task.id} className="ms-5 list-none border-s border-sidebar-border">
@@ -271,7 +273,7 @@ export function SidebarLeadGroup(props: {
             type="button"
             aria-expanded={doneExpanded}
             className="flex w-full items-center gap-2 rounded-sm px-2 py-1 text-left text-xs text-muted-foreground hover:bg-sidebar-row-hover"
-            onClick={() => setDoneExpanded(!doneExpanded)}
+            onClick={props.onToggleDone}
           >
             <ChevronDownIcon
               className={doneExpanded ? "size-3" : "size-3 -rotate-90"}
@@ -290,17 +292,13 @@ export function SidebarLeadGroup(props: {
           </button>
         </li>
       ) : null}
-      {done
-        .filter(
-          (thread, index) => (expanded && doneExpanded && index < doneLimit) || current(thread),
-        )
-        .map((thread) => renderNested(thread, true))}
+      {visibleDone.map((thread) => renderNested(thread, true))}
       {expanded && doneExpanded && doneCount > doneLimit ? (
         <li className="ms-5 list-none border-s border-sidebar-border">
           <button
             type="button"
             className="w-full rounded-sm px-2 py-1 text-left text-xs text-muted-foreground hover:bg-sidebar-row-hover"
-            onClick={() => setDoneLimit(doneLimit + PAGE_SIZE)}
+            onClick={props.onShowMoreDone}
           >
             <T>Show more</T>
           </button>

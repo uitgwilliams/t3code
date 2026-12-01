@@ -59,7 +59,8 @@ import { updateClientSettings, useClientSettings } from "../../hooks/useSettings
 import { IssueGlyph } from "../issue/issuePresentation";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import {
-  DEFAULT_SIDEBAR_ROW_LAYOUT,
+  DEFAULT_THREAD_CARD_LAYOUT,
+  WEB_DEFAULT_CARD_STORED_LAYOUT,
   SIDEBAR_ROW_ITEMS,
   type SidebarRowItemForm,
   type SidebarRowItemId,
@@ -104,7 +105,9 @@ import { SettingResetButton, SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
 function saveLayout(layout: SidebarRowLayout) {
-  updateClientSettings({ sidebarRowLayout: storedSidebarRowLayout(layout) });
+  updateClientSettings({
+    sidebarRowLayout: storedSidebarRowLayout(layout, WEB_DEFAULT_CARD_STORED_LAYOUT),
+  });
 }
 
 function useItemLabel() {
@@ -117,9 +120,13 @@ export function SidebarRowLayoutRow() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const isDefault = isDefaultSidebarRowLayout(
-    resolveSidebarRowLayout(useClientSettings((settings) => settings.sidebarRowLayout)),
+    resolveSidebarRowLayout(
+      useClientSettings((settings) => settings.sidebarRowLayout),
+      WEB_DEFAULT_CARD_STORED_LAYOUT,
+    ),
+    WEB_DEFAULT_CARD_STORED_LAYOUT,
   );
-  const reset = () => saveLayout(DEFAULT_SIDEBAR_ROW_LAYOUT);
+  const reset = () => saveLayout(DEFAULT_THREAD_CARD_LAYOUT);
   const doneRef = useRef<HTMLButtonElement>(null);
   const sensorRef = useRef<SidebarPointerSensor | null>(null);
   return (
@@ -193,6 +200,7 @@ function SidebarRowLayoutEditor({
   const label = useItemLabel();
   const layout = resolveSidebarRowLayout(
     useClientSettings((settings) => settings.sidebarRowLayout),
+    WEB_DEFAULT_CARD_STORED_LAYOUT,
   );
   // Nothing moves while dragging: an insertion mark shows the drop spot, and the layout changes once
   // on drop. Positions are measured when the drag starts so the mark cannot shift its own target.
@@ -307,14 +315,20 @@ function SidebarRowLayoutEditor({
     const item = label(found.token.id);
     if (findSidebarRowToken(next, key) === null) {
       // A spacer moved to Hidden is removed, so focus goes to what now sits in its place.
-      const saved = resolveSidebarRowLayout(storedSidebarRowLayout(next))[found.line];
+      const saved = resolveSidebarRowLayout(
+        storedSidebarRowLayout(next, WEB_DEFAULT_CARD_STORED_LAYOUT),
+        WEB_DEFAULT_CARD_STORED_LAYOUT,
+      )[found.line];
       focusKeyRef.current = (saved[found.index] ?? saved[found.index - 1])?.key ?? null;
       setAnnouncement(gt("Removed {item}.", { item }));
     } else {
       // Saving renumbers spacers by position, so focus the token now at the moved one's place.
       const moved = findSidebarRowToken(next, key)!;
       focusKeyRef.current =
-        resolveSidebarRowLayout(storedSidebarRowLayout(next))[moved.line][moved.index]?.key ?? key;
+        resolveSidebarRowLayout(
+          storedSidebarRowLayout(next, WEB_DEFAULT_CARD_STORED_LAYOUT),
+          WEB_DEFAULT_CARD_STORED_LAYOUT,
+        )[moved.line][moved.index]?.key ?? key;
       setAnnouncement(
         gt("{item} moved to {line}, position {position} of {count}.", {
           item,
