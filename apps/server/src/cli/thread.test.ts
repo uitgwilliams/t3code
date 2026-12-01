@@ -99,6 +99,7 @@ it.effect("list includes delegated threads across pages and still leaves out sub
       delegatedFrom: { environmentId: "env-1", threadId: "remote", title: "Remote" },
     };
     const subagent = { ...item("child"), parentThreadId: "root", relationshipToParent: "subagent" };
+    const requestedDetails: Array<unknown> = [];
     using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
       Effect.succeed({
         call: (tool, args) => {
@@ -110,6 +111,13 @@ it.effect("list includes delegated threads across pages and still leaves out sub
               },
             });
           if (tool === "t3_thread_list") {
+            requestedDetails.push(args.detail);
+            if (args.detail === "full") {
+              const message = `Invalid parameters for tool 't3_thread_list': Unknown argument "detail". Accepted arguments: cursor.`;
+              return Effect.fail(
+                new McpBridge.AcpMcpBridgeError({ message, rpcError: { code: -32602, message } }),
+              );
+            }
             const all = args.includeSubagents ? [root, subagent, delegated] : [root];
             const cursor = Number(args.cursor);
             return Effect.succeed({
@@ -141,6 +149,7 @@ it.effect("list includes delegated threads across pages and still leaves out sub
       listed.map((entry) => entry.threadId),
       ["root", "delegated"],
     );
+    assert.deepStrictEqual(requestedDetails, ["full", undefined, "full", undefined]);
   }).pipe(
     Effect.scoped,
     Effect.provide(
