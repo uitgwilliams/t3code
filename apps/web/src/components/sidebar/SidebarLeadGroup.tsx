@@ -1,13 +1,21 @@
 import type { ReactNode } from "react";
 import { Fragment, useState } from "react";
 import { T, msg, useGT, useMessages } from "gt-react";
-import { BotMessageSquareIcon, ChevronDownIcon, ClockIcon } from "lucide-react";
+import {
+  BotMessageSquareIcon,
+  ChevronDownIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
+  ClockIcon,
+  FileCheckIcon,
+} from "lucide-react";
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import * as Schema from "effect/Schema";
 
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { ScheduledRelativeLabel } from "../settings/ScheduledTasksSettings";
 import {
@@ -21,7 +29,7 @@ import {
 } from "./projectLead.logic";
 
 const PAGE_SIZE = 20;
-const LeadIcon = BotMessageSquareIcon;
+export const LeadIcon = BotMessageSquareIcon;
 const outcomes = {
   merged: msg("Merged", { $context: "project lead worker outcome" }),
   failed: msg("Failed", { $context: "project lead worker outcome" }),
@@ -45,6 +53,13 @@ const outcomeClasses = {
   merged: "text-success-foreground",
   reviewed: "text-info-foreground",
   reported: "text-muted-foreground",
+};
+
+const outcomeIcons = {
+  failed: CircleAlertIcon,
+  merged: PullRequestGlyph.merged,
+  reviewed: FileCheckIcon,
+  reported: CircleCheckIcon,
 };
 
 export function LeadMissingBadge() {
@@ -132,6 +147,8 @@ export function SidebarLeadGroup(props: {
   ] as const;
   const needsInput = active.filter(leadMemberNeedsInput).length;
   const renderNested = (thread: LeadThread, doneRow = false) => {
+    const outcome = leadMemberOutcome(thread);
+    const OutcomeIcon = outcomeIcons[outcome];
     const blocker = doneRow ? null : leadMemberBlocker(thread, hasSchedule(thread));
     return (
       <Fragment key={projectLeadThreadKey(thread)}>
@@ -139,11 +156,18 @@ export function SidebarLeadGroup(props: {
           thread,
           <>
             {doneRow ? (
-              <span
-                className={`shrink-0 rounded border border-sidebar-border px-1 text-2xs ${outcomeClasses[leadMemberOutcome(thread)]}`}
+              <SharedTooltipTrigger
+                render={
+                  <span
+                    role="img"
+                    aria-label={m(outcomes[outcome])}
+                    className={outcomeClasses[outcome]}
+                  />
+                }
+                label={m(outcomes[outcome])}
               >
-                {m(outcomes[leadMemberOutcome(thread)])}
-              </span>
+                <OutcomeIcon className="size-3.5" aria-hidden />
+              </SharedTooltipTrigger>
             ) : null}
             {blocker ? (
               <SharedTooltipTrigger

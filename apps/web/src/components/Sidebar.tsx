@@ -189,7 +189,7 @@ import {
   resolveThreadRouteTarget,
 } from "../threadRoutes";
 import type { SidebarThreadSummary } from "../types";
-import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
+import { resolveSidebarRowLayout, type SidebarRowLayout } from "./sidebar/sidebarRowLayout";
 import { cn } from "~/lib/utils";
 import { ProjectEnvironmentBadge } from "./ProjectEnvironmentBadge";
 import { ProjectRowActions } from "./ProjectComboboxRow";
@@ -359,6 +359,17 @@ export const sidebarProviderEntriesAtom = Atom.make((get) => {
   }
   return !changed && previous !== null ? previous : next;
 }).pipe(Atom.withLabel("sidebar-provider-entries"));
+
+const PINNED_LEAD_LAYOUT: SidebarRowLayout = {
+  top: [
+    { id: "title", form: "truncate", key: "title" },
+    { id: "time", form: null, key: "time" },
+  ],
+  middle: [],
+  bottom: [],
+  hidden: [],
+  keepLines: [],
+};
 
 const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map();
 const EMPTY_THREADS: readonly EnvironmentThreadShell[] = [];
@@ -3735,8 +3746,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       const nested = nestedUnderLeadTitle !== undefined;
                       const isCard =
                         section === "active" || section === "pinned" || section === "working";
-                      const rowVariant =
-                        leadDetails && (folderRow || folderLeadCopy || section === "pinned")
+                      const pinnedLeadCard =
+                        leadDetails !== undefined &&
+                        section === "pinned" &&
+                        projectFolders !== null;
+                      const rowVariant = pinnedLeadCard
+                        ? "card"
+                        : leadDetails && (folderRow || folderLeadCopy || section === "pinned")
                           ? "folder-multiline"
                           : nested
                             ? section === "settled"
@@ -3771,7 +3787,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           leadRelated={leadRelated || nested || leadDetails !== undefined}
                           navigationKey={folderLeadCopy ? `project-lead:${threadKey}` : undefined}
                           nestedUnderLeadTitle={nestedUnderLeadTitle}
-                          layout={rowLayout}
+                          layout={pinnedLeadCard ? PINNED_LEAD_LAYOUT : rowLayout}
                           navigationParent={
                             folderRow ??
                             (section === "working" || section === "snoozed" || section === "settled"

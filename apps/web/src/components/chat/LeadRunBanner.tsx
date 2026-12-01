@@ -1,9 +1,10 @@
 import { Link } from "@tanstack/react-router";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { T, Var } from "gt-react";
-import { CrownIcon, TriangleAlertIcon } from "lucide-react";
+import { TriangleAlertIcon } from "lucide-react";
 
 import { buildThreadRouteParams } from "../../threadRoutes";
+import { LeadIcon } from "../sidebar/SidebarLeadGroup";
 import { Button } from "../ui/button";
 import { ComposerBanner } from "./ComposerBanner";
 import { CollapsedComposerStopAction } from "./ComposerPrimaryActions";
@@ -22,7 +23,7 @@ export function LeadRunBanner(props: {
     <ComposerBanner.Root detached density="comfortable">
       <ComposerBanner.Row layout="wrap-actions" className="gap-y-2 px-2 py-1">
         <ComposerBanner.Icon className="size-8 rounded-md bg-primary/10 text-primary [&>svg]:size-4">
-          <CrownIcon />
+          <LeadIcon aria-hidden />
         </ComposerBanner.Icon>
         <ComposerBanner.Content className="flex-col items-start gap-0">
           <span className="font-medium">

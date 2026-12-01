@@ -1377,9 +1377,22 @@ it.each([
     const projectRef = scopeProjectRef(active.environmentId, active.id);
     const previousSettings = getClientSettings();
     using _settings = { [Symbol.dispose]: () => __setClientSettingsForTests(previousSettings) };
-    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: folders });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: folders,
+      boringSidebarMultilineRows: true,
+    });
     vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: lead.id }]);
-    vi.mocked(useQuietThreadShells).mockReturnValue([lead, worker]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      lead,
+      worker,
+      {
+        ...worker,
+        ...threadShell(active.id, 43),
+        delegatedFrom: worker.delegatedFrom,
+        settledOverride: "settled",
+      },
+    ]);
     vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
     vi.mocked(useHandleNewThread).mockReturnValue({
       activeDraftThread: null,
@@ -1409,7 +1422,12 @@ it.each([
     const folder = screen.container.querySelector('[data-testid="sidebar-project-folder"]');
     if (folders && pinned) {
       expect(leadRows).toHaveLength(2);
-      expect(leadRows[0]?.querySelector("[aria-expanded]")).toBeNull();
+      const pinnedCard = leadRows[0]?.querySelector('[data-testid="sidebar-row-card"]');
+      const marker = pinnedCard?.querySelector('[aria-label="Project lead"]');
+      expect(marker?.previousElementSibling?.textContent).toBe(lead.title);
+      expect(marker?.closest(".flex-1")?.textContent).not.toContain("1 done");
+      expect(pinnedCard?.textContent).toContain("1 done");
+      expect(pinnedCard?.querySelector('[aria-label="Toggle project lead group"]')).toBeNull();
       expect(leadRows[0]?.compareDocumentPosition(folder!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
       expect(leadRows[1]).toBe(leadRow);
     } else {
