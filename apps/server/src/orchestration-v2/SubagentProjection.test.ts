@@ -427,6 +427,97 @@ it("waits for nested work and retains the report across monitor acknowledgements
     ],
   });
   assert.equal(afterMonitorEnded.resultRun?.id, ended.id);
+
+  // An active PR watch holds the delegated task while awaited, and PR watch wakes count as work.
+  const baseWatch = {
+    startedAt: "2026-07-24T09:15:00.000Z",
+    headSha: "abc1234",
+    failedChecks: [],
+    passed: false,
+    passedChecks: [],
+    remarksThrough: "2026-07-24T09:15:00.000Z",
+    remarkIds: [],
+    conflicting: false,
+    wakes: 0,
+  };
+  const prLink = (watch?: typeof baseWatch & { checksPending?: boolean; until?: "merged" }) => ({
+    host: "github.com",
+    repository: "acme/app",
+    number: 42,
+    url: "https://github.com/acme/app/pull/42",
+    source: "agent" as const,
+    linkedAt: "2026-07-24T09:15:00.000Z",
+    snapshot: null,
+    stack: null,
+    ...(watch === undefined ? {} : { watch }),
+  });
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      thread: { pullRequests: [prLink({ ...baseWatch, checksPending: true })] },
+    }).state,
+    "waiting_for_children",
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      thread: { pullRequests: [prLink({ ...baseWatch, checksPending: false, until: "merged" })] },
+    }).state,
+    "waiting_for_children",
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      thread: { pullRequests: [prLink({ ...baseWatch, checksPending: false })] },
+    }).state,
+    "result_available",
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      thread: { pullRequests: [prLink()] },
+    }).state,
+    "result_available",
+  );
+  const prWake = { ...report, id: RunId.make("pr-wake"), ordinal: 5 };
+  const prWakeMessage = {
+    ...artifacts.message,
+    runId: prWake.id,
+    notification: {
+      source: {
+        kind: "monitor" as const,
+        pullRequest: {
+          host: "github.com",
+          repository: "acme/app",
+          number: 42,
+          watchStartedAt: baseWatch.startedAt,
+          headSha: null,
+        },
+      },
+      outcome: "updated" as const,
+      summary: "#42: new comments",
+    },
+  };
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      runs: [run, report, prWake],
+      messages: [prWakeMessage],
+    }).resultRun?.id,
+    prWake.id,
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      runs: [
+        run,
+        report,
+        { ...prWake, status: "queued" as const, startedAt: null, completedAt: null },
+      ],
+      messages: [prWakeMessage],
+    }).state,
+    "working",
+  );
 });
 
 it("keeps the report when a run queued behind it ends without assistant text", () => {

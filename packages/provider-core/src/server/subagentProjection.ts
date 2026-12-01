@@ -18,7 +18,10 @@ import type {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  pullRequestWatchHoldsCompletion,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -250,6 +253,7 @@ export function monitorUpdateRunIds(
       .filter(
         (message) =>
           message.notification?.source.kind === "monitor" &&
+          message.notification.source.pullRequest === undefined &&
           message.notification.outcome === "updated",
       )
       .map((message) => message.runId),
@@ -414,6 +418,7 @@ export function subagentHoldsCompletion(
  */
 export function delegatedTaskProgress(
   projection: {
+    readonly thread?: Pick<OrchestrationV2AppThread, "pullRequests"> | undefined;
     readonly runs: OrchestrationV2ThreadProjection["runs"];
     readonly messages: ReadonlyArray<
       Pick<OrchestrationV2ConversationMessage, "runId" | "notification" | "createdBy">
@@ -453,7 +458,8 @@ export function delegatedTaskProgress(
     projection.subagents.some(subagentHoldsCompletion) ||
     projection.providerThreads.some((thread) =>
       backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
-    );
+    ) ||
+    pullRequestWatchHoldsCompletion(projection.thread?.pullRequests);
   const resultRun = workRuns
     .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
     .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];

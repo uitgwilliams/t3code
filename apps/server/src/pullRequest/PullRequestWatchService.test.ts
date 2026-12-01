@@ -295,23 +295,41 @@ describe("PullRequestWatchService", () => {
     }),
   );
 
-  it.effect("refuses a watch from a subagent thread, whose parent owns the pull request", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeHarness({
-        thread: {
-          ...makeThread([makeLink(1, { headBranch: "feature" })]),
-          lineage: {
-            rootThreadId: ThreadId.make("parent"),
-            parentThreadId: ThreadId.make("parent"),
-            relationshipToParent: "subagent",
+  it.effect(
+    "allows a delegated child to watch and unwatch, while refusing provider-native subagents",
+    () =>
+      Effect.gen(function* () {
+        const subagentLineage = {
+          rootThreadId: ThreadId.make("parent"),
+          parentThreadId: ThreadId.make("parent"),
+          relationshipToParent: "subagent" as const,
+        };
+        const delegated = yield* makeHarness({
+          thread: {
+            ...makeThread([makeLink(1, { headBranch: "feature" })]),
+            creationSource: "mcp",
+            lineage: subagentLineage,
           },
-        },
-      });
-      const error = yield* harness
-        .setWatching(true, { repository: "t3tools/t3code", number: 1 })
-        .pipe(Effect.flip);
-      expect(error).toMatchObject({ _tag: "PullRequestWatchFromSubagentError" });
-      expect(yield* Ref.get(harness.commands)).toEqual([]);
-    }),
+        });
+        yield* delegated.setWatching(true, { repository: "t3tools/t3code", number: 1 });
+        yield* delegated.setWatching(false, { repository: "t3tools/t3code", number: 1 });
+        expect(yield* Ref.get(delegated.commands)).toMatchObject([
+          { type: "thread.pull-request.watch", number: 1, watching: true },
+          { type: "thread.pull-request.watch", number: 1, watching: false },
+        ]);
+
+        const providerNative = yield* makeHarness({
+          thread: {
+            ...makeThread([makeLink(1, { headBranch: "feature" })]),
+            creationSource: "provider",
+            lineage: subagentLineage,
+          },
+        });
+        const error = yield* providerNative
+          .setWatching(true, { repository: "t3tools/t3code", number: 1 })
+          .pipe(Effect.flip);
+        expect(error).toMatchObject({ _tag: "PullRequestWatchFromSubagentError" });
+        expect(yield* Ref.get(providerNative.commands)).toEqual([]);
+      }),
   );
 });

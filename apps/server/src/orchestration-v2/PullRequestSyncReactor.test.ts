@@ -269,6 +269,7 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
               .map((thread) => ({
                 id: thread.id,
                 projectId: thread.projectId,
+                creationSource: "web" as const,
                 lineage: {
                   parentThreadId: null,
                   relationshipToParent: null,

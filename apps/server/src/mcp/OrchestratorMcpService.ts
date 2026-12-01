@@ -157,6 +157,10 @@ const TASK_WAKE_EVENTS = [
   { thread: "child", eventType: "subagent.updated" },
   { thread: "child", eventType: "provider-thread.updated" },
   { thread: "child", eventType: "runtime-request.updated" },
+  { thread: "child", eventType: "thread.pull-request-synced" },
+  { thread: "child", eventType: "thread.pull-request-link-updated" },
+  { thread: "child", eventType: "thread.settled" },
+  { thread: "child", eventType: "thread.archived" },
 ] as const;
 const SECRET_REQUEST_POLL_INTERVAL_MS = 500;
 const MAX_LISTED_TASKS = 10;
@@ -3271,16 +3275,26 @@ const make = Effect.gen(function* () {
             .filter((message) => message.senderThreadId === scope.thread.threadId)
             .map((message) => message.id),
         );
+        const prWatchWakeMessageIds = new Set(
+          stopped.messages
+            .filter(
+              (message) =>
+                message.notification?.source.kind === "monitor" &&
+                message.notification.source.pullRequest !== undefined,
+            )
+            .map((message) => message.id),
+        );
         for (const run of stopped.runs) {
           if (
             run.status !== "queued" ||
             (run.delegatedTaskId !== input.taskId &&
               run.id !== current.childRunId &&
-              !parentMessageIds.has(run.userMessageId))
+              !parentMessageIds.has(run.userMessageId) &&
+              !prWatchWakeMessageIds.has(run.userMessageId))
           )
             continue;
           // Stop preserves the queue for Resume. Cancelling a task must also
-          // remove its queued turns, including the parent's follow-ups and held ones.
+          // remove its queued turns, including parent follow-ups, PR watch wakes, and held ones.
           yield* threadManagement
             .dispatch({
               type: "queued-run.cancel",

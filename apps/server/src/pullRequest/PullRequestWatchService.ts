@@ -1,5 +1,6 @@
 import {
   CommandId,
+  isProviderNativeSubagentThread,
   ThreadId,
   type OrchestrationV2ThreadShell,
   type PullRequestChecksState,
@@ -40,7 +41,7 @@ export class PullRequestWatchFromSubagentError extends Schema.TaggedError<PullRe
   {},
 ) {
   override get message(): string {
-    return "This thread is a subagent, so it cannot watch pull requests. Its parent thread owns the pull request: finish your task and report back instead.";
+    return "This thread is a provider-native subagent, so it cannot watch pull requests.";
   }
 }
 
@@ -113,7 +114,7 @@ const make = Effect.gen(function* () {
       threadPullRequestsOf(shell).find(
         (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, target),
       );
-    if (watching && thread.lineage.relationshipToParent === "subagent") {
+    if (watching && isProviderNativeSubagentThread(thread)) {
       return yield* new PullRequestWatchFromSubagentError();
     }
     const before = watchedLink(thread);

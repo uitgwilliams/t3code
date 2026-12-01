@@ -1,7 +1,8 @@
-import type {
-  ExecutionEnvironmentCapabilities,
-  ThreadId,
-  ThreadPullRequestKey,
+import {
+  isProviderNativeSubagentThread,
+  type ExecutionEnvironmentCapabilities,
+  type ThreadId,
+  type ThreadPullRequestKey,
 } from "@t3tools/contracts";
 import type { EnvironmentThreadShell } from "./state/models.ts";
 import { normalizeThreadPullRequestKey } from "./threadPullRequests.ts";
@@ -13,15 +14,23 @@ export function threadPullRequestLinkMode(
   return capabilities ? ("multiple" as const) : ("unsupported" as const);
 }
 
-/** The server refuses new watches on settled, archived, and subagent threads. */
+/** The server refuses new watches on settled, archived, and provider-native subagent threads. */
 export function canStartThreadPullRequestWatch(
-  thread: Pick<EnvironmentThreadShell, "archivedAt" | "settledAt" | "settledOverride" | "lineage">,
+  thread: Pick<
+    EnvironmentThreadShell,
+    "archivedAt" | "settledAt" | "settledOverride" | "lineage"
+  > & {
+    readonly source: Pick<EnvironmentThreadShell["source"], "creationSource">;
+  },
 ): boolean {
   return (
     thread.archivedAt === null &&
     thread.settledAt === null &&
     thread.settledOverride !== "settled" &&
-    thread.lineage.relationshipToParent !== "subagent"
+    !isProviderNativeSubagentThread({
+      lineage: thread.lineage,
+      creationSource: thread.source.creationSource,
+    })
   );
 }
 

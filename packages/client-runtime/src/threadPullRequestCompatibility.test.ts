@@ -65,7 +65,8 @@ describe("thread pull request capability negotiation", () => {
       settledAt: null,
       settledOverride: null,
       lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: input.threadId },
-    } as const;
+      source: { creationSource: "web" as const },
+    };
     expect(canStartThreadPullRequestWatch(active)).toBe(true);
     expect(canStartThreadPullRequestWatch({ ...active, settledOverride: "active" })).toBe(true);
     expect(canStartThreadPullRequestWatch({ ...active, settledOverride: "settled" })).toBe(false);
@@ -79,6 +80,14 @@ describe("thread pull request capability negotiation", () => {
       canStartThreadPullRequestWatch({
         ...active,
         lineage: { ...active.lineage, relationshipToParent: "subagent" },
+        source: { creationSource: "mcp" as const },
+      }),
+    ).toBe(true);
+    expect(
+      canStartThreadPullRequestWatch({
+        ...active,
+        lineage: { ...active.lineage, relationshipToParent: "subagent" },
+        source: { creationSource: "provider" as const },
       }),
     ).toBe(false);
   });

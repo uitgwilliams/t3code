@@ -1,6 +1,7 @@
 import {
   CommandId,
   isOrchestrationV2WorkActive,
+  isProviderNativeSubagentThread,
   MessageId,
   type OrchestrationV2Notification,
   type PullRequestActivity,
@@ -581,7 +582,7 @@ export const make = Effect.gen(function* () {
   const endsWithoutRead = ({ thread }: WatchTarget): WatchEndReason | undefined =>
     thread.settledOverride === "settled" || thread.settledAt !== null
       ? "settled"
-      : thread.lineage.relationshipToParent === "subagent"
+      : isProviderNativeSubagentThread(thread)
         ? "subagent"
         : undefined;
 

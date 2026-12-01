@@ -1087,9 +1087,35 @@ describe("OrchestratorMcpService", () => {
       } as unknown as OrchestrationV2ThreadProjection;
       const childProjection = {
         thread: { id: childThreadId, title: "Child" },
-        runs: [{ id: childRunId, status: "running" }],
+        runs: [
+          { id: childRunId, status: "running" },
+          {
+            id: RunId.make("run:mcp-cancel-pr-watch-queued"),
+            status: "queued",
+            userMessageId: MessageId.make("message:mcp-cancel-pr-watch-queued"),
+          },
+        ],
         contextTransfers: [],
-        messages: [],
+        messages: [
+          {
+            id: MessageId.make("message:mcp-cancel-pr-watch-queued"),
+            role: "user",
+            notification: {
+              source: {
+                kind: "monitor",
+                pullRequest: {
+                  host: "github.com",
+                  repository: "acme/app",
+                  number: 42,
+                  watchStartedAt: "2026-10-02T12:00:00.000Z",
+                  headSha: null,
+                },
+              },
+              outcome: "updated",
+              summary: "#42: new comments",
+            },
+          },
+        ],
         subagents: [],
         providerThreads: [],
         providerTurns: [],
@@ -1149,7 +1175,7 @@ describe("OrchestratorMcpService", () => {
         assert.equal(result.status, "cancel_requested");
         assert.deepEqual(
           (yield* Ref.get(dispatched)).map((command) => (command as { type: string }).type),
-          ["thread.stop", "delegated_task.completion-delivery.dispose"],
+          ["thread.stop", "queued-run.cancel", "delegated_task.completion-delivery.dispose"],
         );
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
     }),

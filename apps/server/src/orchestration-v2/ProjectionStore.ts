@@ -217,7 +217,13 @@ export type ProjectionLimitRecoveryCandidate = Pick<
 
 export type ProjectionThreadPullRequests = Pick<
   OrchestrationV2AppThread,
-  "id" | "projectId" | "lineage" | "settledOverride" | "settledAt" | "pullRequests"
+  | "id"
+  | "projectId"
+  | "creationSource"
+  | "lineage"
+  | "settledOverride"
+  | "settledAt"
+  | "pullRequests"
 >;
 
 export type ProjectionSettlementCandidate = Pick<
@@ -9408,6 +9414,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 Effect.map((thread): ProjectionThreadPullRequests => ({
                   id: thread.id,
                   projectId: thread.projectId,
+                  creationSource: thread.creationSource,
                   lineage: thread.lineage,
                   settledOverride: thread.settledOverride,
                   settledAt: thread.settledAt,
