@@ -352,6 +352,7 @@ export const make = Effect.gen(function* () {
       threadId: target.thread.id,
       ...identityOf(target.link),
       startedAt: target.watch.startedAt,
+      delegatedTaskIdBefore: target.watch.delegatedTaskId ?? null,
       watch: next,
       ...checksPendingBeforeOf(target),
       ...(endedWatch === undefined ? {} : { endedWatch }),
@@ -504,12 +505,14 @@ export const make = Effect.gen(function* () {
       threadId: first.target.thread.id,
       ...identityOf(first.target.link),
       startedAt: first.target.watch.startedAt,
+      delegatedTaskIdBefore: first.target.watch.delegatedTaskId ?? null,
       watch: first.next,
       ...checksPendingBeforeOf(first.target),
       ...(first.endedWatch === undefined ? {} : { endedWatch: first.endedWatch }),
       others: rest.map((item) => ({
         ...identityOf(item.target.link),
         startedAt: item.target.watch.startedAt,
+        delegatedTaskIdBefore: item.target.watch.delegatedTaskId ?? null,
         watch: item.next,
         ...checksPendingBeforeOf(item.target),
         ...(item.endedWatch === undefined ? {} : { endedWatch: item.endedWatch }),
@@ -537,13 +540,18 @@ export const make = Effect.gen(function* () {
   });
 
   const sendHeld = Effect.suspend(() => {
-    const byThread = new Map<string, Array<HeldWake>>();
+    const batches = new Map<string, Array<HeldWake>>();
     for (const item of held) {
-      byThread.set(item.target.thread.id, [...(byThread.get(item.target.thread.id) ?? []), item]);
+      // Keep each task's notices in its own queued wake so cancellation can remove it whole.
+      const { thread, watch } = item.target;
+      const key = `${thread.id.length}:${thread.id}${watch.delegatedTaskId ?? ""}`;
+      const batch = batches.get(key);
+      if (batch === undefined) batches.set(key, [item]);
+      else batch.push(item);
     }
     held = [];
     return Effect.forEach(
-      byThread.values(),
+      batches.values(),
       ([first, ...rest]) =>
         rest.length === 0
           ? sendOne(first!)

@@ -66,6 +66,11 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
+import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -325,6 +330,130 @@ const seedProject = (input: {
       },
     }),
   );
+
+const delegatedWatchFixture = Effect.fnUntraced(function* (fixtureId: string) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const sink = yield* EventSink.EventSinkV2;
+  const projectId = ProjectId.make(`runtime-delegated-pr-watch-${fixtureId}`);
+  yield* seedProject({
+    projectId,
+    title: "Delegated PR watch",
+    workspaceRoot: "/workspace/delegated-pr-watch",
+    defaultModelSelection: null,
+    createdAt: "2026-10-01T00:00:00.000Z",
+  });
+
+  const spawnChild = (label: string) =>
+    Effect.gen(function* () {
+      const name = `${fixtureId}-${label}`;
+      const parentThreadId = ThreadId.make(`runtime-delegated-pr-watch-parent-${name}`);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`delegated-pr-watch-parent-create-${name}`),
+        threadId: parentThreadId,
+        projectId,
+        title: `Parent ${name}`,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`delegated-pr-watch-parent-msg-${name}`),
+        threadId: parentThreadId,
+        messageId: MessageId.make(`delegated-pr-watch-parent-msg-${name}`),
+        text: "Delegate PR ownership to a worker.",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+      const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        createdBy: "agent",
+        creationSource: "mcp",
+        commandId: CommandId.make(`delegated-pr-watch-delegate-${name}`),
+        parentThreadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Own PR end to end, including watching CI and reviews.",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        completionWake: "always",
+      });
+      const now = yield* DateTime.now;
+      const latestParentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`delegated-pr-watch-parent-done-${name}`),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: parentRun.id,
+            occurredAt: now,
+            payload: { ...latestParentRun, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+      const childThreadId = task.childThreadId!;
+      return { parentThreadId, childThreadId, taskId: task.id };
+    });
+
+  const completeChildRun = (
+    childThreadId: ThreadId,
+    run: OrchestrationV2Run,
+    reply: string,
+    tag: string,
+  ) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      yield* sink.write({
+        commandId: CommandId.make(`delegated-pr-watch-complete-${fixtureId}-${tag}`),
+        events: [
+          {
+            id: EventId.make(`delegated-pr-watch-reply-${fixtureId}-${tag}`),
+            type: "message.updated",
+            threadId: childThreadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              id: MessageId.make(`delegated-pr-watch-reply-${fixtureId}-${tag}`),
+              threadId: childThreadId,
+              runId: run.id,
+              nodeId: run.rootNodeId,
+              role: "assistant",
+              text: reply,
+              attachments: [],
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "server",
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make(`delegated-pr-watch-run-done-${fixtureId}-${tag}`),
+            type: "run.updated",
+            threadId: childThreadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      yield* orchestrator.recoverDelegatedTasks;
+    });
+
+  return { projectId, spawnChild, completeChildRun };
+});
 
 const moveProject = (projectId: ProjectId, workspaceRoot: string, updatedAt: string) =>
   Effect.flatMap(ProjectStore.ProjectStoreV2, (projects) =>
@@ -8441,123 +8570,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const sink = yield* EventSink.EventSinkV2;
         const projections = yield* ProjectionStore.ProjectionStoreV2;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const projectId = ProjectId.make("runtime-delegated-pr-watch-project");
-        yield* seedProject({
-          projectId,
-          title: "Delegated PR watch",
-          workspaceRoot: "/workspace/delegated-pr-watch",
-          defaultModelSelection: null,
-          createdAt: "2026-10-01T00:00:00.000Z",
-        });
-
-        const spawnChild = (name: string) =>
-          Effect.gen(function* () {
-            const parentThreadId = ThreadId.make(`runtime-delegated-pr-watch-parent-${name}`);
-            yield* orchestrator.dispatch({
-              type: "thread.create",
-              createdBy: "user",
-              creationSource: "web",
-              commandId: CommandId.make(`delegated-pr-watch-parent-create-${name}`),
-              threadId: parentThreadId,
-              projectId,
-              title: `Parent ${name}`,
-              modelSelection,
-              runtimeMode: "full-access",
-              interactionMode: "default",
-              branch: null,
-              worktreePath: null,
-            });
-            yield* orchestrator.dispatch({
-              type: "message.dispatch",
-              createdBy: "user",
-              creationSource: "web",
-              commandId: CommandId.make(`delegated-pr-watch-parent-msg-${name}`),
-              threadId: parentThreadId,
-              messageId: MessageId.make(`delegated-pr-watch-parent-msg-${name}`),
-              text: "Delegate PR ownership to a worker.",
-              attachments: [],
-              modelSelection,
-              dispatchMode: { type: "start_immediately" },
-            });
-            const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
-            yield* orchestrator.dispatch({
-              type: "delegated_task.request",
-              createdBy: "agent",
-              creationSource: "mcp",
-              commandId: CommandId.make(`delegated-pr-watch-delegate-${name}`),
-              parentThreadId,
-              parentRunId: parentRun.id,
-              parentNodeId: parentRun.rootNodeId!,
-              task: "Own PR end to end, including watching CI and reviews.",
-              modelSelection,
-              runtimeMode: "full-access",
-              interactionMode: "default",
-              completionWake: "always",
-            });
-            const now = yield* DateTime.now;
-            const latestParentRun = (yield* orchestrator.getThreadProjection(parentThreadId))
-              .runs[0]!;
-            yield* sink.write({
-              events: [
-                {
-                  id: EventId.make(`delegated-pr-watch-parent-done-${name}`),
-                  type: "run.updated",
-                  threadId: parentThreadId,
-                  runId: parentRun.id,
-                  occurredAt: now,
-                  payload: { ...latestParentRun, status: "completed", completedAt: now },
-                },
-              ],
-            });
-            const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
-            const childThreadId = task.childThreadId!;
-            return { parentThreadId, childThreadId, taskId: task.id };
-          });
-
-        const completeChildRun = (
-          childThreadId: ThreadId,
-          run: OrchestrationV2Run,
-          reply: string,
-          tag: string,
-        ) =>
-          Effect.gen(function* () {
-            const now = yield* DateTime.now;
-            yield* sink.write({
-              commandId: CommandId.make(`delegated-pr-watch-complete-${tag}`),
-              events: [
-                {
-                  id: EventId.make(`delegated-pr-watch-reply-${tag}`),
-                  type: "message.updated",
-                  threadId: childThreadId,
-                  runId: run.id,
-                  occurredAt: now,
-                  payload: {
-                    id: MessageId.make(`delegated-pr-watch-reply-${tag}`),
-                    threadId: childThreadId,
-                    runId: run.id,
-                    nodeId: run.rootNodeId,
-                    role: "assistant",
-                    text: reply,
-                    attachments: [],
-                    streaming: false,
-                    createdBy: "agent",
-                    creationSource: "server",
-                    createdAt: now,
-                    updatedAt: now,
-                  },
-                },
-                {
-                  id: EventId.make(`delegated-pr-watch-run-done-${tag}`),
-                  type: "run.updated",
-                  threadId: childThreadId,
-                  runId: run.id,
-                  occurredAt: now,
-                  payload: { ...run, status: "completed", startedAt: now, completedAt: now },
-                },
-              ],
-            });
-            yield* orchestrator.recoverDelegatedTasks;
-          });
+        const { projectId, spawnChild, completeChildRun } =
+          yield* delegatedWatchFixture("lifecycle");
 
         // 1. Happy path: delegated child watches PR, watch survives turn end and holds parent task,
         //    reactor wakes ONLY the child on CI failure/comment, then child unwatches and hands back.
@@ -9228,6 +9242,246 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           })
           .pipe(Effect.flip);
         assert.equal(nativeRejected._tag, "OrchestratorSubagentThreadReadOnlyError");
+      }),
+  );
+
+  it.effect.each(["cancel", "merge notices", "in-flight read"] as const)(
+    "isolates delegated follow-up PR watches: %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { projectId, spawnChild, completeChildRun } = yield* delegatedWatchFixture(scenario);
+        const { parentThreadId, childThreadId, taskId } = yield* spawnChild("followups");
+        const child = orchestrator.getThreadProjection(childThreadId);
+        const initial = (yield* child).runs[0]!;
+        yield* completeChildRun(childThreadId, initial, "Initial task done.", scenario);
+
+        const followUp = (label: string) =>
+          Effect.gen(function* () {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "agent",
+              creationSource: "mcp",
+              senderThreadId: parentThreadId,
+              commandId: CommandId.make(`delegated-watch-${scenario}-${label}`),
+              threadId: childThreadId,
+              messageId: MessageId.make(`delegated-watch-${scenario}-${label}`),
+              text: `Follow-up ${label}`,
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "start_immediately" },
+            });
+            const run = (yield* child).runs.at(-1)!;
+            const owner = run.delegatedTaskId!;
+            assert.isDefined(owner);
+            assert.notEqual(owner, taskId);
+            return { run, owner };
+          });
+        const key = (number: number) => ({
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number,
+        });
+        const watchPr = (number: number, label: string, source: "agent" | "manual" = "agent") =>
+          orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`delegated-watch-${scenario}-watch-${label}`),
+            threadId: childThreadId,
+            ...key(number),
+            watching: true,
+            until: "merged",
+            link: { url: `https://github.com/pingdotgg/t3code/pull/${number}`, source },
+          });
+        const linkOf = (number: number) =>
+          Effect.map(child, ({ thread }) =>
+            thread.pullRequests?.find((link) => link.number === number),
+          );
+        const a = yield* followUp("a");
+        yield* watchPr(81, "a");
+        const watchA = (yield* linkOf(81))!.watch!;
+        assert.equal(watchA.delegatedTaskId, a.owner);
+        yield* completeChildRun(childThreadId, a.run, "Watching PR #81.", `${scenario}-a`);
+
+        const readStarted = yield* Deferred.make<void>();
+        const releaseRead = yield* Deferred.make<void>();
+        const at = DateTime.formatIso(DateTime.add(yield* DateTime.now, { seconds: 1 }));
+        const reactor = yield* PullRequestWatchReactor.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.mock(PullRequestService.PullRequestService)({
+                watchFingerprint: () => Effect.succeed(null),
+                detail: ({ number }) => {
+                  const detail = watchedPullRequestDetail({ projectId, number, at });
+                  return scenario === "in-flight read"
+                    ? Deferred.succeed(readStarted, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseRead)),
+                        Effect.as(detail),
+                      )
+                    : Effect.succeed({ ...detail, state: "merged", mergedAt: at });
+                },
+                activity: () =>
+                  Effect.succeed({
+                    comments: [
+                      {
+                        id: "review-in-flight",
+                        kind: "issue-comment",
+                        author: { login: "reviewer", name: null, avatarUrl: null },
+                        body: "One more change.",
+                        createdAt: at,
+                        editedAt: null,
+                        url: null,
+                        path: null,
+                        reviewState: null,
+                      },
+                    ],
+                    commentCount: 1,
+                    commentsTruncated: false,
+                    reviewThreads: [],
+                    commits: [],
+                  }),
+              }),
+            ),
+          ),
+        );
+
+        if (scenario === "in-flight read") {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make("delegated-watch-near-comment-limit"),
+            threadId: childThreadId,
+            ...key(81),
+            startedAt: watchA.startedAt,
+            watch: { ...watchA, wakes: PULL_REQUEST_WATCH_WAKE_LIMIT - 1 },
+          });
+          const sweep = yield* reactor.sweep.pipe(Effect.forkScoped);
+          yield* Deferred.await(readStarted);
+          const b = yield* followUp("b");
+          yield* watchPr(81, "b");
+          assert.equal((yield* linkOf(81))?.watch?.startedAt, watchA.startedAt);
+          yield* Deferred.succeed(releaseRead, undefined);
+          yield* Fiber.join(sweep);
+          const link = yield* linkOf(81);
+          assert.equal(link?.watch?.delegatedTaskId, b.owner);
+          assert.isUndefined(link?.endedWatch);
+          assert.isFalse(
+            (yield* child).messages.some((message) => message.notification !== undefined),
+          );
+          return;
+        }
+
+        const b = yield* followUp("b");
+        yield* watchPr(82, "b");
+        const watchB = (yield* linkOf(82))!.watch!;
+        assert.equal(watchB.delegatedTaskId, b.owner);
+
+        if (scenario === "cancel") {
+          yield* watchPr(83, "unowned", "manual");
+          const unowned = (yield* linkOf(83))!.watch!;
+          assert.isUndefined(unowned.delegatedTaskId);
+          yield* completeChildRun(childThreadId, b.run, "Watching PR #82.", "cancel-b");
+          yield* orchestrator.cancelDelegatedTask({
+            parentThreadId,
+            taskId: a.owner,
+            command: {
+              type: "thread.stop",
+              commandId: CommandId.make("delegated-watch-cancel-stop-a"),
+              threadId: childThreadId,
+              stopDelegatedTasks: false,
+            },
+            stopDescendants: () => Effect.void,
+          });
+          const ended = yield* linkOf(81);
+          assert.isUndefined(ended?.watch);
+          assert.isTrue(ended?.endedWatch?.stopped);
+          const surviving = yield* linkOf(82);
+          assert.deepEqual(surviving?.watch, watchB);
+          assert.isUndefined(surviving?.endedWatch);
+          assert.deepEqual((yield* linkOf(83))?.watch, unowned);
+          return;
+        }
+
+        yield* reactor.sweep;
+        const notices = Effect.map(child, ({ runs, messages }) =>
+          messages.flatMap((message) => {
+            const source = message.notification?.source;
+            const run = runs.find((run) => run.id === message.runId);
+            return source?.kind === "monitor" && source.pullRequest && run
+              ? [
+                  {
+                    run,
+                    numbers: [source.pullRequest, ...(source.otherPullRequests ?? [])].map(
+                      (stamp) => stamp.number,
+                    ),
+                  },
+                ]
+              : [];
+          }),
+        );
+        assert.sameMembers(
+          (yield* notices)
+            .filter(({ run }) => run.status === "queued")
+            .flatMap(({ numbers }) => numbers),
+          [81, 82],
+        );
+        const cancel = Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* service.cancelTask(
+            {
+              environmentId: EnvironmentId.make("delegated-watch"),
+              requestNamespace: "delegated-watch",
+              thread: {
+                threadId: parentThreadId,
+                providerSessionId: "delegated-watch-parent",
+                providerInstanceId: modelSelection.instanceId,
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"]),
+              issuedAt: 1,
+            },
+            { taskId: b.owner, clientRequestId: "cancel-b" },
+          );
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  NodeCrypto.layer,
+                  ServerSettings.layerTest(),
+                  layerProjectServiceTest,
+                  Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+                  Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+                  Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                  Layer.mock(SecretRequests.SecretRequests)({}),
+                  Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                ),
+              ),
+            ),
+          ),
+        );
+        yield* cancel;
+        const surviving = (yield* notices).filter(({ run }) => run.status !== "cancelled");
+        assert.deepEqual(
+          surviving.map(({ numbers }) => numbers),
+          [[81]],
+        );
+        const delivered = surviving[0]!.run;
+        assert.equal(delivered.delegatedTaskId, a.owner);
+        assert.notEqual(delivered.queueHeld, true);
+
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.stream({ threadId: childThreadId, eventType: "run.updated" }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === delivered.id &&
+              event.payload.status === "starting",
+          ),
+          Stream.runHead,
+        );
       }),
   );
 

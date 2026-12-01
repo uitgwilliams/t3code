@@ -3319,15 +3319,13 @@ const make = Effect.gen(function* () {
             .map((message) => message.id),
         );
         for (const run of stopped.runs) {
-          const cancelledPrWatchWake =
-            (run.delegatedTaskId === undefined || run.delegatedTaskId === input.taskId) &&
-            prWatchWakeMessageIds.has(run.userMessageId);
           if (
             run.status !== "queued" ||
+            (run.delegatedTaskId !== undefined && run.delegatedTaskId !== input.taskId) ||
             (run.delegatedTaskId !== input.taskId &&
               run.id !== current.childRunId &&
               !parentMessageIds.has(run.userMessageId) &&
-              !cancelledPrWatchWake)
+              !prWatchWakeMessageIds.has(run.userMessageId))
           )
             continue;
           // Stop preserves the queue for Resume. Cancelling a task must also
