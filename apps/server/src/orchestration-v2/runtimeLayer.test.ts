@@ -9331,55 +9331,76 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("holds a human queued message when cancelling the original delegated task", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const { spawnChild } = yield* delegatedWatchFixture("human-queued");
-      const { parentThreadId, childThreadId, taskId, cancel } = yield* spawnChild("original");
-      const child = orchestrator.getThreadProjection(childThreadId);
-      const initial = (yield* child).runs[0]!;
-      assert.equal(initial.status, "starting");
+  it.effect(
+    "cancels self-queued work and holds a human message when cancelling the original delegated task",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { spawnChild } = yield* delegatedWatchFixture("human-queued");
+        const { parentThreadId, childThreadId, taskId, cancel } = yield* spawnChild("original");
+        const child = orchestrator.getThreadProjection(childThreadId);
+        const initial = (yield* child).runs[0]!;
+        assert.equal(initial.status, "starting");
 
-      const messageId = MessageId.make("delegated-watch-human-queued");
-      yield* orchestrator.dispatch({
-        type: "message.dispatch",
-        createdBy: "user",
-        creationSource: "web",
-        commandId: CommandId.make("delegated-watch-human-queued"),
-        threadId: childThreadId,
-        messageId,
-        text: "Human follow-up",
-        attachments: [],
-        modelSelection,
-        dispatchMode: { type: "queue_after_active" },
-      });
-      const queued = (yield* child).runs.find((run) => run.userMessageId === messageId);
-      assert.isDefined(queued);
-      assert.equal(queued.status, "queued");
-      assert.isUndefined(queued.delegatedTaskId);
-      assert.notEqual(queued.queueHeld, true);
+        const messageId = MessageId.make("delegated-watch-human-queued");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("delegated-watch-human-queued"),
+          threadId: childThreadId,
+          messageId,
+          text: "Human follow-up",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const queued = (yield* child).runs.find((run) => run.userMessageId === messageId);
+        assert.isDefined(queued);
+        assert.equal(queued.status, "queued");
+        assert.isUndefined(queued.delegatedTaskId);
+        assert.notEqual(queued.queueHeld, true);
 
-      yield* cancel(taskId);
+        const selfMessageId = MessageId.make("delegated-watch-self-queued");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("delegated-watch-self-queued"),
+          threadId: childThreadId,
+          senderThreadId: childThreadId,
+          messageId: selfMessageId,
+          createdBy: "agent",
+          creationSource: "mcp",
+          text: "Continue my work after this turn.",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const selfQueued = (yield* child).runs.find((run) => run.userMessageId === selfMessageId)!;
+        assert.equal(selfQueued.status, "queued");
+        assert.isUndefined(selfQueued.delegatedTaskId);
 
-      const after = yield* child;
-      const preserved = after.runs.find((run) => run.id === queued.id);
-      assert.equal(preserved?.status, "queued");
-      assert.isTrue(preserved?.queueHeld);
-      assert.equal(
-        after.messages.find((message) => message.id === messageId)?.text,
-        "Human follow-up",
-      );
-      assert.equal(after.runs.find((run) => run.id === initial.id)?.status, "interrupted");
-      const parent = yield* orchestrator.getThreadProjection(parentThreadId);
-      assert.equal(parent.subagents.find((task) => task.id === taskId)?.status, "interrupted");
+        yield* cancel(taskId);
 
-      yield* orchestrator.dispatch({
-        type: "queue.resume",
-        commandId: CommandId.make("delegated-watch-human-resume"),
-        threadId: childThreadId,
-      });
-      assert.equal((yield* child).runs.find((run) => run.id === queued.id)?.status, "starting");
-    }),
+        const after = yield* child;
+        assert.equal(after.runs.find((run) => run.id === selfQueued.id)?.status, "cancelled");
+        const preserved = after.runs.find((run) => run.id === queued.id);
+        assert.equal(preserved?.status, "queued");
+        assert.isTrue(preserved?.queueHeld);
+        assert.equal(
+          after.messages.find((message) => message.id === messageId)?.text,
+          "Human follow-up",
+        );
+        assert.equal(after.runs.find((run) => run.id === initial.id)?.status, "interrupted");
+        const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+        assert.equal(parent.subagents.find((task) => task.id === taskId)?.status, "interrupted");
+
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("delegated-watch-human-resume"),
+          threadId: childThreadId,
+        });
+        assert.equal((yield* child).runs.find((run) => run.id === queued.id)?.status, "starting");
+      }),
   );
 
   const delegatedWatchScenarios = [
@@ -9456,7 +9477,27 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 
           const after = yield* child;
           assert.equal(after.runs.find((run) => run.id === a.run.id)?.status, "interrupted");
-          assert.equal(after.runs.find((run) => run.id === b.run.id)?.status, "cancelled");
+          const queued = after.runs.find((run) => run.id === b.run.id)!;
+          assert.notEqual(queued.status, "cancelled");
+          assert.notEqual(queued.queueHeld, true);
+          assert.equal(
+            after.messages.find((message) => message.id === b.run.userMessageId)?.text,
+            "Follow-up b",
+          );
+
+          const sink = yield* EventSink.EventSinkV2;
+          const started = yield* sink
+            .stream({ threadId: childThreadId, eventType: "run.updated" })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.id === b.run.id &&
+                  event.payload.status === "starting",
+              ),
+              Stream.runHead,
+            );
+          assert.isTrue(Option.isSome(started));
           return;
         }
 
@@ -9474,10 +9515,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 
           yield* cancel(a.owner);
 
-          assert.equal(
-            (yield* child).runs.find((run) => run.id === b.run.id)?.status,
-            "interrupted",
-          );
+          assert.equal((yield* child).runs.find((run) => run.id === b.run.id)?.status, "starting");
           const cancelled = (yield* orchestrator.getThreadProjection(
             parentThreadId,
           )).subagents.find((task) => task.id === a.owner);
