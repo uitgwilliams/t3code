@@ -1188,6 +1188,36 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
     expect(fresh.structuredContent).toMatchObject({ freshSession: true });
     const incomplete = yield* call("schedule_task", { prompt: "Run nightly" });
     expect(declaredFailure(incomplete)).toMatchObject({ code: "invalid_request" });
+
+    const validFilters = [
+      { path: "headers.x-event", op: "equals", value: "push" },
+      { path: "body.action", op: "notEquals", value: "closed" },
+      { path: "body.ref", op: "startsWith", value: "refs/heads/" },
+      { path: "body.action", op: "in", value: ["opened", "synchronize"] },
+      { path: "body.pull_request", op: "exists" },
+    ];
+    const filtered = yield* call("schedule_task", {
+      scheduledTaskId: "task-auto",
+      schedule: { type: "webhook", filters: validFilters },
+    });
+    expect(filtered.isError).toBe(false);
+    expect(filtered.structuredContent).toMatchObject({
+      schedule: { type: "webhook", filters: validFilters },
+    });
+
+    for (const invalidFilter of [
+      { path: "body.action", op: "in", value: "opened" },
+      { path: "body.action", op: "equals", value: ["opened"] },
+      { path: "body.action", op: "unknown", value: "opened" },
+    ]) {
+      const rejected = yield* Effect.flip(
+        call("schedule_task", {
+          scheduledTaskId: "task-auto",
+          schedule: { type: "webhook", filters: [invalidFilter] },
+        }),
+      );
+      expect(rejected).toBeInstanceOf(McpSchema.InvalidParams);
+    }
   }).pipe(
     Effect.provide(
       layerOrchestratorToolkit.pipe(
@@ -1208,7 +1238,14 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
               }),
             upsert: (input) =>
               Effect.succeed({
-                task: { ...(scheduledTask(input.id ?? "task-auto", "auto") as object), ...input },
+                task: {
+                  ...(scheduledTask(input.id ?? "task-auto", "auto") as object),
+                  ...input,
+                  schedule:
+                    input.schedule.type === "webhook"
+                      ? { signature: null, ...input.schedule }
+                      : input.schedule,
+                },
               } as never),
           }),
         ),

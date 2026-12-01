@@ -25,11 +25,116 @@ const SAFE_INTEGER_BOUNDS: Record<string, number> = {
 const isNonStringEnum = (key: string, value: Json) =>
   key === "enum" && Array.isArray(value) && value.some((item) => typeof item !== "string");
 
-const tagOf = (branch: JsonObject, key: string): Json => {
+const tagValues = (branch: JsonObject, key: string): ReadonlyArray<string> | undefined => {
   const property = Predicate.isObject(branch.properties) ? branch.properties[key] : undefined;
-  return Predicate.isObject(property) && Array.isArray(property.enum) && property.enum.length === 1
-    ? property.enum[0]
+  if (
+    !Predicate.isObject(property) ||
+    property.type !== "string" ||
+    !Array.isArray(property.enum) ||
+    property.enum.length === 0
+  ) {
+    return undefined;
+  }
+  return property.enum.every((item): item is string => typeof item === "string")
+    ? property.enum
     : undefined;
+};
+
+// Merging disjoint ranges into one min..max would advertise values the server rejects.
+const rangesConnect = (
+  objects: ReadonlyArray<JsonObject>,
+  minKey: string,
+  maxKey: string,
+  step: number,
+): boolean => {
+  const ranges = objects
+    .map((object) => ({
+      min: typeof object[minKey] === "number" ? object[minKey] : -Infinity,
+      max: typeof object[maxKey] === "number" ? object[maxKey] : Infinity,
+    }))
+    // Integer bounds may be fractional; compare the whole numbers each range actually admits.
+    .map(({ min, max }) =>
+      step === 1 ? { min: Math.ceil(min), max: Math.floor(max) } : { min, max },
+    )
+    .toSorted((a, b) => a.min - b.min);
+  let reach = -Infinity;
+  for (const [index, range] of ranges.entries()) {
+    if (index > 0 && range.min > reach + step) return false;
+    reach = Math.max(reach, range.max);
+  }
+  return true;
+};
+
+const PRIMITIVE_ALLOWED_KEYS: Record<string, ReadonlySet<string>> = {
+  string: new Set(["type", "description", "enum", "minLength", "maxLength"]),
+  integer: new Set(["type", "description", "minimum", "maximum"]),
+  number: new Set(["type", "description", "minimum", "maximum"]),
+  boolean: new Set(["type", "description"]),
+};
+
+const mergeNumericBound = (
+  objects: ReadonlyArray<JsonObject>,
+  key: string,
+  combine: (...values: ReadonlyArray<number>) => number,
+): number | undefined => {
+  const values = objects.map((object) => object[key]);
+  return values.every((value): value is number => typeof value === "number")
+    ? combine(...values)
+    : undefined;
+};
+
+/** Collapse same-type primitive `anyOf` branches so OpenAPI/Gemini converters keep the field type. */
+const mergeSameTypePrimitives = (branches: ReadonlyArray<Json>): JsonObject | undefined => {
+  if (branches.length < 2) return undefined;
+  const objects = branches.filter((branch): branch is JsonObject => Predicate.isObject(branch));
+  if (objects.length !== branches.length) return undefined;
+  const type = objects[0]?.type;
+  if (typeof type !== "string") return undefined;
+  const allowed = PRIMITIVE_ALLOWED_KEYS[type];
+  if (
+    allowed === undefined ||
+    !objects.every(
+      (object) => object.type === type && Object.keys(object).every((key) => allowed.has(key)),
+    )
+  ) {
+    return undefined;
+  }
+  const merged: JsonObject = { type };
+  const description = objects[0]?.description;
+  if (
+    typeof description === "string" &&
+    objects.every((object) => object.description === description)
+  ) {
+    merged.description = description;
+  }
+  if (type === "string") {
+    if (
+      objects.some(
+        (object) =>
+          object.enum !== undefined &&
+          (!Array.isArray(object.enum) || !object.enum.every((item) => typeof item === "string")),
+      )
+    ) {
+      return undefined;
+    }
+    if (objects.every((object) => Array.isArray(object.enum))) {
+      merged.enum = [...new Set(objects.flatMap((object) => object.enum as Array<string>))];
+    }
+    if (!rangesConnect(objects, "minLength", "maxLength", 1)) return undefined;
+    const minLength = mergeNumericBound(objects, "minLength", Math.min);
+    if (minLength !== undefined) merged.minLength = minLength;
+    const maxLength = mergeNumericBound(objects, "maxLength", Math.max);
+    if (maxLength !== undefined) merged.maxLength = maxLength;
+  } else if (type === "integer" || type === "number") {
+    if (!rangesConnect(objects, "minimum", "maximum", type === "integer" ? 1 : 0)) {
+      return undefined;
+    }
+    const minimum = mergeNumericBound(objects, "minimum", Math.min);
+    if (minimum !== undefined) merged.minimum = minimum;
+    const maximum = mergeNumericBound(objects, "maximum", Math.max);
+    if (maximum !== undefined) merged.maximum = maximum;
+  }
+  return merged;
 };
 
 /** One object for a tagged union of objects: each property once, the tag listing every value. */
@@ -43,12 +148,19 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
   );
   if (objects.length !== branches.length) return undefined;
   const tag = Object.keys(objects[0]!.properties).find((key) => {
-    const values = objects.map((object) => tagOf(object, key));
-    return values.every((value) => value !== undefined) && new Set(values).size === values.length;
+    if (
+      !objects.some((object) => Array.isArray(object.required) && object.required.includes(key))
+    ) {
+      return false;
+    }
+    const groups = objects.map((object) => tagValues(object, key));
+    if (groups.some((group) => group === undefined)) return false;
+    const all = groups.flat();
+    return new Set(all).size === all.length;
   });
   if (tag === undefined) return undefined;
   const properties: JsonObject = {
-    [tag]: { type: "string", enum: objects.map((object) => tagOf(object, tag)) },
+    [tag]: { type: "string", enum: objects.flatMap((object) => tagValues(object, tag)!) },
   };
   for (const object of objects) {
     for (const [name, property] of Object.entries(object.properties)) {
@@ -62,13 +174,25 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
       }
     }
   }
+  for (const [name, property] of Object.entries(properties)) {
+    if (name !== tag && isBareAnyOf(property)) {
+      properties[name] = mergeSameTypePrimitives(property.anyOf) ?? property;
+    }
+  }
   const [first = [], ...others] = objects.map((object) =>
     Array.isArray(object.required) ? object.required : [],
   );
   const requiredByAll = first.filter(
     (name) => name !== tag && others.every((required) => required.includes(name)),
   );
-  return { type: "object", properties, required: [tag, ...requiredByAll] };
+  const tagRequiredByAll = objects.every(
+    (object) => Array.isArray(object.required) && object.required.includes(tag),
+  );
+  return {
+    type: "object",
+    properties,
+    required: tagRequiredByAll ? [tag, ...requiredByAll] : requiredByAll,
+  };
 };
 
 const isObjectMap = (branch: Json): branch is JsonObject =>
@@ -118,17 +242,18 @@ const compact = (schema: Json, optional: boolean): Json => {
     const only =
       branches.length === 1
         ? branches[0]
-        : (mergeTaggedObjects(branches) ?? preferObjectMapOverItemArray(branches));
+        : (mergeTaggedObjects(branches) ??
+          preferObjectMapOverItemArray(branches) ??
+          mergeSameTypePrimitives(branches));
     result = Predicate.isObject(only) ? { ...only, ...rest } : { ...rest, anyOf: branches };
   }
   return result;
 };
 
 /**
- * The input schema T3 advertises for a tool. Drops JSON noise that every thread pays for:
- * `additionalProperties: true`, safe-integer bounds, nested `anyOf`, JSON-string fallbacks, and
- * the `null` branch of optional properties. A tagged union of objects becomes one object.
- * An array-or-object map union advertises only the object map. Decoding still uses the full schema.
+ * The input schema T3 advertises for a tool. Drops JSON noise (`additionalProperties: true`,
+ * safe-integer bounds, JSON-string fallbacks, optional `null` branches), merges tagged object
+ * unions and same-type primitive unions, and prefers object maps. Decoding uses the full schema.
  */
 export const advertisedJsonSchema = (tool: Tool.Any) =>
   compact(Tool.getJsonSchema(tool), false) as ReturnType<typeof Tool.getJsonSchema>;
