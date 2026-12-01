@@ -3,6 +3,7 @@ import {
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskResult,
   type OrchestratorMcpTaskResponse,
+  type OrchestratorMcpThreadListResponse,
 } from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
@@ -17,6 +18,7 @@ import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
+import { wantsFullListResponse } from "../../responseDetail.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
 
 function compactTask(
@@ -62,6 +64,21 @@ function compactTask(
       : { latestTerminalResultContextTransferId: result.latestTerminalResultContextTransferId }),
   };
 }
+
+const threadListResponse = (
+  detail: "full" | undefined,
+  page: typeof OrchestratorMcpThreadListResponse.Type,
+) =>
+  wantsFullListResponse(detail).pipe(
+    Effect.map((full) =>
+      full
+        ? page
+        : {
+            ...page,
+            threads: page.threads.map(Struct.pick(ORCHESTRATOR_MCP_THREAD_LIST_SUMMARY_KEYS)),
+          },
+    ),
+  );
 
 const handlers = {
   orchestrator_capabilities: McpToolAccess.reads((input) =>
@@ -204,18 +221,16 @@ const handlers = {
       return yield* service.createThreads(scope, input);
     }),
   ),
-  t3_thread_list: McpToolAccess.reads((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      const page = yield* service.listThreads(scope, input);
-      return input.detail === "full"
-        ? page
-        : {
-            ...page,
-            threads: page.threads.map(Struct.pick(ORCHESTRATOR_MCP_THREAD_LIST_SUMMARY_KEYS)),
-          };
-    }),
+  t3_thread_list: McpToolAccess.afterForwarding(
+    McpToolAccess.reads((input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const page = yield* service.listThreads(scope, input);
+        return yield* threadListResponse(input.detail, page);
+      }),
+    ),
+    (input, _environmentId, page) => threadListResponse(input.detail, page),
   ),
   t3_thread_read: McpToolAccess.reads((input) =>
     Effect.gen(function* () {

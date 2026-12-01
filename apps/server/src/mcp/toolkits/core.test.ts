@@ -9,6 +9,7 @@ import {
   CommandId,
   EnvironmentId,
   NodeId,
+  OrchestratorMcpThreadListResult,
   OrchestratorMcpThreadReadResult,
   ProjectId,
   ProviderDriverKind,
@@ -83,6 +84,7 @@ const declaredFailure = (result: McpSchema.CallToolResult) => {
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 
 const decodeMcpAttachmentInput = Schema.decodeUnknownEffect(McpAttachmentInput);
+const decodeLegacyThreadList = Schema.decodeUnknownEffect(OrchestratorMcpThreadListResult);
 const decodeThreadReadResult = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadResult);
 const decodeThreadSearchResult = Schema.decodeUnknownEffect(
   ThreadToolkit.tools.t3_thread_search.successSchema,
@@ -1806,7 +1808,7 @@ it.effect(
     } as const;
     return Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
-      const list = (args: Record<string, unknown>) =>
+      const list = (args: Record<string, unknown>, caller = client) =>
         server
           .callTool({
             name: "t3_thread_list",
@@ -1817,7 +1819,7 @@ it.effect(
               McpInvocationContext.McpInvocationContext,
               clientScope("full-access"),
             ),
-            Effect.provideService(McpSchema.McpServerClient, client),
+            Effect.provideService(McpSchema.McpServerClient, caller),
           );
       const result = yield* list({});
       expect(result.isError).toBe(false);
@@ -1833,6 +1835,15 @@ it.effect(
         ],
         total: 1,
       });
+      const legacyCli = yield* list(
+        {},
+        McpSchema.McpServerClient.of({
+          ...client,
+          clientInfo: { name: "t3-thread-cli", version: "0.0.0" },
+        }),
+      );
+      const legacyPage = yield* decodeLegacyThreadList(legacyCli.structuredContent);
+      expect(legacyPage).toEqual(full.structuredContent);
     }).pipe(
       Effect.provide(
         layerOrchestratorToolkit.pipe(

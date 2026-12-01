@@ -213,7 +213,13 @@ describe("orchestrator MCP toolkit", () => {
     { label: "identical", result: delegatedResult, latestSummary: null },
     { label: "emoji", result: "😀", latestSummary: "😀" },
     { label: "long", result: longFollowupResult, latestSummary: longFollowupResult },
-  ])("reports $label child results", ({ result, latestSummary }) =>
+    {
+      label: "tail-only",
+      result: longFollowupResult,
+      latestSummary: longFollowupResult,
+      tailOnly: true,
+    },
+  ])("reports $label child results", ({ result, latestSummary, tailOnly }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("delegated-task-status");
       const rawTranscript = yield* readDelegatedTaskStatusTranscript(result);
@@ -749,6 +755,27 @@ describe("orchestrator MCP toolkit", () => {
             ?.completionDelivery?.state,
         ).toBe("claimed");
 
+        if (tailOnly) {
+          const finalItem = finalProjection.turnItems.find(
+            (item) => item.runId === queuedFollowup.runId && item.type === "assistant_message",
+          );
+          expect(finalItem).toBeDefined();
+          const textOffset = result.length - 30;
+          const tail = yield* invoke("t3_thread_read", {
+            threadId: delegated.childThreadId,
+            itemId: finalItem!.id,
+            textOffset,
+          });
+          const tailPage = yield* decodeThreadRead(tail.structuredContent);
+          expect(tailPage.items).toMatchObject([
+            { text: result.slice(textOffset), textTruncated: false, nextTextOffset: null },
+          ]);
+          const status = yield* invoke("task_status", { taskId: queuedFollowup.taskId });
+          expect(status.structuredContent).not.toHaveProperty("summaryAlreadyRead");
+          expect(status.structuredContent).toMatchObject({ status: "completed", summary: result });
+          return;
+        }
+
         const read = yield* invoke("t3_thread_read", {
           threadId: delegated.childThreadId,
           limit: 100,
@@ -759,7 +786,8 @@ describe("orchestrator MCP toolkit", () => {
         const firstPage = yield* decodeThreadRead(read.structuredContent);
         const finalItem = firstPage.items.find((item) => item.text === result.slice(0, 500));
         expect(finalItem).toBeDefined();
-        if (result.length > 500) {
+        const paginated = result.length > 500;
+        if (paginated) {
           yield* invoke("t3_thread_read", {
             threadId: delegated.childThreadId,
             itemId: finalItem!.itemId,
@@ -788,7 +816,7 @@ describe("orchestrator MCP toolkit", () => {
         }
         expect(text).toBe(result);
         // The acknowledgement reads the task and its spawning run by id, not the parent's history.
-        expect(acknowledgementReads.length).toBeGreaterThan(0);
+        if (!paginated) expect(acknowledgementReads.length).toBeGreaterThan(0);
         expect(
           acknowledgementReads.filter(
             (query) =>
@@ -803,7 +831,7 @@ describe("orchestrator MCP toolkit", () => {
         expect(
           afterRead.subagents.find((task) => task.id === queuedFollowup.taskId)?.completionDelivery
             ?.state,
-        ).toBe("acknowledged");
+        ).toBe(paginated ? "claimed" : "acknowledged");
 
         const messageReadsBeforeCapabilities = messageReads.length;
         const tableReadsBeforeCapabilities = projectionTableReads.length;

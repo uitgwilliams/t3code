@@ -5,6 +5,7 @@ import {
   ThreadId,
   ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS,
   OrchestratorMcpFailure,
+  type OrchestratorMcpProjectListResponse,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ProjectId,
   type TaskFolderError,
@@ -51,6 +52,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
 import { firstLineTitle } from "../../firstLineTitle.ts";
+import { wantsFullListResponse } from "../../responseDetail.ts";
 import { newCommandId, readCaller, resolveProjectId, unavailable } from "../../threadAccess.ts";
 import { ProjectToolkit } from "./tools.ts";
 
@@ -200,6 +202,11 @@ const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
 const access = Effect.gen(function* () {
   yield* readCaller();
   return yield* Project.ProjectService;
+});
+
+const compactProjectList = (page: typeof OrchestratorMcpProjectListResponse.Type) => ({
+  ...page,
+  projects: page.projects.map(Struct.pick(ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS)),
 });
 
 /** Settings, not the project record, hold the default model and actions that new threads use. */
@@ -642,21 +649,23 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
     // A moved thread carries the link that moved it, like a launch.
     "stamped",
   ),
-  t3_project_list: McpToolAccess.reads((input) =>
-    Effect.gen(function* () {
-      const projects = yield* access;
-      // Identities are resolved: linked environments find this side's project by repository.
-      const page = yield* projects
-        .listPage({ cursor: input.cursor ?? 0, limit: input.limit ?? 20 })
-        .pipe(Effect.mapError(unavailable));
-      return {
-        ...page,
-        projects:
-          input.detail === "full"
-            ? page.projects.map(yield* withSavedProjectSettings)
-            : page.projects.map(Struct.pick(ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS)),
-      };
-    }),
+  t3_project_list: McpToolAccess.afterForwarding(
+    McpToolAccess.reads((input) =>
+      Effect.gen(function* () {
+        const projects = yield* access;
+        // Identities are resolved: linked environments find this side's project by repository.
+        const page = yield* projects
+          .listPage({ cursor: input.cursor ?? 0, limit: input.limit ?? 20 })
+          .pipe(Effect.mapError(unavailable));
+        return (yield* wantsFullListResponse(input.detail))
+          ? { ...page, projects: page.projects.map(yield* withSavedProjectSettings) }
+          : compactProjectList(page);
+      }),
+    ),
+    (input, _environmentId, page) =>
+      wantsFullListResponse(input.detail).pipe(
+        Effect.map((full) => (full ? page : compactProjectList(page))),
+      ),
   ),
   t3_project_read: McpToolAccess.reads((input) =>
     Effect.gen(function* () {

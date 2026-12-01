@@ -5,11 +5,12 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   GitCommandError,
+  NonNegativeInt,
+  Project as ProjectRecord,
   ProjectId,
   ProviderInstanceId,
   ProviderDriverKind,
   type ServerProvider,
-  type Project as ProjectRecord,
   type ModelSelection,
   type ProjectScript,
   type RuntimeMode,
@@ -27,6 +28,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
@@ -51,6 +53,13 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
+
+const decodeLegacyProjectList = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    projects: Schema.Array(ProjectRecord),
+    nextCursor: Schema.NullOr(NonNegativeInt),
+  }),
+);
 
 const clientLaunchHarness = (input: {
   readonly runtimeModeCeiling: RuntimeMode;
@@ -1581,7 +1590,7 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
   }),
 );
 
-it.effect("project lists keep the lead and include saved scripts only with full detail", () =>
+it.effect("project lists keep the lead and preserve full records for legacy peers", () =>
   Effect.gen(function* () {
     const overrideModel = {
       instanceId: ProviderInstanceId.make("claudeAgent"),
@@ -1601,6 +1610,14 @@ it.effect("project lists keep the lead and include saved scripts only with full 
       id: harness.projectId,
       title: "Client target",
       workspaceRoot: "/projects/client-target",
+      repositoryIdentity: {
+        canonicalKey: "github.com/example/client-target",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://github.com/example/client-target.git",
+        },
+      },
       defaultModelSelection: null,
       scripts: [],
       createdAt: "2026-01-01T00:00:00.000Z",
@@ -1643,11 +1660,16 @@ it.effect("project lists keep the lead and include saved scripts only with full 
       defaultModelSelection: overrideModel,
       scripts: overrideScripts,
     });
-    const list = (detail?: "full") =>
+    const list = (detail?: "full", linked = false) =>
       toolkit.handle("t3_project_list", detail === undefined ? {} : { detail }).pipe(
         Stream.unwrap,
         Stream.runCollect,
         Effect.map((results) => results.at(-1)?.result),
+        Effect.updateService(McpInvocationContext.McpInvocationContext, (scope) =>
+          linked && scope.client !== undefined
+            ? { ...scope, client: { ...scope.client, linked: true } }
+            : scope,
+        ),
         Effect.provide(dependencies),
       );
     const lean = yield* list();
@@ -1658,12 +1680,16 @@ it.effect("project lists keep the lead and include saved scripts only with full 
           id: project.id,
           title: project.title,
           workspaceRoot: project.workspaceRoot,
+          repositoryIdentity: project.repositoryIdentity,
           leadThreadId,
         },
       ],
       nextCursor: null,
     });
     expect(full).toEqual({ projects: [read.at(-1)?.result], nextCursor: null });
+    const legacyPeer = yield* list(undefined, true);
+    const legacyPage = yield* decodeLegacyProjectList(legacyPeer);
+    expect(legacyPage).toEqual(full);
   }),
 );
 
