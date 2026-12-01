@@ -78,6 +78,7 @@ import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
 import {
   normalizeThreadPullRequestKey,
+  threadPullRequestKeyOf,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
 import * as Clock from "effect/Clock";
@@ -3192,7 +3193,9 @@ const make = Effect.gen(function* () {
       }
       const key = yield* requestKey(input.clientRequestId);
       const parentProjection = yield* loadThreadRecords(scope.thread.threadId, []);
-      // Preflight the mode limits for the child and its descendants before any Stop.
+      // Cancelling stops the child and every task under it, each a write to a
+      // thread its user may have raised above the parent's modes since it was
+      // delegated. All of them are checked before anything is stopped.
       const assertStoppable = Effect.fn("OrchestratorMcpService.assertStoppable")(function* (
         threadId: ThreadId,
       ): Effect.fn.Return<void, OrchestratorMcpFailure> {
@@ -3255,13 +3258,12 @@ const make = Effect.gen(function* () {
             parentThreadId: scope.thread.threadId,
             taskId: input.taskId,
             command,
-            stopDescendants: (remoteDispatch, runIds) =>
+            stopDescendants: (remoteDispatch) =>
               threadManagement.stopDelegatedTasks({
                 threadId: childThreadId,
                 commandId,
                 reason,
                 remoteDispatch,
-                runIds,
               }),
           })
           .pipe(
@@ -3272,6 +3274,74 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
+        const stopped = yield* threadManagement
+          .getThreadRecords(childThreadId, ["runs", "messages"], { messageRoles: ["user"] })
+          .pipe(Effect.mapError(threadManagementFailure));
+        const parentMessageIds = new Set(
+          stopped.messages
+            .filter((message) => message.senderThreadId === scope.thread.threadId)
+            .map((message) => message.id),
+        );
+        const watchStampKey = (stamp: {
+          readonly host: string;
+          readonly repository: string;
+          readonly number: number;
+          readonly watchStartedAt: string;
+        }) => `${threadPullRequestKeyOf(stamp)}\u0000${stamp.watchStartedAt}`;
+        const cancelledWatchKeys = new Set(
+          (stopped.thread.pullRequests ?? []).flatMap((link) => {
+            const watch =
+              link.watch?.delegatedTaskId === input.taskId
+                ? link.watch
+                : link.endedWatch?.delegatedTaskId === input.taskId
+                  ? link.endedWatch
+                  : undefined;
+            return watch === undefined
+              ? []
+              : [
+                  watchStampKey({
+                    host: link.host,
+                    repository: link.repository,
+                    number: link.number,
+                    watchStartedAt: watch.startedAt,
+                  }),
+                ];
+          }),
+        );
+        const prWatchWakeMessageIds = new Set(
+          stopped.messages
+            .filter((message) => {
+              const source = message.notification?.source;
+              if (source?.kind !== "monitor" || source.pullRequest === undefined) return false;
+              const stamps = [source.pullRequest, ...(source.otherPullRequests ?? [])];
+              return stamps.every((stamp) => cancelledWatchKeys.has(watchStampKey(stamp)));
+            })
+            .map((message) => message.id),
+        );
+        for (const run of stopped.runs) {
+          if (
+            run.status !== "queued" ||
+            (run.delegatedTaskId !== input.taskId &&
+              run.id !== current.childRunId &&
+              !parentMessageIds.has(run.userMessageId) &&
+              !(run.delegatedTaskId === undefined && prWatchWakeMessageIds.has(run.userMessageId)))
+          )
+            continue;
+          // Stop preserves the queue for Resume. Cancelling a task must also
+          // remove its queued turns, including parent follow-ups, PR watch wakes, and held ones.
+          yield* threadManagement
+            .dispatch({
+              type: "queued-run.cancel",
+              commandId: stableCommandId({
+                scope,
+                requestKey: key,
+                operation: `cancel-task-queued-run:${run.id}`,
+              }),
+              threadId: childThreadId,
+              runId: run.id,
+            })
+            .pipe(Effect.mapError(threadManagementFailure));
+        }
       });
       // Checked above; a user raising one of these threads meanwhile is
       // caught again under that thread's lock, which leaves it running.
@@ -3321,7 +3391,7 @@ const make = Effect.gen(function* () {
         return subagents.some((task) => task.id === input.taskId && task.status === "cancelled");
       }).pipe(Effect.mapError(threadManagementFailure));
       if (isTerminalTaskStatus(current.status)) {
-        // The task may still own queued work or a watch after its turn ends.
+        // The child can still run work for another turn, so it is stopped either way.
         yield* stopWithinLimit;
         const cancelled = yield* cancelOrphan;
         yield* disposeCompletionDelivery;

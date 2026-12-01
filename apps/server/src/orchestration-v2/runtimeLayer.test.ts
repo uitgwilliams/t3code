@@ -9283,6 +9283,54 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect("stops an untagged restart continuation when cancelling its delegated task", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const { spawnChild } = yield* delegatedWatchFixture("restart-continuation");
+      const { childThreadId, taskId, cancel } = yield* spawnChild("restart");
+      const child = orchestrator.getThreadProjection(childThreadId);
+      const source = (yield* child).runs[0]!;
+      const now = yield* DateTime.now;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("delegated-cancel-restart-source"),
+            type: "run.updated",
+            threadId: childThreadId,
+            runId: source.id,
+            occurredAt: now,
+            payload: { ...source, status: "cancelled", completedAt: now },
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("delegated-cancel-restart-message"),
+        threadId: childThreadId,
+        messageId: MessageId.make("delegated-cancel-restart-message"),
+        createdBy: "agent",
+        creationSource: "server",
+        text: "Continue where you left off.",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+        restartContinuationOfRunId: source.id,
+      });
+      const continuation = (yield* child).runs[1]!;
+      assert.equal(continuation.restartContinuationOfRunId, source.id);
+      assert.isUndefined(continuation.delegatedTaskId);
+      assert.equal(continuation.status, "starting");
+
+      yield* cancel(taskId);
+
+      assert.equal(
+        (yield* child).runs.find((run) => run.id === continuation.id)?.status,
+        "interrupted",
+      );
+    }),
+  );
+
   it.effect("holds a human queued message when cancelling the original delegated task", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -9408,27 +9456,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 
           const after = yield* child;
           assert.equal(after.runs.find((run) => run.id === a.run.id)?.status, "interrupted");
-          const queued = after.runs.find((run) => run.id === b.run.id)!;
-          assert.notEqual(queued.status, "cancelled");
-          assert.notEqual(queued.queueHeld, true);
-          assert.equal(
-            after.messages.find((message) => message.id === b.run.userMessageId)?.text,
-            "Follow-up b",
-          );
-
-          const sink = yield* EventSink.EventSinkV2;
-          const started = yield* sink
-            .stream({ threadId: childThreadId, eventType: "run.updated" })
-            .pipe(
-              Stream.filter(
-                ({ event }) =>
-                  event.type === "run.updated" &&
-                  event.payload.id === b.run.id &&
-                  event.payload.status === "starting",
-              ),
-              Stream.runHead,
-            );
-          assert.isTrue(Option.isSome(started));
+          assert.equal(after.runs.find((run) => run.id === b.run.id)?.status, "cancelled");
           return;
         }
 
@@ -9446,7 +9474,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 
           yield* cancel(a.owner);
 
-          assert.equal((yield* child).runs.find((run) => run.id === b.run.id)?.status, "starting");
+          assert.equal(
+            (yield* child).runs.find((run) => run.id === b.run.id)?.status,
+            "interrupted",
+          );
           const cancelled = (yield* orchestrator.getThreadProjection(
             parentThreadId,
           )).subagents.find((task) => task.id === a.owner);
