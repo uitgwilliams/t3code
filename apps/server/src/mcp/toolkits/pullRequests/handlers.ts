@@ -973,8 +973,16 @@ const make = Effect.gen(function* () {
         Effect.map((thread) => listThreadPullRequests(thread, input.cursor, input.states)),
       ),
     ),
-    watch_pull_request: writesThread((input) => setWatching(input, true)),
-    unwatch_pull_request: writesThread((input) => setWatching(input, false)),
+    watch_pull_request: McpToolAccess.writesThreads(
+      (input) => [input.threadId],
+      (input) => setWatching(input, true),
+      { subagents: "own-thread" },
+    ),
+    unwatch_pull_request: McpToolAccess.writesThreads(
+      (input) => [input.threadId],
+      (input) => setWatching(input, false),
+      { subagents: "own-thread" },
+    ),
     write_pull_request_guides: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
         const located = yield* locateAll(input.pullRequests);

@@ -55,6 +55,7 @@ const testCrypto = SecureRandom.make((size) => new Uint8Array(size).fill(7));
 
 const invocation = (
   capabilities: ReadonlyArray<McpInvocationContext.McpCapability>,
+  subagent = false,
 ): McpInvocationContext.McpInvocationScope => ({
   environmentId: EnvironmentId.make("environment-1"),
   requestNamespace: "provider-session-1",
@@ -62,6 +63,7 @@ const invocation = (
     threadId: THREAD_ID,
     providerSessionId: "provider-session-1",
     providerInstanceId: ProviderInstanceId.make("codex"),
+    subagent,
   },
   client: undefined,
   capabilities: new Set(capabilities),
@@ -158,6 +160,7 @@ interface HarnessOptions {
     PullRequestOperationError
   >;
   readonly pullRequests?: Partial<PullRequestService.PullRequestService["Service"]>;
+  readonly watches?: Partial<PullRequestWatchService.PullRequestWatchService["Service"]>;
   readonly git?: Partial<GitManager.GitManager["Service"]>;
   readonly managedPolicy?: Parameters<typeof ServerSettings.layerTest>[1];
 }
@@ -184,7 +187,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       return { sequence: 1, storedEvents: [] };
     });
   const layerDependencies = Layer.mergeAll(
-    Layer.mock(PullRequestWatchService.PullRequestWatchService)({}),
+    Layer.mock(PullRequestWatchService.PullRequestWatchService)(options.watches ?? {}),
     Layer.mock(ProjectService.ProjectService)({
       getShell: () => Effect.succeed(Option.fromNullishOr(project)),
       listShells: () => Effect.succeed(options.projects ?? (project ? [project] : [])),
@@ -231,7 +234,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
   const call = <Name extends keyof typeof PullRequestsToolkit.tools>(
     name: Name,
     params: Parameters<typeof toolkit.handle<Name>>[1],
-    capabilities: ReadonlyArray<McpInvocationContext.McpCapability> = ["pull-requests"],
+    scope = invocation(["pull-requests"]),
   ) =>
     toolkit.handle(name, params).pipe(
       Stream.unwrap,
@@ -239,7 +242,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       Effect.map(
         (chunk) => chunk.at(-1)!.result as Tool.Success<(typeof PullRequestsToolkit.tools)[Name]>,
       ),
-      Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(capabilities)),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
       Effect.provide(layerDependencies),
     );
   return { commands, guideRequests, call };
@@ -250,7 +253,7 @@ describe("pull request toolkit handlers", () => {
     Effect.gen(function* () {
       const harness = yield* makeHarness();
       const error = yield* harness
-        .call("list_thread_pull_requests", {}, ["preview"])
+        .call("list_thread_pull_requests", {}, invocation(["preview"]))
         .pipe(Effect.flip);
       expect(error).toMatchObject({
         _tag: "McpCapabilityUnavailableError",
@@ -259,6 +262,40 @@ describe("pull request toolkit handlers", () => {
       });
       expect(yield* Ref.get(harness.commands)).toEqual([]);
     }),
+  );
+
+  it.effect.each(["watch_pull_request", "unwatch_pull_request"] as const)(
+    "%s lets a delegated caller change only its own thread's watches",
+    (tool) =>
+      Effect.gen(function* () {
+        const { host, repository, number, url } = makeLink(123);
+        const harness = yield* makeHarness({
+          watches: {
+            setWatching: ({ watching }) =>
+              Effect.succeed({ host, repository, number, url, watching, wasWatching: !watching }),
+          },
+        });
+        const caller = invocation(["pull-requests"]);
+        const child = invocation(["pull-requests"], true);
+        const target = { url, threadId: ThreadId.make("parent-thread") };
+        expect(yield* harness.call(tool, target, child).pipe(Effect.flip)).toMatchObject({
+          code: "capability_denied",
+        });
+
+        const watching = tool === "watch_pull_request";
+        expect(yield* harness.call(tool, { url }, child)).toMatchObject({ watching });
+        expect(yield* harness.call(tool, { url, threadId: THREAD_ID }, child)).toMatchObject({
+          watching,
+        });
+        expect(yield* harness.call(tool, target, caller)).toMatchObject({ watching });
+        expect(
+          yield* harness.call(tool, target, {
+            ...caller,
+            thread: undefined,
+            client: { sessionId: "client", label: "Client", access: "full-access" },
+          }),
+        ).toMatchObject({ watching });
+      }),
   );
 
   it.effect("points a bare thread uuid at the mcp: thread it belongs to", () =>
