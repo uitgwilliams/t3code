@@ -297,47 +297,68 @@ it("presents completion notifications and sound as soon as the shell completes",
   expect(state.sound).toHaveBeenCalledWith("completion", expect.any(Function));
 });
 
+const notificationScenarios: ReadonlyArray<{
+  name: string;
+  leadThreadId: string | null;
+  leadCase?: string;
+  turnState?: string;
+  lastErrorClass?: "usage_limit";
+  hasPendingUserInput?: boolean;
+  hasPendingApprovals?: boolean;
+  titles: string[];
+}> = [
+  {
+    name: "completion without a lead",
+    leadThreadId: null,
+    turnState: "completed",
+    titles: ["Thread completed"],
+  },
+  ...["archived", "deleted", "missing", "other-project", "unmanaged"].map((leadCase) => ({
+    name: `completion with ${leadCase} lead membership`,
+    leadThreadId: "lead",
+    leadCase,
+    turnState: "completed",
+    titles: ["Thread completed"],
+  })),
+  { name: "worker completion", leadThreadId: "lead", turnState: "completed", titles: [] },
+  { name: "worker failure", leadThreadId: "lead", turnState: "error", titles: [] },
+  {
+    name: "worker usage-limit failure",
+    leadThreadId: "lead",
+    turnState: "error",
+    lastErrorClass: "usage_limit" as const,
+    titles: [],
+  },
+  {
+    name: "lead completion",
+    leadThreadId: "thread",
+    turnState: "completed",
+    titles: ["Thread completed"],
+  },
+  { name: "lead failure", leadThreadId: "thread", turnState: "error", titles: ["Thread failed"] },
+  {
+    name: "worker input",
+    leadThreadId: "lead",
+    hasPendingUserInput: true,
+    titles: ["Input needed"],
+  },
+  {
+    name: "worker approval",
+    leadThreadId: "lead",
+    hasPendingApprovals: true,
+    titles: ["Approval needed"],
+  },
+];
+
 it.each(
-  [
-    {
-      name: "completion without a lead",
-      leadThreadId: null,
-      turnState: "completed",
-      titles: ["Thread completed"],
-    },
-    { name: "worker completion", leadThreadId: "lead", turnState: "completed", titles: [] },
-    { name: "worker failure", leadThreadId: "lead", turnState: "error", titles: [] },
-    {
-      name: "worker usage-limit failure",
-      leadThreadId: "lead",
-      turnState: "error",
-      lastErrorClass: "usage_limit" as const,
-      titles: [],
-    },
-    {
-      name: "lead completion",
-      leadThreadId: "thread",
-      turnState: "completed",
-      titles: ["Thread completed"],
-    },
-    { name: "lead failure", leadThreadId: "thread", turnState: "error", titles: ["Thread failed"] },
-    {
-      name: "worker input",
-      leadThreadId: "lead",
-      hasPendingUserInput: true,
-      titles: ["Input needed"],
-    },
-    {
-      name: "worker approval",
-      leadThreadId: "lead",
-      hasPendingApprovals: true,
-      titles: ["Approval needed"],
-    },
-  ].flatMap((scenario) => [false, true].map((inApp) => ({ ...scenario, inApp }))),
+  notificationScenarios.flatMap((scenario) =>
+    [false, true].map((inApp) => ({ ...scenario, inApp })),
+  ),
 )(
   "presents the expected alerts for $name (in-app: $inApp)",
   async ({
     leadThreadId,
+    leadCase,
     turnState,
     lastErrorClass,
     hasPendingUserInput,
@@ -369,6 +390,24 @@ it.each(
       snapshot: Option.map(update.snapshot, (snapshot) => ({
         ...snapshot,
         projects: [{ id: "project", leadThreadId }],
+        threads: [
+          ...snapshot.threads.map((thread) => ({
+            ...thread,
+            ...(leadThreadId === "lead" && leadCase !== "unmanaged"
+              ? { delegatedFrom: { threadId: "lead", environmentId: "one", title: "Lead" } }
+              : {}),
+          })),
+          ...(leadThreadId === "lead" && leadCase !== "missing"
+            ? [
+                {
+                  ...toV2ThreadShell({ ...thread, id: "lead" }),
+                  archivedAt: leadCase === "archived" ? SHELL_NOW : null,
+                  deletedAt: leadCase === "deleted" ? SHELL_NOW : null,
+                  projectId: leadCase === "other-project" ? "other" : "project",
+                },
+              ]
+            : []),
+        ],
       })),
     });
     expect(TestNotification.sent.map(({ title }) => title)).toEqual(inApp ? [] : titles);

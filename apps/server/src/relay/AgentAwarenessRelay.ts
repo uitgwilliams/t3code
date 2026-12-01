@@ -329,6 +329,7 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
   readonly thread: Option.Option<AgentAwarenessThread>;
   readonly project: Option.Option<Project>;
   readonly pendingSubagentRequest: SubagentRequestAwareness | null;
+  readonly includeDelegatedTerminal: boolean;
 }): {
   readonly projectId: string | null;
   readonly state: RelayAgentActivityState | null;
@@ -356,6 +357,7 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
     environmentId: input.environmentId,
     project: input.project.value,
     thread: input.thread.value,
+    includeDelegatedTerminal: input.includeDelegatedTerminal,
   };
   const state = projectThreadAwarenessV2({
     ...awarenessInput,
@@ -364,17 +366,11 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
   const childDrivesWait =
     input.pendingSubagentRequest !== null &&
     state?.phase !== projectThreadAwarenessV2(awarenessInput)?.phase;
-  const { leadThreadId } = awarenessInput.project;
-  const workerFinished =
-    leadThreadId != null &&
-    leadThreadId !== awarenessInput.thread.id &&
-    (state?.phase === "completed" || state?.phase === "failed");
   return {
     projectId: input.thread.value.projectId,
-    state:
-      workerFinished || snoozedCompletion(input.thread.value, state)
-        ? null
-        : sanitizeRelayAgentActivityState(state),
+    state: snoozedCompletion(input.thread.value, state)
+      ? null
+      : sanitizeRelayAgentActivityState(state),
     subagentWait: childDrivesWait ? input.pendingSubagentRequest : null,
     reason: "snapshot",
   };
@@ -403,7 +399,7 @@ function terminalWorkSinceStart(thread: AgentAwarenessThread, startedAt: number)
 export function resolveAgentAwarenessRelayActiveThreadIds(input: {
   readonly environmentId: EnvironmentId;
   readonly startedAt: number;
-  readonly projects: ReadonlyArray<Pick<Project, "id" | "title">>;
+  readonly projects: ReadonlyArray<Pick<Project, "id" | "title" | "leadThreadId">>;
   readonly threads: ReadonlyArray<AgentAwarenessThread>;
 }): ReadonlyArray<ThreadId> {
   const projectById = new Map(input.projects.map((project) => [project.id, project]));
@@ -419,6 +415,9 @@ export function resolveAgentAwarenessRelayActiveThreadIds(input: {
         environmentId: input.environmentId,
         project,
         thread,
+        includeDelegatedTerminal:
+          project.leadThreadId != null &&
+          thread.delegatedFrom?.environmentId === input.environmentId,
       });
       return (
         state !== null &&
@@ -485,8 +484,11 @@ export const make = Effect.gen(function* () {
 
   // Confirm through the same worker so tombstones cannot race live updates; recovery clears the deadline.
   const publishConfirmDeadlines = new Map<ThreadId, number>();
-  // Threads whose confirmation holds a completion, so a thread that settles during the hold still alerts.
-  const heldCompletions = new Set<ThreadId>();
+  // A completion keeps its alert decision while confirmation waits for a possible continuation.
+  const heldCompletions = new Map<
+    ThreadId,
+    { readonly runId: AgentAwarenessThread["latestRunId"]; readonly suppressed: boolean }
+  >();
   let schedulePublishConfirm: (threadId: ThreadId) => Effect.Effect<void> = () => Effect.void;
   const publishRetries = new Map<
     ThreadId,
@@ -598,18 +600,53 @@ export const make = Effect.gen(function* () {
       return;
     }
     const thread =
-      threadShell === null || threadShell.archivedAt !== null
+      threadShell === null || threadShell.archivedAt !== null || threadShell.deletedAt !== null
         ? Option.none<AgentAwarenessThread>()
         : Option.some(threadShell);
     const project = Option.isSome(thread)
       ? yield* projects.getById(thread.value.projectId)
       : Option.none<Project>();
-    const snapshot = resolveAgentAwarenessRelayPublishSnapshot({
+    const held = heldCompletions.get(threadId);
+    const current = Option.getOrNull(thread);
+    const heldCompletion =
+      current !== null && held?.runId === current.latestRunId ? held : undefined;
+    const leadThreadId = Option.getOrNull(project)?.leadThreadId;
+    const includeDelegatedTerminal =
+      (leadThreadId != null || heldCompletion !== undefined) &&
+      current?.delegatedFrom?.environmentId === environmentId;
+    const projected = resolveAgentAwarenessRelayPublishSnapshot({
       environmentId,
       thread,
       project,
       pendingSubagentRequest: yield* currentSubagentRequestFor(threadId),
+      includeDelegatedTerminal,
     });
+    let suppressed = false;
+    if (
+      current !== null &&
+      (projected.state?.phase === "completed" || projected.state?.phase === "failed")
+    ) {
+      if (heldCompletion !== undefined) {
+        suppressed = heldCompletion.suppressed;
+      } else if (
+        leadThreadId != null &&
+        leadThreadId !== threadId &&
+        (current.delegatedFrom != null
+          ? current.delegatedFrom.environmentId === environmentId &&
+            current.delegatedFrom.threadId === leadThreadId
+          : current.lineage.relationshipToParent === "subagent" &&
+            current.lineage.parentThreadId === leadThreadId)
+      ) {
+        const lead = yield* readAwarenessThread(leadThreadId);
+        suppressed =
+          lead !== null &&
+          lead.id === leadThreadId &&
+          lead.projectId === current.projectId &&
+          lead.archivedAt === null &&
+          lead.deletedAt === null;
+      }
+    }
+    const snapshot = suppressed ? { ...projected, state: null } : projected;
     const publishIdentity = agentAwarenessPublishIdentity(snapshot.state, snapshot.subagentWait);
     const publishedStateByThread = yield* Ref.get(publishedStateByThreadRef);
     if (
@@ -621,7 +658,7 @@ export const make = Effect.gen(function* () {
     if (
       publishedStateByThread.get(threadId) === publishIdentity &&
       // A held completion settled after an earlier clear still has to alert.
-      !(snapshot.state === null && heldCompletions.has(threadId))
+      !(snapshot.state === null && heldCompletion?.suppressed === false)
     ) {
       // Clear moot deadlines so later transient nulls cannot skip their deferral window.
       publishConfirmDeadlines.delete(threadId);
@@ -639,7 +676,9 @@ export const make = Effect.gen(function* () {
     // alerts on every move into completed.
     const requiresConfirmation = snapshot.state === null || snapshot.state?.phase === "completed";
     if (requiresConfirmation) {
-      if (snapshot.state?.phase === "completed") heldCompletions.add(threadId);
+      if (current !== null && (projected.state?.phase === "completed" || suppressed)) {
+        heldCompletions.set(threadId, { runId: current.latestRunId, suppressed });
+      }
       const nowMs = (yield* DateTime.now).epochMilliseconds;
       const deadline = publishConfirmDeadlines.get(threadId);
       if (deadline === undefined) {
@@ -668,7 +707,7 @@ export const make = Effect.gen(function* () {
       // on a new window. Only settlement may hide it; queued or silent runs also project to null.
       const unsettled =
         snapshot.state === null &&
-        heldCompletions.has(threadId) &&
+        heldCompletion?.suppressed === false &&
         Option.isSome(thread) &&
         thread.value.settledOverride === "settled"
           ? resolveAgentAwarenessRelayPublishSnapshot({
@@ -676,6 +715,7 @@ export const make = Effect.gen(function* () {
               thread: Option.some({ ...thread.value, settledOverride: null }),
               project,
               pendingSubagentRequest: null,
+              includeDelegatedTerminal,
             })
           : null;
       if (unsettled?.state?.phase === "completed") {

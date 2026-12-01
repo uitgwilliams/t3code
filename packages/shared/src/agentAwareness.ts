@@ -102,6 +102,7 @@ export interface ProjectThreadAwarenessV2Input {
   >;
   /** What a live subagent below this thread is waiting on the user for. */
   readonly pendingSubagentRequest?: SubagentRequestAwareness | null;
+  readonly includeDelegatedTerminal?: boolean;
 }
 
 export function projectThreadAwarenessV2(
@@ -116,7 +117,11 @@ export function projectThreadAwarenessV2(
   }
   if (phase === "completed" && thread.latestRunStopRequested === true) return null;
   // Like a local subagent's, a linked environment's task outcome reaches the user through its parent.
-  if (thread.delegatedFrom != null && (phase === "completed" || phase === "failed")) {
+  if (
+    !input.includeDelegatedTerminal &&
+    thread.delegatedFrom != null &&
+    (phase === "completed" || phase === "failed")
+  ) {
     return null;
   }
   // Resolve the phase first so live or waiting work stays visible after settlement.

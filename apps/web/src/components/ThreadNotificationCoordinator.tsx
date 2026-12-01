@@ -41,6 +41,7 @@ import {
   type ThreadNotificationKind,
   type ThreadNotificationObservation,
 } from "./ThreadNotificationCoordinator.logic";
+import { leadMemberRelationship, resolveProjectLead } from "./sidebar/projectLead.logic";
 import { toastManager } from "./ui/toast";
 
 interface NotificationState extends ThreadNotificationObservation {
@@ -143,11 +144,20 @@ export function startThreadNotifications(
     )
       return;
     if (kind === "completion" || status === "failed" || status === "limited") {
-      const { snapshot } = registry.get(environmentShell.stateValueAtom(environmentId));
-      const leadThreadId = Option.getOrUndefined(snapshot)?.projects.find(
-        (project) => project.id === thread.projectId,
-      )?.leadThreadId;
-      if (leadThreadId != null && leadThreadId !== thread.id) return;
+      const snapshot = Option.getOrUndefined(
+        registry.get(environmentShell.stateValueAtom(environmentId)).snapshot,
+      );
+      const project = snapshot?.projects.find((project) => project.id === thread.projectId);
+      const lead =
+        project?.leadThreadId != null && project.leadThreadId !== thread.id
+          ? snapshot?.threads.find((candidate) => candidate.id === project.leadThreadId)
+          : undefined;
+      if (project && lead) {
+        const liveLead = resolveProjectLead({ ...project, environmentId }, [
+          presentThreadShell(environmentId, lead),
+        ]);
+        if (liveLead && leadMemberRelationship(liveLead, thread) === "worker") return;
+      }
     }
     const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
     const active = activeThread();

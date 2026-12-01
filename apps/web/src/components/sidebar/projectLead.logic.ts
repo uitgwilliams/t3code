@@ -28,7 +28,7 @@ export function resolveProjectLead(
   );
 }
 
-function leadMemberRelationship(
+export function leadMemberRelationship(
   lead: LeadThread,
   thread: LeadThread,
 ): "worker" | "unmanaged" | null {
