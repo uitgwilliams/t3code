@@ -3,10 +3,23 @@ import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
+import { DeviceToolkit } from "./toolkits/device/tools.ts";
+import { EnvironmentToolkit } from "./toolkits/environment/tools.ts";
+import { FeedbackToolkit } from "./toolkits/feedback/tools.ts";
+import { HtmlToolkit } from "./toolkits/html/tools.ts";
+import { IssuesToolkit } from "./toolkits/issues/tools.ts";
+import { MessageToolkit } from "./toolkits/message/tools.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
+import { PreviewToolkit } from "./toolkits/preview/tools.ts";
+import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
-import { ThreadToolkit } from "./toolkits/thread/tools.ts";
+import { PullRequestsToolkit } from "./toolkits/pullRequests/tools.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
+import { ThreadToolkit } from "./toolkits/thread/tools.ts";
+import { ToolSearchToolkit } from "./toolkits/toolSearch/tools.ts";
+import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
+import { WorktreeToolkit } from "./toolkits/worktree/tools.ts";
 
 it("drops JSON noise, merges tagged unions, and keeps null where it is required", () => {
   const Every = Schema.Struct({ ms: Schema.Int });
@@ -103,4 +116,157 @@ it("advertises target.options and modelSelection.options as an object map, not a
     expect(options, tool.name).not.toHaveProperty("anyOf");
     expect(options, tool.name).not.toHaveProperty("items");
   }
+});
+
+it("flattens schedule_task webhook filter items even when branches share an enum tag", () => {
+  const filters = advertisedOptions(OrchestratorToolkit.tools.schedule_task, [
+    "schedule",
+    "filters",
+  ]) as { items?: Record<string, unknown> } | undefined;
+
+  expect(filters?.items).toEqual({
+    type: "object",
+    properties: {
+      op: { type: "string", enum: ["equals", "notEquals", "startsWith", "in", "exists"] },
+      path: { type: "string" },
+      value: {
+        anyOf: [
+          { type: "string" },
+          {
+            type: "array",
+            items: {
+              type: "string",
+              description: "Non-empty, without commas or surrounding whitespace.",
+            },
+            minItems: 1,
+          },
+        ],
+      },
+    },
+    required: ["op", "path"],
+    description:
+      "Path: `headers.x-event` or `body.action`. String compare. Objects pass only 'exists'. A `[]` segment matches any array item. `notEquals` passes only if no item equals. `value`: string, string[] for 'in', omit for 'exists'.",
+  });
+  expect(filters?.items).not.toHaveProperty("anyOf");
+});
+
+it("collapses same-type primitive unions in attachment schemas", () => {
+  const upload = advertisedOptions(AttachmentToolkit.tools.t3_attachment_prepare_upload, [
+    "upload",
+  ]) as { properties?: Record<string, unknown> } | undefined;
+  expect(upload?.properties?.mimeType).toEqual({ type: "string" });
+  expect(upload?.properties?.sizeBytes).toEqual({
+    type: "integer",
+    minimum: 1,
+    maximum: 52_428_800,
+  });
+
+  for (const tool of [
+    ProjectToolkit.tools.t3_thread_launch,
+    AttachmentToolkit.tools.t3_thread_send_attachments,
+  ]) {
+    const attachments = advertisedOptions(tool, ["attachments"]) as
+      | { items?: { properties?: Record<string, unknown> } }
+      | undefined;
+    expect(attachments?.items?.properties?.sizeBytes, tool.name).toEqual({
+      type: "integer",
+      minimum: 0,
+      maximum: 52_428_800,
+    });
+  }
+});
+
+const ALL_TOOLKITS = [
+  AttachmentToolkit,
+  DeviceToolkit,
+  EnvironmentToolkit,
+  FeedbackToolkit,
+  HtmlToolkit,
+  IssuesToolkit,
+  MessageToolkit,
+  OrchestratorToolkit,
+  PreviewToolkit,
+  PreviewControlsToolkit,
+  ProjectToolkit,
+  PullRequestsToolkit,
+  ThemeToolkit,
+  ThreadToolkit,
+  ToolSearchToolkit,
+  WorkflowToolkit,
+  WorktreeToolkit,
+];
+
+const FORBIDDEN_SCHEMA_KEYWORDS = new Set([
+  "$ref",
+  "$defs",
+  "definitions",
+  "oneOf",
+  "allOf",
+  "not",
+  "const",
+  "prefixItems",
+]);
+
+const PRIMITIVE_TYPES = new Set(["string", "integer", "number", "boolean"]);
+
+it("advertises Antigravity-compatible input schemas for every T3 MCP tool", () => {
+  const issues: Array<string> = [];
+  const inspect = (toolName: string, node: unknown, loc: string): void => {
+    if (Array.isArray(node)) {
+      node.forEach((item, index) => inspect(toolName, item, `${loc}[${index}]`));
+      return;
+    }
+    if (typeof node !== "object" || node === null) return;
+    const record = node as Record<string, unknown>;
+    if (record.type === "array") {
+      const items = record.items;
+      if (
+        typeof items !== "object" ||
+        items === null ||
+        Array.isArray(items) ||
+        typeof (items as Record<string, unknown>).type !== "string" ||
+        ((items as Record<string, unknown>).type as string).length === 0
+      ) {
+        issues.push(`${toolName} ${loc}.items lacks a string type`);
+      }
+    }
+    for (const [key, value] of Object.entries(record)) {
+      if (FORBIDDEN_SCHEMA_KEYWORDS.has(key)) {
+        issues.push(`${toolName} ${loc}.${key} is forbidden`);
+      }
+      if (key === "type" && Array.isArray(value)) {
+        issues.push(`${toolName} ${loc}.type must not be an array`);
+      }
+      if (
+        key === "enum" &&
+        Array.isArray(value) &&
+        value.some((item) => typeof item !== "string")
+      ) {
+        issues.push(`${toolName} ${loc}.enum contains non-string values`);
+      }
+      if (key === "anyOf" && Array.isArray(value) && value.length >= 2) {
+        const types = value.map((branch) =>
+          typeof branch === "object" && branch !== null
+            ? (branch as Record<string, unknown>).type
+            : undefined,
+        );
+        if (
+          typeof types[0] === "string" &&
+          PRIMITIVE_TYPES.has(types[0]) &&
+          types.every((type) => type === types[0])
+        ) {
+          issues.push(`${toolName} ${loc}.anyOf has uncollapsed same-type '${types[0]}' branches`);
+        }
+      }
+      inspect(toolName, value, `${loc}.${key}`);
+    }
+  };
+
+  for (const toolkit of ALL_TOOLKITS) {
+    for (const tool of Object.values(toolkit.tools)) {
+      inspect(tool.name, advertisedJsonSchema(tool), "inputSchema");
+    }
+  }
+
+  expect(issues).toEqual([]);
 });
