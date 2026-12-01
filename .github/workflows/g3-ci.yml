@@ -381,7 +381,7 @@ jobs:
         run: |
           set -euo pipefail
           output="$GITHUB_WORKSPACE/.github/scripts/runner-safe-output.py"
-          vp test run --fileParallelism --maxWorkers 4 2>&1 | python3 -u "$output"
+          vp test run --fileParallelism --maxWorkers 2 2>&1 | python3 -u "$output"
 
       - name: Save Vitest module cache
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'

@@ -14,9 +14,12 @@ runs:
         PACKAGES: ${{ inputs.packages }}
       run: |
         set -euo pipefail
+        arch=$(dpkg --print-architecture)
         missing=()
         for pkg in $PACKAGES; do
-          if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+          # Only a native or arch-independent install counts; a foreign-arch copy must not satisfy it.
+          if ! dpkg-query -W -f='${Status} ${Architecture}\n' "$pkg" 2>/dev/null |
+            grep -qxE "install ok installed ($arch|all)"; then
             missing+=("$pkg")
           fi
         done

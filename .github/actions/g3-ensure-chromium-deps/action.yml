@@ -14,7 +14,12 @@ runs:
         set -euo pipefail
         browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
         test -n "$browser"
-        missing_libs="$(ldd "$browser" | grep '=> not found' || true)"
+        if ! ldd_output=$(ldd "$browser" 2>&1); then
+          printf 'ldd failed for %s:\n%s\n' "$browser" "$ldd_output"
+          echo "missing=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        missing_libs=$(grep '=> not found' <<<"$ldd_output" || true)
         if [[ -n "$missing_libs" ]]; then
           printf '%s\n' "$missing_libs"
           echo "missing=true" >> "$GITHUB_OUTPUT"
