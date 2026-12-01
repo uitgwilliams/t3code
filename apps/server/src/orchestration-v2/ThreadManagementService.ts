@@ -71,7 +71,11 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { projectTurnItemForDetail } from "./WireProjection.ts";
-import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
+import {
+  cancelledBeforeStart,
+  delegatedTaskResultRun,
+  delegatedTaskRuns,
+} from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1155,7 +1159,18 @@ const make = Effect.gen(function* () {
       return { run, pending, settled: isTerminalRunStatus(run.status) && !pending && !owesOutput };
     });
     const untilDelegatedWorkSettled = input.untilDelegatedWorkSettled === true;
-    const delegatedWorkResult = Effect.gen(function* () {
+    const delegatedWorkResult = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+      const taskId = run.delegatedTaskId;
+      if (taskId !== undefined) {
+        const pending = yield* orchestrator
+          .delegatedTaskResultPending(input.threadId, taskId)
+          .pipe(Effect.mapError(loadError));
+        if (pending) return undefined;
+        const records = yield* getProjectThreadRecords(input, ["runs", "messages"], {
+          delegatedTaskMessagesOnly: true,
+        });
+        return delegatedTaskResultRun(delegatedTaskRuns(records, taskId));
+      }
       const records = yield* getProjectThreadRecords(
         input,
         ["runs", "messages", "subagents", "providerThreads"],
@@ -1182,7 +1197,7 @@ const make = Effect.gen(function* () {
       if (!current.settled || !untilDelegatedWorkSettled) {
         return { ...current, resultRun: undefined };
       }
-      const resultRun = yield* delegatedWorkResult;
+      const resultRun = yield* delegatedWorkResult(current.run);
       return { ...current, settled: resultRun !== undefined, resultRun };
     });
     const settledResult = (current: Effect.Success<ReturnType<typeof evaluate>>) => ({

@@ -75,6 +75,7 @@ import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
@@ -8682,6 +8683,67 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect("unlinking a stopped PR watch leaves the idle delegated task interrupted", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const { spawnChild, completeChildRun } = yield* delegatedWatchFixture("stop-unlink");
+      const { parentThreadId, childThreadId, taskId } = yield* spawnChild("idle");
+      const target = { host: "github.com", repository: "pingdotgg/t3code", number: 84 };
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("delegated-pr-watch-before-stop-unlink"),
+        threadId: childThreadId,
+        ...target,
+        watching: true,
+        until: "merged",
+        link: { url: "https://github.com/pingdotgg/t3code/pull/84", source: "agent" },
+      });
+      const run = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
+      yield* completeChildRun(childThreadId, run, "Waiting for PR #84 to merge.", "watching");
+      assert.isNull((yield* orchestrator.getThreadShell(childThreadId))?.activeRunId);
+      assert.equal(
+        (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
+        "running",
+      );
+
+      // Keep the parent reaction behind both child commands.
+      yield* threadDispatch.withLock(
+        parentThreadId,
+        Effect.gen(function* () {
+          yield* orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make("delegated-pr-stop-before-unlink"),
+            threadId: childThreadId,
+            stopDelegatedTasks: false,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.unlink",
+            commandId: CommandId.make("delegated-pr-unlink-after-stop"),
+            threadId: childThreadId,
+            ...target,
+          });
+        }),
+      );
+      const child = yield* orchestrator.getThreadShell(childThreadId);
+      assert.isEmpty(visibleThreadPullRequests(child?.pullRequests ?? []));
+      yield* sink.stream({ threadId: parentThreadId, eventType: "subagent.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "subagent.updated" &&
+            event.payload.id === taskId &&
+            event.payload.result !== null,
+        ),
+        Stream.runHead,
+      );
+      assert.equal(
+        (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
+        "interrupted",
+      );
+    }),
+  );
+
   it.effect(
     "delegated children watch their own PRs across turn ends, receive notices directly, and drop watches on cancel/settle/archive",
     () =>
@@ -9238,6 +9300,20 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           "running",
         );
 
+        const management = yield* ThreadManagementService.ThreadManagementService;
+        const waitForA = management.waitForThread({
+          projectId,
+          threadId: scoped.childThreadId,
+          runId: followupARun.id,
+          timeoutMs: 1_000,
+          untilDelegatedWorkSettled: true,
+        });
+        const waitingForA = yield* waitForA.pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        const whileWatching = yield* Fiber.join(waitingForA);
+        assert.isTrue(whileWatching.timedOut);
+        assert.isUndefined(whileWatching.resultRun);
+
         // A non-PR notification wake also routes to the latest open follow-up (A), not finished B.
         yield* orchestrator.dispatch({
           type: "message.dispatch",
@@ -9307,6 +9383,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           "Addressed PR #80 feedback.",
           "scoped-a-2",
         );
+        const settledA = yield* waitForA;
+        assert.isFalse(settledA.timedOut);
+        assert.equal(settledA.resultRun?.id, followupAWakeRun.id);
         const parentAfterA = yield* orchestrator.getThreadProjection(scoped.parentThreadId);
         assert.equal(
           parentAfterA.subagents.find((task) => task.id === followupA.id)?.status,
