@@ -234,6 +234,16 @@ it("leaves primitive unions with disjoint ranges unmerged", () => {
   });
 
   expect(advertisedOptions(tool, ["size"])).toHaveProperty("anyOf");
+
+  const fractional = Tool.make("example", {
+    parameters: Schema.Struct({
+      size: Schema.Union([
+        Schema.Int.check(Schema.isBetween({ minimum: 0.8, maximum: 1.8 })),
+        Schema.Int.check(Schema.isBetween({ minimum: 2.1, maximum: 3.1 })),
+      ]),
+    }),
+  });
+  expect(advertisedOptions(fractional, ["size"])).toHaveProperty("anyOf");
 });
 
 it("advertises Antigravity-compatible input schemas for every T3 MCP tool", () => {

@@ -52,6 +52,10 @@ const rangesConnect = (
       min: typeof object[minKey] === "number" ? object[minKey] : -Infinity,
       max: typeof object[maxKey] === "number" ? object[maxKey] : Infinity,
     }))
+    // Integer bounds may be fractional; compare the whole numbers each range actually admits.
+    .map(({ min, max }) =>
+      step === 1 ? { min: Math.ceil(min), max: Math.floor(max) } : { min, max },
+    )
     .toSorted((a, b) => a.min - b.min);
   let reach = -Infinity;
   for (const [index, range] of ranges.entries()) {
