@@ -11710,17 +11710,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect.each([
-    { ...modelSelection, model: "gpt-5.5", options: [{ id: "reasoningEffort", value: "high" }] },
-  ])(
-    "starts a queued delegated completion on a selection set while it waited: %j",
-    (newerSelection) =>
+  it.effect.each(["local", "linked"] as const)(
+    "keeps task ownership and the current model when a queued delegated completion starts on a %s thread",
+    (kind) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
-        const threadId = ThreadId.make(
-          `runtime-layer-queued-delegated-completion-selection-${newerSelection.instanceId}`,
-        );
+        const newerSelection = {
+          ...modelSelection,
+          model: "gpt-5.5",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        };
+        const threadId = ThreadId.make(`runtime-layer-queued-delegated-completion-${kind}`);
         const taskId = NodeId.make(`${threadId}:task`);
         const completionMessageId = MessageId.make(`${threadId}:completion`);
         yield* orchestrator.dispatch({
@@ -11728,14 +11729,29 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           commandId: CommandId.make(`${threadId}:create`),
           threadId,
           projectId: ProjectId.make(`${threadId}:project`),
-          createdBy: "user",
-          creationSource: "web",
+          createdBy: kind === "linked" ? "agent" : "user",
+          creationSource: kind === "linked" ? "mcp" : "web",
           title: "Delegated completion selection",
           modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
           worktreePath: process.cwd(),
+          ...(kind === "linked"
+            ? {
+                linkOrigin: {
+                  sessionId: "peer-session",
+                  label: "Remote environment",
+                  access: "full-access",
+                },
+                delegatedFrom: {
+                  environmentId: EnvironmentId.make("remote-parent"),
+                  threadId: ThreadId.make("thread:remote-parent"),
+                  title: "Remote parent",
+                  taskOwnedPullRequestWatches: true,
+                },
+              }
+            : {}),
         });
         yield* orchestrator.dispatch({
           type: "message.dispatch",
@@ -11746,10 +11762,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           attachments: [],
           modelSelection,
           dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
+          createdBy: kind === "linked" ? "agent" : "user",
+          creationSource: kind === "linked" ? "mcp" : "web",
         });
         const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const taskOwner = kind === "linked" ? active.rootNodeId : undefined;
+        assert.equal(active.delegatedTaskId, taskOwner);
         const now = yield* DateTime.now;
         yield* eventSink.write({
           events: [
@@ -11809,6 +11827,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const after = yield* orchestrator.getThreadProjection(threadId);
         const delivered = after.runs.find((run) => run.userMessageId === completionMessageId)!;
         assert.equal(delivered.status, "starting");
+        assert.equal(delivered.delegatedTaskId, taskOwner);
         assert.deepEqual(delivered.modelSelection, newerSelection);
         assert.equal(
           after.attempts.find((attempt) => attempt.id === delivered.activeAttemptId)

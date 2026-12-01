@@ -7753,7 +7753,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const linkedDelegate = projection.thread.delegatedFrom?.taskOwnedPullRequestWatches === true;
     const taskContinuationRunId =
       command.restartContinuationOfRunId ??
-      (linkedDelegate ? command.usageLimitContinuationOfRunId : undefined);
+      (linkedDelegate
+        ? (command.usageLimitContinuationOfRunId ?? command.delegatedCompletion?.parentRunId)
+        : undefined);
     const continuedTaskId =
       watchOwner ??
       projection.runs.find((run) =>
