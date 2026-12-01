@@ -86,6 +86,7 @@ jobs:
           use-baked-caches: "true"
 
       - name: Detect baked Electron download
+        if: steps.changes.outputs.build_desktop != 'false'
         id: baked_electron
         timeout-minutes: 1
         run: |
@@ -97,7 +98,7 @@ jobs:
       # electron's install.js (run by ensure:electron) reads this cache before it
       # downloads from GitHub. The key changes only with the Electron version.
       - name: Cache Electron download
-        if: steps.baked_electron.outputs.hit != 'true'
+        if: steps.changes.outputs.build_desktop != 'false' && steps.baked_electron.outputs.hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 3
         with:
@@ -105,6 +106,7 @@ jobs:
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
 
       - name: Ensure Electron runtime is installed
+        if: steps.changes.outputs.build_desktop != 'false'
         timeout-minutes: 5
         run: vp run --filter @t3tools/desktop ensure:electron
 
@@ -130,6 +132,7 @@ jobs:
         run: vp run --filter @t3tools/issue-tracker-linear generate --check
 
       - name: Check i18n catalogs
+        if: steps.changes.outputs.i18n != 'false'
         timeout-minutes: 3
         run: vp run i18n:check
 
@@ -160,20 +163,31 @@ jobs:
           fi
           vp run -r --cache --concurrency-limit 4 typecheck
 
+      # The desktop build packages the server and web. Build them separately when desktop is skipped.
       - name: Build desktop pipeline
-        id: build
-        if: steps.changes.outputs.build != 'false'
+        id: build_desktop
+        if: steps.changes.outputs.build_desktop != 'false'
         timeout-minutes: 5
-        run: vp run build:desktop
+        run: vp run --filter @t3tools/desktop build
+
+      - name: Build server bundle
+        if: steps.changes.outputs.build_desktop == 'false' && steps.changes.outputs.test_server != 'false'
+        timeout-minutes: 5
+        run: vp run --filter t3 build:bundle
+
+      - name: Build web client
+        if: steps.changes.outputs.build_desktop == 'false' && steps.changes.outputs.test_web != 'false'
+        timeout-minutes: 5
+        run: vp run --filter @t3tools/web build
 
       - name: Verify preload bundle output
-        if: steps.build.outcome == 'success'
+        if: steps.build_desktop.outcome == 'success'
         timeout-minutes: 2
         run: node apps/desktop/scripts/verify-preload-bundle.mjs
 
       # Release-only otherwise; build-exe rejects imports a single-executable cannot resolve.
       - name: Build CLI single-executable
-        if: steps.build.outcome == 'success'
+        if: steps.changes.outputs.test_server != 'false'
         timeout-minutes: 5
         run: |
           node apps/server/scripts/cli.ts build-exe
@@ -181,7 +195,7 @@ jobs:
 
       - name: Ensure Electron launch dependencies
         id: electron_deps
-        if: steps.build.outcome == 'success' && steps.changes.outputs.desktop_launch != 'false'
+        if: steps.build_desktop.outcome == 'success' && steps.changes.outputs.desktop_launch != 'false'
         uses: ./.github/actions/g3-ensure-apt
         timeout-minutes: 5
         with:
@@ -241,9 +255,9 @@ jobs:
         with:
           cli-path: apps/web/node_modules/playwright/cli.js
 
-      # Browser tests run source modules; this boots the production chunk graph produced above.
+      # Browser tests run source modules; this boots the production build.
       - name: Boot the built web client
-        if: steps.build.outcome == 'success' && steps.changes.outputs.test_web != 'false'
+        if: steps.changes.outputs.test_web != 'false'
         timeout-minutes: 3
         run: node apps/web/scripts/verify-built-boot.ts
 

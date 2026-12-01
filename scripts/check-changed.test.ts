@@ -49,6 +49,28 @@ describe("check:changed", () => {
     assert.deepStrictEqual(decide(["docs/user/install.md"], packages, false).affected, []);
   });
 
+  it.each([
+    ["docs/user/install.md", [false, false, false, false]],
+    ["apps/server/src/server.ts", [true, true, false, false]],
+    ["apps/server/src/bin.ts", [true, true, false, false]],
+    ["apps/server/src/serverRuntime.ts", [false, true, false, false]],
+    ["apps/web/src/i18n/translations/en.json", [false, false, true, true]],
+    ["apps/mobile/src/i18n/translations/en.json", [false, false, false, true]],
+    ["apps/desktop/src/preload.ts", [true, false, false, true]],
+    ["packages/client-runtime/src/state/shell.ts", [true, false, true, true]],
+    ["packages/shared/src/composerContextReferences.ts", [true, true, true, true]],
+    ["scripts/i18n-check.ts", [false, false, false, true]],
+    [".github/workflows/g3-ci.yml", [true, true, true, true]],
+    [null, [true, true, true, true]],
+  ])("gates desktop, server, web and catalog work for %s", (file, expected) => {
+    const { build_desktop, test_server, test_web, i18n } = decide(
+      file === null ? null : [file],
+      readWorkspace(),
+      false,
+    ).outputs;
+    assert.deepStrictEqual([build_desktop, test_server, test_web, i18n], expected);
+  });
+
   it.effect(
     "keeps weighted steps within the budget, in order, and serial steps one at a time",
     () =>

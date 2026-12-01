@@ -172,17 +172,27 @@ function decide(files, packages, full) {
       (file) => !/\.test\.tsx?$/.test(file) && DESKTOP_LAUNCH.some((pattern) => pattern.test(file)),
     );
 
+  const buildDesktop = has("@t3tools/desktop") || desktopLaunch;
+  const buildServer = has("t3");
+  const buildWeb = has("@t3tools/web");
+
   return {
     affected: [...affected].sort(),
     outputs: {
       typecheck: affected.size > 0,
-      build: has("@t3tools/desktop") || has("t3") || has("@t3tools/web") || desktopLaunch,
+      build: buildDesktop || buildServer || buildWeb,
+      build_desktop: buildDesktop,
+      i18n:
+        has("@t3tools/desktop") ||
+        has("@t3tools/mobile") ||
+        buildWeb ||
+        files?.includes("scripts/i18n-check.ts") === true,
       desktop_launch: desktopLaunch,
       test: tested.length > 0,
       // Empty means every package the Test job covers.
       test_packages: everything ? "" : tested.map((pkg) => pkg.name).join(" "),
-      test_web: has("@t3tools/web"),
-      test_server: has("t3"),
+      test_web: buildWeb,
+      test_server: buildServer,
       rust: everything || rust,
       release_smoke: scriptsChanged,
       mobile_native: files === null || files.some((file) => MOBILE_NATIVE.test(file)),
