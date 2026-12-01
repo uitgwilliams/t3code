@@ -1019,7 +1019,8 @@ const confirmedMissingLeadProjectsAtom = Atom.family((key: string) =>
       }
       missing.add(`${environmentId}:${projectId}`);
     }
-    return missing;
+    // A string keeps sequence-only shell events from re-rendering the sidebar.
+    return [...missing].sort().join("\n");
   }),
 );
 
@@ -2421,7 +2422,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const leadTaskEnvironmentIds = [
     ...new Set([...leadGroups.byLead.values()].map(({ lead }) => lead.environmentId)),
   ].sort();
-  const confirmedMissingLeadProjects = useAtomValue(
+  const confirmedMissingLeadProjectKeys = useAtomValue(
     confirmedMissingLeadProjectsAtom(
       JSON.stringify(
         configuredProjects
@@ -2431,6 +2432,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           .map((project) => [project.environmentId, project.id, project.leadThreadId]),
       ),
     ),
+  );
+  const confirmedMissingLeadProjects = new Set(
+    confirmedMissingLeadProjectKeys === "" ? [] : confirmedMissingLeadProjectKeys.split("\n"),
   );
   const leadTasks = useAtomValue(sidebarLeadTasksAtom(JSON.stringify(leadTaskEnvironmentIds)));
 
