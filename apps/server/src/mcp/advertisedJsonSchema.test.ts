@@ -209,6 +209,33 @@ const FORBIDDEN_SCHEMA_KEYWORDS = new Set([
 
 const PRIMITIVE_TYPES = new Set(["string", "integer", "number", "boolean"]);
 
+it("keeps a tag optional when any branch accepts input without it", () => {
+  const tool = Tool.make("example", {
+    parameters: Schema.Struct({
+      filter: Schema.Union([
+        Schema.Struct({ op: Schema.optional(Schema.Literals(["a", "b"])), path: Schema.String }),
+        Schema.Struct({ op: Schema.Literal("c"), path: Schema.String }),
+      ]),
+    }),
+  });
+
+  const filter = advertisedOptions(tool, ["filter"]) as { required?: ReadonlyArray<string> };
+  expect(filter.required ?? []).not.toContain("op");
+});
+
+it("leaves primitive unions with disjoint ranges unmerged", () => {
+  const tool = Tool.make("example", {
+    parameters: Schema.Struct({
+      size: Schema.Union([
+        Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3 })),
+        Schema.Int.check(Schema.isBetween({ minimum: 7, maximum: 9 })),
+      ]),
+    }),
+  });
+
+  expect(advertisedOptions(tool, ["size"])).toHaveProperty("anyOf");
+});
+
 it("advertises Antigravity-compatible input schemas for every T3 MCP tool", () => {
   const issues: Array<string> = [];
   const inspect = (toolName: string, node: unknown, loc: string): void => {

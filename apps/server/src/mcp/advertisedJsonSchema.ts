@@ -40,6 +40,27 @@ const tagValues = (branch: JsonObject, key: string): ReadonlyArray<string> | und
     : undefined;
 };
 
+// Merging disjoint ranges into one min..max would advertise values the server rejects.
+const rangesConnect = (
+  objects: ReadonlyArray<JsonObject>,
+  minKey: string,
+  maxKey: string,
+  step: number,
+): boolean => {
+  const ranges = objects
+    .map((object) => ({
+      min: typeof object[minKey] === "number" ? object[minKey] : -Infinity,
+      max: typeof object[maxKey] === "number" ? object[maxKey] : Infinity,
+    }))
+    .toSorted((a, b) => a.min - b.min);
+  let reach = -Infinity;
+  for (const [index, range] of ranges.entries()) {
+    if (index > 0 && range.min > reach + step) return false;
+    reach = Math.max(reach, range.max);
+  }
+  return true;
+};
+
 const PRIMITIVE_ALLOWED_KEYS: Record<string, ReadonlySet<string>> = {
   string: new Set(["type", "description", "enum", "minLength", "maxLength"]),
   integer: new Set(["type", "description", "minimum", "maximum"]),
@@ -95,11 +116,15 @@ const mergeSameTypePrimitives = (branches: ReadonlyArray<Json>): JsonObject | un
     if (objects.every((object) => Array.isArray(object.enum))) {
       merged.enum = [...new Set(objects.flatMap((object) => object.enum as Array<string>))];
     }
+    if (!rangesConnect(objects, "minLength", "maxLength", 1)) return undefined;
     const minLength = mergeNumericBound(objects, "minLength", Math.min);
     if (minLength !== undefined) merged.minLength = minLength;
     const maxLength = mergeNumericBound(objects, "maxLength", Math.max);
     if (maxLength !== undefined) merged.maxLength = maxLength;
   } else if (type === "integer" || type === "number") {
+    if (!rangesConnect(objects, "minimum", "maximum", type === "integer" ? 1 : 0)) {
+      return undefined;
+    }
     const minimum = mergeNumericBound(objects, "minimum", Math.min);
     if (minimum !== undefined) merged.minimum = minimum;
     const maximum = mergeNumericBound(objects, "maximum", Math.max);
@@ -156,7 +181,14 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
   const requiredByAll = first.filter(
     (name) => name !== tag && others.every((required) => required.includes(name)),
   );
-  return { type: "object", properties, required: [tag, ...requiredByAll] };
+  const tagRequiredByAll = objects.every(
+    (object) => Array.isArray(object.required) && object.required.includes(tag),
+  );
+  return {
+    type: "object",
+    properties,
+    required: tagRequiredByAll ? [tag, ...requiredByAll] : requiredByAll,
+  };
 };
 
 const isObjectMap = (branch: Json): branch is JsonObject =>
