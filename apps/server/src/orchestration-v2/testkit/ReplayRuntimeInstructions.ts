@@ -17,7 +17,9 @@ export function materializeReplayTranscriptRuntimeInstructions(
             ? "acpRegistry"
             : runtime.driver === "fx"
               ? "fx"
-              : undefined;
+              : runtime.driver === "muse"
+                ? "Muse Code"
+                : undefined;
   if (harness === undefined) return transcript;
   const instructions = buildRuntimeInstructions({ harness, model: runtime.model });
   // The notes name the model, so each prompt expects the ones for its session's current model.
@@ -77,6 +79,19 @@ export function materializeReplayTranscriptRuntimeInstructions(
     entries: transcript.entries.map((entry) => {
       if (entry.type === "emit_inbound") {
         const frame = asFrame(entry.frame);
+        if (runtime.driver === "muse") {
+          const result = isRecord(frame?.result) ? frame.result : undefined;
+          const params = isRecord(frame?.params) ? frame.params : undefined;
+          const session = isRecord(result?.session)
+            ? result.session
+            : isRecord(params?.session)
+              ? params.session
+              : undefined;
+          if (typeof session?.sessionId === "string" && typeof session.modelId === "string") {
+            sessionModels.set(session.sessionId, session.modelId);
+          }
+          return entry;
+        }
         if (runtime.driver === "cursor") {
           if (
             (frame?.type === "agent.opened" || frame?.type === "run.started") &&
@@ -178,6 +193,45 @@ export function materializeReplayTranscriptRuntimeInstructions(
       if (entry.type !== "expect_outbound") return entry;
       const frame = entry.frame;
       if (typeof frame !== "object" || frame === null) return entry;
+      if (runtime.driver === "muse" && "method" in frame) {
+        const params = "params" in frame && isRecord(frame.params) ? frame.params : undefined;
+        if (frame.method === "session/start" && typeof params?.modelId === "string") {
+          sessionModels.set(params.sessionId, params.modelId);
+          return entry;
+        }
+        if (
+          frame.method === "session/setModel" &&
+          isRecord(params?.model) &&
+          typeof params.model.modelId === "string"
+        ) {
+          sessionModels.set(params.sessionId, params.model.modelId);
+          return entry;
+        }
+        if (frame.method === "turn/start" && params !== undefined && Array.isArray(params.input)) {
+          const firstText = promptPartText(params.input[0]);
+          if (firstText?.startsWith("<runtime_info>") !== true) return entry;
+          const model = sessionModels.get(params.sessionId) ?? runtime.model;
+          const reasoningEffort =
+            typeof params.reasoningEffort === "string" ? params.reasoningEffort : undefined;
+          const expected = buildRuntimeInstructions({
+            harness,
+            model,
+            ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+          });
+          if (firstText === expected) return entry;
+          return {
+            ...entry,
+            frame: {
+              ...frame,
+              params: {
+                ...params,
+                input: [{ type: "text", text: expected }, ...params.input.slice(1)],
+              },
+            },
+          };
+        }
+        return entry;
+      }
       if (runtime.driver === "cursor" && "type" in frame) {
         if (frame.type === "agent.close") {
           deliveredNotes.clear();

@@ -13,6 +13,7 @@ import * as DateTime from "effect/DateTime";
 import {
   cancelledRosterTaskWork,
   cancelledTurnItemWork,
+  delegatedTaskAwaitsWork,
   isAwaitedWork,
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
@@ -366,4 +367,72 @@ it("reads each attempt once when looking for stopped delegated tasks", () => {
     compactionMessageIds: new Set(),
   });
   assert.isAtMost(runIdReads, attempts.length);
+});
+
+it("holds a follow-up task only for PR watches started by that task", () => {
+  const followupA = NodeId.make("task:followup-a");
+  const followupB = NodeId.make("task:followup-b");
+  const runA = run(2, claudeThread, { delegatedTaskId: followupA });
+  const runB = run(3, claudeThread, { delegatedTaskId: followupB });
+  const makeLink = (
+    watch: Partial<{
+      checksPending: boolean;
+      until: "merged";
+      delegatedTaskId: NodeId;
+    }>,
+  ) => ({
+    host: "github.com",
+    repository: "acme/app",
+    number: 42,
+    url: "https://github.com/acme/app/pull/42",
+    source: "agent" as const,
+    linkedAt: "2026-10-03T10:00:00.000Z",
+    snapshot: null,
+    stack: null,
+    watch: {
+      startedAt: "2026-10-03T10:00:00.000Z",
+      headSha: "abc1234",
+      failedChecks: [],
+      passed: false,
+      passedChecks: [],
+      remarksThrough: "2026-10-03T10:00:00.000Z",
+      remarkIds: [],
+      conflicting: false,
+      wakes: 0,
+      ...watch,
+    },
+  });
+  const childWith = (...pullRequests: Array<ReturnType<typeof makeLink>>) => ({
+    thread: { pullRequests },
+    subagents: [],
+    providerThreads: [],
+  });
+
+  assert.isTrue(
+    delegatedTaskAwaitsWork(
+      [runA],
+      childWith(makeLink({ delegatedTaskId: followupA, checksPending: true })),
+    ),
+  );
+  assert.isTrue(
+    delegatedTaskAwaitsWork(
+      [runA],
+      childWith(makeLink({ delegatedTaskId: followupA, checksPending: false, until: "merged" })),
+    ),
+  );
+  assert.isFalse(
+    delegatedTaskAwaitsWork(
+      [runA],
+      childWith(makeLink({ delegatedTaskId: followupA, checksPending: false })),
+    ),
+  );
+  assert.isFalse(
+    delegatedTaskAwaitsWork(
+      [runB],
+      childWith(makeLink({ delegatedTaskId: followupA, checksPending: true, until: "merged" })),
+    ),
+  );
+  assert.isFalse(
+    delegatedTaskAwaitsWork([runB], childWith(makeLink({ checksPending: true, until: "merged" }))),
+  );
 });

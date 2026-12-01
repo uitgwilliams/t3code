@@ -418,7 +418,11 @@ export function subagentHoldsCompletion(
  */
 export function delegatedTaskProgress(
   projection: {
-    readonly thread?: Pick<OrchestrationV2AppThread, "pullRequests"> | undefined;
+    readonly thread?:
+      | (Pick<OrchestrationV2AppThread, "pullRequests"> & {
+          readonly forkedFrom?: OrchestrationV2AppThread["forkedFrom"] | undefined;
+        })
+      | undefined;
     readonly runs: OrchestrationV2ThreadProjection["runs"];
     readonly messages: ReadonlyArray<
       Pick<OrchestrationV2ConversationMessage, "runId" | "notification" | "createdBy">
@@ -430,7 +434,7 @@ export function delegatedTaskProgress(
       Pick<OrchestrationV2ThreadProjection["providerThreads"][number], "pendingBackgroundTasks">
     >;
   },
-  options?: { readonly unsettled?: boolean },
+  options?: { readonly unsettled?: boolean; readonly taskId?: NodeId | undefined },
 ) {
   const terminal = (status: string) =>
     ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(status);
@@ -454,15 +458,28 @@ export function delegatedTaskProgress(
     ),
   );
   const awaitsUserRun = workRuns.some((run) => held(run) && userRunIds.has(run.id));
+  const resultRun = workRuns
+    .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
+    .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
+  const scopedTaskId =
+    options?.taskId ??
+    resultRun?.delegatedTaskId ??
+    (projection.thread?.forkedFrom?.type === "node"
+      ? projection.thread.forkedFrom.nodeId
+      : undefined);
+  const scopedPullRequests = (projection.thread?.pullRequests ?? []).filter(
+    (link) =>
+      link.watch !== undefined &&
+      (scopedTaskId !== undefined
+        ? link.watch.delegatedTaskId === scopedTaskId
+        : link.watch.delegatedTaskId === undefined),
+  );
   const children =
     projection.subagents.some(subagentHoldsCompletion) ||
     projection.providerThreads.some((thread) =>
       backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
     ) ||
-    pullRequestWatchHoldsCompletion(projection.thread?.pullRequests);
-  const resultRun = workRuns
-    .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
-    .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
+    pullRequestWatchHoldsCompletion(scopedPullRequests);
   return {
     state:
       active || awaitsUserRun || resultRun === undefined

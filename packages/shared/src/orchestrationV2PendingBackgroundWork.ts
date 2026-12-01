@@ -1,4 +1,5 @@
 import type {
+  NodeId,
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ProviderThread,
   OrchestrationV2Run,
@@ -129,6 +130,18 @@ export function pullRequestWatchHoldsCompletion(
   pullRequests: ReadonlyArray<PendingBackgroundWorkPullRequest> | undefined,
 ): boolean {
   return backgroundWorkHoldsCompletion(pullRequestWatchTasks(pullRequests));
+}
+
+export function pullRequestWatchStoppedForTask(
+  pullRequests: ReadonlyArray<Pick<ThreadPullRequestLink, "watch" | "endedWatch">> | undefined,
+  taskId: NodeId,
+): boolean {
+  return (pullRequests ?? []).some(
+    (link) =>
+      link.watch === undefined &&
+      link.endedWatch?.stopped === true &&
+      link.endedWatch.delegatedTaskId === taskId,
+  );
 }
 
 /**

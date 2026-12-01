@@ -440,7 +440,13 @@ it("waits for nested work and retains the report across monitor acknowledgements
     conflicting: false,
     wakes: 0,
   };
-  const prLink = (watch?: typeof baseWatch & { checksPending?: boolean; until?: "merged" }) => ({
+  const prLink = (
+    watch?: typeof baseWatch & {
+      checksPending?: boolean;
+      until?: "merged";
+      delegatedTaskId?: NodeId;
+    },
+  ) => ({
     host: "github.com",
     repository: "acme/app",
     number: 42,
@@ -478,6 +484,60 @@ it("waits for nested work and retains the report across monitor acknowledgements
       thread: { pullRequests: [prLink()] },
     }).state,
     "result_available",
+  );
+  // A child PR watch holds only the task that started it, not later unrelated follow-ups.
+  const originalTaskId = NodeId.make("task:original");
+  const followupTaskId = NodeId.make("task:followup");
+  const childThread = { forkedFrom: { type: "node" as const, nodeId: originalTaskId } };
+  const originalWatch = prLink({
+    ...baseWatch,
+    checksPending: false,
+    until: "merged",
+    delegatedTaskId: originalTaskId,
+  });
+  const followupWatch = prLink({
+    ...baseWatch,
+    checksPending: false,
+    until: "merged",
+    delegatedTaskId: followupTaskId,
+  });
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      thread: { ...childThread, pullRequests: [originalWatch] },
+    }).state,
+    "waiting_for_children",
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      thread: { ...childThread, pullRequests: [followupWatch] },
+    }).state,
+    "result_available",
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      thread: { ...childThread, pullRequests: [prLink({ ...baseWatch, until: "merged" })] },
+    }).state,
+    "result_available",
+  );
+  const followupRun = { ...report, delegatedTaskId: followupTaskId };
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      runs: [run, followupRun],
+      thread: { ...childThread, pullRequests: [originalWatch] },
+    }).state,
+    "result_available",
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      runs: [run, followupRun],
+      thread: { ...childThread, pullRequests: [followupWatch] },
+    }).state,
+    "waiting_for_children",
   );
   const prWake = { ...report, id: RunId.make("pr-wake"), ordinal: 5 };
   const prWakeMessage = {

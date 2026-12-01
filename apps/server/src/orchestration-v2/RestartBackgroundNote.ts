@@ -361,6 +361,9 @@ export function delegatedTaskAwaitsWork(
   },
 ): boolean {
   const runIds = new Set<string | null>(runs.map((run) => run.id));
+  const taskIds = new Set(
+    runs.flatMap((run) => (run.delegatedTaskId === undefined ? [] : [run.delegatedTaskId])),
+  );
   return (
     child.subagents.some((task) => runIds.has(task.runId) && subagentHoldsCompletion(task)) ||
     child.providerThreads.some((thread) =>
@@ -370,7 +373,12 @@ export function delegatedTaskAwaitsWork(
         ),
       ),
     ) ||
-    (runs.length > 0 && pullRequestWatchHoldsCompletion(child.thread?.pullRequests))
+    pullRequestWatchHoldsCompletion(
+      (child.thread?.pullRequests ?? []).filter(
+        (link) =>
+          link.watch?.delegatedTaskId !== undefined && taskIds.has(link.watch.delegatedTaskId),
+      ),
+    )
   );
 }
 

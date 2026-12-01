@@ -8933,6 +8933,256 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           "Waiting on PR #77.",
         );
 
+        // 4b. Idle Stop on a child waiting on an awaited PR watch marks the task interrupted,
+        //     not completed, whether triggered directly on the child or via parent Stop.
+        for (const stopOrigin of ["child", "parent"] as const) {
+          const stoppedChild = yield* spawnChild(`idle-stop-${stopOrigin}`);
+          const prNumber = stopOrigin === "child" ? 78 : 79;
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`delegated-pr-watch-start-idle-stop-${stopOrigin}`),
+            threadId: stoppedChild.childThreadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number: prNumber,
+            watching: true,
+            until: "merged",
+            checksPending: true,
+            link: {
+              url: `https://github.com/pingdotgg/t3code/pull/${prNumber}`,
+              source: "agent",
+            },
+          });
+          const idleRun = (yield* orchestrator.getThreadProjection(stoppedChild.childThreadId))
+            .runs[0]!;
+          yield* completeChildRun(
+            stoppedChild.childThreadId,
+            idleRun,
+            `Watching PR #${prNumber}.`,
+            `idle-stop-${stopOrigin}`,
+          );
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(stoppedChild.parentThreadId)).subagents[0]
+              ?.status,
+            "running",
+          );
+          const settledAfterStop = yield* sink
+            .stream({ threadId: stoppedChild.parentThreadId, eventType: "subagent.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "subagent.updated" &&
+                  stored.event.payload.id === stoppedChild.taskId &&
+                  stored.event.payload.result !== null,
+              ),
+              Stream.runHead,
+              Effect.forkScoped,
+            );
+          if (stopOrigin === "parent") {
+            yield* orchestrator.dispatch({
+              type: "thread.stop",
+              commandId: CommandId.make("delegated-pr-watch-parent-stop"),
+              threadId: stoppedChild.parentThreadId,
+              stopDelegatedTasks: false,
+            });
+          }
+          yield* orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(`delegated-pr-watch-child-idle-stop-${stopOrigin}`),
+            threadId: stoppedChild.childThreadId,
+            stopDelegatedTasks: false,
+          });
+          yield* Fiber.join(settledAfterStop);
+          const childShellAfterStop = yield* orchestrator.getThreadShell(
+            stoppedChild.childThreadId,
+          );
+          assert.isUndefined(childShellAfterStop?.pullRequests?.[0]?.watch);
+          assert.isTrue(childShellAfterStop?.pullRequests?.[0]?.endedWatch?.stopped);
+          const parentAfterStop = yield* orchestrator.getThreadProjection(
+            stoppedChild.parentThreadId,
+          );
+          assert.equal(parentAfterStop.subagents[0]?.status, "interrupted");
+          if (stopOrigin === "parent") {
+            assert.equal(parentAfterStop.subagents[0]?.completionDelivery?.state, "disposed");
+          }
+        }
+
+        // 4c. Follow-up scope & wake routing: follow-up A's PR watch holds only A (not newer
+        //     unrelated follow-up B), and once B finishes, wakes still route to open follow-up A.
+        const scoped = yield* spawnChild("followup-scope");
+        const scopedInitialRun = (yield* orchestrator.getThreadProjection(scoped.childThreadId))
+          .runs[0]!;
+        yield* completeChildRun(
+          scoped.childThreadId,
+          scopedInitialRun,
+          "Initial task done.",
+          "scoped-0",
+        );
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(scoped.parentThreadId)).subagents[0]?.status,
+          "completed",
+        );
+
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: scoped.parentThreadId,
+          commandId: CommandId.make("delegated-pr-watch-scoped-a-send"),
+          threadId: scoped.childThreadId,
+          messageId: MessageId.make("delegated-pr-watch-scoped-a-msg"),
+          text: "Babysit PR #80 until reviews are handled.",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const followupA = (yield* orchestrator.getThreadProjection(
+          scoped.parentThreadId,
+        )).subagents.at(-1)!;
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("delegated-pr-watch-scoped-a-watch"),
+          threadId: scoped.childThreadId,
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 80,
+          watching: true,
+          until: "merged",
+          checksPending: true,
+          link: { url: "https://github.com/pingdotgg/t3code/pull/80", source: "agent" },
+        });
+        const followupARun = (yield* orchestrator.getThreadProjection(
+          scoped.childThreadId,
+        )).runs.at(-1)!;
+        assert.equal(followupARun.delegatedTaskId, followupA.id);
+        yield* completeChildRun(
+          scoped.childThreadId,
+          followupARun,
+          "Watching PR #80.",
+          "scoped-a-1",
+        );
+
+        // Unrelated follow-up B finishes immediately even though follow-up A's until:"merged" watch holds A.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: scoped.parentThreadId,
+          commandId: CommandId.make("delegated-pr-watch-scoped-b-send"),
+          threadId: scoped.childThreadId,
+          messageId: MessageId.make("delegated-pr-watch-scoped-b-msg"),
+          text: "Quick unrelated question.",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const followupB = (yield* orchestrator.getThreadProjection(
+          scoped.parentThreadId,
+        )).subagents.at(-1)!;
+        assert.notEqual(followupB.id, followupA.id);
+        const followupBRun = (yield* orchestrator.getThreadProjection(
+          scoped.childThreadId,
+        )).runs.at(-1)!;
+        assert.equal(followupBRun.delegatedTaskId, followupB.id);
+        yield* completeChildRun(
+          scoped.childThreadId,
+          followupBRun,
+          "Unrelated answer.",
+          "scoped-b-1",
+        );
+        const parentAfterB = yield* orchestrator.getThreadProjection(scoped.parentThreadId);
+        assert.equal(
+          parentAfterB.subagents.find((task) => task.id === followupB.id)?.status,
+          "completed",
+        );
+        assert.equal(
+          parentAfterB.subagents.find((task) => task.id === followupB.id)?.result,
+          "Unrelated answer.",
+        );
+        assert.equal(
+          parentAfterB.subagents.find((task) => task.id === followupA.id)?.status,
+          "running",
+        );
+
+        // A non-PR notification wake also routes to the latest open follow-up (A), not finished B.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "server",
+          commandId: CommandId.make("delegated-pr-watch-scoped-non-pr-wake"),
+          threadId: scoped.childThreadId,
+          messageId: MessageId.make("delegated-pr-watch-scoped-non-pr-wake"),
+          text: "Background command finished.",
+          notification: {
+            source: { kind: "command" },
+            outcome: "completed",
+            summary: "1 command finished",
+          },
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const nonPrWakeRun = (yield* orchestrator.getThreadProjection(
+          scoped.childThreadId,
+        )).runs.at(-1)!;
+        assert.equal(nonPrWakeRun.delegatedTaskId, followupA.id);
+        yield* completeChildRun(
+          scoped.childThreadId,
+          nonPrWakeRun,
+          "Still waiting on PR #80.",
+          "scoped-a-non-pr",
+        );
+
+        // PR #80 sweep wakes the child -> routed to open follow-up A, which delivers its final reply on unwatch.
+        comments = [];
+        checkStatus = "pending";
+        yield* TestClock.adjust("2 minutes");
+        yield* sweep;
+        const pr80CommentAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 }));
+        comments = [
+          {
+            id: "comment-pr-80",
+            kind: "issue-comment",
+            author: { login: "reviewer", name: null, avatarUrl: null },
+            body: "Add null check.",
+            createdAt: pr80CommentAt,
+            editedAt: null,
+            url: "https://github.com/pingdotgg/t3code/pull/80#issuecomment-1",
+            path: null,
+            reviewState: null,
+          },
+        ];
+        yield* TestClock.adjust("2 minutes");
+        yield* sweep;
+        const followupAWakeRun = (yield* orchestrator.getThreadProjection(
+          scoped.childThreadId,
+        )).runs.at(-1)!;
+        assert.equal(followupAWakeRun.delegatedTaskId, followupA.id);
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("delegated-pr-watch-scoped-a-unwatch"),
+          threadId: scoped.childThreadId,
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 80,
+          watching: false,
+        });
+        yield* completeChildRun(
+          scoped.childThreadId,
+          followupAWakeRun,
+          "Addressed PR #80 feedback.",
+          "scoped-a-2",
+        );
+        const parentAfterA = yield* orchestrator.getThreadProjection(scoped.parentThreadId);
+        assert.equal(
+          parentAfterA.subagents.find((task) => task.id === followupA.id)?.status,
+          "completed",
+        );
+        assert.equal(
+          parentAfterA.subagents.find((task) => task.id === followupA.id)?.result,
+          "Addressed PR #80 feedback.",
+        );
+
         // 5. Provider-native subagents remain read-only and cannot watch pull requests.
         const parentThread = (yield* orchestrator.getThreadProjection(primary.parentThreadId))
           .thread;

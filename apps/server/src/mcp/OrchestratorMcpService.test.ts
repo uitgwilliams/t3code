@@ -1085,14 +1085,98 @@ describe("OrchestratorMcpService", () => {
           },
         ],
       } as unknown as OrchestrationV2ThreadProjection;
+      const otherTaskId = NodeId.make("node:mcp-cancel-other-task");
+      const ownQueuedRunId = RunId.make("run:mcp-cancel-pr-watch-queued");
+      const otherQueuedRunId = RunId.make("run:mcp-cancel-other-pr-watch-queued");
+      const manualQueuedRunId = RunId.make("run:mcp-cancel-manual-pr-watch-queued");
       const childProjection = {
-        thread: { id: childThreadId, title: "Child" },
+        thread: {
+          id: childThreadId,
+          title: "Child",
+          pullRequests: [
+            {
+              host: "github.com",
+              repository: "acme/app",
+              number: 42,
+              url: "https://github.com/acme/app/pull/42",
+              source: "agent",
+              linkedAt: "2026-10-02T12:00:00.000Z",
+              snapshot: null,
+              stack: null,
+              endedWatch: {
+                startedAt: "2026-10-02T12:00:00.000Z",
+                headSha: null,
+                failedChecks: [],
+                passed: false,
+                passedChecks: [],
+                remarksThrough: "2026-10-02T12:00:00.000Z",
+                remarkIds: [],
+                conflicting: false,
+                wakes: 0,
+                delegatedTaskId: taskId,
+              },
+            },
+            {
+              host: "github.com",
+              repository: "acme/app",
+              number: 43,
+              url: "https://github.com/acme/app/pull/43",
+              source: "agent",
+              linkedAt: "2026-10-02T12:01:00.000Z",
+              snapshot: null,
+              stack: null,
+              endedWatch: {
+                startedAt: "2026-10-02T12:01:00.000Z",
+                headSha: null,
+                failedChecks: [],
+                passed: false,
+                passedChecks: [],
+                remarksThrough: "2026-10-02T12:01:00.000Z",
+                remarkIds: [],
+                conflicting: false,
+                wakes: 0,
+                delegatedTaskId: otherTaskId,
+              },
+            },
+            {
+              host: "github.com",
+              repository: "acme/app",
+              number: 44,
+              url: "https://github.com/acme/app/pull/44",
+              source: "manual",
+              linkedAt: "2026-10-02T12:02:00.000Z",
+              snapshot: null,
+              stack: null,
+              endedWatch: {
+                startedAt: "2026-10-02T12:02:00.000Z",
+                headSha: null,
+                failedChecks: [],
+                passed: false,
+                passedChecks: [],
+                remarksThrough: "2026-10-02T12:02:00.000Z",
+                remarkIds: [],
+                conflicting: false,
+                wakes: 0,
+              },
+            },
+          ],
+        },
         runs: [
           { id: childRunId, status: "running" },
           {
-            id: RunId.make("run:mcp-cancel-pr-watch-queued"),
+            id: ownQueuedRunId,
             status: "queued",
             userMessageId: MessageId.make("message:mcp-cancel-pr-watch-queued"),
+          },
+          {
+            id: otherQueuedRunId,
+            status: "queued",
+            userMessageId: MessageId.make("message:mcp-cancel-other-pr-watch-queued"),
+          },
+          {
+            id: manualQueuedRunId,
+            status: "queued",
+            userMessageId: MessageId.make("message:mcp-cancel-manual-pr-watch-queued"),
           },
         ],
         contextTransfers: [],
@@ -1113,6 +1197,42 @@ describe("OrchestratorMcpService", () => {
               },
               outcome: "updated",
               summary: "#42: new comments",
+            },
+          },
+          {
+            id: MessageId.make("message:mcp-cancel-other-pr-watch-queued"),
+            role: "user",
+            notification: {
+              source: {
+                kind: "monitor",
+                pullRequest: {
+                  host: "github.com",
+                  repository: "acme/app",
+                  number: 43,
+                  watchStartedAt: "2026-10-02T12:01:00.000Z",
+                  headSha: null,
+                },
+              },
+              outcome: "updated",
+              summary: "#43: new comments",
+            },
+          },
+          {
+            id: MessageId.make("message:mcp-cancel-manual-pr-watch-queued"),
+            role: "user",
+            notification: {
+              source: {
+                kind: "monitor",
+                pullRequest: {
+                  host: "github.com",
+                  repository: "acme/app",
+                  number: 44,
+                  watchStartedAt: "2026-10-02T12:02:00.000Z",
+                  headSha: null,
+                },
+              },
+              outcome: "updated",
+              summary: "#44: new comments",
             },
           },
         ],
@@ -1173,9 +1293,16 @@ describe("OrchestratorMcpService", () => {
           clientRequestId: "cancel-dispose-failed-task",
         });
         assert.equal(result.status, "cancel_requested");
+        const commands = yield* Ref.get(dispatched);
         assert.deepEqual(
-          (yield* Ref.get(dispatched)).map((command) => (command as { type: string }).type),
+          commands.map((command) => (command as { type: string }).type),
           ["thread.stop", "queued-run.cancel", "delegated_task.completion-delivery.dispose"],
+        );
+        assert.deepEqual(
+          commands
+            .filter((command) => (command as { type: string }).type === "queued-run.cancel")
+            .map((command) => (command as { runId: RunId }).runId),
+          [ownQueuedRunId],
         );
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
     }),
