@@ -24,6 +24,7 @@ import type * as Tool from "effect/ai/Tool";
 import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { refusesResponseDetail } from "../mcp/responseDetail.ts";
 import { readCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -266,8 +267,26 @@ const make = Effect.gen(function* () {
   const call: PeerForwarding["Service"]["call"] = (scope, tool, environmentId, params) => {
     const forwardTool = (
       args: unknown,
-    ): Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> =>
-      forward(scope, tool.name, tool.parametersSchema, tool.successSchema, environmentId, args);
+    ): Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> => {
+      const send = (input: unknown) =>
+        forward<Tool.Success<typeof tool>>(
+          scope,
+          tool.name,
+          tool.parametersSchema,
+          tool.successSchema,
+          environmentId,
+          input,
+        );
+      const { detail, ...legacyArgs } = args as { readonly detail?: unknown };
+      return detail === "full"
+        ? send(args).pipe(
+            Effect.catchIf(
+              (error) => error.code === "invalid_request" && refusesResponseDetail(error.message),
+              () => send(legacyArgs),
+            ),
+          )
+        : send(args);
+    };
     const newest = newestPage(tool.name, params);
     const forwarded: Effect.Effect<
       Tool.Success<typeof tool>,

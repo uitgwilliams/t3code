@@ -17956,6 +17956,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         event.payload.lineage.relationshipToParent === "subagent" &&
         (event.payload.pullRequests ?? []).some((link) => link.endedWatch !== undefined)
       );
+    if (event.type === "thread.deleted")
+      return (
+        event.payload.lineage.relationshipToParent === "subagent" &&
+        (event.payload.pullRequests ?? []).some((link) => link.endedWatch?.stopped === true)
+      );
     if (event.type !== "provider-thread.updated") return false;
     const holding = new Set(
       (event.payload.pendingBackgroundTasks ?? [])
@@ -17974,6 +17979,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     "thread.pull-request-link-updated",
     "thread.settled",
     "thread.archived",
+    "thread.deleted",
   ] as const) {
     yield* eventSink.stream({ afterSequence: terminalEventsAfterSequence, eventType }).pipe(
       Stream.filter(settlesChildWork),
@@ -17997,9 +18003,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadIds,
           (threadId) =>
             Effect.gen(function* () {
-              const thread = yield* projectionStore.getThreadShell(threadId);
-              const parentThreadId = thread?.lineage.parentThreadId;
-              if (parentThreadId === undefined || parentThreadId === null) return;
+              const parentThreadId = yield* appOwnedSubagentParentThreadId(threadId);
+              if (parentThreadId === undefined) return;
               yield* threadDispatch.withLock(parentThreadId, finalizeAppOwnedSubagent(threadId));
             }).pipe(
               Effect.catchCause((cause) =>

@@ -220,9 +220,18 @@ export const writesWithCapability = <P, A, E, R>(handle: (params: P) => Effect.E
     () => writingCaller,
   );
 
+const subagentOwnThreadRequired = new OrchestratorMcpFailure({
+  code: "capability_denied",
+  message: "A delegated child can use this tool only on its own thread.",
+});
+
+const isSubagentCaller = ({ scope, caller }: Caller) =>
+  scope.thread?.subagent === true || caller?.lineage.relationshipToParent === "subagent";
+
 export const writesThreads = <P, A, E, R>(
   threads: (params: P) => ReadonlyArray<ThreadId | undefined>,
   handle: (params: P) => Effect.Effect<A, E, R>,
+  options?: { readonly subagents?: "own-thread" },
 ) =>
   declare(
     (params: P) =>
@@ -230,6 +239,9 @@ export const writesThreads = <P, A, E, R>(
         const caller = yield* writingCaller;
         for (const threadId of threads(params)) {
           if (threadId === undefined || threadId === caller.scope.thread?.threadId) continue;
+          if (options?.subagents === "own-thread" && isSubagentCaller(caller)) {
+            return yield* subagentOwnThreadRequired;
+          }
           const target = yield* caller.threads
             .getThreadShell(threadId)
             .pipe(Effect.mapError(unavailable));
@@ -251,7 +263,14 @@ export const writesThreads = <P, A, E, R>(
           ),
         );
       }),
-    () => writingCaller,
+    () =>
+      writingCaller.pipe(
+        Effect.tap((caller) =>
+          options?.subagents === "own-thread" && isSubagentCaller(caller)
+            ? Effect.fail(subagentOwnThreadRequired)
+            : Effect.void,
+        ),
+      ),
   );
 
 const escalationDenied = (refusal: DispatchModeRefusal) =>

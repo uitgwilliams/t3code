@@ -32,6 +32,7 @@ import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
+import { refusesResponseDetail, THREAD_CLI_MCP_CLIENT_NAME } from "../mcp/responseDetail.ts";
 import { expandHomePath } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
@@ -223,7 +224,20 @@ const makeThreadTools = (session: McpToolSession, origin: string) => {
       S["Type"],
       ThreadServerUnreachableError | ThreadToolFailedError | ThreadToolMissingError
     > {
-      const raw = yield* session.call(tool, args).pipe(
+      const { detail, ...legacyArgs } = args;
+      const call = session.call(tool, args);
+      const raw = yield* (
+        detail === "full"
+          ? call.pipe(
+              Effect.catchIf(
+                (cause) =>
+                  cause.rpcError?.code === INVALID_PARAMS &&
+                  refusesResponseDetail(cause.rpcError.message),
+                () => session.call(tool, legacyArgs),
+              ),
+            )
+          : call
+      ).pipe(
         Effect.mapError((cause) =>
           cause.rpcError === undefined
             ? new ThreadServerUnreachableError({ origin, cause })
@@ -283,7 +297,7 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
     const session = yield* mcpToolSession({
       endpoint: new URL("/mcp", origin).href,
       authorization: `Bearer ${issued.token}`,
-      clientName: "t3-thread-cli",
+      clientName: THREAD_CLI_MCP_CLIENT_NAME,
     }).pipe(Effect.mapError((cause) => new ThreadServerUnreachableError({ origin, cause })));
     return yield* run(makeThreadTools(session, origin));
   }).pipe(
@@ -964,7 +978,7 @@ const threadListCommand = Command.make("list", {
         while (cursor !== null) {
           const page: OrchestratorMcpThreadListResult = yield* tools.call(
             "t3_thread_list",
-            { projectId: project.id, includeSubagents: true, limit: 100, cursor },
+            { projectId: project.id, includeSubagents: true, limit: 100, cursor, detail: "full" },
             OrchestratorMcpThreadListResult,
           );
           threads.push(

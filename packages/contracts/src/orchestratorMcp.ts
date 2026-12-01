@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
+import * as Struct from "effect/Struct";
 
 import { AuthMcpClientAccess } from "./auth.ts";
 import {
@@ -44,6 +45,7 @@ import {
 } from "./orchestrationV2.ts";
 import { ProviderOptionSelection, ProviderOptionSelectionValue } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { Project } from "./project.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
 const OrchestratorMcpPrompt = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
@@ -169,7 +171,12 @@ export const OrchestratorMcpTerminalDelegatedTaskStatus = Schema.Literals([
 export type OrchestratorMcpTerminalDelegatedTaskStatus =
   typeof OrchestratorMcpTerminalDelegatedTaskStatus.Type;
 
+export const OrchestratorMcpResponseDetail = Schema.optional(Schema.Literal("full")).annotate({
+  description: "Full response.",
+});
+
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
+  detail: OrchestratorMcpResponseDetail,
   task: OrchestratorMcpPrompt,
   // Some providers send the whole target object as JSON text.
   target: Schema.optional(
@@ -258,8 +265,32 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;
 
+export const OrchestratorMcpTaskResponse = OrchestratorMcpDelegateTaskResult.mapFields(
+  (fields) => ({
+    ...fields,
+    childNodeId: Schema.optionalKey(fields.childNodeId),
+    workState: Schema.optionalKey(fields.workState),
+    hasPendingChildRuns: Schema.optionalKey(fields.hasPendingChildRuns),
+    latestTerminalRunId: Schema.optionalKey(fields.latestTerminalRunId),
+    latestTerminalStatus: Schema.optionalKey(fields.latestTerminalStatus),
+    latestTerminalSummary: Schema.optionalKey(fields.latestTerminalSummary),
+    latestTerminalResultContextTransferId: Schema.optionalKey(
+      fields.latestTerminalResultContextTransferId,
+    ),
+    providerInstanceId: Schema.optionalKey(fields.providerInstanceId),
+    model: Schema.optionalKey(fields.model),
+    summary: Schema.optionalKey(fields.summary),
+    summaryAlreadyRead: Schema.optionalKey(Schema.Literal(true)),
+    resultContextTransferId: Schema.optionalKey(fields.resultContextTransferId),
+    hasPendingQuestion: Schema.optionalKey(fields.hasPendingQuestion),
+    pendingApproval: Schema.optionalKey(fields.pendingApproval),
+    waitTimedOut: Schema.optionalKey(fields.waitTimedOut),
+  }),
+);
+
 export const OrchestratorMcpTaskStatusInput = Schema.Struct({
   taskId: NodeId,
+  detail: OrchestratorMcpResponseDetail,
 });
 export type OrchestratorMcpTaskStatusInput = typeof OrchestratorMcpTaskStatusInput.Type;
 
@@ -360,6 +391,7 @@ export const clampedPositiveInt = (maximum: number) =>
 
 export const OrchestratorMcpThreadListInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
+  detail: OrchestratorMcpResponseDetail,
   projectId: OrchestratorMcpProjectTarget,
   allProjects: Schema.optional(Schema.Boolean),
   statuses: Schema.optional(
@@ -444,8 +476,51 @@ export const OrchestratorMcpThreadListResult = Schema.Struct({
 });
 export type OrchestratorMcpThreadListResult = typeof OrchestratorMcpThreadListResult.Type;
 
+export const ORCHESTRATOR_MCP_THREAD_LIST_SUMMARY_KEYS = [
+  "threadId",
+  "projectId",
+  "title",
+  "link",
+  "status",
+  "latestRunId",
+  "settled",
+  "snoozed",
+  "snoozedUntil",
+  "pinned",
+  "blockedOnThreadWait",
+  "parentThreadId",
+  "relationshipToParent",
+  "delegatedFrom",
+  "updatedAt",
+] as const;
+const OrchestratorMcpThreadListSummary = OrchestratorMcpThreadListItem.mapFields(
+  Struct.pick(ORCHESTRATOR_MCP_THREAD_LIST_SUMMARY_KEYS),
+);
+export const OrchestratorMcpThreadListResponse = Schema.Struct({
+  ...OrchestratorMcpThreadListResult.fields,
+  threads: Schema.Array(
+    Schema.Union([OrchestratorMcpThreadListItem, OrchestratorMcpThreadListSummary]),
+  ),
+});
+
+export const ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS = [
+  "id",
+  "title",
+  "workspaceRoot",
+  "repositoryIdentity",
+  "leadThreadId",
+] as const;
+const OrchestratorMcpProjectListSummary = Project.mapFields(
+  Struct.pick(ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS),
+);
+export const OrchestratorMcpProjectListResponse = Schema.Struct({
+  projects: Schema.Array(Schema.Union([Project, OrchestratorMcpProjectListSummary])),
+  nextCursor: Schema.NullOr(NonNegativeInt),
+});
+
 export const OrchestratorMcpThreadReadInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
+  detail: OrchestratorMcpResponseDetail,
   threadId: ThreadId,
   itemId: Schema.optional(TurnItemId),
   textOffset: Schema.optional(NonNegativeInt),

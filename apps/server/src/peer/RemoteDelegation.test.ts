@@ -1202,9 +1202,6 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         remoteChild: delegated.remoteChild,
         status: "running",
         workState: "working",
-        summary: null,
-        hasPendingQuestion: false,
-        pendingApproval: null,
       });
       // A running task there needs its local row, not the parent's run or transfer history.
       expect(historyReads).toEqual([]);
@@ -1731,7 +1728,7 @@ it.effect("a task whose thread there waits on its own task ends with the answer 
         status: "completed",
         result: "The review found two issues; both are fixed.",
       });
-      const status = yield* a.call("task_status", { taskId: delegated.taskId });
+      const status = yield* a.call("task_status", { taskId: delegated.taskId, detail: "full" });
       expect(status.structuredContent).toMatchObject({
         status: "completed",
         executedModel: null,
@@ -1803,8 +1800,8 @@ it.effect.each([null, "Working before the provider failed."])(
         expect(status.structuredContent).toMatchObject({
           status: "failed",
           summary: error,
-          latestTerminalSummary: error,
         });
+        expect(status.structuredContent).not.toHaveProperty("latestTerminalSummary");
         const offered = yield* SubscriptionRef.changes(offers).pipe(
           Stream.filter((seen) => seen.some((offer) => offer.threadId === parentThreadId)),
           Stream.runHead,
