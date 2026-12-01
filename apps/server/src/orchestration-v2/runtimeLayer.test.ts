@@ -9455,17 +9455,20 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 Layer.provide(NodeCrypto.layer),
                 Layer.provide(
                   Layer.mock(PullRequestService.PullRequestService)({
-                    addressedProject: () => Effect.succeed(undefined),
-                    summary: () =>
+                    addressedProject: () => Effect.undefined,
+                    summary: (input) =>
                       Deferred.succeed(reading, undefined).pipe(
                         Effect.andThen(Deferred.await(releaseRead)),
-                        Effect.as(
-                          watchedPullRequestDetail({
-                            projectId,
-                            number: 81,
-                            at: "2026-10-02T12:00:00.000Z",
-                          }),
-                        ),
+                        Effect.as({
+                          ...input,
+                          provider: SourceControlProviderKind.make("github"),
+                          title: "Watch registration race",
+                          state: "open" as const,
+                          url: "https://github.com/pingdotgg/t3code/pull/81",
+                          headBranch: "feature",
+                          baseBranch: "main",
+                          updatedAt: "2026-10-02T12:00:00.000Z",
+                        }),
                       ),
                   }),
                 ),
