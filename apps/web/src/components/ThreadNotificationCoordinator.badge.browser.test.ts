@@ -1,5 +1,6 @@
+import { threadKey } from "@t3tools/client-runtime/state/entities";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import type { AnyRouter } from "@tanstack/react-router";
-import { EnvironmentId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -62,7 +63,7 @@ vi.mock(import("../state/threads"), async (original) => {
       ...actual.environmentThreadShells,
       pendingSubagentRequestsAtom: (() => noRequestsAtom) as never,
       get delegatedUnderParentAtom() {
-        return noDelegatedAtom as never;
+        return delegatedUnderParentAtom as never;
       },
     },
   };
@@ -91,7 +92,7 @@ let registry: AtomRegistry.AtomRegistry;
 const shellAtom = Atom.family((_id: string) => Atom.make<unknown>(null));
 const environmentIdsAtom = Atom.make<ReadonlyArray<string>>([]);
 const noRequestsAtom = Atom.make(new Map());
-const noDelegatedAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
+const delegatedUnderParentAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
 state.shells = { set: (id, value) => registry.set(shellAtom(id), value) };
 
 class TestNotification extends EventTarget {
@@ -203,6 +204,7 @@ function setup() {
   state.mode = "notifications";
   state.inApp = false;
   state.settingsListeners.clear();
+  registry.set(delegatedUnderParentAtom, new Set());
   registry.set(environmentIdsAtom, ["one", "two"]);
   state.shells.set("one", shell());
   state.shells.set("two", shell());
@@ -313,13 +315,15 @@ const notificationScenarios: ReadonlyArray<{
     turnState: "completed",
     titles: ["Thread completed"],
   },
-  ...["archived", "deleted", "missing", "other-project", "unmanaged"].map((leadCase) => ({
-    name: `completion with ${leadCase} lead membership`,
-    leadThreadId: "lead",
-    leadCase,
-    turnState: "completed",
-    titles: ["Thread completed"],
-  })),
+  ...["archived", "deleted", "missing", "other-project", "linked-other-project", "unmanaged"].map(
+    (leadCase) => ({
+      name: `completion with ${leadCase} lead membership`,
+      leadThreadId: "lead",
+      leadCase,
+      turnState: "completed",
+      titles: ["Thread completed"],
+    }),
+  ),
   { name: "worker completion", leadThreadId: "lead", turnState: "completed", titles: [] },
   { name: "worker failure", leadThreadId: "lead", turnState: "error", titles: [] },
   {
@@ -370,46 +374,76 @@ it.each(
     state.mode = "notifications-and-sound";
     state.inApp = inApp;
     focused = inApp;
-    app.start();
-    const update = shell({
-      hasPendingUserInput: hasPendingUserInput ?? false,
-      hasPendingApprovals: hasPendingApprovals ?? false,
-      lastErrorClass: lastErrorClass ?? null,
-      ...(turnState === undefined
-        ? {}
-        : {
-            latestTurn: {
-              turnId: "turn",
-              state: turnState,
-              completedAt: "2026-09-13T07:00:01.000Z",
-            },
+    const linked = leadCase === "linked-other-project";
+    const scenarioShell = (overrides: Partial<typeof thread> = {}) => {
+      const update = shell(overrides);
+      return {
+        ...update,
+        snapshot: Option.map(update.snapshot, (snapshot) => ({
+          ...snapshot,
+          projects: [{ id: "project", leadThreadId }],
+          threads: [
+            ...snapshot.threads.map((thread) => ({
+              ...thread,
+              ...(leadCase === "unmanaged" ? {} : { createdBy: "agent", creationSource: "mcp" }),
+              ...(linked
+                ? {
+                    linkOrigin: { sessionId: "session:linked", label: "Linked environment" },
+                    delegatedFrom: { threadId: "lead", environmentId: "two", title: "Lead" },
+                  }
+                : {}),
+            })),
+            ...(leadThreadId === "lead" && leadCase !== "missing" && !linked
+              ? [
+                  {
+                    ...toV2ThreadShell({ ...thread, id: "lead" }),
+                    archivedAt: leadCase === "archived" ? SHELL_NOW : null,
+                    deletedAt: leadCase === "deleted" ? SHELL_NOW : null,
+                    projectId: leadCase === "other-project" ? "other" : "project",
+                  },
+                ]
+              : []),
+          ],
+        })),
+      };
+    };
+    if (linked) {
+      state.shells.set("two", {
+        status: "live",
+        snapshot: Option.some({
+          projects: [{ id: "other", leadThreadId: null }],
+          threads: [{ ...toV2ThreadShell({ ...thread, id: "lead" }), projectId: "other" }],
+        }),
+      });
+      registry.set(
+        delegatedUnderParentAtom,
+        new Set([
+          threadKey({
+            environmentId: EnvironmentId.make("one"),
+            threadId: ThreadId.make("thread"),
           }),
-    });
-    state.shells.set("one", {
-      ...update,
-      snapshot: Option.map(update.snapshot, (snapshot) => ({
-        ...snapshot,
-        projects: [{ id: "project", leadThreadId }],
-        threads: [
-          ...snapshot.threads.map((thread) => ({
-            ...thread,
-            ...(leadThreadId === "lead" && leadCase !== "unmanaged"
-              ? { delegatedFrom: { threadId: "lead", environmentId: "one", title: "Lead" } }
-              : {}),
-          })),
-          ...(leadThreadId === "lead" && leadCase !== "missing"
-            ? [
-                {
-                  ...toV2ThreadShell({ ...thread, id: "lead" }),
-                  archivedAt: leadCase === "archived" ? SHELL_NOW : null,
-                  deletedAt: leadCase === "deleted" ? SHELL_NOW : null,
-                  projectId: leadCase === "other-project" ? "other" : "project",
-                },
-              ]
-            : []),
-        ],
-      })),
-    });
+        ]),
+      );
+    }
+    state.shells.set("one", scenarioShell());
+    app.start();
+    state.shells.set(
+      "one",
+      scenarioShell({
+        hasPendingUserInput: hasPendingUserInput ?? false,
+        hasPendingApprovals: hasPendingApprovals ?? false,
+        lastErrorClass: lastErrorClass ?? null,
+        ...(turnState === undefined
+          ? {}
+          : {
+              latestTurn: {
+                turnId: "turn",
+                state: turnState,
+                completedAt: "2026-09-13T07:00:01.000Z",
+              },
+            }),
+      }),
+    );
     expect(TestNotification.sent.map(({ title }) => title)).toEqual(inApp ? [] : titles);
     expect(state.toast.mock.calls.map(([toast]) => toast.title)).toEqual(inApp ? titles : []);
     expect(state.sound.mock.calls.map(([kind]) => kind)).toEqual(

@@ -9,6 +9,7 @@ import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import { isLiveProjectLead, isProjectWorker } from "@t3tools/shared/agentAwareness";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
@@ -41,7 +42,6 @@ import {
   type ThreadNotificationKind,
   type ThreadNotificationObservation,
 } from "./ThreadNotificationCoordinator.logic";
-import { leadMemberRelationship, resolveProjectLead } from "./sidebar/projectLead.logic";
 import { toastManager } from "./ui/toast";
 
 interface NotificationState extends ThreadNotificationObservation {
@@ -148,16 +148,15 @@ export function startThreadNotifications(
         registry.get(environmentShell.stateValueAtom(environmentId)).snapshot,
       );
       const project = snapshot?.projects.find((project) => project.id === thread.projectId);
-      const lead =
-        project?.leadThreadId != null && project.leadThreadId !== thread.id
-          ? snapshot?.threads.find((candidate) => candidate.id === project.leadThreadId)
-          : undefined;
-      if (project && lead) {
-        const liveLead = resolveProjectLead({ ...project, environmentId }, [
-          presentThreadShell(environmentId, lead),
-        ]);
-        if (liveLead && leadMemberRelationship(liveLead, thread) === "worker") return;
-      }
+      if (
+        project &&
+        isProjectWorker(project, state.raw) &&
+        isLiveProjectLead(
+          project,
+          snapshot?.threads.find((candidate) => candidate.id === project.leadThreadId),
+        )
+      )
+        return;
     }
     const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
     const active = activeThread();
@@ -261,6 +260,9 @@ export function startThreadNotifications(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
     );
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
+    const snapshot = Option.getOrUndefined(
+      registry.get(environmentShell.stateValueAtom(environmentId)).snapshot,
+    );
     const changed: Array<[NotificationState | undefined, NotificationState]> = [];
     for (const rawThread of threads) {
       if (
@@ -270,7 +272,18 @@ export function startThreadNotifications(
           delegatedUnderParent,
         )
       ) {
-        continue;
+        const parent = rawThread.delegatedFrom;
+        const project =
+          parent && snapshot?.projects.find((entry) => entry.id === rawThread.projectId);
+        if (
+          !project ||
+          project.leadThreadId !== parent?.threadId ||
+          isLiveProjectLead(
+            project,
+            threads.find((candidate) => candidate.id === project.leadThreadId),
+          )
+        )
+          continue;
       }
       const prior = previous.get(rawThread.id);
       const subagentRequest = subagentRequests.get(rawThread.id) ?? null;

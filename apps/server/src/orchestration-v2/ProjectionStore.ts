@@ -1273,6 +1273,7 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
   Pick<
     OrchestrationV2ThreadShell,
     | "projectId"
+    | "createdBy"
     | "creationSource"
     | "latestRunCompletedAt"
     | "archivedAt"
@@ -9886,6 +9887,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             Effect.map((state): AgentAwarenessThread => ({
               id: state.thread.id,
               projectId: state.thread.projectId,
+              createdBy: state.thread.createdBy,
               creationSource: state.thread.creationSource,
               archivedAt: state.thread.archivedAt,
               deletedAt: state.thread.deletedAt,

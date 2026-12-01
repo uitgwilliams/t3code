@@ -81,6 +81,33 @@ function buildAgentAwarenessDeepLink(input: {
   return `/threads/${encodeURIComponent(input.environmentId)}/${encodeURIComponent(input.threadId)}`;
 }
 
+export function isLiveProjectLead(
+  project: Pick<Project, "id" | "leadThreadId">,
+  candidate:
+    | Pick<OrchestrationV2ThreadShell, "id" | "projectId" | "archivedAt" | "deletedAt">
+    | null
+    | undefined,
+): boolean {
+  return (
+    candidate != null &&
+    candidate.id === project.leadThreadId &&
+    candidate.projectId === project.id &&
+    candidate.archivedAt === null &&
+    candidate.deletedAt === null
+  );
+}
+
+export function isProjectWorker(
+  project: Pick<Project, "leadThreadId">,
+  thread: Pick<OrchestrationV2ThreadShell, "id" | "createdBy">,
+): boolean {
+  return (
+    project.leadThreadId != null &&
+    project.leadThreadId !== thread.id &&
+    thread.createdBy === "agent"
+  );
+}
+
 export interface ProjectThreadAwarenessV2Input {
   readonly environmentId: EnvironmentId;
   readonly project: Pick<Project, "title">;
@@ -102,7 +129,6 @@ export interface ProjectThreadAwarenessV2Input {
   >;
   /** What a live subagent below this thread is waiting on the user for. */
   readonly pendingSubagentRequest?: SubagentRequestAwareness | null;
-  readonly includeDelegatedTerminal?: boolean;
 }
 
 export function projectThreadAwarenessV2(
@@ -117,11 +143,7 @@ export function projectThreadAwarenessV2(
   }
   if (phase === "completed" && thread.latestRunStopRequested === true) return null;
   // Like a local subagent's, a linked environment's task outcome reaches the user through its parent.
-  if (
-    !input.includeDelegatedTerminal &&
-    thread.delegatedFrom != null &&
-    (phase === "completed" || phase === "failed")
-  ) {
+  if (thread.delegatedFrom != null && (phase === "completed" || phase === "failed")) {
     return null;
   }
   // Resolve the phase first so live or waiting work stays visible after settlement.

@@ -15,6 +15,8 @@ import {
 } from "@t3tools/contracts/relay";
 import {
   type SubagentRequestAwareness,
+  isLiveProjectLead,
+  isProjectWorker,
   projectThreadAwarenessV2,
   subagentAwaitsUser,
   turnItemCanChangeUserWait,
@@ -329,7 +331,6 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
   readonly thread: Option.Option<AgentAwarenessThread>;
   readonly project: Option.Option<Project>;
   readonly pendingSubagentRequest: SubagentRequestAwareness | null;
-  readonly includeDelegatedTerminal: boolean;
 }): {
   readonly projectId: string | null;
   readonly state: RelayAgentActivityState | null;
@@ -357,7 +358,6 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
     environmentId: input.environmentId,
     project: input.project.value,
     thread: input.thread.value,
-    includeDelegatedTerminal: input.includeDelegatedTerminal,
   };
   const state = projectThreadAwarenessV2({
     ...awarenessInput,
@@ -399,7 +399,7 @@ function terminalWorkSinceStart(thread: AgentAwarenessThread, startedAt: number)
 export function resolveAgentAwarenessRelayActiveThreadIds(input: {
   readonly environmentId: EnvironmentId;
   readonly startedAt: number;
-  readonly projects: ReadonlyArray<Pick<Project, "id" | "title" | "leadThreadId">>;
+  readonly projects: ReadonlyArray<Pick<Project, "id" | "title">>;
   readonly threads: ReadonlyArray<AgentAwarenessThread>;
 }): ReadonlyArray<ThreadId> {
   const projectById = new Map(input.projects.map((project) => [project.id, project]));
@@ -415,9 +415,6 @@ export function resolveAgentAwarenessRelayActiveThreadIds(input: {
         environmentId: input.environmentId,
         project,
         thread,
-        includeDelegatedTerminal:
-          project.leadThreadId != null &&
-          thread.delegatedFrom?.environmentId === input.environmentId,
       });
       return (
         state !== null &&
@@ -485,7 +482,9 @@ export const make = Effect.gen(function* () {
   // Confirm through the same worker so tombstones cannot race live updates; recovery clears the deadline.
   const publishConfirmDeadlines = new Map<ThreadId, number>();
   // A completion keeps its alert decision while confirmation waits for a possible continuation.
-  const heldCompletions = new Map<
+  const heldCompletions = new Set<ThreadId>();
+  // Metadata updates must keep a cleared run silent even after the lead changes.
+  const terminalDecisions = new Map<
     ThreadId,
     { readonly runId: AgentAwarenessThread["latestRunId"]; readonly suppressed: boolean }
   >();
@@ -606,44 +605,40 @@ export const make = Effect.gen(function* () {
     const project = Option.isSome(thread)
       ? yield* projects.getById(thread.value.projectId)
       : Option.none<Project>();
-    const held = heldCompletions.get(threadId);
     const current = Option.getOrNull(thread);
-    const heldCompletion =
-      current !== null && held?.runId === current.latestRunId ? held : undefined;
-    const leadThreadId = Option.getOrNull(project)?.leadThreadId;
-    const includeDelegatedTerminal =
-      (leadThreadId != null || heldCompletion !== undefined) &&
-      current?.delegatedFrom?.environmentId === environmentId;
+    let decision = terminalDecisions.get(threadId);
+    if (
+      threadShell === null ||
+      threadShell.deletedAt !== null ||
+      decision?.runId !== threadShell.latestRunId
+    ) {
+      terminalDecisions.delete(threadId);
+      heldCompletions.delete(threadId);
+      decision = undefined;
+    }
+    const heldCompletion = heldCompletions.has(threadId) ? decision : undefined;
     const projected = resolveAgentAwarenessRelayPublishSnapshot({
       environmentId,
       thread,
       project,
       pendingSubagentRequest: yield* currentSubagentRequestFor(threadId),
-      includeDelegatedTerminal,
     });
     let suppressed = false;
     if (
       current !== null &&
       (projected.state?.phase === "completed" || projected.state?.phase === "failed")
     ) {
-      if (heldCompletion !== undefined) {
-        suppressed = heldCompletion.suppressed;
-      } else if (
-        leadThreadId != null &&
-        leadThreadId !== threadId &&
-        (current.delegatedFrom != null
-          ? current.delegatedFrom.environmentId === environmentId &&
-            current.delegatedFrom.threadId === leadThreadId
-          : current.lineage.relationshipToParent === "subagent" &&
-            current.lineage.parentThreadId === leadThreadId)
-      ) {
-        const lead = yield* readAwarenessThread(leadThreadId);
+      if (decision === undefined) {
+        const currentProject = Option.getOrNull(project);
+        const leadThreadId = currentProject?.leadThreadId;
         suppressed =
-          lead !== null &&
-          lead.id === leadThreadId &&
-          lead.projectId === current.projectId &&
-          lead.archivedAt === null &&
-          lead.deletedAt === null;
+          currentProject !== null &&
+          leadThreadId != null &&
+          isProjectWorker(currentProject, current) &&
+          isLiveProjectLead(currentProject, yield* readAwarenessThread(leadThreadId));
+        terminalDecisions.set(threadId, { runId: current.latestRunId, suppressed });
+      } else {
+        suppressed = decision.suppressed;
       }
     }
     const snapshot = suppressed ? { ...projected, state: null } : projected;
@@ -677,7 +672,7 @@ export const make = Effect.gen(function* () {
     const requiresConfirmation = snapshot.state === null || snapshot.state?.phase === "completed";
     if (requiresConfirmation) {
       if (current !== null && (projected.state?.phase === "completed" || suppressed)) {
-        heldCompletions.set(threadId, { runId: current.latestRunId, suppressed });
+        heldCompletions.add(threadId);
       }
       const nowMs = (yield* DateTime.now).epochMilliseconds;
       const deadline = publishConfirmDeadlines.get(threadId);
@@ -715,7 +710,6 @@ export const make = Effect.gen(function* () {
               thread: Option.some({ ...thread.value, settledOverride: null }),
               project,
               pendingSubagentRequest: null,
-              includeDelegatedTerminal,
             })
           : null;
       if (unsettled?.state?.phase === "completed") {
