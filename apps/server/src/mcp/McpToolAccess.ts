@@ -225,6 +225,9 @@ const subagentOwnThreadRequired = new OrchestratorMcpFailure({
   message: "A delegated child can use this tool only on its own thread.",
 });
 
+const isSubagentCaller = ({ scope, caller }: Caller) =>
+  scope.thread?.subagent === true || caller?.lineage.relationshipToParent === "subagent";
+
 export const writesThreads = <P, A, E, R>(
   threads: (params: P) => ReadonlyArray<ThreadId | undefined>,
   handle: (params: P) => Effect.Effect<A, E, R>,
@@ -236,7 +239,7 @@ export const writesThreads = <P, A, E, R>(
         const caller = yield* writingCaller;
         for (const threadId of threads(params)) {
           if (threadId === undefined || threadId === caller.scope.thread?.threadId) continue;
-          if (options?.subagents === "own-thread" && caller.scope.thread?.subagent === true) {
+          if (options?.subagents === "own-thread" && isSubagentCaller(caller)) {
             return yield* subagentOwnThreadRequired;
           }
           const target = yield* caller.threads
@@ -262,8 +265,8 @@ export const writesThreads = <P, A, E, R>(
       }),
     () =>
       writingCaller.pipe(
-        Effect.tap(({ scope }) =>
-          options?.subagents === "own-thread" && scope.thread?.subagent === true
+        Effect.tap((caller) =>
+          options?.subagents === "own-thread" && isSubagentCaller(caller)
             ? Effect.fail(subagentOwnThreadRequired)
             : Effect.void,
         ),

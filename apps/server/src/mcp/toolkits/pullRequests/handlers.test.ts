@@ -31,6 +31,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 
 import * as GitManager from "../../../git/GitManager.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
+import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import {
   type PullRequestTestThread,
   v2PullRequestThread,
@@ -55,15 +56,14 @@ const testCrypto = SecureRandom.make((size) => new Uint8Array(size).fill(7));
 
 const invocation = (
   capabilities: ReadonlyArray<McpInvocationContext.McpCapability>,
-  subagent = false,
-): McpInvocationContext.McpInvocationScope => ({
+  threadId = THREAD_ID,
+): McpInvocationContext.McpThreadInvocationScope => ({
   environmentId: EnvironmentId.make("environment-1"),
   requestNamespace: "provider-session-1",
   thread: {
-    threadId: THREAD_ID,
+    threadId,
     providerSessionId: "provider-session-1",
     providerInstanceId: ProviderInstanceId.make("codex"),
-    subagent,
   },
   client: undefined,
   capabilities: new Set(capabilities),
@@ -222,7 +222,13 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     Layer.mock(GitManager.GitManager)(options.git ?? {}),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
     ServerSettings.layerTest({}, options.managedPolicy),
-    McpToolAccessTestkit.liveThreadsLayer,
+    Layer.mock(ThreadManagement.ThreadManagementService)({
+      getThreadShell: (id) =>
+        Effect.succeed({
+          ...McpToolAccessTestkit.liveThreadShell(id),
+          ...(id === thread?.id && thread.lineage !== undefined ? { lineage: thread.lineage } : {}),
+        }),
+    }),
   );
   const toolkit = yield* PullRequestsToolkit.pipe(
     Effect.provide(
@@ -234,7 +240,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
   const call = <Name extends keyof typeof PullRequestsToolkit.tools>(
     name: Name,
     params: Parameters<typeof toolkit.handle<Name>>[1],
-    scope = invocation(["pull-requests"]),
+    scope: McpInvocationContext.McpInvocationScope = invocation(["pull-requests"]),
   ) =>
     toolkit.handle(name, params).pipe(
       Stream.unwrap,
@@ -269,15 +275,24 @@ describe("pull request toolkit handlers", () => {
     (tool) =>
       Effect.gen(function* () {
         const { host, repository, number, url } = makeLink(123);
+        const parentThreadId = ThreadId.make("parent-thread");
         const harness = yield* makeHarness({
+          thread: {
+            ...makeThread([]),
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent",
+            },
+          },
           watches: {
             setWatching: ({ watching }) =>
               Effect.succeed({ host, repository, number, url, watching, wasWatching: !watching }),
           },
         });
-        const caller = invocation(["pull-requests"]);
-        const child = invocation(["pull-requests"], true);
-        const target = { url, threadId: ThreadId.make("parent-thread") };
+        const caller = invocation(["pull-requests"], ThreadId.make("top-level-thread"));
+        const child = invocation(["pull-requests"]);
+        const target = { url, threadId: parentThreadId };
         expect(yield* harness.call(tool, target, child).pipe(Effect.flip)).toMatchObject({
           code: "capability_denied",
         });
