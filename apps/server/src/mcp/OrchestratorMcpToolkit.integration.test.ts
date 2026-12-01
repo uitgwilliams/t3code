@@ -9,6 +9,7 @@ import {
   MessageId,
   type ModelSelection,
   OrchestratorMcpDelegateTaskResult,
+  OrchestratorMcpTaskResponse,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadReadResult,
@@ -85,6 +86,7 @@ const decodeThreadRead = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadRes
 const longFollowupResult = "Long delegated follow-up line. ".repeat(1_500);
 
 const decodeDelegateTaskResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
+const decodeTaskResponse = Schema.decodeUnknownEffect(OrchestratorMcpTaskResponse);
 const decodeThreadInterruptResult = Schema.decodeUnknownEffect(
   OrchestratorMcpThreadInterruptResult,
 );
@@ -368,7 +370,7 @@ describe("orchestrator MCP toolkit", () => {
             );
 
         const delegationStartSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
-        const delegatedCall = yield* invoke("delegate_task", {
+        const delegateArgs = {
           task: delegatedPrompt,
           target: {
             providerInstanceId: codexInstanceId,
@@ -376,11 +378,23 @@ describe("orchestrator MCP toolkit", () => {
           },
           mode: "async",
           clientRequestId: "delegate-codex-replay-1",
-        });
-        const delegatedStart = yield* decodeDelegateTaskResult(
-          delegatedCall.structuredContent,
-        ).pipe(Effect.orDie);
+        };
+        const delegatedCall = yield* invoke("delegate_task", delegateArgs);
+        const delegatedStart = yield* decodeTaskResponse(delegatedCall.structuredContent).pipe(
+          Effect.orDie,
+        );
         expect(delegatedStart.childRunId).not.toBeNull();
+        expect(delegatedStart.link).toContain(delegatedStart.childThreadId);
+        expect(delegatedStart).not.toHaveProperty("childNodeId");
+        expect(delegatedStart).not.toHaveProperty("options");
+        const fullDelegate = yield* invoke("delegate_task", { ...delegateArgs, detail: "full" });
+        expect(fullDelegate.structuredContent).toMatchObject({
+          taskId: delegatedStart.taskId,
+          childThreadId: delegatedStart.childThreadId,
+          childRunId: delegatedStart.childRunId,
+          childNodeId: delegatedStart.taskId,
+          providerInstanceId: codexInstanceId,
+        });
         yield* orchestrator
           .streamStoredEventsFrom({
             threadId: parentThreadId,
@@ -404,6 +418,7 @@ describe("orchestrator MCP toolkit", () => {
           );
         const delegatedStatusCall = yield* invoke("task_status", {
           taskId: delegatedStart.taskId,
+          detail: "full",
         });
         const delegated = yield* decodeDelegateTaskResult(
           delegatedStatusCall.structuredContent,
@@ -501,6 +516,7 @@ describe("orchestrator MCP toolkit", () => {
 
         const pendingStatusCall = yield* invoke("task_status", {
           taskId: delegated.taskId,
+          detail: "full",
         });
         const pendingStatus = yield* decodeDelegateTaskResult(
           pendingStatusCall.structuredContent,
@@ -613,6 +629,7 @@ describe("orchestrator MCP toolkit", () => {
         ).toBe("claimed");
         const finalStatusCall = yield* invoke("task_status", {
           taskId: delegated.taskId,
+          detail: "full",
         });
         const finalStatus = yield* decodeDelegateTaskResult(finalStatusCall.structuredContent).pipe(
           Effect.orDie,
@@ -806,6 +823,15 @@ describe("orchestrator MCP toolkit", () => {
           Effect.withTracer(tracer),
         );
         expect(statusAgain.isError).not.toBe(true);
+        expect(statusAgain.structuredContent).toMatchObject({
+          taskId: delegated.taskId,
+          status: "completed",
+          summaryAlreadyRead: true,
+          latestTerminalRunId: queuedFollowup.runId,
+          ...(latestSummary === null ? {} : { latestTerminalSummary: latestSummary }),
+        });
+        expect(statusAgain.structuredContent).not.toHaveProperty("summary");
+        expect(statusAgain.structuredContent).not.toHaveProperty("workState");
         // A task wait reads result transfers and runs from the child; the parent's stay unread.
         expect(runReads).toHaveLength(runReadsBeforeStatus + 1);
         expect(transferReads).toHaveLength(transferReadsBeforeStatus + 1);

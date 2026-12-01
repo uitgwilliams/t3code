@@ -3,6 +3,7 @@ import {
   MessageId,
   type ModelSelection,
   ThreadId,
+  ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS,
   OrchestratorMcpFailure,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ProjectId,
@@ -17,6 +18,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
 import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
@@ -647,7 +649,13 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       const page = yield* projects
         .listPage({ cursor: input.cursor ?? 0, limit: input.limit ?? 20 })
         .pipe(Effect.mapError(unavailable));
-      return { ...page, projects: page.projects.map(yield* withSavedProjectSettings) };
+      return {
+        ...page,
+        projects:
+          input.detail === "full"
+            ? page.projects.map(yield* withSavedProjectSettings)
+            : page.projects.map(Struct.pick(ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS)),
+      };
     }),
   ),
   t3_project_read: McpToolAccess.reads((input) =>

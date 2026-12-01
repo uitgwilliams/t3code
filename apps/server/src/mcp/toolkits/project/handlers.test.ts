@@ -1581,7 +1581,7 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
   }),
 );
 
-it.effect("updating and reading a project preserves the lead alongside Settings defaults", () =>
+it.effect("project lists keep the lead and include saved scripts only with full detail", () =>
   Effect.gen(function* () {
     const overrideModel = {
       instanceId: ProviderInstanceId.make("claudeAgent"),
@@ -1612,6 +1612,7 @@ it.effect("updating and reading a project preserves the lead alongside Settings 
       harness.dependencies,
       Layer.mock(Project.ProjectService)({
         getById: () => Effect.sync(() => Option.some(current)),
+        listPage: () => Effect.sync(() => ({ projects: [current], nextCursor: null })),
         update: (input) =>
           Effect.sync(() => {
             current =
@@ -1642,6 +1643,27 @@ it.effect("updating and reading a project preserves the lead alongside Settings 
       defaultModelSelection: overrideModel,
       scripts: overrideScripts,
     });
+    const list = (detail?: "full") =>
+      toolkit.handle("t3_project_list", detail === undefined ? {} : { detail }).pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.map((results) => results.at(-1)?.result),
+        Effect.provide(dependencies),
+      );
+    const lean = yield* list();
+    const full = yield* list("full");
+    expect(lean).toEqual({
+      projects: [
+        {
+          id: project.id,
+          title: project.title,
+          workspaceRoot: project.workspaceRoot,
+          leadThreadId,
+        },
+      ],
+      nextCursor: null,
+    });
+    expect(full).toEqual({ projects: [read.at(-1)?.result], nextCursor: null });
   }),
 );
 

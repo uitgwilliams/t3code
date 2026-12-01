@@ -13,6 +13,8 @@ import {
   RuntimeMode,
   ProviderInteractionMode,
   Project,
+  OrchestratorMcpProjectListResponse,
+  OrchestratorMcpResponseDetail,
   ProjectCreatePayload,
   ProjectUpdatePayload,
   ProjectId,
@@ -61,13 +63,11 @@ const ProjectListTool = Tool.make("t3_project_list", {
   description: "List projects. Pages can shift.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
+    detail: OrchestratorMcpResponseDetail,
     cursor: Schema.optional(NonNegativeInt),
     limit: Schema.optional(clampedPositiveInt(100)),
   }),
-  success: Schema.Struct({
-    projects: Schema.Array(Project),
-    nextCursor: Schema.NullOr(NonNegativeInt),
-  }),
+  success: OrchestratorMcpProjectListResponse,
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);

@@ -1558,15 +1558,23 @@ it.effect("discovers workflow stop targets and requires orchestration capability
   return Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     const scope = clientScope("full-access");
-    const read = yield* server
-      .callTool({ name: "t3_thread_read", arguments: { threadId, view: "activity" } })
-      .pipe(
-        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-        Effect.provideService(McpSchema.McpServerClient, client),
-      );
+    const readPage = (args: Record<string, unknown>) =>
+      server
+        .callTool({ name: "t3_thread_read", arguments: { threadId, view: "activity", ...args } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const read = yield* readPage({});
     expect(read.isError).toBe(false);
     const result = yield* decodeThreadReadResult(read.structuredContent);
     expect(result.items[0]?.subagentId).toBe(subagentId);
+    expect(result.items.map((item) => item.position)).toEqual([5, 6, 7, 8, 9]);
+    const previous = yield* readPage({ beforePosition: result.earlierPosition });
+    const full = yield* readPage({ detail: "full" });
+    const fullResult = yield* decodeThreadReadResult(full.structuredContent);
+    const previousResult = yield* decodeThreadReadResult(previous.structuredContent);
+    expect([...previousResult.items, ...result.items]).toEqual(fullResult.items);
     const call = (invocation: McpInvocationContext.McpInvocationScope) =>
       server
         .callTool({
@@ -1594,8 +1602,20 @@ it.effect("discovers workflow stop targets and requires orchestration capability
             getProjectThreadRecords: () =>
               Effect.succeed(McpToolAccessTestkit.idleThreadProjection(shell)),
             getRunCount: () => Effect.succeed(1),
-            getTimelinePage: () =>
-              Effect.succeed({ items: [row], totalItems: 1, hasMore: false, hasEarlier: false }),
+            getTimelinePage: (_threadId, { limit, beforePosition }) => {
+              const end = Math.min(10, beforePosition ?? 10);
+              const start = Math.max(0, end - limit);
+              return Effect.succeed({
+                items: Array.from({ length: end - start }, (_, index) => {
+                  const position = start + index;
+                  const id = TurnItemId.make(`workflow-activity-${position}`);
+                  return { ...row, position, sourceItemId: id, item: { ...row.item, id } };
+                }),
+                totalItems: 10,
+                hasMore: end < 10,
+                hasEarlier: start > 0,
+              });
+            },
             stopWorkflow: (input) =>
               Effect.sync(() => {
                 stopped.push(input);
@@ -1786,21 +1806,31 @@ it.effect(
     } as const;
     return Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
-      const result = yield* server
-        .callTool({
-          name: "t3_thread_list",
-          arguments: { projectId: unsettled.projectId, settled: false, statuses: [] },
-        })
-        .pipe(
-          Effect.provideService(
-            McpInvocationContext.McpInvocationContext,
-            clientScope("full-access"),
-          ),
-          Effect.provideService(McpSchema.McpServerClient, client),
-        );
+      const list = (args: Record<string, unknown>) =>
+        server
+          .callTool({
+            name: "t3_thread_list",
+            arguments: { projectId: unsettled.projectId, settled: false, statuses: [], ...args },
+          })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("full-access"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const result = yield* list({});
       expect(result.isError).toBe(false);
       expect(result.structuredContent).toMatchObject({
         threads: [{ threadId: unsettled.id, settled: false }],
+        total: 1,
+      });
+      expect(result.structuredContent).not.toHaveProperty("threads.0.providerInstanceId");
+      const full = yield* list({ detail: "full" });
+      expect(full.structuredContent).toMatchObject({
+        threads: [
+          { threadId: unsettled.id, providerInstanceId: unsettled.modelSelection.instanceId },
+        ],
         total: 1,
       });
     }).pipe(

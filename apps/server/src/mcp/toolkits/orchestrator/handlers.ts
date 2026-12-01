@@ -1,6 +1,12 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  ORCHESTRATOR_MCP_THREAD_LIST_SUMMARY_KEYS,
+  OrchestratorMcpFailure,
+  type OrchestratorMcpDelegateTaskResult,
+  type OrchestratorMcpTaskResponse,
+} from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
+import * as Struct from "effect/Struct";
 
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
@@ -12,6 +18,50 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
+
+function compactTask(
+  result: OrchestratorMcpDelegateTaskResult,
+  summaryAlreadyRead?: true,
+): typeof OrchestratorMcpTaskResponse.Type {
+  return {
+    taskId: result.taskId,
+    childThreadId: result.childThreadId,
+    childRunId: result.childRunId,
+    status: result.status,
+    ...(result.remoteChild === undefined ? {} : { remoteChild: result.remoteChild }),
+    ...(result.link === undefined ? {} : { link: result.link }),
+    ...(result.next === undefined ? {} : { next: result.next }),
+    ...(result.workState === "result_available" ? {} : { workState: result.workState }),
+    ...(result.hasPendingChildRuns ? { hasPendingChildRuns: true } : {}),
+    ...(result.hasPendingQuestion ? { hasPendingQuestion: true } : {}),
+    ...(result.pendingApproval === null ? {} : { pendingApproval: result.pendingApproval }),
+    ...(result.waitTimedOut ? { waitTimedOut: true } : {}),
+    ...(result.executedModel != null && result.executedModel !== result.model
+      ? { executedModel: result.executedModel }
+      : {}),
+    ...(summaryAlreadyRead
+      ? { summaryAlreadyRead }
+      : result.summary !== null
+        ? { summary: result.summary }
+        : {}),
+    ...(result.latestTerminalRunId !== null && result.latestTerminalRunId !== result.childRunId
+      ? { latestTerminalRunId: result.latestTerminalRunId }
+      : {}),
+    ...(result.latestTerminalStatus !== null && result.latestTerminalStatus !== result.status
+      ? { latestTerminalStatus: result.latestTerminalStatus }
+      : {}),
+    ...(result.latestTerminalSummary !== null && result.latestTerminalSummary !== result.summary
+      ? { latestTerminalSummary: result.latestTerminalSummary }
+      : {}),
+    ...(result.resultContextTransferId === null
+      ? {}
+      : { resultContextTransferId: result.resultContextTransferId }),
+    ...(result.latestTerminalResultContextTransferId == null ||
+    result.latestTerminalResultContextTransferId === result.resultContextTransferId
+      ? {}
+      : { latestTerminalResultContextTransferId: result.latestTerminalResultContextTransferId }),
+  };
+}
 
 const handlers = {
   orchestrator_capabilities: McpToolAccess.reads((input) =>
@@ -25,14 +75,16 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.delegateTask(scope, input);
+      const result = yield* service.delegateTask(scope, input);
+      return input.detail === "full" ? result : compactTask(result);
     }),
   ),
-  task_status: McpToolAccess.actsAsCaller(({ taskId }) =>
+  task_status: McpToolAccess.actsAsCaller(({ taskId, detail }) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.taskStatus(scope, taskId);
+      const result = yield* service.taskStatus(scope, taskId, detail !== "full");
+      return detail === "full" ? result : compactTask(result, result.summaryAlreadyRead);
     }),
   ),
   task_cancel: McpToolAccess.actsAsCaller((input) =>
@@ -156,14 +208,25 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.listThreads(scope, input);
+      const page = yield* service.listThreads(scope, input);
+      return input.detail === "full"
+        ? page
+        : {
+            ...page,
+            threads: page.threads.map(Struct.pick(ORCHESTRATOR_MCP_THREAD_LIST_SUMMARY_KEYS)),
+          };
     }),
   ),
   t3_thread_read: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.readThread(scope, input);
+      return yield* service.readThread(
+        scope,
+        input.detail === "full"
+          ? input
+          : { ...input, limit: input.limit ?? 5, runLimit: input.runLimit ?? 1 },
+      );
     }),
   ),
   t3_thread_update: McpToolAccess.writesThreads(
