@@ -360,6 +360,11 @@ export const sidebarProviderEntriesAtom = Atom.make((get) => {
   return !changed && previous !== null ? previous : next;
 }).pipe(Atom.withLabel("sidebar-provider-entries"));
 
+const DEFAULT_THREAD_CARD_LAYOUT = resolveSidebarRowLayout({
+  top: ["projectIcon", "title", "spacer", "time"],
+  middle: ["projectName"],
+});
+
 const PINNED_LEAD_LAYOUT: SidebarRowLayout = {
   top: [
     { id: "title", form: "truncate", key: "title" },
@@ -3787,7 +3792,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           leadRelated={leadRelated || nested || leadDetails !== undefined}
                           navigationKey={folderLeadCopy ? `project-lead:${threadKey}` : undefined}
                           nestedUnderLeadTitle={nestedUnderLeadTitle}
-                          layout={pinnedLeadCard ? PINNED_LEAD_LAYOUT : rowLayout}
+                          layout={
+                            pinnedLeadCard
+                              ? PINNED_LEAD_LAYOUT
+                              : rowVariant === "card" && Object.keys(storedRowLayout).length === 0
+                                ? DEFAULT_THREAD_CARD_LAYOUT
+                                : rowLayout
+                          }
                           navigationParent={
                             folderRow ??
                             (section === "working" || section === "snoozed" || section === "settled"
@@ -3809,9 +3820,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             dragState?.activeKey === threadKey
                               ? resolveSidebarDropVerb(dragState.activeSection, dragTargetSection)
                               : null
-                          }
-                          dragOverPinned={
-                            dragState?.activeKey === threadKey && dragTargetSection === "pinned"
                           }
                           sweepAction={actionSweep?.keys.has(threadKey) ? actionSweep.action : null}
                           snoozeWakeLabelText={

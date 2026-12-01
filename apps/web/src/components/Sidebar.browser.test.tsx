@@ -21,7 +21,6 @@ import {
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -808,13 +807,13 @@ describe("sidebar thread card layout", () => {
   const RUNNING_TERMINALS = ["term-1"];
   // Heights per thread state, in the order above, including the li's py-0.5.
   it.each([
-    { name: "default", layout: {}, heights: [82, 82, 82, 82, 82] },
+    { name: "default", layout: {}, heights: [64, 64, 82, 64, 64] },
     // Heights are measured back at the 16px default, so the card must scale with its contents.
     {
       name: "default, 20px interface font",
       layout: {},
       fontSize: 20,
-      heights: [82, 82, 82, 82, 82],
+      heights: [64, 64, 82, 64, 64],
     },
     {
       name: "title beside the project icon",
@@ -823,7 +822,7 @@ describe("sidebar thread card layout", () => {
         middle: ["projectName"],
         bottom: ["branch", "spacer", "terminals", "pullRequest", "issues", "agents"],
       },
-      heights: [82, 82, 82, 82, 82],
+      heights: [64, 82, 82, 82, 82],
     },
     {
       name: "everything on one line",
@@ -888,7 +887,7 @@ describe("sidebar thread card layout", () => {
         ],
         keep: ["middle", "bottom"],
       },
-      heights: [64, 64, 64, 64, 64],
+      heights: [64, 64, 64, 64, 40],
     },
     {
       name: "fixed height with only agents under the title",
@@ -915,8 +914,8 @@ describe("sidebar thread card layout", () => {
       // Under Fit, only the long title takes a second line; the hint stays at one line.
       name: "title wrapping onto two lines",
       layout: { middle: ["title:wrap"] },
-      heights: [82, 102, 82, 82, 82],
-      reserved: [82, 82, 82, 82, 82],
+      heights: [64, 84, 82, 64, 84],
+      reserved: [64, 64, 82, 64, 84],
     },
     {
       // Same height reserves the second line on every card.
@@ -933,7 +932,7 @@ describe("sidebar thread card layout", () => {
         bottom: ["environment:wide", "spacer", "pullRequest", "agents"],
         hidden: ["projectName"],
       },
-      heights: [78, 78, 78, 78, 78],
+      heights: [60, 60, 78, 60, 60],
     },
     {
       // With the time hidden, a status still shows, at the end of the top line.
@@ -944,7 +943,7 @@ describe("sidebar thread card layout", () => {
         bottom: ["branch", "spacer", "terminals", "pullRequest", "issues", "agents"],
         hidden: ["time"],
       },
-      heights: [82, 82, 82, 82, 82],
+      heights: [64, 82, 82, 82, 82],
     },
     {
       // A time that ends the top line sits in the status slot, even after agents fold into it.
@@ -973,7 +972,7 @@ describe("sidebar thread card layout", () => {
         middle: ["spacer", "title", "spacer", "agents"],
         bottom: ["spacer", "projectName", "spacer", "branch", "spacer"],
       },
-      heights: [82, 82, 82, 82, 82],
+      heights: [82, 82, 82, 82, 58],
     },
     {
       name: "empty middle, title on the bottom line",
@@ -982,13 +981,13 @@ describe("sidebar thread card layout", () => {
         middle: [],
         bottom: ["title", "branch", "pullRequest", "issues", "agents"],
       },
-      heights: [62, 62, 62, 62, 62],
+      heights: [62, 62, 62, 62, 58],
     },
     // Threads on two machines show the environment; the long thread lives on the second one.
     {
       name: "two environments, default layout",
       layout: {},
-      heights: [82, 82, 82, 82, 82],
+      heights: [64, 64, 82, 64, 64],
       environments: 2,
     },
     {
@@ -998,7 +997,7 @@ describe("sidebar thread card layout", () => {
         middle: ["title"],
         bottom: ["environment:wide", "branch", "spacer", "pullRequest", "issues", "agents"],
       },
-      heights: [82, 82, 82, 82, 82],
+      heights: [64, 82, 82, 82, 82],
       environments: 2,
     },
     {
@@ -1176,16 +1175,20 @@ describe("sidebar thread card layout", () => {
           timeLine === "top" ? 0 : timeLine === "bottom" ? lines.length - 1 : 1,
         );
       }
-      // The environment shows wherever the layout places it, as on main, even with one machine.
-      const resolved = resolveSidebarRowLayout(layout);
-      const placesEnvironment = (["top", "middle", "bottom"] as const).some((line) =>
-        resolved[line].some((token) => token.id === "environment"),
-      );
       const environmentLabel = state === "long" && environments === 2 ? remoteLabel : "This Mac";
-      const showsEnvironment =
-        card.querySelector(`[aria-label="${environmentLabel}"]`) !== null ||
-        card.textContent?.includes(environmentLabel) === true;
-      expect(showsEnvironment, `${state}: environment shown`).toBe(placesEnvironment);
+      const host = card.querySelector(`[role="img"][aria-label="${environmentLabel}"]`);
+      expect(card.firstElementChild?.contains(host), `${state}: host on first line`).toBe(true);
+      expect(card.textContent).not.toContain(environmentLabel);
+      const hostRight = host!.getBoundingClientRect().right;
+      const topRight = card.firstElementChild!.getBoundingClientRect().right;
+      expect((topRight - hostRight) / scale).toBeCloseTo(36);
+      if (state === "pinned" || Object.keys(layout).length === 0) {
+        expect(card.firstElementChild?.textContent).toContain(thread(state).title);
+      }
+      if (state === "pinned") {
+        expect(card.querySelector(".lucide-pin")).toBeNull();
+        expect(card.textContent).not.toContain("WB");
+      }
       const title = screen.getByText(thread(state).title, { exact: true }).first().element();
       expect(title.getBoundingClientRect().width, state).toBeGreaterThan(0);
       // Hover swaps the status label for the row's controls.
@@ -1417,6 +1420,11 @@ it.each([
       .toBeInTheDocument();
     const leadRow = toggle.element().closest("[data-thread-item]");
     const workerRow = workerTitle.element().closest("[data-thread-item]");
+    for (const row of [leadRow, workerRow]) {
+      const host = row?.querySelector('[role="img"][aria-label="local"]');
+      expect(host?.querySelector(".lucide-server")).toBeInTheDocument();
+      expect(row?.textContent).not.toContain("local");
+    }
     expect(leadRow?.nextElementSibling).toBe(workerRow);
     const leadRows = [...screen.container.querySelectorAll(`[data-thread-item$=":${lead.id}"]`)];
     const folder = screen.container.querySelector('[data-testid="sidebar-project-folder"]');

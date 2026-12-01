@@ -102,26 +102,41 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             className="size-4 shrink-0"
           />
         )}
-        <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90",
+            props.leadHosts?.length && "pe-8",
+          )}
+        >
           {group.displayName}
         </span>
-        {props.leadHosts?.map(({ id, name, kind }) => (
-          <SharedTooltipTrigger
-            key={id}
-            render={<span role="img" aria-label={name} />}
-            label={name}
-          >
-            <EnvironmentMachineIcon
-              kind={kind}
-              aria-hidden
-              className="size-3.5 text-sidebar-muted-foreground"
-            />
-          </SharedTooltipTrigger>
-        ))}
         {props.leadMissing ? <LeadMissingBadge /> : null}
         {dot ? (
-          <span className={cn("size-1.5 shrink-0 rounded-full", FOLDER_DOT_CLASS_NAME[dot])}>
+          <span
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              props.leadHosts?.length && "me-8",
+              FOLDER_DOT_CLASS_NAME[dot],
+            )}
+          >
             <span className="sr-only">{m(FOLDER_DOT_LABEL[dot])}</span>
+          </span>
+        ) : null}
+        {props.leadHosts?.length ? (
+          <span className="absolute end-[2.875rem] flex items-center gap-1">
+            {props.leadHosts.map(({ id, name, kind }) => (
+              <SharedTooltipTrigger
+                key={id}
+                render={<span role="img" aria-label={name} />}
+                label={name}
+              >
+                <EnvironmentMachineIcon
+                  kind={kind}
+                  aria-hidden
+                  className="size-3.5 text-sidebar-muted-foreground"
+                />
+              </SharedTooltipTrigger>
+            ))}
           </span>
         ) : null}
         {/* Widens to the new-thread button while it shows; empty, it also gives back its flex gap. */}
