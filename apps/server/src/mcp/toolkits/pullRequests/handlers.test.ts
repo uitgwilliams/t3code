@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ServerCommand as OrchestrationCommand,
   PullRequestOperationError,
   type OrchestrationProjectShell,
+  type OrchestrationV2ThreadShell,
   type PullRequestActionInput,
   type PullRequestDiffResult,
   type PullRequestSubmitReviewInput,
@@ -150,6 +151,7 @@ function makeLink(
 
 interface HarnessOptions {
   readonly thread?: PullRequestTestThread | null;
+  readonly threadShells?: ReadonlyArray<OrchestrationV2ThreadShell>;
   readonly project?: OrchestrationProjectShell | null;
   readonly reject?: (command: OrchestrationCommand) => string | null;
   readonly projects?: ReadonlyArray<OrchestrationProjectShell>;
@@ -224,10 +226,14 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     ServerSettings.layerTest({}, options.managedPolicy),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadShell: (id) =>
-        Effect.succeed({
-          ...McpToolAccessTestkit.liveThreadShell(id),
-          ...(id === thread?.id && thread.lineage !== undefined ? { lineage: thread.lineage } : {}),
-        }),
+        Effect.succeed(
+          options.threadShells?.find((shell) => shell.id === id) ?? {
+            ...McpToolAccessTestkit.liveThreadShell(id),
+            ...(id === thread?.id && thread.lineage !== undefined
+              ? { lineage: thread.lineage }
+              : {}),
+          },
+        ),
     }),
   );
   const toolkit = yield* PullRequestsToolkit.pipe(
@@ -311,6 +317,70 @@ describe("pull request toolkit handlers", () => {
           }),
         ).toMatchObject({ watching });
       }),
+  );
+
+  it.effect.each([
+    "watch_pull_request",
+    "unwatch_pull_request",
+    "unlink_pull_request",
+    "unlink_pull_requests",
+  ] as const)("%s refuses a linked delegate targeting a sibling from the same link", (tool) =>
+    Effect.gen(function* () {
+      const childId = ThreadId.make("linked-child");
+      const delegatedFrom = {
+        environmentId: EnvironmentId.make("parent-environment"),
+        threadId: ThreadId.make("parent-thread"),
+        title: "Remote parent",
+        taskOwnedPullRequestWatches: true as const,
+      };
+      const linkOrigin = {
+        sessionId: "peer-session",
+        label: "Remote environment",
+        access: "approval-required" as const,
+      };
+      const shell = (id: ThreadId) => ({
+        ...McpToolAccessTestkit.liveThreadShell(id, { runtimeMode: "approval-required" }),
+        delegatedFrom,
+        linkOrigin,
+      });
+      const link = makeLink(123, { headBranch: "linked-feature" });
+      const watchWrites = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
+      const harness = yield* makeHarness({
+        thread: { ...makeThread([link]), runtimeMode: "approval-required" },
+        threadShells: [shell(childId), shell(THREAD_ID)],
+        watches: {
+          setWatching: ({ threadId, watching }) =>
+            Ref.update(watchWrites, (writes) => [...writes, threadId]).pipe(
+              Effect.as({
+                host: link.host,
+                repository: link.repository,
+                number: link.number,
+                url: link.url,
+                watching,
+                wasWatching: !watching,
+              }),
+            ),
+        },
+      });
+      const input =
+        tool === "unlink_pull_requests" ? { states: ["open"] as const } : { url: link.url };
+      expect(
+        yield* harness
+          .call(tool, { ...input, threadId: THREAD_ID }, invocation(["pull-requests"], childId))
+          .pipe(Effect.result),
+      ).toMatchObject({ _tag: "Failure", failure: { code: "capability_denied" } });
+      expect(yield* Ref.get(watchWrites)).toEqual([]);
+      expect(yield* Ref.get(harness.commands)).toEqual([]);
+
+      yield* harness.call(tool, input);
+      if (tool === "watch_pull_request" || tool === "unwatch_pull_request") {
+        expect(yield* Ref.get(watchWrites)).toEqual([THREAD_ID]);
+      } else {
+        expect(yield* Ref.get(harness.commands)).toMatchObject([
+          { type: "thread.pull-request.unlink", threadId: THREAD_ID, number: link.number },
+        ]);
+      }
+    }),
   );
 
   it.effect("points a bare thread uuid at the mcp: thread it belongs to", () =>
