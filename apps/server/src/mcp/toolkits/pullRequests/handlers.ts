@@ -499,7 +499,12 @@ const make = Effect.gen(function* () {
 
   const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A, E, R>(
     handle: (params: P) => Effect.Effect<A, E, R>,
-  ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle);
+    options?: { readonly subagents: "own-thread" },
+  ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle, options);
+
+  const writesWatchThread = <P extends { readonly threadId?: ThreadId | undefined }, A, E, R>(
+    handle: (params: P) => Effect.Effect<A, E, R>,
+  ) => writesThread(handle, { subagents: "own-thread" });
 
   const forgeFailure = (error: { readonly message: string }) =>
     new PullRequestForgeError({ detail: error.message, cause: error });
@@ -894,7 +899,7 @@ const make = Effect.gen(function* () {
         };
       }),
     ),
-    unlink_pull_request: writesThread((input) =>
+    unlink_pull_request: writesWatchThread((input) =>
       Effect.gen(function* () {
         const thread = yield* requireThread(PullRequestUnlinkFailedError, input.threadId);
         const project = yield* projectOf(thread, PullRequestUnlinkFailedError);
@@ -932,7 +937,7 @@ const make = Effect.gen(function* () {
         };
       }),
     ),
-    unlink_pull_requests: writesThread((input) =>
+    unlink_pull_requests: writesWatchThread((input) =>
       Effect.gen(function* () {
         const thread = yield* requireThread(PullRequestUnlinkFailedError, input.threadId);
         const visible = visibleThreadPullRequests(threadPullRequestsOf(thread));
@@ -973,16 +978,8 @@ const make = Effect.gen(function* () {
         Effect.map((thread) => listThreadPullRequests(thread, input.cursor, input.states)),
       ),
     ),
-    watch_pull_request: McpToolAccess.writesThreads(
-      (input) => [input.threadId],
-      (input) => setWatching(input, true),
-      { subagents: "own-thread" },
-    ),
-    unwatch_pull_request: McpToolAccess.writesThreads(
-      (input) => [input.threadId],
-      (input) => setWatching(input, false),
-      { subagents: "own-thread" },
-    ),
+    watch_pull_request: writesWatchThread((input) => setWatching(input, true)),
+    unwatch_pull_request: writesWatchThread((input) => setWatching(input, false)),
     write_pull_request_guides: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
         const located = yield* locateAll(input.pullRequests);

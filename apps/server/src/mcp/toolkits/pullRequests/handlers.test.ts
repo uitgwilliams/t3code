@@ -532,6 +532,50 @@ describe("pull request toolkit handlers", () => {
     }),
   );
 
+  it.effect.each(["unlink_pull_request", "unlink_pull_requests"] as const)(
+    "%s refuses to unlink another thread's watched PR from a delegated caller",
+    (tool) =>
+      Effect.gen(function* () {
+        const link = makeLink(5, {
+          headBranch: "feature",
+          watch: {
+            startedAt: "2026-08-20T00:00:00.000Z",
+            headSha: null,
+            failedChecks: [],
+            passed: false,
+            passedChecks: [],
+            remarksThrough: "2026-08-20T00:00:00.000Z",
+            remarkIds: [],
+            conflicting: false,
+            wakes: 0,
+            until: "merged",
+          },
+        });
+        const harness = yield* makeHarness({ thread: makeThread([link]) });
+        const child = invocation(["pull-requests"], ThreadId.make("delegated-child"));
+        const input =
+          tool === "unlink_pull_request" ? { url: link.url } : { states: ["open"] as const };
+        const denied = yield* harness
+          .call(
+            tool,
+            { ...input, threadId: THREAD_ID },
+            {
+              ...child,
+              thread: { ...child.thread, subagent: true },
+            },
+          )
+          .pipe(Effect.flip);
+        expect(denied).toMatchObject({ code: "capability_denied" });
+        expect(yield* Ref.get(harness.commands)).toEqual([]);
+
+        const caller = invocation(["pull-requests"], ThreadId.make("top-level-thread"));
+        yield* harness.call(tool, { ...input, threadId: THREAD_ID }, caller);
+        expect(yield* Ref.get(harness.commands)).toMatchObject([
+          { type: "thread.pull-request.unlink", threadId: THREAD_ID, number: 5 },
+        ]);
+      }),
+  );
+
   it.effect("reports a dismissed stack member as not linked and leaves it dismissed", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({

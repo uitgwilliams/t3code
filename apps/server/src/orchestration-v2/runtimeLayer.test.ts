@@ -8601,63 +8601,85 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("deleting an idle delegated child ends its watch and interrupts the parent task", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const sink = yield* EventSink.EventSinkV2;
-      const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
-      const { spawnChild, completeChildRun } = yield* delegatedWatchFixture("delete");
-      const { parentThreadId, childThreadId, taskId } = yield* spawnChild("watching");
-      yield* orchestrator.dispatch({
-        type: "thread.pull-request.watch",
-        commandId: CommandId.make("delegated-pr-watch-start-before-delete"),
-        threadId: childThreadId,
-        host: "github.com",
-        repository: "pingdotgg/t3code",
-        number: 83,
-        watching: true,
-        until: "merged",
-        link: { url: "https://github.com/pingdotgg/t3code/pull/83", source: "agent" },
-      });
-      const run = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
-      yield* completeChildRun(childThreadId, run, "Waiting for PR #83 to merge.", "watching");
-      assert.isNull((yield* orchestrator.getThreadShell(childThreadId))?.activeRunId);
-      assert.equal(
-        (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
-        "running",
-      );
+  it.effect.each([
+    { watchState: "watching", taskStatus: "interrupted" },
+    { watchState: "unwatched", taskStatus: "completed" },
+  ] as const)(
+    "recovers the parent task of a deleted idle child whose watch was $watchState",
+    ({ watchState, taskStatus }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+        const { spawnChild, completeChildRun } = yield* delegatedWatchFixture(
+          `delete-${watchState}`,
+        );
+        const { parentThreadId, childThreadId, taskId } = yield* spawnChild(watchState);
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`delegated-pr-watch-start-before-delete-${watchState}`),
+          threadId: childThreadId,
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 83,
+          watching: true,
+          until: "merged",
+          link: { url: "https://github.com/pingdotgg/t3code/pull/83", source: "agent" },
+        });
+        const run = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
+        yield* completeChildRun(childThreadId, run, "Waiting for PR #83 to merge.", "watching");
+        assert.isNull((yield* orchestrator.getThreadShell(childThreadId))?.activeRunId);
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
+          "running",
+        );
 
-      yield* threadDispatch.withLock(
-        parentThreadId,
-        Effect.gen(function* () {
-          yield* orchestrator.dispatch({
-            type: "thread.delete",
-            commandId: CommandId.make("delegated-pr-watch-delete-child"),
-            threadId: childThreadId,
-          });
-          const { thread } = yield* orchestrator.getThreadRecords(childThreadId, []);
-          assert.isUndefined(thread.pullRequests?.[0]?.watch);
-          assert.include(
-            yield* projections.getRecoveryThreadIds("subagent-results"),
-            childThreadId,
-          );
-        }),
-      );
-      yield* sink.stream({ threadId: parentThreadId, eventType: "subagent.updated" }).pipe(
-        Stream.filter(
-          ({ event }) =>
-            event.type === "subagent.updated" &&
-            event.payload.id === taskId &&
-            event.payload.result !== null,
-        ),
-        Stream.runHead,
-      );
-      assert.equal(
-        (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
-        "interrupted",
-      );
-    }),
+        yield* threadDispatch.withLock(
+          parentThreadId,
+          Effect.gen(function* () {
+            if (watchState === "unwatched") {
+              yield* orchestrator.dispatch({
+                type: "thread.pull-request.watch",
+                commandId: CommandId.make("delegated-pr-unwatch-before-delete"),
+                threadId: childThreadId,
+                host: "github.com",
+                repository: "pingdotgg/t3code",
+                number: 83,
+                watching: false,
+              });
+            }
+            yield* orchestrator.dispatch({
+              type: "thread.delete",
+              commandId: CommandId.make(`delegated-pr-watch-delete-child-${watchState}`),
+              threadId: childThreadId,
+            });
+            const { thread } = yield* orchestrator.getThreadRecords(childThreadId, []);
+            assert.isUndefined(thread.pullRequests?.[0]?.watch);
+            assert.equal(
+              thread.pullRequests?.[0]?.endedWatch?.stopped,
+              watchState === "watching" ? true : undefined,
+            );
+            assert.include(
+              yield* projections.getRecoveryThreadIds("subagent-results"),
+              childThreadId,
+            );
+          }),
+        );
+        yield* sink.stream({ threadId: parentThreadId, eventType: "subagent.updated" }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.payload.id === taskId &&
+              event.payload.result !== null,
+          ),
+          Stream.runHead,
+        );
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
+          taskStatus,
+        );
+      }),
   );
 
   it.effect(

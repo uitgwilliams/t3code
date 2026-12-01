@@ -5332,6 +5332,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND json_extract(child.payload_json, '$.lineage.parentThreadId') IS NOT NULL
                   AND json_extract(child.payload_json, '$.forkedFrom.type') = 'node'
                   ELSE 0 END
+                  -- A deleted child can still owe its live parent a result after its watch ends.
                   AND (child.deleted_at IS NULL OR EXISTS (
                     SELECT 1 FROM orchestration_v2_projection_subagents AS task
                     JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
@@ -5339,11 +5340,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       AND parent.deleted_at IS NULL
                       AND task.origin = 'app_owned'
                       AND task.status IN ('idle', 'pending', 'running', 'waiting')
-                      AND EXISTS (
-                        SELECT 1 FROM json_each(child.payload_json, '$.pullRequests') AS link
-                        WHERE json_extract(link.value, '$.endedWatch.stopped') = 1
-                          AND json_extract(link.value, '$.endedWatch.delegatedTaskId') = task.subagent_id
-                      )
                   ))
                   AND (EXISTS (
                     SELECT 1 FROM orchestration_v2_projection_runs AS requested
