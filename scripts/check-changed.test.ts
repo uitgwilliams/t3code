@@ -49,6 +49,43 @@ describe("check:changed", () => {
     assert.deepStrictEqual(decide(["docs/user/install.md"], packages, false).affected, []);
   });
 
+  it.each([
+    ["docs/user/install.md", [false, false, false, false, false]],
+    ["apps/server/src/server.ts", [true, true, true, false, false]],
+    ["apps/server/src/bin.ts", [true, true, true, false, false]],
+    ["apps/server/src/serverRuntime.ts", [false, true, true, false, false]],
+    ["apps/server/scripts/cli.ts", [false, true, true, false, false]],
+    ["apps/web/public/icon-512x512.png", [false, true, false, true, true]],
+    ["apps/web/src/i18n/translations/en.json", [false, true, false, true, true]],
+    ["apps/mobile/src/i18n/translations/en.json", [false, false, false, false, true]],
+    ["apps/desktop/src/preload.ts", [true, false, false, false, true]],
+    ["packages/client-runtime/src/state/shell.ts", [true, true, false, true, true]],
+    ["packages/shared/src/composerContextReferences.ts", [true, true, true, true, true]],
+    ["scripts/i18n-check.ts", [false, false, false, false, true]],
+    [".github/workflows/g3-ci.yml", [true, true, true, true, true]],
+    [null, [true, true, true, true, true]],
+  ])(
+    "gates desktop and server builds, server and web tests, and catalogs for %s",
+    (file, expected) => {
+      const { build_desktop, build_server, test_server, test_web, i18n } = decide(
+        file === null ? null : [file],
+        readWorkspace(),
+        false,
+      ).outputs;
+      assert.deepStrictEqual([build_desktop, build_server, test_server, test_web, i18n], expected);
+    },
+  );
+
+  it("includes the full server build when CI explicitly runs every job", () => {
+    const { build_desktop, build_server } = decide(
+      ["docs/user/install.md"],
+      readWorkspace(),
+      true,
+    ).outputs;
+    assert.isTrue(build_desktop);
+    assert.isTrue(build_server);
+  });
+
   it.effect(
     "keeps weighted steps within the budget, in order, and serial steps one at a time",
     () =>
