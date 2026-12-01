@@ -3,9 +3,10 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { ProjectId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
-import { expect, it, vi } from "vite-plus/test";
+import { expect, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
+import { testWithCleanComposerDrafts as it } from "../../test/cleanComposerDrafts";
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
 import { useComposerDraftStore } from "~/composerDraftStore";
