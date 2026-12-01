@@ -176,7 +176,8 @@ import {
 import { environmentPresentations } from "../state/presentation";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
 import { environmentProjects } from "../state/projects";
-import { threadEnvironment } from "../state/threads";
+import { environmentShell, environmentSnapshotAtom } from "../state/shell";
+import { threadEnvironment, threadFamilies } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { useThreadSearch } from "../state/queries";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -990,6 +991,37 @@ function useSidebarThreadPlan(
     olderSettledShelf,
   };
 }
+
+const confirmedMissingLeadProjectsAtom = Atom.family((key: string) =>
+  Atom.make((get) => {
+    const refs = JSON.parse(key) as ReadonlyArray<readonly [EnvironmentId, ProjectId, ThreadId]>;
+    const missing = new Set<string>();
+    for (const [environmentId, projectId, leadThreadId] of refs) {
+      const snapshot = get(environmentSnapshotAtom(environmentId));
+      if (snapshot == null) continue;
+      const shellRow = snapshot.threads.find((thread) => thread.id === leadThreadId);
+      if (shellRow?.projectId === projectId) continue;
+      if (shellRow === undefined && snapshot.olderSettled != null) {
+        const removedAt = get(environmentShell.stateValueAtom(environmentId)).removedAt;
+        const read = get(threadFamilies.familyAtom(environmentId, leadThreadId));
+        if (
+          read.waiting ||
+          !AsyncResult.isSuccess(read) ||
+          read.value.snapshotSequence < snapshot.olderSettled.asOfSequence ||
+          ((removedAt.get(leadThreadId) ?? -1) <= read.value.snapshotSequence &&
+            read.value.threads.some(
+              (thread) => thread.id === leadThreadId && thread.projectId === projectId,
+            ))
+        )
+          continue;
+      } else if (get(environmentShell.statusAtom(environmentId)) !== "live") {
+        continue;
+      }
+      missing.add(`${environmentId}:${projectId}`);
+    }
+    return missing;
+  }),
+);
 
 function planSidebarLeadPage(
   input: Omit<Parameters<typeof planSidebarLeadGroups>[0], "renderedThreads"> & {
@@ -2389,6 +2421,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const leadTaskEnvironmentIds = [
     ...new Set([...leadGroups.byLead.values()].map(({ lead }) => lead.environmentId)),
   ].sort();
+  const confirmedMissingLeadProjects = useAtomValue(
+    confirmedMissingLeadProjectsAtom(
+      JSON.stringify(
+        configuredProjects
+          .filter((project) =>
+            leadGroups.staleProjects.has(`${project.environmentId}:${project.id}`),
+          )
+          .map((project) => [project.environmentId, project.id, project.leadThreadId]),
+      ),
+    ),
+  );
   const leadTasks = useAtomValue(sidebarLeadTasksAtom(JSON.stringify(leadTaskEnvironmentIds)));
 
   const hasProjectFolders = projectFolders !== null && projectFolders.length > 0;
@@ -4126,7 +4169,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         onDraftContextMenu={handleDraftContextMenu}
                       />,
                     ];
-                    const { byLead, staleProjects, warnings, unmanagedKeys } = leadGroups;
+                    const { byLead, warnings, unmanagedKeys } = leadGroups;
                     const renderLeadAwareRow = (
                       thread: EnvironmentThreadShell,
                       section: SidebarSection,
@@ -4139,7 +4182,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           thread,
                           section,
                           folderRow,
-                          warnings.has(key) ? (
+                          warnings.has(key) &&
+                            confirmedMissingLeadProjects.has(
+                              `${thread.environmentId}:${thread.projectId}`,
+                            ) ? (
                             <LeadMissingBadge />
                           ) : unmanagedKeys.has(key) ? (
                             <SharedTooltipTrigger
@@ -4222,7 +4268,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             hiddenThreads={folder.hiddenThreads}
                             leadHosts={leadHosts}
                             leadMissing={folder.group.memberProjects.some((project) =>
-                              staleProjects.has(`${project.environmentId}:${project.id}`),
+                              confirmedMissingLeadProjects.has(
+                                `${project.environmentId}:${project.id}`,
+                              ),
                             )}
                             onToggle={toggleProjectFolder}
                             onNewThread={startThreadInProjectFolder}

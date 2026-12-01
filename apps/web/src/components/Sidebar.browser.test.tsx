@@ -1,4 +1,5 @@
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentSnapshotAtom } from "../state/shell";
 import appCss from "../index.css?inline";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
@@ -18,6 +19,7 @@ import {
   EnvironmentId,
   IssueTrackerKind,
   type LocalApi,
+  type OrchestrationV2ThreadFamily,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -1336,11 +1338,17 @@ it.each([false, true])("loads omitted leads with folders=%s", async (folders) =>
     olderSettled: { before: lead.updatedAt, asOfSequence: 1, counts: [] },
   });
   vi.mocked(environmentSnapshotAtom).mockReturnValue(snapshot);
+  const family = Atom.make<AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, Error>>(
+    AsyncResult.initial(true),
+  );
+  using _familyRead = vi.spyOn(threadFamilies, "familyAtom").mockReturnValue(family);
   using mount = vi.spyOn(threadFamilies, "mount").mockReturnValue(() => {});
   await using screen = await render(
-    <SidebarProvider>
-      <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-    </SidebarProvider>,
+    <AppAtomRegistryProvider>
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    </AppAtomRegistryProvider>,
   );
   if (folders) {
     expect(
@@ -1350,6 +1358,12 @@ it.each([false, true])("loads omitted leads with folders=%s", async (folders) =>
     ).toBe("false");
   }
   expect(mount).toHaveBeenCalledWith(expect.anything(), lead.environmentId, lead.id);
+  const warning = screen.getByText("Lead missing", { exact: true });
+  expect(warning.query()).toBeNull();
+  await act(() => {
+    appAtomRegistry.set(family, AsyncResult.success({ snapshotSequence: 1, threads: [] }));
+  });
+  await expect.element(warning).toBeInTheDocument();
 });
 
 it("loads only the opened lead family and omits nested workers from Working", async () => {

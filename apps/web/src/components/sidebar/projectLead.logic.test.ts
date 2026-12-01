@@ -137,6 +137,11 @@ it.each([
   ["other thread", "hello", "hello"],
   ["valid", "!directive", "!direct !directive"],
   ["valid", "!direct hello", "!direct hello"],
+  ["valid", "/cost", "/cost"],
+  ["valid", "/model sonnet", "/model sonnet"],
+  ["valid", applyClaudePromptEffortPrefix("/cost", "ultrathink"), "/cost"],
+  ["valid", "!direct /cost", "!direct /cost"],
+  ["valid", applyClaudePromptEffortPrefix("!direct /cost", "ultrathink"), "!direct /cost"],
   [
     "valid",
     applyClaudePromptEffortPrefix("!direct hello", "ultrathink"),

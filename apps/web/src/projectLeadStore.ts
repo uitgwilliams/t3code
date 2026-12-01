@@ -1,3 +1,4 @@
+import { isSlashCommandPrompt } from "@t3tools/shared/model";
 import { create } from "zustand";
 
 export const useProjectLeadUnlocks = create<ReadonlyMap<string, symbol>>(() => new Map());
@@ -20,7 +21,9 @@ export function directMessageForSubmission(
   threadKey: string,
   permission: symbol | undefined,
 ) {
-  return permission !== undefined && useProjectLeadUnlocks.getState().get(threadKey) === permission
+  return !isSlashCommandPrompt(text) &&
+    permission !== undefined &&
+    useProjectLeadUnlocks.getState().get(threadKey) === permission
     ? prefixDirectMessage(text)
     : text;
 }

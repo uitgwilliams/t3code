@@ -577,6 +577,10 @@ export function resolvePromptInjectedEffort(
   return null;
 }
 
+export function isSlashCommandPrompt(text: string): boolean {
+  return /^\/[^\s/]+(?:\s|$)/u.test(text);
+}
+
 export function applyClaudePromptEffortPrefix(
   text: string,
   effort: string | null | undefined,
@@ -586,13 +590,13 @@ export function applyClaudePromptEffortPrefix(
     return trimmed;
   }
   // Prefixing slash commands prevents Claude invocation; command names allow any token without a second slash.
-  if (effort !== "ultrathink" || /^\/[^\s/]+(?:\s|$)/u.test(trimmed)) {
+  if (effort !== "ultrathink" || isSlashCommandPrompt(trimmed)) {
     return trimmed;
   }
   const direct = /^!direct(?:\s+|$)/u.exec(trimmed);
   if (direct) {
     const body = trimmed.slice(direct[0].length);
-    if (body.startsWith("Ultrathink:")) return trimmed;
+    if (body.startsWith("Ultrathink:") || isSlashCommandPrompt(body)) return trimmed;
     return body === "" ? "!direct Ultrathink:" : `!direct Ultrathink:\n${body}`;
   }
   if (trimmed.startsWith("Ultrathink:")) {
