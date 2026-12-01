@@ -1,0 +1,35 @@
+name: Ensure Chromium system dependencies
+description: Skip Playwright apt install unless chrome-headless-shell is missing shared libraries.
+inputs:
+  cli-path:
+    description: Path to the Playwright CLI script.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check Chromium shared library dependencies
+      id: check
+      shell: bash
+      run: |
+        set -euo pipefail
+        browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+        test -n "$browser"
+        missing_libs="$(ldd "$browser" | grep '=> not found' || true)"
+        if [[ -n "$missing_libs" ]]; then
+          printf '%s\n' "$missing_libs"
+          echo "missing=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "All Chromium shared libraries are satisfied ($browser)"
+          echo "missing=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Configure APT mirror failover
+      if: steps.check.outputs.missing == 'true'
+      uses: ./.github/actions/setup-apt-mirrors
+
+    - name: Install missing Chromium system dependencies
+      if: steps.check.outputs.missing == 'true'
+      shell: bash
+      env:
+        CLI_PATH: ${{ inputs.cli-path }}
+      run: node "$CLI_PATH" install-deps chromium
