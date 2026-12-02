@@ -77,20 +77,35 @@ export function resolveStartupRecoveryOffer(
 function readReinstallMigrationHistory(databasePath: string): string | null {
   try {
     using database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-    const hasLedger = database
+    database.exec("BEGIN");
+    const tables = database
       .prepare(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('effect_sql_migrations', 'g3_sql_migrations')",
       )
-      .get();
-    if (hasLedger === undefined) return "";
-    const receipts = database
+      .all()
+      .map(({ name }) => name);
+    if (!tables.includes("effect_sql_migrations")) {
+      return tables.includes("g3_sql_migrations") ? null : "";
+    }
+    const upstream = database
       .prepare(
-        `SELECT migration_id, name FROM effect_sql_migrations
-          WHERE migration_id >= 121
-            AND (migration_id <> 121 OR name <> 'ProjectLeadThread')
-          ORDER BY migration_id`,
+        "SELECT migration_id, name FROM effect_sql_migrations WHERE migration_id >= 121 ORDER BY migration_id",
       )
       .all();
+    const receipts = upstream.filter(
+      (row) => row.migration_id !== 121 || row.name !== "ProjectLeadThread",
+    );
+    if (tables.includes("g3_sql_migrations")) {
+      // An older G3 build skips its 121 only while the original upstream receipt is present.
+      const hasLegacyReceipt = receipts.length < upstream.length;
+      const g3 = database
+        .prepare("SELECT migration_id, name FROM g3_sql_migrations ORDER BY migration_id")
+        .all()
+        .filter(
+          (row) => !hasLegacyReceipt || row.migration_id !== 1 || row.name !== "ProjectLeadThread",
+        );
+      if (g3.length > 0) return JSON.stringify({ upstream: receipts, g3 });
+    }
     return receipts.length === 0 ? "" : JSON.stringify(receipts);
   } catch {
     return null;

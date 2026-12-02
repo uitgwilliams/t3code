@@ -106,41 +106,92 @@ const backendPoolLayer = (executablePath: string) =>
     primary: Effect.succeed({ currentConfig: Effect.succeedSome({ executablePath }) }),
   } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
 
+const upstreamStamp = '\n[{"migration_id":121,"name":"AgentFeedbackErrorCode"}]';
+const freshG3Stamp = '\n{"upstream":[],"g3":[{"migration_id":1,"name":"ProjectLeadThread"}]}';
+
 it.effect.each([
   { visible: false, started: false, closeMain: false },
   { visible: true, started: false, closeMain: false },
   { visible: true, started: true, closeMain: false },
   { visible: true, started: false, closeMain: true },
   { visible: false, started: false, closeMain: false, migration: "ProjectLeadThread" },
-  { visible: false, started: false, closeMain: false, migration: "AgentFeedbackErrorCode" },
   {
     visible: false,
     started: false,
     closeMain: false,
     migration: "AgentFeedbackErrorCode",
+    historyStamp: upstreamStamp,
+    releases: true,
+  },
+  {
+    visible: false,
+    started: false,
+    closeMain: false,
+    migration: "AgentFeedbackErrorCode",
+    historyStamp: upstreamStamp,
     matchedHistory: true,
   },
-  { visible: false, started: false, closeMain: false, wsl: true },
-])("recovers with $migration wsl=$wsl visible=$visible ready=$started", (testCase) =>
+  {
+    visible: false,
+    started: false,
+    closeMain: false,
+    g3Ledger: true,
+    historyStamp: freshG3Stamp,
+    releases: true,
+  },
+  {
+    visible: false,
+    started: false,
+    closeMain: false,
+    g3Ledger: true,
+    historyStamp: freshG3Stamp,
+    matchedHistory: true,
+  },
+  {
+    visible: false,
+    started: false,
+    closeMain: false,
+    g3Ledger: true,
+    migration: "ProjectLeadThread",
+  },
+  { visible: false, started: false, closeMain: false, unreadable: true, releases: true },
+  { visible: false, started: false, closeMain: false, wsl: true, releases: true },
+])("recovers on startup %# with $migration g3=$g3Ledger", (testCase) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { visible, started, closeMain, migration, matchedHistory, wsl } = testCase;
+      const {
+        visible,
+        started,
+        closeMain,
+        migration,
+        matchedHistory,
+        g3Ledger,
+        wsl,
+        historyStamp = "",
+      } = testCase;
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "g3-desktop-recovery-" });
-      if (migration !== undefined) {
-        using database = new NodeSqlite.DatabaseSync(path.join(stateDir, "statev2.sqlite"));
+      const databasePath = path.join(stateDir, "statev2.sqlite");
+      if (testCase.unreadable) yield* fs.writeFileString(databasePath, "invalid SQLite file");
+      if (migration !== undefined || g3Ledger) {
+        using database = new NodeSqlite.DatabaseSync(databasePath);
         database.exec(
           "CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)",
         );
-        database.prepare("INSERT INTO effect_sql_migrations VALUES (121, ?)").run(migration);
+        if (g3Ledger) {
+          database.exec(`
+            INSERT INTO effect_sql_migrations VALUES (120, 'PeerLinkReachabilityErrors');
+            CREATE TABLE g3_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT);
+            INSERT INTO g3_sql_migrations VALUES (1, 'ProjectLeadThread');
+          `);
+        }
+        if (migration !== undefined) {
+          database.prepare("INSERT INTO effect_sql_migrations VALUES (121, ?)").run(migration);
+        }
       }
       const checked = yield* Deferred.make<void>();
       const remembered = yield* Deferred.make<string>();
-      const historyStamp =
-        migration === "AgentFeedbackErrorCode"
-          ? '\n[{"migration_id":121,"name":"AgentFeedbackErrorCode"}]'
-          : "";
       const shouldRecover = !visible || !started;
       const closed = Promise.withResolvers<void>();
       const loaded: string[] = [];
@@ -228,9 +279,8 @@ it.effect.each([
       if (shouldRecover) {
         const html = decodeURIComponent(loaded[0]!);
         expect(html).toContain("Failure details");
-        expect(html.includes("startup-recovery.invalid/reinstall")).toBe(
-          !wsl && (historyStamp === "" || matchedHistory === true),
-        );
+        expect(html.includes("startup-recovery.invalid/reinstall")).toBe(!testCase.releases);
+        expect(html.includes("startup-recovery.invalid/releases")).toBe(testCase.releases === true);
         if (closeMain) yield* Ref.set(mainRef, Option.none());
         yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
         expect(yield* Deferred.await(remembered)).toBe(`0.1.3${historyStamp}`);
