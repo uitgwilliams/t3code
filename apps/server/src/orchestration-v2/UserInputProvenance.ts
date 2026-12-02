@@ -27,6 +27,8 @@ export function validateUserInputAnswerSources(
   for (const question of questions) {
     if (!Object.hasOwn(answers, question.id) || !Object.hasOwn(sources, question.id)) continue;
     const source = sources[question.id];
+    // The client attests to how the answer was entered. A validated option is meaningful
+    // as approval evidence only alongside a trusted, server-authenticated responder.
     if (source?.source === "option") {
       const answer = answers[question.id];
       const selected = question.multiSelect ? answer : [answer];

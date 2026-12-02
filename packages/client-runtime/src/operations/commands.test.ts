@@ -11,6 +11,7 @@ import {
   ProviderInstanceId,
   ProviderDriverKind,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
   WS_METHODS,
@@ -44,9 +45,15 @@ import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
 import {
+  buildPendingUserInputAnswers,
+  buildPendingUserInputAnswerSources,
+  setPendingUserInputCustomAnswer,
+} from "../state/pendingUserInput.ts";
+import {
   archiveThread,
   interruptThreadTurn,
   promoteQueuedRun,
+  respondToThreadUserInput,
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
@@ -149,6 +156,37 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
 });
 
 describe("V2 environment commands", () => {
+  it.effect("dispatches a typed option label as free text", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const question = { id: "scope", options: [{ label: "Server" }] };
+      const drafts = { scope: setPendingUserInputCustomAnswer(question, undefined, "Server") };
+      const answers = buildPendingUserInputAnswers([question], drafts);
+      if (answers === null) throw new Error("Expected a completed answer draft");
+      const requestId = RuntimeRequestId.make("request-1");
+
+      yield* respondToThreadUserInput({
+        commandId: CommandId.make("respond-1"),
+        threadId: v2ThreadId,
+        requestId,
+        answers,
+        answerSources: buildPendingUserInputAnswerSources([question], drafts, answers),
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+      expect(commands).toEqual([
+        {
+          type: "runtime-request.respond",
+          commandId: "respond-1",
+          threadId: v2ThreadId,
+          requestId,
+          answers: { scope: "Server" },
+          answerSources: { scope: { source: "freeText" } },
+        },
+      ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
   it.effect("distinguishes sending a selected queued message from resuming queue order", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
