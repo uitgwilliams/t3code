@@ -135,6 +135,7 @@ import {
 import { msg, useLocale, useMessages } from "gt-react-native";
 import { m } from "../i18n/messages";
 import {
+  environmentConnectedAtom,
   setPendingConnectionError,
   useRemoteEnvironmentRuntime,
 } from "./use-remote-environment-registry";
@@ -148,7 +149,7 @@ import { enqueueThreadOutboxMessage } from "./thread-outbox";
 import { dispatchingQueuedMessageIdsAtom, useThreadOutboxMessages } from "./use-thread-outbox";
 import { threadEnvironment } from "./threads";
 import { useAtomCommand } from "./use-atom-command";
-import { useWorkerProjectLeadState } from "./use-worker-project-lead";
+import { readWorkerProjectLeadState, useWorkerProjectLeadState } from "./use-worker-project-lead";
 
 const EMPTY_QUEUE_WORKFLOW_ATOM = Atom.make<null>(null).pipe(
   Atom.withLabel("mobile-thread-queue-workflow:empty"),
@@ -1030,11 +1031,28 @@ export function useThreadComposerState(input: {
             setThreadComposerError(threadKey, m(msg("Failed to upload attachments.")));
             return null;
           }
+          const liveLeadState = readWorkerProjectLeadState(
+            scopeThreadRef(thread.environmentId, thread.id),
+          );
+          if (
+            liveLeadState.status !== "live" ||
+            liveLeadState.lead.environmentId !== routedLead.environmentId ||
+            liveLeadState.lead.id !== routedLead.id ||
+            getProjectLeadUnlockToken(threadKey) !== directPermission
+          ) {
+            setThreadComposerError(
+              threadKey,
+              m(
+                msg("Lead thread is unavailable. Send directly with !direct or unlock the thread."),
+              ),
+            );
+            return null;
+          }
           if (!readEnvironmentScope(routedLead.environmentId, AuthOrchestrationOperateScope)) {
             setThreadComposerError(threadKey, m(msg("This connection cannot change threads.")));
             return null;
           }
-          if (leadEnvironmentRuntime?.connectionState !== "connected") {
+          if (!appAtomRegistry.get(environmentConnectedAtom(routedLead.environmentId))) {
             setThreadComposerError(
               threadKey,
               m(
@@ -1095,6 +1113,7 @@ export function useThreadComposerState(input: {
       messageId,
       commandId: CommandId.make(metadata.commandId),
       text: outgoingText,
+      ...(routedLead && { workerDraft: { threadId: thread.id, text: draft.text } }),
       attachments,
       context: draft.context,
       modelSelection: routedLead?.modelSelection ?? modelSelection,

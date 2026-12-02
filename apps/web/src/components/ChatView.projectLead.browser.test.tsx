@@ -945,7 +945,7 @@ it("fails visibly when PM is missing or deleted, and honors explicit !direct whi
   );
 });
 
-it("honors !direct while locked on a live PM", async () => {
+it("honors !direct when replying to a worker response while locked", async () => {
   using scenario = makeProjectLeadScenario();
   const { lead, worker } = scenario;
   await refreshPrimaryShell();
@@ -957,6 +957,7 @@ it("honors !direct while locked on a live PM", async () => {
   await using _app = await render(<AppRoot router={router} />, { router: false });
 
   await expect.element(page.getByText(`Answer 0 for ${worker.id}.`)).toBeVisible();
+  await page.getByRole("button", { name: "Reply to this response" }).first().click();
   const editor = page.getByTestId("composer-editor");
   await userEvent.click(editor);
   await userEvent.keyboard("!direct Direct while locked{Enter}");
@@ -965,7 +966,12 @@ it("honors !direct while locked on a live PM", async () => {
       expect.objectContaining({
         type: "message.dispatch",
         threadId: worker.id,
-        text: "!direct Direct while locked",
+        text: expect.stringMatching(
+          /^!direct \[.+?\]\(t3-context:\/\/[^)]+\) Direct while locked$/,
+        ),
+        context: expect.objectContaining({
+          records: [expect.objectContaining({ kind: "response" })],
+        }),
       }),
     ),
   );

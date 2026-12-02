@@ -27,7 +27,8 @@ import {
   sendApprovalFeedback,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { setProjectLeadUnlocked } from "@t3tools/client-runtime/state/threads";
-import { DateTime } from "effect";
+import { prepareTurnAttachments } from "../lib/attachmentUpload";
+import { DateTime, Effect } from "effect";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -191,9 +192,23 @@ vi.mock("./use-thread-detail", () => ({
   useSelectedThreadPendingRequests: () => state.pendingRequests,
 }));
 vi.mock("./use-atom-command", () => ({ useAtomCommand: <A>(command: A) => command }));
+vi.mock("./projects", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return {
+    environmentProjects: {
+      get projectsAtom() {
+        return Atom.make([...state.projectsById.values()]);
+      },
+    },
+  };
+});
 vi.mock("./threads", async () => {
   const { Atom } = await import("effect/reactivity");
   return {
+    environmentThreadShells: {
+      threadShellAtom: (ref: { threadId: string }) =>
+        Atom.make(state.threadsById.get(ref.threadId) ?? null),
+    },
     environmentThreadDetails: {
       queueWorkflowAtom: () => Atom.make(null),
       checkpointSummariesAtom: () => Atom.make([]),
@@ -262,16 +277,24 @@ vi.mock("../lib/commandMetadata", () => ({
   }),
 }));
 vi.mock("../lib/copyTextWithHaptic", () => ({ copyTextWithHaptic: vi.fn() }));
-vi.mock("./use-remote-environment-registry", () => ({
-  setPendingConnectionError: vi.fn(),
-  useRemoteEnvironmentRuntime: (environmentId: string | null) =>
-    environmentId === null
-      ? null
-      : (state.remoteRuntimes.get(environmentId) ?? {
-          connectionState: state.connectionState,
-          serverConfig: state.serverConfig,
-        }),
-}));
+vi.mock("./use-remote-environment-registry", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return {
+    environmentConnectedAtom: (environmentId: string) =>
+      Atom.make(
+        (state.remoteRuntimes.get(environmentId)?.connectionState ?? state.connectionState) ===
+          "connected",
+      ),
+    setPendingConnectionError: vi.fn(),
+    useRemoteEnvironmentRuntime: (environmentId: string | null) =>
+      environmentId === null
+        ? null
+        : (state.remoteRuntimes.get(environmentId) ?? {
+            connectionState: state.connectionState,
+            serverConfig: state.serverConfig,
+          }),
+  };
+});
 
 import { Alert } from "react-native";
 import { appAtomRegistry } from "./atom-registry";
@@ -896,6 +919,7 @@ describe("mobile handoff preview and submission", () => {
         expect.objectContaining({
           environmentId: "secondary",
           threadId: leadId,
+          workerDraft: { threadId: workerId, text: "Check the build" },
           modelSelection: lead.modelSelection,
           runtimeMode: "approval-required",
           dispatchMode: "queue",
@@ -1284,6 +1308,47 @@ describe("mobile handoff preview and submission", () => {
     );
     expect(state.clearDraft).toHaveBeenCalledTimes(2);
     expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]).toBeUndefined();
+  });
+
+  it("restores the worker draft when its remote PM is reassigned during upload", async () => {
+    using scenario = setupCrossEnvironmentWorker();
+    const { workerKey, attachment } = scenario;
+    state.mergeDraft.mockResolvedValueOnce(undefined);
+    const started = Promise.withResolvers<void>();
+    const uploaded = Promise.withResolvers<void>();
+    vi.mocked(prepareTurnAttachments).mockReturnValueOnce(
+      Effect.promise(async () => {
+        started.resolve();
+        await uploaded.promise;
+        return {
+          status: "ready" as const,
+          attachments: [],
+          draftAttachments: [attachment],
+          pendingAttachmentIds: [],
+        };
+      }),
+    );
+    const sending = useThreadComposerState(NO_SIDE_CHATS).onSendMessage();
+    await started.promise;
+    state.projectsById.set("remote-project", {
+      id: "remote-project",
+      environmentId: "primary",
+      leadThreadId: "new-pm",
+    });
+    uploaded.resolve();
+    expect(await sending).toBeNull();
+    expect(state.startTurn).not.toHaveBeenCalled();
+    expect(state.enqueue).not.toHaveBeenCalled();
+    expect(state.mergeDraft).toHaveBeenCalledWith(
+      workerKey,
+      expect.objectContaining({ text: "Status for remote PM" }),
+    );
+    expect(state.appendAttachments).toHaveBeenCalledWith(workerKey, [attachment], {
+      restore: true,
+    });
+    expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(
+      /lead thread is unavailable/i,
+    );
   });
 
   it("keeps edits made while a remote PM send is awaiting acknowledgement", async () => {

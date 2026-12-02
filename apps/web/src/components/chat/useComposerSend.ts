@@ -212,10 +212,18 @@ function liveAttachmentCapabilities(
 
 // The reply leads the message, so its card sits above the text it is about. Text that
 // already points at that response, from a pasted card, keeps its one reference.
-function withReplyReference(prompt: string, replyTo: ResponseContextRecord | null) {
-  return replyTo && !collectInlineContextIds(prompt).includes(replyTo.contextId)
-    ? `${formatInlineContextReference(responseContextReference(replyTo))} ${prompt}`
-    : prompt;
+function withReplyReference(
+  prompt: string,
+  replyTo: ResponseContextRecord | null,
+  explicitDirect = false,
+) {
+  if (!replyTo || collectInlineContextIds(prompt).includes(replyTo.contextId)) return prompt;
+  const reference = formatInlineContextReference(responseContextReference(replyTo));
+  if (explicitDirect) {
+    const body = prompt.trimStart().slice("!direct".length).trimStart();
+    return `!direct ${reference} ${body}`;
+  }
+  return `${reference} ${prompt}`;
 }
 
 function draftHasNonPromptContent(target: ComposerThreadTarget) {
@@ -954,7 +962,11 @@ export function useComposerSend(input: ComposerSendInput) {
     const replyTo = retry
       ? retry.replyTo
       : (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null);
-    const promptForSend = withReplyReference(draftPrompt, replyTo);
+    const promptForSend = withReplyReference(
+      draftPrompt,
+      replyTo,
+      isExplicitDirectMessage(promptAtSend),
+    );
     if (warnStrandedThreadContext(promptForSend, composerThreadContexts)) return;
     if (queuedRunEdit.isEditing) {
       // A queued message stays in its thread, so saving `/side` would send it to main.

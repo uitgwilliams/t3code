@@ -337,10 +337,7 @@ export const completeQueuedMessageDelivery = Effect.fn("ThreadOutbox.completeDel
   deliveryRevision: number,
   sequence?: number,
 ) {
-  clearThreadComposerError(
-    scopedThreadKey(queuedMessage.environmentId, queuedMessage.threadId),
-    queuedMessage.messageId,
-  );
+  clearThreadComposerError(recoveryThreadKey(queuedMessage), queuedMessage.messageId);
   yield* forgetCloudQueuedMessage(queuedMessage);
   // Editors can acquire entries during startTurn without bumping revisions; CAS alone would lose unsaved edits.
   if (isEditingQueuedMessage(queuedMessage.messageId)) return "edited" as const;
@@ -464,7 +461,7 @@ export const recoverEditedCreationAfterDelivery = Effect.fn("ThreadOutbox.recove
 export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejectedMessage")(
   function* (queuedMessage: QueuedThreadMessage, message: string) {
     const draftKey = recoveryDraftKey(queuedMessage);
-    const threadKey = scopedThreadKey(queuedMessage.environmentId, queuedMessage.threadId);
+    const threadKey = recoveryThreadKey(queuedMessage);
     const editing = () => isEditingQueuedMessage(queuedMessage.messageId);
     // Until the queue drops the message, a failure undoes the merge, keeping concurrent edits.
     let rollback: { readonly snapshot: ComposerDraft; readonly merged: ComposerDraft } | null =
@@ -521,7 +518,7 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
       // The merge publishes even when persisting it fails, so the rollback is captured either way.
       yield* storage("restore-to-draft", queuedMessage.messageId, () =>
         mergeComposerDraftContent(draftKey, {
-          text: queuedMessage.text,
+          text: queuedMessage.workerDraft?.text ?? queuedMessage.text,
           context: queuedMessage.context,
           attachments: queuedMessage.attachments,
         }),
@@ -533,30 +530,32 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
         ),
       );
       if (editing()) return yield* withdraw(getComposerDraftSnapshot(draftKey));
-      updateComposerDraftSettings(draftKey, {
-        ...(queuedMessage.modelSelection ? { modelSelection: queuedMessage.modelSelection } : {}),
-        ...(queuedMessage.runtimeMode ? { runtimeMode: queuedMessage.runtimeMode } : {}),
-        ...(queuedMessage.interactionMode
-          ? { interactionMode: queuedMessage.interactionMode }
-          : {}),
-        ...(queuedMessage.freshContext ? { freshContext: true } : {}),
-        ...(queuedMessage.creation
-          ? {
-              workspaceSelection: {
-                mode: queuedMessage.creation.workspaceMode,
-                branch: queuedMessage.creation.branch,
-                worktreePath: queuedMessage.creation.worktreePath,
-                pullRequestReference: queuedMessage.creation.pullRequestReference,
-                ...(queuedMessage.creation.startFromOrigin !== undefined
-                  ? { startFromOrigin: queuedMessage.creation.startFromOrigin }
-                  : {}),
-                ...(queuedMessage.creation.repositories !== undefined
-                  ? { repositories: queuedMessage.creation.repositories }
-                  : {}),
-              },
-            }
-          : {}),
-      });
+      if (!queuedMessage.workerDraft) {
+        updateComposerDraftSettings(draftKey, {
+          ...(queuedMessage.modelSelection ? { modelSelection: queuedMessage.modelSelection } : {}),
+          ...(queuedMessage.runtimeMode ? { runtimeMode: queuedMessage.runtimeMode } : {}),
+          ...(queuedMessage.interactionMode
+            ? { interactionMode: queuedMessage.interactionMode }
+            : {}),
+          ...(queuedMessage.freshContext ? { freshContext: true } : {}),
+          ...(queuedMessage.creation
+            ? {
+                workspaceSelection: {
+                  mode: queuedMessage.creation.workspaceMode,
+                  branch: queuedMessage.creation.branch,
+                  worktreePath: queuedMessage.creation.worktreePath,
+                  pullRequestReference: queuedMessage.creation.pullRequestReference,
+                  ...(queuedMessage.creation.startFromOrigin !== undefined
+                    ? { startFromOrigin: queuedMessage.creation.startFromOrigin }
+                    : {}),
+                  ...(queuedMessage.creation.repositories !== undefined
+                    ? { repositories: queuedMessage.creation.repositories }
+                    : {}),
+                },
+              }
+            : {}),
+        });
+      }
       const restoredDraft = getComposerDraftSnapshot(draftKey);
       rollback = { snapshot: originalDraft, merged: restoredDraft };
       yield* storage("flush-drafts", queuedMessage.messageId, () => flushComposerDrafts());
@@ -609,11 +608,15 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
   },
 );
 
+function recoveryThreadKey(message: QueuedThreadMessage): string {
+  return scopedThreadKey(message.environmentId, message.workerDraft?.threadId ?? message.threadId);
+}
+
 /** Derive keys from message ids so failed recovery retries reuse the same draft. */
 function recoveryDraftKey(queuedMessage: QueuedThreadMessage): string {
   return queuedMessage.creation
     ? restoredNewTaskDraftKey(queuedMessage.messageId)
-    : scopedThreadKey(queuedMessage.environmentId, queuedMessage.threadId);
+    : recoveryThreadKey(queuedMessage);
 }
 
 function stampRecoveryDraftProject(queuedMessage: QueuedThreadMessage, draftKey: string): void {
