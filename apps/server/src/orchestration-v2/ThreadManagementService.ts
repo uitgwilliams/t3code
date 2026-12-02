@@ -1169,7 +1169,13 @@ const make = Effect.gen(function* () {
         const records = yield* getProjectThreadRecords(input, ["runs", "messages"], {
           delegatedTaskMessagesOnly: true,
         });
-        return delegatedTaskResultRun(delegatedTaskRuns(records, taskId));
+        const result = delegatedTaskResultRun(delegatedTaskRuns(records, taskId));
+        // A wake can start another run between the pending check and this read.
+        if (result === undefined || !isTerminalRunStatus(result.status)) return undefined;
+        const resultPending = yield* orchestrator
+          .delegatedTaskResultPending(input.threadId, taskId, result.id)
+          .pipe(Effect.mapError(loadError));
+        return resultPending ? undefined : result;
       }
       const records = yield* getProjectThreadRecords(
         input,

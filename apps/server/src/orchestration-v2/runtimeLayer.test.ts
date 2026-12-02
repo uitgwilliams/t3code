@@ -8683,65 +8683,104 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect("unlinking a stopped PR watch leaves the idle delegated task interrupted", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const sink = yield* EventSink.EventSinkV2;
-      const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
-      const { spawnChild, completeChildRun } = yield* delegatedWatchFixture("stop-unlink");
-      const { parentThreadId, childThreadId, taskId } = yield* spawnChild("idle");
-      const target = { host: "github.com", repository: "pingdotgg/t3code", number: 84 };
-      yield* orchestrator.dispatch({
-        type: "thread.pull-request.watch",
-        commandId: CommandId.make("delegated-pr-watch-before-stop-unlink"),
-        threadId: childThreadId,
-        ...target,
-        watching: true,
-        until: "merged",
-        link: { url: "https://github.com/pingdotgg/t3code/pull/84", source: "agent" },
-      });
-      const run = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
-      yield* completeChildRun(childThreadId, run, "Waiting for PR #84 to merge.", "watching");
-      assert.isNull((yield* orchestrator.getThreadShell(childThreadId))?.activeRunId);
-      assert.equal(
-        (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
-        "running",
-      );
+  it.effect.each(["shell", "stack"] as const)(
+    "unlinking a stopped standalone PR watch leaves the task interrupted and updates the %s",
+    (read) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+        const { spawnChild, completeChildRun } = yield* delegatedWatchFixture(
+          `stop-unlink-${read}`,
+        );
+        const { parentThreadId, childThreadId, taskId } = yield* spawnChild("idle");
+        const target = { host: "github.com", repository: "pingdotgg/t3code", number: 84 };
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`delegated-pr-watch-before-stop-unlink-${read}`),
+          threadId: childThreadId,
+          ...target,
+          watching: true,
+          until: "merged",
+          link: { url: "https://github.com/pingdotgg/t3code/pull/84", source: "agent" },
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-link.sync",
+          commandId: CommandId.make(`delegated-pr-sync-before-stop-unlink-${read}`),
+          threadId: childThreadId,
+          ...target,
+          stack: null,
+          snapshot: {
+            state: "open",
+            title: "Watched pull request",
+            headBranch: "feature",
+            baseBranch: "main",
+            isDraft: false,
+            updatedAt: null,
+            syncedAt: DateTime.formatIso(yield* DateTime.now),
+          },
+        });
+        const run = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
+        yield* completeChildRun(childThreadId, run, "Waiting for PR #84 to merge.", "watching");
+        assert.isNull((yield* orchestrator.getThreadShell(childThreadId))?.activeRunId);
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
+          "running",
+        );
 
-      // Keep the parent reaction behind both child commands.
-      yield* threadDispatch.withLock(
-        parentThreadId,
-        Effect.gen(function* () {
-          yield* orchestrator.dispatch({
-            type: "thread.stop",
-            commandId: CommandId.make("delegated-pr-stop-before-unlink"),
-            threadId: childThreadId,
-            stopDelegatedTasks: false,
-          });
-          yield* orchestrator.dispatch({
-            type: "thread.pull-request.unlink",
-            commandId: CommandId.make("delegated-pr-unlink-after-stop"),
-            threadId: childThreadId,
-            ...target,
-          });
-        }),
-      );
-      const child = yield* orchestrator.getThreadShell(childThreadId);
-      assert.isEmpty(visibleThreadPullRequests(child?.pullRequests ?? []));
-      yield* sink.stream({ threadId: parentThreadId, eventType: "subagent.updated" }).pipe(
-        Stream.filter(
-          ({ event }) =>
-            event.type === "subagent.updated" &&
-            event.payload.id === taskId &&
-            event.payload.result !== null,
-        ),
-        Stream.runHead,
-      );
-      assert.equal(
-        (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
-        "interrupted",
-      );
-    }),
+        // Keep the parent reaction behind both child commands.
+        yield* threadDispatch.withLock(
+          parentThreadId,
+          Effect.gen(function* () {
+            yield* orchestrator.dispatch({
+              type: "thread.stop",
+              commandId: CommandId.make(`delegated-pr-stop-before-unlink-${read}`),
+              threadId: childThreadId,
+              stopDelegatedTasks: false,
+            });
+            yield* orchestrator.dispatch({
+              type: "thread.pull-request.unlink",
+              commandId: CommandId.make(`delegated-pr-unlink-after-stop-${read}`),
+              threadId: childThreadId,
+              ...target,
+            });
+          }),
+        );
+        yield* sink.stream({ threadId: parentThreadId, eventType: "subagent.updated" }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.payload.id === taskId &&
+              event.payload.result !== null,
+          ),
+          Stream.runHead,
+        );
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
+          "interrupted",
+        );
+        if (read === "shell") {
+          const child = yield* orchestrator.getThreadShell(childThreadId);
+          assert.isFalse(
+            child?.pullRequests?.some((link) => link.snapshot?.state === "open") ?? false,
+          );
+          return;
+        }
+        // Stack sync uses the stack source to link newly discovered siblings.
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.link",
+          commandId: CommandId.make(`delegated-pr-stack-rediscovery-after-unlink-${read}`),
+          threadId: childThreadId,
+          ...target,
+          url: "https://github.com/pingdotgg/t3code/pull/84",
+          source: "stack",
+        });
+        const child = yield* orchestrator.getThreadShell(childThreadId);
+        assert.deepEqual(
+          visibleThreadPullRequests(child?.pullRequests ?? []).map((link) => link.number),
+          [84],
+        );
+      }),
   );
 
   it.effect(
