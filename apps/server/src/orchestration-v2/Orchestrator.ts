@@ -1753,12 +1753,10 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
       isOrchestrationV2WorkActive(task.status),
   );
 
-function isOpenForProjectLead(thread: OrchestrationV2AppThread): boolean {
+function canRouteProjectLeadMessage(thread: OrchestrationV2AppThread): boolean {
   return (
     thread.archivedAt === null &&
     thread.deletedAt === null &&
-    thread.settledOverride !== "settled" &&
-    (thread.settledOverride === "active" || thread.settledAt === null) &&
     thread.handoff?.state !== "departing" &&
     thread.handoff?.state !== "departed"
   );
@@ -7602,7 +7600,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const worker = yield* findThread(command.threadId);
       if (
         worker === null ||
-        !isOpenForProjectLead(worker) ||
+        !canRouteProjectLeadMessage(worker) ||
         isProviderNativeSubagentThread(worker)
       )
         return;
@@ -7629,7 +7627,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         lead.projectId === worker.projectId &&
         lead.delegatedFrom == null &&
         isListedThreadLineage(lead.lineage) &&
-        isOpenForProjectLead(lead)
+        canRouteProjectLeadMessage(lead) &&
+        lead.settledOverride !== "settled" &&
+        (lead.settledOverride === "active" || lead.settledAt === null)
       )
         return lead;
     },
@@ -16798,7 +16798,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     cascadeIds: ReadonlyArray<ThreadId>,
     pullRequestWatchOwner: NodeId | undefined,
-    redirectedFrom?: MessageDispatch,
+    redirect?: { readonly source: MessageDispatch; readonly leadTitle: string },
   ): Effect.fn.Return<
     {
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -17321,28 +17321,75 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       default:
         return yield* dispatchUnsupported(command);
     }
-    if (redirectedFrom !== undefined) {
+    if (redirect !== undefined) {
+      const { source, leadTitle } = redirect;
       const now = yield* DateTime.now;
-      yield* emit(
-        events,
-        redirectedFrom,
-      )({
+      const ordinal = yield* projectionStore
+        .getNextTurnItemOrdinal(source.threadId)
+        .pipe(mapDispatchError(source));
+      const emitSourceEvent = emit(events, source);
+      const message = {
+        threadId: source.threadId,
+        runId: null,
+        nodeId: null,
+        text: source.text,
+        attachments: source.attachments,
+        ...(source.context === undefined ? {} : { context: source.context }),
+        createdBy: source.createdBy,
+        creationSource: source.creationSource,
+        updatedAt: now,
+      };
+      yield* emitSourceEvent({
         type: "message.updated",
-        threadId: redirectedFrom.threadId,
+        threadId: source.threadId,
         occurredAt: now,
         payload: {
-          id: redirectMessageId(redirectedFrom, "notice"),
-          threadId: redirectedFrom.threadId,
-          runId: null,
-          nodeId: null,
-          role: "system",
-          text: `Message ${redirectedFrom.messageId} was forwarded to project lead thread ${commandThreadId(command)}.`,
-          attachments: [],
+          ...message,
+          id: source.messageId,
+          role: "user",
           streaming: false,
-          createdBy: "system",
-          creationSource: "server",
           createdAt: now,
-          updatedAt: now,
+        },
+      });
+      const timelineItem = {
+        threadId: source.threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      } as const;
+      yield* emitSourceEvent({
+        type: "turn-item.updated",
+        threadId: source.threadId,
+        occurredAt: now,
+        payload: {
+          ...timelineItem,
+          ...message,
+          id: idAllocator.derive.userTurnItem({ messageId: source.messageId }),
+          ordinal,
+          type: "user_message",
+          messageId: source.messageId,
+          inputIntent: "turn_start",
+        },
+      });
+      yield* emitSourceEvent({
+        type: "turn-item.updated",
+        threadId: source.threadId,
+        occurredAt: now,
+        payload: {
+          ...timelineItem,
+          id: TurnItemId.make(redirectMessageId(source, "notice")),
+          ordinal: ordinal + 1,
+          type: "system_notice",
+          level: "info",
+          message: `Message sent to ${leadTitle}.`,
         },
       });
     }
@@ -17415,7 +17462,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly taskId: NodeId;
       readonly marker: OrchestrationV2Subagent | undefined;
     },
-    forwardedMessage?: MessageDispatch,
+    forward?: { readonly message: MessageDispatch; readonly leadTitle: string },
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     const cancelledTask = delegatedCancellation?.marker;
     yield* Effect.annotateCurrentSpan({
@@ -17446,9 +17493,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (humanTurn) {
       const noticeId = redirectMessageId(command, "notice");
       const messages = yield* projectionStore
-        .getMessagesById(command.threadId, [noticeId])
+        .getMessagesById(command.threadId, [command.messageId, noticeId])
         .pipe(mapDispatchError(command));
-      if (messages.get(noticeId)?.role === "system") {
+      // The first version recorded redirects as system messages keyed by the notice id.
+      if (
+        messages.get(command.messageId)?.role === "user" ||
+        messages.get(noticeId)?.role === "system"
+      ) {
         return {
           sequence: yield* eventSink
             .latestSequence({ threadId: command.threadId })
@@ -17459,7 +17510,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
 
-    const targetCommand = forwardedMessage ?? command;
+    const targetCommand = forward?.message ?? command;
     // Recheck under the lock; the user may have raised modes since sender preflight.
     const limit = yield* DispatchModeLimit;
     if (limit !== undefined || humanTurn) {
@@ -17508,7 +17559,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       targetCommand,
       cascadeIds,
       delegatedCancellation?.taskId,
-      forwardedMessage !== undefined && command.type === "message.dispatch" ? command : undefined,
+      forward !== undefined && command.type === "message.dispatch"
+        ? { source: command, leadTitle: forward.leadTitle }
+        : undefined,
     ).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
@@ -17785,12 +17838,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cause: "The project lead changed while the message was being sent. Try again.",
             });
           }
-          return yield* dispatchCommandWithReceipt(
-            command,
-            [],
-            undefined,
-            projectLeadMessage(command, currentLead, environmentId),
-          );
+          return yield* dispatchCommandWithReceipt(command, [], undefined, {
+            message: projectLeadMessage(command, currentLead, environmentId),
+            leadTitle: currentLead.title,
+          });
         }),
       ),
     );

@@ -46,6 +46,7 @@ const environmentId = EnvironmentId.make("environment");
 const projectId = ProjectId.make("project");
 const leadId = ThreadId.make("lead");
 const workerId = ThreadId.make("worker");
+const leadTitle = "Planning lead";
 const modelSelection = { instanceId, model: "gpt-5" };
 const now = "2026-12-02T18:00:00.000Z";
 
@@ -92,7 +93,7 @@ const setup = Effect.fn("ProjectLeadRedirectTest.setup")(function* (
       commandId: CommandId.make(`create:${threadId}`),
       threadId,
       projectId,
-      title: threadId,
+      title: threadId === leadId ? leadTitle : threadId,
       modelSelection,
       branch: null,
       worktreePath: null,
@@ -193,8 +194,92 @@ describe("project lead message routing", () => {
       const worker = yield* records(workerId);
       assert.isEmpty(worker.runs);
       assert.lengthOf(worker.messages, 1);
-      assert.equal(worker.messages[0]?.role, "system");
-      assert.include(worker.messages[0]?.text, "was forwarded");
+      assert.equal(worker.messages[0]?.role, "user");
+      assert.equal(worker.messages[0]?.id, original.messageId);
+      assert.deepEqual(worker.messages[0]?.attachments, attachments);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("redirects from a settled worker but lets a direct message reopen it", () =>
+    Effect.gen(function* () {
+      const { message, send, records, orchestrator } = yield* setup();
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("settle-worker"),
+        threadId: workerId,
+      });
+
+      yield* send(message("from-settled-worker"));
+      const settled = yield* records(workerId);
+      assert.equal(settled.thread.settledOverride, "settled");
+      assert.isEmpty(settled.runs);
+      const lead = yield* records(leadId);
+      assert.lengthOf(lead.runs, 1);
+      assert.include(lead.messages[0]?.text, "message ID: from-settled-worker");
+
+      yield* send(message("direct-to-settled-worker", { text: "!direct Keep working here." }));
+      const reopened = yield* records(workerId);
+      assert.notEqual(reopened.thread.settledOverride, "settled");
+      assert.deepEqual(
+        reopened.runs.map((run) => run.userMessageId),
+        ["direct-to-settled-worker"],
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each(["web", "mobile"] as const)(
+    "acknowledges the original %s message and shows the lead notice in replay and history",
+    (creationSource) =>
+      Effect.gen(function* () {
+        const { message, send, orchestrator } = yield* setup();
+        const original = message("acknowledged", { creationSource });
+        yield* send(original);
+        const replay = yield* send(original);
+        assert.isTrue(replay.replayed);
+        const replayedItems = replay.storedEvents.flatMap(({ event }) =>
+          event.threadId === workerId && event.type === "turn-item.updated" ? [event.payload] : [],
+        );
+        assert.deepEqual(
+          replayedItems.map((item) =>
+            item.type === "user_message" ? [item.type, item.messageId, item.status] : [item.type],
+          ),
+          [["user_message", original.messageId, "completed"], ["system_notice"]],
+        );
+        const { projection } = yield* orchestrator.getThreadSnapshotWindow(workerId, {
+          rowLimit: 10,
+          userTurnLimit: 5,
+          deferWork: true,
+        });
+        assert.deepEqual(
+          projection.visibleTurnItems.map(({ item }) => item),
+          replayedItems,
+        );
+        const page = yield* orchestrator.getTimelinePage(workerId, { limit: 10, view: "activity" });
+        assert.deepEqual(
+          page.items.map(({ item }) => item),
+          replayedItems,
+        );
+        const notice = page.items[1]?.item;
+        assert.equal(
+          notice?.type === "system_notice" ? notice.message : null,
+          `Message sent to ${leadTitle}.`,
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("deduplicates a worker send retried after lead activation", () =>
+    Effect.gen(function* () {
+      const { message, send, records, setLead } = yield* setup({ lead: false });
+      const original = message("sent-before-lead");
+      yield* send(original);
+      yield* setLead(leadId);
+      const replay = yield* send({ ...original, commandId: CommandId.make("retry-after-lead") });
+      assert.isTrue(replay.replayed);
+      assert.deepEqual(
+        (yield* records(workerId)).runs.map((run) => run.userMessageId),
+        [original.messageId],
+      );
+      assert.isEmpty((yield* records(leadId)).runs);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -228,27 +313,29 @@ describe("project lead message routing", () => {
       assert.lengthOf(worker.runs, 1);
       assert.isTrue(
         worker.messages.some(
-          (item) => item.role === "system" && item.text.includes("child-message"),
+          (item) => item.role === "user" && item.id === "child-message" && item.runId === null,
         ),
       );
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("passes the send through when the lead has been archived", () =>
-    Effect.gen(function* () {
-      const { message, send, records, orchestrator } = yield* setup();
-      yield* orchestrator.dispatch({
-        type: "thread.archive",
-        commandId: CommandId.make("archive-lead"),
-        threadId: leadId,
-      });
-      yield* send(message("original"));
-      assert.deepEqual(
-        (yield* records(workerId)).messages.map((item) => item.id),
-        ["original"],
-      );
-      assert.isEmpty((yield* records(leadId)).messages);
-    }).pipe(Effect.provide(layer)),
+  it.effect.each(["thread.archive", "thread.settle"] as const)(
+    "passes the send through after %s on the lead",
+    (type) =>
+      Effect.gen(function* () {
+        const { message, send, records, orchestrator } = yield* setup();
+        yield* orchestrator.dispatch({
+          type,
+          commandId: CommandId.make("close-lead"),
+          threadId: leadId,
+        });
+        yield* send(message("original"));
+        assert.deepEqual(
+          (yield* records(workerId)).messages.map((item) => item.id),
+          ["original"],
+        );
+        assert.isEmpty((yield* records(leadId)).messages);
+      }).pipe(Effect.provide(layer)),
   );
 
   it.effect("passes the direct prefix through and preserves the token boundary", () =>

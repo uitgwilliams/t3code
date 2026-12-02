@@ -1615,6 +1615,7 @@ export const layerWsRpc = (
         yield* LayoutCommandApprovalWrites.LayoutCommandApprovalWrites;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+      // CLI pairing credentials can be minted by scripts as well as by people.
       const humanMessageEnvironmentId =
         currentSession.provenance?.agentOriginated === false
           ? yield* serverEnvironment.getEnvironmentId
