@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { Fragment } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { plural, part, T, useGT } from "gt-react";
 import {
   ChevronDownIcon,
   CircleCheckIcon,
@@ -36,7 +36,7 @@ export function LeadMissingBadge() {
       render={
         <span className="truncate rounded bg-warning/10 px-1.5 text-2xs text-warning-foreground" />
       }
-      label={gt("The configured lead thread could not be found.")}
+      label={gt`The configured lead thread could not be found.`}
     >
       <T>Lead missing</T>
     </SharedTooltipTrigger>
@@ -81,7 +81,7 @@ export function SidebarLeadGroup(props: {
       ? {
           key: "working",
           count: counts.working,
-          label: gt("{count} working", { count: counts.working }),
+          label: gt`${{ count: counts.working }} working`,
           Icon: CircleDashedIcon,
           iconClassName: "text-info-foreground",
         }
@@ -90,7 +90,7 @@ export function SidebarLeadGroup(props: {
       ? {
           key: "waiting",
           count: counts.waiting,
-          label: gt("{count} waiting", { count: counts.waiting }),
+          label: gt`${{ count: counts.waiting }} waiting`,
           Icon: CircleDotDashedIcon,
           iconClassName: "text-muted-foreground",
         }
@@ -99,7 +99,7 @@ export function SidebarLeadGroup(props: {
       ? {
           key: "done",
           count: counts.done,
-          label: gt("{count} done", { count: counts.done }),
+          label: gt`${{ count: counts.done }} done`,
           Icon: CircleCheckIcon,
           iconClassName: "text-success-foreground",
         }
@@ -130,7 +130,7 @@ export function SidebarLeadGroup(props: {
     toggle: (
       <button
         type="button"
-        aria-label={gt("Toggle project lead group")}
+        aria-label={gt`Toggle project lead group`}
         aria-expanded={expanded}
         className="-my-1 -ms-1.5 -me-1.5 inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-sm text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         onPointerDown={(event) => event.stopPropagation()}
@@ -191,10 +191,8 @@ export function SidebarLeadGroup(props: {
               className={cn("size-3.5 shrink-0", !showMore && "rotate-180")}
             />
             {showMore
-              ? gt("{count, plural, one {Show {count} more} other {Show {count} more}}", {
-                  count: hiddenCount,
-                })
-              : gt("Show less")}
+              ? gt`${plural({ count: hiddenCount }, { one: part`Show ${{ count: hiddenCount }} more`, other: part`Show ${{ count: hiddenCount }} more` })}`
+              : gt`Show less`}
           </button>
         </li>
       ) : null}

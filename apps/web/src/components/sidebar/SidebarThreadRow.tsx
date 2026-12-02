@@ -76,7 +76,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { msg, T, useGT, useMessages, Var } from "gt-react";
+import { msg, T, useGT, useMessages, Var, plural, part, n } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";
 
@@ -198,7 +198,7 @@ export function compactSidebarTimeLabel(
 ) {
   const parts = formatRelativeTime(timestamp, nowMs, resolve);
   if (parts === null) return "";
-  return parts.suffix === null ? resolve(msg("now", { $context: "relative time" })) : parts.value;
+  return parts.suffix === null ? resolve(msg({ context: "relative time" })`now`) : parts.value;
 }
 
 function PendingSyncLabel() {
@@ -260,10 +260,13 @@ function WorkingDurationLabel(props: { environmentId: EnvironmentId; startedMs: 
 
 function terminalProcessLabel(count: number, resolve: MessageResolver): string {
   return resolve(
-    msg(
-      "{count, plural, one {{count} terminal process running} other {{count} terminal processes running}}",
+    msg`${plural(
       { count },
-    ),
+      {
+        one: part`${{ count }} terminal process running`,
+        other: part`${{ count }} terminal processes running`,
+      },
+    )}`,
   );
 }
 
@@ -277,12 +280,7 @@ function SidebarSubagentStack(props: { thread: SidebarThreadSummary }) {
   return (
     <span
       role="img"
-      aria-label={gt(
-        "{count, plural, one {{count} subagent working} other {{count} subagents working}}",
-        {
-          count: agents.length,
-        },
-      )}
+      aria-label={gt`${plural({ count: agents.length }, { one: part`${{ count: agents.length }} subagent working`, other: part`${{ count: agents.length }} subagents working` })}`}
       className="inline-flex shrink-0 items-center -space-x-1"
     >
       {agents.slice(0, SUBAGENT_STACK_LIMIT).map((agent) => (
@@ -499,10 +497,7 @@ function SidebarThreadTooltip({
           <div className="flex min-w-0 items-center gap-2">
             <BotIcon aria-hidden className="size-3 shrink-0 text-info" />
             <div className="min-w-0 truncate text-foreground/75">
-              {gt(
-                "{count, plural, one {{count} subagent working} other {{count} subagents working}}",
-                { count: thread.activeSubagents.length },
-              )}
+              {gt`${plural({ count: thread.activeSubagents.length }, { one: part`${{ count: thread.activeSubagents.length }} subagent working`, other: part`${{ count: thread.activeSubagents.length }} subagents working` })}`}
             </div>
           </div>
         ) : null}
@@ -516,8 +511,8 @@ function SidebarThreadTooltip({
             <CircleAlertIcon className="size-3 shrink-0 stroke-current" />
             <div className="min-w-0 truncate">
               {thread.runtime.lastErrorClass === "usage_limit"
-                ? gt("Usage limit reached")
-                : gt("Error occurred")}
+                ? gt`Usage limit reached`
+                : gt`Error occurred`}
             </div>
           </div>
         ) : null}
@@ -548,7 +543,7 @@ function SnoozeMenuButton(props: {
             render={
               <button
                 type="button"
-                aria-label={gt("Snooze thread")}
+                aria-label={gt`Snooze thread`}
                 onClick={(event) => event.stopPropagation()}
                 onDoubleClick={(event) => event.stopPropagation()}
                 className="inline-flex h-full cursor-pointer items-center gap-0.5 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
@@ -794,6 +789,7 @@ function ThreadRenameInput(props: {
   onTitleChange: (title: string) => void;
   onCommit: () => void;
   onCancel: () => void;
+  className?: string | undefined;
 }) {
   // Enter and Escape blur the input as it unmounts; that blur must not commit again.
   const settledRef = useRef(false);
@@ -816,7 +812,7 @@ function ThreadRenameInput(props: {
       autoFocus
       value={props.title}
       dir="auto"
-      aria-label={gt("Thread title")}
+      aria-label={gt`Thread title`}
       onChange={(event) => props.onTitleChange(event.target.value)}
       onFocus={(event) => event.currentTarget.select()}
       onKeyDown={handleKeyDown}
@@ -825,7 +821,10 @@ function ThreadRenameInput(props: {
       }}
       onClick={(event) => event.stopPropagation()}
       onDoubleClick={(event) => event.stopPropagation()}
-      className="-mx-1 min-w-0 flex-1 rounded-sm bg-card px-1 text-sm font-medium text-card-foreground outline-none ring-1 ring-inset ring-input focus:ring-foreground"
+      className={cn(
+        "min-w-0 flex-1 rounded-sm bg-card px-1 text-sm font-medium text-card-foreground outline-none ring-1 ring-inset ring-input focus:ring-foreground",
+        props.className,
+      )}
     />
   );
 }
@@ -966,52 +965,52 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     isActive: props.isActive,
     isSelected,
   });
-  const wokeLabel = gt("Woke", { $context: "thread status: woke from snooze" });
+  const wokeLabel = gt({ context: "thread status: woke from snooze" })`Woke`;
   const runStatus =
     status === "preparing" || status === "working"
       ? {
           label:
             status === "preparing"
-              ? gt("Setting up")
+              ? gt`Setting up`
               : thread.goal?.status === "active"
-                ? gt("Goal", { $context: "thread status: working on a goal" })
-                : gt("Working", { $context: "thread status" }),
+                ? gt({ context: "thread status: working on a goal" })`Goal`
+                : gt({ context: "thread status" })`Working`,
           icon: "working" as const,
           className: "text-info-foreground",
         }
       : status === "waiting"
         ? {
-            label: gt("Waiting", { $context: "thread status" }),
+            label: gt({ context: "thread status" })`Waiting`,
             icon: "waiting" as const,
             className: "text-muted-foreground",
           }
         : status === "approval"
           ? {
-              label: gt("Approval", { $context: "thread status: needs approval" }),
+              label: gt({ context: "thread status: needs approval" })`Approval`,
               icon: "approval" as const,
               className: "text-warning-foreground",
             }
           : status === "input"
             ? {
-                label: gt("Input", { $context: "thread status: needs user input" }),
+                label: gt({ context: "thread status: needs user input" })`Input`,
                 icon: "input" as const,
                 className: "text-indigo-600 dark:text-indigo-300",
               }
             : status === "request"
               ? {
-                  label: gt("Request", { $context: "thread status: guest request" }),
+                  label: gt({ context: "thread status: guest request" })`Request`,
                   icon: "request" as const,
                   className: "text-guest-foreground",
                 }
               : status === "limited"
                 ? {
-                    label: gt("Limited", { $context: "thread status: usage limited" }),
+                    label: gt({ context: "thread status: usage limited" })`Limited`,
                     icon: "failed" as const,
                     className: "text-warning-foreground",
                   }
                 : status === "failed"
                   ? {
-                      label: gt("Failed", { $context: "thread status" }),
+                      label: gt({ context: "thread status" })`Failed`,
                       icon: "failed" as const,
                       className: "text-error-foreground",
                     }
@@ -1023,7 +1022,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       }
                     : isUnread
                       ? {
-                          label: gt("Done", { $context: "thread status" }),
+                          label: gt({ context: "thread status" })`Done`,
                           icon: "done" as const,
                           className: "text-success-foreground",
                         }
@@ -1033,10 +1032,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       ? {
           label:
             status === "connecting"
-              ? gt("Connecting")
+              ? gt`Connecting`
               : status === "reconnecting"
-                ? gt("Reconnecting")
-                : gt("Offline"),
+                ? gt`Reconnecting`
+                : gt`Offline`,
           icon: "connection" as const,
           className: "text-muted-foreground",
         }
@@ -1285,7 +1284,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
-    statusLabel: pendingSync ? gt("Pending") : (topStatus?.label ?? null),
+    statusLabel: pendingSync ? gt`Pending` : (topStatus?.label ?? null),
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
   });
@@ -1321,6 +1320,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       onTitleChange={onRenameTitleChange}
       onCommit={() => onCommitRename(threadRef, renamingTitle)}
       onCancel={onCancelRename}
+      // Card lines clip their overflow, so only padded slim and folder rows can let the frame bleed.
+      className={variant === "card" ? undefined : "-mx-1"}
     />
   ) : (
     <span
@@ -1410,15 +1411,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const issueLabel =
     issueCount === 1 && firstIssue
       ? issueStatus
-        ? gt("Issue {key}: {title}, {state}", {
-            key: firstIssue.displayKey,
-            title: firstIssue.title,
-            state: issueStatus.label,
-          })
-        : gt("Issue {key}: {title}", { key: firstIssue.displayKey, title: firstIssue.title })
-      : gt("{count, plural, one {{count} linked issue} other {{count} linked issues}}", {
-          count: issueCount,
-        });
+        ? gt`Issue ${{ key: firstIssue.displayKey }}: ${{ title: firstIssue.title }}, ${{ state: issueStatus.label }}`
+        : gt`Issue ${{ key: firstIssue.displayKey }}: ${{ title: firstIssue.title }}`
+      : gt`${plural(
+          { count: issueCount },
+          {
+            one: part`${{ count: issueCount }} linked issue`,
+            other: part`${{ count: issueCount }} linked issues`,
+          },
+        )}`;
   const issueBadge = firstIssue ? (
     <ThreadLinkBadge
       control={
@@ -1463,7 +1464,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       render={
         <span
           role="img"
-          aria-label={gt("Unsent draft")}
+          aria-label={gt`Unsent draft`}
           data-testid={`sidebar-draft-indicator-${thread.id}`}
           className="inline-flex shrink-0 items-center"
         />
@@ -1484,7 +1485,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         render={
           <button
             type="button"
-            aria-label={gt("Unpin thread")}
+            aria-label={gt`Unpin thread`}
             onClick={handleUnpinClick}
             className="sr-only inline-flex cursor-pointer items-center rounded-sm text-muted-foreground/65 outline-none transition-colors hover:text-foreground focus-visible:not-sr-only focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring group-any-hover/sidebar-row:not-sr-only group-focus-visible/sidebar-row:not-sr-only"
           />
@@ -1502,7 +1503,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         render={
           <button
             type="button"
-            aria-label={gt("Unpin thread")}
+            aria-label={gt`Unpin thread`}
             onClick={handleUnpinClick}
             className="group/unpin inline-flex cursor-pointer items-center rounded-sm text-muted-foreground/65 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           />
@@ -1524,7 +1525,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       </SharedTooltipTrigger>
     ) : (
       <PinIcon
-        aria-label={gt("Pinned")}
+        aria-label={gt`Pinned`}
         role="img"
         className="size-3 shrink-0 text-muted-foreground/65"
       />
@@ -1596,10 +1597,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const runningSubagents = thread.pendingBackgroundTasks.filter(
     (task) => task.kind === "subagent",
   ).length;
-  const subagentsLabel = gt(
-    "{count, plural, one {# subagent running} other {# subagents running}}",
+  const subagentsLabel = gt`${plural(
     { count: runningSubagents },
-  );
+    {
+      one: part`${n} subagent running`,
+      other: part`${n} subagents running`,
+    },
+  )}`;
   const subagentsBadge =
     thread.activeSubagents.length > 0 ? (
       <SidebarSubagentStack thread={thread} />
@@ -1629,7 +1633,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         render={
           <button
             type="button"
-            aria-label={props.leadRelated ? wokeLabel : gt("Dismiss Woke notification")}
+            aria-label={props.leadRelated ? wokeLabel : gt`Dismiss Woke notification`}
             onClick={handleAcknowledgeWokeClick}
             className={cn(
               "inline-flex cursor-pointer items-center gap-1 rounded-sm font-medium outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -1838,7 +1842,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       return {
         icon: "waiting" as const,
         className: "text-muted-foreground",
-        label: gt("Pending"),
+        label: gt`Pending`,
       };
     }
     if (status === "connecting" || status === "reconnecting" || status === "offline") {
@@ -1848,52 +1852,52 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         label:
           topStatus?.label ??
           (status === "connecting"
-            ? gt("Connecting")
+            ? gt`Connecting`
             : status === "reconnecting"
-              ? gt("Reconnecting")
-              : gt("Offline")),
+              ? gt`Reconnecting`
+              : gt`Offline`),
       };
     }
     if (status === "approval") {
       return {
         icon: "approval" as const,
         className: "text-warning-foreground",
-        label: gt("Approval", { $context: "thread status: needs approval" }),
+        label: gt({ context: "thread status: needs approval" })`Approval`,
       };
     }
     if (status === "input") {
       return {
         icon: "input" as const,
         className: "text-warning-foreground",
-        label: gt("Needs input"),
+        label: gt`Needs input`,
       };
     }
     if (status === "request") {
       return {
         icon: "request" as const,
         className: "text-guest-foreground",
-        label: topStatus?.label ?? gt("Request", { $context: "thread status: guest request" }),
+        label: topStatus?.label ?? gt({ context: "thread status: guest request" })`Request`,
       };
     }
     if (status === "preparing" || status === "working") {
       return {
         icon: "working" as const,
         className: "text-info-foreground",
-        label: topStatus?.label ?? gt("Working", { $context: "thread status" }),
+        label: topStatus?.label ?? gt({ context: "thread status" })`Working`,
       };
     }
     if (status === "waiting") {
       return {
         icon: "waiting" as const,
         className: "text-muted-foreground",
-        label: topStatus?.label ?? gt("Waiting", { $context: "thread status" }),
+        label: topStatus?.label ?? gt({ context: "thread status" })`Waiting`,
       };
     }
     if (status === "limited") {
       return {
         icon: "failed" as const,
         className: "text-warning-foreground",
-        label: topStatus?.label ?? gt("Limited", { $context: "thread status: usage limited" }),
+        label: topStatus?.label ?? gt({ context: "thread status: usage limited" })`Limited`,
       };
     }
     if (
@@ -1903,7 +1907,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       return {
         icon: "failed" as const,
         className: "text-error-foreground",
-        label: gt("Failed", { $context: "thread status" }),
+        label: gt({ context: "thread status" })`Failed`,
       };
     }
     if (isWokeStatus) {
@@ -1916,7 +1920,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     return {
       icon: "done" as const,
       className: "text-success-foreground",
-      label: gt("Done", { $context: "thread status" }),
+      label: gt({ context: "thread status" })`Done`,
     };
   })();
 
@@ -2062,7 +2066,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {variantAction === "unsnooze" ? (
                 <button
                   type="button"
-                  aria-label={gt("Wake thread now")}
+                  aria-label={gt`Wake thread now`}
                   onClick={handleUnsnoozeClick}
                   onPointerDown={handleActionPointerDown}
                   className="-mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
@@ -2075,7 +2079,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   render={
                     <button
                       type="button"
-                      aria-label={gt("Un-settle thread")}
+                      aria-label={gt`Un-settle thread`}
                       onClick={handleUnsettleClick}
                       onPointerDown={handleActionPointerDown}
                       className="-mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
@@ -2096,7 +2100,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       render={
                         <button
                           type="button"
-                          aria-label={gt("Discard draft")}
+                          aria-label={gt`Discard draft`}
                           onClick={handleDiscardDraftClick}
                           className="inline-flex cursor-pointer items-center rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
                         />
@@ -2125,7 +2129,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       render={
                         <button
                           type="button"
-                          aria-label={gt("Settle thread")}
+                          aria-label={gt`Settle thread`}
                           onClick={handleSettleClick}
                           onPointerDown={handleActionPointerDown}
                           className="-mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
@@ -2148,7 +2152,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   render={
                     <button
                       type="button"
-                      aria-label={gt("Settle thread")}
+                      aria-label={gt`Settle thread`}
                       onClick={handleSettleClick}
                       onPointerDown={handleActionPointerDown}
                       className="-mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
@@ -2548,9 +2552,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       render={
                         <button
                           type="button"
-                          aria-label={
-                            props.leadRelated ? wokeLabel : gt("Dismiss Woke notification")
-                          }
+                          aria-label={props.leadRelated ? wokeLabel : gt`Dismiss Woke notification`}
                           onClick={handleAcknowledgeWokeClick}
                           className="inline-flex cursor-pointer items-center gap-1 rounded-sm text-xs font-medium text-warning-foreground outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                         >
@@ -2591,7 +2593,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   !props.snoozeSupported ? null : (
                     <button
                       type="button"
-                      aria-label={gt("Wake thread now")}
+                      aria-label={gt`Wake thread now`}
                       onClick={handleUnsnoozeClick}
                       onPointerDown={handleActionPointerDown}
                       className={cn(
@@ -2610,7 +2612,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     render={
                       <button
                         type="button"
-                        aria-label={gt("Un-settle thread")}
+                        aria-label={gt`Un-settle thread`}
                         onClick={handleUnsettleClick}
                         onPointerDown={handleActionPointerDown}
                         className={cn(
@@ -2651,7 +2653,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         render={
                           <button
                             type="button"
-                            aria-label={gt("Settle thread")}
+                            aria-label={gt`Settle thread`}
                             onClick={handleSettleClick}
                             onPointerDown={handleActionPointerDown}
                             className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-2 text-xs text-muted-foreground hover:text-foreground"
@@ -2799,7 +2801,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         render={
                           <button
                             type="button"
-                            aria-label={gt("Discard draft")}
+                            aria-label={gt`Discard draft`}
                             onClick={handleDiscardDraftClick}
                             className="inline-flex cursor-pointer items-center rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
                           />
@@ -2828,7 +2830,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         render={
                           <button
                             type="button"
-                            aria-label={gt("Settle thread")}
+                            aria-label={gt`Settle thread`}
                             onClick={handleSettleClick}
                             onPointerDown={handleActionPointerDown}
                             className="-mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"

@@ -1,4 +1,4 @@
-import { msg } from "gt-react";
+import { msg, type Msg } from "gt-react";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -178,7 +178,7 @@ function uploadBytes(input: {
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve();
       } else {
-        reject(new Error(m(msg("Upload rejected ({status})", { status: xhr.status }))));
+        reject(new Error(m(msg`Upload rejected (${{ status: xhr.status }})`)));
       }
     });
     xhr.addEventListener("error", () => reject(new Error(m(msg("Upload failed")))));
@@ -203,7 +203,7 @@ const uploadFailureReason = (reasonMessage: string) => ({
 });
 
 /** Records the failure the composer shows, then fails the upload with it. */
-const failUpload = (job: UploadJob, reasonMessage: string, attachmentId?: string) =>
+const failUpload = (job: UploadJob, reasonMessage: string | Msg, attachmentId?: string) =>
   Effect.sync(() =>
     setUploadState(job.image.id, {
       status: "failed",
@@ -339,9 +339,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
           ? msg("Not connected")
           : msg("This connection cannot upload attachments.")
         : result.error instanceof Error
-          ? msg("{reason}", {
-              reason: errorDisplayMessage(result.error, m) ?? result.error.message,
-            })
+          ? msg`${{ reason: errorDisplayMessage(result.error, m) ?? result.error.message }}`
           : msg("Upload failed"),
     result.attachmentId ?? undefined,
   );
