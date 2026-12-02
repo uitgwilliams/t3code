@@ -1787,6 +1787,9 @@
   "bdf11d0dcd29fc4c": "No se pudo guardar el mensaje en cola",
   "b02695b75d8b050d": "Tu edición sigue en el cuadro de mensaje.",
   "6ad508d2af838010": "Puede que ya haya empezado. Tu edición sigue en el cuadro de mensaje.",
+  "fd0a764b21fa1e88": "El hilo principal no está disponible. Envía directamente con !direct o desbloquea el hilo.",
+  "2d3ad1215c5d8a52": "Esta conexión no puede cambiar hilos.",
+  "078f6634ca385458": "El entorno principal no está conectado. Envía directamente con !direct o desbloquea el hilo.",
   "2498db230c4b87b6": "Demasiado contexto",
   "74e7e5c0536cda02": "Chat lateral no iniciado",
   "a0269861cbd8c727": "Haz una pregunta aparte",
@@ -1794,6 +1797,8 @@
   "d6783ef5e11f3e89": "No se pudo iniciar un chat lateral.",
   "ed68b68e83ee61bf": "Primero inicia un hilo de {provider}",
   "c9852e2500018a3c": "Envía un mensaje antes de enviar comentarios.",
+  "f1f922c6ca3a5504": "No se pudieron subir los archivos adjuntos.",
+  "dbba8f04cf03156e": "No se pudo enviar el mensaje.",
   "7a4248cbd73fad20": "No se pudo guardar el mensaje en cola.",
   "94d640e2a0d2e849": "Los chats laterales no pueden iniciar chats laterales.",
   "3208297e5c0ed324": "Los hilos de subagentes no pueden iniciar chats laterales.",
@@ -2470,7 +2475,6 @@
   "8284fdcae84900d1": "No se pudo resolver el hilo",
   "e7b1e875d85c6799": "No se pudo quitar el hilo de resueltos",
   "2c925c31823cd4f8": "No se pudo eliminar el hilo",
-  "2d3ad1215c5d8a52": "Esta conexión no puede cambiar hilos.",
   "8523f86d3c21edf3": "El servidor de este entorno aún no permite resolver hilos. Actualiza el servidor para usar Resolver.",
   "0828126ed7f9d3f5": "Este hilo está trabajando. Interrúmpelo primero y vuelve a intentarlo.",
   "3e36eba09bae8803": "¿Eliminar el hilo?",
@@ -4783,6 +4787,9 @@
   "188db618b91bf237": "No se pudo mostrar la conversación",
   "86ba20bb0ac0e5d0": "Envía comentarios para rechazar esta solicitud",
   "880aa376639f0b04": "Envía un mensaje para rechazar y redirigir al agente",
+  "33199082b156a831": "Escribir a {title}…",
+  "f491020332dae223": "El hilo principal no está disponible",
+  "3a894161d6278a8c": "Escribir directamente a este hilo…",
   "ef76f7e28f1a71f7": "Iniciando la tarea…",
   "f496ce44f0581269": "Copiar enlace del prompt",
   "5b7dfaf95a5da994": "{title} {before} → {after} tokens",
@@ -4918,6 +4925,34 @@
   "dd83da696367a07f": "Reintentar audio",
   "5cb179f8751a59f6": "Reproducir audio",
   "df880341ff5855a4": "No disponible · toca reproducir para reintentar",
+  "2fa5b9e1695371be": "Enviar aquí",
+  "5d664b4aacd5874f": "Escribir al hilo principal",
+  "f7e511c5a0bb4c86": "Volver al hilo principal",
+  "7f328d55cde75733": [
+    "Ejecutado por",
+    " ",
+    {
+      "t": "AppText",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ],
+  "0a36eac3cd74761d": [
+    "Ejecutado por ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Ejecutado por el hilo principal del proyecto",
+  "2bf45a203a7e6313": "Los mensajes de aquí van al hilo principal.",
+  "49f85cf0cefd4a04": "El hilo principal no está disponible.",
+  "20882ff5d957bd7d": "Directo a este hilo: los mensajes escritos y dictados van aquí con !direct.",
   "c789ca71fee32889": "Imagen de Markdown",
   "b544b6d03b40aa09": "Imagen no disponible. {detail}",
   "280c97ea2a4db41e": "Cargando la imagen…",

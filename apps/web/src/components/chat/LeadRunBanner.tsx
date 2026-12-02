@@ -10,9 +10,9 @@ import { ComposerBanner } from "./ComposerBanner";
 import { CollapsedComposerStopAction } from "./ComposerPrimaryActions";
 
 export function LeadRunBanner(props: {
-  lead: ScopedThreadRef;
-  title: string;
-  onMessageLead: () => void;
+  lead: ScopedThreadRef | null;
+  title: string | null;
+  onMessageLead?: (() => void) | undefined;
   onUnlock: () => void;
   onInterrupt: () => void;
   canInterrupt: boolean;
@@ -27,19 +27,31 @@ export function LeadRunBanner(props: {
         </ComposerBanner.Icon>
         <ComposerBanner.Content className="flex-col items-start gap-0">
           <span className="font-medium">
-            <T>
-              Run by{" "}
-              <Link
-                to="/$environmentId/$threadId"
-                params={buildThreadRouteParams(props.lead)}
-                className="font-medium underline"
-              >
-                <Var>{props.title}</Var>
-              </Link>
-            </T>
+            {props.lead !== null && props.title !== null ? (
+              <T>
+                Run by{" "}
+                <Link
+                  to="/$environmentId/$threadId"
+                  params={buildThreadRouteParams(props.lead)}
+                  className="font-medium underline"
+                >
+                  <Var>{props.title}</Var>
+                </Link>
+              </T>
+            ) : props.title !== null ? (
+              <T>
+                Run by <Var>{props.title}</Var>
+              </T>
+            ) : (
+              <T>Run by project lead</T>
+            )}
           </span>
           <span className="text-muted-foreground">
-            <T>Messages here go to the lead.</T>
+            {props.lead !== null ? (
+              <T>Messages here go to the lead.</T>
+            ) : (
+              <T>Lead thread is unavailable.</T>
+            )}
           </span>
         </ComposerBanner.Content>
         <ComposerBanner.Actions>
@@ -57,9 +69,11 @@ export function LeadRunBanner(props: {
           >
             {null}
           </CollapsedComposerStopAction>
-          <Button size="sm" onClick={props.onMessageLead}>
-            <T>Message lead</T>
-          </Button>
+          {props.onMessageLead ? (
+            <Button size="sm" onClick={props.onMessageLead}>
+              <T>Message lead</T>
+            </Button>
+          ) : null}
         </ComposerBanner.Actions>
       </ComposerBanner.Row>
     </ComposerBanner.Root>
@@ -74,10 +88,7 @@ export function LeadDirectNotice({ onLock }: { onLock: () => void }) {
           <TriangleAlertIcon />
         </ComposerBanner.Icon>
         <ComposerBanner.Content className="text-warning-foreground">
-          <T>
-            Direct to this thread: messages you send here go with !direct. Dictated messages still
-            go to the lead.
-          </T>
+          <T>Direct to this thread: typed and dictated messages go here with !direct.</T>
         </ComposerBanner.Content>
         <ComposerBanner.Actions>
           <Button size="xs" variant="ghost" onClick={onLock}>

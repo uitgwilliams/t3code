@@ -43,6 +43,7 @@ export type ThreadToastData = {
   tooltipStyle?: boolean;
   onClose?: (() => void) | undefined;
   dismissAfterVisibleMs?: number;
+  dismissible?: boolean;
   hideCopyButton?: boolean;
   additionalActions?: ReadonlyArray<{
     id: string;
@@ -559,24 +560,39 @@ function ThreadToastVisibleAutoDismiss({
   return null;
 }
 
-function ToastProvider({ children, position = "top-right", ...props }: ToastProviderProps) {
+function ToastProvider({
+  children,
+  position = "top-right",
+  limit = 3,
+  ...props
+}: ToastProviderProps) {
   return (
-    <Toast.Provider toastManager={toastManager} {...props}>
+    <Toast.Provider toastManager={toastManager} limit={limit} {...props}>
       {children}
-      <Toasts position={position} />
+      <Toasts position={position} limit={limit} />
     </Toast.Provider>
   );
 }
 
-function Toasts({ position }: { position: ToastPosition }) {
+function isPersistentThreadAction(toast: Toast.Root.ToastObject<ThreadToastData>) {
+  return (
+    toast.timeout === 0 && toast.data?.threadRef != null && hasVisibleToastAction(toast.actionProps)
+  );
+}
+
+function Toasts({ position, limit }: { position: ToastPosition; limit: number }) {
   const { toasts } = Toast.useToastManager<ThreadToastData>();
   const activeThreadRef = useActiveThreadRefFromRoute();
   const gt = useGT();
-  const isTop = position.startsWith("top");
+  const verticalDirection = position.startsWith("top") ? "up" : "down";
+  const swipeDirections: Toast.Root.Props["swipeDirection"] = position.includes("center")
+    ? [verticalDirection]
+    : [position.includes("left") ? "left" : "right", verticalDirection];
   const visibleToasts = toasts.filter((toast) =>
     shouldRenderThreadScopedToast(toast.data, activeThreadRef),
   );
   const visibleToastLayout = buildVisibleToastLayout(visibleToasts);
+  const hasRecoveryStack = visibleToasts.length > 1 && visibleToasts.some(isPersistentThreadAction);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes the module-level remaining-time map of toasts the manager has dropped
   useEffect(() => {
@@ -599,6 +615,10 @@ function Toasts({ position }: { position: ToastPosition }) {
           "data-[position*=left]:left-(--toast-inset)",
           "data-[position*=right]:right-(--toast-inset)",
           "data-[position*=center]:-translate-x-1/2 data-[position*=center]:left-1/2",
+          hasRecoveryStack && [
+            "data-expanded:box-content data-expanded:max-h-[calc(100dvh-2*var(--toast-inset)-var(--toast-header-offset))] data-expanded:flex-col data-expanded:gap-3 data-expanded:overflow-y-auto data-expanded:overscroll-contain data-expanded:p-2",
+            "data-expanded:-my-2 data-expanded:data-[position*=left]:-ml-2 data-expanded:data-[position*=right]:-mr-2 data-expanded:data-[position*=bottom]:flex-col-reverse",
+          ],
         )}
         data-position={position}
         data-slot="toast-viewport"
@@ -613,6 +633,9 @@ function Toasts({ position }: { position: ToastPosition }) {
             visibleIndex,
             visibleToastLayout.items.length,
           );
+          const dismissible = toast.data?.dismissible ?? true;
+          const recovery = isPersistentThreadAction(toast);
+          const limited = !recovery && visibleIndex >= limit;
           const bodyDescriptor = deriveToastBodyDescriptor(toast);
           const { stackedActionLayout, inlineContentEndPad } = bodyDescriptor;
 
@@ -641,7 +664,10 @@ function Toasts({ position }: { position: ToastPosition }) {
                 "data-[position*=top]:transform-[translateX(var(--toast-swipe-movement-x))_translateY(calc(var(--toast-swipe-movement-y)+(var(--toast-index)*var(--toast-peek))+(var(--toast-shrink)*var(--toast-calc-height))))_scale(var(--toast-scale))]",
                 "data-[position*=bottom]:transform-[translateX(var(--toast-swipe-movement-x))_translateY(calc(var(--toast-swipe-movement-y)-(var(--toast-index)*var(--toast-peek))-(var(--toast-shrink)*var(--toast-calc-height))))_scale(var(--toast-scale))]",
                 "data-limited:opacity-0",
-                "data-position:data-expanded:transform-[translateX(var(--toast-swipe-movement-x))_translateY(var(--toast-calc-offset-y))]",
+                hasRecoveryStack
+                  ? "data-expanded:relative data-expanded:shrink-0 data-position:data-expanded:transform-none data-expanded:transition-opacity data-expanded:after:hidden data-expanded:data-limited:hidden"
+                  : "data-position:data-expanded:transform-[translateX(var(--toast-swipe-movement-x))_translateY(var(--toast-calc-offset-y))]",
+                recovery && visibleIndex >= limit && "not-data-expanded:invisible",
                 "data-[position*=top]:data-starting-style:transform-[translateY(calc(-100%-var(--toast-inset)))]",
                 "data-[position*=bottom]:data-starting-style:transform-[translateY(calc(100%+var(--toast-inset)))]",
                 "data-[position*=top]:data-[position*=right]:data-starting-style:transform-[translateX(calc(100%+var(--toast-inset)))_translateY(var(--toast-calc-offset-y))]",
@@ -665,32 +691,32 @@ function Toasts({ position }: { position: ToastPosition }) {
                   "--toast-offset-y": `${offsetY}px`,
                 } as CSSProperties
               }
-              swipeDirection={
-                position.includes("center")
-                  ? [isTop ? "up" : "down"]
-                  : position.includes("left")
-                    ? ["left", isTop ? "up" : "down"]
-                    : ["right", isTop ? "up" : "down"]
-              }
-              toast={toast}
+              onKeyDown={(event) => {
+                if (!dismissible && event.key === "Escape") event.preventBaseUIHandler();
+              }}
+              swipeDirection={dismissible && !(recovery && hasRecoveryStack) ? swipeDirections : []}
+              // Base UI counts other threads toward its limit and makes limited toasts inert.
+              toast={limited === toast.limited ? toast : { ...toast, limited }}
             >
               <ThreadToastVisibleAutoDismiss
                 dismissAfterVisibleMs={toast.data?.dismissAfterVisibleMs}
                 toastId={toast.id}
               />
-              <div className={toastCornerDismissClass}>
-                <button
-                  aria-label={gt("Dismiss notification")}
-                  className={toastCornerOrbClass}
-                  data-slot="toast-close"
-                  onClick={() =>
-                    handleToastDismissClick(toastManager, toast.id, toast.data?.onClose)
-                  }
-                  type="button"
-                >
-                  <XIcon className="size-3" strokeWidth={2.25} />
-                </button>
-              </div>
+              {dismissible && (
+                <div className={toastCornerDismissClass}>
+                  <button
+                    aria-label={gt("Dismiss notification")}
+                    className={toastCornerOrbClass}
+                    data-slot="toast-close"
+                    onClick={() =>
+                      handleToastDismissClick(toastManager, toast.id, toast.data?.onClose)
+                    }
+                    type="button"
+                  >
+                    <XIcon className="size-3" strokeWidth={2.25} />
+                  </button>
+                </div>
+              )}
               <Toast.Content
                 className={cn(
                   // overflow-x:clip preserves visible vertical overflow; hidden would force overflow-y:auto

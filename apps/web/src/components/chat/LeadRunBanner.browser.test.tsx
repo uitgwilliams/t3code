@@ -3,7 +3,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../../test/render";
-import { LeadRunBanner } from "./LeadRunBanner";
+import { LeadDirectNotice, LeadRunBanner } from "./LeadRunBanner";
 
 it("shows the project lead marker beside the link to the lead", async () => {
   await using screen = await render(
@@ -21,4 +21,42 @@ it("shows the project lead marker beside the link to the lead", async () => {
 
   await expect.element(screen.getByRole("link", { name: "Router PM" })).toBeVisible();
   expect(screen.container.querySelector("svg.lucide-network")).toBeInTheDocument();
+});
+
+it("shows an unavailable state without a lead link or message lead button", async () => {
+  const onUnlock = vi.fn();
+  await using screen = await render(
+    <LeadRunBanner
+      lead={null}
+      title="Deleted PM"
+      onUnlock={onUnlock}
+      onInterrupt={vi.fn()}
+      canInterrupt={false}
+      canOperateThread
+      runId={null}
+    />,
+  );
+
+  await expect.element(screen.getByText("Run by Deleted PM")).toBeVisible();
+  await expect.element(screen.getByText("Lead thread is unavailable.")).toBeVisible();
+  expect(screen.container.querySelector("a")).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("button", { name: "Message lead" }))
+    .not.toBeInTheDocument();
+
+  await screen.getByRole("button", { name: "Send here anyway" }).click();
+  expect(onUnlock).toHaveBeenCalledOnce();
+});
+
+it("explains that both typed and dictated messages go directly when unlocked", async () => {
+  const onLock = vi.fn();
+  await using screen = await render(<LeadDirectNotice onLock={onLock} />);
+
+  await expect
+    .element(
+      screen.getByText("Direct to this thread: typed and dictated messages go here with !direct."),
+    )
+    .toBeVisible();
+  await screen.getByRole("button", { name: "Back to lead" }).click();
+  expect(onLock).toHaveBeenCalledOnce();
 });

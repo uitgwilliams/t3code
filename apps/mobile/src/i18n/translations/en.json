@@ -1787,6 +1787,9 @@
   "bdf11d0dcd29fc4c": "Could not save the queued message",
   "b02695b75d8b050d": "Your edit is still in the composer.",
   "6ad508d2af838010": "It may have already started. Your edit is still in the composer.",
+  "fd0a764b21fa1e88": "Lead thread is unavailable. Send directly with !direct or unlock the thread.",
+  "2d3ad1215c5d8a52": "This connection cannot change threads.",
+  "078f6634ca385458": "Lead environment is not connected. Send directly with !direct or unlock the thread.",
   "2498db230c4b87b6": "Too much context",
   "74e7e5c0536cda02": "Side chat not started",
   "a0269861cbd8c727": "Ask a side question",
@@ -1794,6 +1797,8 @@
   "d6783ef5e11f3e89": "Could not start a side chat.",
   "ed68b68e83ee61bf": "Start a {provider} thread first",
   "c9852e2500018a3c": "Send a message before you submit feedback.",
+  "f1f922c6ca3a5504": "Failed to upload attachments.",
+  "dbba8f04cf03156e": "Failed to send message.",
   "7a4248cbd73fad20": "Failed to save the queued message.",
   "94d640e2a0d2e849": "Side chats cannot start side chats.",
   "3208297e5c0ed324": "Subagent threads cannot start side chats.",
@@ -2470,7 +2475,6 @@
   "8284fdcae84900d1": "Could not settle thread",
   "e7b1e875d85c6799": "Could not un-settle thread",
   "2c925c31823cd4f8": "Could not delete thread",
-  "2d3ad1215c5d8a52": "This connection cannot change threads.",
   "8523f86d3c21edf3": "This environment's server does not support settling yet. Update the server to use Settle.",
   "0828126ed7f9d3f5": "This thread is working. Interrupt it first, then try again.",
   "3e36eba09bae8803": "Delete thread?",
@@ -4792,6 +4796,9 @@
   "188db618b91bf237": "The conversation couldn't be displayed",
   "86ba20bb0ac0e5d0": "Send feedback to decline this request",
   "880aa376639f0b04": "Send a message to decline and redirect the agent",
+  "33199082b156a831": "Message {title}…",
+  "f491020332dae223": "Lead thread is unavailable",
+  "3a894161d6278a8c": "Message this thread directly…",
   "ef76f7e28f1a71f7": "Starting the task…",
   "f496ce44f0581269": "Copy prompt link",
   "5b7dfaf95a5da994": "{title} {before} → {after} tokens",
@@ -4927,6 +4934,34 @@
   "dd83da696367a07f": "Retry audio",
   "5cb179f8751a59f6": "Play audio",
   "df880341ff5855a4": "Unavailable · tap play to retry",
+  "2fa5b9e1695371be": "Send here",
+  "5d664b4aacd5874f": "Message lead",
+  "f7e511c5a0bb4c86": "Back to lead",
+  "7f328d55cde75733": [
+    "Run by",
+    " ",
+    {
+      "t": "AppText",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ],
+  "0a36eac3cd74761d": [
+    "Run by ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Run by project lead",
+  "2bf45a203a7e6313": "Messages here go to the lead.",
+  "49f85cf0cefd4a04": "Lead thread is unavailable.",
+  "20882ff5d957bd7d": "Direct to this thread: typed and dictated messages go here with !direct.",
   "c789ca71fee32889": "Markdown image",
   "b544b6d03b40aa09": "Image unavailable. {detail}",
   "280c97ea2a4db41e": "Loading image…",
