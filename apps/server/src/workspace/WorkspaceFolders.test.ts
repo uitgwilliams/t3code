@@ -32,6 +32,7 @@ const layerFor = (project?: {
                 defaultThreadEnvMode: null,
                 autoPull: false,
                 leadThreadId: null,
+                scheduleHolderThreadId: null,
                 faviconPath: null,
                 projectIcon: null,
                 scripts: [],

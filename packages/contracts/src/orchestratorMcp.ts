@@ -509,6 +509,7 @@ export const ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS = [
   "workspaceRoot",
   "repositoryIdentity",
   "leadThreadId",
+  "scheduleHolderThreadId",
 ] as const;
 const OrchestratorMcpProjectListSummary = Project.mapFields(
   Struct.pick(ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS),

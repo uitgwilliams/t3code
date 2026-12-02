@@ -81,6 +81,7 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
+import { HumanMessageEnvironment, isHumanTurn } from "./UserInputProvenance.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
@@ -810,15 +811,16 @@ const make = Effect.gen(function* () {
               ),
             );
       case "message.dispatch":
-        return orchestrator.getThreadRecords(command.threadId, []).pipe(
-          Effect.flatMap((projection) =>
-            assertProviderInstanceEnabled({
-              projectId: projection.thread.projectId,
-              commandId: command.commandId,
-              instanceId: (command.modelSelection ?? projection.thread.modelSelection).instanceId,
-            }),
-          ),
-        );
+        return Effect.gen(function* () {
+          // The orchestrator checks the selected destination for authenticated human sends.
+          if (isHumanTurn(command) && (yield* HumanMessageEnvironment) !== undefined) return;
+          const { thread } = yield* orchestrator.getThreadRecords(command.threadId, []);
+          yield* assertProviderInstanceEnabled({
+            projectId: thread.projectId,
+            commandId: command.commandId,
+            instanceId: (command.modelSelection ?? thread.modelSelection).instanceId,
+          });
+        });
       case "delegated_task.request":
         return orchestrator.getThreadRecords(command.parentThreadId, []).pipe(
           Effect.flatMap((parent) =>

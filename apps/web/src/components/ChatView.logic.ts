@@ -1145,6 +1145,7 @@ export function hasServerAcknowledgedLocalDispatch(input: {
   }
 
   return (
+    latestUserMessageChanged ||
     latestRunChanged ||
     input.localDispatch.runtimeStatus !== (runtime?.status ?? null) ||
     input.localDispatch.runtimeUpdatedAt !== (runtime?.updatedAt ?? null)
