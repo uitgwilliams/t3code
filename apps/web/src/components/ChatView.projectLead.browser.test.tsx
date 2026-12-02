@@ -35,6 +35,7 @@ import { environmentCatalog } from "~/connection/catalog";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { useRightPanelStore } from "~/rightPanelStore";
+import stylesheet from "~/index.css?inline";
 import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentShell } from "~/state/shell";
@@ -1397,6 +1398,99 @@ it("sends a preview annotation to the unlocked worker", async () => {
   );
 });
 
+function addRecoveryNotice(workerId: ThreadId, title: string, onRetry?: () => void) {
+  toastManager.add(
+    stackedThreadToast({
+      type: "error",
+      title,
+      timeout: 0,
+      data: { threadRef: scopeThreadRef(ENVIRONMENT_ID, workerId), dismissible: false },
+      actionProps: { children: "Retry", onClick: onRetry },
+    }),
+  );
+}
+
+async function addOtherWorkerNotices() {
+  await act(() => {
+    for (const id of ["worker-b", "worker-c", "worker-d"]) {
+      addRecoveryNotice(ThreadId.make(id), "Failed to restore draft");
+    }
+  });
+}
+
+it("can scroll to the oldest of ten recovery notices on one worker", async () => {
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  using scenario = makeProjectLeadScenario();
+  await using _app = await renderWorker(scenario.worker.id);
+  await page.viewport(1100, 500);
+  const oldestRetry = vi.fn();
+  await act(() => {
+    toastManager.add({ type: "info", title: "Ordinary notification", timeout: 0 });
+    for (let i = 0; i < 10; i++) {
+      addRecoveryNotice(
+        scenario.worker.id,
+        `Recover draft ${i}`,
+        i === 0 ? oldestRetry : undefined,
+      );
+    }
+  });
+  const newest = page.getByRole("dialog", { name: "Recover draft 9" });
+  await newest.hover();
+  await expect.element(newest).toHaveAttribute("data-expanded");
+  const retry = page
+    .getByRole("dialog", { name: "Recover draft 0" })
+    .getByRole("button", { name: "Retry" });
+  await expect.element(retry).not.toBeInViewport();
+  await userEvent.wheel(newest, { delta: { y: 2000 } });
+  await expect.element(retry).toBeInViewport({ ratio: 1 });
+  await retry.click();
+  expect(oldestRetry).toHaveBeenCalledOnce();
+  await expect.element(page.getByText("Ordinary notification")).not.toBeVisible();
+  await page.getByTestId("composer-editor").hover();
+  await expect.element(newest).not.toHaveAttribute("data-expanded");
+  await expect.element(page.getByText("Recover draft 6")).not.toBeVisible();
+});
+
+it.each(["Retry", "Edit"] as const)(
+  "keeps failed upload %s usable after three other workers need recovery",
+  async (action) => {
+    using scenario = makeProjectLeadScenario();
+    await using _app = await renderWorker(scenario.worker.id);
+    const transfer = Promise.withResolvers<void>();
+    using _uploads = acceptAttachmentUploads({ promise: transfer.promise, failFirst: true });
+    await pasteImage("recover-upload.png");
+    await userEvent.keyboard("Recover upload{Enter}");
+    await expect
+      .element(page.getByTestId("composer-editor"))
+      .not.toHaveTextContent("Recover upload");
+    transfer.resolve();
+    const failure = page.getByRole("dialog", { name: "Message not sent" });
+    await expect.element(failure).toBeVisible();
+    await addOtherWorkerNotices();
+    expect(failure.element()).not.toHaveAttribute("inert");
+    const button = failure.getByRole("button", { name: action, exact: true });
+    await button.click();
+    if (action === "Retry") {
+      await vi.waitFor(() =>
+        expect(dispatchedCommands()).toContainEqual(
+          expect.objectContaining({
+            type: "message.dispatch",
+            threadId: scenario.lead.id,
+            attachments: [expect.objectContaining({ id: "upload-1" })],
+          }),
+        ),
+      );
+    } else {
+      const draft = useComposerDraftStore.getState().getComposerDraft(scenario.workerRef);
+      expect(draft?.prompt).toBe("Recover upload");
+      expect(draft?.images.map((image) => image.name)).toEqual(["recover-upload.png"]);
+    }
+  },
+);
+
 it("keeps a rejected reply recoverable after three other workers need recovery", async () => {
   using scenario = makeProjectLeadScenario((command) => command.type === "message.dispatch", 2);
   await using _app = await renderWorker(scenario.worker.id);
@@ -1440,22 +1534,7 @@ it("keeps a rejected reply recoverable after three other workers need recovery",
   await expect
     .element(recovery.getByRole("button", { name: "Dismiss notification" }))
     .not.toBeInTheDocument();
-  await act(() => {
-    for (const id of ["worker-b", "worker-c", "worker-d"]) {
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: "Failed to restore draft",
-          timeout: 0,
-          data: {
-            threadRef: scopeThreadRef(ENVIRONMENT_ID, ThreadId.make(id)),
-            dismissible: false,
-          },
-          actionProps: { children: "Retry" },
-        }),
-      );
-    }
-  });
+  await addOtherWorkerNotices();
   await expect.element(retry).toBeEnabled();
   await act(() => useComposerDraftStore.getState().clearComposerContent(scenario.workerRef));
   await retry.click();

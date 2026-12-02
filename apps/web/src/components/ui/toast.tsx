@@ -560,16 +560,27 @@ function ThreadToastVisibleAutoDismiss({
   return null;
 }
 
-function ToastProvider({ children, position = "top-right", ...props }: ToastProviderProps) {
+function ToastProvider({
+  children,
+  position = "top-right",
+  limit = 3,
+  ...props
+}: ToastProviderProps) {
   return (
-    <Toast.Provider toastManager={toastManager} {...props}>
+    <Toast.Provider toastManager={toastManager} limit={limit} {...props}>
       {children}
-      <Toasts position={position} />
+      <Toasts position={position} limit={limit} />
     </Toast.Provider>
   );
 }
 
-function Toasts({ position }: { position: ToastPosition }) {
+function isPersistentThreadAction(toast: Toast.Root.ToastObject<ThreadToastData>) {
+  return (
+    toast.timeout === 0 && toast.data?.threadRef != null && hasVisibleToastAction(toast.actionProps)
+  );
+}
+
+function Toasts({ position, limit }: { position: ToastPosition; limit: number }) {
   const { toasts } = Toast.useToastManager<ThreadToastData>();
   const activeThreadRef = useActiveThreadRefFromRoute();
   const gt = useGT();
@@ -581,6 +592,7 @@ function Toasts({ position }: { position: ToastPosition }) {
     shouldRenderThreadScopedToast(toast.data, activeThreadRef),
   );
   const visibleToastLayout = buildVisibleToastLayout(visibleToasts);
+  const hasRecoveryStack = visibleToasts.length > 1 && visibleToasts.some(isPersistentThreadAction);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes the module-level remaining-time map of toasts the manager has dropped
   useEffect(() => {
@@ -603,6 +615,10 @@ function Toasts({ position }: { position: ToastPosition }) {
           "data-[position*=left]:left-(--toast-inset)",
           "data-[position*=right]:right-(--toast-inset)",
           "data-[position*=center]:-translate-x-1/2 data-[position*=center]:left-1/2",
+          hasRecoveryStack && [
+            "data-expanded:box-content data-expanded:max-h-[calc(100dvh-2*var(--toast-inset)-var(--toast-header-offset))] data-expanded:flex-col data-expanded:gap-3 data-expanded:overflow-y-auto data-expanded:overscroll-contain data-expanded:p-2",
+            "data-expanded:-my-2 data-expanded:data-[position*=left]:-ml-2 data-expanded:data-[position*=right]:-mr-2 data-expanded:data-[position*=bottom]:flex-col-reverse",
+          ],
         )}
         data-position={position}
         data-slot="toast-viewport"
@@ -618,6 +634,8 @@ function Toasts({ position }: { position: ToastPosition }) {
             visibleToastLayout.items.length,
           );
           const dismissible = toast.data?.dismissible ?? true;
+          const recovery = isPersistentThreadAction(toast);
+          const limited = !recovery && visibleIndex >= limit;
           const bodyDescriptor = deriveToastBodyDescriptor(toast);
           const { stackedActionLayout, inlineContentEndPad } = bodyDescriptor;
 
@@ -646,7 +664,10 @@ function Toasts({ position }: { position: ToastPosition }) {
                 "data-[position*=top]:transform-[translateX(var(--toast-swipe-movement-x))_translateY(calc(var(--toast-swipe-movement-y)+(var(--toast-index)*var(--toast-peek))+(var(--toast-shrink)*var(--toast-calc-height))))_scale(var(--toast-scale))]",
                 "data-[position*=bottom]:transform-[translateX(var(--toast-swipe-movement-x))_translateY(calc(var(--toast-swipe-movement-y)-(var(--toast-index)*var(--toast-peek))-(var(--toast-shrink)*var(--toast-calc-height))))_scale(var(--toast-scale))]",
                 "data-limited:opacity-0",
-                "data-position:data-expanded:transform-[translateX(var(--toast-swipe-movement-x))_translateY(var(--toast-calc-offset-y))]",
+                hasRecoveryStack
+                  ? "data-expanded:relative data-expanded:shrink-0 data-position:data-expanded:transform-none data-expanded:transition-opacity data-expanded:after:hidden data-expanded:data-limited:hidden"
+                  : "data-position:data-expanded:transform-[translateX(var(--toast-swipe-movement-x))_translateY(var(--toast-calc-offset-y))]",
+                recovery && visibleIndex >= limit && "not-data-expanded:invisible",
                 "data-[position*=top]:data-starting-style:transform-[translateY(calc(-100%-var(--toast-inset)))]",
                 "data-[position*=bottom]:data-starting-style:transform-[translateY(calc(100%+var(--toast-inset)))]",
                 "data-[position*=top]:data-[position*=right]:data-starting-style:transform-[translateX(calc(100%+var(--toast-inset)))_translateY(var(--toast-calc-offset-y))]",
@@ -673,9 +694,9 @@ function Toasts({ position }: { position: ToastPosition }) {
               onKeyDown={(event) => {
                 if (!dismissible && event.key === "Escape") event.preventBaseUIHandler();
               }}
-              swipeDirection={dismissible ? swipeDirections : []}
+              swipeDirection={dismissible && !(recovery && hasRecoveryStack) ? swipeDirections : []}
               // Base UI counts other threads toward its limit and makes limited toasts inert.
-              toast={toast.limited && !dismissible ? { ...toast, limited: false } : toast}
+              toast={limited === toast.limited ? toast : { ...toast, limited }}
             >
               <ThreadToastVisibleAutoDismiss
                 dismissAfterVisibleMs={toast.data?.dismissAfterVisibleMs}
