@@ -2,9 +2,9 @@ import type { PullRequestCheck, PullRequestDetail } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  advanceObservedPullRequestHead,
   classifyPullRequestChecks,
   latestPullRequestHeadUpdatedAt,
-  latestPullRequestObservedAt,
   pullRequestCheckDisplayName,
   pullRequestChecksRefreshIntervalMs,
   pullRequestChecksRollupState,
@@ -307,8 +307,6 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
       ),
     ).toBe("2026-11-27T18:59:30Z");
     expect(latestPullRequestHeadUpdatedAt(null, undefined, "")).toBeUndefined();
-    expect(latestPullRequestObservedAt(1_000, 5_000, undefined, 0)).toBe(5_000);
-    expect(latestPullRequestObservedAt(undefined, 0, Number.NaN)).toBeUndefined();
 
     const now = Date.parse("2026-11-27T19:00:00Z");
     expect(
@@ -328,13 +326,32 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
 
     const shaA = "a".repeat(40);
     const shaB = "b".repeat(40);
+    const initialHead = advanceObservedPullRequestHead(
+      { scopeKey: "pr#1", headSha: undefined, changedAt: undefined },
+      { scopeKey: "pr#1", headSha: shaA, observedAt: now },
+    );
+    expect(initialHead).toEqual({ scopeKey: "pr#1", headSha: shaA, changedAt: undefined });
+    const pushedHead = advanceObservedPullRequestHead(initialHead, {
+      scopeKey: "pr#1",
+      headSha: shaB,
+      observedAt: now + 120_000,
+    });
+    expect(pushedHead).toEqual({ scopeKey: "pr#1", headSha: shaB, changedAt: now + 120_000 });
+    expect(
+      advanceObservedPullRequestHead(pushedHead, {
+        scopeKey: "pr#1",
+        headSha: shaB,
+        observedAt: now + 165_000,
+      }),
+    ).toBe(pushedHead);
+
     expect(
       resolvePullRequestPanelChecksPolling({
         state: "open",
         isDraft: false,
         provider: "github",
         checks: [],
-        observedAt: now,
+        checksObservedAt: now,
         headUpdatedAt: "2026-11-27T18:50:00Z",
         checksHeadSha: shaA,
         checksUpdatedAt: "2026-11-27T18:50:00Z",
@@ -347,13 +364,29 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         isDraft: false,
         provider: "github",
         checks: [],
-        observedAt: now,
+        checksObservedAt: now,
         headUpdatedAt: "2026-11-27T18:58:00Z",
         checksHeadSha: shaA,
         checksUpdatedAt: "2026-11-27T18:58:00Z",
       }),
     ).toEqual({ pollDraftState: false, intervalMs: 90_000 });
 
+    // A new SHA first seen 110s after the push restarts 45s polling from first observation.
+    expect(
+      resolvePullRequestPanelChecksPolling({
+        state: "open",
+        isDraft: false,
+        provider: "github",
+        checks: [],
+        checksObservedAt: now,
+        headUpdatedAt: "2026-11-27T18:58:10Z",
+        checksHeadSha: shaB,
+        checksUpdatedAt: "2026-11-27T18:58:10Z",
+        headObservedAt: now,
+      }),
+    ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
+
+    // Checks without their own observedAt must not borrow detail.observedAt to back off.
     expect(
       resolvePullRequestPanelChecksPolling({
         state: "open",
@@ -361,9 +394,9 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         provider: "github",
         checks: [],
         observedAt: now,
-        headUpdatedAt: "2026-11-27T18:59:30Z",
-        checksHeadSha: shaB,
-        checksUpdatedAt: "2026-11-27T18:59:30Z",
+        headUpdatedAt: "2026-11-27T18:50:00Z",
+        checksHeadSha: shaA,
+        checksUpdatedAt: "2026-11-27T18:50:00Z",
       }),
     ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
 
@@ -375,7 +408,7 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         isDraft: false,
         provider: "github",
         checks: [],
-        observedAt: now,
+        checksObservedAt: now,
         headUpdatedAt: "2026-11-27T18:50:00Z",
         checksHeadSha: shaB,
       }),
@@ -388,7 +421,7 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         isDraft: false,
         provider: "github",
         checks: [],
-        observedAt: now,
+        checksObservedAt: now,
         headUpdatedAt: "2026-11-27T18:50:00Z",
         checksUpdatedAt: "2026-11-27T18:50:00Z",
       }),
@@ -409,7 +442,7 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         isDraft: true,
         provider: "github",
         checks: [],
-        observedAt: now,
+        checksObservedAt: now,
         headUpdatedAt: "2026-11-27T18:50:00Z",
         checksHeadSha: shaA,
       }),

@@ -400,6 +400,62 @@ describe("usePullRequestDetail checks refresh", () => {
     expect(state.detailRefresh).not.toHaveBeenCalled();
   });
 
+  it("restarts 45s polling from first observation when a new SHA is seen 110s after the push", async () => {
+    const startMs = Date.parse("2026-09-01T00:10:00Z");
+    const initialSha = "a".repeat(40);
+    const pushedSha = "b".repeat(40);
+    resetMocks(
+      makeDetail({
+        number: 13,
+        state: "open",
+        isDraft: false,
+        checks: [],
+        headSha: initialSha,
+        updatedAt: "2026-09-01T00:00:00Z",
+        observedAt: startMs,
+      }),
+      { observedAt: startMs, headSha: initialSha, updatedAt: "2026-09-01T00:00:00Z" },
+    );
+    using _timers = fakeTimers({ now: startMs });
+    await using screen = await render(<Probe reference={makeReference(13)} />, { router: false });
+
+    await act(() => vi.advanceTimersByTime(120_000));
+    expect(state.checksRefresh).toHaveBeenCalledTimes(1);
+
+    // Push happened 110s ago (00:10:10Z), first observed on this 00:12:00Z checks response.
+    state.checksObservedAt = startMs + 120_000;
+    state.checksHeadSha = pushedSha;
+    state.checksUpdatedAt = "2026-09-01T00:10:10Z";
+    await screen.rerender(<Probe reference={makeReference(13)} />);
+
+    await act(() => vi.advanceTimersByTime(45_000));
+    expect(state.checksRefresh).toHaveBeenCalledTimes(2);
+    expect(state.detailRefresh).not.toHaveBeenCalled();
+  });
+
+  it("stays at 45s when checks carry headSha and updatedAt without their own observedAt", async () => {
+    const startMs = Date.parse("2026-09-01T00:10:00Z");
+    const sha = "a".repeat(40);
+    resetMocks(
+      makeDetail({
+        number: 14,
+        state: "open",
+        isDraft: false,
+        checks: [],
+        headSha: sha,
+        updatedAt: "2026-09-01T00:00:00Z",
+        observedAt: startMs,
+      }),
+      { observedAt: undefined, headSha: sha, updatedAt: "2026-09-01T00:00:00Z" },
+    );
+    using _timers = fakeTimers({ now: startMs });
+    await using _screen = await render(<Probe reference={makeReference(14)} />, { router: false });
+
+    await act(() => vi.advanceTimersByTime(45_000));
+    expect(state.checksRefresh).toHaveBeenCalledTimes(1);
+    expect(state.detailRefresh).not.toHaveBeenCalled();
+  });
+
   it("does not mount the 60s summary atom and pauses the single panel timer while hidden", async () => {
     const startMs = Date.parse("2026-09-01T00:10:00Z");
     const sha = "a".repeat(40);

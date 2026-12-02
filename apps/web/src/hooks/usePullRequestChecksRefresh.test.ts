@@ -19,14 +19,14 @@ describe("usePullRequestChecksRefresh", () => {
     const shaB = "b".repeat(40);
 
     useLiveRefreshMock.mockClear();
-    // Old empty head settles to the 120s background poll when checks report headSha + updatedAt.
+    // Old empty head settles to the 120s background poll when checks report headSha + updatedAt + observedAt.
     usePullRequestChecksRefresh({
       refresh,
       enabled: true,
       key: "pr-checks",
       checks: [],
       provider: "github",
-      observedAt: now,
+      checksObservedAt: now,
       headUpdatedAt: "2026-11-27T18:50:00Z",
       checksHeadSha: shaA,
       checksUpdatedAt: "2026-11-27T18:50:00Z",
@@ -43,10 +43,11 @@ describe("usePullRequestChecksRefresh", () => {
       key: "pr-checks",
       checks: [],
       provider: "github",
-      observedAt: now,
+      checksObservedAt: now,
       headUpdatedAt: "2026-11-27T18:59:30Z",
       checksHeadSha: shaB,
       checksUpdatedAt: "2026-11-27T18:59:30Z",
+      headObservedAt: now,
     });
     expect(useLiveRefreshMock).toHaveBeenLastCalledWith(
       refresh,
@@ -60,7 +61,7 @@ describe("usePullRequestChecksRefresh", () => {
       key: "pr-checks",
       checks: [],
       provider: "github",
-      observedAt: now,
+      checksObservedAt: now,
       headUpdatedAt: "2026-11-27T18:58:00Z",
       checksHeadSha: shaA,
       checksUpdatedAt: "2026-11-27T18:58:00Z",
@@ -77,7 +78,7 @@ describe("usePullRequestChecksRefresh", () => {
       key: "pr-checks",
       checks: [],
       provider: "github",
-      observedAt: now,
+      checksObservedAt: now,
       headUpdatedAt: "2026-11-27T18:50:00Z",
       checksHeadSha: shaB,
     });
@@ -93,9 +94,10 @@ describe("usePullRequestChecksRefresh", () => {
       key: "pr-checks",
       checks: [],
       provider: "azure-devops",
-      observedAt: now,
+      checksObservedAt: now,
       headUpdatedAt: "2026-11-27T18:50:00Z",
       checksHeadSha: shaA,
+      checksUpdatedAt: "2026-11-27T18:50:00Z",
     });
     expect(useLiveRefreshMock).toHaveBeenLastCalledWith(
       refresh,
@@ -109,7 +111,7 @@ describe("usePullRequestChecksRefresh", () => {
       key: "pr-checks",
       checks: [],
       provider: "github",
-      observedAt: now,
+      checksObservedAt: now,
       headUpdatedAt: "2026-11-27T18:50:00Z",
     });
     expect(useLiveRefreshMock).toHaveBeenLastCalledWith(

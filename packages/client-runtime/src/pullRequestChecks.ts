@@ -241,23 +241,41 @@ export function latestPullRequestHeadUpdatedAt(
   return latest;
 }
 
-/** Return the newest valid observation epoch ms across detail and checks reads. */
-export function latestPullRequestObservedAt(
-  ...timestamps: ReadonlyArray<number | undefined>
-): number | undefined {
-  let latest: number | undefined;
-  for (const value of timestamps) {
-    if (value !== undefined && Number.isFinite(value) && value > 0) {
-      if (latest === undefined || value > latest) latest = value;
-    }
+export interface ObservedPullRequestHead {
+  readonly scopeKey: string;
+  readonly headSha: string | undefined;
+  readonly changedAt: number | undefined;
+}
+
+/**
+ * Track when the client first observed a new head SHA for a PR so fast 45s polling
+ * restarts from observation time rather than an earlier push timestamp.
+ */
+export function advanceObservedPullRequestHead(
+  previous: ObservedPullRequestHead,
+  input: {
+    readonly scopeKey: string;
+    readonly headSha: string | undefined;
+    readonly observedAt: number | undefined;
+  },
+): ObservedPullRequestHead {
+  if (previous.scopeKey !== input.scopeKey) {
+    return { scopeKey: input.scopeKey, headSha: input.headSha, changedAt: undefined };
   }
-  return latest;
+  if (input.headSha === undefined) return previous;
+  if (previous.headSha === undefined) {
+    return { scopeKey: input.scopeKey, headSha: input.headSha, changedAt: undefined };
+  }
+  if (previous.headSha === input.headSha) return previous;
+  const observedAt = parseTimestampMs(input.observedAt);
+  if (observedAt === null) return previous;
+  return { scopeKey: input.scopeKey, headSha: input.headSha, changedAt: observedAt };
 }
 
 /**
  * Resolve checks and draft polling for an open PR detail panel (web and mobile).
- * Backs off empty open PRs only when `checks` supplies both `headSha` and a head-tied
- * `updatedAt` on a provider whose `updatedAt` tracks pushes, falling back to 45s otherwise.
+ * Backs off empty open PRs only when `checks` supplies `headSha`, a head-tied `updatedAt`,
+ * and its own `observedAt` on a provider whose `updatedAt` tracks pushes, falling back to 45s otherwise.
  */
 export function resolvePullRequestPanelChecksPolling(
   input: {
@@ -266,6 +284,8 @@ export function resolvePullRequestPanelChecksPolling(
     readonly checks: ReadonlyArray<PullRequestCheck>;
     readonly checksHeadSha?: string | undefined;
     readonly checksUpdatedAt?: string | undefined;
+    readonly checksObservedAt?: number | undefined;
+    readonly headObservedAt?: number | undefined;
   } & PullRequestChecksTiming,
 ): {
   readonly pollDraftState: boolean;
@@ -277,9 +297,12 @@ export function resolvePullRequestPanelChecksPolling(
     checks: input.checks,
   });
   if (input.checks.length === 0 && input.isDraft !== true) {
+    const checksObservedAt = parseTimestampMs(input.checksObservedAt);
+    const checksUpdatedAtMs = parseTimestampMs(input.checksUpdatedAt);
     if (
       input.checksHeadSha === undefined ||
-      parseTimestampMs(input.checksUpdatedAt) === null ||
+      checksObservedAt === null ||
+      checksUpdatedAtMs === null ||
       !providerTracksHeadUpdatedAt(input.provider)
     ) {
       return {
@@ -287,23 +310,20 @@ export function resolvePullRequestPanelChecksPolling(
         intervalMs: PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS,
       };
     }
-    const headUpdatedAt = latestPullRequestHeadUpdatedAt(
-      input.checksUpdatedAt,
-      typeof input.headUpdatedAt === "string" ? input.headUpdatedAt : undefined,
+    const extraHeadUpdatedAtMs = parseTimestampMs(input.headUpdatedAt);
+    const headObservedAtMs = parseTimestampMs(input.headObservedAt);
+    const headTimestampMs = Math.max(
+      checksUpdatedAtMs,
+      extraHeadUpdatedAtMs ?? Number.NEGATIVE_INFINITY,
+      headObservedAtMs ?? Number.NEGATIVE_INFINITY,
     );
-    if (emptyHeadAgeMs({ observedAt: input.observedAt, headUpdatedAt }) === null) {
-      return {
-        pollDraftState,
-        intervalMs: PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS,
-      };
-    }
     return {
       pollDraftState,
       intervalMs: pullRequestChecksRefreshIntervalMs(input.checks, {
         isDraft: input.isDraft,
         provider: input.provider,
-        observedAt: input.observedAt,
-        headUpdatedAt,
+        observedAt: checksObservedAt,
+        headUpdatedAt: headTimestampMs,
       }),
     };
   }
@@ -312,7 +332,7 @@ export function resolvePullRequestPanelChecksPolling(
     intervalMs: pullRequestChecksRefreshIntervalMs(input.checks, {
       isDraft: input.isDraft,
       provider: input.provider,
-      observedAt: input.observedAt,
+      observedAt: input.checksObservedAt ?? input.observedAt,
       headUpdatedAt: input.headUpdatedAt,
     }),
   };

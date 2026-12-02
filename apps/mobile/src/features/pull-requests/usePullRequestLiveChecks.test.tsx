@@ -21,6 +21,23 @@ const mocks = vi.hoisted(() => ({
   checksRefresh: vi.fn(),
   detailRefresh: vi.fn(),
   focusCleanup: undefined as (() => void) | undefined,
+  stateValue: undefined as unknown,
+  stateInitialized: false,
+}));
+
+vi.mock("react", async (original) => ({
+  ...(await original()),
+  useState: <T,>(initial: T | (() => T)) => {
+    if (!mocks.stateInitialized) {
+      mocks.stateValue = typeof initial === "function" ? (initial as () => T)() : initial;
+      mocks.stateInitialized = true;
+    }
+    const setState = (next: T | ((previous: T) => T)) => {
+      mocks.stateValue =
+        typeof next === "function" ? (next as (previous: T) => T)(mocks.stateValue as T) : next;
+    };
+    return [mocks.stateValue as T, setState] as const;
+  },
 }));
 
 vi.mock("@react-navigation/native", () => ({
@@ -128,6 +145,8 @@ const params = {
 afterEach(() => {
   mocks.focusCleanup?.();
   mocks.focusCleanup = undefined;
+  mocks.stateValue = undefined;
+  mocks.stateInitialized = false;
   vi.useRealTimers();
   mocks.connected = true;
   mocks.supported = true;
@@ -244,6 +263,75 @@ describe("usePullRequestLiveChecks", () => {
         state: "open",
         isDraft: false,
         checks: [],
+        updatedAt: "2026-09-01T00:00:00Z",
+        observedAt: startMs,
+      }),
+      mocks.detailRefresh,
+    );
+
+    vi.advanceTimersByTime(45_000);
+    expect(mocks.checksRefresh).toHaveBeenCalledTimes(1);
+    expect(mocks.detailRefresh).not.toHaveBeenCalled();
+  });
+
+  it("restarts 45s polling from first observation when a new SHA is seen 110s after the push", () => {
+    vi.useFakeTimers();
+    const startMs = Date.parse("2026-09-01T00:10:00Z");
+    const initialSha = "a".repeat(40);
+    const pushedSha = "b".repeat(40);
+    vi.setSystemTime(startMs);
+    const staleDetail = makeDetail({
+      state: "open",
+      isDraft: false,
+      checks: [],
+      headSha: initialSha,
+      updatedAt: "2026-09-01T00:00:00Z",
+      observedAt: startMs,
+    });
+    mocks.checksData = {
+      state: "open",
+      checks: [],
+      observedAt: startMs,
+      headSha: initialSha,
+      updatedAt: "2026-09-01T00:00:00Z",
+    };
+    usePullRequestLiveChecks(params, staleDetail, mocks.detailRefresh);
+
+    vi.advanceTimersByTime(120_000);
+    expect(mocks.checksRefresh).toHaveBeenCalledTimes(1);
+
+    mocks.checksData = {
+      state: "open",
+      checks: [],
+      observedAt: startMs + 120_000,
+      headSha: pushedSha,
+      updatedAt: "2026-09-01T00:10:10Z",
+    };
+    usePullRequestLiveChecks(params, staleDetail, mocks.detailRefresh);
+
+    vi.advanceTimersByTime(45_000);
+    expect(mocks.checksRefresh).toHaveBeenCalledTimes(2);
+    expect(mocks.detailRefresh).not.toHaveBeenCalled();
+  });
+
+  it("stays at 45s when checks carry headSha and updatedAt without their own observedAt", () => {
+    vi.useFakeTimers();
+    const startMs = Date.parse("2026-09-01T00:10:00Z");
+    const sha = "a".repeat(40);
+    vi.setSystemTime(startMs);
+    mocks.checksData = {
+      state: "open",
+      checks: [],
+      headSha: sha,
+      updatedAt: "2026-09-01T00:00:00Z",
+    };
+    usePullRequestLiveChecks(
+      params,
+      makeDetail({
+        state: "open",
+        isDraft: false,
+        checks: [],
+        headSha: sha,
         updatedAt: "2026-09-01T00:00:00Z",
         observedAt: startMs,
       }),

@@ -1,10 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  advanceObservedPullRequestHead,
   latestPullRequestHeadUpdatedAt,
-  latestPullRequestObservedAt,
   PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
   resolvePullRequestDetailChecks,
   resolvePullRequestPanelChecksPolling,
+  type ObservedPullRequestHead,
 } from "@t3tools/client-runtime/pull-request-checks";
 import { pullRequestPendingEditsFor } from "@t3tools/client-runtime/state/pull-requests";
 import {
@@ -108,25 +109,34 @@ export function usePullRequestDetail(
   );
   const observedSummary = useSharedPullRequestSummary(environmentId, reference);
   const liveChecks = liveDetail?.checks ?? [];
+  const observedHeadSha = checksQuery.data?.headSha ?? liveDetail?.headSha;
+  const [observedHead, setObservedHead] = useState<ObservedPullRequestHead>(() => ({
+    scopeKey,
+    headSha: observedHeadSha,
+    changedAt: undefined,
+  }));
+  const nextObservedHead = advanceObservedPullRequestHead(observedHead, {
+    scopeKey,
+    headSha: observedHeadSha,
+    observedAt: checksQuery.data?.observedAt,
+  });
+  if (nextObservedHead !== observedHead) setObservedHead(nextObservedHead);
   const headUpdatedAt = latestPullRequestHeadUpdatedAt(
     checksQuery.data?.updatedAt,
     liveDetail?.updatedAt,
     observedSummary?.updatedAt,
     listEntry?.updatedAt,
   );
-  const observedAt = latestPullRequestObservedAt(
-    checksQuery.data?.observedAt,
-    liveDetail?.observedAt,
-  );
   const checksPolling = resolvePullRequestPanelChecksPolling({
     state: liveDetail?.state,
     isDraft: liveDetail?.isDraft,
     provider: liveDetail?.provider,
     checks: liveChecks,
-    observedAt,
     headUpdatedAt,
     checksHeadSha: checksQuery.data?.headSha,
     checksUpdatedAt: checksQuery.data?.updatedAt,
+    checksObservedAt: checksQuery.data?.observedAt,
+    headObservedAt: nextObservedHead.changedAt,
   });
   usePullRequestChecksRefresh({
     refresh: () => {

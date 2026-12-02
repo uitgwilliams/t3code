@@ -76,4 +76,31 @@ describe("useLiveRefresh", () => {
     expect(periodic).toHaveBeenCalledTimes(5);
     expect(untimed).not.toHaveBeenCalled();
   });
+
+  it("reschedules from the last read without firing immediately when intervalMs changes after a slow response", async () => {
+    const refresh = vi.fn();
+    using _timers = fakeTimers({ now: 1_000_000 });
+    await using screen = await render(
+      <Probe refresh={refresh} viewKey="interval-change" intervalMs={120_000} coalesceInterval />,
+      { router: false },
+    );
+
+    await act(() => vi.advanceTimersByTime(120_000));
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    // Simulate an 11s in-flight response that narrows the cadence from 120s to 45s.
+    await act(() => vi.advanceTimersByTime(11_000));
+    await screen.rerender(
+      <Probe refresh={refresh} viewKey="interval-change" intervalMs={45_000} coalesceInterval />,
+    );
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    // Next refresh lands 45s after the 120s read (34s remaining), then every 45s.
+    await act(() => vi.advanceTimersByTime(33_999));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await act(() => vi.advanceTimersByTime(1));
+    expect(refresh).toHaveBeenCalledTimes(2);
+    await act(() => vi.advanceTimersByTime(45_000));
+    expect(refresh).toHaveBeenCalledTimes(3);
+  });
 });
