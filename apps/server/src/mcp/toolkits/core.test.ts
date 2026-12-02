@@ -20,6 +20,7 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  type UserInputResponder,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ThreadShell,
@@ -51,6 +52,7 @@ import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapter
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { AnsweringClient } from "../../orchestration-v2/UserInputProvenance.ts";
 import type * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadSearch from "../../orchestration-v2/ThreadSearch.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
@@ -103,7 +105,7 @@ const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
 );
 
 const threadId = ThreadId.make("mcp-core-thread");
-const scope: McpInvocationContext.McpInvocationScope = {
+const scope: McpInvocationContext.McpThreadInvocationScope = {
   environmentId: EnvironmentId.make("mcp-core-environment"),
   requestNamespace: "mcp-core-session",
   thread: {
@@ -234,10 +236,11 @@ it.effect("an answered question reports already answered instead of not found", 
   );
 });
 
-it.effect("a pending question read keeps option previews", () => {
+it.effect("keeps option previews and records MCP responders", () => {
   const shell = McpToolAccessTestkit.liveThreadShell(threadId);
   const requestId = RuntimeRequestId.make("previewed-question");
   const projection = McpToolAccessTestkit.idleThreadProjection(shell);
+  const responders: Array<UserInputResponder | undefined> = [];
   const questions = [
     {
       id: "post",
@@ -255,6 +258,49 @@ it.effect("a pending question read keeps option previews", () => {
         Effect.provideService(McpSchema.McpServerClient, client),
       );
     expect(result.structuredContent).toEqual({ requestId, questions });
+    const callers = [
+      {
+        invocation: {
+          ...scope,
+          thread: { ...scope.thread, subagent: true },
+        },
+        responder: {
+          authKind: "delegatedChild",
+          sessionId: scope.thread.providerSessionId,
+          threadId,
+          agentOriginated: true,
+        },
+      },
+      {
+        invocation: {
+          ...scope,
+          thread: undefined,
+          client: { sessionId: "outside-mcp", label: "Outside MCP", access: "full-access" },
+        },
+        responder: {
+          authKind: "mcpClient",
+          sessionId: "outside-mcp",
+          sessionMethod: "bearer-access-token",
+          agentOriginated: true,
+        },
+      },
+    ] as const;
+    const responses = yield* Effect.forEach(callers, ({ invocation }) =>
+      server
+        .callTool({
+          name: "t3_pending_request",
+          arguments: { action: "respond", threadId, requestId, answers: { post: "Post" } },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        ),
+    );
+    expect(responses.map((response) => response.structuredContent)).toEqual([
+      { sequence: 1 },
+      { sequence: 2 },
+    ]);
+    expect(responders).toEqual(callers.map(({ responder }) => responder));
   }).pipe(
     Effect.provide(
       layerThreadToolkit.pipe(
@@ -263,6 +309,16 @@ it.effect("a pending question read keeps option previews", () => {
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: () => Effect.succeed(shell),
+            dispatch: (command) =>
+              Effect.gen(function* () {
+                expect(command).toMatchObject({
+                  type: "runtime-request.respond",
+                  answers: { post: "Post" },
+                });
+                expect(command).not.toHaveProperty("answerSources");
+                responders.push(yield* AnsweringClient);
+                return { sequence: responders.length, storedEvents: [] };
+              }),
             getProjectThreadRecords: () =>
               Effect.succeed({
                 ...projection,

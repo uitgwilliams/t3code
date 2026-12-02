@@ -36,6 +36,7 @@ import {
   AuthRevokeConnectDeviceInput,
   AuthRevokeConnectDeviceResult,
   AuthEnvironmentScope,
+  type AuthClientSessionProvenance,
   AuthTokenExchangeRequest,
   AuthSessionState,
   AuthWebSocketTicketParams,
@@ -433,6 +434,7 @@ export interface EnvironmentSessionPrincipalShape {
   readonly subject: string;
   readonly method: ServerAuthSessionMethod;
   readonly scopes: ReadonlySet<AuthEnvironmentScope>;
+  readonly provenance?: AuthClientSessionProvenance;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
 }

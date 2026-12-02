@@ -45,6 +45,7 @@ import { Atom } from "effect/reactivity";
 
 import { environmentThreadDetails, threadEnvironment } from "./threads";
 import {
+  buildPendingUserInputAnswerSources,
   buildPendingUserInputAnswers,
   setPendingUserInputCustomAnswer,
   togglePendingUserInputOptionSelection,
@@ -418,6 +419,11 @@ export function useSelectedThreadRequests() {
         threadId: selectedThreadShell.id,
         requestId: activePendingUserInput.requestId,
         answers: activePendingUserInputAnswers,
+        answerSources: buildPendingUserInputAnswerSources(
+          activePendingUserInput.questions,
+          activePendingUserInputDrafts,
+          activePendingUserInputAnswers,
+        ),
         ...(attachmentsByQuestionId.size > 0
           ? { attachmentsByQuestionId: Object.fromEntries(attachmentsByQuestionId) }
           : {}),

@@ -739,6 +739,158 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       ),
     );
 
+    it.effect("preserves authenticated pairing origins through RPC authentication", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const desktop = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          "desktop-bootstrap-token",
+          undefined,
+          requestMetadata,
+        );
+        const exchange = (credential: string) =>
+          serverAuth.exchangeBootstrapCredentialForAccessToken(
+            credential,
+            undefined,
+            requestMetadata,
+          );
+        const owner = yield* serverAuth.authenticateHttpRequest(
+          makeBearerRequest(desktop.access_token),
+        );
+        const agentToken = yield* serverAuth.issueSession({ subject: "desktop-bootstrap" });
+        const agent = yield* serverAuth.authenticateHttpRequest(
+          makeBearerRequest(agentToken.token),
+        );
+        const cliPairing = yield* serverAuth.createPairingLink({
+          provenance: EnvironmentAuth.cliPairingProvenance,
+        });
+        const cli = yield* exchange(cliPairing.credential);
+        const cliSession = yield* serverAuth.authenticateHttpRequest(
+          makeBearerRequest(cli.access_token),
+        );
+        const pairBy = Effect.fnUntraced(function* (issuer: EnvironmentAuth.AuthenticatedSession) {
+          const pairing = yield* serverAuth.issuePairingCredential(
+            { label: "T3 Code Desktop" },
+            issuer,
+          );
+          const paired = yield* exchange(pairing.credential);
+          return yield* serverAuth.authenticateHttpRequest(makeBearerRequest(paired.access_token));
+        });
+        const ownerPair = yield* pairBy(owner);
+        const secondHop = yield* pairBy(ownerPair);
+        const agentPair = yield* pairBy(agent);
+        const cliPair = yield* pairBy(cliSession);
+        const legacy = yield* sessions.issue({ subject: "desktop-bootstrap" });
+        const legacySession = yield* serverAuth.authenticateHttpRequest(
+          makeBearerRequest(legacy.token),
+        );
+        const legacyPair = yield* pairBy(legacySession);
+        const key = makeDpopKey();
+        const connectGrant = yield* serverAuth.issueConnectCredential({
+          proofKeyThumbprint: key.thumbprint,
+          requireApproval: false,
+        });
+        const connectToken = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          connectGrant.credential,
+          undefined,
+          requestMetadata,
+          { proofKeyThumbprint: key.thumbprint },
+        );
+        const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+        const host = `localhost:${TEST_SERVER_PORT}`;
+        const connect = yield* serverAuth.authenticateHttpRequest({
+          method: "GET",
+          url: "/api/auth/session",
+          cookies: {},
+          headers: {
+            host,
+            authorization: `DPoP ${connectToken.access_token}`,
+            dpop: key.sign({
+              method: "GET",
+              url: `http://${host}/api/auth/session`,
+              token: connectToken.access_token,
+              iat,
+            }),
+          },
+        } as never);
+        const connectPair = yield* pairBy(connect);
+        for (const [session, provenance] of [
+          [owner, { authKind: "ownerUi", agentOriginated: false }],
+          [agent, { authKind: "agentToken", agentOriginated: true }],
+          [cliSession, { authKind: "cliPairing", agentOriginated: null }],
+          [
+            ownerPair,
+            {
+              authKind: "pairedDevice",
+              agentOriginated: false,
+              pairedBy: { sessionId: owner.sessionId, authKind: "ownerUi" },
+            },
+          ],
+          [
+            secondHop,
+            {
+              authKind: "pairedDevice",
+              agentOriginated: false,
+              pairedBy: { sessionId: ownerPair.sessionId, authKind: "pairedDevice" },
+            },
+          ],
+          [
+            agentPair,
+            {
+              authKind: "pairedDevice",
+              agentOriginated: true,
+              pairedBy: { sessionId: agent.sessionId, authKind: "agentToken" },
+            },
+          ],
+          [
+            cliPair,
+            {
+              authKind: "pairedDevice",
+              agentOriginated: null,
+              pairedBy: { sessionId: cliSession.sessionId, authKind: "cliPairing" },
+            },
+          ],
+          [legacySession, undefined],
+          [
+            legacyPair,
+            {
+              authKind: "pairedDevice",
+              agentOriginated: null,
+              pairedBy: { sessionId: legacySession.sessionId, authKind: "unknown" },
+            },
+          ],
+          [connect, { authKind: "connectDevice", agentOriginated: false }],
+          [
+            connectPair,
+            {
+              authKind: "pairedDevice",
+              agentOriginated: false,
+              pairedBy: { sessionId: connect.sessionId, authKind: "connectDevice" },
+            },
+          ],
+        ] as const) {
+          const ticket = yield* serverAuth.issueWebSocketTicket(session, { use: "rpc" });
+          const token = Redacted.value(ticket.ticket);
+          const proof = session.proofKeyThumbprint
+            ? key.sign({ method: "GET", url: `http://${host}/ws`, token, iat })
+            : undefined;
+          const websocket = yield* serverAuth.authenticateWebSocketUpgrade(
+            {
+              method: "GET",
+              url: `/ws?wsTicket=${encodeURIComponent(token)}`,
+              cookies: {},
+              headers: { host, ...(proof ? { dpop: proof } : {}) },
+            } as never,
+            "rpc",
+          );
+          expect(websocket.sessionId).toBe(session.sessionId);
+          expect(websocket.provenance).toEqual(provenance);
+        }
+      }).pipe(
+        Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
+      ),
+    );
+
     it.effect("rotates desktop bearer sessions without accumulating authorized clients", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

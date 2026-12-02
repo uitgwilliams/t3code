@@ -31,6 +31,14 @@ import {
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const g3Migrations = g3MigrationEntries.map(([id, name]) => [id, name] as const);
+const authClientProvenance = [2, "AuthClientProvenance"] as const;
+const g3History = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly migration_id: number; readonly name: string }>`
+    SELECT migration_id, name FROM g3_sql_migrations ORDER BY migration_id
+  `;
+  return rows.map(({ migration_id, name }) => [migration_id, name] as const);
+});
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
 
 const upstreamAfter120 = migrationManifest.filter(([id]) => id > 120);
@@ -96,9 +104,14 @@ describe("runMigrations", () => {
       const sql = yield* SqlClient.SqlClient;
       assert.deepStrictEqual(yield* runMigrations(), [...migrationManifest, ...g3Migrations]);
       assert.deepStrictEqual(yield* history, migrationManifest);
+      assert.deepStrictEqual(yield* g3History, [[1, "ProjectLeadThread"], authClientProvenance]);
+      yield* sql`SELECT client_provenance_json FROM auth_pairing_links`;
+      yield* sql`SELECT client_provenance_json FROM auth_sessions`;
       yield* sql`SELECT lead_thread_id FROM projection_projects`;
       yield* sql`SELECT error_code FROM agent_feedback`;
       yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
+      assert.isFalse(yield* hasPendingMigrations());
+      assert.deepStrictEqual(yield* runMigrations(), []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
@@ -123,14 +136,17 @@ describe("runMigrations", () => {
         );
 
         assert.isTrue(yield* hasPendingMigrations());
-        assert.deepStrictEqual(yield* runMigrations(), upstreamAfter120);
+        assert.deepStrictEqual(yield* runMigrations(), [...upstreamAfter120, authClientProvenance]);
         assert.deepStrictEqual(yield* history, migrationManifest);
-        assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations`, [
+        assert.deepStrictEqual(yield* g3History, [[1, "ProjectLeadThread"], authClientProvenance]);
+        assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations WHERE migration_id = 1`, [
           { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
         ]);
         assert.deepStrictEqual(yield* sql`SELECT lead_thread_id FROM projection_projects`, [
           { lead_thread_id: "lead" },
         ]);
+        yield* sql`SELECT client_provenance_json FROM auth_pairing_links`;
+        yield* sql`SELECT client_provenance_json FROM auth_sessions`;
         yield* sql`SELECT error_code FROM agent_feedback`;
         yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
         assert.deepStrictEqual(
@@ -162,7 +178,10 @@ describe("runMigrations", () => {
       assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations`, [
         { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
       ]);
-      assert.deepStrictEqual(yield* runMigrations(), upstreamAfter120.slice(1));
+      assert.deepStrictEqual(yield* runMigrations(), [
+        ...upstreamAfter120.slice(1),
+        authClientProvenance,
+      ]);
       assert.isFalse(yield* hasPendingMigrations());
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
@@ -198,9 +217,7 @@ describe("runMigrations", () => {
         ...g3Migrations,
       ]);
       assert.deepStrictEqual(yield* history, migrationManifest);
-      assert.deepStrictEqual(yield* sql`SELECT migration_id, name FROM g3_sql_migrations`, [
-        { migration_id: 1, name: "ProjectLeadThread" },
-      ]);
+      assert.deepStrictEqual(yield* g3History, g3Migrations);
       yield* sql`SELECT lead_thread_id FROM projection_projects`;
       assert.isFalse(yield* hasPendingMigrations());
       assert.deepStrictEqual(yield* runMigrations(), []);
@@ -214,14 +231,23 @@ describe("runMigrations", () => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       if (preLedger) yield* seedPreLedgerG3Database;
-      yield* preCollisionG3.runMigrations();
-      const forkReceipts = yield* sql`SELECT * FROM g3_sql_migrations`;
-      assert.lengthOf(forkReceipts, 1);
+      assert.deepStrictEqual(
+        yield* preCollisionG3.runMigrations(),
+        preLedger
+          ? [authClientProvenance]
+          : [...migrationManifest.filter(([id]) => id <= 120), ...g3Migrations],
+      );
+      if (preLedger) assert.deepStrictEqual(yield* runPreLedgerG3Build, []);
+      assert.deepStrictEqual(yield* g3History, g3Migrations);
+      const forkReceipts = yield* sql`SELECT * FROM g3_sql_migrations ORDER BY migration_id`;
 
       assert.isTrue(yield* hasPendingMigrations());
       assert.deepStrictEqual(yield* runMigrations(), upstreamAfter120);
       assert.deepStrictEqual(yield* history, migrationManifest);
-      assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations`, forkReceipts);
+      assert.deepStrictEqual(
+        yield* sql`SELECT * FROM g3_sql_migrations ORDER BY migration_id`,
+        forkReceipts,
+      );
       yield* sql`SELECT lead_thread_id FROM projection_projects`;
       assert.isFalse(yield* hasPendingMigrations());
       assert.deepStrictEqual(yield* runMigrations(), []);
