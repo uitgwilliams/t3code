@@ -5012,12 +5012,12 @@
       "status",
       "select",
       {
-        "completed": "Created G3 threads",
-        "declined": "Declined to create G3 threads",
-        "failed": "Failed to create G3 threads",
-        "inProgress": "Creating G3 threads",
-        "other": "Creating G3 threads",
-        "stopped": "Stopped creating G3 threads"
+        "completed": "Utworzono wątki G3",
+        "declined": "Odrzucono tworzenie wątków G3",
+        "failed": "Nie udało się utworzyć wątków G3",
+        "inProgress": "Tworzenie wątków G3",
+        "other": "Tworzenie wątków G3",
+        "stopped": "Zatrzymano tworzenie wątków G3"
       }
     ]
   ],
@@ -5026,12 +5026,12 @@
       "status",
       "select",
       {
-        "completed": "Started a G3 thread",
-        "declined": "Declined to start a G3 thread",
-        "failed": "Failed to start a G3 thread",
-        "inProgress": "Starting a G3 thread",
-        "other": "Starting a G3 thread",
-        "stopped": "Stopped starting a G3 thread"
+        "completed": "Uruchomiono wątek G3",
+        "declined": "Odrzucono uruchomienie wątku G3",
+        "failed": "Nie udało się uruchomić wątku G3",
+        "inProgress": "Uruchamianie wątku G3",
+        "other": "Uruchamianie wątku G3",
+        "stopped": "Zatrzymano uruchamianie wątku G3"
       }
     ]
   ],
@@ -5040,12 +5040,12 @@
       "status",
       "select",
       {
-        "completed": "Listed G3 threads",
-        "declined": "Declined to list G3 threads",
-        "failed": "Failed to list G3 threads",
-        "inProgress": "Listing G3 threads",
-        "other": "Listing G3 threads",
-        "stopped": "Stopped listing G3 threads"
+        "completed": "Wyświetlono listę wątków G3",
+        "declined": "Odrzucono wyświetlanie listy wątków G3",
+        "failed": "Nie udało się wyświetlić listy wątków G3",
+        "inProgress": "Wyświetlanie listy wątków G3",
+        "other": "Wyświetlanie listy wątków G3",
+        "stopped": "Zatrzymano wyświetlanie listy wątków G3"
       }
     ]
   ],
@@ -5054,12 +5054,12 @@
       "status",
       "select",
       {
-        "completed": "Read a G3 thread",
-        "declined": "Declined to read a G3 thread",
-        "failed": "Failed to read a G3 thread",
-        "inProgress": "Reading a G3 thread",
-        "other": "Reading a G3 thread",
-        "stopped": "Stopped reading a G3 thread"
+        "completed": "Przeczytano wątek G3",
+        "declined": "Odrzucono czytanie wątku G3",
+        "failed": "Nie udało się przeczytać wątku G3",
+        "inProgress": "Czytanie wątku G3",
+        "other": "Czytanie wątku G3",
+        "stopped": "Zatrzymano czytanie wątku G3"
       }
     ]
   ],
@@ -5068,12 +5068,12 @@
       "status",
       "select",
       {
-        "completed": "Sent to a G3 thread",
-        "declined": "Declined to send to a G3 thread",
-        "failed": "Failed to send to a G3 thread",
-        "inProgress": "Sending to a G3 thread",
-        "other": "Sending to a G3 thread",
-        "stopped": "Stopped sending to a G3 thread"
+        "completed": "Wysłano do wątku G3",
+        "declined": "Odrzucono wysyłanie do wątku G3",
+        "failed": "Nie udało się wysłać do wątku G3",
+        "inProgress": "Wysyłanie do wątku G3",
+        "other": "Wysyłanie do wątku G3",
+        "stopped": "Zatrzymano wysyłanie do wątku G3"
       }
     ]
   ],
@@ -5082,12 +5082,12 @@
       "status",
       "select",
       {
-        "completed": "Waited for a G3 thread",
-        "declined": "Declined to wait for a G3 thread",
-        "failed": "Failed to wait for a G3 thread",
-        "inProgress": "Waiting for a G3 thread",
-        "other": "Waiting for a G3 thread",
-        "stopped": "Stopped waiting for a G3 thread"
+        "completed": "Oczekiwano na wątek G3",
+        "declined": "Odrzucono oczekiwanie na wątek G3",
+        "failed": "Nie udało się doczekać na wątek G3",
+        "inProgress": "Oczekiwanie na wątek G3",
+        "other": "Oczekiwanie na wątek G3",
+        "stopped": "Zatrzymano oczekiwanie na wątek G3"
       }
     ]
   ],
@@ -5124,12 +5124,12 @@
       "status",
       "select",
       {
-        "completed": "Requested an interrupt of a G3 thread",
-        "declined": "Declined to interrupt a G3 thread",
-        "failed": "Failed to interrupt a G3 thread",
-        "inProgress": "Interrupting a G3 thread",
-        "other": "Interrupting a G3 thread",
-        "stopped": "Stopped interrupting a G3 thread"
+        "completed": "Zażądano przerwania wątku G3",
+        "declined": "Odrzucono przerywanie wątku G3",
+        "failed": "Nie udało się przerwać wątku G3",
+        "inProgress": "Przerywanie wątku G3",
+        "other": "Przerywanie wątku G3",
+        "stopped": "Zatrzymano przerywanie wątku G3"
       }
     ]
   ],
@@ -5782,12 +5782,12 @@
       "status",
       "select",
       {
-        "completed": "Updated G3 thread metadata",
-        "declined": "Declined to update G3 thread metadata",
-        "failed": "Failed to update G3 thread metadata",
-        "inProgress": "Updating G3 thread metadata",
-        "other": "Updating G3 thread metadata",
-        "stopped": "Stopped updating G3 thread metadata"
+        "completed": "Zaktualizowano metadane wątku G3",
+        "declined": "Odrzucono aktualizowanie metadanych wątku G3",
+        "failed": "Nie udało się zaktualizować metadanych wątku G3",
+        "inProgress": "Aktualizowanie metadanych wątku G3",
+        "other": "Aktualizowanie metadanych wątku G3",
+        "stopped": "Zatrzymano aktualizowanie metadanych wątku G3"
       }
     ]
   ],
@@ -6240,15 +6240,15 @@
   "40c8e225eed10ca7": "Zaktualizuj zaplanowane zadanie",
   "0e50139ae52e8574": "Usuń zaplanowane zadanie",
   "426e688beafeafb5": "Poproś o sekret",
-  "a37c4ce4b1c3450a": "Create G3 threads",
-  "0fedd959cf0cd155": "Start a G3 thread",
-  "dae2a58331179ddd": "List G3 threads",
-  "2abf2b78066910c8": "Read a G3 thread",
-  "4ea737771fd44214": "Send to a G3 thread",
-  "c15cf70c5d647e38": "Wait for a G3 thread",
+  "a37c4ce4b1c3450a": "Utwórz wątki G3",
+  "0fedd959cf0cd155": "Uruchom wątek G3",
+  "dae2a58331179ddd": "Wyświetl listę wątków G3",
+  "2abf2b78066910c8": "Przeczytaj wątek G3",
+  "4ea737771fd44214": "Wyślij do wątku G3",
+  "c15cf70c5d647e38": "Zaczekaj na wątek G3",
   "6c0f36e93d8e8707": "Zatrzymaj przepływ pracy",
   "ad9eee7524568002": "Zaktualizuj oczekiwania w tle",
-  "6a164bb54eee7c5b": "Interrupt a G3 thread",
+  "6a164bb54eee7c5b": "Przerwij wątek G3",
   "c2df5bdda884d8bc": "Przekaż wątek do worktree git",
   "d27ed5407327d529": "Pobierz stan worktree wątku",
   "fc504215ae399b8d": "Pobierz stan przeglądarki podglądu",
@@ -6295,7 +6295,7 @@
   "b8f026420851a65e": "Przeszukaj treść wątku",
   "5f92fd5ae0997594": "Przeczytaj transfery wątków",
   "51dba0dc3fafe4af": "Zorganizuj wątek",
-  "e3cb2cd35b38a70f": "Update G3 thread metadata",
+  "e3cb2cd35b38a70f": "Zaktualizuj metadane wątku G3",
   "bfe15d7f26aa7012": "Wyświetl listę gałęzi workspace",
   "509b376752a0aaac": "Wyświetl listę kart podglądu",
   "289a225a6b746ff3": "Zamknij kartę podglądu",
@@ -16647,7 +16647,7 @@
   "20f3cb39c1f669d7": "Nie udało się wyłączyć dostawcy ACP",
   "47d6ece51d3ebbb2": "Nie udało się wylogować z agenta ACP",
   "d625821545e3ae43": "Sesje natywne",
-  "b0cf5a8e437bc81a": "Resume agent-owned conversations as G3 threads.",
+  "b0cf5a8e437bc81a": "Wznawiaj rozmowy agenta jako wątki G3.",
   "e516960215bf709e": "Dodaj projekt przed importowaniem sesji.",
   "8b3cdd5bc557db66": "Wylogowywanie",
   "5271f62a8c9e39ef": "Wyloguj się",
@@ -17438,7 +17438,7 @@
   "90f46dbf8782cfde": "Połącz",
   "2c2103f711ffceb5": "Wypróbuj logowanie w przeglądarce",
   "f2400365e53495c3": "Inne sposoby połączenia",
-  "67f3e4c36fb19c34": "Use G3 desktop for automatic return",
+  "67f3e4c36fb19c34": "Użyj G3 na komputerze do automatycznego powrotu",
   "ee07cdc25d1562d0": "Zaktualizuj Codex",
   "c4e68ca143d1cb28": "Zmień konto",
   "d356add77d113720": "Rozłącz",
@@ -18582,7 +18582,7 @@
   "7649181bd2173f19": "Automatyczne",
   "a0027242afc82925": "Agenci nie wysyłają zespołowi T3 żadnych informacji zwrotnych.",
   "c42c3d45de8074ab": "Gdy o to poprosisz, agenci pokazują Ci krótki raport o G3 Code i wysyłają go zespołowi T3, jeśli wyrazisz zgodę.",
-  "83da516297d6b128": "Agents also report G3 Code problems they hit on their own, such as a G3 tool that failed.",
+  "83da516297d6b128": "Agenci zgłaszają też samodzielnie napotkane problemy z G3 Code, na przykład narzędzie G3, które zawiodło.",
   "9d32746c0e493ffb": "Beta",
   "305873990baf4738": "Grupuj wątki panelu bocznego w foldery projektów. Przypięte wątki zostają na górze, a Uśpione i Dokończone pod folderami.",
   "ccc1e5c173b087a2": "Nieciekawy panel boczny (grupowanie po projekcie)",
@@ -19453,7 +19453,7 @@
   "400a0f9306c4cf67": "Renderer",
   "c087e1da0dc9378b": "Electron utility",
   "3cbac41eddac50a5": "Monitor",
-  "9caa3aad95e00b68": "G3 process",
+  "9caa3aad95e00b68": "Proces G3",
   "addc78bb457301d6": "Bajty pamięci masowej",
   "dbcb24b060cb8669": "Bajty logiczne",
   "002cdca641ce0cb6": "Wszystkie bajty we/wy",
@@ -19595,7 +19595,7 @@
   "cd6fd6913adfa373": "Liczba",
   "4d05417a58dd4fc2": "Nie zarejestrowano jeszcze żadnego instrumentowanego we/wy aplikacji.",
   "ca04162de1fbce83": "Odśwież migawkę telemetrii",
-  "1beef35068e678dd": "G3 system footprint",
+  "1beef35068e678dd": "Ślad systemu G3",
   "68adbf70a881158a": "Dynamiczne natywne liczniki dla serwera, dostawców, terminali, procesów aplikacji komputerowej i samego monitora.",
   "d8aa38c63052c605": "Ponów monitor",
   "1486685f8451aff4": "Stan hosta",
@@ -19612,7 +19612,7 @@
     }
   ],
   "e3f32bcf2e8f7f4e": "Bajty logiczne według operacji",
-  "5d4385d6526dc0af": "Native counters identify which process is reading or writing. These application-level counters identify known G3 operations so process spikes can be correlated with specific persistence and logging paths.",
+  "5d4385d6526dc0af": "Natywne liczniki wskazują, który proces odczytuje lub zapisuje. Te liczniki na poziomie aplikacji wskazują znane operacje G3, dzięki czemu skoki procesów można powiązać z konkretnymi ścieżkami trwałości i logowania.",
   "e3349eb2353ee27c": "Zatwierdzanie nowych urządzeń jest wyłączone, więc odwołane urządzenie zalogowane do Twojego konta T3 Connect może połączyć się ponownie samodzielnie.",
   "080160002915c666": "Wymagaj zatwierdzenia nowych urządzeń",
   "73dd0f86f5363431": "Urządzenie musi zostać tu zatwierdzone, zanim będzie mogło połączyć się ponownie.",
@@ -22594,7 +22594,7 @@
   ],
   "5b43574dce682f85": "Wystąpił błąd",
   "f923e3ed6cf7fd31": "Uśpij wątek",
-  "615d2fdc0a93bb24": "Woke",
+  "615d2fdc0a93bb24": "Obudzony",
   "9440a93941cd8f94": "Konfigurowanie",
   "9d97a7f9e1151ede": "Cel",
   "a64bf8a49e0b84ca": "Pracuje",
@@ -23467,7 +23467,7 @@
   "ffcc98184d347eb2": ["Mapowania modeli nie mogą tworzyć cyklu na ", ["target"], "."],
   "bb73dd0d9c91a45a": "Zaktualizuj serwer, aby mapować modele",
   "00933e00ea3ba26b": "Nie udało się zapisać. Spróbuj ponownie.",
-  "655e5ff47f47156c": ["Resets ", ["resetsAt"]],
+  "655e5ff47f47156c": ["Resetuje się ", ["resetsAt"]],
   "99a4c3e88fad5453": "Limity",
   "d62deebbf56a21aa": "Ostatnie 24 godziny",
   "31d67745f32ff01e": "7 dni",
