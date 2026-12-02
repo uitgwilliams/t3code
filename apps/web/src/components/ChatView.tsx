@@ -129,7 +129,7 @@ import {
   deriveWorkspaceMutationId,
   isCompleteTurnItemRow,
   isProjectLeadUnlocked,
-  resolveWorkerLead,
+  resolveWorkerLeadState,
   setProjectLeadUnlocked,
   shouldShowLoadEarlierControl,
   subscribeProjectLeadUnlocks,
@@ -314,6 +314,7 @@ import {
   resolveThreadDetailRef,
   useEnvironmentSupportsServerBrowser,
   useProject,
+  useProjects,
   useThreadShell,
   useQuietThreadProjection,
   useThreadUpdatedAt,
@@ -1253,20 +1254,28 @@ export default function ChatView(props: ChatViewProps) {
   const activeProject = useProject(activeProjectRef);
   const delegationParentRef = isServerThread ? workerDelegationParentRef(activeThread) : null;
   const delegationParent = useThreadShell(delegationParentRef);
-  const delegationParentProjectRef = delegationParent
-    ? scopeProjectRef(delegationParent.environmentId, delegationParent.projectId)
-    : null;
-  const delegationParentProject = useProject(delegationParentProjectRef);
-  const workerLead = resolveWorkerLead(delegationParentProject, delegationParent, activeThread);
-  const projectLeadRef = workerLead
-    ? scopeThreadRef(workerLead.environmentId, workerLead.id)
-    : null;
+  const projects = useProjects();
+  const workerLeadState = resolveWorkerLeadState(projects, delegationParent, activeThread);
+  const workerLead = workerLeadState.status === "live" ? workerLeadState.lead : null;
+  const projectLeadRef =
+    workerLeadState.status === "live"
+      ? scopeThreadRef(workerLeadState.lead.environmentId, workerLeadState.lead.id)
+      : workerLeadState.status === "unavailable"
+        ? workerLeadState.leadRef
+        : null;
+  const workerLeadTitle =
+    workerLeadState.status === "live"
+      ? workerLeadState.lead.title
+      : workerLeadState.status === "unavailable"
+        ? workerLeadState.title
+        : null;
+  const hasWorkerLeadGuard = workerLeadState.status !== "none";
   const unlockedForLead = useSyncExternalStore(
     subscribeProjectLeadUnlocks,
     () => isProjectLeadUnlocked(routeThreadKey),
     () => false,
   );
-  const directToWorker = workerLead !== null && unlockedForLead;
+  const directToWorker = hasWorkerLeadGuard && unlockedForLead;
   function messageProjectLead() {
     if (!projectLeadRef || !workerLead || !activeThread) return;
     const store = useComposerDraftStore.getState();
@@ -3217,12 +3226,12 @@ export default function ChatView(props: ChatViewProps) {
     setThreadError,
   });
   const showLeadRunBanner =
-    workerLead !== null &&
+    hasWorkerLeadGuard &&
     !directToWorker &&
     pendingApprovals.length === 0 &&
     pendingUserInputs.length === 0;
   const { onSend, onExplicitSend, captureDetachedSend } = useComposerSend({
-    workerLead,
+    workerLeadState,
     environmentId,
     routeThreadKey,
     currentRouteThreadKeyRef,
@@ -3979,14 +3988,11 @@ export default function ChatView(props: ChatViewProps) {
                                 onLock={() => setProjectLeadUnlocked(routeThreadKey, false)}
                               />
                             ) : null}
-                            {composerMounted &&
-                            showLeadRunBanner &&
-                            workerLead &&
-                            projectLeadRef ? (
+                            {composerMounted && showLeadRunBanner && hasWorkerLeadGuard ? (
                               <LeadRunBanner
-                                lead={projectLeadRef}
-                                title={workerLead.title}
-                                onMessageLead={messageProjectLeadStable}
+                                lead={workerLead ? projectLeadRef : null}
+                                title={workerLeadTitle}
+                                onMessageLead={workerLead ? messageProjectLeadStable : undefined}
                                 onUnlock={unlockProjectLeadStable}
                                 onInterrupt={onInterruptStable}
                                 canInterrupt={canInterruptRunningThread}
@@ -4002,11 +4008,13 @@ export default function ChatView(props: ChatViewProps) {
                                     ? gt("Message {title} about this thread…", {
                                         title: workerLead.title,
                                       })
-                                    : directToWorker &&
-                                        pendingApprovals.length === 0 &&
-                                        pendingUserInputs.length === 0
-                                      ? gt("Message this thread directly…")
-                                      : undefined
+                                    : showLeadRunBanner && workerLeadState.status === "unavailable"
+                                      ? gt("Lead thread is unavailable")
+                                      : directToWorker &&
+                                          pendingApprovals.length === 0 &&
+                                          pendingUserInputs.length === 0
+                                        ? gt("Message this thread directly…")
+                                        : undefined
                                 }
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}

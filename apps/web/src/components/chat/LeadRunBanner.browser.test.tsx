@@ -23,6 +23,31 @@ it("shows the project lead marker beside the link to the lead", async () => {
   expect(screen.container.querySelector("svg.lucide-network")).toBeInTheDocument();
 });
 
+it("shows an unavailable state without a lead link or message lead button", async () => {
+  const onUnlock = vi.fn();
+  await using screen = await render(
+    <LeadRunBanner
+      lead={null}
+      title="Deleted PM"
+      onUnlock={onUnlock}
+      onInterrupt={vi.fn()}
+      canInterrupt={false}
+      canOperateThread
+      runId={null}
+    />,
+  );
+
+  await expect.element(screen.getByText("Run by Deleted PM")).toBeVisible();
+  await expect.element(screen.getByText("Lead thread is unavailable.")).toBeVisible();
+  expect(screen.container.querySelector("a")).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("button", { name: "Message lead" }))
+    .not.toBeInTheDocument();
+
+  await screen.getByRole("button", { name: "Send here anyway" }).click();
+  expect(onUnlock).toHaveBeenCalledOnce();
+});
+
 it("explains that both typed and dictated messages go directly when unlocked", async () => {
   const onLock = vi.fn();
   await using screen = await render(<LeadDirectNotice onLock={onLock} />);

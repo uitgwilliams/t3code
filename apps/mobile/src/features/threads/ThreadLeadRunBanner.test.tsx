@@ -77,6 +77,24 @@ describe("ThreadLeadRunBanner", () => {
     expect(onMessageLead).toHaveBeenCalledOnce();
   });
 
+  it("renders the unavailable state without a lead link or message lead button", () => {
+    captures.linkPresses.length = 0;
+    captures.buttons.length = 0;
+    const onUnlock = vi.fn();
+
+    const text = plainText(
+      renderToStaticMarkup(<ThreadLeadRunBanner title="Deleted PM" onUnlock={onUnlock} />),
+    );
+
+    expect(text).toContain("Run by Deleted PM");
+    expect(text).toContain("Lead thread is unavailable.");
+    expect(captures.linkPresses).toHaveLength(0);
+    expect(captures.buttons.map((button) => button.label)).toEqual(["Send here"]);
+
+    captures.buttons[0]!.onPress();
+    expect(onUnlock).toHaveBeenCalledOnce();
+  });
+
   it("renders the direct notice and locks back to the lead", () => {
     captures.linkPresses.length = 0;
     captures.buttons.length = 0;

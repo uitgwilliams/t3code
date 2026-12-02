@@ -1,20 +1,24 @@
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
-  resolveWorkerLead,
+  resolveWorkerLeadState,
   workerDelegationParentRef,
+  type WorkerLeadState,
 } from "@t3tools/client-runtime/state/threads";
 
-import { useProject, useThreadShell } from "./entities";
+import { useProjects, useThreadShell } from "./entities";
+
+export function useWorkerProjectLeadState(
+  thread: EnvironmentThreadShell | null | undefined,
+): WorkerLeadState<EnvironmentThreadShell> {
+  const delegationParentRef = workerDelegationParentRef(thread);
+  const delegationParent = useThreadShell(delegationParentRef);
+  const projects = useProjects();
+  return resolveWorkerLeadState(projects, delegationParent, thread);
+}
 
 export function useWorkerProjectLead(
   thread: EnvironmentThreadShell | null | undefined,
 ): EnvironmentThreadShell | null {
-  const delegationParentRef = workerDelegationParentRef(thread);
-  const delegationParent = useThreadShell(delegationParentRef);
-  const delegationParentProjectRef = delegationParent
-    ? scopeProjectRef(delegationParent.environmentId, delegationParent.projectId)
-    : null;
-  const delegationParentProject = useProject(delegationParentProjectRef);
-  return resolveWorkerLead(delegationParentProject, delegationParent, thread);
+  const state = useWorkerProjectLeadState(thread);
+  return state.status === "live" ? state.lead : null;
 }

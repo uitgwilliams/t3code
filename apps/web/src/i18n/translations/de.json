@@ -1860,6 +1860,7 @@
   "6b1c0d7732da6648": "Kontext konnte nicht komprimiert werden.",
   "bbbce20ad5d6790d": "{count, plural, one {{count} eingereiht} other {{count} eingereiht}}",
   "fc7cf168b969b917": "Nachricht an {title} zu diesem Thread…",
+  "f491020332dae223": "Leit-Thread ist nicht verfügbar",
   "3a894161d6278a8c": "Direkt an diesen Thread schreiben…",
   "2d3ad1215c5d8a52": "Diese Verbindung kann keine Threads ändern.",
   "86860f420c3af36a": "Rechner wird vorbereitet",
@@ -3850,7 +3851,17 @@
       }
     }
   ],
+  "0a36eac3cd74761d": [
+    "Ausgeführt von ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Ausgeführt vom Leit-Thread des Projekts",
   "2bf45a203a7e6313": "Nachrichten hier gehen an den Leit-Thread.",
+  "49f85cf0cefd4a04": "Leit-Thread ist nicht verfügbar.",
   "8796ea8b53edac32": "Trotzdem hier senden",
   "6efa0ebd49c7e226": "Nachricht an den Leit-Thread",
   "20882ff5d957bd7d": "Direkt an diesen Thread: Getippte und diktierte Nachrichten gehen mit !direct hierher.",
@@ -5115,6 +5126,8 @@
   "49ff70bd86ad6554": "Kein Pull Request passt zu {query}.",
   "df212af6691e3607": "In diesem Repository wurden keine Pull Requests gefunden.",
   "3fd6afd30a7c5f7e": "Thread konnte nicht fortgesetzt werden.",
+  "fd0a764b21fa1e88": "Leit-Thread ist nicht verfügbar. Sende direkt mit !direct oder entsperre den Thread.",
+  "078f6634ca385458": "Die Leit-Umgebung ist nicht verbunden. Sende direkt mit !direct oder entsperre den Thread.",
   "911a6569f6186971": "Anmerkung an Entwurf angehängt",
   "c7f1a1feb620ef35": "Senden ist gerade nicht möglich. Schließe die aktuelle Aktion ab und sende dann.",
   "ec460eacd0e94528": "Deine vorherige Nachricht wird noch gesendet.",
@@ -5142,6 +5155,7 @@
   "0830bd81f19bb753": "Sende Feedback zur Genehmigung ohne Anhänge oder zusätzlichen Kontext.",
   "02934daf8913625f": "Sende erneut, wenn es bereit ist.",
   "8e9ca1a7ed7c6e19": "Nachricht nicht gesendet",
+  "f1f922c6ca3a5504": "Anhänge konnten nicht hochgeladen werden.",
   "5cfc9eaa3322ecfa": "Ein neues Eingabefeld konnte nicht geöffnet werden",
   "435005ce29b8327d": "An {title} gesendet",
   "66809e616f33600c": "Öffnen",

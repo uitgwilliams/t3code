@@ -6,10 +6,10 @@ import { AppText } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 
 export function ThreadLeadRunBanner(props: {
-  readonly title: string;
-  readonly onOpenLead: () => void;
+  readonly title: string | null;
+  readonly onOpenLead?: (() => void) | undefined;
   readonly onUnlock: () => void;
-  readonly onMessageLead: () => void;
+  readonly onMessageLead?: (() => void) | undefined;
 }) {
   const gt = useGT();
   return (
@@ -24,20 +24,32 @@ export function ThreadLeadRunBanner(props: {
         </View>
         <View className="min-w-0 flex-1">
           <AppText numberOfLines={1} textRole="footnote" className="text-foreground">
-            <T>
-              Run by{" "}
-              <AppText
-                textRole="footnote"
-                accessibilityRole="link"
-                className="font-t3-bold text-foreground underline"
-                onPress={props.onOpenLead}
-              >
-                <Var>{props.title}</Var>
-              </AppText>
-            </T>
+            {props.onOpenLead !== undefined && props.title !== null ? (
+              <T>
+                Run by{" "}
+                <AppText
+                  textRole="footnote"
+                  accessibilityRole="link"
+                  className="font-t3-bold text-foreground underline"
+                  onPress={props.onOpenLead}
+                >
+                  <Var>{props.title}</Var>
+                </AppText>
+              </T>
+            ) : props.title !== null ? (
+              <T>
+                Run by <Var>{props.title}</Var>
+              </T>
+            ) : (
+              <T>Run by project lead</T>
+            )}
           </AppText>
           <AppText numberOfLines={1} textRole="caption" className="text-foreground-muted">
-            <T>Messages here go to the lead.</T>
+            {props.onOpenLead !== undefined ? (
+              <T>Messages here go to the lead.</T>
+            ) : (
+              <T>Lead thread is unavailable.</T>
+            )}
           </AppText>
         </View>
       </View>
@@ -51,15 +63,17 @@ export function ThreadLeadRunBanner(props: {
             onPress={props.onUnlock}
           />
         </View>
-        <View className="min-w-0 flex-1">
-          <Button
-            size="compact"
-            tone="primary"
-            fullWidth
-            label={gt("Message lead")}
-            onPress={props.onMessageLead}
-          />
-        </View>
+        {props.onMessageLead !== undefined ? (
+          <View className="min-w-0 flex-1">
+            <Button
+              size="compact"
+              tone="primary"
+              fullWidth
+              label={gt("Message lead")}
+              onPress={props.onMessageLead}
+            />
+          </View>
+        ) : null}
       </View>
     </View>
   );

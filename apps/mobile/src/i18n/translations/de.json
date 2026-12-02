@@ -1787,6 +1787,9 @@
   "bdf11d0dcd29fc4c": "Die eingereihte Nachricht konnte nicht gespeichert werden",
   "b02695b75d8b050d": "Deine Bearbeitung ist noch im Eingabefeld.",
   "6ad508d2af838010": "Sie wurde möglicherweise bereits gestartet. Deine Bearbeitung ist noch im Eingabefeld.",
+  "fd0a764b21fa1e88": "Leit-Thread ist nicht verfügbar. Sende direkt mit !direct oder entsperre den Thread.",
+  "2d3ad1215c5d8a52": "Diese Verbindung kann keine Threads ändern.",
+  "078f6634ca385458": "Die Leit-Umgebung ist nicht verbunden. Sende direkt mit !direct oder entsperre den Thread.",
   "2498db230c4b87b6": "Zu viel Kontext",
   "74e7e5c0536cda02": "Nebenchat nicht gestartet",
   "a0269861cbd8c727": "Eine Nebenfrage stellen",
@@ -1794,6 +1797,8 @@
   "d6783ef5e11f3e89": "Nebenchat konnte nicht gestartet werden.",
   "ed68b68e83ee61bf": "Starte zuerst einen {provider}-Thread",
   "c9852e2500018a3c": "Sende eine Nachricht, bevor du Feedback gibst.",
+  "f1f922c6ca3a5504": "Anhänge konnten nicht hochgeladen werden.",
+  "dbba8f04cf03156e": "Nachricht konnte nicht gesendet werden.",
   "7a4248cbd73fad20": "Die eingereihte Nachricht konnte nicht gespeichert werden.",
   "94d640e2a0d2e849": "Nebenchats können keine Nebenchats starten.",
   "3208297e5c0ed324": "Subagenten-Threads können keine Nebenchats starten.",
@@ -2470,7 +2475,6 @@
   "8284fdcae84900d1": "Thread konnte nicht erledigt werden",
   "e7b1e875d85c6799": "Erledigt-Status konnte nicht aufgehoben werden",
   "2c925c31823cd4f8": "Thread konnte nicht gelöscht werden",
-  "2d3ad1215c5d8a52": "Diese Verbindung kann keine Threads ändern.",
   "8523f86d3c21edf3": "Der Server dieser Umgebung unterstützt das Erledigen noch nicht. Aktualisiere den Server, um „Erledigen“ zu nutzen.",
   "0828126ed7f9d3f5": "Dieser Thread arbeitet gerade. Unterbrich ihn zuerst und versuch es dann erneut.",
   "3e36eba09bae8803": "Thread löschen?",
@@ -4791,6 +4795,7 @@
   "86ba20bb0ac0e5d0": "Sende Feedback, um diese Anfrage abzulehnen",
   "880aa376639f0b04": "Sende eine Nachricht, um abzulehnen und den Agenten umzulenken",
   "33199082b156a831": "Nachricht an {title}…",
+  "f491020332dae223": "Leit-Thread ist nicht verfügbar",
   "3a894161d6278a8c": "Direkt an diesen Thread schreiben…",
   "ef76f7e28f1a71f7": "Aufgabe wird gestartet…",
   "f496ce44f0581269": "Prompt-Link kopieren",
@@ -4943,7 +4948,17 @@
       }
     }
   ],
+  "0a36eac3cd74761d": [
+    "Ausgeführt von ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Ausgeführt vom Leit-Thread des Projekts",
   "2bf45a203a7e6313": "Nachrichten hier gehen an den Leit-Thread.",
+  "49f85cf0cefd4a04": "Leit-Thread ist nicht verfügbar.",
   "20882ff5d957bd7d": "Direkt an diesen Thread: Getippte und diktierte Nachrichten gehen mit !direct hierher.",
   "c789ca71fee32889": "Markdown-Bild",
   "b544b6d03b40aa09": "Bild nicht verfügbar. {detail}",

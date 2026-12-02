@@ -1,14 +1,27 @@
 import { createMemoryHistory } from "@tanstack/react-router";
+import {
+  RelayConnectionRegistration,
+  RelayConnectionTarget,
+} from "@t3tools/client-runtime/connection";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { setProjectLeadUnlocked } from "@t3tools/client-runtime/state/threads";
 import {
+  EnvironmentId,
   ProjectId,
+  ThreadId,
+  WS_METHODS,
+  type OrchestrationProjectShell,
+  type OrchestrationV2Command,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadStreamItem,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import type * as Stream from "effect/Stream";
 import { expect, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -16,11 +29,15 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { testWithCleanComposerDrafts as it } from "../../test/cleanComposerDrafts";
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
+import { environmentCatalog } from "~/connection/catalog";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { environmentShell } from "~/state/shell";
 import {
   ENVIRONMENT_ID,
+  answerRpc,
   dispatchedCommands,
   emitThreadEvent,
   installFakeEnvironment,
@@ -30,50 +47,364 @@ import {
 import { act, render } from "../../test/render";
 
 type ThreadShellPatch = Partial<
-  Pick<OrchestrationV2ThreadShell, "delegatedFrom" | "lineage" | "createdBy">
+  Pick<
+    OrchestrationV2ThreadShell,
+    | "delegatedFrom"
+    | "lineage"
+    | "createdBy"
+    | "deletedAt"
+    | "archivedAt"
+    | "latestRunRequestedAt"
+    | "latestRunStartedAt"
+    | "latestRunCompletedAt"
+  >
 >;
 
+const REMOTE_ENV_ID = EnvironmentId.make("remote-lead-env");
+
+const PNG = Uint8Array.from(
+  atob(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+  ),
+  (char) => char.charCodeAt(0),
+);
+
 const threadPatches = vi.hoisted(() => new Map<string, ThreadShellPatch>());
+const primaryShell = vi.hoisted(() => ({
+  refresh: null as (() => Promise<void>) | null,
+  sequence: 10,
+}));
+const scopeOverrides = vi.hoisted(() => new Map<string, boolean>());
+const remoteScenario = vi.hoisted(() => ({
+  environmentId: "remote-lead-env" as EnvironmentId,
+  active: false,
+  projects: [] as OrchestrationProjectShell[],
+  threads: [] as ReturnType<typeof threadWithHistory>[],
+  dispatched: [] as OrchestrationV2Command[],
+  rejectError: null as string | null,
+}));
+
+vi.mock("../state/session", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../state/session")>();
+  return {
+    ...actual,
+    readEnvironmentScope: ((
+      environmentId: Parameters<typeof actual.readEnvironmentScope>[0],
+      scope: Parameters<typeof actual.readEnvironmentScope>[1],
+    ) =>
+      scopeOverrides.has(environmentId)
+        ? scopeOverrides.get(environmentId)!
+        : actual.readEnvironmentScope(environmentId, scope)) as typeof actual.readEnvironmentScope,
+  };
+});
 
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
-  const [actual, contracts, { fakeDriver }, Effect, Layer, Stream] = await Promise.all([
-    importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
-    import("@t3tools/contracts"),
-    import("../../test/fakeEnvironment"),
-    import("effect/Effect"),
-    import("effect/Layer"),
-    import("effect/Stream"),
-  ]);
+  const [actual, contracts, { fakeDriver }, DateTime, Effect, Layer, Queue, Stream] =
+    await Promise.all([
+      importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
+      import("@t3tools/contracts"),
+      import("../../test/fakeEnvironment"),
+      import("effect/DateTime"),
+      import("effect/Effect"),
+      import("effect/Layer"),
+      import("effect/Queue"),
+      import("effect/Stream"),
+    ]);
   const patchShell = (shell: OrchestrationV2ThreadShell): OrchestrationV2ThreadShell => {
     const patch = threadPatches.get(shell.id);
     return patch ? { ...shell, ...patch } : shell;
+  };
+  const REMOTE_AT = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
+  const remoteEnvId = contracts.EnvironmentId.make(remoteScenario.environmentId);
+  const makeRemoteShell = (
+    thread: ReturnType<typeof threadWithHistory>,
+  ): OrchestrationV2ThreadShell => {
+    const modelSelection = thread.modelSelection ?? {
+      instanceId: "codex" as never,
+      model: "gpt-5.4",
+    };
+    const latest = thread.runs.at(-1);
+    const base: OrchestrationV2ThreadShell = {
+      id: thread.id,
+      projectId: thread.projectId ?? contracts.ProjectId.make("remote-pm-project"),
+      title: thread.title,
+      providerInstanceId: modelSelection.instanceId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: "main",
+      worktreePath: null,
+      activeProviderThreadId: thread.providerThreads?.[0]?.id ?? null,
+      lineage: {
+        rootThreadId: thread.id,
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
+      forkedFrom: null,
+      createdBy: "user",
+      creationSource: "web",
+      latestRunId: latest?.id ?? null,
+      activeRunId: null,
+      status: latest ? "completed" : "idle",
+      pendingRuntimeRequest: null,
+      latestVisibleMessage: null,
+      latestUserMessageAt: REMOTE_AT,
+      hasActionableProposedPlan: false,
+      itemCount: thread.items.length,
+      visibleItemCount: thread.items.length,
+      createdAt: REMOTE_AT,
+      updatedAt: REMOTE_AT,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: REMOTE_AT,
+      deletedAt: null,
+    };
+    return patchShell(base);
+  };
+  const makeRemoteProjection = (thread: ReturnType<typeof threadWithHistory>) => {
+    const shell = makeRemoteShell(thread);
+    return {
+      thread: {
+        id: shell.id,
+        projectId: shell.projectId,
+        title: shell.title,
+        providerInstanceId: shell.providerInstanceId,
+        modelSelection: shell.modelSelection,
+        runtimeMode: shell.runtimeMode,
+        interactionMode: shell.interactionMode,
+        branch: shell.branch,
+        worktreePath: shell.worktreePath,
+        activeProviderThreadId: shell.activeProviderThreadId,
+        lineage: shell.lineage,
+        forkedFrom: shell.forkedFrom,
+        createdBy: shell.createdBy,
+        creationSource: shell.creationSource,
+        createdAt: REMOTE_AT,
+        updatedAt: REMOTE_AT,
+        archivedAt: shell.archivedAt,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: REMOTE_AT,
+        deletedAt: shell.deletedAt,
+      },
+      runs: [...thread.runs],
+      attempts: [],
+      nodes: [],
+      subagents: [],
+      providerSessions: [],
+      providerThreads: [...(thread.providerThreads ?? [])],
+      providerTurns: [],
+      runtimeRequests: [...(thread.runtimeRequests ?? [])],
+      messages: [],
+      plans: [],
+      turnItems: [...thread.items],
+      checkpointScopes: [],
+      checkpoints: [],
+      contextHandoffs: [],
+      contextTransfers: [],
+      visibleTurnItems: thread.items.map((item, position) => ({
+        position,
+        visibility: "local" as const,
+        sourceThreadId: thread.id,
+        sourceItemId: item.id,
+        item,
+      })),
+      updatedAt: REMOTE_AT,
+    };
   };
   const wrappedDriver: FakeDriver = {
     ...fakeDriver,
     connect: (entry) =>
       fakeDriver.connect(entry).pipe(
-        Effect.map((lease) => {
+        Effect.flatMap((lease) => {
+          if (entry.target.environmentId === remoteEnvId && remoteScenario.active) {
+            return lease.session.initialConfig.pipe(
+              Effect.map((baseConfig) => {
+                const remoteConfig = {
+                  ...baseConfig,
+                  environment: {
+                    ...baseConfig.environment,
+                    environmentId: remoteEnvId,
+                    label: "Remote PM host",
+                  },
+                };
+                const baseClient = lease.session.client;
+                const client = new Proxy(baseClient, {
+                  get: (target, method, receiver) => {
+                    const fn = Reflect.get(target, method, receiver) as (input: never) => unknown;
+                    if (method === contracts.ORCHESTRATION_V2_WS_METHODS.subscribeShell) {
+                      return () =>
+                        Stream.concat(
+                          Stream.fromIterable([
+                            {
+                              kind: "snapshot" as const,
+                              snapshot: {
+                                schemaVersion: 1,
+                                snapshotSequence: 1,
+                                projects: remoteScenario.projects,
+                                threads: remoteScenario.threads.map(makeRemoteShell),
+                                archivedThreads: [],
+                              },
+                            },
+                            { kind: "synchronized" as const },
+                          ]),
+                          Stream.never,
+                        );
+                    }
+                    if (method === contracts.ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
+                      return (input: { readonly threadId: ThreadId }) => {
+                        const thread = remoteScenario.threads.find(
+                          (candidate) => candidate.id === input.threadId,
+                        );
+                        if (!thread) return Stream.never;
+                        return Stream.concat(
+                          Stream.fromIterable([
+                            {
+                              kind: "snapshot" as const,
+                              snapshotSequence: 1,
+                              projection: makeRemoteProjection(thread),
+                            },
+                            { kind: "synchronized" as const },
+                          ]),
+                          Stream.never,
+                        );
+                      };
+                    }
+                    if (method === contracts.ORCHESTRATION_V2_WS_METHODS.getThreadFamily) {
+                      return (input: { readonly threadId: ThreadId }) =>
+                        Effect.succeed({
+                          snapshotSequence: 1,
+                          threads: remoteScenario.threads
+                            .filter((thread) => thread.id === input.threadId)
+                            .map(makeRemoteShell),
+                        });
+                    }
+                    if (method === contracts.ORCHESTRATION_V2_WS_METHODS.dispatchCommand) {
+                      return (command: OrchestrationV2Command) => {
+                        if (remoteScenario.rejectError !== null) {
+                          return Effect.fail(
+                            new contracts.OrchestrationV2DispatchCommandError({
+                              commandId: command.commandId,
+                              commandType: command.type,
+                              message: remoteScenario.rejectError,
+                            }),
+                          );
+                        }
+                        remoteScenario.dispatched.push(command);
+                        return Effect.succeed({ sequence: remoteScenario.dispatched.length });
+                      };
+                    }
+                    if (method === contracts.WS_METHODS.attachmentsCreateUploadUrl) {
+                      return () =>
+                        Effect.succeed({
+                          attachmentId: "remote-upload-1",
+                          relativeUrl: "/upload",
+                          expiresAt: 0,
+                        });
+                    }
+                    if (method === contracts.WS_METHODS.assetsCreateUrl) {
+                      return () =>
+                        Effect.succeed({
+                          relativeUrl: "/remote-upload-1",
+                          expiresAt: 0,
+                        });
+                    }
+                    if (method === contracts.WS_METHODS.subscribeServerConfig) {
+                      return () =>
+                        Stream.concat(
+                          Stream.fromIterable([
+                            {
+                              version: 1 as const,
+                              type: "snapshot" as const,
+                              config: remoteConfig,
+                            },
+                          ]),
+                          Stream.never,
+                        );
+                    }
+                    return fn;
+                  },
+                });
+                return {
+                  ...lease,
+                  prepared: {
+                    ...lease.prepared,
+                    environmentId: remoteEnvId,
+                    label: "Remote PM host",
+                  },
+                  session: {
+                    ...lease.session,
+                    initialConfig: Effect.succeed(remoteConfig),
+                    subscribeServerConfig: () =>
+                      Stream.concat(
+                        Stream.fromIterable([
+                          { version: 1 as const, type: "snapshot" as const, config: remoteConfig },
+                        ]),
+                        Stream.never,
+                      ),
+                    client: client as unknown as typeof lease.session.client,
+                  },
+                };
+              }),
+            );
+          }
           const baseClient = lease.session.client;
           const client = new Proxy(baseClient, {
             get: (target, method, receiver) => {
               const fn = Reflect.get(target, method, receiver) as (input: never) => unknown;
               if (method === contracts.ORCHESTRATION_V2_WS_METHODS.subscribeShell) {
-                return (input: never) =>
-                  (fn(input) as Stream.Stream<OrchestrationV2ShellStreamItem>).pipe(
-                    Stream.map((item) =>
-                      item.kind === "snapshot"
-                        ? {
-                            ...item,
-                            snapshot: {
-                              ...item.snapshot,
-                              threads: item.snapshot.threads.map(patchShell),
-                            },
+                return (input: never) => {
+                  const mapItem = (
+                    item: OrchestrationV2ShellStreamItem,
+                  ): OrchestrationV2ShellStreamItem =>
+                    item.kind === "snapshot"
+                      ? {
+                          ...item,
+                          snapshot: {
+                            ...item.snapshot,
+                            threads: item.snapshot.threads.map(patchShell),
+                          },
+                        }
+                      : item.kind === "thread.updated"
+                        ? { ...item, thread: patchShell(item.thread) }
+                        : item;
+                  const extra = Stream.callback<OrchestrationV2ShellStreamItem>((queue) =>
+                    Effect.acquireRelease(
+                      Effect.sync(() => {
+                        primaryShell.refresh = async () => {
+                          for await (const first of Stream.toAsyncIterable(
+                            (fn(input) as Stream.Stream<OrchestrationV2ShellStreamItem>).pipe(
+                              Stream.take(1),
+                            ),
+                          )) {
+                            if (first.kind === "snapshot") {
+                              primaryShell.sequence += 1;
+                              const mapped = mapItem({
+                                ...first,
+                                snapshot: {
+                                  ...first.snapshot,
+                                  snapshotSequence: primaryShell.sequence,
+                                },
+                              });
+                              Queue.offerUnsafe(queue, mapped);
+                              Queue.offerUnsafe(queue, { kind: "synchronized" as const });
+                            }
+                            break;
                           }
-                        : item.kind === "thread.updated"
-                          ? { ...item, thread: patchShell(item.thread) }
-                          : item,
-                    ),
+                        };
+                      }),
+                      () =>
+                        Effect.sync(() => {
+                          primaryShell.refresh = null;
+                        }),
+                    ).pipe(Effect.asVoid),
                   );
+                  return (fn(input) as Stream.Stream<OrchestrationV2ShellStreamItem>).pipe(
+                    Stream.map(mapItem),
+                    Stream.merge(extra),
+                  );
+                };
               }
               if (method === contracts.ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
                 return (input: never) =>
@@ -97,10 +428,10 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
               return fn;
             },
           });
-          return {
+          return Effect.succeed({
             ...lease,
             session: { ...lease.session, client: client as unknown as typeof lease.session.client },
-          };
+          });
         }),
       ),
   };
@@ -194,9 +525,22 @@ function makeProjectLeadScenario() {
   };
 }
 
+async function refreshPrimaryShell() {
+  if (!primaryShell.refresh) return;
+  const targetSequence = primaryShell.sequence + 1;
+  await primaryShell.refresh();
+  await vi.waitFor(() => {
+    const state = appAtomRegistry.get(environmentShell.stateValueAtom(ENVIRONMENT_ID));
+    expect(Option.getOrUndefined(state.snapshot)?.snapshotSequence).toBeGreaterThanOrEqual(
+      targetSequence,
+    );
+  });
+}
+
 it("routes locked and relocked worker sends to the PM and unlocked sends to the worker", async () => {
   using scenario = makeProjectLeadScenario();
   const { lead, worker, ordinary, leadRef, workerRef } = scenario;
+  await refreshPrimaryShell();
   await page.viewport(1400, 900);
   const router = getRouter(
     createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worker.id}`] }),
@@ -414,6 +758,7 @@ it("routes locked and relocked worker sends to the PM and unlocked sends to the 
 it("shows LeadRunBanner only on delegated workers and keeps peers unbannered", async () => {
   using scenario = makeProjectLeadScenario();
   const { subagentWorker, humanInPmProject, schedulesHolder, unrelatedAgent, ordinary } = scenario;
+  await refreshPrimaryShell();
   await page.viewport(1400, 900);
   const router = getRouter(
     createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${subagentWorker.id}`] }),
@@ -466,4 +811,366 @@ it("shows LeadRunBanner only on delegated workers and keeps peers unbannered", a
   await expect.element(page.getByText(`Answer 0 for ${ordinary.id}.`)).toBeVisible();
   await expect.element(editor).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Message lead" })).not.toBeInTheDocument();
+});
+
+function acceptAttachmentUploads(hold?: {
+  readonly promise: Promise<void>;
+  readonly onStart?: () => void;
+}): Disposable {
+  const mint = answerRpc(WS_METHODS.attachmentsCreateUploadUrl, () =>
+    Effect.succeed({ attachmentId: "upload-1", relativeUrl: "/upload", expiresAt: 0 }),
+  );
+  const verify = answerRpc(WS_METHODS.assetsCreateUrl, () =>
+    Effect.succeed({ relativeUrl: "/upload-1", expiresAt: 0 }),
+  );
+  const status = vi.spyOn(XMLHttpRequest.prototype, "status", "get").mockReturnValue(200);
+  const send = vi.spyOn(XMLHttpRequest.prototype, "send").mockImplementation(function (
+    this: XMLHttpRequest,
+  ) {
+    if (hold) {
+      hold.onStart?.();
+      void hold.promise.then(() => {
+        queueMicrotask(() => {
+          this.dispatchEvent(new ProgressEvent("load"));
+          this.dispatchEvent(new ProgressEvent("loadend"));
+        });
+      });
+      return;
+    }
+    queueMicrotask(() => {
+      this.dispatchEvent(new ProgressEvent("load"));
+      this.dispatchEvent(new ProgressEvent("loadend"));
+    });
+  });
+  return {
+    [Symbol.dispose]: () => {
+      send.mockRestore();
+      status.mockRestore();
+      mint[Symbol.dispose]();
+      verify[Symbol.dispose]();
+    },
+  };
+}
+
+it("fails visibly when PM is missing or deleted, and honors explicit !direct while locked", async () => {
+  const deletedLeadId = ThreadId.make("deleted-lead-chat");
+  const orphanWorker = threadWithHistory("orphan-worker-chat", 1);
+
+  threadPatches.clear();
+  threadPatches.set(orphanWorker.id, {
+    delegatedFrom: { environmentId: ENVIRONMENT_ID, threadId: deletedLeadId, title: "Deleted PM" },
+    createdBy: "agent",
+  });
+
+  // Note: deletedLeadId is set as the default project's leadThreadId, but absent from fixtures.
+  using _environment = installFakeEnvironment([orphanWorker], {
+    acceptCommands: true,
+    leadThreadId: deletedLeadId,
+  });
+  await refreshPrimaryShell();
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    followUpBehavior: "queue",
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const orphanRef = scopeThreadRef(ENVIRONMENT_ID, orphanWorker.id);
+  using _cleanup = {
+    [Symbol.dispose]: () => {
+      setProjectLeadUnlocked(scopedThreadKey(orphanRef), false);
+      threadPatches.clear();
+    },
+  };
+  await page.viewport(1400, 900);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${orphanWorker.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  using _uploads = acceptAttachmentUploads();
+
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await expect.element(page.getByText(`Answer 0 for ${orphanWorker.id}.`)).toBeVisible();
+
+  await userEvent.click(editor);
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
+  editor
+    .element()
+    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  await expect.element(page.getByRole("img", { name: "shot.png" })).toBeVisible();
+  await userEvent.keyboard("Needs missing PM{Enter}");
+
+  await expect
+    .element(page.getByText("Lead thread is unavailable.", { exact: true }))
+    .toBeVisible();
+  await expect
+    .element(
+      page.getByText(
+        "Lead thread is unavailable. Send directly with !direct or unlock the thread.",
+      ),
+    )
+    .toBeVisible();
+  expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
+  expect(useComposerDraftStore.getState().getComposerDraft(orphanRef)?.prompt).toContain(
+    "Needs missing PM",
+  );
+  expect(useComposerDraftStore.getState().getComposerDraft(orphanRef)?.images).toHaveLength(1);
+
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Control>}a{/Control}!direct Override to orphan{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: orphanWorker.id,
+        text: "!direct Override to orphan",
+      }),
+    ),
+  );
+
+  await page.getByRole("button", { name: "Send here anyway" }).click();
+  await userEvent.click(editor);
+  await userEvent.keyboard("Unlocked orphan message{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: orphanWorker.id,
+        text: "!direct Unlocked orphan message",
+      }),
+    ),
+  );
+});
+
+it("honors !direct while locked on a live PM", async () => {
+  using scenario = makeProjectLeadScenario();
+  const { lead, worker } = scenario;
+  await refreshPrimaryShell();
+  await page.viewport(1400, 900);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worker.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+
+  await expect.element(page.getByText(`Answer 0 for ${worker.id}.`)).toBeVisible();
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.keyboard("!direct Direct while locked{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: worker.id,
+        text: "!direct Direct while locked",
+      }),
+    ),
+  );
+  expect(
+    dispatchedCommands().some(
+      (command) => command.type === "message.dispatch" && command.threadId === lead.id,
+    ),
+  ).toBe(false);
+});
+
+it("fails visibly when cross-env PM lacks operate grant or delivery fails, and delivers when connected and granted", async () => {
+  const remoteLead = { ...threadWithHistory("remote-pm-chat", 1), title: "Remote PM" };
+  const remoteProjectId = ProjectId.make("remote-pm-project");
+  const localWorker = threadWithHistory("cross-env-worker", 1);
+
+  threadPatches.clear();
+  threadPatches.set(localWorker.id, {
+    delegatedFrom: {
+      environmentId: REMOTE_ENV_ID,
+      threadId: remoteLead.id,
+      title: remoteLead.title,
+    },
+    createdBy: "agent",
+  });
+  remoteScenario.active = true;
+  remoteScenario.projects = [
+    {
+      id: remoteProjectId,
+      title: "Remote PM Project",
+      workspaceRoot: "/workspace/remote",
+      repositoryIdentity: null,
+      defaultModelSelection: null,
+      scripts: [],
+      leadThreadId: remoteLead.id,
+      createdAt: "2026-03-17T19:12:28.000Z",
+      updatedAt: "2026-03-17T19:12:28.000Z",
+    },
+  ];
+  remoteScenario.threads = [{ ...remoteLead, projectId: remoteProjectId }];
+  remoteScenario.dispatched = [];
+  remoteScenario.rejectError = null;
+  scopeOverrides.clear();
+
+  using _environment = installFakeEnvironment([localWorker], { acceptCommands: true });
+  await refreshPrimaryShell();
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    followUpBehavior: "queue",
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  await runAtomCommand(
+    appAtomRegistry,
+    environmentCatalog.register,
+    new RelayConnectionRegistration({
+      target: new RelayConnectionTarget({
+        environmentId: REMOTE_ENV_ID,
+        label: "Remote PM host",
+      }),
+    }),
+  );
+  const workerRef = scopeThreadRef(ENVIRONMENT_ID, localWorker.id);
+  await using _cleanup = {
+    [Symbol.asyncDispose]: async () => {
+      scopeOverrides.clear();
+      threadPatches.clear();
+      remoteScenario.active = false;
+      remoteScenario.projects = [];
+      remoteScenario.threads = [];
+      remoteScenario.dispatched = [];
+      remoteScenario.rejectError = null;
+      await runAtomCommand(appAtomRegistry, environmentCatalog.remove, REMOTE_ENV_ID);
+    },
+  };
+
+  await page.viewport(1400, 900);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${localWorker.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  using _uploads = acceptAttachmentUploads();
+
+  await expect.element(page.getByText(`Answer 0 for ${localWorker.id}.`)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
+
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
+  editor
+    .element()
+    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  await expect.element(page.getByRole("img", { name: "shot.png" })).toBeVisible();
+
+  // Missing operate grant on PM environment -> visible error, draft kept, never sent to worker.
+  scopeOverrides.set(REMOTE_ENV_ID, false);
+  await userEvent.keyboard("Check remote PM{Enter}");
+  await expect.element(page.getByText(/cannot change threads/i)).toBeVisible();
+  expect(useComposerDraftStore.getState().getComposerDraft(workerRef)?.prompt).toContain(
+    "Check remote PM",
+  );
+  expect(useComposerDraftStore.getState().getComposerDraft(workerRef)?.images).toHaveLength(1);
+  expect(remoteScenario.dispatched).toHaveLength(0);
+  expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
+
+  // Grant present, PM dispatch rejects -> visible error, draft kept.
+  scopeOverrides.set(REMOTE_ENV_ID, true);
+  remoteScenario.rejectError = "Remote PM failed";
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText(/Remote PM failed/)).toBeVisible();
+  expect(useComposerDraftStore.getState().getComposerDraft(workerRef)?.prompt).toContain(
+    "Check remote PM",
+  );
+  expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
+
+  // Grant present + connected + accepting -> delivered to remote PM.
+  remoteScenario.rejectError = null;
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(remoteScenario.dispatched).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: remoteLead.id,
+        text: expect.stringMatching(/^Re: \[.*\]\(.*cross-env-worker.*\)\nCheck remote PM$/),
+      }),
+    ),
+  );
+  await expect.element(page.getByText("Sent to Remote PM")).toBeVisible();
+  expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
+});
+
+it("clears worker sending state when relocked back to lead during an in-flight upload", async () => {
+  using scenario = makeProjectLeadScenario();
+  const { lead, worker } = scenario;
+  const runAt = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
+  threadPatches.set(worker.id, {
+    ...threadPatches.get(worker.id),
+    latestRunRequestedAt: runAt,
+    latestRunStartedAt: runAt,
+    latestRunCompletedAt: runAt,
+  });
+  await refreshPrimaryShell();
+  await page.viewport(1400, 900);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worker.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+
+  const uploadGate = Promise.withResolvers<void>();
+  using _uploads = acceptAttachmentUploads({ promise: uploadGate.promise });
+
+  await expect.element(page.getByText(`Answer 0 for ${worker.id}.`)).toBeVisible();
+  await page.getByRole("button", { name: "Send here anyway" }).click();
+
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
+  editor
+    .element()
+    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  await expect.element(page.getByRole("img", { name: "shot.png" })).toBeVisible();
+  await userEvent.keyboard("Upload while unlocked{Enter}");
+
+  await expect.element(page.getByRole("button", { name: "Submitting message" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to lead" }).click();
+  await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
+
+  uploadGate.resolve();
+
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: lead.id,
+        text: expect.stringMatching(
+          /^Re: \[.*\]\(.*project-lead-worker.*\)\nUpload while unlocked$/,
+        ),
+      }),
+    ),
+  );
+  expect(
+    dispatchedCommands().some(
+      (command) => command.type === "message.dispatch" && command.threadId === worker.id,
+    ),
+  ).toBe(false);
+
+  // Worker must not stay stuck in "sending" — spinner button must clear and follow-up must send.
+  await expect
+    .element(page.getByRole("button", { name: "Submitting message" }))
+    .not.toBeInTheDocument();
+  await userEvent.click(editor);
+  await userEvent.keyboard("Follow-up after relock{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: lead.id,
+        text: expect.stringMatching(
+          /^Re: \[.*\]\(.*project-lead-worker.*\)\nFollow-up after relock$/,
+        ),
+      }),
+    ),
+  );
+  expect(page.getByText("Still sending your previous message.").query()).toBeNull();
 });

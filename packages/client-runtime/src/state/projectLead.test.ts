@@ -9,6 +9,7 @@ import {
   directMessageForSubmission,
   formatLeadRoutedMessage,
   getProjectLeadUnlockToken,
+  isExplicitDirectMessage,
   isProjectLeadSchedulesHolder,
   isProjectLeadUnlocked,
   isProjectLeadWorker,
@@ -16,6 +17,7 @@ import {
   projectLeadThreadKey,
   resolveProjectLead,
   resolveWorkerLead,
+  resolveWorkerLeadState,
   resolveWorkerSendRoute,
   setProjectLeadUnlocked,
   subscribeProjectLeadUnlocks,
@@ -207,6 +209,38 @@ describe("projectLead", () => {
     expect(resolveWorkerLead(project, lead, human)).toBeNull();
     expect(resolveWorkerLead(project, lead, holder)).toBeNull();
     expect(resolveWorkerLead({ ...project, leadThreadId: null }, lead, subagent)).toBeNull();
+    expect(resolveWorkerLeadState([project], lead, delegated)).toEqual({ status: "live", lead });
+    expect(resolveWorkerLeadState([project], null, delegated)).toEqual({
+      status: "unavailable",
+      leadRef: { environmentId: envId, threadId: lead.id },
+      title: lead.title,
+    });
+    expect(
+      resolveWorkerLeadState(
+        [project],
+        { ...lead, deletedAt: "2026-06-20T01:00:00.000Z" },
+        subagent,
+      ),
+    ).toEqual({
+      status: "unavailable",
+      leadRef: { environmentId: envId, threadId: lead.id },
+      title: lead.title,
+    });
+    expect(
+      resolveWorkerLeadState(
+        [project],
+        { ...lead, archivedAt: "2026-06-20T01:00:00.000Z" },
+        delegated,
+      ),
+    ).toEqual({
+      status: "unavailable",
+      leadRef: { environmentId: envId, threadId: lead.id },
+      title: lead.title,
+    });
+    expect(resolveWorkerLeadState([project], null, holder)).toEqual({ status: "none" });
+    expect(resolveWorkerLeadState([{ ...project, leadThreadId: null }], null, delegated)).toEqual({
+      status: "none",
+    });
     expect(projectLeadThreadKey(lead)).toBe(`${envId}:${lead.id}`);
   });
 
@@ -224,17 +258,21 @@ describe("projectLead", () => {
     expect(formatLeadRoutedMessage("[worker](link)", "   ")).toBe("Re: [worker](link)");
   });
 
-  it("routes locked or relocked worker sends to lead and valid unlocked sends to worker", () => {
+  it("routes locked, blocked, !direct, and unlocked worker sends accurately", () => {
     const key = "env-local:worker-routing";
     const ref = "[worker](t3-thread://v2/env-local/worker)";
     try {
+      expect(isExplicitDirectMessage("!direct hello")).toBe(true);
+      expect(isExplicitDirectMessage("  !direct\nhello")).toBe(true);
+      expect(isExplicitDirectMessage("!directive hello")).toBe(false);
+
       expect(
         resolveWorkerSendRoute({
           text: "check status",
           workerText: "Ultrathink:\ncheck status",
           workerKey: key,
           workerReference: ref,
-          hasWorkerLead: true,
+          leadStatus: "live",
           directPermission: undefined,
         }),
       ).toEqual({
@@ -247,7 +285,33 @@ describe("projectLead", () => {
           text: "check status",
           workerKey: key,
           workerReference: ref,
-          hasWorkerLead: false,
+          leadStatus: "unavailable",
+          directPermission: undefined,
+        }),
+      ).toEqual({
+        target: "blocked",
+        reason: "lead_unavailable",
+      });
+
+      expect(
+        resolveWorkerSendRoute({
+          text: "!direct check unavailable",
+          workerKey: key,
+          workerReference: ref,
+          leadStatus: "unavailable",
+          directPermission: undefined,
+        }),
+      ).toEqual({
+        target: "worker",
+        text: "!direct check unavailable",
+      });
+
+      expect(
+        resolveWorkerSendRoute({
+          text: "check status",
+          workerKey: key,
+          workerReference: ref,
+          leadStatus: "none",
           directPermission: undefined,
         }),
       ).toEqual({
@@ -260,10 +324,23 @@ describe("projectLead", () => {
       expect(
         resolveWorkerSendRoute({
           text: "check status",
+          workerKey: key,
+          workerReference: ref,
+          leadStatus: "unavailable",
+          directPermission: token,
+        }),
+      ).toEqual({
+        target: "worker",
+        text: "!direct check status",
+      });
+
+      expect(
+        resolveWorkerSendRoute({
+          text: "check status",
           workerText: "Ultrathink:\ncheck status",
           workerKey: key,
           workerReference: ref,
-          hasWorkerLead: true,
+          leadStatus: "live",
           directPermission: token,
         }),
       ).toEqual({
@@ -276,7 +353,7 @@ describe("projectLead", () => {
           text: "/cost",
           workerKey: key,
           workerReference: ref,
-          hasWorkerLead: true,
+          leadStatus: "live",
           directPermission: token,
         }),
       ).toEqual({
@@ -290,7 +367,7 @@ describe("projectLead", () => {
           workerText: "",
           workerKey: key,
           workerReference: ref,
-          hasWorkerLead: true,
+          leadStatus: "live",
           directPermission: token,
         }),
       ).toEqual({
@@ -304,7 +381,7 @@ describe("projectLead", () => {
           text: "late dictation",
           workerKey: key,
           workerReference: ref,
-          hasWorkerLead: true,
+          leadStatus: "live",
           directPermission: token,
         }),
       ).toEqual({
@@ -318,12 +395,37 @@ describe("projectLead", () => {
           text: "stale token dictation",
           workerKey: key,
           workerReference: ref,
-          hasWorkerLead: true,
+          leadStatus: "live",
           directPermission: token,
         }),
       ).toEqual({
         target: "lead",
         text: `Re: ${ref}\nstale token dictation`,
+      });
+      expect(
+        resolveWorkerSendRoute({
+          text: "  !direct\ncheck status",
+          workerKey: key,
+          workerReference: ref,
+          leadStatus: "live",
+          directPermission: undefined,
+        }),
+      ).toEqual({
+        target: "worker",
+        text: "!direct\ncheck status",
+      });
+
+      expect(
+        resolveWorkerSendRoute({
+          text: "!directive check status",
+          workerKey: key,
+          workerReference: ref,
+          leadStatus: "live",
+          directPermission: undefined,
+        }),
+      ).toEqual({
+        target: "lead",
+        text: `Re: ${ref}\n!directive check status`,
       });
     } finally {
       setProjectLeadUnlocked(key, false);

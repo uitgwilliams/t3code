@@ -1787,6 +1787,9 @@
   "bdf11d0dcd29fc4c": "Não foi possível salvar a mensagem da fila",
   "b02695b75d8b050d": "Sua edição continua no editor de mensagens.",
   "6ad508d2af838010": "Ela pode já ter começado. Sua edição continua no editor de mensagens.",
+  "fd0a764b21fa1e88": "O thread principal está indisponível. Envie diretamente com !direct ou desbloqueie o thread.",
+  "2d3ad1215c5d8a52": "Esta conexão não pode alterar threads.",
+  "078f6634ca385458": "O ambiente principal não está conectado. Envie diretamente com !direct ou desbloqueie o thread.",
   "2498db230c4b87b6": "Contexto demais",
   "74e7e5c0536cda02": "Chat paralelo não iniciado",
   "a0269861cbd8c727": "Fazer uma pergunta paralela",
@@ -1794,6 +1797,8 @@
   "d6783ef5e11f3e89": "Não foi possível iniciar um chat paralelo.",
   "ed68b68e83ee61bf": "Inicie uma thread do {provider} primeiro",
   "c9852e2500018a3c": "Envie uma mensagem antes de enviar feedback.",
+  "f1f922c6ca3a5504": "Falha ao enviar os anexos.",
+  "dbba8f04cf03156e": "Falha ao enviar a mensagem.",
   "7a4248cbd73fad20": "Falha ao salvar a mensagem da fila.",
   "94d640e2a0d2e849": "Chats paralelos não podem iniciar chats paralelos.",
   "3208297e5c0ed324": "Threads de subagentes não podem iniciar chats paralelos.",
@@ -2470,7 +2475,6 @@
   "8284fdcae84900d1": "Não foi possível concluir a thread",
   "e7b1e875d85c6799": "Não foi possível reabrir a thread",
   "2c925c31823cd4f8": "Não foi possível excluir a thread",
-  "2d3ad1215c5d8a52": "Esta conexão não pode alterar threads.",
   "8523f86d3c21edf3": "O servidor deste ambiente ainda não permite concluir threads. Atualize o servidor para usar Concluir.",
   "0828126ed7f9d3f5": "Esta thread está trabalhando. Interrompa-a primeiro e tente novamente.",
   "3e36eba09bae8803": "Excluir thread?",
@@ -4785,6 +4789,7 @@
   "86ba20bb0ac0e5d0": "Envie um feedback para recusar esta solicitação",
   "880aa376639f0b04": "Envie uma mensagem para recusar e redirecionar o agente",
   "33199082b156a831": "Enviar mensagem para {title}…",
+  "f491020332dae223": "O thread principal está indisponível",
   "3a894161d6278a8c": "Enviar mensagem diretamente neste thread…",
   "ef76f7e28f1a71f7": "Iniciando a tarefa…",
   "f496ce44f0581269": "Copiar link do prompt",
@@ -4937,7 +4942,17 @@
       }
     }
   ],
+  "0a36eac3cd74761d": [
+    "Executado por ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Executado pelo thread principal do projeto",
   "2bf45a203a7e6313": "As mensagens digitadas aqui vão para o thread principal.",
+  "49f85cf0cefd4a04": "O thread principal está indisponível.",
   "20882ff5d957bd7d": "Direto para este thread: mensagens digitadas e ditadas vão para cá com !direct.",
   "c789ca71fee32889": "Imagem Markdown",
   "b544b6d03b40aa09": "Imagem indisponível. {detail}",

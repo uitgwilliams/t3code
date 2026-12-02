@@ -1861,6 +1861,7 @@
   "6b1c0d7732da6648": "Nie udało się skompaktować kontekstu.",
   "bbbce20ad5d6790d": "{count, plural, one {{count} w kolejce} few {{count} w kolejce} many {{count} w kolejce} other {{count} w kolejce}}",
   "fc7cf168b969b917": "Napisz do {title} w sprawie tego wątku…",
+  "f491020332dae223": "Wątek główny jest niedostępny",
   "3a894161d6278a8c": "Napisz bezpośrednio w tym wątku…",
   "2d3ad1215c5d8a52": "To połączenie nie może zmieniać wątków.",
   "86860f420c3af36a": "Przygotowywanie komputera",
@@ -3849,7 +3850,17 @@
       }
     }
   ],
+  "0a36eac3cd74761d": [
+    "Uruchomione przez ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Uruchomione przez wątek główny projektu",
   "2bf45a203a7e6313": "Wiadomości wpisane tutaj trafią do wątku głównego.",
+  "49f85cf0cefd4a04": "Wątek główny jest niedostępny.",
   "8796ea8b53edac32": "Wyślij mimo to w tym wątku",
   "6efa0ebd49c7e226": "Napisz do wątku głównego",
   "20882ff5d957bd7d": "Bezpośrednio do tego wątku: wiadomości wpisane i dyktowane trafiają tutaj z prefiksem !direct.",
@@ -5114,6 +5125,8 @@
   "49ff70bd86ad6554": "Żaden pull request nie pasuje do {query}.",
   "df212af6691e3607": "Nie znaleziono pull requestów w tym repozytorium.",
   "3fd6afd30a7c5f7e": "Nie udało się wznowić wątku.",
+  "fd0a764b21fa1e88": "Wątek główny jest niedostępny. Wyślij bezpośrednio za pomocą !direct lub odblokuj wątek.",
+  "078f6634ca385458": "Środowisko wątku głównego nie jest połączone. Wyślij bezpośrednio za pomocą !direct lub odblokuj wątek.",
   "911a6569f6186971": "Adnotacja dołączona do wersji roboczej",
   "c7f1a1feb620ef35": "Wysyłanie jest teraz niedostępne. Zakończ bieżącą akcję i wyślij.",
   "ec460eacd0e94528": "Trwa jeszcze wysyłanie Twojej poprzedniej wiadomości.",
@@ -5141,6 +5154,7 @@
   "0830bd81f19bb753": "Wyślij odpowiedź na zatwierdzenie bez załączników ani dodanego kontekstu.",
   "02934daf8913625f": "Wyślij ponownie, gdy będzie gotowe.",
   "8e9ca1a7ed7c6e19": "Wiadomość nie została wysłana",
+  "f1f922c6ca3a5504": "Nie udało się przesłać załączników.",
   "5cfc9eaa3322ecfa": "Nie udało się otworzyć nowego kompozytora",
   "435005ce29b8327d": "Wysłano do {title}",
   "66809e616f33600c": "Otwórz",

@@ -1861,6 +1861,7 @@
   "6b1c0d7732da6648": "Det gick inte att komprimera kontexten.",
   "bbbce20ad5d6790d": "{count, plural, one {{count} i kö} other {{count} i kö}}",
   "fc7cf168b969b917": "Skriv till {title} om den här tråden…",
+  "f491020332dae223": "Huvudtråden är inte tillgänglig",
   "3a894161d6278a8c": "Skriv direkt i den här tråden…",
   "2d3ad1215c5d8a52": "Den här anslutningen kan inte ändra trådar.",
   "86860f420c3af36a": "Förbereder dator",
@@ -3849,7 +3850,17 @@
       }
     }
   ],
+  "0a36eac3cd74761d": [
+    "Kördes av ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Körs av projektets huvudtråd",
   "2bf45a203a7e6313": "Meddelanden som skrivs här skickas till huvudtråden.",
+  "49f85cf0cefd4a04": "Huvudtråden är inte tillgänglig.",
   "8796ea8b53edac32": "Skicka hit ändå",
   "6efa0ebd49c7e226": "Skriv till huvudtråden",
   "20882ff5d957bd7d": "Direkt till den här tråden: skrivna och dikterade meddelanden skickas hit med !direct.",
@@ -5113,6 +5124,8 @@
   "49ff70bd86ad6554": "Ingen pull request matchar {query}.",
   "df212af6691e3607": "Inga pull requests hittades i det här repot.",
   "3fd6afd30a7c5f7e": "Kunde inte återuppta tråden.",
+  "fd0a764b21fa1e88": "Huvudtråden är inte tillgänglig. Skicka direkt med !direct eller lås upp tråden.",
+  "078f6634ca385458": "Huvudtrådens miljö är inte ansluten. Skicka direkt med !direct eller lås upp tråden.",
   "911a6569f6186971": "Anteckning bifogad till utkastet",
   "c7f1a1feb620ef35": "Det går inte att skicka just nu. Slutför den aktuella åtgärden och skicka sedan.",
   "ec460eacd0e94528": "Skickar fortfarande ditt förra meddelande.",
@@ -5140,6 +5153,7 @@
   "0830bd81f19bb753": "Skicka feedback om godkännandet utan bilagor eller tillagd kontext.",
   "02934daf8913625f": "Skicka igen när det är redo.",
   "8e9ca1a7ed7c6e19": "Meddelandet skickades inte",
+  "f1f922c6ca3a5504": "Det gick inte att ladda upp bilagor.",
   "5cfc9eaa3322ecfa": "Kunde inte öppna ett nytt inmatningsfält",
   "435005ce29b8327d": "Skickat till {title}",
   "66809e616f33600c": "Öppna",

@@ -134,7 +134,10 @@ import {
 } from "./queued-run-edit";
 import { msg, useLocale, useMessages } from "gt-react-native";
 import { m } from "../i18n/messages";
-import { setPendingConnectionError } from "./use-remote-environment-registry";
+import {
+  setPendingConnectionError,
+  useRemoteEnvironmentRuntime,
+} from "./use-remote-environment-registry";
 import { clearThreadComposerError, setThreadComposerError } from "./thread-composer-error";
 import {
   useSelectedThreadProjection,
@@ -145,7 +148,7 @@ import { enqueueThreadOutboxMessage } from "./thread-outbox";
 import { dispatchingQueuedMessageIdsAtom, useThreadOutboxMessages } from "./use-thread-outbox";
 import { threadEnvironment } from "./threads";
 import { useAtomCommand } from "./use-atom-command";
-import { useWorkerProjectLead } from "./use-worker-project-lead";
+import { useWorkerProjectLeadState } from "./use-worker-project-lead";
 
 const EMPTY_QUEUE_WORKFLOW_ATOM = Atom.make<null>(null).pipe(
   Atom.withLabel("mobile-thread-queue-workflow:empty"),
@@ -226,6 +229,14 @@ export function useThreadDraftForThread(input: {
   };
 }
 
+async function runWithCleanup<T>(work: () => Promise<T>, cleanup: () => void): Promise<T> {
+  try {
+    return await work();
+  } finally {
+    cleanup();
+  }
+}
+
 export function useThreadComposerState(input: {
   /** Forks the thread into a side chat that gets `message`; resolves false when it did not start. */
   readonly startSideChat: (
@@ -257,14 +268,26 @@ export function useThreadComposerState(input: {
     label: "edit queued message",
     reportFailure: false,
   });
+  const startThreadTurn = useAtomCommand(threadEnvironment.startTurn, {
+    reportFailure: false,
+  });
   const [isSavingQueuedEdit, setIsSavingQueuedEdit] = useState(false);
   const savingQueuedEditRef = useRef(false);
   const startingSideChatRef = useRef(false);
+  const sendingCrossEnvLeadRef = useRef(false);
 
   const selectedThreadKey = selectedThreadShell
     ? scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id)
     : null;
-  const workerLead = useWorkerProjectLead(selectedThreadShell);
+  const workerLeadState = useWorkerProjectLeadState(selectedThreadShell);
+  const workerLead = workerLeadState.status === "live" ? workerLeadState.lead : null;
+  const leadEnvironmentRuntime = useRemoteEnvironmentRuntime(
+    workerLead !== null &&
+      selectedThreadShell !== null &&
+      workerLead.environmentId !== selectedThreadShell.environmentId
+      ? workerLead.environmentId
+      : null,
+  );
   const selectedThreadQueuedMessages = selectedThreadKey
     ? (queuedMessagesByThreadKey[selectedThreadKey] ?? []).filter(
         (message) => message.creation === undefined,
@@ -632,12 +655,6 @@ export function useThreadComposerState(input: {
     ) => Promise<boolean | "responded">,
     onWillEnqueue?: () => void,
   ) => {
-    if (
-      selectedThreadShell &&
-      selectedEnvironmentRuntime?.connectionState === "connected" &&
-      !readEnvironmentScope(selectedThreadShell.environmentId, AuthOrchestrationOperateScope)
-    )
-      return null;
     if (!selectedThreadShell) {
       return null;
     }
@@ -652,19 +669,23 @@ export function useThreadComposerState(input: {
       return null;
     }
 
-    // Until a side chat start settles, its draft may be only partly back in the composer.
-    if (startingSideChatRef.current) return null;
+    // Until a side chat or cross-env lead send settles, its draft may be mid-flight.
+    if (startingSideChatRef.current || sendingCrossEnvLeadRef.current) return null;
     const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
     const draft = getComposerDraftSnapshot(threadKey);
     if (appAtomRegistry.get(composerContextImportsAtom)[threadKey]) return null;
     const thread = selectedThreadShell;
     const text = draft.text.trim();
+    const attachments = draft.attachments;
+    if (text.length === 0 && attachments.length === 0) {
+      return null;
+    }
     const directPermission =
-      workerLead !== null && beforeDispatch === undefined
+      workerLeadState.status !== "none" && beforeDispatch === undefined
         ? getProjectLeadUnlockToken(threadKey)
         : undefined;
     const workerReference =
-      workerLead !== null
+      workerLeadState.status !== "none"
         ? formatThreadLink(
             scopeThreadRef(selectedThreadShell.environmentId, selectedThreadShell.id),
             selectedThreadShell.title,
@@ -674,38 +695,64 @@ export function useThreadComposerState(input: {
       text,
       workerKey: threadKey,
       workerReference,
-      hasWorkerLead: workerLead !== null && beforeDispatch === undefined,
+      leadStatus: beforeDispatch === undefined ? workerLeadState.status : "none",
       directPermission,
     });
+    if (workerSendRoute.target === "blocked") {
+      setThreadComposerError(
+        threadKey,
+        m(msg("Lead thread is unavailable. Send directly with !direct or unlock the thread.")),
+      );
+      return null;
+    }
     const routedLead = workerSendRoute.target === "lead" ? workerLead : null;
+    const isCrossEnvLead =
+      routedLead !== null && routedLead.environmentId !== selectedThreadShell.environmentId;
     if (
-      routedLead !== null &&
-      routedLead.environmentId !== selectedThreadShell.environmentId &&
-      !readEnvironmentScope(routedLead.environmentId, AuthOrchestrationOperateScope)
+      workerSendRoute.target === "worker" &&
+      selectedEnvironmentRuntime?.connectionState === "connected" &&
+      !readEnvironmentScope(selectedThreadShell.environmentId, AuthOrchestrationOperateScope)
     ) {
       return null;
     }
-    const attachments = draft.attachments;
-    if (
-      composerAttachmentUploadBlockReason({
-        environmentId: selectedThreadShell.environmentId,
-        attachments,
-        connected: selectedEnvironmentRuntime?.connectionState === "connected",
-        serverConfig: selectedEnvironmentRuntime?.serverConfig ?? null,
-        states: appAtomRegistry.get(composerAttachmentUploadsAtom),
-      }) !== null
-    )
-      return null;
-    if (text.length === 0 && attachments.length === 0) {
+    if (routedLead !== null) {
+      if (!readEnvironmentScope(routedLead.environmentId, AuthOrchestrationOperateScope)) {
+        setThreadComposerError(threadKey, m(msg("This connection cannot change threads.")));
+        return null;
+      }
+      if (isCrossEnvLead && leadEnvironmentRuntime?.connectionState !== "connected") {
+        setThreadComposerError(
+          threadKey,
+          m(
+            msg(
+              "Lead environment is not connected. Send directly with !direct or unlock the thread.",
+            ),
+          ),
+        );
+        return null;
+      }
+    }
+    const targetEnvironmentId = routedLead?.environmentId ?? selectedThreadShell.environmentId;
+    const targetRuntime = isCrossEnvLead ? leadEnvironmentRuntime : selectedEnvironmentRuntime;
+    const attachmentBlockReason = composerAttachmentUploadBlockReason({
+      environmentId: targetEnvironmentId,
+      attachments,
+      connected: targetRuntime?.connectionState === "connected",
+      serverConfig: targetRuntime?.serverConfig ?? null,
+      states: appAtomRegistry.get(composerAttachmentUploadsAtom),
+    });
+    if (attachmentBlockReason !== null) {
+      if (isCrossEnvLead) {
+        setThreadComposerError(threadKey, attachmentBlockReason);
+      }
       return null;
     }
     const modelSelection = draft.modelSelection ?? thread.modelSelection;
     const targetModelSelection = routedLead?.modelSelection ?? modelSelection;
     const targetProjectId = routedLead?.projectId ?? thread.projectId;
-    const serverConfig = selectedEnvironmentRuntime?.serverConfig;
+    const serverConfig = targetRuntime?.serverConfig ?? null;
     const modelUnavailable =
-      selectedEnvironmentRuntime?.connectionState === "connected" &&
-      (routedLead === null || routedLead.environmentId === selectedThreadShell.environmentId) &&
+      targetRuntime?.connectionState === "connected" &&
       isModelSelectionUnavailable(serverConfig, targetModelSelection, targetProjectId);
     const alertModelUnavailable = () => {
       const { title, detail } = describeUnavailableModelSelection(
@@ -939,6 +986,94 @@ export function useThreadComposerState(input: {
       appAtomRegistry.get(fullHistoryThreadKeysAtom)[threadKey] !== true &&
       resumeCompactionTokens(modelSelection, outgoingText, metadata.createdAt) !== null;
     const messageId = MessageId.make(metadata.messageId);
+    if (isCrossEnvLead && routedLead !== null) {
+      sendingCrossEnvLeadRef.current = true;
+      const fileHolds = attachments
+        .filter(isFileBackedComposerAttachment)
+        .map(retainComposerAttachmentFileForPreview);
+      return await runWithCleanup(
+        async () => {
+          const preparedResult = await settlePromise(() =>
+            Effect.runPromise(
+              prepareTurnAttachments({
+                environmentId: routedLead.environmentId,
+                attachments,
+                supportsImageUploads: true,
+                uploadAttachment: (attachment) =>
+                  uploadComposerAttachmentShared(routedLead.environmentId, attachment),
+              }),
+            ),
+          );
+          if (AsyncResult.isFailure(preparedResult)) {
+            setThreadComposerError(
+              threadKey,
+              errorDisplayMessage(squashAtomCommandFailure(preparedResult), m) ??
+                m(msg("Failed to upload attachments.")),
+            );
+            return null;
+          }
+          if (preparedResult.value.status !== "ready") {
+            setThreadComposerError(threadKey, m(msg("Failed to upload attachments.")));
+            return null;
+          }
+          if (!readEnvironmentScope(routedLead.environmentId, AuthOrchestrationOperateScope)) {
+            setThreadComposerError(threadKey, m(msg("This connection cannot change threads.")));
+            return null;
+          }
+          if (leadEnvironmentRuntime?.connectionState !== "connected") {
+            setThreadComposerError(
+              threadKey,
+              m(
+                msg(
+                  "Lead environment is not connected. Send directly with !direct or unlock the thread.",
+                ),
+              ),
+            );
+            return null;
+          }
+          const prepared = preparedResult.value;
+          const turnResult = await startThreadTurn({
+            environmentId: routedLead.environmentId,
+            input: {
+              commandId: CommandId.make(metadata.commandId),
+              creationSource: "mobile",
+              threadId: routedLead.id,
+              message: {
+                messageId,
+                role: "user",
+                ...serializeComposerMessageForServer(
+                  outgoingText,
+                  uploadedComposerContext(draft.context, attachments, prepared.attachments),
+                ),
+                attachments: prepared.attachments,
+              },
+              modelSelection: routedLead.modelSelection,
+              runtimeMode: routedLead.runtimeMode,
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              createdAt: metadata.createdAt,
+              dispatchMode: "queue",
+            },
+          });
+          if (!AsyncResult.isSuccess(turnResult)) {
+            setThreadComposerError(
+              threadKey,
+              errorDisplayMessage(squashAtomCommandFailure(turnResult), m) ??
+                m(msg("Failed to send message.")),
+            );
+            return null;
+          }
+          clearThreadComposerError(threadKey);
+          clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+          if (freshContext) setFreshSessionPending(threadKey, false);
+          scheduleUnusedComposerAttachmentCleanup(attachments);
+          return messageId;
+        },
+        () => {
+          sendingCrossEnvLeadRef.current = false;
+          for (const release of fileHolds) release();
+        },
+      );
+    }
     if (routedLead === null) onWillEnqueue?.();
     clearThreadComposerError(threadKey);
     const enqueuePromise = enqueueThreadOutboxMessage({

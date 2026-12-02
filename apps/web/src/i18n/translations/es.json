@@ -1861,6 +1861,7 @@
   "6b1c0d7732da6648": "No se pudo compactar el contexto.",
   "bbbce20ad5d6790d": "{count, plural, one {{count} en cola} other {{count} en cola}}",
   "fc7cf168b969b917": "Escribir a {title} sobre este hilo…",
+  "f491020332dae223": "El hilo principal no está disponible",
   "3a894161d6278a8c": "Escribir directamente a este hilo…",
   "2d3ad1215c5d8a52": "Esta conexión no puede cambiar hilos.",
   "86860f420c3af36a": "Preparando la máquina",
@@ -3849,7 +3850,17 @@
       }
     }
   ],
+  "0a36eac3cd74761d": [
+    "Ejecutado por ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Ejecutado por el hilo principal del proyecto",
   "2bf45a203a7e6313": "Los mensajes de aquí van al hilo principal.",
+  "49f85cf0cefd4a04": "El hilo principal no está disponible.",
   "8796ea8b53edac32": "Enviar aquí de todos modos",
   "6efa0ebd49c7e226": "Escribir al hilo principal",
   "20882ff5d957bd7d": "Directo a este hilo: los mensajes escritos y dictados van aquí con !direct.",
@@ -5112,6 +5123,8 @@
   "49ff70bd86ad6554": "Ninguna pull request coincide con {query}.",
   "df212af6691e3607": "No se encontraron pull requests en este repositorio.",
   "3fd6afd30a7c5f7e": "No se pudo reanudar el hilo.",
+  "fd0a764b21fa1e88": "El hilo principal no está disponible. Envía directamente con !direct o desbloquea el hilo.",
+  "078f6634ca385458": "El entorno principal no está conectado. Envía directamente con !direct o desbloquea el hilo.",
   "911a6569f6186971": "Anotación adjuntada al borrador",
   "c7f1a1feb620ef35": "El envío no está disponible ahora mismo. Termina la acción actual y luego envía.",
   "ec460eacd0e94528": "Aún se está enviando tu mensaje anterior.",
@@ -5139,6 +5152,7 @@
   "0830bd81f19bb753": "Envía los comentarios de aprobación sin adjuntos ni contexto añadido.",
   "02934daf8913625f": "Vuelve a enviar cuando esté listo.",
   "8e9ca1a7ed7c6e19": "Mensaje no enviado",
+  "f1f922c6ca3a5504": "No se pudieron subir los archivos adjuntos.",
   "5cfc9eaa3322ecfa": "No se pudo abrir un cuadro de mensaje nuevo",
   "435005ce29b8327d": "Enviado a {title}",
   "66809e616f33600c": "Abrir",

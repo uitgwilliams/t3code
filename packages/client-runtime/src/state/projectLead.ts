@@ -99,15 +99,57 @@ export function workerDelegationParentRef(
   return null;
 }
 
+export type WorkerLeadState<T extends ProjectLeadThread = ProjectLeadThread> =
+  | { readonly status: "none" }
+  | { readonly status: "live"; readonly lead: T }
+  | {
+      readonly status: "unavailable";
+      readonly leadRef: ScopedThreadRef;
+      readonly title: string | null;
+    };
+
+export function resolveWorkerLeadState<T extends ProjectLeadThread>(
+  projects: readonly Pick<EnvironmentProject, "id" | "environmentId" | "leadThreadId">[],
+  leadCandidate: T | null | undefined,
+  thread: ProjectLeadWorkerCandidate | null | undefined,
+): WorkerLeadState<T> {
+  if (!thread || thread.archivedAt !== null || thread.deletedAt !== null) {
+    return { status: "none" };
+  }
+  const parentRef = workerDelegationParentRef(thread);
+  if (!parentRef) return { status: "none" };
+  if (parentRef.environmentId === thread.environmentId && parentRef.threadId === thread.id) {
+    return { status: "none" };
+  }
+  const project = projects.find(
+    (candidate) =>
+      candidate.environmentId === parentRef.environmentId &&
+      candidate.leadThreadId === parentRef.threadId,
+  );
+  if (!project) return { status: "none" };
+  const knownTitle = leadCandidate?.title ?? thread.delegatedFrom?.title ?? null;
+  if (knownTitle !== null && isProjectLeadSchedulesHolder(knownTitle, thread.title)) {
+    return { status: "none" };
+  }
+  const liveLead = leadCandidate ? resolveProjectLead(project, [leadCandidate]) : undefined;
+  if (liveLead && isProjectLeadWorker(liveLead, thread)) {
+    return { status: "live", lead: liveLead };
+  }
+  return {
+    status: "unavailable",
+    leadRef: parentRef,
+    title: knownTitle,
+  };
+}
+
 export function resolveWorkerLead<T extends ProjectLeadThread>(
   project: Pick<EnvironmentProject, "id" | "environmentId" | "leadThreadId"> | null | undefined,
   leadCandidate: T | null | undefined,
   thread: ProjectLeadWorkerCandidate | null | undefined,
 ): T | null {
-  if (!project || !leadCandidate || !thread) return null;
-  const lead = resolveProjectLead(project, [leadCandidate]);
-  if (!lead) return null;
-  return isProjectLeadWorker(lead, thread) ? lead : null;
+  if (!project) return null;
+  const resolved = resolveWorkerLeadState([project], leadCandidate, thread);
+  return resolved.status === "live" ? resolved.lead : null;
 }
 
 export function appendLeadMessageReference(previousPrompt: string, reference: string): string {
@@ -159,6 +201,10 @@ export function subscribeProjectLeadUnlocks(listener: () => void): () => void {
 
 const DIRECT_PREFIX = /^!direct(\s|$)/;
 
+export function isExplicitDirectMessage(text: string): boolean {
+  return DIRECT_PREFIX.test(text.trimStart());
+}
+
 export function prefixDirectMessage(text: string): string {
   return DIRECT_PREFIX.test(text) ? text : `!direct ${text}`;
 }
@@ -177,19 +223,23 @@ export function directMessageForSubmission(
 
 export type WorkerSendRoute =
   | { readonly target: "worker"; readonly text: string }
-  | { readonly target: "lead"; readonly text: string };
+  | { readonly target: "lead"; readonly text: string }
+  | { readonly target: "blocked"; readonly reason: "lead_unavailable" };
 
 export function resolveWorkerSendRoute(input: {
   readonly text: string;
   readonly workerText?: string;
   readonly workerKey: string;
   readonly workerReference: string;
-  readonly hasWorkerLead: boolean;
+  readonly leadStatus: "none" | "live" | "unavailable";
   readonly directPermission: symbol | undefined;
 }): WorkerSendRoute {
   const workerText = input.workerText ?? input.text;
-  if (!input.hasWorkerLead) {
+  if (input.leadStatus === "none") {
     return { target: "worker", text: workerText };
+  }
+  if (isExplicitDirectMessage(input.text)) {
+    return { target: "worker", text: workerText.trimStart() };
   }
   const hasValidDirectUnlock =
     input.directPermission !== undefined &&
@@ -202,6 +252,9 @@ export function resolveWorkerSendRoute(input: {
           ? prefixDirectMessage(workerText)
           : workerText,
     };
+  }
+  if (input.leadStatus === "unavailable") {
+    return { target: "blocked", reason: "lead_unavailable" };
   }
   return {
     target: "lead",

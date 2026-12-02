@@ -1861,6 +1861,7 @@
   "6b1c0d7732da6648": "Échec du compactage du contexte.",
   "bbbce20ad5d6790d": "{count, plural, one {{count} en file d’attente} other {{count} en file d’attente}}",
   "fc7cf168b969b917": "Écrire à {title} à propos de ce fil…",
+  "f491020332dae223": "Le fil principal est indisponible",
   "3a894161d6278a8c": "Écrire directement dans ce fil…",
   "2d3ad1215c5d8a52": "Cette connexion ne peut pas modifier les fils.",
   "86860f420c3af36a": "Préparation de la machine",
@@ -3849,7 +3850,17 @@
       }
     }
   ],
+  "0a36eac3cd74761d": [
+    "Exécuté par ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Exécuté par le fil principal du projet",
   "2bf45a203a7e6313": "Les messages saisis ici sont envoyés au fil principal.",
+  "49f85cf0cefd4a04": "Le fil principal est indisponible.",
   "8796ea8b53edac32": "Envoyer ici quand même",
   "6efa0ebd49c7e226": "Écrire au fil principal",
   "20882ff5d957bd7d": "Envoi direct à ce fil : les messages saisis et dictés sont envoyés ici avec !direct.",
@@ -5113,6 +5124,8 @@
   "49ff70bd86ad6554": "Aucune pull request ne correspond à {query}.",
   "df212af6691e3607": "Aucune pull request trouvée dans ce dépôt.",
   "3fd6afd30a7c5f7e": "Impossible de reprendre le fil.",
+  "fd0a764b21fa1e88": "Le fil principal est indisponible. Envoyez directement avec !direct ou déverrouillez le fil.",
+  "078f6634ca385458": "L’environnement principal n’est pas connecté. Envoyez directement avec !direct ou déverrouillez le fil.",
   "911a6569f6186971": "Annotation jointe au brouillon",
   "c7f1a1feb620ef35": "L’envoi est indisponible pour le moment. Terminez l’action en cours, puis envoyez.",
   "ec460eacd0e94528": "Envoi de votre message précédent en cours.",
@@ -5140,6 +5153,7 @@
   "0830bd81f19bb753": "Envoyez votre réponse à l’approbation sans pièces jointes ni contexte ajouté.",
   "02934daf8913625f": "Renvoyez quand ce sera prêt.",
   "8e9ca1a7ed7c6e19": "Message non envoyé",
+  "f1f922c6ca3a5504": "Échec du téléversement des pièces jointes.",
   "5cfc9eaa3322ecfa": "Impossible d’ouvrir une nouvelle zone de saisie",
   "435005ce29b8327d": "Envoyé à {title}",
   "66809e616f33600c": "Ouvrir",

@@ -41,6 +41,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   appendLeadMessageReference,
   childThreadInputsTitle,
+  isExplicitDirectMessage,
   isProjectLeadUnlocked,
   setProjectLeadUnlocked,
   subscribeProjectLeadUnlocks,
@@ -151,7 +152,7 @@ import {
   setFreshSessionPending,
   insertComposerDraftText,
 } from "../../state/use-composer-drafts";
-import { useWorkerProjectLead } from "../../state/use-worker-project-lead";
+import { useWorkerProjectLeadState } from "../../state/use-worker-project-lead";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { assistantCitationDraftWithinLimit } from "../../lib/composerContext";
 import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
@@ -558,16 +559,24 @@ function ThreadDetailBody(
   const defaultComposerEditorRef = useRef<ComposerEditorHandle>(null);
   const composerEditorRef = props.draftMode?.editorRef ?? defaultComposerEditorRef;
   const isProviderSubagent = isProviderNativeSubagentThread(props.selectedThread.source);
-  const workerLead = useWorkerProjectLead(props.draftMode ? null : props.selectedThread);
+  const workerLeadState = useWorkerProjectLeadState(props.draftMode ? null : props.selectedThread);
+  const workerLead = workerLeadState.status === "live" ? workerLeadState.lead : null;
+  const workerLeadTitle =
+    workerLeadState.status === "live"
+      ? workerLeadState.lead.title
+      : workerLeadState.status === "unavailable"
+        ? workerLeadState.title
+        : null;
+  const hasWorkerLeadGuard = workerLeadState.status !== "none";
   const unlockedForLead = useSyncExternalStore(
     subscribeProjectLeadUnlocks,
     () => isProjectLeadUnlocked(selectedThreadKey),
     () => false,
   );
-  const directToWorker = workerLead !== null && unlockedForLead;
+  const directToWorker = hasWorkerLeadGuard && unlockedForLead;
   const showLeadBannerArea =
     !props.draftMode &&
-    workerLead !== null &&
+    hasWorkerLeadGuard &&
     !props.activePendingApproval &&
     !props.activePendingUserInput;
   const openProjectLead = () => {
@@ -1427,8 +1436,9 @@ function ThreadDetailBody(
           }
         : undefined;
     const routedToLead =
-      workerLead !== null &&
+      workerLeadState.status === "live" &&
       !isProjectLeadUnlocked(selectedThreadKey) &&
+      !isExplicitDirectMessage(getComposerDraftSnapshot(selectedThreadKey).text) &&
       declineBeforeDispatch === undefined;
     let dismissingKeyboard = false;
     const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
@@ -2023,7 +2033,7 @@ function ThreadDetailBody(
                     </View>
                   ) : (
                     <>
-                      {showLeadBannerArea && workerLead ? (
+                      {showLeadBannerArea && hasWorkerLeadGuard ? (
                         <View
                           className="self-center px-3 pb-1.5"
                           style={{
@@ -2035,10 +2045,10 @@ function ThreadDetailBody(
                             <ThreadLeadDirectNotice onLock={lockProjectLead} />
                           ) : (
                             <ThreadLeadRunBanner
-                              title={workerLead.title}
-                              onOpenLead={openProjectLead}
+                              title={workerLeadTitle}
+                              onOpenLead={workerLead ? openProjectLead : undefined}
                               onUnlock={unlockProjectLead}
-                              onMessageLead={messageProjectLead}
+                              onMessageLead={workerLead ? messageProjectLead : undefined}
                             />
                           )}
                         </View>
@@ -2055,9 +2065,13 @@ function ThreadDetailBody(
                               : gt("Send a message to decline and redirect the agent")
                             : showLeadBannerArea && !directToWorker && workerLead
                               ? gt("Message {title}…", { title: workerLead.title })
-                              : showLeadBannerArea && directToWorker
-                                ? gt("Message this thread directly…")
-                                : gt("Ask anything")
+                              : showLeadBannerArea &&
+                                  !directToWorker &&
+                                  workerLeadState.status === "unavailable"
+                                ? gt("Lead thread is unavailable")
+                                : showLeadBannerArea && directToWorker
+                                  ? gt("Message this thread directly…")
+                                  : gt("Ask anything")
                         }
                         contentMaxWidth={contentMaxWidth}
                         draftControls={props.draftMode?.controls(draftViewportHeight)}

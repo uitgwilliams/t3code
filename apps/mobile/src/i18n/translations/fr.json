@@ -1787,6 +1787,9 @@
   "bdf11d0dcd29fc4c": "Impossible d’enregistrer le message en file d’attente",
   "b02695b75d8b050d": "Votre modification est toujours dans la zone de saisie.",
   "6ad508d2af838010": "Il a peut-être déjà démarré. Votre modification est toujours dans la zone de saisie.",
+  "fd0a764b21fa1e88": "Le fil principal est indisponible. Envoyez directement avec !direct ou déverrouillez le fil.",
+  "2d3ad1215c5d8a52": "Cette connexion ne peut pas modifier les fils.",
+  "078f6634ca385458": "L’environnement principal n’est pas connecté. Envoyez directement avec !direct ou déverrouillez le fil.",
   "2498db230c4b87b6": "Trop de contexte",
   "74e7e5c0536cda02": "Discussion annexe non démarrée",
   "a0269861cbd8c727": "Poser une question annexe",
@@ -1794,6 +1797,8 @@
   "d6783ef5e11f3e89": "Impossible de démarrer une discussion annexe.",
   "ed68b68e83ee61bf": "Démarrez d’abord un fil {provider}",
   "c9852e2500018a3c": "Envoyez un message avant de soumettre des commentaires.",
+  "f1f922c6ca3a5504": "Échec du téléversement des pièces jointes.",
+  "dbba8f04cf03156e": "Échec de l’envoi du message.",
   "7a4248cbd73fad20": "Échec de l’enregistrement du message en file d’attente.",
   "94d640e2a0d2e849": "Les discussions annexes ne peuvent pas lancer de discussions annexes.",
   "3208297e5c0ed324": "Les fils de sous-agents ne peuvent pas lancer de discussions annexes.",
@@ -2470,7 +2475,6 @@
   "8284fdcae84900d1": "Impossible de clore le fil",
   "e7b1e875d85c6799": "Impossible de rouvrir le fil",
   "2c925c31823cd4f8": "Impossible de supprimer le fil",
-  "2d3ad1215c5d8a52": "Cette connexion ne peut pas modifier les fils.",
   "8523f86d3c21edf3": "Le serveur de cet environnement ne permet pas encore de clore les fils. Mettez à jour le serveur pour utiliser Clore.",
   "0828126ed7f9d3f5": "Ce fil est en cours. Interrompez-le d’abord, puis réessayez.",
   "3e36eba09bae8803": "Supprimer le fil ?",
@@ -4785,6 +4789,7 @@
   "86ba20bb0ac0e5d0": "Envoyez un commentaire pour refuser cette demande",
   "880aa376639f0b04": "Envoyez un message pour refuser et réorienter l’agent",
   "33199082b156a831": "Écrire à {title}…",
+  "f491020332dae223": "Le fil principal est indisponible",
   "3a894161d6278a8c": "Écrire directement dans ce fil…",
   "ef76f7e28f1a71f7": "Démarrage de la tâche…",
   "f496ce44f0581269": "Copier le lien du prompt",
@@ -4937,7 +4942,17 @@
       }
     }
   ],
+  "0a36eac3cd74761d": [
+    "Exécuté par ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Exécuté par le fil principal du projet",
   "2bf45a203a7e6313": "Les messages saisis ici sont envoyés au fil principal.",
+  "49f85cf0cefd4a04": "Le fil principal est indisponible.",
   "20882ff5d957bd7d": "Envoi direct à ce fil : les messages saisis et dictés sont envoyés ici avec !direct.",
   "c789ca71fee32889": "Image Markdown",
   "b544b6d03b40aa09": "Image indisponible. {detail}",

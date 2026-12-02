@@ -60,6 +60,7 @@ const state = vi.hoisted(() => ({
   approve: vi.fn(),
   answer: vi.fn(),
   feedback: vi.fn(),
+  startTurn: vi.fn(),
   updateSettings: vi.fn(),
   question: {
     id: "language",
@@ -89,6 +90,7 @@ const state = vi.hoisted(() => ({
   },
   threadsById: new Map<string, unknown>(),
   projectsById: new Map<string, unknown>(),
+  remoteRuntimes: new Map<string, { connectionState: string; serverConfig: ServerConfig | null }>(),
 }));
 
 vi.mock("react", () => ({
@@ -162,6 +164,7 @@ vi.mock("@effect/atom-react", async () => {
 });
 vi.mock("./entities", () => ({
   useServerConfigs: () => new Map(),
+  useProjects: () => [...state.projectsById.values()],
   useThreadShell: (ref: { readonly threadId: string } | null) =>
     ref ? (state.threadsById.get(ref.threadId) ?? null) : null,
   useProject: (ref: { readonly projectId: string } | null) =>
@@ -201,6 +204,7 @@ vi.mock("./threads", async () => {
       respondToApproval: state.approve,
       respondToUserInput: state.answer,
       uploadFeedback: state.feedback,
+      startTurn: state.startTurn,
     },
   };
 });
@@ -258,9 +262,20 @@ vi.mock("../lib/commandMetadata", () => ({
   }),
 }));
 vi.mock("../lib/copyTextWithHaptic", () => ({ copyTextWithHaptic: vi.fn() }));
-vi.mock("./use-remote-environment-registry", () => ({ setPendingConnectionError: vi.fn() }));
+vi.mock("./use-remote-environment-registry", () => ({
+  setPendingConnectionError: vi.fn(),
+  useRemoteEnvironmentRuntime: (environmentId: string | null) =>
+    environmentId === null
+      ? null
+      : (state.remoteRuntimes.get(environmentId) ?? {
+          connectionState: state.connectionState,
+          serverConfig: state.serverConfig,
+        }),
+}));
 
 import { Alert } from "react-native";
+import { appAtomRegistry } from "./atom-registry";
+import { clearThreadComposerError, threadComposerErrorsAtom } from "./thread-composer-error";
 import { useThreadComposerState } from "./use-thread-composer-state";
 import { useSelectedThreadRequests } from "./use-selected-thread-requests";
 import { questionAttachmentDraftKey } from "./question-attachments";
@@ -286,6 +301,8 @@ beforeEach(() => {
   state.thread.latestRun = null;
   state.threadsById.clear();
   state.projectsById.clear();
+  state.remoteRuntimes.clear();
+  appAtomRegistry.set(threadComposerErrorsAtom, {});
   state.projection = null;
   state.serverConfig = {
     providers: [{ instanceId: "codex", driver: "codex", enabled: true }],
@@ -306,6 +323,7 @@ beforeEach(() => {
   state.approve.mockResolvedValue(AsyncResult.success(undefined));
   state.answer.mockResolvedValue(AsyncResult.success(undefined));
   state.feedback.mockResolvedValue(AsyncResult.success({ feedbackId: "feedback" }));
+  state.startTurn.mockResolvedValue(AsyncResult.success(undefined));
 });
 
 describe("mobile task permissions", () => {
@@ -949,6 +967,303 @@ describe("mobile handoff preview and submission", () => {
         }),
       );
     } finally {
+      setProjectLeadUnlocked(workerKey, false);
+      state.thread = previousThread;
+    }
+  });
+
+  it("blocks missing or deleted PM sends visibly while keeping draft and attachments", async () => {
+    const previousThread = state.thread;
+    const leadId = ThreadId.make("missing-lead");
+    const workerId = ThreadId.make("orphan-worker");
+    const projectId = ProjectId.make("project");
+    const workerKey = `secondary:${workerId}`;
+    const worker = {
+      id: workerId,
+      environmentId: "secondary",
+      projectId,
+      title: "Orphan worker",
+      archivedAt: null,
+      deletedAt: null,
+      delegatedFrom: { environmentId: "secondary", threadId: leadId, title: "Deleted PM" },
+      lineage: { rootThreadId: workerId, parentThreadId: null, relationshipToParent: null },
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      runtime: null,
+      latestRun: null,
+    };
+    const attachment: DraftComposerImageAttachment = {
+      id: "img-1",
+      type: "image",
+      name: "shot.png",
+      mimeType: "image/png",
+      sizeBytes: 12,
+      previewUri: "file:///shot.png",
+      dataUrl: "data:image/png;base64,AA==",
+    };
+    state.grantedEnvironments.add("secondary");
+    state.threadsById.set(workerId, worker);
+    state.projectsById.set(projectId, {
+      id: projectId,
+      environmentId: "secondary",
+      title: "Mobile",
+      leadThreadId: leadId,
+    });
+    state.thread = worker;
+    state.draft = {
+      ...state.draft,
+      text: "Check missing PM",
+      attachments: [attachment],
+    };
+    setProjectLeadUnlocked(workerKey, false);
+
+    try {
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
+      expect(state.enqueue).not.toHaveBeenCalled();
+      expect(state.startTurn).not.toHaveBeenCalled();
+      expect(state.clearDraft).not.toHaveBeenCalled();
+      expect(state.draft.text).toBe("Check missing PM");
+      expect(state.draft.attachments).toEqual([attachment]);
+      expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(
+        /lead thread is unavailable/i,
+      );
+
+      state.threadsById.set(leadId, {
+        id: leadId,
+        environmentId: "secondary",
+        projectId,
+        title: "Deleted PM",
+        archivedAt: null,
+        deletedAt: "2026-09-05T00:00:00.000Z",
+        delegatedFrom: null,
+        lineage: { rootThreadId: leadId, parentThreadId: null, relationshipToParent: null },
+        modelSelection: { instanceId: "claude", model: "claude-opus-4-6" },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        runtime: null,
+        latestRun: null,
+      });
+      clearThreadComposerError(workerKey);
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
+      expect(state.enqueue).not.toHaveBeenCalled();
+      expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(
+        /lead thread is unavailable/i,
+      );
+
+      setProjectLeadUnlocked(workerKey, true);
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+      expect(state.enqueue).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          environmentId: "secondary",
+          threadId: workerId,
+          text: "!direct Check missing PM",
+        }),
+      );
+    } finally {
+      clearThreadComposerError(workerKey);
+      setProjectLeadUnlocked(workerKey, false);
+      state.thread = previousThread;
+    }
+  });
+
+  it("routes explicit !direct messages while locked directly to the worker", async () => {
+    const previousThread = state.thread;
+    const leadId = ThreadId.make("lead-direct");
+    const workerId = ThreadId.make("worker-direct");
+    const projectId = ProjectId.make("project");
+    const workerKey = `secondary:${workerId}`;
+    const lead = {
+      id: leadId,
+      environmentId: "secondary",
+      projectId,
+      title: "Mobile PM",
+      archivedAt: null,
+      deletedAt: null,
+      delegatedFrom: null,
+      lineage: { rootThreadId: leadId, parentThreadId: null, relationshipToParent: null },
+      modelSelection: { instanceId: "claude", model: "claude-opus-4-6" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      runtime: null,
+      latestRun: null,
+    };
+    const worker = {
+      id: workerId,
+      environmentId: "secondary",
+      projectId,
+      title: "Worker task",
+      archivedAt: null,
+      deletedAt: null,
+      delegatedFrom: { environmentId: "secondary", threadId: leadId, title: lead.title },
+      lineage: { rootThreadId: workerId, parentThreadId: null, relationshipToParent: null },
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      runtime: null,
+      latestRun: null,
+    };
+    state.grantedEnvironments.add("secondary");
+    state.threadsById.set(leadId, lead);
+    state.threadsById.set(workerId, worker);
+    state.projectsById.set(projectId, {
+      id: projectId,
+      environmentId: "secondary",
+      title: "Mobile",
+      leadThreadId: leadId,
+    });
+    state.thread = worker;
+    setProjectLeadUnlocked(workerKey, false);
+
+    try {
+      state.draft.text = "!direct Run the unit tests";
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+      expect(state.enqueue).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          environmentId: "secondary",
+          threadId: workerId,
+          text: "!direct Run the unit tests",
+        }),
+      );
+
+      state.threadsById.delete(leadId);
+      state.draft.text = "!direct Run even with deleted PM";
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+      expect(state.enqueue).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          environmentId: "secondary",
+          threadId: workerId,
+          text: "!direct Run even with deleted PM",
+        }),
+      );
+    } finally {
+      setProjectLeadUnlocked(workerKey, false);
+      state.thread = previousThread;
+    }
+  });
+
+  it("handles cross-environment PM grants, failures, and verified delivery consistently", async () => {
+    const previousThread = state.thread;
+    const leadId = ThreadId.make("remote-lead");
+    const workerId = ThreadId.make("local-worker");
+    const leadProjectId = ProjectId.make("remote-project");
+    const workerProjectId = ProjectId.make("worker-project");
+    const workerKey = `secondary:${workerId}`;
+    const lead = {
+      id: leadId,
+      environmentId: "primary",
+      projectId: leadProjectId,
+      title: "Remote PM",
+      archivedAt: null,
+      deletedAt: null,
+      delegatedFrom: null,
+      lineage: { rootThreadId: leadId, parentThreadId: null, relationshipToParent: null },
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      runtime: null,
+      latestRun: null,
+    };
+    const worker = {
+      id: workerId,
+      environmentId: "secondary",
+      projectId: workerProjectId,
+      title: "Remote worker",
+      archivedAt: null,
+      deletedAt: null,
+      delegatedFrom: { environmentId: "primary", threadId: leadId, title: lead.title },
+      lineage: { rootThreadId: workerId, parentThreadId: null, relationshipToParent: null },
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      runtime: null,
+      latestRun: null,
+    };
+    const attachment: DraftComposerImageAttachment = {
+      id: "img-remote",
+      type: "image",
+      name: "remote.png",
+      mimeType: "image/png",
+      sizeBytes: 12,
+      previewUri: "file:///remote.png",
+      dataUrl: "data:image/png;base64,AA==",
+    };
+    state.threadsById.set(leadId, lead);
+    state.threadsById.set(workerId, worker);
+    state.projectsById.set(leadProjectId, {
+      id: leadProjectId,
+      environmentId: "primary",
+      title: "Remote",
+      leadThreadId: leadId,
+    });
+    state.thread = worker;
+    state.draft = {
+      ...state.draft,
+      text: "Status for remote PM",
+      attachments: [attachment],
+    };
+    setProjectLeadUnlocked(workerKey, false);
+
+    try {
+      state.grantedEnvironments = new Set(["secondary"]);
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
+      expect(state.enqueue).not.toHaveBeenCalled();
+      expect(state.startTurn).not.toHaveBeenCalled();
+      expect(state.clearDraft).not.toHaveBeenCalled();
+      expect(state.draft.text).toBe("Status for remote PM");
+      expect(state.draft.attachments).toEqual([attachment]);
+      expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(
+        /cannot change threads/i,
+      );
+
+      state.grantedEnvironments.add("primary");
+      state.remoteRuntimes.set("primary", {
+        connectionState: "disconnected",
+        serverConfig: state.serverConfig,
+      });
+      clearThreadComposerError(workerKey);
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
+      expect(state.startTurn).not.toHaveBeenCalled();
+      expect(state.clearDraft).not.toHaveBeenCalled();
+      expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(
+        /not connected/i,
+      );
+
+      state.remoteRuntimes.set("primary", {
+        connectionState: "connected",
+        serverConfig: state.serverConfig,
+      });
+      state.startTurn.mockResolvedValueOnce(AsyncResult.fail(new Error("Lead rejected")));
+      clearThreadComposerError(workerKey);
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
+      expect(state.enqueue).not.toHaveBeenCalled();
+      expect(state.clearDraft).not.toHaveBeenCalled();
+      expect(state.draft.text).toBe("Status for remote PM");
+      expect(state.draft.attachments).toEqual([attachment]);
+      expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toContain(
+        "Lead rejected",
+      );
+
+      state.startTurn.mockResolvedValueOnce(AsyncResult.success(undefined));
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+      expect(state.startTurn).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          environmentId: "primary",
+          input: expect.objectContaining({
+            threadId: leadId,
+            dispatchMode: "queue",
+            message: expect.objectContaining({
+              text: expect.stringMatching(
+                /^Re: \[Remote worker\]\(.*local-worker.*\)\nStatus for remote PM$/,
+              ),
+            }),
+          }),
+        }),
+      );
+      expect(state.clearDraft).toHaveBeenCalledTimes(1);
+      expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]).toBeUndefined();
+    } finally {
+      clearThreadComposerError(workerKey);
       setProjectLeadUnlocked(workerKey, false);
       state.thread = previousThread;
     }
