@@ -23,8 +23,15 @@ const HeadSchema = Schema.Struct({
     repo: Schema.NullOr(Schema.Struct({ id: PositiveInt })),
   }),
   base: Schema.Struct({ repo: Schema.Struct({ id: PositiveInt }) }),
+  updated_at: Schema.optional(Schema.NullOr(Schema.String)),
 });
 const decodeHead = Schema.decodeEffect(Schema.fromJsonString(HeadSchema));
+
+function validTimestamp(value: string | null | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && Number.isFinite(Date.parse(trimmed)) ? trimmed : undefined;
+}
 
 class ChecksUnavailable extends Schema.TaggedError<ChecksUnavailable>()("ChecksUnavailable", {}) {}
 
@@ -260,7 +267,8 @@ export const makeChecksRevalidator = Effect.gen(function* () {
     input: ProviderRepositoryRef & { readonly number: number },
     read: Effect.Effect<
       Pick<GitHubPullRequestDetail, "state" | "checks" | "headSha"> & {
-        workflowApprovalsRequired?: number;
+        readonly updatedAt?: string;
+        readonly workflowApprovalsRequired?: number;
       },
       GitHubPullRequestApiError
     >,
@@ -379,9 +387,13 @@ export const makeChecksRevalidator = Effect.gen(function* () {
               }
             : null;
           const fresh = yield* read.pipe(Effect.provideService(KnownWorkflowRuns, known));
-          const value = {
+          const headSha = fresh.headSha ?? head.head.sha;
+          const updatedAt = validTimestamp(fresh.updatedAt) ?? validTimestamp(head.updated_at);
+          const value: PullRequestChecks = {
             state: fresh.state,
             checks: fresh.checks,
+            ...(headSha ? { headSha } : {}),
+            ...(updatedAt ? { updatedAt } : {}),
             ...(fresh.workflowApprovalsRequired === undefined
               ? {}
               : { workflowApprovalsRequired: fresh.workflowApprovalsRequired }),

@@ -3492,6 +3492,10 @@ export const make = Effect.gen(function* () {
                 state: value.state,
                 checks: value.checks,
                 observedAt: value.observedAt,
+                ...(value.provider === "github" && value.headSha ? { headSha: value.headSha } : {}),
+                ...(value.provider === "github" && value.updatedAt
+                  ? { updatedAt: value.updatedAt }
+                  : {}),
                 ...(value.workflowApprovalsRequired === undefined
                   ? {}
                   : { workflowApprovalsRequired: value.workflowApprovalsRequired }),
@@ -4018,10 +4022,10 @@ export const make = Effect.gen(function* () {
       host: project.host,
       number: input.number,
     };
-    const { checks } = yield* (
+    const checks = yield* (
       project.api.getChangeRequestChecks === undefined
-        ? project.api.getChangeRequest(ref)
-        : project.api.getChangeRequestChecks(ref)
+        ? Effect.map(project.api.getChangeRequest(ref), (detail) => detail.checks)
+        : Effect.map(project.api.getChangeRequestChecks(ref), (result) => result.checks)
     ).pipe(Effect.mapError(toPullRequestError(operation)));
     const named = input.check?.trim().toLowerCase();
     const matches =

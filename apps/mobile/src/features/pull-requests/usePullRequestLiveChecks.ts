@@ -1,5 +1,6 @@
 import { useFocusEffect } from "@react-navigation/native";
 import {
+  latestPullRequestHeadUpdatedAt,
   latestPullRequestObservedAt,
   PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
   resolvePullRequestDetailChecks,
@@ -39,8 +40,10 @@ export function usePullRequestLiveChecks(
     provider: live?.provider,
     checks: liveChecks,
     observedAt: latestPullRequestObservedAt(checks.data?.observedAt, live?.observedAt),
-    headUpdatedAt: live?.updatedAt,
-    canRefreshDetail: refreshDetail !== undefined,
+    headUpdatedAt: latestPullRequestHeadUpdatedAt(checks.data?.updatedAt, live?.updatedAt),
+    checksHeadSha: checks.data?.headSha,
+    detailHeadSha: live?.headSha,
+    checksUpdatedAt: checks.data?.updatedAt,
   });
   // A failed read keeps polling; only a host that answers "no checks" (null) stops it.
   const checksPollEnabled =
@@ -53,13 +56,7 @@ export function usePullRequestLiveChecks(
   const { refresh } = checks;
   useFocusEffect(() => {
     if (checksPollEnabled) {
-      const onPoll = () => {
-        if (polling.refreshDetailOnPoll && refreshDetail !== undefined) {
-          refreshDetail();
-        }
-        refresh();
-      };
-      const timer = setInterval(onPoll, polling.intervalMs);
+      const timer = setInterval(refresh, polling.intervalMs);
       return () => clearInterval(timer);
     }
     if (draftRefreshEnabled && refreshDetail !== undefined) {

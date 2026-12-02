@@ -326,6 +326,8 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
       }),
     ).toBe(45_000);
 
+    const shaA = "a".repeat(40);
+    const shaB = "b".repeat(40);
     expect(
       resolvePullRequestPanelChecksPolling({
         state: "open",
@@ -334,9 +336,11 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         checks: [],
         observedAt: now,
         headUpdatedAt: "2026-11-27T18:50:00Z",
-        canRefreshDetail: true,
+        checksHeadSha: shaA,
+        detailHeadSha: shaA,
+        checksUpdatedAt: "2026-11-27T18:50:00Z",
       }),
-    ).toEqual({ pollDraftState: false, intervalMs: 120_000, refreshDetailOnPoll: true });
+    ).toEqual({ pollDraftState: false, intervalMs: 120_000 });
 
     expect(
       resolvePullRequestPanelChecksPolling({
@@ -346,9 +350,11 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         checks: [],
         observedAt: now,
         headUpdatedAt: "2026-11-27T18:58:00Z",
-        canRefreshDetail: true,
+        checksHeadSha: shaA,
+        detailHeadSha: shaA,
+        checksUpdatedAt: "2026-11-27T18:58:00Z",
       }),
-    ).toEqual({ pollDraftState: false, intervalMs: 90_000, refreshDetailOnPoll: true });
+    ).toEqual({ pollDraftState: false, intervalMs: 90_000 });
 
     expect(
       resolvePullRequestPanelChecksPolling({
@@ -358,10 +364,13 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         checks: [],
         observedAt: now,
         headUpdatedAt: "2026-11-27T18:59:30Z",
-        canRefreshDetail: true,
+        checksHeadSha: shaB,
+        detailHeadSha: shaA,
+        checksUpdatedAt: "2026-11-27T18:59:30Z",
       }),
-    ).toEqual({ pollDraftState: false, intervalMs: 45_000, refreshDetailOnPoll: false });
+    ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
 
+    // If checks.headSha moves without checks.updatedAt, reset to 45s instead of trusting stale detail.updatedAt.
     expect(
       resolvePullRequestPanelChecksPolling({
         state: "open",
@@ -370,9 +379,23 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         checks: [],
         observedAt: now,
         headUpdatedAt: "2026-11-27T18:50:00Z",
-        canRefreshDetail: false,
+        checksHeadSha: shaB,
+        detailHeadSha: shaA,
       }),
-    ).toEqual({ pollDraftState: false, intervalMs: 45_000, refreshDetailOnPoll: false });
+    ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
+
+    // Without checksHeadSha (older servers / non-GitHub adapters), keep the 45s fallback.
+    expect(
+      resolvePullRequestPanelChecksPolling({
+        state: "open",
+        isDraft: false,
+        provider: "github",
+        checks: [],
+        observedAt: now,
+        headUpdatedAt: "2026-11-27T18:50:00Z",
+        detailHeadSha: shaA,
+      }),
+    ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
 
     expect(
       resolvePullRequestPanelChecksPolling({
@@ -381,7 +404,7 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         provider: "github",
         checks: [],
       }),
-    ).toEqual({ pollDraftState: false, intervalMs: 45_000, refreshDetailOnPoll: false });
+    ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
 
     expect(
       resolvePullRequestPanelChecksPolling({
@@ -391,7 +414,8 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         checks: [],
         observedAt: now,
         headUpdatedAt: "2026-11-27T18:50:00Z",
+        checksHeadSha: shaA,
       }),
-    ).toEqual({ pollDraftState: true, intervalMs: 60_000, refreshDetailOnPoll: false });
+    ).toEqual({ pollDraftState: true, intervalMs: 60_000 });
   });
 });

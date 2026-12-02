@@ -18,7 +18,9 @@ export function usePullRequestChecksRefresh(
     checks: ReadonlyArray<PullRequestCheck>;
     intervalMs?: number | undefined;
     isDraft?: boolean | undefined;
-    canRefreshDetail?: boolean | undefined;
+    checksHeadSha?: string | undefined;
+    detailHeadSha?: string | undefined;
+    checksUpdatedAt?: string | undefined;
   } & PullRequestChecksTiming,
 ) {
   const intervalMs =
@@ -29,7 +31,9 @@ export function usePullRequestChecksRefresh(
       provider: input.provider,
       observedAt: input.observedAt,
       headUpdatedAt: input.headUpdatedAt,
-      canRefreshDetail: input.canRefreshDetail,
+      checksHeadSha: input.checksHeadSha,
+      detailHeadSha: input.detailHeadSha,
+      checksUpdatedAt: input.checksUpdatedAt,
     }).intervalMs;
   useLiveRefresh(input.refresh, {
     key: input.key,

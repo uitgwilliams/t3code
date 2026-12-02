@@ -109,6 +109,7 @@ export function usePullRequestDetail(
   const observedSummary = useSharedPullRequestSummary(environmentId, reference);
   const liveChecks = liveDetail?.checks ?? [];
   const headUpdatedAt = latestPullRequestHeadUpdatedAt(
+    checksQuery.data?.updatedAt,
     liveDetail?.updatedAt,
     observedSummary?.updatedAt,
     listEntry?.updatedAt,
@@ -124,14 +125,12 @@ export function usePullRequestDetail(
     checks: liveChecks,
     observedAt,
     headUpdatedAt,
-    canRefreshDetail: true,
+    checksHeadSha: checksQuery.data?.headSha,
+    detailHeadSha: liveDetail?.headSha,
+    checksUpdatedAt: checksQuery.data?.updatedAt,
   });
   usePullRequestChecksRefresh({
     refresh: () => {
-      if (checksPolling.refreshDetailOnPoll) {
-        if (!detailQuery.isPending) detailQuery.refresh();
-        return;
-      }
       if (!checksQuery.isPending && !detailQuery.isPending) checksQuery.refresh();
     },
     enabled:

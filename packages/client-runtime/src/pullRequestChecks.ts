@@ -256,53 +256,53 @@ export function latestPullRequestObservedAt(
 
 /**
  * Resolve checks and draft polling for an open PR detail panel (web and mobile).
- * Backs off empty open PRs only when head freshness is observable and refreshable.
+ * Backs off empty open PRs only when `checks` itself reports `headSha` (via conditional
+ * revalidation) and the provider tracks head `updatedAt`, falling back to 45s otherwise.
  */
 export function resolvePullRequestPanelChecksPolling(
   input: {
     readonly state?: PullRequestState | undefined;
     readonly isDraft?: boolean | undefined;
     readonly checks: ReadonlyArray<PullRequestCheck>;
-    readonly canRefreshDetail?: boolean | undefined;
+    readonly checksHeadSha?: string | undefined;
+    readonly detailHeadSha?: string | undefined;
+    readonly checksUpdatedAt?: string | undefined;
   } & PullRequestChecksTiming,
 ): {
   readonly pollDraftState: boolean;
   readonly intervalMs: number;
-  readonly refreshDetailOnPoll: boolean;
 } {
   const pollDraftState = shouldPollPullRequestDraftState({
     state: input.state,
     isDraft: input.isDraft,
     checks: input.checks,
   });
-  if (
-    input.checks.length === 0 &&
-    input.isDraft !== true &&
-    (input.canRefreshDetail === false ||
+  if (input.checks.length === 0 && input.isDraft !== true) {
+    const headMovedWithoutUpdatedAt =
+      input.checksHeadSha !== undefined &&
+      input.detailHeadSha !== undefined &&
+      input.checksHeadSha !== input.detailHeadSha &&
+      parseTimestampMs(input.checksUpdatedAt) === null;
+    if (
+      input.checksHeadSha === undefined ||
+      headMovedWithoutUpdatedAt ||
       !providerTracksHeadUpdatedAt(input.provider) ||
-      emptyHeadAgeMs(input) === null)
-  ) {
-    return {
-      pollDraftState,
-      intervalMs: PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS,
-      refreshDetailOnPoll: false,
-    };
+      emptyHeadAgeMs(input) === null
+    ) {
+      return {
+        pollDraftState,
+        intervalMs: PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS,
+      };
+    }
   }
-  const intervalMs = pullRequestChecksRefreshIntervalMs(input.checks, {
-    isDraft: input.isDraft,
-    provider: input.provider,
-    observedAt: input.observedAt,
-    headUpdatedAt: input.headUpdatedAt,
-  });
-  const refreshDetailOnPoll =
-    input.state === "open" &&
-    input.isDraft !== true &&
-    input.checks.length === 0 &&
-    intervalMs > PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS;
   return {
     pollDraftState,
-    intervalMs,
-    refreshDetailOnPoll,
+    intervalMs: pullRequestChecksRefreshIntervalMs(input.checks, {
+      isDraft: input.isDraft,
+      provider: input.provider,
+      observedAt: input.observedAt,
+      headUpdatedAt: input.headUpdatedAt,
+    }),
   };
 }
 

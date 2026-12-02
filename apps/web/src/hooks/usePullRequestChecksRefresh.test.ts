@@ -15,8 +15,11 @@ describe("usePullRequestChecksRefresh", () => {
     const now = Date.parse("2026-11-27T19:00:00Z");
     const refresh = vi.fn();
 
+    const shaA = "a".repeat(40);
+    const shaB = "b".repeat(40);
+
     useLiveRefreshMock.mockClear();
-    // Old empty head settles to the 120s background poll.
+    // Old empty head settles to the 120s background poll when checks report headSha.
     usePullRequestChecksRefresh({
       refresh,
       enabled: true,
@@ -25,13 +28,16 @@ describe("usePullRequestChecksRefresh", () => {
       provider: "github",
       observedAt: now,
       headUpdatedAt: "2026-11-27T18:50:00Z",
+      checksHeadSha: shaA,
+      detailHeadSha: shaA,
+      checksUpdatedAt: "2026-11-27T18:50:00Z",
     });
     expect(useLiveRefreshMock).toHaveBeenLastCalledWith(
       refresh,
       expect.objectContaining({ intervalMs: 120_000 }),
     );
 
-    // An external push updates headUpdatedAt -> resets immediately to the 45s fresh-head window.
+    // An external push updates checksHeadSha / headUpdatedAt -> resets immediately to 45s.
     usePullRequestChecksRefresh({
       refresh,
       enabled: true,
@@ -40,6 +46,9 @@ describe("usePullRequestChecksRefresh", () => {
       provider: "github",
       observedAt: now,
       headUpdatedAt: "2026-11-27T18:59:30Z",
+      checksHeadSha: shaB,
+      detailHeadSha: shaA,
+      checksUpdatedAt: "2026-11-27T18:59:30Z",
     });
     expect(useLiveRefreshMock).toHaveBeenLastCalledWith(
       refresh,
@@ -55,6 +64,9 @@ describe("usePullRequestChecksRefresh", () => {
       provider: "github",
       observedAt: now,
       headUpdatedAt: "2026-11-27T18:58:00Z",
+      checksHeadSha: shaA,
+      detailHeadSha: shaA,
+      checksUpdatedAt: "2026-11-27T18:58:00Z",
     });
     expect(useLiveRefreshMock).toHaveBeenLastCalledWith(
       refresh,
@@ -70,18 +82,22 @@ describe("usePullRequestChecksRefresh", () => {
       provider: "azure-devops",
       observedAt: now,
       headUpdatedAt: "2026-11-27T18:50:00Z",
+      checksHeadSha: shaA,
     });
     expect(useLiveRefreshMock).toHaveBeenLastCalledWith(
       refresh,
       expect.objectContaining({ intervalMs: 45_000 }),
     );
 
-    // Without timing inputs, empty open checks preserve the 45s fallback cadence.
+    // Without checksHeadSha (older servers / non-GitHub adapters), keep the 45s fallback.
     usePullRequestChecksRefresh({
       refresh,
       enabled: true,
       key: "pr-checks",
       checks: [],
+      provider: "github",
+      observedAt: now,
+      headUpdatedAt: "2026-11-27T18:50:00Z",
     });
     expect(useLiveRefreshMock).toHaveBeenLastCalledWith(
       refresh,

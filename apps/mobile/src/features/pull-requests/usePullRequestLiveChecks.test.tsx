@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
     readonly state: PullRequestState;
     readonly checks: ReadonlyArray<PullRequestCheck>;
     readonly observedAt?: number;
+    readonly headSha?: string;
+    readonly updatedAt?: string;
   } | null,
   checksRefresh: vi.fn(),
   detailRefresh: vi.fn(),
@@ -62,6 +64,7 @@ function makeDetail(input: {
   readonly state: PullRequestState;
   readonly isDraft?: boolean;
   readonly checks?: ReadonlyArray<PullRequestCheck>;
+  readonly headSha?: string;
   readonly updatedAt?: string;
   readonly observedAt?: number;
 }): PullRequestDetail {
@@ -84,6 +87,7 @@ function makeDetail(input: {
     deletions: 0,
     changedFiles: 1,
     headBranch: "feature",
+    ...(input.headSha === undefined ? {} : { headSha: input.headSha }),
     baseBranch: "main",
     createdAt: "2026-09-01T00:00:00Z",
     updatedAt: input.updatedAt ?? "2026-09-01T00:00:00Z",
@@ -133,46 +137,48 @@ afterEach(() => {
 });
 
 describe("usePullRequestLiveChecks", () => {
-  it("refreshes detail on backed-off empty PR ticks and resets to 45s after a push", () => {
+  it("polls only checks on backed-off empty GitHub PRs and resets to 45s when checks.headSha moves", () => {
     vi.useFakeTimers();
     const startMs = Date.parse("2026-09-01T00:10:00Z");
+    const initialSha = "a".repeat(40);
+    const pushedSha = "b".repeat(40);
     vi.setSystemTime(startMs);
-    mocks.checksData = { state: "open", checks: [], observedAt: startMs };
-    usePullRequestLiveChecks(
-      params,
-      makeDetail({
-        state: "open",
-        isDraft: false,
-        checks: [],
-        updatedAt: "2026-09-01T00:00:00Z",
-        observedAt: startMs,
-      }),
-      mocks.detailRefresh,
-    );
+    const staleDetail = makeDetail({
+      state: "open",
+      isDraft: false,
+      checks: [],
+      headSha: initialSha,
+      updatedAt: "2026-09-01T00:00:00Z",
+      observedAt: startMs,
+    });
+    mocks.checksData = {
+      state: "open",
+      checks: [],
+      observedAt: startMs,
+      headSha: initialSha,
+      updatedAt: "2026-09-01T00:00:00Z",
+    };
+    usePullRequestLiveChecks(params, staleDetail, mocks.detailRefresh);
 
     vi.advanceTimersByTime(119_999);
+    expect(mocks.checksRefresh).not.toHaveBeenCalled();
     expect(mocks.detailRefresh).not.toHaveBeenCalled();
 
     vi.advanceTimersByTime(1);
-    expect(mocks.detailRefresh).toHaveBeenCalledTimes(1);
+    expect(mocks.checksRefresh).toHaveBeenCalledTimes(1);
+    expect(mocks.detailRefresh).not.toHaveBeenCalled();
 
-    const refreshedMs = startMs + 120_000;
-    mocks.checksRefresh.mockReset();
-    mocks.detailRefresh.mockReset();
-    usePullRequestLiveChecks(
-      params,
-      makeDetail({
-        state: "open",
-        isDraft: false,
-        checks: [],
-        updatedAt: "2026-09-01T00:11:40Z",
-        observedAt: refreshedMs,
-      }),
-      mocks.detailRefresh,
-    );
+    mocks.checksData = {
+      state: "open",
+      checks: [],
+      observedAt: startMs + 120_000,
+      headSha: pushedSha,
+      updatedAt: "2026-09-01T00:11:40Z",
+    };
+    usePullRequestLiveChecks(params, staleDetail, mocks.detailRefresh);
 
     vi.advanceTimersByTime(45_000);
-    expect(mocks.checksRefresh).toHaveBeenCalledTimes(1);
+    expect(mocks.checksRefresh).toHaveBeenCalledTimes(2);
     expect(mocks.detailRefresh).not.toHaveBeenCalled();
   });
 
@@ -199,7 +205,7 @@ describe("usePullRequestLiveChecks", () => {
     expect(mocks.detailRefresh).not.toHaveBeenCalled();
   });
 
-  it("keeps the 45s cadence when no detail refresh callback is supplied", () => {
+  it("falls back to 45s when checks omit headSha (older servers or non-GitHub adapters)", () => {
     vi.useFakeTimers();
     const startMs = Date.parse("2026-09-01T00:10:00Z");
     vi.setSystemTime(startMs);
@@ -210,13 +216,16 @@ describe("usePullRequestLiveChecks", () => {
         state: "open",
         isDraft: false,
         checks: [],
+        headSha: "a".repeat(40),
         updatedAt: "2026-09-01T00:00:00Z",
         observedAt: startMs,
       }),
+      mocks.detailRefresh,
     );
 
     vi.advanceTimersByTime(45_000);
     expect(mocks.checksRefresh).toHaveBeenCalledTimes(1);
+    expect(mocks.detailRefresh).not.toHaveBeenCalled();
   });
 
   it("polls draft state every 120s for drafts without active checks and stops when closed", () => {

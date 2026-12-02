@@ -16,6 +16,8 @@ const environmentId = EnvironmentId.make("environment");
 const state = vi.hoisted(() => ({
   detail: null as PullRequestDetail | null,
   checksObservedAt: 1_000 as number | undefined,
+  checksHeadSha: undefined as string | undefined,
+  checksUpdatedAt: undefined as string | undefined,
   detailAtomTargets: [] as Array<{ readonly input?: { readonly allowStale?: boolean } }>,
   detailRefresh: vi.fn(),
   checksRefresh: vi.fn(),
@@ -99,6 +101,10 @@ vi.mock(import("~/state/query"), async (original) => ({
                 ...(state.checksObservedAt === undefined
                   ? {}
                   : { observedAt: state.checksObservedAt }),
+                ...(state.checksHeadSha === undefined ? {} : { headSha: state.checksHeadSha }),
+                ...(state.checksUpdatedAt === undefined
+                  ? {}
+                  : { updatedAt: state.checksUpdatedAt }),
               },
         dataUpdatedAt: 1_000,
         isPending: false,
@@ -136,6 +142,7 @@ function makeDetail(input: {
   readonly provider?: string;
   readonly isDraft?: boolean;
   readonly checks?: ReadonlyArray<PullRequestCheck>;
+  readonly headSha?: string;
   readonly updatedAt?: string;
   readonly observedAt?: number;
 }): PullRequestDetail {
@@ -158,6 +165,7 @@ function makeDetail(input: {
     deletions: 0,
     changedFiles: 1,
     headBranch: `branch-${input.number}`,
+    ...(input.headSha === undefined ? {} : { headSha: input.headSha }),
     baseBranch: "main",
     createdAt: "2026-09-01T00:00:00Z",
     updatedAt: input.updatedAt ?? "2026-09-01T00:00:00Z",
@@ -201,9 +209,18 @@ function Probe(props: { readonly reference: PullRequestRef }) {
   return null;
 }
 
-function resetMocks(detail: PullRequestDetail, checksObservedAt: number | undefined = 1_000) {
+function resetMocks(
+  detail: PullRequestDetail,
+  checks?: {
+    readonly observedAt?: number | undefined;
+    readonly headSha?: string | undefined;
+    readonly updatedAt?: string | undefined;
+  },
+) {
   state.detail = detail;
-  state.checksObservedAt = checksObservedAt;
+  state.checksObservedAt = checks && "observedAt" in checks ? checks.observedAt : 1_000;
+  state.checksHeadSha = checks?.headSha;
+  state.checksUpdatedAt = checks?.updatedAt;
   state.detailAtomTargets.length = 0;
   state.detailRefresh.mockReset();
   state.checksRefresh.mockReset();
@@ -296,60 +313,86 @@ describe("usePullRequestDetail checks refresh", () => {
     expect(state.checksRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it("refreshes strict detail on backed-off empty PR ticks so external pushes reset polling to 45s", async () => {
+  it("polls only checks on backed-off empty GitHub PRs and resets to 45s when checks.headSha moves", async () => {
     const startMs = Date.parse("2026-09-01T00:10:00Z");
+    const initialSha = "a".repeat(40);
+    const pushedSha = "b".repeat(40);
     resetMocks(
       makeDetail({
         number: 7,
         state: "open",
         isDraft: false,
         checks: [],
+        headSha: initialSha,
         updatedAt: "2026-09-01T00:00:00Z",
         observedAt: startMs,
       }),
-      startMs,
+      {
+        observedAt: startMs,
+        headSha: initialSha,
+        updatedAt: "2026-09-01T00:00:00Z",
+      },
     );
     using _timers = fakeTimers({ now: startMs });
     await using screen = await render(<Probe reference={makeReference(7)} />, { router: false });
 
     expect(state.linkedSummaryAtom).not.toHaveBeenCalled();
-    expect(state.detailAtomTargets.at(-1)?.input?.allowStale).toBe(false);
 
     await act(() => vi.advanceTimersByTime(119_999));
-    expect(state.detailRefresh).not.toHaveBeenCalled();
     expect(state.checksRefresh).not.toHaveBeenCalled();
+    expect(state.detailRefresh).not.toHaveBeenCalled();
 
     await act(() => vi.advanceTimersByTime(1));
-    expect(state.detailRefresh).toHaveBeenCalledTimes(1);
+    expect(state.checksRefresh).toHaveBeenCalledTimes(1);
+    expect(state.detailRefresh).not.toHaveBeenCalled();
     expect(state.summaryRefresh).not.toHaveBeenCalled();
 
-    const refreshedMs = startMs + 120_000;
-    state.detail = makeDetail({
-      number: 7,
-      state: "open",
-      isDraft: false,
-      checks: [],
-      updatedAt: "2026-09-01T00:11:40Z",
-      observedAt: refreshedMs,
-    });
+    state.checksObservedAt = startMs + 120_000;
+    state.checksHeadSha = pushedSha;
+    state.checksUpdatedAt = "2026-09-01T00:11:40Z";
     await screen.rerender(<Probe reference={makeReference(7)} />);
 
     await act(() => vi.advanceTimersByTime(45_000));
+    expect(state.checksRefresh).toHaveBeenCalledTimes(2);
+    expect(state.detailRefresh).not.toHaveBeenCalled();
+  });
+
+  it("falls back to 45s when checks omit headSha (older servers or non-GitHub adapters)", async () => {
+    const startMs = Date.parse("2026-09-01T00:10:00Z");
+    resetMocks(
+      makeDetail({
+        number: 11,
+        state: "open",
+        isDraft: false,
+        checks: [],
+        headSha: "a".repeat(40),
+        updatedAt: "2026-09-01T00:00:00Z",
+        observedAt: startMs,
+      }),
+      { observedAt: startMs },
+    );
+    using _timers = fakeTimers({ now: startMs });
+    await using _screen = await render(<Probe reference={makeReference(11)} />, { router: false });
+
+    await act(() => vi.advanceTimersByTime(45_000));
     expect(state.checksRefresh).toHaveBeenCalledTimes(1);
+    expect(state.detailRefresh).not.toHaveBeenCalled();
   });
 
   it("does not mount the 60s summary atom and pauses the single panel timer while hidden", async () => {
     const startMs = Date.parse("2026-09-01T00:10:00Z");
+    const sha = "a".repeat(40);
     resetMocks(
       makeDetail({
         number: 8,
         state: "open",
         isDraft: false,
         checks: [],
+        headSha: sha,
         updatedAt: "2026-09-01T00:00:00Z",
         observedAt: startMs,
       }),
-      startMs,
+      { observedAt: startMs, headSha: sha, updatedAt: "2026-09-01T00:00:00Z" },
     );
     using _timers = fakeTimers({ now: startMs });
     let visibility: DocumentVisibilityState = "visible";
@@ -361,7 +404,6 @@ describe("usePullRequestDetail checks refresh", () => {
     try {
       await using _screen = await render(<Probe reference={makeReference(8)} />, { router: false });
       expect(state.linkedSummaryAtom).not.toHaveBeenCalled();
-      expect(state.detailAtomTargets.at(-1)?.input?.allowStale).toBe(false);
 
       visibility = "hidden";
       document.dispatchEvent(new Event("visibilitychange"));
@@ -394,7 +436,7 @@ describe("usePullRequestDetail checks refresh", () => {
           updatedAt: "2026-09-01T00:00:00Z",
           observedAt: startMs,
         }),
-        startMs,
+        { observedAt: startMs },
       );
       await using _screen = await render(<Probe reference={makeReference(prNumber)} />, {
         router: false,

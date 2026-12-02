@@ -4143,7 +4143,13 @@ it.effect.each(["github", "azure-devops"])(
         state: detail.state,
         checks: detail.checks,
         observedAt: detail.observedAt,
-        ...(provider === "github" ? { workflowApprovalsRequired: 1 } : {}),
+        ...(provider === "github"
+          ? {
+              ...(detail.headSha ? { headSha: detail.headSha } : {}),
+              updatedAt: detail.updatedAt,
+              workflowApprovalsRequired: 1,
+            }
+          : {}),
       });
       expect(reads).toBe(0);
       yield* TestClock.adjust("16 seconds");
