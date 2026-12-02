@@ -33,34 +33,9 @@ const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const g3Migrations = g3MigrationEntries.map(([id, name]) => [id, name] as const);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
 
-const upstream121And122 = [
-  [
-    121,
-    "AgentFeedbackErrorCode",
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`ALTER TABLE agent_feedback ADD COLUMN error_code TEXT`;
-    }),
-  ],
-  [
-    122,
-    "WorkflowOpenedRunReceipts",
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`CREATE TABLE workflow_opened_run_receipts (workflow TEXT, idempotency_key TEXT)`;
-    }),
-  ],
-] as const;
-
-// An upstream build, and G3 once rebased onto it.
-const applyUpstream121And122 = Migrator.make({})({
-  loader: Migrator.fromRecord(
-    Object.fromEntries(
-      upstream121And122.map(([id, name, migration]) => [`${id}_${name}`, migration]),
-    ),
-  ),
-});
-const rebasedG3 = makeMigrations([...migrationEntries, ...upstream121And122]);
+const upstreamAfter120 = migrationManifest.filter(([id]) => id > 120);
+const preCollisionEntries = migrationEntries.filter(([id]) => id <= 120);
+const preCollisionG3 = makeMigrations(preCollisionEntries);
 
 const applyLegacyG3 = Migrator.make({})({
   loader: Migrator.fromRecord({
@@ -77,7 +52,7 @@ const runPreLedgerG3Build = Effect.gen(function* () {
   const rows = yield* sql<{ readonly id: number; readonly name: string }>`
     SELECT migration_id AS id, name FROM effect_sql_migrations
   `;
-  const skipped = skippedV2Migrations(rows);
+  const skipped = skippedV2Migrations(rows, 120);
   const legacyReceipt = rows.find(({ id }) => id === 121);
   if (rows.some(({ id }) => id >= 121) && legacyReceipt?.name !== "ProjectLeadThread") {
     skipped.push(`121_ProjectLeadThread (recorded: ${legacyReceipt?.name ?? "nothing"})`);
@@ -120,20 +95,14 @@ describe("runMigrations", () => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       assert.deepStrictEqual(yield* runMigrations(), [...migrationManifest, ...g3Migrations]);
-      yield* applyUpstream121And122;
-
-      assert.deepStrictEqual((yield* history).slice(0, 120), migrationManifest.slice(0, 120));
-      assert.deepStrictEqual((yield* history).slice(120, 122), [
-        [121, "AgentFeedbackErrorCode"],
-        [122, "WorkflowOpenedRunReceipts"],
-      ]);
+      assert.deepStrictEqual(yield* history, migrationManifest);
       yield* sql`SELECT lead_thread_id FROM projection_projects`;
       yield* sql`SELECT error_code FROM agent_feedback`;
       yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect("frees the legacy G3 id for upstream once G3 rebases onto it", () =>
+  it.effect("upgrades a pre-ledger G3 database that recorded its own 121", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -153,15 +122,9 @@ describe("runMigrations", () => {
           migrationManifest.filter(([id]) => id <= 120).map(([id, name]) => ({ id, name })),
         );
 
-        assert.isTrue(yield* rebasedG3.hasPendingMigrations());
-        assert.deepStrictEqual(yield* rebasedG3.runMigrations(), [
-          [121, "AgentFeedbackErrorCode"],
-          [122, "WorkflowOpenedRunReceipts"],
-        ]);
-        assert.deepStrictEqual((yield* history).slice(120), [
-          [121, "AgentFeedbackErrorCode"],
-          [122, "WorkflowOpenedRunReceipts"],
-        ]);
+        assert.isTrue(yield* hasPendingMigrations());
+        assert.deepStrictEqual(yield* runMigrations(), upstreamAfter120);
+        assert.deepStrictEqual(yield* history, migrationManifest);
         assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations`, [
           { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
         ]);
@@ -170,19 +133,19 @@ describe("runMigrations", () => {
         ]);
         yield* sql`SELECT error_code FROM agent_feedback`;
         yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
-        assert.deepStrictEqual(recordedMigrations(filename)?.slice(120), [
-          { id: 121, name: "AgentFeedbackErrorCode" },
-          { id: 122, name: "WorkflowOpenedRunReceipts" },
-        ]);
-        assert.isFalse(yield* rebasedG3.hasPendingMigrations());
+        assert.deepStrictEqual(
+          recordedMigrations(filename)?.slice(120),
+          upstreamAfter120.map(([id, name]) => ({ id, name })),
+        );
+        assert.isFalse(yield* hasPendingMigrations());
 
-        const rebasedHistory = yield* history;
+        const upgradedHistory = yield* history;
         yield* sql`PRAGMA query_only = ON`;
         const failure = yield* Effect.flip(runPreLedgerG3Build);
         assert.strictEqual(failure._tag, "MigrationError");
         assert.propertyVal(failure, "kind", "BadState");
         assert.include(String(failure), "121_ProjectLeadThread (recorded: AgentFeedbackErrorCode)");
-        assert.deepStrictEqual(yield* history, rebasedHistory);
+        assert.deepStrictEqual(yield* history, upgradedHistory);
         assert.deepStrictEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -193,26 +156,24 @@ describe("runMigrations", () => {
       const sql = yield* SqlClient.SqlClient;
       yield* seedPreLedgerG3Database;
 
-      assert.deepStrictEqual(yield* rebasedG3.runMigrations({ toMigrationInclusive: 121 }), [
+      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 121 }), [
         [121, "AgentFeedbackErrorCode"],
       ]);
       assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations`, [
         { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
       ]);
-      assert.deepStrictEqual(yield* rebasedG3.runMigrations(), [
-        [122, "WorkflowOpenedRunReceipts"],
-      ]);
-      assert.isFalse(yield* rebasedG3.hasPendingMigrations());
+      assert.deepStrictEqual(yield* runMigrations(), upstreamAfter120.slice(1));
+      assert.isFalse(yield* hasPendingMigrations());
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
   it.effect("keeps the legacy G3 receipt when upstream 121 fails", () =>
     Effect.gen(function* () {
       yield* seedPreLedgerG3Database;
-      yield* runMigrations();
+      yield* preCollisionG3.runMigrations();
       const before = yield* history;
-      const failingRebase = makeMigrations([
-        ...migrationEntries,
+      const failingUpgrade = makeMigrations([
+        ...preCollisionEntries,
         [
           121,
           "AgentFeedbackErrorCode",
@@ -220,34 +181,59 @@ describe("runMigrations", () => {
         ],
       ]);
 
-      assert.isTrue(Exit.isFailure(yield* Effect.exit(failingRebase.runMigrations())));
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(failingUpgrade.runMigrations())));
       assert.deepStrictEqual(yield* history, before);
       assert.deepStrictEqual(yield* runPreLedgerG3Build, []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect("lets a pre-ledger G3 build start on the migrated database", () =>
+  it.effect("upgrades a database from upstream 119", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* seedPreLedgerG3Database;
-      const before = yield* history;
-      yield* runMigrations();
+      yield* runMigrations({ toMigrationInclusive: 119 });
 
-      assert.deepStrictEqual(yield* history, before);
-      assert.deepStrictEqual(yield* runPreLedgerG3Build, []);
-      assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations`, [
-        { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
+      assert.isTrue(yield* hasPendingMigrations());
+      assert.deepStrictEqual(yield* runMigrations(), [
+        ...migrationManifest.filter(([id]) => id > 119),
+        ...g3Migrations,
       ]);
+      assert.deepStrictEqual(yield* history, migrationManifest);
+      assert.deepStrictEqual(yield* sql`SELECT migration_id, name FROM g3_sql_migrations`, [
+        { migration_id: 1, name: "ProjectLeadThread" },
+      ]);
+      yield* sql`SELECT lead_thread_id FROM projection_projects`;
       assert.isFalse(yield* hasPendingMigrations());
       assert.deepStrictEqual(yield* runMigrations(), []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect("applies G3 migrations to a database already on upstream 122", () =>
+  it.effect.each([
+    ["fresh install", false],
+    ["mirrored legacy receipt", true],
+  ] as const)("upgrades a G3 ledger from a %s", (_source, preLedger) =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* runMigrations({ toMigrationInclusive: 120 });
-      yield* applyUpstream121And122;
+      if (preLedger) yield* seedPreLedgerG3Database;
+      yield* preCollisionG3.runMigrations();
+      const forkReceipts = yield* sql`SELECT * FROM g3_sql_migrations`;
+      assert.lengthOf(forkReceipts, 1);
+
+      assert.isTrue(yield* hasPendingMigrations());
+      assert.deepStrictEqual(yield* runMigrations(), upstreamAfter120);
+      assert.deepStrictEqual(yield* history, migrationManifest);
+      assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations`, forkReceipts);
+      yield* sql`SELECT lead_thread_id FROM projection_projects`;
+      assert.isFalse(yield* hasPendingMigrations());
+      assert.deepStrictEqual(yield* runMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("applies G3 migrations to a database already on the upstream head", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({
+        toMigrationInclusive: Math.max(...migrationManifest.map(([id]) => id)),
+      });
       const upstreamHistory = yield* history;
       yield* sql`INSERT INTO workflow_opened_run_receipts VALUES ('workflow', 'receipt')`;
 
