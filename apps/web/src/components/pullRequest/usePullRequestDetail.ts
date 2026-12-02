@@ -1,10 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
-  latestPullRequestHeadUpdatedAt,
-  latestPullRequestObservedAt,
   PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
   resolvePullRequestDetailChecks,
-  resolvePullRequestPanelChecksPolling,
+  shouldPollPullRequestDraftState,
 } from "@t3tools/client-runtime/pull-request-checks";
 import { pullRequestPendingEditsFor } from "@t3tools/client-runtime/state/pull-requests";
 import {
@@ -106,28 +104,11 @@ export function usePullRequestDetail(
     checksQuery.data,
     checksQuery.dataUpdatedAt >= detailQuery.dataUpdatedAt,
   );
-  const observedSummary = useSharedPullRequestSummary(environmentId, reference);
-  const liveChecks = liveDetail?.checks ?? [];
-  const headUpdatedAt = latestPullRequestHeadUpdatedAt(
-    checksQuery.data?.updatedAt,
-    liveDetail?.updatedAt,
-    observedSummary?.updatedAt,
-    listEntry?.updatedAt,
-  );
-  const observedAt = latestPullRequestObservedAt(
-    checksQuery.data?.observedAt,
-    liveDetail?.observedAt,
-  );
-  const checksPolling = resolvePullRequestPanelChecksPolling({
+  const checks = liveDetail?.checks ?? [];
+  const pollDraftState = shouldPollPullRequestDraftState({
     state: liveDetail?.state,
     isDraft: liveDetail?.isDraft,
-    provider: liveDetail?.provider,
-    checks: liveChecks,
-    observedAt,
-    headUpdatedAt,
-    checksHeadSha: checksQuery.data?.headSha,
-    detailHeadSha: liveDetail?.headSha,
-    checksUpdatedAt: checksQuery.data?.updatedAt,
+    checks,
   });
   usePullRequestChecksRefresh({
     refresh: () => {
@@ -137,17 +118,16 @@ export function usePullRequestDetail(
       liveDetail?.state === "open" &&
       supportsChecks &&
       !(checksQuery.isSuccess && checksQuery.data === null) &&
-      !checksPolling.pollDraftState,
+      !pollDraftState,
     key: `workspace-pr-checks:${environmentId}:${reference.projectId}:${reference.host}:${reference.repository}:${reference.number}`,
-    checks: liveChecks,
-    intervalMs: checksPolling.intervalMs,
+    checks,
   });
   useLiveRefresh(
     () => {
       if (!detailQuery.isPending) detailQuery.refresh();
     },
     {
-      enabled: checksPolling.pollDraftState,
+      enabled: pollDraftState,
       key: `workspace-pr-draft:${environmentId}:${reference.projectId}:${reference.host}:${reference.repository}:${reference.number}`,
       coalesceInterval: true,
       intervalMs: PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
@@ -174,6 +154,7 @@ export function usePullRequestDetail(
   } else if (detailQuery.data !== null && detailQuery.data !== cachedDetail) {
     setCachedDetail(detailQuery.data);
   }
+  const observedSummary = useSharedPullRequestSummary(environmentId, reference);
   const pendingEdits = useAtomValue(pullRequestPendingEditsFor(environmentId, reference));
   const activity = activityQuery.data;
   const resolvedCoreDetail = resolveDisplayedPullRequestDetail({
