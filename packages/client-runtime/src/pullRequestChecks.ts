@@ -26,7 +26,15 @@ export interface ClassifyPullRequestChecksOptions {
   readonly isDraft?: boolean | undefined;
 }
 
+// Azure DevOps and TanStack Source report PR creation time as `updatedAt` while open.
+const UNRELIABLE_HEAD_UPDATED_AT_PROVIDERS = new Set<string>(["azure-devops", "tanstack-source"]);
+
+function providerTracksHeadUpdatedAt(provider: string | undefined): boolean {
+  return provider === undefined || !UNRELIABLE_HEAD_UPDATED_AT_PROVIDERS.has(provider);
+}
+
 export interface PullRequestChecksTiming {
+  readonly provider?: string | undefined;
   readonly observedAt?: number | undefined;
   readonly headUpdatedAt?: string | number | null | undefined;
 }
@@ -181,6 +189,9 @@ export function pullRequestChecksRefreshIntervalMs(
     return PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS;
   }
   if (checks.length === 0 && options.isDraft !== true) {
+    if (!providerTracksHeadUpdatedAt(options.provider)) {
+      return PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS;
+    }
     const age = emptyHeadAgeMs(options);
     if (age !== null && age < PULL_REQUEST_CHECKS_GRACE_WINDOW_MS) {
       return age < PULL_REQUEST_CHECKS_FRESH_HEAD_FAST_POLL_MS
@@ -212,6 +223,99 @@ export function shouldPollPullRequestChecks(
     return true;
   }
   return input.isDraft !== true;
+}
+
+/** Return the newest valid ISO timestamp across detail, summary, and list observations. */
+export function latestPullRequestHeadUpdatedAt(
+  ...timestamps: ReadonlyArray<string | null | undefined>
+): string | undefined {
+  let latest: string | undefined;
+  let latestMs = Number.NEGATIVE_INFINITY;
+  for (const value of timestamps) {
+    const ms = parseTimestampMs(value);
+    if (ms !== null && ms > latestMs) {
+      latest = value ?? undefined;
+      latestMs = ms;
+    }
+  }
+  return latest;
+}
+
+/** Return the newest valid observation epoch ms across detail and checks reads. */
+export function latestPullRequestObservedAt(
+  ...timestamps: ReadonlyArray<number | undefined>
+): number | undefined {
+  let latest: number | undefined;
+  for (const value of timestamps) {
+    if (value !== undefined && Number.isFinite(value) && value > 0) {
+      if (latest === undefined || value > latest) latest = value;
+    }
+  }
+  return latest;
+}
+
+/**
+ * Resolve checks and draft polling for an open PR detail panel (web and mobile).
+ * Backs off empty open PRs only when `checks` supplies both `headSha` and a head-tied
+ * `updatedAt` on a provider whose `updatedAt` tracks pushes, falling back to 45s otherwise.
+ */
+export function resolvePullRequestPanelChecksPolling(
+  input: {
+    readonly state?: PullRequestState | undefined;
+    readonly isDraft?: boolean | undefined;
+    readonly checks: ReadonlyArray<PullRequestCheck>;
+    readonly checksHeadSha?: string | undefined;
+    readonly checksUpdatedAt?: string | undefined;
+  } & PullRequestChecksTiming,
+): {
+  readonly pollDraftState: boolean;
+  readonly intervalMs: number;
+} {
+  const pollDraftState = shouldPollPullRequestDraftState({
+    state: input.state,
+    isDraft: input.isDraft,
+    checks: input.checks,
+  });
+  if (input.checks.length === 0 && input.isDraft !== true) {
+    if (
+      input.checksHeadSha === undefined ||
+      parseTimestampMs(input.checksUpdatedAt) === null ||
+      !providerTracksHeadUpdatedAt(input.provider)
+    ) {
+      return {
+        pollDraftState,
+        intervalMs: PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS,
+      };
+    }
+    const headUpdatedAt = latestPullRequestHeadUpdatedAt(
+      input.checksUpdatedAt,
+      typeof input.headUpdatedAt === "string" ? input.headUpdatedAt : undefined,
+    );
+    if (emptyHeadAgeMs({ observedAt: input.observedAt, headUpdatedAt }) === null) {
+      return {
+        pollDraftState,
+        intervalMs: PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS,
+      };
+    }
+    return {
+      pollDraftState,
+      intervalMs: pullRequestChecksRefreshIntervalMs(input.checks, {
+        isDraft: input.isDraft,
+        provider: input.provider,
+        observedAt: input.observedAt,
+        headUpdatedAt,
+      }),
+    };
+  }
+  return {
+    pollDraftState,
+    intervalMs: pullRequestChecksRefreshIntervalMs(input.checks, {
+      isDraft: input.isDraft,
+      provider: input.provider,
+      observedAt: input.observedAt,
+      headUpdatedAt: input.headUpdatedAt,
+    }),
+  };
 }
 
 /** Keep a slow PR-state refresh on open drafts without active checks to notice draft-to-ready. */

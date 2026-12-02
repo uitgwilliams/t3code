@@ -1,10 +1,10 @@
 import { useFocusEffect } from "@react-navigation/native";
 import {
+  latestPullRequestHeadUpdatedAt,
+  latestPullRequestObservedAt,
   PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
-  pullRequestChecksRefreshIntervalMs,
   resolvePullRequestDetailChecks,
-  shouldPollPullRequestChecks,
-  shouldPollPullRequestDraftState,
+  resolvePullRequestPanelChecksPolling,
 } from "@t3tools/client-runtime/pull-request-checks";
 import type { PullRequestDetail } from "@t3tools/contracts";
 import { useEnvironmentServerConfig } from "../../state/entities";
@@ -34,32 +34,28 @@ export function usePullRequestLiveChecks(
   // Both reads carry the server's observedAt; without it the poll is the fresher stream.
   const live = resolvePullRequestDetailChecks(detail, checks.data, true);
   const liveChecks = live?.checks ?? [];
-  const pollTiming = {
-    loaded: live !== null,
+  const polling = resolvePullRequestPanelChecksPolling({
+    state: live?.state,
     isDraft: live?.isDraft,
-    observedAt: checks.data?.observedAt ?? live?.observedAt,
-    headUpdatedAt: live?.updatedAt,
-  };
+    provider: live?.provider,
+    checks: liveChecks,
+    observedAt: latestPullRequestObservedAt(checks.data?.observedAt, live?.observedAt),
+    headUpdatedAt: latestPullRequestHeadUpdatedAt(checks.data?.updatedAt, live?.updatedAt),
+    checksHeadSha: checks.data?.headSha,
+    checksUpdatedAt: checks.data?.updatedAt,
+  });
   // A failed read keeps polling; only a host that answers "no checks" (null) stops it.
   const checksPollEnabled =
     connected &&
     supported &&
     live?.state === "open" &&
     !(checks.isSuccess && checks.data === null) &&
-    shouldPollPullRequestChecks({ checks: liveChecks, ...pollTiming });
-  const draftRefreshEnabled =
-    connected &&
-    refreshDetail !== undefined &&
-    shouldPollPullRequestDraftState({
-      state: live?.state,
-      isDraft: live?.isDraft,
-      checks: liveChecks,
-    });
-  const intervalMs = pullRequestChecksRefreshIntervalMs(liveChecks, pollTiming);
+    !polling.pollDraftState;
+  const draftRefreshEnabled = connected && refreshDetail !== undefined && polling.pollDraftState;
   const { refresh } = checks;
   useFocusEffect(() => {
     if (checksPollEnabled) {
-      const timer = setInterval(refresh, intervalMs);
+      const timer = setInterval(refresh, polling.intervalMs);
       return () => clearInterval(timer);
     }
     if (draftRefreshEnabled && refreshDetail !== undefined) {
