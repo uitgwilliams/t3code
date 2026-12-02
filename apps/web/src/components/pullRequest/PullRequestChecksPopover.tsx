@@ -149,6 +149,7 @@ function ChecksBody({
 export function PullRequestChecksPopover({
   checksState,
   checks,
+  isDraft,
   stale = false,
   environmentId,
   reference,
@@ -159,6 +160,7 @@ export function PullRequestChecksPopover({
 }: {
   checksState: PullRequestChecksState;
   checks?: ReadonlyArray<PullRequestCheck>;
+  isDraft?: boolean | undefined;
   stale?: boolean;
   environmentId?: EnvironmentId;
   reference?: PullRequestRef;
@@ -172,7 +174,7 @@ export function PullRequestChecksPopover({
   const presentation = pullRequestChecksStatePresentation(checksState, resolve);
   const countLabel = checks === undefined ? null : pullRequestChecksCountLabel(checks, resolve);
   const summary =
-    checks === undefined || stale ? null : summarizePullRequestChecks(checks, resolve);
+    checks === undefined || stale ? null : summarizePullRequestChecks(checks, resolve, { isDraft });
   return (
     <Popover>
       <PopoverTrigger

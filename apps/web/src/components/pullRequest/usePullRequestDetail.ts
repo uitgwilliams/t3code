@@ -1,7 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
   resolvePullRequestDetailChecks,
   shouldPollPullRequestChecks,
+  shouldPollPullRequestDraftState,
 } from "@t3tools/client-runtime/pull-request-checks";
 import { pullRequestPendingEditsFor } from "@t3tools/client-runtime/state/pull-requests";
 import {
@@ -13,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import { useState } from "react";
 
+import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { usePullRequestChecksRefresh } from "~/hooks/usePullRequestChecksRefresh";
 import { useServerConfigs } from "~/state/entities";
 import { useEnvironmentQuery } from "~/state/query";
@@ -114,10 +117,27 @@ export function usePullRequestDetail(
         checks: liveDetail?.checks ?? [],
         loaded: liveDetail !== null,
         isDraft: liveDetail?.isDraft,
+        observedAt: checksQuery.data?.observedAt ?? liveDetail?.observedAt,
+        headUpdatedAt: liveDetail?.updatedAt,
       }),
     key: `workspace-pr-checks:${environmentId}:${reference.projectId}:${reference.host}:${reference.repository}:${reference.number}`,
     checks: liveDetail?.checks ?? [],
   });
+  useLiveRefresh(
+    () => {
+      if (!detailQuery.isPending) detailQuery.refresh();
+    },
+    {
+      enabled: shouldPollPullRequestDraftState({
+        state: liveDetail?.state,
+        isDraft: liveDetail?.isDraft,
+        checks: liveDetail?.checks ?? [],
+      }),
+      key: `workspace-pr-draft:${environmentId}:${reference.projectId}:${reference.host}:${reference.repository}:${reference.number}`,
+      coalesceInterval: true,
+      intervalMs: PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
+    },
+  );
   const [cachedDetail, setCachedDetail] = useState(() =>
     readPullRequestDetailSnapshot(
       typeof window === "undefined" ? undefined : window.localStorage,

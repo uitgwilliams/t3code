@@ -1,4 +1,5 @@
 import type { PullRequestAction } from "@t3tools/contracts";
+import { resolvePullRequestSummaryChecksState } from "@t3tools/client-runtime/pull-request-checks";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { T } from "gt-react";
@@ -13,6 +14,7 @@ import { memo, type RefCallback } from "react";
 
 import { cn } from "~/lib/utils";
 import { getSourceControlPresentationForKind } from "~/sourceControlPresentation";
+import { useSharedPullRequestSummary } from "~/state/pullRequests";
 
 import { PullRequestChecksPopover } from "./PullRequestChecksPopover";
 import { pullRequestPanelReference } from "./usePullRequestDetail";
@@ -108,6 +110,14 @@ function PullRequestRowImpl({
   onCloseSweepStart?: (entry: EnvironmentPullRequestEntry, event: PointerEvent) => void;
 }) {
   const { Icon, providerName, terminology } = getSourceControlPresentationForKind(entry.provider);
+  const reference = pullRequestPanelReference({ ...entry, host: entry.host.toLowerCase() });
+  const sharedSummary = useSharedPullRequestSummary(entry.environmentId, reference);
+  const checksState = resolvePullRequestSummaryChecksState({
+    state: sharedSummary?.state ?? entry.state,
+    isDraft: sharedSummary?.isDraft ?? entry.isDraft,
+    checksState:
+      sharedSummary?.checksState === undefined ? entry.checksState : sharedSummary.checksState,
+  });
   return (
     <div
       ref={statsRef}
@@ -167,12 +177,13 @@ function PullRequestRowImpl({
               {entry.visibility === "private" ? (
                 <PullRequestPrivateMark className="size-3 text-muted-foreground" />
               ) : null}
-              {entry.checksState === undefined ? null : (
+              {checksState === null ? null : (
                 <PullRequestChecksPopover
-                  checksState={entry.checksState}
+                  checksState={checksState}
+                  isDraft={sharedSummary?.isDraft ?? entry.isDraft}
                   environmentId={entry.environmentId}
                   reference={{
-                    ...pullRequestPanelReference({ ...entry, host: entry.host.toLowerCase() }),
+                    ...reference,
                     allowStale: false,
                   }}
                 />

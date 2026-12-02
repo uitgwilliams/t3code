@@ -161,6 +161,24 @@ describe("estimateThreadCiProgress", () => {
       state: "none",
       percent: null,
     });
+    expect(
+      estimateThreadCiProgress([], now, {
+        loaded: true,
+        headUpdatedAt: "2026-11-27T18:59:30Z",
+      }),
+    ).toMatchObject({
+      state: "waiting",
+      percent: null,
+    });
+    expect(
+      estimateThreadCiProgress([], now, {
+        loaded: true,
+        headUpdatedAt: "2026-11-27T18:56:00Z",
+      }),
+    ).toMatchObject({
+      state: "none",
+      percent: null,
+    });
     expect(estimateThreadCiProgress([], now, { isDraft: true, loaded: true })).toMatchObject({
       state: "draft",
       percent: null,

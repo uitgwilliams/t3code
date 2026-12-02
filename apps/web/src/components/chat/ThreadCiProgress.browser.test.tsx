@@ -67,7 +67,10 @@ vi.mock(import("~/state/query"), async (original) => ({
 import { render } from "../../../test/render";
 import { ThreadCiProgress } from "./ThreadCiProgress";
 
-const strip = (snapshot: ThreadPullRequestLink["snapshot"] = null) => (
+const strip = (
+  snapshot: ThreadPullRequestLink["snapshot"] = null,
+  linkedAt = "2026-11-27T18:50:00Z",
+) => (
   <ThreadCiProgress
     environmentId={EnvironmentId.make("environment")}
     projectId={ProjectId.make("project")}
@@ -77,7 +80,7 @@ const strip = (snapshot: ThreadPullRequestLink["snapshot"] = null) => (
         repository: "owner/repo",
         number: 7,
         url: "https://github.com/owner/repo/pull/7",
-        linkedAt: "2026-11-27T18:50:00Z",
+        linkedAt,
         source: "manual",
         snapshot,
         stack: null,
@@ -154,7 +157,11 @@ it("shows skipped, draft, and no-run states without a progress bar or endless wa
   await expect.element(page.getByRole("progressbar")).not.toBeInTheDocument();
 
   queryResult.customChecks = [];
-  await screen.rerender(strip());
+  await screen.rerender(strip(null, "2026-11-27T18:59:30Z"));
+  await expect.element(page.getByText("Waiting for checks").first()).toBeVisible();
+  await expect.element(page.getByRole("progressbar")).not.toBeInTheDocument();
+
+  await screen.rerender(strip(null, "2026-11-27T18:50:00Z"));
   await expect.element(page.getByText("No checks reported").first()).toBeVisible();
   await expect.element(page.getByText("Waiting for checks")).not.toBeInTheDocument();
   await expect.element(page.getByRole("progressbar")).not.toBeInTheDocument();

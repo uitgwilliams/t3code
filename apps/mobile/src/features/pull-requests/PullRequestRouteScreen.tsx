@@ -565,7 +565,7 @@ export function PullRequestRouteScreen({ route }: StaticScreenProps<PullRequestP
   const pullRefresh = usePullToRefresh(detailAtom);
   const { refresh: refreshDetail } = result;
   useFocusEffect(refreshDetail);
-  const pr = usePullRequestLiveChecks(params, result.data);
+  const pr = usePullRequestLiveChecks(params, result.data, refreshDetail);
   const summary = params.initialSummary;
   const identity = pr ?? summary;
   const terminology = sourceControlClients.get(identity?.provider).changeRequest;

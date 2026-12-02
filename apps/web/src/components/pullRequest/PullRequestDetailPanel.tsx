@@ -5,7 +5,10 @@ import {
   type PullRequestAnchor,
 } from "@t3tools/shared/pullRequestAnchor";
 import { projectChangeRequestUrl } from "@t3tools/client-runtime/change-request-links";
-import { classifyPullRequestChecks } from "@t3tools/client-runtime/pull-request-checks";
+import {
+  classifyPullRequestChecks,
+  resolvePullRequestSummaryChecksState,
+} from "@t3tools/client-runtime/pull-request-checks";
 import { normalizeThreadPullRequestKey } from "@t3tools/client-runtime/thread-pull-requests";
 import { useAtomValue } from "@effect/atom-react";
 import { usePullRequestStack } from "~/state/usePullRequestStack";
@@ -1439,7 +1442,13 @@ export function PullRequestDetailPanel({
     detail.viewerPermissions.actions.includes(action);
   const detailChecksState = detail ? pullRequestChecksState(detail.checks) : null;
   const latestChecksState =
-    sharedSummary?.checksState === undefined ? detailChecksState : sharedSummary.checksState;
+    sharedSummary?.checksState === undefined
+      ? detailChecksState
+      : resolvePullRequestSummaryChecksState({
+          state: sharedSummary.state ?? detail?.state,
+          isDraft: sharedSummary.isDraft ?? detail?.isDraft,
+          checksState: sharedSummary.checksState,
+        });
   // List rollups can omit workflows awaiting approval. Only refreshed detail can clear those.
   const checksState =
     latestChecksState !== "failing" &&

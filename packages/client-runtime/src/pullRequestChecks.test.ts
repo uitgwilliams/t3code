@@ -7,7 +7,9 @@ import {
   pullRequestChecksRefreshIntervalMs,
   pullRequestChecksRollupState,
   resolvePullRequestDetailChecks,
+  resolvePullRequestSummaryChecksState,
   shouldPollPullRequestChecks,
+  shouldPollPullRequestDraftState,
 } from "./pullRequestChecks.ts";
 
 describe("pullRequestCheckDisplayName", () => {
@@ -154,8 +156,25 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
   });
 
   it("stops polling drafts without active checks and snapshots with no runs", () => {
+    const now = Date.parse("2026-11-27T19:00:00Z");
     expect(shouldPollPullRequestChecks({ checks: [], loaded: false })).toBe(true);
     expect(shouldPollPullRequestChecks({ checks: [], loaded: true })).toBe(false);
+    expect(
+      shouldPollPullRequestChecks({
+        checks: [],
+        loaded: true,
+        observedAt: now,
+        headUpdatedAt: "2026-11-27T18:59:30Z",
+      }),
+    ).toBe(true);
+    expect(
+      shouldPollPullRequestChecks({
+        checks: [],
+        loaded: true,
+        observedAt: now,
+        headUpdatedAt: "2026-11-27T18:56:00Z",
+      }),
+    ).toBe(false);
     expect(shouldPollPullRequestChecks({ checks: [], loaded: false, isDraft: true })).toBe(false);
     expect(
       shouldPollPullRequestChecks({ checks: [check("skipped")], loaded: true, isDraft: true }),
@@ -165,5 +184,89 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
     ).toBe(true);
     expect(shouldPollPullRequestChecks({ checks: [check("skipped")], loaded: true })).toBe(true);
     expect(shouldPollPullRequestChecks({ checks: [check("success")], loaded: true })).toBe(true);
+  });
+
+  it("backs off empty-head polling during the fresh-head grace window", () => {
+    const now = Date.parse("2026-11-27T19:00:00Z");
+    expect(
+      pullRequestChecksRefreshIntervalMs([], {
+        loaded: true,
+        observedAt: now,
+        headUpdatedAt: "2026-11-27T18:59:30Z",
+      }),
+    ).toBe(45_000);
+    expect(
+      pullRequestChecksRefreshIntervalMs([], {
+        loaded: true,
+        observedAt: now,
+        headUpdatedAt: "2026-11-27T18:58:00Z",
+      }),
+    ).toBe(90_000);
+  });
+
+  it("keeps slow draft PR state refreshes enabled until checks run or the PR leaves draft", () => {
+    expect(shouldPollPullRequestDraftState({ state: "open", isDraft: true, checks: [] })).toBe(
+      true,
+    );
+    expect(
+      shouldPollPullRequestDraftState({
+        state: "open",
+        isDraft: true,
+        checks: [check("skipped")],
+      }),
+    ).toBe(true);
+    expect(
+      shouldPollPullRequestDraftState({
+        state: "open",
+        isDraft: true,
+        checks: [check("pending")],
+      }),
+    ).toBe(false);
+    expect(shouldPollPullRequestDraftState({ state: "open", isDraft: false, checks: [] })).toBe(
+      false,
+    );
+    expect(shouldPollPullRequestDraftState({ state: "closed", isDraft: true, checks: [] })).toBe(
+      false,
+    );
+  });
+
+  it("suppresses host passing rollups on open draft rows without real passing checks", () => {
+    expect(
+      resolvePullRequestSummaryChecksState({
+        state: "open",
+        isDraft: true,
+        checksState: "passing",
+      }),
+    ).toBeNull();
+    expect(
+      resolvePullRequestSummaryChecksState({
+        state: "open",
+        isDraft: true,
+        checksState: "failing",
+      }),
+    ).toBe("failing");
+    expect(
+      resolvePullRequestSummaryChecksState({
+        state: "open",
+        isDraft: false,
+        checksState: "passing",
+      }),
+    ).toBe("passing");
+    expect(
+      resolvePullRequestSummaryChecksState({
+        state: "open",
+        isDraft: false,
+        checksState: "passing",
+        checks: [check("skipped"), check("skipped")],
+      }),
+    ).toBeNull();
+    expect(
+      resolvePullRequestSummaryChecksState({
+        state: "open",
+        isDraft: true,
+        checksState: "passing",
+        checks: [check("success")],
+      }),
+    ).toBe("passing");
   });
 });

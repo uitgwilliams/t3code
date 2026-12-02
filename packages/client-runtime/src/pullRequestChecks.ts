@@ -3,7 +3,16 @@ import type {
   PullRequestChecks,
   PullRequestChecksState,
   PullRequestDetail,
+  PullRequestState,
 } from "@t3tools/contracts";
+
+const PULL_REQUEST_CHECKS_GRACE_WINDOW_MS = 3 * 60_000;
+const PULL_REQUEST_CHECKS_FRESH_HEAD_FAST_POLL_MS = 60_000;
+const PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS = 45_000;
+const PULL_REQUEST_CHECKS_SETTLED_POLL_INTERVAL_MS = 60_000;
+const PULL_REQUEST_CHECKS_BACKOFF_POLL_INTERVAL_MS = 90_000;
+/** Slow PR-state poll for open drafts so external draft-to-ready transitions are picked up. */
+export const PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS = 2 * 60_000;
 
 export type PullRequestChecksClassification =
   | "none"
@@ -15,6 +24,28 @@ export type PullRequestChecksClassification =
 
 export interface ClassifyPullRequestChecksOptions {
   readonly isDraft?: boolean | undefined;
+}
+
+export interface PullRequestChecksTiming {
+  readonly observedAt?: number | undefined;
+  readonly headUpdatedAt?: string | number | null | undefined;
+}
+
+function parseTimestampMs(value: string | number | null | undefined): number | null {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : null;
+  if (typeof value === "string" && value.length > 0) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function emptyHeadAgeMs(timing: PullRequestChecksTiming): number | null {
+  const observedAt = parseTimestampMs(timing.observedAt);
+  const headAt = parseTimestampMs(timing.headUpdatedAt);
+  if (observedAt === null || headAt === null) return null;
+  // Clamp small clock skew so a brand-new push is still treated as fresh.
+  return Math.max(0, observedAt - headAt);
 }
 
 export function classifyPullRequestChecks(
@@ -39,6 +70,41 @@ export function pullRequestChecksRollupState(
 ): PullRequestChecksState | null {
   const state = classifyPullRequestChecks(checks);
   return state === "failing" || state === "pending" || state === "passing" ? state : null;
+}
+
+/**
+ * Resolve the checks badge for list/summary surfaces.
+ * Suppresses host-level "passing" rollups on open drafts when no actual passing check was read,
+ * because hosts such as GitHub report all-skipped draft runs as SUCCESS.
+ */
+export function resolvePullRequestSummaryChecksState(input: {
+  readonly state?: PullRequestState | undefined;
+  readonly isDraft?: boolean | undefined;
+  readonly checksState?: PullRequestChecksState | null | undefined;
+  readonly checks?: ReadonlyArray<PullRequestCheck> | undefined;
+}): PullRequestChecksState | null {
+  if (input.checks !== undefined) {
+    return pullRequestChecksRollupState(input.checks);
+  }
+  const rollup = input.checksState ?? null;
+  if (rollup === null) return null;
+  if (input.state === "open" && input.isDraft === true && rollup === "passing") {
+    return null;
+  }
+  return rollup;
+}
+
+export function isWaitingForFreshHeadChecks(
+  input: {
+    readonly checks: ReadonlyArray<PullRequestCheck>;
+    readonly loaded: boolean;
+    readonly isDraft?: boolean | undefined;
+  } & PullRequestChecksTiming,
+): boolean {
+  if (input.isDraft === true || input.checks.length > 0) return false;
+  if (!input.loaded) return true;
+  const age = emptyHeadAgeMs(input);
+  return age !== null && age < PULL_REQUEST_CHECKS_GRACE_WINDOW_MS;
 }
 
 const EMPTIED_GROUP = /\((?:[ ,]|\0p)*\)|\[(?:[ ,]|\0p)*\]/g;
@@ -112,26 +178,58 @@ export function resolvePullRequestDetailChecks(
   };
 }
 
-/** Checks still running are worth a tighter poll than a settled head. */
+/** Checks still running (or a brand-new empty head) poll tighter, then back off. */
 export function pullRequestChecksRefreshIntervalMs(
   checks: ReadonlyArray<PullRequestCheck>,
+  options: PullRequestChecksTiming & {
+    readonly loaded?: boolean | undefined;
+    readonly isDraft?: boolean | undefined;
+  } = {},
 ): number {
-  return checks.some((check) => check.status === "pending" || check.status === "action-required")
-    ? 45_000
-    : 60_000;
+  if (checks.some((check) => check.status === "pending" || check.status === "action-required")) {
+    return PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS;
+  }
+  if (checks.length === 0 && options.isDraft !== true) {
+    const age = emptyHeadAgeMs(options);
+    if (age !== null && age < PULL_REQUEST_CHECKS_GRACE_WINDOW_MS) {
+      return age < PULL_REQUEST_CHECKS_FRESH_HEAD_FAST_POLL_MS
+        ? PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS
+        : PULL_REQUEST_CHECKS_BACKOFF_POLL_INTERVAL_MS;
+    }
+  }
+  return PULL_REQUEST_CHECKS_SETTLED_POLL_INTERVAL_MS;
 }
 
-/** Stop polling drafts with no active checks and snapshots that already reported no runs. */
-export function shouldPollPullRequestChecks(input: {
-  readonly checks: ReadonlyArray<PullRequestCheck>;
-  readonly loaded: boolean;
-  readonly isDraft?: boolean | undefined;
-}): boolean {
+/**
+ * Poll while checks are active, during a fresh head's grace window, or on settled non-empty runs.
+ * Stop polling drafts without active checks and empty heads past the grace window.
+ */
+export function shouldPollPullRequestChecks(
+  input: {
+    readonly checks: ReadonlyArray<PullRequestCheck>;
+    readonly loaded: boolean;
+    readonly isDraft?: boolean | undefined;
+  } & PullRequestChecksTiming,
+): boolean {
   if (
     input.checks.some((check) => check.status === "pending" || check.status === "action-required")
   ) {
     return true;
   }
   if (input.isDraft === true) return false;
-  return !(input.loaded && input.checks.length === 0);
+  if (input.checks.length === 0) return isWaitingForFreshHeadChecks(input);
+  return true;
+}
+
+/** Keep a slow PR-state refresh on open drafts without active checks to notice draft-to-ready. */
+export function shouldPollPullRequestDraftState(input: {
+  readonly state?: PullRequestState | undefined;
+  readonly isDraft?: boolean | undefined;
+  readonly checks: ReadonlyArray<PullRequestCheck>;
+}): boolean {
+  return (
+    input.state === "open" &&
+    input.isDraft === true &&
+    !input.checks.some((check) => check.status === "pending" || check.status === "action-required")
+  );
 }

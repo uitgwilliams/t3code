@@ -1,9 +1,13 @@
-import { classifyPullRequestChecks } from "@t3tools/client-runtime/pull-request-checks";
+import {
+  classifyPullRequestChecks,
+  isWaitingForFreshHeadChecks,
+} from "@t3tools/client-runtime/pull-request-checks";
 import type { PullRequestCheck } from "@t3tools/contracts";
 
 export interface EstimateThreadCiProgressOptions {
   readonly isDraft?: boolean | undefined;
   readonly loaded?: boolean | undefined;
+  readonly headUpdatedAt?: string | number | null | undefined;
 }
 
 export function estimateCiJob(check: PullRequestCheck, now: number) {
@@ -27,6 +31,13 @@ export function estimateThreadCiProgress(
   const classification = classifyPullRequestChecks(checks, { isDraft: options.isDraft });
   const pending = checks.filter((check) => check.status === "pending");
   const blocked = checks.some((check) => check.status === "action-required");
+  const waitingForFreshHead = isWaitingForFreshHeadChecks({
+    checks,
+    loaded: options.loaded === true,
+    isDraft: options.isDraft,
+    observedAt: now,
+    headUpdatedAt: options.headUpdatedAt,
+  });
   const state =
     classification === "failing"
       ? "failed"
@@ -42,9 +53,9 @@ export function estimateThreadCiProgress(
             ? "draft"
             : classification === "skipped"
               ? "skipped"
-              : options.loaded === true
-                ? "none"
-                : "waiting";
+              : waitingForFreshHead
+                ? "waiting"
+                : "none";
 
   const timings = pending.flatMap((check) => estimateCiJob(check, now) ?? []);
   const longest = timings.reduce<(typeof timings)[number] | null>(

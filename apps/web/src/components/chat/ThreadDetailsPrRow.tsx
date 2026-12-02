@@ -1,4 +1,6 @@
 import {
+  PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
+  pullRequestChecksRefreshIntervalMs,
   resolvePullRequestDetailChecks,
   shouldPollPullRequestChecks,
 } from "@t3tools/client-runtime/pull-request-checks";
@@ -23,10 +25,7 @@ import { useState, type MouseEvent as ReactMouseEvent } from "react";
 
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
-import {
-  isSettledWithoutChecks,
-  usePullRequestChecksRefresh,
-} from "~/hooks/usePullRequestChecksRefresh";
+import { isSettledWithoutChecks } from "~/hooks/usePullRequestChecksRefresh";
 import { cn } from "~/lib/utils";
 import { useServerConfigs } from "~/state/entities";
 import { pullRequestEnvironment } from "~/state/pullRequests";
@@ -152,29 +151,40 @@ export function ThreadDetailsPrRow({
   ).changeRequest;
   const term = changeRequestTermKind(terminology);
   const open = reference !== null && (detail?.state ?? pr?.state) === "open";
+  const isDraft = (detail?.isDraft ?? pr?.isDraft) === true;
+  const checks = detail?.checks ?? [];
+  const checksPollTiming = {
+    loaded: detail !== null,
+    isDraft,
+    observedAt: checksData?.observedAt ?? detail?.observedAt,
+    headUpdatedAt: detail?.updatedAt,
+  };
   const refreshKey = `${environmentId}:${project?.id}:${reference?.host}:${reference?.repository}:${number}`;
   useLiveRefresh(
     () => {
       if (!detailQuery.isPending()) detailQuery.refresh();
     },
-    { enabled: open, key: `workspace-pr:${refreshKey}`, intervalMs: 10 * 60_000 },
+    {
+      enabled: open,
+      key: `workspace-pr:${refreshKey}`,
+      intervalMs: isDraft ? PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS : 10 * 60_000,
+    },
   );
-  usePullRequestChecksRefresh({
-    refresh: () => {
+  useLiveRefresh(
+    () => {
       if (!checksQuery.isPending() && !detailQuery.isPending()) checksQuery.refresh();
     },
-    enabled:
-      open &&
-      supportsChecks &&
-      !checksSettledEmpty &&
-      shouldPollPullRequestChecks({
-        checks: detail?.checks ?? [],
-        loaded: detail !== null,
-        isDraft: detail?.isDraft ?? pr?.isDraft,
-      }),
-    key: `workspace-pr-checks:${refreshKey}`,
-    checks: detail?.checks ?? [],
-  });
+    {
+      enabled:
+        open &&
+        supportsChecks &&
+        !checksSettledEmpty &&
+        shouldPollPullRequestChecks({ checks, ...checksPollTiming }),
+      key: `workspace-pr-checks:${refreshKey}`,
+      coalesceInterval: true,
+      intervalMs: pullRequestChecksRefreshIntervalMs(checks, checksPollTiming),
+    },
+  );
 
   const [armedMergeHead, setArmedMergeHead] = useState<string>();
   const { actionPending, pendingAction, perform } = usePullRequestActionRunner({
