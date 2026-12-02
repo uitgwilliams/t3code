@@ -130,7 +130,6 @@ import {
   selectProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
 import {
-  buildSidebarProjectPickerEntries,
   projectGroupsSpanEnvironments,
   resolveSidebarProjectScopeKeys,
   getSidebarProjectSettingsKey,
@@ -226,6 +225,8 @@ import {
   resolveSidebarReorderableThreadKeys,
   searchSidebarThreads,
   shouldCreateNewThreadInCurrentProject,
+  leaderlessMemberProjects,
+  resolveLeaderlessFolderNewThreadTarget,
   resolveScopedNewThreadProjectRef,
   shouldNavigateAfterThreadPark,
   sidebarListItemId,
@@ -651,7 +652,7 @@ function useSidebarThreads(input: {
     ) ?? [];
   const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
   const leadDisplay = new Map(
-    [...leadGroups.byLead].map(([key, { members }]) => {
+    [...leadGroups.byLead].map(([key, group]) => {
       const expanded = projectExpandedById[`lead:${key}`] ?? false;
       const showAll = expanded && showAllLeadKeys.has(key);
       return [
@@ -659,7 +660,7 @@ function useSidebarThreads(input: {
         {
           expanded,
           showAll,
-          ...visibleLeadMembers(members, routeThreadKey, expanded, showAll),
+          ...visibleLeadMembers(group, routeThreadKey, expanded, showAll),
         },
       ] as const;
     }),
@@ -1648,65 +1649,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       openProjectSettings(projectGroup);
     },
   );
-  const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
-    if (isMobile) setOpenMobile(false);
-    const [entry] = buildSidebarProjectPickerEntries({
-      groups: [group],
-      preferredProjectRef: resolveThreadActionProjectRef({
-        ...newThreadContext,
-        activeThread: newThreadContext.activeThread ?? undefined,
-      }),
-    });
-    const target = entry?.targetProject ?? group;
-    void handleNewThread(scopeProjectRef(target.environmentId, target.id));
-  });
-  const handleProjectFolderContextMenu = useStableCallback(
-    (
-      group: SidebarProjectSnapshot,
-      position: { x: number; y: number },
-      source: ContextMenuSource,
-    ) => {
-      const api = readLocalApi();
-      if (!api) return;
-      void (async () => {
-        const clicked = await settlePromise(() =>
-          api.contextMenu.show(
-            [
-              { id: "new-thread", label: gt("New thread") },
-              { id: "copy-path", label: gt("Copy path") },
-              ...(canPinProject(group)
-                ? [
-                    group.pinned
-                      ? { id: "unpin", label: gt("Unpin project"), icon: "pin-off" }
-                      : { id: "pin", label: gt("Pin project"), icon: "pin" },
-                  ]
-                : []),
-              { id: "project-settings", label: gt("Project settings"), icon: "settings" },
-            ],
-            position,
-            source,
-          ),
-        );
-        if (clicked._tag === "Failure") return;
-        switch (clicked.value) {
-          case "new-thread":
-            startThreadInProjectFolder(group);
-            return;
-          case "copy-path":
-            copyPathToClipboard(group.workspaceRoot, { path: group.workspaceRoot });
-            return;
-          case "pin":
-          case "unpin":
-            setProjectGroupPinned(group, clicked.value === "pin");
-            return;
-          case "project-settings":
-            openProjectSettings(group);
-            return;
-        }
-      })();
-    },
-  );
-
   const {
     workingShelfEnabled,
     pinnedThreads,
@@ -1770,6 +1712,64 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : null,
     keepEmptyFolders: scopedProjectGroups.length > 0,
   });
+  const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
+    if (isMobile) setOpenMobile(false);
+    const target = resolveLeaderlessFolderNewThreadTarget({
+      group,
+      ledProjectKeys: resolvedLeadProjectKeys,
+      preferredProjectRef: resolveThreadActionProjectRef({
+        ...newThreadContext,
+        activeThread: newThreadContext.activeThread ?? undefined,
+      }),
+    });
+    void handleNewThread(scopeProjectRef(target.environmentId, target.id));
+  });
+  const handleProjectFolderContextMenu = useStableCallback(
+    (
+      group: SidebarProjectSnapshot,
+      position: { x: number; y: number },
+      source: ContextMenuSource,
+    ) => {
+      const api = readLocalApi();
+      if (!api) return;
+      void (async () => {
+        const clicked = await settlePromise(() =>
+          api.contextMenu.show(
+            [
+              { id: "new-thread", label: gt("New thread") },
+              { id: "copy-path", label: gt("Copy path") },
+              ...(canPinProject(group)
+                ? [
+                    group.pinned
+                      ? { id: "unpin", label: gt("Unpin project"), icon: "pin-off" }
+                      : { id: "pin", label: gt("Pin project"), icon: "pin" },
+                  ]
+                : []),
+              { id: "project-settings", label: gt("Project settings"), icon: "settings" },
+            ],
+            position,
+            source,
+          ),
+        );
+        if (clicked._tag === "Failure") return;
+        switch (clicked.value) {
+          case "new-thread":
+            startThreadInProjectFolder(group);
+            return;
+          case "copy-path":
+            copyPathToClipboard(group.workspaceRoot, { path: group.workspaceRoot });
+            return;
+          case "pin":
+          case "unpin":
+            setProjectGroupPinned(group, clicked.value === "pin");
+            return;
+          case "project-settings":
+            openProjectSettings(group);
+            return;
+        }
+      })();
+    },
+  );
 
   // Ranked across environments as the palette ranks them, so one
   // environment's list does not sit above another's better matches; rows
@@ -4164,14 +4164,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         const showMore = !folder.collapsed && folder.hiddenThreads.length > 0;
                         const hosts = [
                           ...new Set(
-                            folder.group.memberProjects
-                              .filter(
-                                (project) =>
-                                  !resolvedLeadProjectKeys.has(
-                                    `${project.environmentId}:${project.id}`,
-                                  ),
-                              )
-                              .map((project) => project.environmentId),
+                            leaderlessMemberProjects(
+                              folder.group.memberProjects,
+                              resolvedLeadProjectKeys,
+                            ).map((project) => project.environmentId),
                           ),
                         ].flatMap((id) => {
                           const name = environmentLabelById.get(id);

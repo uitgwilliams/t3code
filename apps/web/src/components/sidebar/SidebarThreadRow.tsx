@@ -2198,8 +2198,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {props.leadDetails.toggle}
               <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
                 {leadOrChildStatusIcon}
-                {draftIndicator}
+                {/* The draft icon trails the name so the name stays over the workers' status icons. */}
                 {pmTitleContent}
+                {draftIndicator}
                 {props.isPinned ? pinButton : null}
                 {hostPressureIcon}
               </div>
@@ -2363,9 +2364,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {renderTopLevelRightSlot(true)}
             </div>
             <div className="mt-1 flex h-5 min-w-0 items-center gap-2">
-              <span className="min-w-0 flex-1 truncate text-xs text-sidebar-muted-foreground">
-                {props.projectDisplayName}
-              </span>
+              <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden text-xs text-sidebar-muted-foreground">
+                {props.projectDisplayName ? (
+                  <span className="min-w-0 truncate">{props.projectDisplayName}</span>
+                ) : null}
+                {shows("pullRequest") ? prBadge : null}
+              </div>
               {line2HostIcon}
             </div>
           </div>

@@ -55,7 +55,12 @@ it("collapses to the current worker, shows icon-only summary counts, and toggles
           display={{
             expanded,
             showAll,
-            ...visibleLeadMembers(members, projectLeadThreadKey(workingWorker), expanded, showAll),
+            ...visibleLeadMembers(
+              { members, workers: members },
+              projectLeadThreadKey(workingWorker),
+              expanded,
+              showAll,
+            ),
           }}
           onToggle={() => setExpanded(!expanded)}
           onToggleShowAll={() => setShowAll(!showAll)}

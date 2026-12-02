@@ -26,6 +26,7 @@ import {
   type ContextMenuItem,
   type EnvironmentId,
   type ResolvedKeybindingsConfig,
+  type ScopedProjectRef,
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -43,11 +44,15 @@ import {
   toSortableTimestamp,
   type ThreadSortInput,
 } from "@t3tools/client-runtime/state/thread-sort";
-import type { SidebarThreadSummary, Thread } from "../types";
+import type { Project, SidebarThreadSummary, Thread } from "../types";
 import { normalizeSearchText } from "../lib/utils";
 import { isLatestRunSettled } from "../session-logic";
 import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import { observeIntersection } from "../lib/observeIntersection";
+import {
+  buildSidebarProjectPickerEntries,
+  type SidebarProjectSnapshot,
+} from "../sidebarProjectGrouping";
 import { deadlineAfter, deadlineStore, type ClockStore } from "@t3tools/client-runtime/clock";
 import { useDeadlinePassed } from "../hooks/useDeadline";
 import { legacyProjectCwdPreferenceKey } from "../uiStateStore";
@@ -1120,6 +1125,29 @@ export function groupSidebarThreadsByProject<
     folderByProject.get(`${thread.environmentId}:${thread.projectId}`)?.threads.push(thread);
   }
   return folders.filter((folder) => folder.threads.length > 0 || keepEmpty(folder.group));
+}
+
+export function leaderlessMemberProjects<T extends Pick<Project, "environmentId" | "id">>(
+  members: readonly T[],
+  ledProjectKeys: ReadonlySet<string>,
+): readonly T[] {
+  return ledProjectKeys.size === 0
+    ? members
+    : members.filter((project) => !ledProjectKeys.has(`${project.environmentId}:${project.id}`));
+}
+
+// A folder grouped across hosts can still contain a PM's project; that project lives under its PM.
+export function resolveLeaderlessFolderNewThreadTarget(input: {
+  group: SidebarProjectSnapshot;
+  ledProjectKeys: ReadonlySet<string>;
+  preferredProjectRef: ScopedProjectRef | null;
+}) {
+  const memberProjects = leaderlessMemberProjects(input.group.memberProjects, input.ledProjectKeys);
+  const [entry] = buildSidebarProjectPickerEntries({
+    groups: [{ ...input.group, memberProjects }],
+    preferredProjectRef: input.preferredProjectRef,
+  });
+  return entry?.targetProject ?? memberProjects[0] ?? input.group;
 }
 
 export type SidebarV2TopStatusKind =

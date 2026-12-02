@@ -1766,6 +1766,18 @@ describe("PM sidebar redesign", () => {
       title: "Check CI host performance",
       pinnedAt: "2026-11-30T18:00:00.000Z",
       modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
+      pullRequests: [
+        {
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 4242,
+          url: "https://github.com/pingdotgg/t3code/pull/4242",
+          source: "manual" as const,
+          linkedAt: "2026-11-30T18:00:00.000Z",
+          snapshot: null,
+          stack: null,
+        },
+      ],
     };
     const pm = {
       ...threadShell(active.id, 221),
@@ -1775,6 +1787,15 @@ describe("PM sidebar redesign", () => {
     };
     const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
     useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, true);
+    const initialDrafts = useComposerDraftStore.getState();
+    stack.defer(() => useComposerDraftStore.setState(initialDrafts, true));
+    initialDrafts.setPrompt(scopeThreadRef(pm.environmentId, pm.id), "Unsent PM prompt");
+    // A server config is what lets rows show linked pull requests.
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [envId, { environment: { capabilities: {} } } as unknown as EnvironmentServerConfig],
+      ]),
+    );
 
     const w1 = {
       ...threadShell(active.id, 222),
@@ -1837,6 +1858,9 @@ describe("PM sidebar redesign", () => {
     const w1RowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w1Key}"]`)!;
     const w1StatusEl = w1RowEl.querySelector<HTMLElement>('[role="img"]')!;
 
+    await expect
+      .element(screen.getByTestId(`sidebar-draft-indicator-${pm.id}`))
+      .toBeInTheDocument();
     const pmNameLeft = pmNameEl.getBoundingClientRect().left;
     expect(Math.abs(pmProjectEl.getBoundingClientRect().left - pmNameLeft)).toBeLessThanOrEqual(2);
     expect(Math.abs(w1StatusEl.getBoundingClientRect().left - pmNameLeft)).toBeLessThanOrEqual(2);
@@ -1858,6 +1882,9 @@ describe("PM sidebar redesign", () => {
     const pinnedRowEl = screen.container.querySelector<HTMLElement>(
       `[data-sidebar-row="${pinnedKey}"]`,
     )!;
+    const prLink = screen.getByRole("link", { name: /PR #4242/ });
+    await expect.element(prLink).toBeInTheDocument();
+    expect(pinnedRowEl.contains(prLink.element())).toBe(true);
     const w2Key = scopedThreadKey(scopeThreadRef(w2.environmentId, w2.id));
     const w3Key = scopedThreadKey(scopeThreadRef(w3.environmentId, w3.id));
     const w3RowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w3Key}"]`)!;

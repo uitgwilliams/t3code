@@ -143,29 +143,27 @@ export function compareLeadMembers(a: LeadThread, b: LeadThread): number {
 }
 
 export function visibleLeadMembers(
-  members: readonly LeadThread[],
+  group: { readonly members: readonly LeadThread[]; readonly workers: readonly LeadThread[] },
   currentThreadKey: string | null,
   expanded: boolean,
   showAll: boolean,
   previewCount = LEAD_MEMBER_PREVIEW_COUNT,
 ) {
-  const sorted = members.toSorted(compareLeadMembers);
   const retained = (thread: LeadThread) => projectLeadThreadKey(thread) === currentThreadKey;
-  const counts = countLeadMemberStates(members);
+  const counts = countLeadMemberStates(group.workers);
   if (!expanded) {
     return {
-      members: sorted,
       counts,
-      visibleMembers: sorted.filter(retained),
+      visibleMembers: group.members.filter(retained),
       hiddenCount: 0,
       canShowLess: false,
     };
   }
+  const sorted = group.members.toSorted(compareLeadMembers);
   const tail = sorted.slice(previewCount);
   const hidden = tail.filter((thread) => !retained(thread));
   const listsAll = showAll || hidden.length === 0;
   return {
-    members: sorted,
     counts,
     visibleMembers: listsAll
       ? sorted
@@ -191,7 +189,10 @@ export function planSidebarLeadGroups(input: {
   now: string;
   folderMode: boolean;
 }) {
-  const byLead = new Map<string, { lead: LeadThread; members: LeadThread[] }>();
+  const byLead = new Map<
+    string,
+    { lead: LeadThread; members: LeadThread[]; workers: LeadThread[] }
+  >();
   const memberKeys = new Set<string>();
   const staleProjects = new Set<string>();
   const warnings = new Set<string>();
@@ -203,7 +204,10 @@ export function planSidebarLeadGroups(input: {
     input.threads.map((thread) => [projectLeadThreadKey(thread), thread]),
   );
   const leadKeys = new Set<string>();
-  const groupsByProject = new Map<string, { lead: LeadThread; members: LeadThread[] }>();
+  const groupsByProject = new Map<
+    string,
+    { lead: LeadThread; members: LeadThread[]; workers: LeadThread[] }
+  >();
   for (const project of input.configuredProjects) {
     const projectKey = `${project.environmentId}:${project.id}`;
     const key = `${project.environmentId}:${project.leadThreadId}`;
@@ -215,7 +219,7 @@ export function planSidebarLeadGroups(input: {
     }
     leadKeys.add(key);
     if (renderedKeys.has(key)) {
-      const group = { lead, members: [] };
+      const group = { lead, members: [], workers: [] };
       byLead.set(key, group);
       groupsByProject.set(projectKey, group);
     }
@@ -231,10 +235,10 @@ export function planSidebarLeadGroups(input: {
           : projectGroup;
       if (!group) continue;
       const kind = leadMemberKind(group.lead, thread, input.now);
-      if (kind === "worker" || kind === "unmanaged") {
-        group.members.push(thread);
-        memberKeys.add(key);
-      }
+      if (kind === null) continue;
+      group.members.push(thread);
+      memberKeys.add(key);
+      if (kind === "worker") group.workers.push(thread);
     }
   }
   if (!input.folderMode) {

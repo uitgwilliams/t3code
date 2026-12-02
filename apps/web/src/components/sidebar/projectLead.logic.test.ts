@@ -1,6 +1,6 @@
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   directMessageForSubmission,
@@ -191,23 +191,80 @@ describe("project lead groups", () => {
     );
     const tailKey = projectLeadThreadKey(members[LEAD_MEMBER_PREVIEW_COUNT + 1]!);
 
-    const collapsed = visibleLeadMembers(members, tailKey, false, false);
+    const collapsed = visibleLeadMembers({ members, workers: members }, tailKey, false, false);
     expect(collapsed.visibleMembers.map((thread) => thread.id)).toEqual([
       members[LEAD_MEMBER_PREVIEW_COUNT + 1]!.id,
     ]);
     expect(collapsed.hiddenCount).toBe(0);
     expect(collapsed.canShowLess).toBe(false);
 
-    const expanded = visibleLeadMembers(members, tailKey, true, false);
+    const expanded = visibleLeadMembers({ members, workers: members }, tailKey, true, false);
     expect(expanded.visibleMembers).toHaveLength(LEAD_MEMBER_PREVIEW_COUNT + 1);
     expect(expanded.visibleMembers.at(-1)?.id).toBe(members[LEAD_MEMBER_PREVIEW_COUNT + 1]!.id);
     expect(expanded.hiddenCount).toBe(1);
     expect(expanded.canShowLess).toBe(false);
 
-    const expandedAll = visibleLeadMembers(members, tailKey, true, true);
+    const expandedAll = visibleLeadMembers({ members, workers: members }, tailKey, true, true);
     expect(expandedAll.visibleMembers).toHaveLength(members.length);
     expect(expandedAll.hiddenCount).toBe(0);
     expect(expandedAll.canShowLess).toBe(true);
+  });
+
+  it("counts only workers, not unmanaged project threads", () => {
+    const runtime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: unmanaged.modelSelection.instanceId,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: now,
+    };
+    const runningUnmanaged = { ...unmanaged, id: ThreadId.make("running-unmanaged"), runtime };
+    const runningWorker = { ...worker, id: ThreadId.make("running-worker"), runtime };
+    const project = {
+      id: lead.projectId,
+      environmentId: lead.environmentId,
+      title: "t3code",
+      workspaceRoot: "/tmp/t3code",
+      defaultModelSelection: lead.modelSelection,
+      scripts: [],
+      createdAt: now,
+      updatedAt: now,
+      leadThreadId: lead.id,
+    };
+    const plan = (threads: readonly (typeof lead)[]) =>
+      planSidebarLeadGroups({
+        configuredProjects: [project],
+        threads: [lead, ...threads],
+        renderedThreads: [lead],
+        now,
+        folderMode: true,
+      }).byLead.get(projectLeadThreadKey(lead))!;
+    const unmanagedOnly = plan([runningUnmanaged]);
+    expect(unmanagedOnly.members.map((thread) => thread.id)).toEqual([runningUnmanaged.id]);
+    expect(visibleLeadMembers(unmanagedOnly, null, false, false).counts).toEqual({
+      working: 0,
+      waiting: 0,
+      done: 0,
+    });
+    const mixed = plan([runningUnmanaged, runningWorker]);
+    expect(mixed.members).toHaveLength(2);
+    expect(visibleLeadMembers(mixed, null, true, false).counts.working).toBe(1);
+  });
+
+  it("does not sort members of a collapsed group", () => {
+    const members = Array.from({ length: 3 }, (_, index) =>
+      makeThreadFixture({ id: ThreadId.make(`collapsed-${index}`) }),
+    );
+    const toSorted = vi.spyOn(members, "toSorted");
+    const collapsed = visibleLeadMembers(
+      { members, workers: members },
+      projectLeadThreadKey(members[2]!),
+      false,
+      false,
+    );
+    expect(toSorted).not.toHaveBeenCalled();
+    expect(collapsed.visibleMembers).toEqual([members[2]]);
   });
 
   it("plans PM groups with all non-pinned non-snoozed project threads and reports missing leads", () => {
