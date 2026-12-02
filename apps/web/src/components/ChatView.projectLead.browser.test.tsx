@@ -1197,47 +1197,44 @@ it("clears worker sending state when relocked back to lead during an in-flight u
   expect(page.getByText("Still sending your previous message.").query()).toBeNull();
 });
 
-it("retries a failed upload directly to the unlocked worker", async () => {
-  using scenario = makeProjectLeadScenario();
-  const { worker } = scenario;
-  await refreshPrimaryShell();
-  await page.viewport(1400, 900);
-  const router = getRouter(
-    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worker.id}`] }),
-  );
-  await router.load();
-  await using _app = await render(<AppRoot router={router} />, { router: false });
-  const transfer = Promise.withResolvers<void>();
-  using _uploads = acceptAttachmentUploads({ promise: transfer.promise, failFirst: true });
+it.each(["worker", "lead"] as const)(
+  "retries a failed upload to its original %s after unlocking",
+  async (recipient) => {
+    using scenario = makeProjectLeadScenario();
+    await using _app = await renderWorker(scenario.worker.id);
+    const transfer = Promise.withResolvers<void>();
+    using _uploads = acceptAttachmentUploads({ promise: transfer.promise, failFirst: true });
 
-  await page.getByRole("button", { name: "Send here anyway" }).click();
-  const editor = page.getByTestId("composer-editor");
-  await editor.click();
-  const clipboardData = new DataTransfer();
-  clipboardData.items.add(new File([PNG], "retry.png", { type: "image/png" }));
-  editor
-    .element()
-    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
-  await expect.element(page.getByRole("img", { name: "retry.png" })).toBeVisible();
-  await userEvent.keyboard("Retry this screenshot{Enter}");
-  await expect.element(editor).not.toHaveTextContent("Retry this screenshot");
-  await userEvent.keyboard("Next draft");
-  transfer.resolve();
-  await page
-    .getByRole("dialog", { name: "Message not sent" })
-    .getByRole("button", { name: "Retry", exact: true })
-    .click();
-  await vi.waitFor(() =>
-    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([
-      expect.objectContaining({
-        threadId: worker.id,
-        text: "!direct Retry this screenshot",
-        attachments: [expect.objectContaining({ id: "upload-1" })],
-      }),
-    ]),
-  );
-  await expect.element(editor).toHaveTextContent("Next draft");
-});
+    const unlock = page.getByRole("button", { name: "Send here anyway" });
+    await expect.element(unlock).toBeVisible();
+    if (recipient === "worker") await unlock.click();
+    await pasteImage("retry.png");
+    const editor = page.getByTestId("composer-editor");
+    await userEvent.keyboard("Retry this screenshot{Enter}");
+    await expect.element(editor).not.toHaveTextContent("Retry this screenshot");
+    await userEvent.keyboard("Next draft");
+    transfer.resolve();
+    const failure = page.getByRole("dialog", { name: "Message not sent" });
+    await expect.element(failure).toBeVisible();
+    if (recipient === "lead") await unlock.click();
+    await failure.getByRole("button", { name: "Retry", exact: true }).click();
+    await vi.waitFor(() =>
+      expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual(
+        [
+          expect.objectContaining({
+            threadId: scenario[recipient].id,
+            text:
+              recipient === "worker"
+                ? "!direct Retry this screenshot"
+                : expect.stringMatching(/^Re: .*\nRetry this screenshot$/),
+            attachments: [expect.objectContaining({ id: "upload-1" })],
+          }),
+        ],
+      ),
+    );
+    await expect.element(editor).toHaveTextContent("Next draft");
+  },
+);
 
 vi.mock("./preview/PreviewPanel", () => ({
   PreviewPanel: ({
@@ -1409,7 +1406,8 @@ it("keeps both reply references when a PM rejects one reply during another draft
   const first = currentDraft()?.replyTo?.contextId;
   expect(first).toBeTruthy();
   const editor = page.getByTestId("composer-editor");
-  await editor.click();
+  using _uploads = acceptAttachmentUploads();
+  await pasteImage("rejected.png");
   await userEvent.keyboard("First reply{Enter}");
   await vi.waitFor(() =>
     expect(dispatchedCommands()).toContainEqual(
@@ -1434,8 +1432,17 @@ it("keeps both reply references when a PM rejects one reply during another draft
   expect(currentDraft()?.replyTo?.contextId).toBe(second);
   const recovery = page.getByRole("dialog", { name: "Failed to restore draft" });
   await expect.element(recovery).toBeVisible();
+  const retry = recovery.getByRole("button", { name: "Retry" });
+  await retry.click();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(recovery).toBeVisible();
+  await expect
+    .element(recovery.getByRole("button", { name: "Dismiss notification" }))
+    .not.toBeInTheDocument();
   await act(() => useComposerDraftStore.getState().clearComposerContent(scenario.workerRef));
-  await recovery.getByRole("button", { name: "Retry" }).click();
+  await retry.click();
   expect(currentDraft()?.prompt).toContain("First reply");
   expect(currentDraft()?.replyTo?.contextId).toBe(first);
+  expect(currentDraft()?.images.map((image) => image.name)).toEqual(["rejected.png"]);
+  await expect.element(recovery).not.toBeInTheDocument();
 });

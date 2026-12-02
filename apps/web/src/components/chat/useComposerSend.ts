@@ -1990,7 +1990,10 @@ export function useComposerSend(input: ComposerSendInput) {
                 title: m(msg("Failed to restore draft")),
                 description: restoreError,
                 timeout: 0,
-                data: { threadRef: scopeThreadRef(environmentId, threadIdForSend) },
+                data: {
+                  threadRef: scopeThreadRef(environmentId, threadIdForSend),
+                  dismissible: false,
+                },
                 actionProps: {
                   children: m(msg("Retry")),
                   onClick: restoreDraft,
@@ -2502,7 +2505,7 @@ export function useComposerSend(input: ComposerSendInput) {
           intent,
           undefined,
           input,
-          getProjectLeadUnlockToken(routeThreadKey),
+          input.retry?.expectedLead ? undefined : getProjectLeadUnlockToken(routeThreadKey),
         ),
     };
     mountedComposers.set(routeThreadKey, mounted);
