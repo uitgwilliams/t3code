@@ -1,5 +1,11 @@
-import { AsyncResult, Atom } from "effect/reactivity";
+import { RegistryContext } from "@effect/atom-react";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as Schema from "effect/Schema";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
+import {
+  deriveProviderEntriesByEnvironment,
+  deriveProviderInstanceEntries,
+} from "../providerInstances";
 import { environmentSnapshotAtom } from "../state/shell";
 import appCss from "../index.css?inline";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
@@ -22,6 +28,7 @@ import {
   type OrchestrationV2ThreadFamily,
   ProjectId,
   ProviderInstanceId,
+  ServerProvider,
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -68,6 +75,7 @@ vi.mock("../hooks/useNowMinute", { spy: true });
 vi.mock("../hooks/useThreadRouteTarget", { spy: true });
 vi.mock("./sidebar/SidebarThreadRow", { spy: true });
 vi.mock("./sidebar/projectLead.logic", { spy: true });
+vi.mock("../providerInstances", { spy: true });
 vi.mock("../state/session", { spy: true });
 vi.mock("../state/use-orchestration-command", { spy: true });
 vi.mock("../localApi", { spy: true });
@@ -829,7 +837,7 @@ describe("sidebar thread card layout", () => {
         middle: ["projectName"],
         bottom: ["branch", "spacer", "terminals", "pullRequest", "issues", "agents"],
       },
-      heights: [64, 82, 82, 82, 82],
+      heights: [64, 82, 82, 82, 64],
     },
     {
       name: "everything on one line",
@@ -850,7 +858,7 @@ describe("sidebar thread card layout", () => {
         bottom: [],
         hidden: ["environment"],
       },
-      heights: [40, 40, 40, 40, 40],
+      heights: [40, 40, 40, 40, 64],
     },
     {
       name: "fixed height",
@@ -861,7 +869,7 @@ describe("sidebar thread card layout", () => {
         // An older layout that kept only one line still means a fixed height.
         keep: ["bottom"],
       },
-      heights: [82, 82, 82, 82, 82],
+      heights: [82, 82, 82, 82, 64],
     },
     {
       // A kept line with nothing on it still folds.
@@ -873,7 +881,7 @@ describe("sidebar thread card layout", () => {
         hidden: ["projectName", "terminals", "issues"],
         keep: ["middle", "bottom"],
       },
-      heights: [58, 58, 58, 58, 58],
+      heights: [58, 58, 58, 58, 64],
     },
     {
       name: "fixed height with only the title",
@@ -894,7 +902,7 @@ describe("sidebar thread card layout", () => {
         ],
         keep: ["middle", "bottom"],
       },
-      heights: [64, 64, 64, 64, 40],
+      heights: [64, 64, 64, 64, 64],
     },
     {
       name: "fixed height with only agents under the title",
@@ -905,7 +913,7 @@ describe("sidebar thread card layout", () => {
         hidden: ["branch", "terminals", "pullRequest", "issues", "time"],
         keep: ["middle", "bottom"],
       },
-      heights: [82, 82, 82, 82, 82],
+      heights: [82, 82, 82, 82, 64],
     },
     {
       // The time keeps a sparse card's last line, so that line never folds.
@@ -915,20 +923,20 @@ describe("sidebar thread card layout", () => {
         middle: ["title"],
         bottom: ["branch", "spacer", "time"],
       },
-      heights: [82, 82, 82, 82, 82],
+      heights: [82, 82, 82, 82, 64],
     },
     {
       // Under Fit, only the long title takes a second line; the hint stays at one line.
       name: "title wrapping onto two lines",
       layout: { middle: ["title:wrap"] },
-      heights: [64, 84, 82, 64, 84],
-      reserved: [64, 64, 82, 64, 84],
+      heights: [64, 84, 82, 64, 64],
+      reserved: [64, 64, 82, 64, 64],
     },
     {
       // Same height reserves the second line on every card.
       name: "title wrapping, same height",
       layout: { middle: ["title:wrap"], keep: ["middle", "bottom"] },
-      heights: [102, 102, 102, 102, 102],
+      heights: [102, 102, 102, 102, 64],
     },
     {
       // On the top line hover controls narrow the title, so it reserves both lines to not jump.
@@ -939,7 +947,7 @@ describe("sidebar thread card layout", () => {
         bottom: ["environment:wide", "spacer", "pullRequest", "agents"],
         hidden: ["projectName"],
       },
-      heights: [60, 60, 78, 60, 60],
+      heights: [60, 60, 78, 60, 64],
     },
     {
       // With the time hidden, a status still shows, at the end of the top line.
@@ -950,7 +958,7 @@ describe("sidebar thread card layout", () => {
         bottom: ["branch", "spacer", "terminals", "pullRequest", "issues", "agents"],
         hidden: ["time"],
       },
-      heights: [64, 82, 82, 82, 82],
+      heights: [64, 82, 82, 82, 64],
     },
     {
       // A time that ends the top line sits in the status slot, even after agents fold into it.
@@ -961,7 +969,7 @@ describe("sidebar thread card layout", () => {
         bottom: ["branch", "agents"],
         hidden: ["projectName", "terminals", "pullRequest", "issues", "environment"],
       },
-      heights: [40, 58, 58, 58, 58],
+      heights: [40, 58, 58, 58, 64],
     },
     {
       name: "compact forms",
@@ -979,7 +987,7 @@ describe("sidebar thread card layout", () => {
         middle: ["spacer", "title", "spacer", "agents"],
         bottom: ["spacer", "projectName", "spacer", "branch", "spacer"],
       },
-      heights: [82, 82, 82, 82, 58],
+      heights: [82, 82, 82, 82, 64],
     },
     {
       name: "empty middle, title on the bottom line",
@@ -988,7 +996,7 @@ describe("sidebar thread card layout", () => {
         middle: [],
         bottom: ["title", "branch", "pullRequest", "issues", "agents"],
       },
-      heights: [62, 62, 62, 62, 58],
+      heights: [62, 62, 62, 62, 64],
     },
     // Threads on two machines show the environment; the long thread lives on the second one.
     {
@@ -1004,7 +1012,7 @@ describe("sidebar thread card layout", () => {
         middle: ["title"],
         bottom: ["environment:wide", "branch", "spacer", "pullRequest", "issues", "agents"],
       },
-      heights: [64, 82, 82, 82, 82],
+      heights: [64, 82, 82, 82, 64],
       environments: 2,
     },
     {
@@ -1014,7 +1022,7 @@ describe("sidebar thread card layout", () => {
         middle: [],
         bottom: ["branch", "spacer", "pullRequest", "agents"],
       },
-      heights: [40, 58, 58, 58, 58],
+      heights: [40, 58, 58, 58, 64],
       environments: 2,
     },
   ])("$name: every card fits the height it reserves", async (row) => {
@@ -1184,11 +1192,17 @@ describe("sidebar thread card layout", () => {
       }
       const environmentLabel = state === "long" && environments === 2 ? remoteLabel : "This Mac";
       const host = card.querySelector(`[role="img"][aria-label="${environmentLabel}"]`);
-      expect(card.firstElementChild?.contains(host), `${state}: host on first line`).toBe(true);
       expect(card.textContent).not.toContain(environmentLabel);
       const hostRight = host!.getBoundingClientRect().right;
-      const topRight = card.firstElementChild!.getBoundingClientRect().right;
-      expect((topRight - hostRight) / scale).toBeCloseTo(36);
+      if (state === "pinned") {
+        expect(card.children[1]?.contains(host), "pinned: host on second line").toBe(true);
+        const line2Right = card.children[1]!.getBoundingClientRect().right;
+        expect((line2Right - hostRight) / scale).toBeCloseTo(0);
+      } else {
+        expect(card.firstElementChild?.contains(host), `${state}: host on first line`).toBe(true);
+        const topRight = card.firstElementChild!.getBoundingClientRect().right;
+        expect((topRight - hostRight) / scale).toBeCloseTo(36);
+      }
       if (state === "pinned" || Object.keys(layout).length === 0) {
         expect(card.firstElementChild?.textContent).toContain(thread(state).title);
       }
@@ -1282,15 +1296,16 @@ it.each(["folder", "settled"] as const)(
       const shelf = screen.container.querySelector<HTMLElement>(
         '[data-sidebar-row="shelf:settled"]',
       )!;
-      if (shelf.getAttribute("aria-expanded") === "false") await act(() => shelf.click());
+      if (shelf.getAttribute("aria-expanded") === "false") await userEvent.click(shelf);
       await expect.element(screen.getByText(olderLead.title, { exact: true })).toBeInTheDocument();
       for (const id of [lead.id, olderLead.id]) {
         const toggle = screen.container.querySelector<HTMLButtonElement>(
           `[data-thread-item$=":${id}"] [aria-label="Toggle project lead group"]`,
         )!;
-        if (toggle.getAttribute("aria-expanded") !== "true") await act(() => toggle.click());
+        if (toggle.getAttribute("aria-expanded") !== "true") await userEvent.click(toggle);
       }
-      await expect.element(screen.getByRole("button", { name: /^Done · 10/ })).toBeInTheDocument();
+      await expect.element(screen.getByRole("button", { name: /^Done ·/ })).not.toBeInTheDocument();
+      await expect.element(screen.getByRole("button", { name: "Show 4 more" })).toBeInTheDocument();
       await expect
         .element(screen.getByText(olderWorker.title, { exact: true }))
         .toBeInTheDocument();
@@ -1300,15 +1315,25 @@ it.each(["folder", "settled"] as const)(
       expect(workerRow?.getAttribute("data-sidebar-parent")).toBe(
         scopedThreadKey(scopeThreadRef(olderLead.environmentId, olderLead.id)),
       );
+      await screen.getByRole("button", { name: "Show 4 more" }).click();
+      await expect.element(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
     } else {
       await screen.getByRole("button", { name: "Toggle project lead group" }).click();
       await expect
+        .element(screen.getByText(workers[5]!.title, { exact: true }))
+        .toBeInTheDocument();
+      await expect
+        .element(screen.getByText(workers[6]!.title, { exact: true }))
+        .not.toBeInTheDocument();
+      await screen.getByRole("button", { name: "Show 1 more" }).click();
+      await expect
         .element(screen.getByText(workers[6]!.title, { exact: true }))
         .toBeInTheDocument();
+      await screen.getByRole("button", { name: "Show less" }).click();
+      await expect
+        .element(screen.getByText(workers[6]!.title, { exact: true }))
+        .not.toBeInTheDocument();
     }
-    await expect
-      .element(screen.getByRole("button", { name: /^Show \d+ more$/ }))
-      .not.toBeInTheDocument();
   },
 );
 
@@ -1447,15 +1472,34 @@ it.each([
       title: "Router · Fix routing",
       delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
     };
+    const settledWorker = {
+      ...worker,
+      ...threadShell(active.id, 43),
+      delegatedFrom: worker.delegatedFrom,
+      settledOverride: "settled" as const,
+      settledAt: "2026-11-30T17:00:00.000Z",
+    };
     const threadRef = scopeThreadRef(worker.environmentId, worker.id);
     const projectRef = scopeProjectRef(active.environmentId, active.id);
     const previousSettings = getClientSettings();
-    using _settings = { [Symbol.dispose]: () => __setClientSettingsForTests(previousSettings) };
+    const { projectExpandedById } = useUiStateStore.getState();
+    using _settings = {
+      [Symbol.dispose]: () => {
+        useUiStateStore.setState({ projectExpandedById });
+        __setClientSettingsForTests(previousSettings);
+      },
+    };
     __setClientSettingsForTests({
       ...DEFAULT_CLIENT_SETTINGS,
       boringSidebarEnabled: folders,
       boringSidebarMultilineRows: true,
     });
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: active.environmentId, label: "server" },
+    ]);
+    using _restoreEnv = {
+      [Symbol.dispose]: () => vi.mocked(useEnvironmentIdentities).mockRestore(),
+    };
     vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: lead.id }]);
     vi.mocked(useQuietThreadShells).mockReturnValue([
       lead,
@@ -1463,12 +1507,7 @@ it.each([
       ...(folders && pinned
         ? [{ ...threadShell(active.id, 44), pinnedAt: "2026-11-29T18:00:00.000Z" }]
         : []),
-      {
-        ...worker,
-        ...threadShell(active.id, 43),
-        delegatedFrom: worker.delegatedFrom,
-        settledOverride: "settled",
-      },
+      settledWorker,
     ]);
     vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
     vi.mocked(useHandleNewThread).mockReturnValue({
@@ -1487,6 +1526,7 @@ it.each([
     );
     const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
     await expect.element(toggle).toBeInTheDocument();
+    await expect.element(screen.getByRole("img", { name: "Project lead" })).not.toBeInTheDocument();
     const workerTitle = screen.getByText("Fix routing", { exact: true });
     await expect.element(workerTitle).toBeInTheDocument();
     await expect
@@ -1494,55 +1534,30 @@ it.each([
       .toBeInTheDocument();
     const leadRow = toggle.element().closest("[data-thread-item]");
     const workerRow = workerTitle.element().closest("[data-thread-item]");
-    for (const row of [leadRow, workerRow]) {
-      expect(row?.querySelector('[role="img"][aria-label="local"]')).toBeNull();
-      expect(row?.textContent).not.toContain("local");
-    }
+    expect(leadRow?.querySelector('[role="img"][aria-label="server"]')).not.toBeNull();
+    expect(workerRow?.querySelector('[role="img"][aria-label="server"]')).toBeNull();
     expect(leadRow?.nextElementSibling).toBe(workerRow);
     const leadRows = [...screen.container.querySelectorAll(`[data-thread-item$=":${lead.id}"]`)];
+    expect(leadRows).toHaveLength(1);
     const folder = screen.container.querySelector('[data-testid="sidebar-project-folder"]');
+    if (folders) {
+      expect(folder).toBeNull();
+    }
     if (folders && pinned) {
-      expect(leadRows).toHaveLength(2);
-      const pinnedCard = leadRows[0]?.querySelector('[data-testid="sidebar-row-card"]');
-      const marker = pinnedCard?.querySelector('[aria-label="Project lead"]');
-      expect(marker?.previousElementSibling?.textContent).toBe(lead.title);
-      expect(marker?.closest(".flex-1")?.textContent).not.toContain("1 done");
-      expect(pinnedCard?.textContent).toContain("1 done");
-      expect(pinnedCard?.querySelector('[aria-label="Toggle project lead group"]')).toBeNull();
-      expect(leadRows[0]?.compareDocumentPosition(folder!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-      expect(leadRows[1]).toBe(leadRow);
-      expect(leadRow?.querySelector('[aria-label="Unpin thread"]')).toBeNull();
-
       const selection = useThreadSelectionStore.getState();
       selection.clearSelection();
       using _clearSelection = { [Symbol.dispose]: selection.clearSelection };
-      {
-        using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
-        await screen
-          .getByText(lead.title, { exact: true })
-          .last()
-          .click({
-            modifiers: ["Shift"],
-          });
-        expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
-        expect(navigate).toHaveBeenCalledOnce();
-      }
       await expect.element(screen.getByText("Thread 43", { exact: true })).not.toBeInTheDocument();
-      await toggle.click();
       vi.mocked(planSidebarLeadGroups).mockClear();
-      await screen.getByRole("button", { name: /^Done · 1/ }).click();
+      await toggle.click();
       expect(planSidebarLeadGroups).not.toHaveBeenCalled();
+      await expect.element(screen.getByText("Thread 43", { exact: true })).toBeVisible();
       await screen.getByText("Thread 43", { exact: true }).click({ modifiers: ["Shift"] });
       expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([
         scopedThreadKey(threadRef),
         scopedThreadKey(scopeThreadRef(worker.environmentId, ThreadId.make("thread-43"))),
       ]);
-    } else {
-      expect(leadRows).toEqual([leadRow]);
-    }
-    if (folders) {
-      expect(folder?.compareDocumentPosition(leadRow!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    } else if (pinned) {
+    } else if (!folders && pinned) {
       expect(
         leadRow?.compareDocumentPosition(
           screen.container.querySelector('[data-testid="sidebar-active-placeholder"]')!,
@@ -1551,3 +1566,319 @@ it.each([
     }
   },
 );
+
+describe("PM sidebar redesign", () => {
+  const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
+
+  it("removes resolved PM projects from Projects and renders leaderless projects with two lines and no folder icons", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const pmProject = { ...project("pm-repo"), title: "t3code" };
+    const leaderlessProject = { ...project("setup-repo"), title: "uit-gwserver-setup" };
+    const pm = { ...threadShell(pmProject.id, 200), title: "G3 PM" };
+    const setupT1 = {
+      ...threadShell(leaderlessProject.id, 201),
+      title: "Setup item 1",
+      updatedAt: "2026-11-30T17:00:00.000Z",
+    };
+    const setupT2 = {
+      ...threadShell(leaderlessProject.id, 202),
+      title: "Setup item 2",
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    };
+
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: pmProject.environmentId, label: "uit-gwserver" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([
+      { ...pmProject, leadThreadId: pm.id },
+      leaderlessProject,
+    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([pm, setupT1, setupT2]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const folders = [
+      ...screen.container.querySelectorAll('[data-testid="sidebar-project-folder"]'),
+    ];
+    expect(folders).toHaveLength(1);
+    expect(folders[0]?.textContent).toContain("uit-gwserver-setup");
+    expect(folders[0]?.textContent).not.toContain("t3code");
+    await expect.element(screen.getByText("Projects", { exact: true })).toBeVisible();
+    const list = screen.container.querySelector("ul")!;
+    expect(list.querySelector(".lucide-folder")).toBeNull();
+    expect(list.querySelector('[data-testid="project-favicon"]')).toBeNull();
+    expect(folders[0]?.textContent).toMatch(/2 threads · newest/);
+
+    const folderButton = folders[0]!.querySelector("button")!;
+    const countSpan = [...folderButton.querySelectorAll("span")].find(
+      (span) => span.textContent === "2",
+    )!;
+    const hostIcon = folderButton.querySelector('[role="img"][aria-label="uit-gwserver"]')!;
+    expect(
+      Math.abs(countSpan.getBoundingClientRect().right - hostIcon.getBoundingClientRect().right),
+    ).toBeLessThanOrEqual(2);
+  });
+
+  it("navigates on PM click, toggles only via chevron and ArrowRight/ArrowLeft, and persists expansion", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const active = { ...project("pm-nav"), title: "t3code" };
+    const pm = { ...threadShell(active.id, 210), title: "Router PM" };
+    const worker = {
+      ...threadShell(active.id, 211),
+      title: "Fix worker routing",
+      delegatedFrom: { environmentId: pm.environmentId, threadId: pm.id, title: pm.title },
+    };
+    const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
+    const workerKey = scopedThreadKey(scopeThreadRef(worker.environmentId, worker.id));
+
+    vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: pm.id }]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([pm, worker]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+    const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
+    const toggleRect = toggle.element().getBoundingClientRect();
+    expect(toggleRect.width).toBeGreaterThanOrEqual(26);
+    expect(toggleRect.height).toBeGreaterThanOrEqual(26);
+    expect(useUiStateStore.getState().projectExpandedById[`lead:${pmKey}`]).toBeUndefined();
+
+    // Clicking PM title navigates without expanding.
+    await screen.getByText("Router PM", { exact: true }).click();
+    expect(navigate).toHaveBeenCalledOnce();
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByText(worker.title, { exact: true })).not.toBeInTheDocument();
+    expect(useUiStateStore.getState().projectExpandedById[`lead:${pmKey}`]).toBeUndefined();
+
+    // Clicking chevron expands without navigating and persists expansion state.
+    navigate.mockClear();
+    await toggle.click();
+    expect(navigate).not.toHaveBeenCalled();
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByText(worker.title, { exact: true })).toBeVisible();
+    expect(useUiStateStore.getState().projectExpandedById[`lead:${pmKey}`]).toBe(true);
+
+    // ArrowLeft on focused PM collapses without navigating; ArrowRight expands and enters children.
+    const pmRowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${pmKey}"]`)!;
+    pmRowEl.focus();
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(navigate).not.toHaveBeenCalled();
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(useUiStateStore.getState().projectExpandedById[`lead:${pmKey}`]).toBe(false);
+    await expect.element(screen.getByText(worker.title, { exact: true })).not.toBeInTheDocument();
+
+    await userEvent.keyboard("{ArrowRight}");
+    expect(navigate).not.toHaveBeenCalled();
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByText(worker.title, { exact: true })).toBeVisible();
+    expect(document.activeElement).toBe(pmRowEl);
+
+    await userEvent.keyboard("{ArrowRight}");
+    expect(document.activeElement?.getAttribute("data-sidebar-row")).toBe(workerKey);
+
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(document.activeElement).toBe(pmRowEl);
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("aligns columns across PM, nested workers, and pinned rows and renders Claude, Codex, and Antigravity icons", async () => {
+    await using _viewport = await useDesktopViewport();
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const active = { ...project("pm-align"), title: "t3code" };
+    const envId = active.environmentId;
+    const claudeId = ProviderInstanceId.make("claudeAgent");
+    const codexId = ProviderInstanceId.make("codex");
+    const agId = ProviderInstanceId.make("antigravity");
+    const makeProvider = (instanceId: ProviderInstanceId, driver: string) =>
+      decodeServerProvider({
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-11-30T18:00:00.000Z",
+        models: [],
+      });
+    const entries = deriveProviderInstanceEntries([
+      makeProvider(claudeId, "claudeAgent"),
+      makeProvider(codexId, "codex"),
+      makeProvider(agId, "antigravity"),
+    ]);
+    const entriesByEnvironment = new Map([
+      [
+        envId as string,
+        new Map(entries.map((entry) => [entry.instanceId as string, entry] as const)),
+      ],
+    ]);
+    vi.mocked(deriveProviderEntriesByEnvironment).mockReturnValue(entriesByEnvironment);
+    stack.defer(() => vi.mocked(deriveProviderEntriesByEnvironment).mockRestore());
+    const registry = AtomRegistry.make();
+    stack.defer(() => registry.dispose());
+
+    const pinnedThread = {
+      ...threadShell(active.id, 220),
+      title: "Check CI host performance",
+      pinnedAt: "2026-11-30T18:00:00.000Z",
+      modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
+    };
+    const pm = {
+      ...threadShell(active.id, 221),
+      title: "G3 PM",
+      hasPendingUserInput: true,
+      modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
+    };
+    const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
+    useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, true);
+
+    const w1 = {
+      ...threadShell(active.id, 222),
+      title: "Lead-only mobile alerts",
+      delegatedFrom: { environmentId: pm.environmentId, threadId: pm.id, title: pm.title },
+      modelSelection: { instanceId: codexId, model: "gpt-5.4" },
+      runtime: {
+        status: "running" as const,
+        activeRunId: null,
+        providerInstanceId: codexId,
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: "2026-11-30T19:00:00.000Z",
+      },
+    };
+    const w2 = {
+      ...threadShell(active.id, 223),
+      title: "CI progress across systems",
+      delegatedFrom: { environmentId: pm.environmentId, threadId: pm.id, title: pm.title },
+      hasPendingUserInput: true,
+      modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
+    };
+    const w3 = {
+      ...threadShell(active.id, 224),
+      title: "Fix sidebar usage order",
+      delegatedFrom: { environmentId: pm.environmentId, threadId: pm.id, title: pm.title },
+      settledOverride: "settled" as const,
+      settledAt: "2026-11-30T17:00:00.000Z",
+      modelSelection: { instanceId: agId, model: "antigravity-default" },
+    };
+
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: envId, label: "uit-gwserver" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: pm.id }]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([pinnedThread, pm, w1, w2, w3]);
+
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await expect.element(screen.getByText("Pinned", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("G3 PM", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText(w1.title, { exact: true })).toBeVisible();
+    await expect.element(screen.getByText(w3.title, { exact: true })).toBeVisible();
+    expect(screen.container.textContent).not.toContain("needs input");
+
+    const pmNameEl = screen.getByText("G3 PM", { exact: true }).element();
+    expect(pmNameEl.className).toContain("font-semibold");
+    const pmRowEl = pmNameEl.closest<HTMLElement>("[data-sidebar-row]")!;
+    const pmProjectEl = [...pmRowEl.querySelectorAll("span")].find(
+      (span) => span.textContent === "t3code",
+    )!;
+    const w1Key = scopedThreadKey(scopeThreadRef(w1.environmentId, w1.id));
+    const w1RowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w1Key}"]`)!;
+    const w1StatusEl = w1RowEl.querySelector<HTMLElement>('[role="img"]')!;
+
+    const pmNameLeft = pmNameEl.getBoundingClientRect().left;
+    expect(Math.abs(pmProjectEl.getBoundingClientRect().left - pmNameLeft)).toBeLessThanOrEqual(2);
+    expect(Math.abs(w1StatusEl.getBoundingClientRect().left - pmNameLeft)).toBeLessThanOrEqual(2);
+
+    // Check right-edge alignment (age on Line 1 of PM/workers, host icon on Line 2 of PM).
+    const pmHostEl = pmRowEl.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwserver"]')!;
+    const pmAgeEl = pmRowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
+    const w1AgeEl = w1RowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
+    expect(
+      Math.abs(pmHostEl.getBoundingClientRect().right - pmAgeEl.getBoundingClientRect().right),
+    ).toBeLessThanOrEqual(2);
+    expect(
+      Math.abs(w1AgeEl.getBoundingClientRect().right - pmAgeEl.getBoundingClientRect().right),
+    ).toBeLessThanOrEqual(2);
+
+    // Verify provider icons render cleanly (no Gemini star) on pinned, PM, Claude/Codex/Antigravity workers.
+    expect(screen.container.querySelector("svg.lucide-sparkles, svg.lucide-star")).toBeNull();
+    const pinnedKey = scopedThreadKey(scopeThreadRef(pinnedThread.environmentId, pinnedThread.id));
+    const pinnedRowEl = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${pinnedKey}"]`,
+    )!;
+    const w2Key = scopedThreadKey(scopeThreadRef(w2.environmentId, w2.id));
+    const w3Key = scopedThreadKey(scopeThreadRef(w3.environmentId, w3.id));
+    const w3RowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w3Key}"]`)!;
+    for (const [label, rowEl] of [
+      ["pinned", pinnedRowEl],
+      ["pm", pmRowEl],
+      ["w1", w1RowEl],
+      ["w2", screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w2Key}"]`)!],
+      ["w3", w3RowEl],
+    ] as const) {
+      const providerSlot =
+        rowEl.querySelector<HTMLElement>(".min-w-7.text-right")?.previousElementSibling;
+      expect(
+        providerSlot?.querySelector("svg"),
+        `${label}: slot=${providerSlot?.outerHTML ?? "null"}`,
+      ).not.toBeNull();
+    }
+    expect(
+      w3RowEl
+        .querySelector<HTMLElement>(".min-w-7.text-right")
+        ?.previousElementSibling?.querySelector("svg image"),
+    ).not.toBeNull();
+  });
+});
