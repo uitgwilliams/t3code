@@ -9,6 +9,7 @@ import { setProjectLeadUnlocked } from "@t3tools/client-runtime/state/threads";
 import {
   EnvironmentId,
   ProjectId,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ThreadId,
   WS_METHODS,
   type OrchestrationProjectShell,
@@ -32,6 +33,7 @@ import "~/components/ChatView";
 import { environmentCatalog } from "~/connection/catalog";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { useRightPanelStore } from "~/rightPanelStore";
 import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentShell } from "~/state/shell";
@@ -41,6 +43,7 @@ import {
   dispatchedCommands,
   emitThreadEvent,
   installFakeEnvironment,
+  rejectPendingCommand,
   threadWithHistory,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
@@ -73,6 +76,7 @@ const threadPatches = vi.hoisted(() => new Map<string, ThreadShellPatch>());
 const primaryShell = vi.hoisted(() => ({
   refresh: null as (() => Promise<void>) | null,
   sequence: 10,
+  replacementLead: null as ThreadId | null,
 }));
 const scopeOverrides = vi.hoisted(() => new Map<string, boolean>());
 const remoteScenario = vi.hoisted(() => ({
@@ -363,6 +367,11 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
                           ...item,
                           snapshot: {
                             ...item.snapshot,
+                            projects: item.snapshot.projects.map((project) =>
+                              primaryShell.replacementLead && project.leadThreadId
+                                ? { ...project, leadThreadId: primaryShell.replacementLead }
+                                : project,
+                            ),
                             threads: item.snapshot.threads.map(patchShell),
                           },
                         }
@@ -462,7 +471,7 @@ vi.mock("../speech/useEnvironmentSpeechInput", async (importOriginal) => {
   };
 });
 
-function makeProjectLeadScenario() {
+function makeProjectLeadScenario(holdCommand?: (command: OrchestrationV2Command) => boolean) {
   const lead = { ...threadWithHistory("project-lead-chat", 1), title: "Server PM" };
   const worker = threadWithHistory("project-lead-worker", 1);
   const subagentWorker = threadWithHistory("project-lead-subagent", 1);
@@ -496,6 +505,7 @@ function makeProjectLeadScenario() {
     {
       acceptCommands: true,
       leadThreadId: lead.id,
+      ...(holdCommand ? { holdCommand } : {}),
       extraProjects: [ordinaryProject],
     },
   );
@@ -518,6 +528,7 @@ function makeProjectLeadScenario() {
     leadRef,
     workerRef,
     [Symbol.dispose]: () => {
+      primaryShell.replacementLead = null;
       setProjectLeadUnlocked(scopedThreadKey(workerRef), false);
       threadPatches.clear();
       environment[Symbol.dispose]();
@@ -1223,4 +1234,147 @@ it("retries a failed upload directly to the unlocked worker", async () => {
     ]),
   );
   await expect.element(editor).toHaveTextContent("Next draft");
+});
+
+vi.mock("./preview/PreviewPanel", () => ({
+  PreviewPanel: ({
+    onSendAnnotation,
+  }: Parameters<typeof import("./preview/PreviewPanel").PreviewPanel>[0]) => (
+    <button
+      onClick={() =>
+        onSendAnnotation?.(
+          {
+            id: "selected-region",
+            pageUrl: "https://example.com",
+            pageTitle: "Preview",
+            comment: "Check this region",
+            elements: [],
+            regions: [],
+            strokes: [],
+            styleChanges: [],
+            screenshot: null,
+            createdAt: "2026-07-27T00:00:00.000Z",
+          },
+          null,
+        )
+      }
+    >
+      Send preview annotation
+    </button>
+  ),
+}));
+
+async function renderWorker(workerId: ThreadId) {
+  await refreshPrimaryShell();
+  await page.viewport(1400, 900);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${workerId}`] }),
+  );
+  await router.load();
+  return render(<AppRoot router={router} />, { router: false });
+}
+
+async function pasteImage(name: string) {
+  const editor = page.getByTestId("composer-editor");
+  await editor.click();
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([PNG], name, { type: "image/png" }));
+  editor
+    .element()
+    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  await expect.element(page.getByRole("img", { name })).toBeVisible();
+}
+
+it("restores a locked worker send when its PM changes during upload", async () => {
+  using scenario = makeProjectLeadScenario();
+  await using _app = await renderWorker(scenario.worker.id);
+  const transfer = Promise.withResolvers<void>();
+  using _uploads = acceptAttachmentUploads({ promise: transfer.promise });
+  await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
+  await pasteImage("queued.png");
+  await userEvent.keyboard("Check this upload{Enter}");
+  await expect
+    .element(page.getByTestId("composer-editor"))
+    .not.toHaveTextContent("Check this upload");
+  primaryShell.replacementLead = scenario.humanInPmProject.id;
+  await refreshPrimaryShell();
+  transfer.resolve();
+  await vi.waitFor(() =>
+    expect(
+      dispatchedCommands().some((command) => command.type === "message.dispatch") ||
+        page.getByText(/Lead thread is unavailable/i).query() !== null,
+    ).toBe(true),
+  );
+  expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([]);
+  await expect.element(page.getByText(/Lead thread is unavailable/i)).toBeVisible();
+  const draft = useComposerDraftStore.getState().getComposerDraft(scenario.workerRef);
+  expect(draft?.prompt).toContain("Check this upload");
+  expect(draft?.images.map((image) => image.name)).toEqual(["queued.png"]);
+});
+
+it.each([false, true])(
+  "merges rejected PM text and attachments into newer worker edits (draft full: %s)",
+  async (full) => {
+    using scenario = makeProjectLeadScenario((command) => command.type === "message.dispatch");
+    await using _app = await renderWorker(scenario.worker.id);
+    using _uploads = acceptAttachmentUploads();
+    await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
+    await pasteImage("original.png");
+    await userEvent.keyboard("Original message{Enter}");
+    await vi.waitFor(() =>
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({ type: "message.dispatch", threadId: scenario.lead.id }),
+      ),
+    );
+    await pasteImage("new.png");
+    await userEvent.keyboard("New draft");
+    const store = useComposerDraftStore.getState();
+    if (full) {
+      store.addFiles(
+        scenario.workerRef,
+        Array.from({ length: PROVIDER_SEND_TURN_MAX_ATTACHMENTS - 1 }, (_, index) => ({
+          type: "file",
+          id: `file-${index}`,
+          name: `file-${index}.txt`,
+          mimeType: "text/plain",
+          sizeBytes: 1,
+          file: null,
+        })),
+      );
+    }
+    await rejectPendingCommand("PM rejected the send");
+    await expect.element(page.getByText("PM rejected the send")).toBeVisible();
+    if (full) {
+      const recovery = page.getByRole("dialog", { name: "Failed to restore draft" });
+      await expect.element(recovery).toBeVisible();
+      expect(store.getComposerDraft(scenario.workerRef)?.prompt).not.toContain("Original message");
+      store.removeFile(scenario.workerRef, "file-0");
+      await recovery.getByRole("button", { name: "Retry" }).click();
+      expect(store.getComposerDraft(scenario.workerRef)?.files).toHaveLength(
+        PROVIDER_SEND_TURN_MAX_ATTACHMENTS - 2,
+      );
+    }
+    const draft = useComposerDraftStore.getState().getComposerDraft(scenario.workerRef);
+    expect(draft?.images.map((image) => image.name)).toEqual(["new.png", "original.png"]);
+    expect(draft?.prompt).toContain("Original message");
+    expect(draft?.prompt).toContain("New draft");
+  },
+);
+
+it("sends a preview annotation to the unlocked worker", async () => {
+  using scenario = makeProjectLeadScenario();
+  await using _app = await renderWorker(scenario.worker.id);
+  await page.getByRole("button", { name: "Send here anyway" }).click();
+  await page.getByTestId("composer-editor").click();
+  await userEvent.keyboard("Check this preview");
+  await act(() => useRightPanelStore.getState().openBrowser(scenario.workerRef, null));
+  await page.getByRole("button", { name: "Send preview annotation" }).click();
+  await vi.waitFor(() =>
+    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([
+      expect.objectContaining({
+        threadId: scenario.worker.id,
+        text: expect.stringContaining("!direct"),
+      }),
+    ]),
+  );
 });

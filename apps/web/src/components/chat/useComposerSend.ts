@@ -27,6 +27,7 @@ import { isSkillReloadCommand } from "@t3tools/client-runtime/providerSkills";
 import {
   AuthOrchestrationOperateScope,
   DEFAULT_MODEL,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type EnvironmentId,
   type ModelSelection,
   type PreviewAnnotationPayload,
@@ -503,17 +504,34 @@ export function useComposerSend(input: ComposerSendInput) {
     const workerLeadState: WorkerLeadState<EnvironmentThreadShell> = isServerThread
       ? (input.workerLeadState ?? { status: "none" })
       : { status: "none" };
-    const readLiveWorkerLeadState = (): WorkerLeadState<EnvironmentThreadShell> => {
+    const leadAtSend = workerLeadState.status === "live" ? workerLeadState.lead : null;
+    const readLiveWorkerLeadState = (
+      expectedLead = leadAtSend,
+    ): WorkerLeadState<EnvironmentThreadShell> => {
       if (!isServerThread || !activeThread) return { status: "none" };
       const liveThread =
         readThreadShell(scopeThreadRef(activeThread.environmentId, activeThread.id)) ??
-        activeThread;
+        (expectedLead ? null : activeThread);
       const delegationParentRef = workerDelegationParentRef(liveThread);
-      return resolveWorkerLeadState(
+      const liveState = resolveWorkerLeadState(
         readProjects(),
         delegationParentRef ? readThreadShell(delegationParentRef) : null,
         liveThread,
       );
+      // Keep the intended recipient across waits, including when reassignment makes the worker ordinary.
+      if (
+        expectedLead &&
+        (liveState.status !== "live" ||
+          liveState.lead.id !== expectedLead.id ||
+          liveState.lead.environmentId !== expectedLead.environmentId)
+      ) {
+        return {
+          status: "unavailable",
+          leadRef: scopeThreadRef(expectedLead.environmentId, expectedLead.id),
+          title: expectedLead.title,
+        };
+      }
+      return liveState;
     };
     const leadUnavailableError = () =>
       m(msg("Lead thread is unavailable. Send directly with !direct or unlock the thread."));
@@ -1874,6 +1892,7 @@ export function useComposerSend(input: ComposerSendInput) {
         );
 
         let failure: AtomCommandResult<unknown, unknown> | null = null;
+        let leadRejectedSend = false;
 
         if (failure === null && isServerThread && initialRoutedLead === null) {
           const settingsResult = await persistThreadSettingsForNextTurn({
@@ -1927,6 +1946,59 @@ export function useComposerSend(input: ComposerSendInput) {
           }
         }
 
+        let draftRestored = false;
+        let restoreNotice: string | undefined;
+        const restoreDraft = () => {
+          if (draftRestored) return;
+          const store = useComposerDraftStore.getState();
+          const target = draftId
+            ? (store.getPromotedDraftRedirect(draftId) ?? composerDraftTarget)
+            : composerDraftTarget;
+          const current = store.getComposerDraft(target);
+          if (current && sendSnapshot.attachments.length > 0) {
+            const ids = new Set(
+              [...current.files, ...current.images, ...sendSnapshot.attachments].map(
+                (attachment) => attachment.id,
+              ),
+            );
+            if (ids.size > PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+              if (restoreNotice) return;
+              restoreNotice = toastManager.add(
+                stackedThreadToast({
+                  type: "error",
+                  title: m(msg("Failed to restore draft")),
+                  description: m(
+                    msg("A message can have at most {max} attachments.", {
+                      max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+                    }),
+                  ),
+                  timeout: 0,
+                  data: { threadRef: scopeThreadRef(environmentId, threadIdForSend) },
+                  actionProps: {
+                    children: m(msg("Retry")),
+                    onClick: restoreDraft,
+                  },
+                }),
+              );
+              return;
+            }
+          }
+          draftRestored = true;
+          if (restoreNotice) toastManager.close(restoreNotice);
+          restoreComposerDraft(target, sendSnapshot);
+          const restored = store.getComposerDraft(target);
+          if (restored && isCurrentRouteThread()) {
+            promptRef.current = restored.prompt;
+            composerImagesRef.current = restored.images;
+            composerFilesRef.current = restored.files;
+            composerTerminalContextsRef.current = restored.terminalContexts;
+            composerRef.current?.resetCursorState({
+              cursor: collapseExpandedComposerCursor(restored.prompt, restored.prompt.length),
+              prompt: restored.prompt,
+              detectTrigger: true,
+            });
+          }
+        };
         let backgroundDraftOpened = false;
         if (failure === null && turnAttachmentsResult._tag === "Success") {
           const title = deriveComposerSendTitle(sendSnapshot);
@@ -1989,19 +2061,7 @@ export function useComposerSend(input: ComposerSendInput) {
           }
           const abortAndRestoreComposer = (errorMessage: string) => {
             setThreadError(threadIdForSend, errorMessage);
-            restoreComposerDraft(composerDraftTarget, sendSnapshot);
-            const restored = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
-            if (restored && isCurrentRouteThread()) {
-              promptRef.current = restored.prompt;
-              composerImagesRef.current = restored.images;
-              composerFilesRef.current = restored.files;
-              composerTerminalContextsRef.current = restored.terminalContexts;
-              composerRef.current?.resetCursorState({
-                cursor: collapseExpandedComposerCursor(restored.prompt, restored.prompt.length),
-                prompt: restored.prompt,
-                detectTrigger: true,
-              });
-            }
+            restoreDraft();
           };
           if (finalRoute.target === "blocked") {
             abortAndRestoreComposer(leadUnavailableError());
@@ -2052,6 +2112,15 @@ export function useComposerSend(input: ComposerSendInput) {
               readLiveAttachmentCapabilities(finalTargetEnvironmentId).fileBlockReason;
             if (postReuploadBlockReason !== null) {
               abortAndRestoreComposer(postReuploadBlockReason);
+              return;
+            }
+            const liveLead = readLiveWorkerLeadState(finalRoutedLead);
+            const routeError =
+              resolveCurrentRoute(liveLead).target !== finalRoute.target
+                ? leadUnavailableError()
+                : finalRoutedLead && leadDeliverabilityError(finalRoutedLead);
+            if (routeError !== null) {
+              abortAndRestoreComposer(routeError);
               return;
             }
             activeUploadEnvironmentId = finalTargetEnvironmentId;
@@ -2136,6 +2205,7 @@ export function useComposerSend(input: ComposerSendInput) {
           const startResult = await startPromise;
           if (startResult._tag === "Failure") {
             failure = startResult;
+            leadRejectedSend = finalRoutedLead !== null && !isAtomCommandInterrupted(startResult);
           } else {
             if (finalRoutedLead === null) {
               workerTurnStarted = true;
@@ -2241,25 +2311,6 @@ export function useComposerSend(input: ComposerSendInput) {
             // A restored draft clones its images, so the sent copies are no longer used.
             optimisticBlobPreviews.release(optimisticMessage);
           }
-          const restoreDraft = () => {
-            const store = useComposerDraftStore.getState();
-            const target = draftId
-              ? (store.getPromotedDraftRedirect(draftId) ?? composerDraftTarget)
-              : composerDraftTarget;
-            restoreComposerDraft(target, sendSnapshot);
-            const restored = store.getComposerDraft(target);
-            if (restored && isCurrentRouteThread()) {
-              promptRef.current = restored.prompt;
-              composerImagesRef.current = restored.images;
-              composerFilesRef.current = restored.files;
-              composerTerminalContextsRef.current = restored.terminalContexts;
-              composerRef.current?.resetCursorState({
-                cursor: collapseExpandedComposerCursor(restored.prompt, restored.prompt.length),
-                prompt: restored.prompt,
-                detectTrigger: true,
-              });
-            }
-          };
           if (turnAttachmentsResult._tag === "Failure" && (failedUpload || preparation?.error)) {
             const failedContext = sendCtx;
             let handled = false;
@@ -2330,6 +2381,7 @@ export function useComposerSend(input: ComposerSendInput) {
               onClose: () => recover(false),
             });
           } else if (
+            !leadRejectedSend &&
             composerDraftHasUserContent(
               useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
             )
@@ -2525,9 +2577,10 @@ export function useComposerSend(input: ComposerSendInput) {
     event?: { preventDefault: () => void },
     mode?: ComposerDispatchMode,
     intent?: ComposerSubmissionIntent,
+    annotation?: Parameters<typeof onSend>[3],
   ) => {
     const directPermission = readDirectPermission();
-    return onSendWithRouting(event, mode, intent, undefined, undefined, directPermission);
+    return onSendWithRouting(event, mode, intent, annotation, undefined, directPermission);
   };
   return { onSend: onSendWithRouting, onExplicitSend, captureDetachedSend };
 }

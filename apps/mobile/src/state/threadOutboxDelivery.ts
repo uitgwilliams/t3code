@@ -103,6 +103,7 @@ import {
   threadOutboxShellStatusesAtom,
 } from "./use-thread-outbox";
 import { clearThreadComposerError, setThreadComposerError } from "./thread-composer-error";
+import { workerStillRoutesToLead } from "./worker-project-lead";
 import { workspaceConnections } from "./workspace";
 
 const threadOutboxDebug = createDebugLogger("thread-outbox");
@@ -608,6 +609,17 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
   },
 );
 
+function workerLeadChanged(message: QueuedThreadMessage): boolean {
+  if (!message.workerDraft) return false;
+  return !workerStillRoutesToLead(
+    { environmentId: message.environmentId, threadId: message.workerDraft.threadId },
+    message,
+  );
+}
+
+const leadUnavailableError = () =>
+  m(msg("Lead thread is unavailable. Send directly with !direct or unlock the thread."));
+
 function recoveryThreadKey(message: QueuedThreadMessage): string {
   return scopedThreadKey(message.environmentId, message.workerDraft?.threadId ?? message.threadId);
 }
@@ -873,6 +885,8 @@ export function createThreadOutboxDelivery(): {
     const hasAccess = () =>
       readEnvironmentScope(queuedMessage.environmentId, AuthOrchestrationOperateScope);
     if (!hasAccess()) return;
+    if (workerLeadChanged(queuedMessage))
+      return yield* restoreQueuedMessage(queuedMessage, leadUnavailableError());
     const serverConfig = appAtomRegistry.get(
       serverEnvironment.configValueAtom(queuedMessage.environmentId),
     );
@@ -915,6 +929,8 @@ export function createThreadOutboxDelivery(): {
 
     if (settings.interactionMode !== thread.interactionMode) {
       if (!hasAccess()) return;
+      if (workerLeadChanged(queuedMessage))
+        return yield* restoreQueuedMessage(queuedMessage, leadUnavailableError());
       const interactionResult = yield* deliveryCommand(threadEnvironment.setInteractionMode, {
         environmentId: queuedMessage.environmentId,
         input: {
@@ -976,6 +992,8 @@ export function createThreadOutboxDelivery(): {
     );
     if (queuedMessage.compactBeforeSend === true) {
       if (!hasAccess()) return;
+      if (workerLeadChanged(persistedMessage))
+        return yield* restoreQueuedMessage(persistedMessage, leadUnavailableError());
       // Queued, since steering a running turn with a compaction is rejected.
       const compactionResult = yield* deliveryCommand(threadEnvironment.startTurn, {
         environmentId: queuedMessage.environmentId,
@@ -1007,6 +1025,8 @@ export function createThreadOutboxDelivery(): {
       if (!isQueuedMessagePayloadCurrent(persistedMessage, deliveryRevision)) return;
     }
     if (!hasAccess()) return;
+    if (workerLeadChanged(persistedMessage))
+      return yield* restoreQueuedMessage(persistedMessage, leadUnavailableError());
     const deliveryResult = yield* deliveryCommand(threadEnvironment.startTurn, {
       environmentId: queuedMessage.environmentId,
       input: {
@@ -1438,6 +1458,9 @@ export function createThreadOutboxDelivery(): {
         if (liveDeliveryAction !== "send") return;
       }
       if (deliveryAction === "remove") {
+        if (nextQueuedMessage.workerDraft) {
+          return yield* restoreQueuedMessage(nextQueuedMessage, leadUnavailableError());
+        }
         // Edited since launch, or launched before a restart that lost the revision: hand it back.
         return yield* creation !== undefined
           ? recoverEditedCreationAfterDelivery(nextQueuedMessage)

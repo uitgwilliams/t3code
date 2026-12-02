@@ -149,7 +149,8 @@ import { enqueueThreadOutboxMessage } from "./thread-outbox";
 import { dispatchingQueuedMessageIdsAtom, useThreadOutboxMessages } from "./use-thread-outbox";
 import { threadEnvironment } from "./threads";
 import { useAtomCommand } from "./use-atom-command";
-import { readWorkerProjectLeadState, useWorkerProjectLeadState } from "./use-worker-project-lead";
+import { workerStillRoutesToLead } from "./worker-project-lead";
+import { useWorkerProjectLeadState } from "./use-worker-project-lead";
 
 const EMPTY_QUEUE_WORKFLOW_ATOM = Atom.make<null>(null).pipe(
   Atom.withLabel("mobile-thread-queue-workflow:empty"),
@@ -1031,13 +1032,11 @@ export function useThreadComposerState(input: {
             setThreadComposerError(threadKey, m(msg("Failed to upload attachments.")));
             return null;
           }
-          const liveLeadState = readWorkerProjectLeadState(
-            scopeThreadRef(thread.environmentId, thread.id),
-          );
           if (
-            liveLeadState.status !== "live" ||
-            liveLeadState.lead.environmentId !== routedLead.environmentId ||
-            liveLeadState.lead.id !== routedLead.id ||
+            !workerStillRoutesToLead(
+              scopeThreadRef(thread.environmentId, thread.id),
+              scopeThreadRef(routedLead.environmentId, routedLead.id),
+            ) ||
             getProjectLeadUnlockToken(threadKey) !== directPermission
           ) {
             setThreadComposerError(

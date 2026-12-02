@@ -1,4 +1,3 @@
-import type { ScopedThreadRef } from "@t3tools/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   resolveWorkerLeadState,
@@ -6,9 +5,6 @@ import {
   type WorkerLeadState,
 } from "@t3tools/client-runtime/state/threads";
 
-import { appAtomRegistry } from "./atom-registry";
-import { environmentProjects } from "./projects";
-import { environmentThreadShells } from "./threads";
 import { useProjects, useThreadShell } from "./entities";
 
 export function useWorkerProjectLeadState(
@@ -18,16 +14,6 @@ export function useWorkerProjectLeadState(
   const delegationParent = useThreadShell(delegationParentRef);
   const projects = useProjects();
   return resolveWorkerLeadState(projects, delegationParent, thread);
-}
-
-export function readWorkerProjectLeadState(workerRef: ScopedThreadRef) {
-  const thread = appAtomRegistry.get(environmentThreadShells.threadShellAtom(workerRef));
-  const parentRef = workerDelegationParentRef(thread);
-  return resolveWorkerLeadState(
-    appAtomRegistry.get(environmentProjects.projectsAtom),
-    parentRef ? appAtomRegistry.get(environmentThreadShells.threadShellAtom(parentRef)) : null,
-    thread,
-  );
 }
 
 export function useWorkerProjectLead(
