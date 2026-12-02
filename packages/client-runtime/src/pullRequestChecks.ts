@@ -72,11 +72,7 @@ export function pullRequestChecksRollupState(
   return state === "failing" || state === "pending" || state === "passing" ? state : null;
 }
 
-/**
- * Resolve the checks badge for list/summary surfaces.
- * Suppresses host-level "passing" rollups on open drafts when no actual passing check was read,
- * because hosts such as GitHub report all-skipped draft runs as SUCCESS.
- */
+/** Resolve the checks badge for list/summary surfaces from full checks when available. */
 export function resolvePullRequestSummaryChecksState(input: {
   readonly state?: PullRequestState | undefined;
   readonly isDraft?: boolean | undefined;
@@ -86,12 +82,7 @@ export function resolvePullRequestSummaryChecksState(input: {
   if (input.checks !== undefined) {
     return pullRequestChecksRollupState(input.checks);
   }
-  const rollup = input.checksState ?? null;
-  if (rollup === null) return null;
-  if (input.state === "open" && input.isDraft === true && rollup === "passing") {
-    return null;
-  }
-  return rollup;
+  return input.checksState ?? null;
 }
 
 export function isWaitingForFreshHeadChecks(

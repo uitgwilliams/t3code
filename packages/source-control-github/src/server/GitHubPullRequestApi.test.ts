@@ -294,7 +294,23 @@ function rows(
           }),
       ...(checks === undefined
         ? {}
-        : { commits: { nodes: [{ commit: { statusCheckRollup: { state: checks } } }] } }),
+        : {
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    statusCheckRollup: {
+                      state: checks,
+                      contexts: {
+                        checkRunCountsByState: null,
+                        statusContextCountsByState: null,
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          }),
       ...rest,
     };
   });
@@ -1261,7 +1277,24 @@ layer("GitHubPullRequestApi.layer", (it) => {
         updatedAt: "2026-08-24T12:34:56.000Z",
         mergedAt: null,
         closedAt: null,
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+        commits: {
+          nodes: [
+            {
+              commit: {
+                statusCheckRollup: {
+                  state: "SUCCESS",
+                  contexts: {
+                    checkRunCountsByState:
+                      number === 8
+                        ? [{ state: "SKIPPED", count: 2 }]
+                        : [{ state: "SUCCESS", count: 1 }],
+                    statusContextCountsByState: [],
+                  },
+                },
+              },
+            },
+          ],
+        },
       });
       mockedExecute.mockReturnValueOnce(
         Effect.succeed(
@@ -1314,6 +1347,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         },
       );
       assert.strictEqual(eight?.headBranch, "feat/8");
+      assert.strictEqual(eight?.checksState, null);
       expect(mockedExecute).toHaveBeenCalledOnce();
       expect(queryAt(0)).toContain(
         "_0_repository:repository(owner:$_0_owner name:$_0_name){pullRequest(number:$_0_number)",

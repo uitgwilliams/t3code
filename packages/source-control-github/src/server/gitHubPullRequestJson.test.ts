@@ -248,7 +248,23 @@ function listJson(entries: ReadonlyArray<Record<string, unknown>>): string {
                   }),
               ...(checks === undefined
                 ? {}
-                : { commits: { nodes: [{ commit: { statusCheckRollup: { state: checks } } }] } }),
+                : {
+                    commits: {
+                      nodes: [
+                        {
+                          commit: {
+                            statusCheckRollup: {
+                              state: checks,
+                              contexts: {
+                                checkRunCountsByState: null,
+                                statusContextCountsByState: null,
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  }),
               ...entry,
             }),
           ),
@@ -334,6 +350,68 @@ describe("pull request list decoding", () => {
     );
     expect(batch.items).toHaveLength(1);
     expect(batch.rawCount).toBe(2);
+  });
+
+  it("does not report skipped-only or neutral-only rollups as passing", () => {
+    const withRollup = (
+      state: string,
+      contexts: {
+        readonly checkRunCountsByState: ReadonlyArray<{
+          readonly state: string;
+          readonly count: number;
+        }> | null;
+        readonly statusContextCountsByState: ReadonlyArray<{
+          readonly state: string;
+          readonly count: number;
+        }> | null;
+      } | null,
+    ) => ({
+      commits: { nodes: [{ commit: { statusCheckRollup: { state, contexts } } }] },
+    });
+    const batch = expectSuccess(
+      decodePullRequestListJson(
+        listJson([
+          withRollup("SUCCESS", {
+            checkRunCountsByState: [{ state: "SKIPPED", count: 2 }],
+            statusContextCountsByState: [],
+          }),
+          withRollup("SUCCESS", {
+            checkRunCountsByState: [{ state: "NEUTRAL", count: 1 }],
+            statusContextCountsByState: [],
+          }),
+          withRollup("SUCCESS", {
+            checkRunCountsByState: [
+              { state: "SKIPPED", count: 2 },
+              { state: "SUCCESS", count: 1 },
+            ],
+            statusContextCountsByState: [],
+          }),
+          withRollup("PENDING", {
+            checkRunCountsByState: [
+              { state: "SKIPPED", count: 1 },
+              { state: "IN_PROGRESS", count: 1 },
+            ],
+            statusContextCountsByState: [],
+          }),
+          withRollup("SUCCESS", {
+            checkRunCountsByState: [{ state: "SKIPPED", count: 2 }],
+            statusContextCountsByState: [{ state: "SUCCESS", count: 1 }],
+          }),
+          withRollup("SUCCESS", {
+            checkRunCountsByState: null,
+            statusContextCountsByState: null,
+          }),
+        ]),
+      ),
+    );
+    expect(batch.items.map((entry) => entry.checksState)).toEqual([
+      null,
+      null,
+      "passing",
+      "pending",
+      "passing",
+      "passing",
+    ]);
   });
 });
 

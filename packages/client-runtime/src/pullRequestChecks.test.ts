@@ -230,12 +230,12 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
     );
   });
 
-  it("suppresses host passing rollups on open draft rows without real passing checks", () => {
+  it("prefers full check classification over summary rollup when checks are loaded", () => {
     expect(
       resolvePullRequestSummaryChecksState({
         state: "open",
         isDraft: true,
-        checksState: "passing",
+        checksState: null,
       }),
     ).toBeNull();
     expect(

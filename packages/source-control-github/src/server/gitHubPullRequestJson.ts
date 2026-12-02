@@ -937,13 +937,44 @@ function toRow(
   };
 }
 
+const PENDING_CHECK_RUN_STATES = new Set(["IN_PROGRESS", "QUEUED", "WAITING"]);
+
 function rollupStates(commits: {
   readonly nodes: ReadonlyArray<{
-    readonly commit: { readonly statusCheckRollup: { readonly state: string } | null };
+    readonly commit: {
+      readonly statusCheckRollup: {
+        readonly state: string;
+        readonly contexts?: {
+          readonly checkRunCountsByState: StateCounts;
+          readonly statusContextCountsByState: StateCounts;
+        } | null;
+      } | null;
+    };
   } | null> | null;
 }): ReadonlyArray<CheckFields> {
-  return nodesOf(commits).flatMap((commitNode) => {
-    const state = trimmed(commitNode.commit.statusCheckRollup?.state);
+  return nodesOf(commits).flatMap((commitNode): ReadonlyArray<CheckFields> => {
+    const rollup = commitNode.commit.statusCheckRollup;
+    if (rollup === null) return [];
+    const checkRuns = rollup.contexts?.checkRunCountsByState ?? null;
+    const statusContexts = rollup.contexts?.statusContextCountsByState ?? null;
+    if (checkRuns !== null || statusContexts !== null) {
+      return [
+        ...(checkRuns ?? []).flatMap(({ state, count }): ReadonlyArray<CheckFields> => {
+          if (count <= 0) return [];
+          const normalized = trimmed(state);
+          if (normalized === null) return [];
+          return PENDING_CHECK_RUN_STATES.has(normalized.toUpperCase())
+            ? [{ status: normalized }]
+            : [{ state: normalized }];
+        }),
+        ...(statusContexts ?? []).flatMap(({ state, count }): ReadonlyArray<CheckFields> => {
+          if (count <= 0) return [];
+          const normalized = trimmed(state);
+          return normalized === null ? [] : [{ state: normalized }];
+        }),
+      ];
+    }
+    const state = trimmed(rollup.state);
     return state === null ? [] : [{ state }];
   });
 }
