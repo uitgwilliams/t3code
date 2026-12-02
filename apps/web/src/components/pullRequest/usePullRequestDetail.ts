@@ -105,13 +105,6 @@ export function usePullRequestDetail(
     checksQuery.data,
     checksQuery.dataUpdatedAt >= detailQuery.dataUpdatedAt,
   );
-  const liveChecks = liveDetail?.checks ?? [];
-  const checksPollTiming = {
-    loaded: liveDetail !== null,
-    isDraft: liveDetail?.isDraft,
-    observedAt: checksQuery.data?.observedAt ?? liveDetail?.observedAt,
-    headUpdatedAt: liveDetail?.updatedAt,
-  };
   usePullRequestChecksRefresh({
     refresh: () => {
       if (!checksQuery.isPending && !detailQuery.isPending) checksQuery.refresh();
@@ -121,13 +114,14 @@ export function usePullRequestDetail(
       supportsChecks &&
       !(checksQuery.isSuccess && checksQuery.data === null) &&
       shouldPollPullRequestChecks({
-        state: liveDetail?.state,
-        checks: liveChecks,
-        ...checksPollTiming,
+        checks: liveDetail?.checks ?? [],
+        loaded: liveDetail !== null,
+        isDraft: liveDetail?.isDraft,
+        observedAt: checksQuery.data?.observedAt ?? liveDetail?.observedAt,
+        headUpdatedAt: liveDetail?.updatedAt,
       }),
     key: `workspace-pr-checks:${environmentId}:${reference.projectId}:${reference.host}:${reference.repository}:${reference.number}`,
-    checks: liveChecks,
-    ...checksPollTiming,
+    checks: liveDetail?.checks ?? [],
   });
   useLiveRefresh(
     () => {
