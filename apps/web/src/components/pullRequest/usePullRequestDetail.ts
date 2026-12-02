@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
-import { resolvePullRequestDetailChecks } from "@t3tools/client-runtime/pull-request-checks";
+import {
+  resolvePullRequestDetailChecks,
+  shouldPollPullRequestChecks,
+} from "@t3tools/client-runtime/pull-request-checks";
 import { pullRequestPendingEditsFor } from "@t3tools/client-runtime/state/pull-requests";
 import {
   AuthSourceControlWriteScope,
@@ -106,7 +109,12 @@ export function usePullRequestDetail(
     enabled:
       liveDetail?.state === "open" &&
       supportsChecks &&
-      !(checksQuery.isSuccess && checksQuery.data === null),
+      !(checksQuery.isSuccess && checksQuery.data === null) &&
+      shouldPollPullRequestChecks({
+        checks: liveDetail?.checks ?? [],
+        loaded: liveDetail !== null,
+        isDraft: liveDetail?.isDraft,
+      }),
     key: `workspace-pr-checks:${environmentId}:${reference.projectId}:${reference.host}:${reference.repository}:${reference.number}`,
     checks: liveDetail?.checks ?? [],
   });

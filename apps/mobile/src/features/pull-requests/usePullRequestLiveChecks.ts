@@ -2,6 +2,7 @@ import { useFocusEffect } from "@react-navigation/native";
 import {
   pullRequestChecksRefreshIntervalMs,
   resolvePullRequestDetailChecks,
+  shouldPollPullRequestChecks,
 } from "@t3tools/client-runtime/pull-request-checks";
 import type { PullRequestDetail } from "@t3tools/contracts";
 import { useEnvironmentServerConfig } from "../../state/entities";
@@ -30,7 +31,15 @@ export function usePullRequestLiveChecks(
   const live = resolvePullRequestDetailChecks(detail, checks.data, true);
   // A failed read keeps polling; only a host that answers "no checks" (null) stops it.
   const enabled =
-    connected && supported && live?.state === "open" && !(checks.isSuccess && checks.data === null);
+    connected &&
+    supported &&
+    live?.state === "open" &&
+    !(checks.isSuccess && checks.data === null) &&
+    shouldPollPullRequestChecks({
+      checks: live?.checks ?? [],
+      loaded: live !== null,
+      isDraft: live?.isDraft,
+    });
   const intervalMs = pullRequestChecksRefreshIntervalMs(live?.checks ?? []);
   const { refresh } = checks;
   useFocusEffect(() => {

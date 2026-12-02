@@ -1,4 +1,45 @@
-import type { PullRequestCheck, PullRequestChecks, PullRequestDetail } from "@t3tools/contracts";
+import type {
+  PullRequestCheck,
+  PullRequestChecks,
+  PullRequestChecksState,
+  PullRequestDetail,
+} from "@t3tools/contracts";
+
+export type PullRequestChecksClassification =
+  | "none"
+  | "draft"
+  | "skipped"
+  | "pending"
+  | "failing"
+  | "passing";
+
+export interface ClassifyPullRequestChecksOptions {
+  readonly isDraft?: boolean | undefined;
+}
+
+export function classifyPullRequestChecks(
+  checks: ReadonlyArray<PullRequestCheck>,
+  options: ClassifyPullRequestChecksOptions = {},
+): PullRequestChecksClassification {
+  if (checks.some((check) => check.status === "failure" || check.status === "cancelled")) {
+    return "failing";
+  }
+  if (checks.some((check) => check.status === "pending" || check.status === "action-required")) {
+    return "pending";
+  }
+  if (checks.some((check) => check.status === "success")) {
+    return "passing";
+  }
+  if (options.isDraft === true) return "draft";
+  return checks.length === 0 ? "none" : "skipped";
+}
+
+export function pullRequestChecksRollupState(
+  checks: ReadonlyArray<PullRequestCheck>,
+): PullRequestChecksState | null {
+  const state = classifyPullRequestChecks(checks);
+  return state === "failing" || state === "pending" || state === "passing" ? state : null;
+}
 
 const EMPTIED_GROUP = /\((?:[ ,]|\0p)*\)|\[(?:[ ,]|\0p)*\]/g;
 // The lookbehind starts each separator run once, keeping every pass linear.
@@ -75,8 +116,22 @@ export function resolvePullRequestDetailChecks(
 export function pullRequestChecksRefreshIntervalMs(
   checks: ReadonlyArray<PullRequestCheck>,
 ): number {
-  return checks.length === 0 ||
-    checks.some((check) => check.status === "pending" || check.status === "action-required")
+  return checks.some((check) => check.status === "pending" || check.status === "action-required")
     ? 45_000
     : 60_000;
+}
+
+/** Stop polling drafts with no active checks and snapshots that already reported no runs. */
+export function shouldPollPullRequestChecks(input: {
+  readonly checks: ReadonlyArray<PullRequestCheck>;
+  readonly loaded: boolean;
+  readonly isDraft?: boolean | undefined;
+}): boolean {
+  if (
+    input.checks.some((check) => check.status === "pending" || check.status === "action-required")
+  ) {
+    return true;
+  }
+  if (input.isDraft === true) return false;
+  return !(input.loaded && input.checks.length === 0);
 }

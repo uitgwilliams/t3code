@@ -1,4 +1,7 @@
-import { pullRequestCheckDisplayName } from "@t3tools/client-runtime/pull-request-checks";
+import {
+  pullRequestCheckDisplayName,
+  shouldPollPullRequestChecks,
+} from "@t3tools/client-runtime/pull-request-checks";
 import { resolveThreadCurrentPullRequestLink } from "@t3tools/client-runtime/thread-pull-requests";
 import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId, ProjectId, ThreadPullRequestLink } from "@t3tools/contracts";
@@ -9,7 +12,7 @@ import {
   isSettledWithoutChecks,
   usePullRequestChecksRefresh,
 } from "~/hooks/usePullRequestChecksRefresh";
-import { pullRequestEnvironment } from "~/state/pullRequests";
+import { pullRequestEnvironment, useSharedPullRequestSummary } from "~/state/pullRequests";
 import { useEnvironmentQueryRefresh, useEnvironmentQuerySelector } from "~/state/query";
 
 import { pullRequestCheckStatusLabel } from "../pullRequest/pullRequestPresentation";
@@ -28,33 +31,53 @@ export function ThreadCiProgress({
   const gt = useGT();
   const messages = useMessages();
   const link = resolveThreadCurrentPullRequestLink(links);
+  const reference =
+    link === null
+      ? null
+      : { projectId, host: link.host, repository: link.repository, number: link.number };
   const atom =
-    link === null || (link.snapshot !== null && link.snapshot.state !== "open")
+    reference === null ||
+    (link !== null && link.snapshot !== null && link.snapshot.state !== "open")
       ? null
       : pullRequestEnvironment.checks({
           environmentId,
-          input: { projectId, host: link.host, repository: link.repository, number: link.number },
+          input: reference,
         });
+  const sharedSummary = useSharedPullRequestSummary(environmentId, reference);
   const result = useEnvironmentQuerySelector(atom, selectEnvironmentQueryData);
   const checksSettledEmpty = useEnvironmentQuerySelector(atom, isSettledWithoutChecks);
   const query = useEnvironmentQueryRefresh(atom);
   const checks = result?.checks ?? [];
+  const isDraft = (sharedSummary?.isDraft ?? link?.snapshot?.isDraft) === true;
   const key = `workspace-pr-checks:${environmentId}:${projectId}:${link?.host}:${link?.repository}:${link?.number}`;
-  const enabled =
+  const visible =
     atom !== null && !checksSettledEmpty && (result === null || result.state === "open");
+  const pollEnabled =
+    visible &&
+    shouldPollPullRequestChecks({
+      checks,
+      loaded: result !== null,
+      isDraft,
+    });
   usePullRequestChecksRefresh({
     refresh: () => {
       if (!query.isPending()) query.refresh();
     },
-    enabled,
+    enabled: pollEnabled,
     key,
     checks,
   });
-  if (!enabled || link === null) return null;
+  if (!visible || link === null) return null;
   const observedAt = result?.observedAt ?? 0;
-  const estimate = estimateThreadCiProgress(checks, observedAt);
+  const estimate = estimateThreadCiProgress(checks, observedAt, {
+    isDraft,
+    loaded: result !== null,
+  });
   const state = {
     waiting: gt("Waiting for checks"),
+    none: gt("No checks reported"),
+    draft: gt("Draft: CI runs when ready"),
+    skipped: gt("Checks skipped"),
     queued: gt("CI queued"),
     failed: gt("CI failed"),
     passed: gt("CI passed"),

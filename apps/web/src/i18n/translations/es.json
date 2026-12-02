@@ -4396,6 +4396,9 @@
     }
   ],
   "779182f1a6be4e1a": "Esperando comprobaciones",
+  "1b381201aba745c2": "No se informó de ninguna comprobación",
+  "1ac3da6a98485635": "Borrador: la CI se ejecutará cuando esté listo",
+  "bc1f4ce2fa0c86cf": "Comprobaciones omitidas",
   "daaf51c167d72eba": "CI en cola",
   "2f1ccf9c753c9815": "CI fallida",
   "684038505b5a7c27": "CI superada",
@@ -6921,7 +6924,6 @@
   "ef8d60e92c2f08a2": "Cargando el desglose",
   "64d0189be492147c": "No se pueden abrir los detalles de la comprobación",
   "600347ca50400a54": "Cargando comprobaciones…",
-  "1b381201aba745c2": "No se informó de ninguna comprobación",
   "a6d75a4380173c60": "Abrir comprobaciones: {summary}",
   "be3d1766bad18693": "Comprobaciones: {summary}",
   "cb116c139cdace98": "No se informó de ninguna comprobación",

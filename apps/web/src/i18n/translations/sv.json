@@ -4397,6 +4397,9 @@
     }
   ],
   "779182f1a6be4e1a": "Väntar på kontroller",
+  "1b381201aba745c2": "Inga kontroller rapporterade",
+  "1ac3da6a98485635": "Utkast: CI körs när det är klart",
+  "bc1f4ce2fa0c86cf": "Kontroller överhoppade",
   "daaf51c167d72eba": "CI i kö",
   "2f1ccf9c753c9815": "CI misslyckades",
   "684038505b5a7c27": "CI godkänd",
@@ -6927,7 +6930,6 @@
   "ef8d60e92c2f08a2": "Läser in fördelning",
   "64d0189be492147c": "Det gick inte att öppna kontrolldetaljer",
   "600347ca50400a54": "Läser in kontroller…",
-  "1b381201aba745c2": "Inga kontroller rapporterade",
   "a6d75a4380173c60": "Öppna kontroller: {summary}",
   "be3d1766bad18693": "Kontroller: {summary}",
   "cb116c139cdace98": "Inga kontroller rapporterade",

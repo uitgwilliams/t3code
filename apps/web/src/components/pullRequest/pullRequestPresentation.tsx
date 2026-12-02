@@ -12,6 +12,11 @@ import type {
 } from "@t3tools/contracts";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import {
+  classifyPullRequestChecks,
+  pullRequestChecksRollupState,
+  type ClassifyPullRequestChecksOptions,
+} from "@t3tools/client-runtime/pull-request-checks";
+import {
   CircleCheckIcon,
   CircleDashedIcon,
   CircleDotIcon,
@@ -318,11 +323,7 @@ export function pullRequestChecksStatePresentation(
 export function pullRequestChecksState(
   checks: ReadonlyArray<PullRequestCheck>,
 ): PullRequestChecksState | null {
-  if (checks.length === 0) return null;
-  const statuses = new Set(checks.map((check) => check.status));
-  if (statuses.has("failure") || statuses.has("cancelled")) return "failing";
-  if (statuses.has("pending") || statuses.has("action-required")) return "pending";
-  return statuses.has("success") ? "passing" : null;
+  return pullRequestChecksRollupState(checks);
 }
 
 const REVIEW_OUTCOME_PRESENTATION = {
@@ -650,8 +651,12 @@ function queuedChecksLabel(checks: ReadonlyArray<PullRequestCheck>, resolve: Mes
 export function summarizePullRequestChecks(
   checks: ReadonlyArray<PullRequestCheck>,
   resolve: MessageResolver = m,
+  options?: ClassifyPullRequestChecksOptions,
 ): string {
-  if (checks.length === 0) return resolve(msg("No checks reported"));
+  const state = classifyPullRequestChecks(checks, options);
+  if (state === "draft") return resolve(msg("Draft: CI runs when ready"));
+  if (state === "none") return resolve(msg("No checks reported"));
+  if (state === "skipped") return resolve(msg("Checks skipped"));
   const actionRequired = checks.filter((check) => check.status === "action-required");
   const workflowApprovalRequired = actionRequired.filter(isWorkflowApprovalCheck).length;
   const otherActionRequired = actionRequired.length - workflowApprovalRequired;

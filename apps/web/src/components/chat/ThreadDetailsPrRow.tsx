@@ -1,4 +1,7 @@
-import { resolvePullRequestDetailChecks } from "@t3tools/client-runtime/pull-request-checks";
+import {
+  resolvePullRequestDetailChecks,
+  shouldPollPullRequestChecks,
+} from "@t3tools/client-runtime/pull-request-checks";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../pullRequest/changeRequestTerm";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -160,7 +163,15 @@ export function ThreadDetailsPrRow({
     refresh: () => {
       if (!checksQuery.isPending() && !detailQuery.isPending()) checksQuery.refresh();
     },
-    enabled: open && supportsChecks && !checksSettledEmpty,
+    enabled:
+      open &&
+      supportsChecks &&
+      !checksSettledEmpty &&
+      shouldPollPullRequestChecks({
+        checks: detail?.checks ?? [],
+        loaded: detail !== null,
+        isDraft: detail?.isDraft ?? pr?.isDraft,
+      }),
     key: `workspace-pr-checks:${refreshKey}`,
     checks: detail?.checks ?? [],
   });
@@ -195,7 +206,10 @@ export function ThreadDetailsPrRow({
     setConfirmingMerge(false);
   }
   const conflicting = isPullRequestConflicting(detail);
-  const checksState = detail === null ? "none" : classifyPullRequestChecks(detail.checks);
+  const checksState =
+    detail === null
+      ? "none"
+      : classifyPullRequestChecks(detail.checks, { isDraft: detail.isDraft });
   const checksRollup = detail === null ? null : pullRequestChecksState(detail.checks);
   const selectedMergeMethod = resolvePullRequestMergeMethod(
     allowedPullRequestMergeMethods(detail),
@@ -342,7 +356,7 @@ export function ThreadDetailsPrRow({
                 {detail.baseBranch} ← {detail.headBranch}
               </div>
             </div>
-            {detail.state === "open" && checksState !== "none" ? (
+            {detail.state === "open" ? (
               <div className="flex min-w-0 items-center gap-2">
                 <PullRequestCheckStatusIcon
                   status={
@@ -350,11 +364,15 @@ export function ThreadDetailsPrRow({
                       ? "failure"
                       : checksState === "pending"
                         ? "pending"
-                        : "success"
+                        : checksState === "passing"
+                          ? "success"
+                          : checksState === "skipped"
+                            ? "skipped"
+                            : "neutral"
                   }
                 />
                 <div className="min-w-0 truncate text-foreground/75">
-                  {describePullRequestChecks(detail.checks, m)}
+                  {describePullRequestChecks(detail.checks, m, { isDraft: detail.isDraft })}
                 </div>
               </div>
             ) : null}

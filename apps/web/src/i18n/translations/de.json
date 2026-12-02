@@ -4400,6 +4400,9 @@
     }
   ],
   "779182f1a6be4e1a": "Auf Prüfungen warten",
+  "1b381201aba745c2": "Keine Checks gemeldet",
+  "1ac3da6a98485635": "Entwurf: CI läuft, sobald bereit",
+  "bc1f4ce2fa0c86cf": "Checks übersprungen",
   "daaf51c167d72eba": "CI in Warteschlange",
   "2f1ccf9c753c9815": "CI fehlgeschlagen",
   "684038505b5a7c27": "CI bestanden",
@@ -6921,7 +6924,6 @@
   "ef8d60e92c2f08a2": "Aufschlüsselung wird geladen",
   "64d0189be492147c": "Check-Details können nicht geöffnet werden",
   "600347ca50400a54": "Checks werden geladen…",
-  "1b381201aba745c2": "Keine Checks gemeldet",
   "a6d75a4380173c60": "Checks öffnen: {summary}",
   "be3d1766bad18693": "Checks: {summary}",
   "cb116c139cdace98": "Keine Checks gemeldet",

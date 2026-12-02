@@ -47,14 +47,18 @@ export function PullRequestOverviewLoading({
                 ? gt("Checks failing")
                 : summary.checksState === "pending"
                   ? gt("Checks running")
-                  : gt("Checks", { $context: "CI checks row" })
+                  : summary.isDraft
+                    ? gt("Draft: CI runs when ready")
+                    : gt("Checks", { $context: "CI checks row" })
           }
           icon={
             summary.checksState === "passing"
               ? "checkmark.circle"
               : summary.checksState === "failing"
                 ? "exclamationmark.circle"
-                : "clock"
+                : summary.isDraft && !summary.checksState
+                  ? "minus"
+                  : "clock"
           }
           tint={
             summary.checksState === "passing"

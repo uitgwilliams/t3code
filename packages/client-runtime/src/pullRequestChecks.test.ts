@@ -2,8 +2,12 @@ import type { PullRequestCheck, PullRequestDetail } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  classifyPullRequestChecks,
   pullRequestCheckDisplayName,
+  pullRequestChecksRefreshIntervalMs,
+  pullRequestChecksRollupState,
   resolvePullRequestDetailChecks,
+  shouldPollPullRequestChecks,
 } from "./pullRequestChecks.ts";
 
 describe("pullRequestCheckDisplayName", () => {
@@ -113,5 +117,53 @@ describe("resolvePullRequestDetailChecks", () => {
     expect(
       resolvePullRequestDetailChecks(merged, { state: "open", observedAt: 2_000, checks }, true),
     ).toEqual({ ...merged, checks });
+  });
+});
+
+describe("pullRequestChecksRefreshIntervalMs", () => {
+  const check = (status: PullRequestCheck["status"]): PullRequestCheck => ({
+    name: status,
+    status,
+    url: null,
+    description: null,
+  });
+
+  it("uses the tighter poll only while checks are pending or awaiting action", () => {
+    expect(pullRequestChecksRefreshIntervalMs([check("pending")])).toBe(45_000);
+    expect(pullRequestChecksRefreshIntervalMs([check("action-required")])).toBe(45_000);
+    expect(pullRequestChecksRefreshIntervalMs([])).toBe(60_000);
+    expect(pullRequestChecksRefreshIntervalMs([check("skipped")])).toBe(60_000);
+    expect(pullRequestChecksRefreshIntervalMs([check("success")])).toBe(60_000);
+  });
+
+  it("classifies skipped, draft, empty, and active check sets consistently", () => {
+    expect(classifyPullRequestChecks([])).toBe("none");
+    expect(classifyPullRequestChecks([check("skipped"), check("skipped")])).toBe("skipped");
+    expect(classifyPullRequestChecks([check("neutral")])).toBe("skipped");
+    expect(classifyPullRequestChecks([check("success"), check("skipped")])).toBe("passing");
+    expect(classifyPullRequestChecks([], { isDraft: true })).toBe("draft");
+    expect(classifyPullRequestChecks([check("skipped"), check("neutral")], { isDraft: true })).toBe(
+      "draft",
+    );
+    expect(classifyPullRequestChecks([check("failure")], { isDraft: true })).toBe("failing");
+    expect(classifyPullRequestChecks([check("pending")], { isDraft: true })).toBe("pending");
+    expect(classifyPullRequestChecks([check("success")], { isDraft: true })).toBe("passing");
+    expect(pullRequestChecksRollupState([check("skipped"), check("neutral")])).toBeNull();
+    expect(pullRequestChecksRollupState([])).toBeNull();
+    expect(pullRequestChecksRollupState([check("success"), check("skipped")])).toBe("passing");
+  });
+
+  it("stops polling drafts without active checks and snapshots with no runs", () => {
+    expect(shouldPollPullRequestChecks({ checks: [], loaded: false })).toBe(true);
+    expect(shouldPollPullRequestChecks({ checks: [], loaded: true })).toBe(false);
+    expect(shouldPollPullRequestChecks({ checks: [], loaded: false, isDraft: true })).toBe(false);
+    expect(
+      shouldPollPullRequestChecks({ checks: [check("skipped")], loaded: true, isDraft: true }),
+    ).toBe(false);
+    expect(
+      shouldPollPullRequestChecks({ checks: [check("pending")], loaded: true, isDraft: true }),
+    ).toBe(true);
+    expect(shouldPollPullRequestChecks({ checks: [check("skipped")], loaded: true })).toBe(true);
+    expect(shouldPollPullRequestChecks({ checks: [check("success")], loaded: true })).toBe(true);
   });
 });

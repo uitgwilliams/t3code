@@ -4397,6 +4397,9 @@
     }
   ],
   "779182f1a6be4e1a": "Aguardando verificações",
+  "1b381201aba745c2": "Nenhuma verificação informada",
+  "1ac3da6a98485635": "Rascunho: a CI é executada quando estiver pronto",
+  "bc1f4ce2fa0c86cf": "Verificações puladas",
   "daaf51c167d72eba": "CI na fila",
   "2f1ccf9c753c9815": "CI falhou",
   "684038505b5a7c27": "CI aprovada",
@@ -6921,7 +6924,6 @@
   "ef8d60e92c2f08a2": "Carregando o detalhamento",
   "64d0189be492147c": "Não foi possível abrir os detalhes da verificação",
   "600347ca50400a54": "Carregando as verificações…",
-  "1b381201aba745c2": "Nenhuma verificação informada",
   "a6d75a4380173c60": "Abrir verificações: {summary}",
   "be3d1766bad18693": "Verificações: {summary}",
   "cb116c139cdace98": "Nenhuma verificação informada",

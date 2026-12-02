@@ -5,6 +5,7 @@ import {
   type PullRequestAnchor,
 } from "@t3tools/shared/pullRequestAnchor";
 import { projectChangeRequestUrl } from "@t3tools/client-runtime/change-request-links";
+import { classifyPullRequestChecks } from "@t3tools/client-runtime/pull-request-checks";
 import { normalizeThreadPullRequestKey } from "@t3tools/client-runtime/thread-pull-requests";
 import { useAtomValue } from "@effect/atom-react";
 import { usePullRequestStack } from "~/state/usePullRequestStack";
@@ -31,7 +32,6 @@ import {
 import {
   ArrowDownUpIcon,
   ArrowLeftIcon,
-  CircleDotIcon,
   FileDiffIcon,
   GitCommitHorizontalIcon,
   MessageSquareIcon,
@@ -168,6 +168,7 @@ import { resolvePickableEnvironments } from "./pullRequestProjectAssignment.logi
 import { PullRequestChecksPopover } from "./PullRequestChecksPopover";
 import {
   PullRequestActorLabel,
+  PullRequestCheckStatusIcon,
   PullRequestMetaLine,
   PullRequestReviewOutcomeIcon,
   pullRequestChecksState,
@@ -1518,10 +1519,12 @@ export function PullRequestDetailPanel({
     workflowApprovalsRequired > 0 && !checksStale && can("approve-workflows");
   const checksSummary = checksStale
     ? checksState === null
-      ? gt("No checks reported")
+      ? detail?.isDraft
+        ? gt("Draft: CI runs when ready")
+        : gt("No checks reported")
       : pullRequestChecksStatePresentation(checksState, resolve).label
     : detail
-      ? summarizePullRequestChecks(detail.checks, resolve)
+      ? summarizePullRequestChecks(detail.checks, resolve, { isDraft: detail.isDraft })
       : null;
   const approvalCount =
     detail && !detail.commentsTruncated
@@ -2008,8 +2011,12 @@ export function PullRequestDetailPanel({
                         checksState={checksState}
                         threadRef={threadRef}
                       />
+                    ) : !checksStale &&
+                      classifyPullRequestChecks(detail.checks, { isDraft: detail.isDraft }) ===
+                        "skipped" ? (
+                      <PullRequestCheckStatusIcon status="skipped" />
                     ) : (
-                      <CircleDotIcon aria-hidden className="size-3.5" />
+                      <PullRequestCheckStatusIcon status="neutral" />
                     )
                   }
                   label={checksSummary}
