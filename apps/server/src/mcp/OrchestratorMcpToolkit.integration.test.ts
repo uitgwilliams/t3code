@@ -734,10 +734,12 @@ describe("orchestrator MCP toolkit", () => {
         expect(
           messageReads.filter((query) => query.includes("$.notification.source.kind")),
         ).toHaveLength(1);
-        // The orchestrator's restart-continuation guard still reads its own records.
-        expect(
-          messageReads.filter((query) => !query.includes("$.notification.source.kind")),
-        ).toHaveLength(1);
+        // The pending-work guard reads once before selection and again to validate the chosen run.
+        const pendingWorkReads = messageReads.filter(
+          (query) => !query.includes("$.notification.source.kind"),
+        );
+        expect(pendingWorkReads).toHaveLength(2);
+        expect(pendingWorkReads[1]).toBe(pendingWorkReads[0]);
         const parentlessRead = yield* invoke(
           "t3_thread_read",
           {

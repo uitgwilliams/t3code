@@ -98,6 +98,10 @@ import {
   turnItemsSinceContextBoundary,
 } from "./contextBoundary.ts";
 import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
+import {
+  makeDelegatedTaskWatchStopped,
+  stoppedPullRequestWatchItemId,
+} from "./delegatedTaskWatch.ts";
 import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
 import { outputRequestProblem } from "./runOutput.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
@@ -109,7 +113,6 @@ import {
   hasPendingBackgroundSubagent,
   pendingBackgroundTurnItems,
   pullRequestWatchHoldsCompletion,
-  pullRequestWatchStoppedForTask,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -979,9 +982,6 @@ const withoutChecksAnswer = ({
   checksPending: _answer,
   ...watch
 }: ThreadPullRequestWatch): ThreadPullRequestWatch => watch;
-
-const stoppedPullRequestWatchItemId = (taskId: NodeId) =>
-  TurnItemId.make(`turn-item:delegated-pr-watch-stopped:${taskId}`);
 
 function legacyPullRequestLink(
   thread: OrchestrationV2AppThread,
@@ -16026,18 +16026,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
-  const delegatedTaskWatchStopped = Effect.fn("Orchestrator.delegatedTaskWatchStopped")(function* (
-    thread: OrchestrationV2AppThread,
-    taskId: NodeId,
-  ) {
-    return (
-      pullRequestWatchStoppedForTask(thread.pullRequests, taskId) ||
-      (yield* projectionStore.getTurnItem({
-        threadId: thread.id,
-        itemId: stoppedPullRequestWatchItemId(taskId),
-      })) !== null
-    );
-  });
+  const delegatedTaskWatchStopped = makeDelegatedTaskWatchStopped(projectionStore.getTurnItem);
 
   /**
    * Callers must hold the parent thread's dispatch lock: wake-policy updates the same

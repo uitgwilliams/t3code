@@ -68,10 +68,7 @@ import {
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
-import {
-  backgroundWorkHoldsCompletion,
-  pullRequestWatchStoppedForTask,
-} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -117,6 +114,7 @@ import {
   delegatedTaskRuns,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
+import { makeDelegatedTaskWatchStopped } from "../orchestration-v2/delegatedTaskWatch.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
@@ -1420,6 +1418,12 @@ function timelineItemsWithinBudget(
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const delegatedTaskWatchStopped = makeDelegatedTaskWatchStopped((input) =>
+    threadManagement.getTurnItem(input).pipe(
+      Effect.map(({ item }) => item),
+      Effect.mapError(threadManagementFailure),
+    ),
+  );
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
@@ -2052,9 +2056,9 @@ const make = Effect.gen(function* () {
           )
         : workState === "result_available"
           ? // A cancelled or watch-stopped task's finished turn settles it as interrupted.
+            runStatus === "completed" &&
             (task.cancelledRunId !== undefined ||
-              pullRequestWatchStoppedForTask(childControls.thread.pullRequests, task.id)) &&
-            runStatus === "completed"
+              (yield* delegatedTaskWatchStopped(childControls.thread, task.id)))
             ? "interrupted"
             : runStatus
           : runStatus === "queued" || runStatus === "starting"

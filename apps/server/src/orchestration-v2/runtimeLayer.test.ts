@@ -66,6 +66,7 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -406,45 +407,42 @@ const delegatedWatchFixture = Effect.fnUntraced(function* (fixtureId: string) {
       });
       const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
       const childThreadId = task.childThreadId!;
-      const cancel = (owner: NodeId) =>
-        Effect.gen(function* () {
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          return yield* service.cancelTask(
-            {
-              environmentId: EnvironmentId.make("delegated-watch"),
-              requestNamespace: `delegated-watch-${fixtureId}`,
-              thread: {
-                threadId: parentThreadId,
-                providerSessionId: "delegated-watch-parent",
-                providerInstanceId: modelSelection.instanceId,
-              },
-              client: undefined,
-              capabilities: new Set(["orchestration"]),
-              issuedAt: 1,
-            },
-            { taskId: owner, clientRequestId: "cancel" },
-          );
-        }).pipe(
-          Effect.provide(
-            OrchestratorMcpService.layer.pipe(
-              Layer.provide(
-                Layer.mergeAll(
-                  NodeCrypto.layer,
-                  ServerSettings.layerTest(),
-                  layerProjectServiceTest,
-                  Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-                  Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
-                  Layer.mock(GitVcsDriver.GitVcsDriver)({}),
-                  Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-                  Layer.mock(SecretRequests.SecretRequests)({}),
-                  Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-                ),
-              ),
-            ),
+      const scope: McpInvocationScope = {
+        environmentId: EnvironmentId.make("delegated-watch"),
+        requestNamespace: `delegated-watch-${fixtureId}`,
+        thread: {
+          threadId: parentThreadId,
+          providerSessionId: "delegated-watch-parent",
+          providerInstanceId: modelSelection.instanceId,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const mcpLayer = OrchestratorMcpService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeCrypto.layer,
+            ServerSettings.layerTest(),
+            layerProjectServiceTest,
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
           ),
-        );
-      return { parentThreadId, childThreadId, taskId: task.id, cancel };
+        ),
+      );
+      const cancel = (owner: NodeId) =>
+        Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (service) =>
+          service.cancelTask(scope, { taskId: owner, clientRequestId: "cancel" }),
+        ).pipe(Effect.provide(mcpLayer));
+      const taskStatus = Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (service) =>
+        service.taskStatus(scope, task.id),
+      ).pipe(Effect.provide(mcpLayer));
+      return { parentThreadId, childThreadId, taskId: task.id, cancel, taskStatus };
     });
 
   const completeChildRun = (
@@ -8683,7 +8681,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect.each(["shell", "stack"] as const)(
+  it.effect.each(["shell", "stack", "task status"] as const)(
     "unlinking a stopped standalone PR watch leaves the task interrupted and updates the %s",
     (read) =>
       Effect.gen(function* () {
@@ -8693,7 +8691,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const { spawnChild, completeChildRun } = yield* delegatedWatchFixture(
           `stop-unlink-${read}`,
         );
-        const { parentThreadId, childThreadId, taskId } = yield* spawnChild("idle");
+        const { parentThreadId, childThreadId, taskId, taskStatus } = yield* spawnChild("idle");
         const target = { host: "github.com", repository: "pingdotgg/t3code", number: 84 };
         yield* orchestrator.dispatch({
           type: "thread.pull-request.watch",
@@ -8728,7 +8726,16 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           "running",
         );
 
-        // Keep the parent reaction behind both child commands.
+        if (read === "task status") {
+          // A disposed delivery lets task_status finish under the lock without writing an acknowledgement.
+          yield* orchestrator.dispatch({
+            type: "delegated_task.completion-delivery.dispose",
+            commandId: CommandId.make("delegated-pr-dispose-before-status"),
+            parentThreadId,
+            taskId,
+          });
+        }
+        // Keep the parent finalizer behind the stop, unlink, and status read.
         yield* threadDispatch.withLock(
           parentThreadId,
           Effect.gen(function* () {
@@ -8744,6 +8751,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               threadId: childThreadId,
               ...target,
             });
+            if (read === "task status") {
+              assert.isNull(
+                (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.result,
+              );
+              const status = yield* taskStatus;
+              assert.equal(status.workState, "result_available");
+              assert.equal(status.status, "interrupted");
+            }
           }),
         );
         yield* sink.stream({ threadId: parentThreadId, eventType: "subagent.updated" }).pipe(
@@ -8759,6 +8774,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
           "interrupted",
         );
+        if (read === "task status") return;
         if (read === "shell") {
           const child = yield* orchestrator.getThreadShell(childThreadId);
           assert.isFalse(

@@ -576,6 +576,8 @@ export function layerWithRegistry<Error>(
         recoverDelegatedTask: orchestrator.recoverDelegatedTask,
         cancelDelegatedTask: orchestrator.cancelDelegatedTask,
         delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
+        getTurnItem: (input) =>
+          orchestrator.getTurnItem(input).pipe(Effect.map((item) => ({ item }))),
         streamStoredEventsFrom: orchestrator.streamStoredEventsFrom,
       });
     }),
