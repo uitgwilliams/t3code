@@ -10,6 +10,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type RunId,
   ScheduledTaskId,
   ThreadId,
   type OrchestrationV2Command,
@@ -27,6 +28,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as TerminalManager from "../terminal/Manager.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -184,6 +186,57 @@ const setup = Effect.fn("ProjectLeadRedirectTest.setup")(function* (
   return { message, send, records, setLead, orchestrator };
 });
 
+const setupAttachmentCleanup = Effect.fn("ProjectLeadRedirectTest.setupAttachmentCleanup")(
+  function* () {
+    const fixture = yield* setup();
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const attachment = {
+      id: ChatAttachmentId.make("worker-11111111-1111-4111-8111-111111111111-txt"),
+      name: "notes.txt",
+      mimeType: "text/plain",
+      sizeBytes: 10,
+      type: "file",
+    } as const;
+    const path = resolveAttachmentPath({ attachmentsDir, attachment });
+    if (path === null) return yield* Effect.die("Missing test attachment path");
+    yield* fileSystem.writeFileString(path, "lead notes");
+
+    const deleteThread = (threadId: ThreadId) =>
+      fixture.orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make(`delete:${threadId}`),
+        threadId,
+      });
+    const sendRedirect = Effect.gen(function* () {
+      yield* fixture.send(fixture.message("with-file", { attachments: [attachment] }));
+      const queued = (yield* fixture.records(leadId)).runs.find((run) => run.status === "queued");
+      assert.isDefined(queued);
+      return queued;
+    });
+    const dropForwardedAttachment = (runId: RunId) =>
+      fixture.orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("drop-forwarded-attachment"),
+        threadId: leadId,
+        runId,
+        text: "Proceed without the attachment.",
+        attachments: [],
+      });
+    return {
+      ...fixture,
+      attachment,
+      deleteThread,
+      sendRedirect,
+      dropForwardedAttachment,
+      drain: worker.drain(),
+      readFile: fileSystem.readFileString(path),
+      fileExists: fileSystem.exists(path),
+    };
+  },
+);
+
 describe("project lead message routing", () => {
   it.effect("queues a human message on the busy lead and records it on its worker once", () =>
     Effect.gen(function* () {
@@ -261,50 +314,104 @@ describe("project lead message routing", () => {
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect.each(["delete worker", "edit lead queue"] as const)(
+  it.effect.each(["delete worker", "delete lead", "edit lead queue"] as const)(
     "keeps a redirected upload until its last reference is removed when we %s first",
     (first) =>
       Effect.gen(function* () {
-        const { orchestrator, message, send, records } = yield* setup();
-        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const { attachmentsDir } = yield* ServerConfig.ServerConfig;
-        const fileSystem = yield* FileSystem.FileSystem;
-        const attachment = {
-          id: ChatAttachmentId.make("worker-11111111-1111-4111-8111-111111111111-txt"),
-          name: "notes.txt",
-          mimeType: "text/plain",
-          sizeBytes: 10,
-          type: "file",
-        } as const;
-        const path = resolveAttachmentPath({ attachmentsDir, attachment });
-        if (path === null) return yield* Effect.die("Missing test attachment path");
-        yield* fileSystem.writeFileString(path, "lead notes");
-        yield* send(
-          message("lead-is-busy", { threadId: leadId, dispatchMode: { type: "defer_start" } }),
+        const fixture = yield* setupAttachmentCleanup();
+        yield* fixture.send(
+          fixture.message("lead-is-busy", {
+            threadId: leadId,
+            dispatchMode: { type: "defer_start" },
+          }),
         );
-        yield* send(message("with-file", { attachments: [attachment] }));
-        const queued = (yield* records(leadId)).runs.find((run) => run.status === "queued");
-        if (queued === undefined) return yield* Effect.die("Missing queued lead run");
-        const deleteThread = (threadId: ThreadId) =>
-          orchestrator.dispatch({
-            type: "thread.delete",
-            commandId: CommandId.make(`delete:${threadId}`),
-            threadId,
-          });
-        const edit = orchestrator.dispatch({
-          type: "queued-run.edit",
-          commandId: CommandId.make("drop-forwarded-attachment"),
+        const queued = yield* fixture.sendRedirect;
+        yield* first === "edit lead queue"
+          ? fixture.dropForwardedAttachment(queued.id)
+          : fixture.deleteThread(first === "delete worker" ? workerId : leadId);
+        yield* fixture.drain;
+        assert.equal(yield* fixture.readFile, "lead notes");
+        yield* fixture.deleteThread(first === "delete worker" ? leadId : workerId);
+        yield* fixture.drain;
+        assert.isFalse(yield* fixture.fileExists);
+      }).pipe(Effect.provide(layerCleanup)),
+  );
+
+  it.effect("keeps a redirected upload referenced by another lead message after a queue edit", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setupAttachmentCleanup();
+      yield* fixture.send(
+        fixture.message("lead-is-busy", {
           threadId: leadId,
-          runId: queued.id,
-          text: "Proceed without the attachment.",
-          attachments: [],
+          dispatchMode: { type: "defer_start" },
+          attachments: [fixture.attachment],
+        }),
+      );
+      const queued = yield* fixture.sendRedirect;
+      yield* fixture.dropForwardedAttachment(queued.id);
+      yield* fixture.drain;
+      yield* fixture.deleteThread(workerId);
+      yield* fixture.drain;
+      assert.equal(yield* fixture.readFile, "lead notes");
+      yield* fixture.deleteThread(leadId);
+      yield* fixture.drain;
+      assert.isFalse(yield* fixture.fileExists);
+    }).pipe(Effect.provide(layerCleanup)),
+  );
+
+  it.effect(
+    "keeps a redirected upload shown in a live fork after the lead and worker are deleted",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setupAttachmentCleanup();
+        const eventSink = yield* EventSink.EventSinkV2;
+        yield* fixture.send(
+          fixture.message("earlier-lead-message", {
+            threadId: leadId,
+            dispatchMode: { type: "defer_start" },
+            attachments: [fixture.attachment],
+          }),
+        );
+        const [source] = (yield* fixture.records(leadId)).runs;
+        assert.isDefined(source);
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("complete-fork-source"),
+              type: "run.updated",
+              threadId: leadId,
+              runId: source.id,
+              occurredAt: source.requestedAt,
+              payload: { ...source, status: "completed", completedAt: source.requestedAt },
+            },
+          ],
         });
-        yield* first === "delete worker" ? deleteThread(workerId) : edit;
-        yield* worker.drain();
-        assert.equal(yield* fileSystem.readFileString(path), "lead notes");
-        yield* first === "delete worker" ? deleteThread(leadId) : deleteThread(workerId);
-        yield* worker.drain();
-        assert.isFalse(yield* fileSystem.exists(path));
+        const forkId = ThreadId.make("lead-fork");
+        yield* fixture.orchestrator.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("create-lead-fork"),
+          sourceThreadId: leadId,
+          targetThreadId: forkId,
+          sourcePoint: { type: "run", runId: source.id },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* fixture.send(
+          fixture.message("lead-is-busy", {
+            threadId: leadId,
+            dispatchMode: { type: "defer_start" },
+          }),
+        );
+        yield* fixture.sendRedirect;
+        yield* fixture.deleteThread(leadId);
+        yield* fixture.drain;
+        assert.equal(yield* fixture.readFile, "lead notes");
+        yield* fixture.deleteThread(workerId);
+        yield* fixture.drain;
+        assert.equal(yield* fixture.readFile, "lead notes");
+        yield* fixture.deleteThread(forkId);
+        yield* fixture.drain;
+        assert.isFalse(yield* fixture.fileExists);
       }).pipe(Effect.provide(layerCleanup)),
   );
 

@@ -694,20 +694,15 @@ export const layerExecutor: Layer.Layer<
           case "attachment.cleanup": {
             const request = effect.request;
             return Effect.gen(function* () {
-              // Another message or answer may share the file, or a stale queued edit may restore it.
               const referenced = new Set(
-                request.skipReferenced
-                  ? yield* projectionStore.getThreadAttachmentIds(effect.threadId, {
-                      includeShownByLiveFork: true,
-                    })
-                  : [],
-              );
-              const candidates = request.attachmentIds.filter((id) => !referenced.has(id));
-              const redirected = new Set(
-                yield* projectionStore.getRedirectAttachmentReferences(effect.threadId, candidates),
+                yield* projectionStore.getReferencedAttachmentIds(
+                  effect.threadId,
+                  request.attachmentIds,
+                  { includeLocalNonMessageReferences: request.skipReferenced === true },
+                ),
               );
               yield* resourceCleanup.cleanupAttachments(
-                candidates.filter((id) => !redirected.has(id)),
+                request.attachmentIds.filter((id) => !referenced.has(id)),
               );
             }).pipe(
               Effect.mapError(

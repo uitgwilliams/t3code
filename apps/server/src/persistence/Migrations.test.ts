@@ -159,6 +159,7 @@ describe("runMigrations", () => {
           [122, "WorkflowOpenedRunReceipts"],
           [2, "AuthClientProvenance"],
           [3, "ProjectScheduleHolderThread"],
+          [4, "MessageAttachmentReferences"],
         ]);
         assert.deepStrictEqual((yield* history).slice(120), [
           [121, "AgentFeedbackErrorCode"],
@@ -206,6 +207,7 @@ describe("runMigrations", () => {
         [122, "WorkflowOpenedRunReceipts"],
         [2, "AuthClientProvenance"],
         [3, "ProjectScheduleHolderThread"],
+        [4, "MessageAttachmentReferences"],
       ]);
       assert.isFalse(yield* rebasedG3.hasPendingMigrations());
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
@@ -235,12 +237,25 @@ describe("runMigrations", () => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* seedPreLedgerG3Database;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_messages (
+          message_id, thread_id, role, streaming, created_at, updated_at, payload_json
+        ) VALUES (
+          'earlier-message', 'lead', 'user', 0, '2026-01-01', '2026-01-01',
+          '{"attachments":[{"id":"shared-file"},{"id":"shared-file"}]}'
+        )
+      `;
       const before = yield* history;
       assert.deepStrictEqual(yield* runMigrations(), [
         [2, "AuthClientProvenance"],
         [3, "ProjectScheduleHolderThread"],
+        [4, "MessageAttachmentReferences"],
       ]);
 
+      assert.deepStrictEqual(
+        yield* sql`SELECT attachment_id, message_id FROM orchestration_v2_projection_message_attachments`,
+        [{ attachment_id: "shared-file", message_id: "earlier-message" }],
+      );
       assert.deepStrictEqual(yield* history, before);
       assert.deepStrictEqual(yield* runPreLedgerG3Build, []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations WHERE migration_id = 1`, [
