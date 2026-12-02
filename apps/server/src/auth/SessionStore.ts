@@ -5,6 +5,7 @@ import {
   AuthEnvironmentScopes,
   type AuthClientMetadata,
   type AuthClientSession,
+  type AuthClientSessionProvenance,
   type AuthEnvironmentScope,
   AuthWebSocketTicketUse,
   RuntimeMode,
@@ -43,12 +44,6 @@ import {
   resolveSessionCookieName,
 } from "./utils.ts";
 
-const CLIENT_SESSION_ORIGINS = ["ownerUi", "pairedDevice", "agentToken"] as const;
-type ClientSessionOrigin = (typeof CLIENT_SESSION_ORIGINS)[number];
-
-export const clientSessionOrigin = (sessionId: AuthSessionId): ClientSessionOrigin | "unknown" =>
-  CLIENT_SESSION_ORIGINS.find((origin) => sessionId.startsWith(`${origin}:`)) ?? "unknown";
-
 export interface IssuedSession {
   readonly sessionId: AuthSessionId;
   readonly token: string;
@@ -67,6 +62,7 @@ export interface VerifiedSession {
   readonly expiresAt?: DateTime.DateTime;
   readonly subject: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly provenance?: AuthClientSessionProvenance;
   readonly proofKeyThumbprint?: string;
   readonly runtimeModeCeiling?: RuntimeMode;
   /** An MCP client that is another T3 Code environment's peer link. */
@@ -412,7 +408,7 @@ export class SessionStore extends Context.Service<
     readonly issue: (input?: {
       readonly ttl?: Duration.Duration;
       readonly subject?: string;
-      readonly origin?: ClientSessionOrigin;
+      readonly provenance?: AuthClientSessionProvenance;
       readonly method?: ServerAuthSessionMethod;
       readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly client?: AuthClientMetadata;
@@ -736,10 +732,7 @@ const make = Effect.gen(function* () {
       const uuid = yield* random
         .uuidV4()
         .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ cause })));
-      // The signed ID carries issuance provenance through ticket exchange and renewal.
-      const sessionId = AuthSessionId.make(
-        input?.origin === undefined ? uuid : `${input.origin}:${uuid}`,
-      );
+      const sessionId = AuthSessionId.make(uuid);
       const issuedAt = yield* DateTime.now;
       const expiresAt = DateTime.add(issuedAt, {
         milliseconds: Duration.toMillis(input?.ttl ?? DEFAULT_SESSION_TTL),
@@ -779,6 +772,7 @@ const make = Effect.gen(function* () {
         },
         issuedAt,
         expiresAt: sessionExpiresAt,
+        ...(input?.provenance ? { provenance: input.provenance } : {}),
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
       } satisfies AuthSessions.CreateAuthSessionInput;
       const replacedSessionIds = yield* (
@@ -937,6 +931,7 @@ const make = Effect.gen(function* () {
         expiresAt: rowHoldsDeadline ? row.value.expiresAt : expiresAt.value,
         subject: claims.sub,
         scopes: row.value.scopes,
+        ...(row.value.provenance ? { provenance: row.value.provenance } : {}),
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
         ...(claims.rtc ? { runtimeModeCeiling: claims.rtc } : {}),
         ...(claims.plk === 1 ? { peerLink: true as const } : {}),
@@ -1159,6 +1154,7 @@ const make = Effect.gen(function* () {
       expiresAt: row.value.expiresAt,
       subject: row.value.subject,
       scopes: row.value.scopes,
+      ...(row.value.provenance ? { provenance: row.value.provenance } : {}),
       ...(claims.aud ? { audience: claims.aud } : {}),
       ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
     } satisfies VerifiedWebSocketTicket;

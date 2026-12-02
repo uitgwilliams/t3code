@@ -2,6 +2,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { assert, it } from "@effect/vitest";
 import {
+  AuthSessionId,
   CommandId,
   MessageId,
   EventId,
@@ -774,7 +775,8 @@ it.effect(
           lastError: null,
         },
       });
-      for (const mode of ["legacy", "live", "message"] as const) {
+      for (const [ordinal, mode] of ["legacy", "live", "cli-paired", "message"].entries()) {
+        const recordsProvenance = mode === "live" || mode === "cli-paired";
         const requestId = RuntimeRequestId.make(`request:${mode}`);
         const commandId = CommandId.make(`respond:${mode}`);
         yield* projections.apply({
@@ -835,7 +837,7 @@ it.effect(
             providerTurnId: null,
             nativeItemRef: null,
             parentItemId: null,
-            ordinal: mode === "legacy" ? 1 : mode === "live" ? 2 : 3,
+            ordinal: ordinal + 1,
             status: "waiting",
             title: null,
             startedAt: now,
@@ -843,18 +845,17 @@ it.effect(
             updatedAt: now,
             type: "user_input_request",
             requestId,
-            questions:
-              mode === "live"
-                ? ["clicked", "typed", "mismatch", "invalid"].map((id) => ({
-                    id,
-                    header: "Color",
-                    question: "Which color?",
-                    options: [
-                      { label: "Blue", description: "Blue" },
-                      { label: "Red", description: "Red", value: "r" },
-                    ],
-                  }))
-                : [],
+            questions: recordsProvenance
+              ? ["clicked", "typed", "mismatch", "invalid"].map((id) => ({
+                  id,
+                  header: "Color",
+                  question: "Which color?",
+                  options: [
+                    { label: "Blue", description: "Blue" },
+                    { label: "Red", description: "Red", value: "r" },
+                  ],
+                }))
+              : [],
           },
         });
         const answers = { text: "Blue", list: ["Red"], codex: { answers: ["Green"] } };
@@ -896,12 +897,24 @@ it.effect(
             snoozedUntil: "2099-07-25T09:00:00.000Z",
           });
         }
-        const responder = {
-          authKind: "ownerUi",
-          sessionId: "owner-ui-session",
-          sessionMethod: "browser-session-cookie",
-          agentOriginated: false,
-        } as const;
+        const responder =
+          mode === "cli-paired"
+            ? ({
+                authKind: "cliPairing",
+                sessionId: "cli-paired-session",
+                sessionMethod: "bearer-access-token",
+                agentOriginated: null,
+              } as const)
+            : ({
+                authKind: "pairedDevice",
+                sessionId: "ui-paired-session",
+                sessionMethod: "browser-session-cookie",
+                agentOriginated: false,
+                pairedBy: {
+                  sessionId: AuthSessionId.make("owner-ui-session"),
+                  authKind: "ownerUi",
+                },
+              } as const);
         const responseCommand = decodeCommand(
           mode !== "message"
             ? {
@@ -932,7 +945,7 @@ it.effect(
         assert.notProperty(responseCommand, "answerProvenance");
         yield* orchestrator
           .dispatch(responseCommand)
-          .pipe(Effect.provideService(AnsweringClient, mode === "live" ? responder : undefined));
+          .pipe(Effect.provideService(AnsweringClient, recordsProvenance ? responder : undefined));
         assert.equal(
           (yield* projections.getRuntimeRequest(threadId, requestId))?.status,
           "resolved",
@@ -961,7 +974,7 @@ it.effect(
             ],
           );
         }
-        if (mode === "live") {
+        if (recordsProvenance) {
           const sources = {
             clicked: { source: "option", optionIds: ["Blue"] },
             typed: { source: "freeText" },
@@ -973,6 +986,8 @@ it.effect(
             SELECT
               json_extract(outbox.payload_json, '$.answerProvenance.responder.authKind') AS authKind,
               json_extract(outbox.payload_json, '$.answerProvenance.responder.sessionId') AS sessionId,
+              json_extract(outbox.payload_json, '$.answerProvenance.responder.agentOriginated') AS agentOriginated,
+              json_extract(outbox.payload_json, '$.answerProvenance.responder.pairedBy.authKind') AS issuerKind,
               json_extract(outbox.payload_json, '$.answerProvenance.sources.clicked.source') AS clicked,
               json_extract(outbox.payload_json, '$.answerProvenance.sources.clicked.optionIds[0]') AS optionId,
               json_extract(outbox.payload_json, '$.answerProvenance.sources.typed.source') AS typed,
@@ -988,6 +1003,8 @@ it.effect(
             {
               authKind: responder.authKind,
               sessionId: responder.sessionId,
+              agentOriginated: mode === "cli-paired" ? null : 0,
+              issuerKind: mode === "cli-paired" ? null : "ownerUi",
               clicked: "option",
               optionId: "Blue",
               typed: "freeText",

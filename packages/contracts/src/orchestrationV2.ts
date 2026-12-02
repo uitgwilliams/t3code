@@ -47,7 +47,12 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
-import { AuthMcpClientAccess, ServerAuthSessionMethod } from "./auth.ts";
+import {
+  AuthClientSessionOrigin,
+  AuthClientSessionProvenance,
+  AuthMcpClientAccess,
+  ServerAuthSessionMethod,
+} from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
@@ -1486,19 +1491,11 @@ export const UserInputAnswerSources = Schema.Record(
 export type UserInputAnswerSources = typeof UserInputAnswerSources.Type;
 
 const UserInputResponder = Schema.Struct({
-  authKind: Schema.Literals([
-    "ownerUi",
-    "pairedDevice",
-    "agentToken",
-    "mcpClient",
-    "agentThread",
-    "delegatedChild",
-    "unknown",
-  ]),
+  ...AuthClientSessionProvenance.fields,
+  authKind: Schema.Literals([...AuthClientSessionOrigin.literals, "agentThread", "delegatedChild"]),
   sessionId: Schema.String,
   sessionMethod: Schema.optional(ServerAuthSessionMethod),
   threadId: Schema.optional(ThreadId),
-  agentOriginated: Schema.NullOr(Schema.Boolean),
 });
 export type UserInputResponder = typeof UserInputResponder.Type;
 

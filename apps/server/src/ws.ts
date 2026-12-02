@@ -1472,7 +1472,6 @@ export const layerWsRpc = (
   Layer.effectContext(
     Effect.gen(function* () {
       const currentSessionId = currentSession.sessionId;
-      const authKind = SessionStore.clientSessionOrigin(currentSessionId);
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const intakeContext = yield* Effect.context<
@@ -2101,13 +2100,10 @@ export const layerWsRpc = (
                         Effect.provideService(AnsweringClient, {
                           sessionId: currentSessionId,
                           sessionMethod: currentSession.method,
-                          authKind,
-                          agentOriginated:
-                            authKind === "ownerUi"
-                              ? false
-                              : authKind === "agentToken"
-                                ? true
-                                : null,
+                          ...(currentSession.provenance ?? {
+                            authKind: "unknown",
+                            agentOriginated: null,
+                          }),
                         }),
                       )
                   ).pipe(Effect.provide(intakeContext)),

@@ -9,6 +9,7 @@ import {
   type AuthBrowserSessionResult,
   type AuthClientMetadata,
   type AuthClientSession,
+  type AuthClientSessionProvenance,
   type AuthConnectDevice,
   type AuthCreatePairingCredentialInput,
   type AuthEnvironmentScope,
@@ -95,6 +96,8 @@ const PEER_LINK_RENEWAL_STEP = Duration.days(1);
 const RENEWABLE_ACCESS_TOKEN_TTL = Duration.hours(1);
 const RENEWABLE_SESSION_WINDOW = Duration.days(30);
 const PAIRING_LINK_SUBJECT = "one-time-token";
+const desktopProvenance = { authKind: "ownerUi", agentOriginated: false } as const;
+export const cliPairingProvenance = { authKind: "cliPairing", agentOriginated: null } as const;
 
 export interface McpClientSession {
   readonly sessionId: AuthSessionId;
@@ -117,9 +120,34 @@ export interface AuthenticatedSession {
   readonly subject: string;
   readonly method: ServerAuthSessionMethod;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly provenance?: AuthClientSessionProvenance;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
 }
+
+type PairingIssuer = Pick<AuthenticatedSession, "sessionId" | "provenance">;
+
+export function pairedClientProvenance(issuer: PairingIssuer): AuthClientSessionProvenance {
+  return {
+    authKind: "pairedDevice",
+    // Preserve the issuer's trust classification even if later pairings outlive its session.
+    agentOriginated: issuer.provenance?.agentOriginated ?? null,
+    pairedBy: {
+      sessionId: issuer.sessionId,
+      authKind: issuer.provenance?.authKind ?? "unknown",
+    },
+  };
+}
+
+const toAuthenticatedSession = (session: SessionStore.VerifiedSession): AuthenticatedSession => ({
+  sessionId: session.sessionId,
+  subject: session.subject,
+  method: session.method,
+  scopes: session.scopes,
+  ...(session.provenance ? { provenance: session.provenance } : {}),
+  ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
+  ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
+});
 
 const serverAuthInternalErrorContext = {
   cause: Schema.Defect(),
@@ -547,6 +575,7 @@ export class EnvironmentAuth extends Context.Service<
       readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly subject?: string;
       readonly proofKeyThumbprint?: string;
+      readonly provenance?: AuthClientSessionProvenance;
       readonly purpose?: "startup";
       readonly mcpApproval?: AuthMcpClientAccess;
       readonly requiresConnectApproval?: boolean;
@@ -586,6 +615,7 @@ export class EnvironmentAuth extends Context.Service<
     ) => Effect.Effect<boolean, ServerAuthInternalError>;
     readonly issuePairingCredential: (
       input?: AuthCreatePairingCredentialInput,
+      issuer?: PairingIssuer,
     ) => Effect.Effect<
       AuthPairingCredentialResult,
       ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
@@ -848,14 +878,7 @@ export const make = Effect.gen(function* () {
       ),
       mapSessionVerificationErrors,
       Effect.flatMap(rejectMcpClientAudience),
-      Effect.map((session) => ({
-        sessionId: session.sessionId,
-        subject: session.subject,
-        method: session.method,
-        scopes: session.scopes,
-        ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
-        ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-      })),
+      Effect.map(toAuthenticatedSession),
     );
 
   const resolveRequestCredential = (request: HttpServerRequest.HttpServerRequest) => {
@@ -1015,17 +1038,14 @@ export const make = Effect.gen(function* () {
     const grant = yield* bootstrapCredentials
       .consume(credential)
       .pipe(Effect.mapError(toBootstrapExchangeError));
+    const provenance = grant.method === "desktop-bootstrap" ? desktopProvenance : grant.provenance;
     const session = yield* issueUnlessOthersRevokedSince(
       revocationsAtStart,
       sessions
         .issue({
           method: "browser-session-cookie",
           subject: grant.subject,
-          origin:
-            grant.method === "desktop-bootstrap" ||
-            grant.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT
-              ? "ownerUi"
-              : "pairedDevice",
+          ...(provenance ? { provenance } : {}),
           scopes: grant.scopes,
           ...(previousSession?.method === "browser-session-cookie"
             ? { replaceSessionId: previousSession.sessionId }
@@ -1050,7 +1070,7 @@ export const make = Effect.gen(function* () {
 
   type ResolvedBootstrapGrant = Pick<
     PairingGrantStore.BootstrapGrant,
-    "scopes" | "subject" | "label"
+    "scopes" | "subject" | "label" | "proofKeyThumbprint" | "provenance"
   > & {
     readonly method: PairingGrantStore.BootstrapGrant["method"] | "reusable-dev-token";
   };
@@ -1177,15 +1197,19 @@ export const make = Effect.gen(function* () {
                 input?.proofKeyThumbprint !== undefined &&
                 grant.method === "one-time-token" &&
                 grant.subject === PAIRING_LINK_SUBJECT;
+              const provenance =
+                grant.method === "desktop-bootstrap"
+                  ? desktopProvenance
+                  : grant.subject === CLOUD_CONNECT_SUBJECT &&
+                      grant.proofKeyThumbprint &&
+                      grant.proofKeyThumbprint === input?.proofKeyThumbprint
+                    ? ({ authKind: "connectDevice", agentOriginated: false } as const)
+                    : grant.provenance;
               const issue = sessions
                 .issue({
                   method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
                   subject: grant.subject,
-                  ...(grant.method === "reusable-dev-token"
-                    ? {}
-                    : {
-                        origin: grant.method === "desktop-bootstrap" ? "ownerUi" : "pairedDevice",
-                      }),
+                  ...(provenance ? { provenance } : {}),
                   scopes: grantedScopes,
                   ...(input?.proofKeyThumbprint
                     ? {
@@ -1237,6 +1261,7 @@ export const make = Effect.gen(function* () {
         ...(input?.ttl ? { ttl: input.ttl } : {}),
         ...(input?.label ? { label: input.label } : {}),
         ...(input?.proofKeyThumbprint ? { proofKeyThumbprint: input.proofKeyThumbprint } : {}),
+        ...(input?.provenance ? { provenance: input.provenance } : {}),
         ...(input?.purpose ? { purpose: input.purpose } : {}),
         ...(input?.mcpApproval ? { mcpApproval: input.mcpApproval } : {}),
         ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
@@ -1393,7 +1418,7 @@ export const make = Effect.gen(function* () {
       .issue({
         subject: input?.subject ?? DEFAULT_SESSION_SUBJECT,
         method: "bearer-access-token",
-        origin: "agentToken",
+        provenance: { authKind: "agentToken", agentOriginated: true },
         scopes: input?.scopes ?? AuthStandardClientScopes,
         client: {
           ...(input?.label ? { label: input.label } : {}),
@@ -1437,7 +1462,10 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("EnvironmentAuth.revokeOtherSessionsExcept"),
     );
 
-  const issuePairingCredential: EnvironmentAuth["Service"]["issuePairingCredential"] = (input) =>
+  const issuePairingCredential: EnvironmentAuth["Service"]["issuePairingCredential"] = (
+    input,
+    issuer,
+  ) =>
     createPairingLink({
       scopes: input?.access
         ? mcpClientScopes(input.access)
@@ -1447,6 +1475,7 @@ export const make = Effect.gen(function* () {
           ? `${PEER_LINK_PAIRING_SUBJECT_PREFIX}${input.access}`
           : "one-time-token",
       ...(input?.label ? { label: input.label } : {}),
+      ...(issuer ? { provenance: pairedClientProvenance(issuer) } : {}),
       ...(input?.access && input.purpose !== "peer-link" ? { mcpApproval: input.access } : {}),
     }).pipe(
       Effect.map((issued) => ({
@@ -1464,6 +1493,7 @@ export const make = Effect.gen(function* () {
         scopes: AuthAdministrativeClientScopes,
         subject: INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT,
         purpose: "startup",
+        provenance: cliPairingProvenance,
       }).pipe(Effect.map(toPairingCredential));
       if (!devAuth) {
         return fallback.pipe(Effect.withSpan("EnvironmentAuth.issueStartupPairingCredential"));
@@ -1630,16 +1660,7 @@ export const make = Effect.gen(function* () {
               Effect.provideService(Digest.Digest, digest),
             );
           }
-          return {
-            sessionId: session.sessionId,
-            subject: session.subject,
-            method: session.method,
-            scopes: session.scopes,
-            ...(session.proofKeyThumbprint
-              ? { proofKeyThumbprint: session.proofKeyThumbprint }
-              : {}),
-            ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-          };
+          return toAuthenticatedSession(session);
         }
       }
 
