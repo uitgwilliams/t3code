@@ -2,12 +2,13 @@
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 
+import { isLegacyG3Migration } from "./G3Migrations.ts";
 import { migrationManifest } from "./Migrations.ts";
 
 export const BUILD_MIGRATION_HEAD = Math.max(...migrationManifest.map(([id]) => id));
 
-/** Migrations the database records, read-only. A missing or new database records none; one that
- * exists but cannot be read is null, since its history is unknown. */
+/** Read-only upstream history without the legacy G3 receipt, which only holds id 121 for older G3
+ * builds. A missing or new database records none. An unreadable database returns null. */
 export function recordedMigrations(
   databasePath: string,
 ): ReadonlyArray<{ readonly id: number; readonly name: string }> | null {
@@ -27,7 +28,8 @@ export function recordedMigrations(
     return db
       .prepare("SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id")
       .all()
-      .map((row) => ({ id: Number(row.migration_id), name: String(row.name) }));
+      .map((row) => ({ id: Number(row.migration_id), name: String(row.name) }))
+      .filter((row) => !isLegacyG3Migration(row));
   } catch {
     return null;
   } finally {
