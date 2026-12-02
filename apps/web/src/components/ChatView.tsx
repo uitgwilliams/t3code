@@ -3222,7 +3222,7 @@ export default function ChatView(props: ChatViewProps) {
     pendingApprovals.length === 0 &&
     pendingUserInputs.length === 0;
   const { onSend, onExplicitSend, captureDetachedSend } = useComposerSend({
-    directToWorker,
+    workerLead,
     environmentId,
     routeThreadKey,
     currentRouteThreadKeyRef,
@@ -3971,16 +3971,18 @@ export default function ChatView(props: ChatViewProps) {
                                 links={visiblePullRequests}
                               />
                             ) : null}
-                            {directToWorker &&
+                            {composerMounted &&
+                            directToWorker &&
                             pendingApprovals.length === 0 &&
                             pendingUserInputs.length === 0 ? (
                               <LeadDirectNotice
                                 onLock={() => setProjectLeadUnlocked(routeThreadKey, false)}
                               />
                             ) : null}
-                            {!composerMounted ? null : showLeadRunBanner &&
-                              workerLead &&
-                              projectLeadRef ? (
+                            {composerMounted &&
+                            showLeadRunBanner &&
+                            workerLead &&
+                            projectLeadRef ? (
                               <LeadRunBanner
                                 lead={projectLeadRef}
                                 title={workerLead.title}
@@ -3991,9 +3993,21 @@ export default function ChatView(props: ChatViewProps) {
                                 canOperateThread={canOperateThread}
                                 runId={activeLatestRun?.runId ?? null}
                               />
-                            ) : (
+                            ) : null}
+                            {composerMounted ? (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
+                                composerPlaceholder={
+                                  showLeadRunBanner && workerLead
+                                    ? gt("Message {title} about this thread…", {
+                                        title: workerLead.title,
+                                      })
+                                    : directToWorker &&
+                                        pendingApprovals.length === 0 &&
+                                        pendingUserInputs.length === 0
+                                      ? gt("Message this thread directly…")
+                                      : undefined
+                                }
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}
                                 supportsMultipleModels={
@@ -4160,7 +4174,7 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 onMoveEditingQueuedMessageToStash={queuedRunEdit.removeEditedRun}
                               />
-                            )}
+                            ) : null}
                           </div>
                         </ComposerSurface.Host>
                         <div className="min-h-0">

@@ -26,6 +26,7 @@ import {
   makeThreadRequestsResolvedAnnouncer,
   sendApprovalFeedback,
 } from "@t3tools/client-runtime/state/thread-requests";
+import { setProjectLeadUnlocked } from "@t3tools/client-runtime/state/threads";
 import { DateTime } from "effect";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -70,7 +71,15 @@ const state = vi.hoisted(() => ({
   thread: {
     id: "thread",
     environmentId: "secondary",
-    lineage: { rootThreadId: "thread", parentThreadId: null, relationshipToParent: null },
+    title: "Worker task",
+    archivedAt: null as string | null,
+    deletedAt: null as string | null,
+    delegatedFrom: null as { environmentId: string; threadId: string; title: string } | null,
+    lineage: {
+      rootThreadId: "thread",
+      parentThreadId: null as string | null,
+      relationshipToParent: null as string | null,
+    },
     projectId: "project",
     modelSelection: { instanceId: "codex", model: "gpt-5.4" },
     runtimeMode: "full-access",
@@ -78,6 +87,8 @@ const state = vi.hoisted(() => ({
     runtime: null,
     latestRun: null as unknown,
   },
+  threadsById: new Map<string, unknown>(),
+  projectsById: new Map<string, unknown>(),
 }));
 
 vi.mock("react", () => ({
@@ -149,7 +160,13 @@ vi.mock("@effect/atom-react", async () => {
   const { appAtomRegistry } = await import("./atom-registry");
   return { useAtomValue: <A>(atom: Atom.Atom<A>) => appAtomRegistry.get(atom) };
 });
-vi.mock("./entities", () => ({ useServerConfigs: () => new Map() }));
+vi.mock("./entities", () => ({
+  useServerConfigs: () => new Map(),
+  useThreadShell: (ref: { readonly threadId: string } | null) =>
+    ref ? (state.threadsById.get(ref.threadId) ?? null) : null,
+  useProject: (ref: { readonly projectId: string } | null) =>
+    ref ? (state.projectsById.get(ref.projectId) ?? null) : null,
+}));
 vi.mock("./session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
     scope === AuthOrchestrationOperateScope && state.grantedEnvironments.has(environmentId),
@@ -267,6 +284,8 @@ beforeEach(() => {
   state.compactModel = null;
   state.compactDueAt = "";
   state.thread.latestRun = null;
+  state.threadsById.clear();
+  state.projectsById.clear();
   state.projection = null;
   state.serverConfig = {
     providers: [{ instanceId: "codex", driver: "codex", enabled: true }],
@@ -802,5 +821,136 @@ describe("mobile handoff preview and submission", () => {
       }),
     );
     expect(state.clearDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it("routes locked worker sends to the PM and unlocked sends to the worker with !direct", async () => {
+    const previousThread = state.thread;
+    const leadId = ThreadId.make("lead-thread");
+    const workerId = ThreadId.make("worker-thread");
+    const projectId = ProjectId.make("project");
+    const workerKey = `secondary:${workerId}`;
+    const lead = {
+      id: leadId,
+      environmentId: "secondary",
+      projectId,
+      title: "Mobile PM",
+      archivedAt: null,
+      deletedAt: null,
+      delegatedFrom: null,
+      lineage: { rootThreadId: leadId, parentThreadId: null, relationshipToParent: null },
+      modelSelection: { instanceId: "claude", model: "claude-opus-4-6" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      runtime: null,
+      latestRun: null,
+    };
+    const worker = {
+      id: workerId,
+      environmentId: "secondary",
+      projectId,
+      title: "Worker task",
+      archivedAt: null,
+      deletedAt: null,
+      delegatedFrom: { environmentId: "secondary", threadId: leadId, title: lead.title },
+      lineage: { rootThreadId: workerId, parentThreadId: null, relationshipToParent: null },
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      runtime: null,
+      latestRun: null,
+    };
+    state.grantedEnvironments.add("secondary");
+    state.threadsById.set(leadId, lead);
+    state.threadsById.set(workerId, worker);
+    state.projectsById.set(projectId, {
+      id: projectId,
+      environmentId: "secondary",
+      title: "Mobile",
+      leadThreadId: leadId,
+    });
+    state.thread = worker;
+    setProjectLeadUnlocked(workerKey, false);
+
+    try {
+      state.draft.text = "Check the build";
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+      expect(state.enqueue).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          environmentId: "secondary",
+          threadId: leadId,
+          modelSelection: lead.modelSelection,
+          runtimeMode: "approval-required",
+          dispatchMode: "queue",
+          text: expect.stringMatching(
+            /^Re: \[Worker task\]\(.*worker-thread.*\)\nCheck the build$/,
+          ),
+        }),
+      );
+
+      const lockedComposer = useThreadComposerState(NO_SIDE_CHATS);
+      lockedComposer.onChangeDraftMessage("Dictated for PM");
+      expect(await lockedComposer.onSendMessage()).toBe("message");
+      expect(state.enqueue).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          environmentId: "secondary",
+          threadId: leadId,
+          dispatchMode: "queue",
+          text: expect.stringMatching(
+            /^Re: \[Worker task\]\(.*worker-thread.*\)\nDictated for PM$/,
+          ),
+        }),
+      );
+
+      setProjectLeadUnlocked(workerKey, true);
+      state.draft.text = "Direct worker msg";
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+      expect(state.enqueue).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          environmentId: "secondary",
+          threadId: workerId,
+          modelSelection: worker.modelSelection,
+          runtimeMode: "full-access",
+          text: "!direct Direct worker msg",
+        }),
+      );
+
+      const unlockedComposer = useThreadComposerState(NO_SIDE_CHATS);
+      unlockedComposer.onChangeDraftMessage("Dictated direct");
+      expect(await unlockedComposer.onSendMessage()).toBe("message");
+      expect(state.enqueue).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          environmentId: "secondary",
+          threadId: workerId,
+          text: "!direct Dictated direct",
+        }),
+      );
+
+      setProjectLeadUnlocked(workerKey, false);
+      state.draft.text = "After relock";
+      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+      expect(state.enqueue).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          environmentId: "secondary",
+          threadId: leadId,
+          dispatchMode: "queue",
+          text: expect.stringMatching(/^Re: \[Worker task\]\(.*worker-thread.*\)\nAfter relock$/),
+        }),
+      );
+
+      state.draft.text = "Approval redirect reply";
+      expect(
+        await useThreadComposerState(NO_SIDE_CHATS).onSendMessage(undefined, async () => true),
+      ).toBe("message");
+      expect(state.enqueue).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          environmentId: "secondary",
+          threadId: workerId,
+          text: "Approval redirect reply",
+        }),
+      );
+    } finally {
+      setProjectLeadUnlocked(workerKey, false);
+      state.thread = previousThread;
+    }
   });
 });

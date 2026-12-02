@@ -41,15 +41,17 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
-  directMessageForSubmission,
   getProjectLeadUnlockToken,
   parseCodexFeedbackCommand,
+  resolveWorkerSendRoute,
   submitCodexFeedback,
   type CodexFeedbackSubmission,
 } from "@t3tools/client-runtime/state/threads";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
+import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import type { UpgradedLegacyContext } from "@t3tools/shared/composerContextLegacy";
 import { restoreAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
 import {
@@ -658,9 +660,31 @@ export function useThreadComposerState(input: {
     const thread = selectedThreadShell;
     const text = draft.text.trim();
     const directPermission =
-      workerLead !== null && beforeDispatch === undefined && text.length > 0
+      workerLead !== null && beforeDispatch === undefined
         ? getProjectLeadUnlockToken(threadKey)
         : undefined;
+    const workerReference =
+      workerLead !== null
+        ? formatThreadLink(
+            scopeThreadRef(selectedThreadShell.environmentId, selectedThreadShell.id),
+            selectedThreadShell.title,
+          )
+        : "";
+    const workerSendRoute = resolveWorkerSendRoute({
+      text,
+      workerKey: threadKey,
+      workerReference,
+      hasWorkerLead: workerLead !== null && beforeDispatch === undefined,
+      directPermission,
+    });
+    const routedLead = workerSendRoute.target === "lead" ? workerLead : null;
+    if (
+      routedLead !== null &&
+      routedLead.environmentId !== selectedThreadShell.environmentId &&
+      !readEnvironmentScope(routedLead.environmentId, AuthOrchestrationOperateScope)
+    ) {
+      return null;
+    }
     const attachments = draft.attachments;
     if (
       composerAttachmentUploadBlockReason({
@@ -676,15 +700,18 @@ export function useThreadComposerState(input: {
       return null;
     }
     const modelSelection = draft.modelSelection ?? thread.modelSelection;
+    const targetModelSelection = routedLead?.modelSelection ?? modelSelection;
+    const targetProjectId = routedLead?.projectId ?? thread.projectId;
     const serverConfig = selectedEnvironmentRuntime?.serverConfig;
     const modelUnavailable =
       selectedEnvironmentRuntime?.connectionState === "connected" &&
-      isModelSelectionUnavailable(serverConfig, modelSelection, thread.projectId);
+      (routedLead === null || routedLead.environmentId === selectedThreadShell.environmentId) &&
+      isModelSelectionUnavailable(serverConfig, targetModelSelection, targetProjectId);
     const alertModelUnavailable = () => {
       const { title, detail } = describeUnavailableModelSelection(
         serverConfig,
-        modelSelection,
-        thread.projectId,
+        targetModelSelection,
+        targetProjectId,
       );
       Dialog.alert(title, detail);
     };
@@ -708,7 +735,8 @@ export function useThreadComposerState(input: {
     }
 
     // A redirect's text answers its approval, so `/side` there is that text, not the command.
-    const sideChatCommand = beforeDispatch === undefined ? parseSideChatCommand(text) : null;
+    const sideChatCommand =
+      beforeDispatch === undefined && routedLead === null ? parseSideChatCommand(text) : null;
     if (sideChatCommand) {
       if (sideChatUnavailableReason !== null) {
         Dialog.alert(m(msg("Side chat not started")), sideChatUnavailableReason);
@@ -788,6 +816,7 @@ export function useThreadComposerState(input: {
     // A redirect's text answers its approval, so /clear there is that text, not the command.
     if (
       beforeDispatch === undefined &&
+      routedLead === null &&
       selectedEnvironmentRuntime?.serverConfig?.environment.capabilities.freshContext === true &&
       thread.latestRun != null &&
       attachments.length === 0 &&
@@ -804,10 +833,10 @@ export function useThreadComposerState(input: {
       return null;
     }
     const provider = serverConfig?.providers.find(
-      (entry) => entry.instanceId === modelSelection.instanceId,
+      (entry) => entry.instanceId === targetModelSelection.instanceId,
     );
     const feedbackCommand =
-      attachments.length === 0 && provider?.driver === "codex"
+      routedLead === null && attachments.length === 0 && provider?.driver === "codex"
         ? parseCodexFeedbackCommand(text)
         : null;
     if (feedbackCommand) {
@@ -896,39 +925,40 @@ export function useThreadComposerState(input: {
         : followUpAction;
 
     // A redirect belongs to the approval it answers; the armed session waits for the next message.
-    const freshContext = beforeDispatch === undefined && isFreshSessionPending(threadKey);
+    const freshContext =
+      beforeDispatch === undefined && routedLead === null && isFreshSessionPending(threadKey);
     const metadata = makeQueuedMessageMetadata();
     // A fresh session drops the context a compaction would summarize. Only a send the notice
     // announced compacts, since the notice's minute clock can trail the exact deadline.
-    const outgoingText =
-      text.length > 0 && workerLead !== null
-        ? directMessageForSubmission(text, threadKey, directPermission)
-        : text;
+    const outgoingText = workerSendRoute.text;
     const compactBeforeSend =
+      routedLead === null &&
       compactTokens !== null &&
       !freshContext &&
       followUpDispatchMode === null &&
       appAtomRegistry.get(fullHistoryThreadKeysAtom)[threadKey] !== true &&
       resumeCompactionTokens(modelSelection, outgoingText, metadata.createdAt) !== null;
     const messageId = MessageId.make(metadata.messageId);
-    onWillEnqueue?.();
+    if (routedLead === null) onWillEnqueue?.();
     clearThreadComposerError(threadKey);
     const enqueuePromise = enqueueThreadOutboxMessage({
-      environmentId: selectedThreadShell.environmentId,
-      threadId: selectedThreadShell.id,
+      environmentId: routedLead?.environmentId ?? selectedThreadShell.environmentId,
+      threadId: routedLead?.id ?? selectedThreadShell.id,
       messageId,
       commandId: CommandId.make(metadata.commandId),
       text: outgoingText,
       attachments,
       context: draft.context,
-      modelSelection,
-      runtimeMode: draft.runtimeMode ?? thread.runtimeMode,
+      modelSelection: routedLead?.modelSelection ?? modelSelection,
+      runtimeMode: routedLead?.runtimeMode ?? draft.runtimeMode ?? thread.runtimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-      ...(compactBeforeSend
-        ? { compactBeforeSend, dispatchMode: "queue" as const }
-        : followUpDispatchMode === null
-          ? {}
-          : { dispatchMode: followUpDispatchMode }),
+      ...(routedLead !== null
+        ? { dispatchMode: "queue" as const }
+        : compactBeforeSend
+          ? { compactBeforeSend, dispatchMode: "queue" as const }
+          : followUpDispatchMode === null
+            ? {}
+            : { dispatchMode: followUpDispatchMode }),
       ...(freshContext ? { freshContext: true } : {}),
       createdAt: metadata.createdAt,
     });
@@ -936,7 +966,7 @@ export function useThreadComposerState(input: {
     if (freshContext) setFreshSessionPending(threadKey, false);
     enqueuePromise.then(
       () => {
-        setKeepFullHistory(threadKey, false);
+        if (routedLead === null) setKeepFullHistory(threadKey, false);
         scheduleUnusedComposerAttachmentCleanup(attachments);
       },
       (error: unknown) => {

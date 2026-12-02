@@ -1,5 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { setProjectLeadUnlocked } from "@t3tools/client-runtime/state/threads";
 import {
   ProjectId,
   type OrchestrationV2ShellStreamItem,
@@ -130,7 +131,7 @@ vi.mock("../speech/useEnvironmentSpeechInput", async (importOriginal) => {
   };
 });
 
-it("shows LeadRunBanner only on delegated workers and routes typed and dictated direct messages", async () => {
+function makeProjectLeadScenario() {
   const lead = { ...threadWithHistory("project-lead-chat", 1), title: "Server PM" };
   const worker = threadWithHistory("project-lead-worker", 1);
   const subagentWorker = threadWithHistory("project-lead-subagent", 1);
@@ -158,9 +159,8 @@ it("shows LeadRunBanner only on delegated workers and routes typed and dictated 
   });
   threadPatches.set(schedulesHolder.id, { createdBy: "agent" });
   threadPatches.set(unrelatedAgent.id, { createdBy: "agent" });
-  using _clearPatches = { [Symbol.dispose]: () => threadPatches.clear() };
 
-  using _environment = installFakeEnvironment(
+  const environment = installFakeEnvironment(
     [lead, worker, subagentWorker, humanInPmProject, schedulesHolder, unrelatedAgent, ordinary],
     {
       acceptCommands: true,
@@ -173,12 +173,34 @@ it("shows LeadRunBanner only on delegated workers and routes typed and dictated 
     followUpBehavior: "queue",
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
+  const leadRef = scopeThreadRef(ENVIRONMENT_ID, lead.id);
+  const workerRef = scopeThreadRef(ENVIRONMENT_ID, worker.id);
+
+  return {
+    lead,
+    worker,
+    subagentWorker,
+    humanInPmProject,
+    schedulesHolder,
+    unrelatedAgent,
+    ordinary,
+    leadRef,
+    workerRef,
+    [Symbol.dispose]: () => {
+      setProjectLeadUnlocked(scopedThreadKey(workerRef), false);
+      threadPatches.clear();
+      environment[Symbol.dispose]();
+    },
+  };
+}
+
+it("routes locked and relocked worker sends to the PM and unlocked sends to the worker", async () => {
+  using scenario = makeProjectLeadScenario();
+  const { lead, worker, ordinary, leadRef, workerRef } = scenario;
   await page.viewport(1400, 900);
   const router = getRouter(
     createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worker.id}`] }),
   );
-  const leadRef = scopeThreadRef(ENVIRONMENT_ID, lead.id);
-  const workerRef = scopeThreadRef(ENVIRONMENT_ID, worker.id);
   useComposerDraftStore.getState().setPrompt(workerRef, "Restored worker draft");
   useComposerDraftStore.getState().setPrompt(leadRef, "Existing draft");
   await router.load();
@@ -188,14 +210,55 @@ it("shows LeadRunBanner only on delegated workers and routes typed and dictated 
   });
   await expect.element(page.getByText(`Answer 0 for ${worker.id}.`)).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
-  await expect.element(page.getByTestId("composer-editor")).not.toBeInTheDocument();
-  await page.getByRole("button", { name: "Message lead" }).click();
   const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await expect.element(editor).toHaveTextContent("Restored worker draft");
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Control>}a{/Control}Locked worker prompt{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: lead.id,
+        dispatchMode: { type: "queue_after_active" },
+        text: expect.stringMatching(
+          /^Re: \[.*\]\(.*project-lead-worker.*\)\nLocked worker prompt$/,
+        ),
+      }),
+    ),
+  );
+  expect(
+    dispatchedCommands().some(
+      (command) => command.type === "message.dispatch" && command.threadId === worker.id,
+    ),
+  ).toBe(false);
+  dictation.active = true;
+  try {
+    await userEvent.click(editor);
+    await userEvent.keyboard("Locked dictated prompt{Enter}");
+    await vi.waitFor(() => expect(dictation.submit).not.toBeNull());
+    await act(() => dictation.submit?.("Locked dictated prompt"));
+    await vi.waitFor(() =>
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({
+          type: "message.dispatch",
+          threadId: lead.id,
+          dispatchMode: { type: "queue_after_active" },
+          text: expect.stringMatching(
+            /^Re: \[.*\]\(.*project-lead-worker.*\)\nLocked dictated prompt$/,
+          ),
+        }),
+      ),
+    );
+  } finally {
+    dictation.active = false;
+    dictation.submit = null;
+  }
+  await page.getByRole("button", { name: "Message lead" }).click();
   await expect.element(editor).toHaveFocus();
   expect(useComposerDraftStore.getState().getComposerDraft(leadRef)?.prompt).toMatch(
     /^Existing draft\n\nRe: \[.*\]\(.*project-lead-worker.*\)\n$/,
   );
-  expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
   await expect.element(page.getByRole("button", { name: "Message lead" })).not.toBeInTheDocument();
   await router.navigate({
     to: "/$environmentId/$threadId",
@@ -203,19 +266,18 @@ it("shows LeadRunBanner only on delegated workers and routes typed and dictated 
   });
   await page.getByRole("button", { name: "Send here anyway" }).click();
   await expect.element(editor).toBeVisible();
-  await expect.element(editor).toHaveTextContent("Restored worker draft");
   await expect
     .element(
       page.getByText("Direct to this thread: typed and dictated messages go here with !direct."),
     )
     .toBeVisible();
-  expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
   await userEvent.click(editor);
   await userEvent.keyboard("{Control>}a{/Control}Explicit worker prompt{Enter}");
   await vi.waitFor(() =>
     expect(dispatchedCommands()).toContainEqual(
       expect.objectContaining({
         type: "message.dispatch",
+        threadId: worker.id,
         text: "!direct Explicit worker prompt",
       }),
     ),
@@ -280,14 +342,47 @@ it("shows LeadRunBanner only on delegated workers and routes typed and dictated 
     await userEvent.keyboard("Relocked dictation{Enter}");
     await vi.waitFor(() => expect(dictation.submit).not.toBeNull());
     await page.getByRole("button", { name: "Back to lead" }).click();
-    await expect.element(editor).not.toBeInTheDocument();
+    await expect.element(editor).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
     await act(() => dictation.submit?.("Relocked dictation"));
     await vi.waitFor(() =>
       expect(dispatchedCommands()).toContainEqual(
         expect.objectContaining({
           type: "message.dispatch",
-          threadId: worker.id,
-          text: "Relocked dictation",
+          threadId: lead.id,
+          dispatchMode: { type: "queue_after_active" },
+          text: expect.stringMatching(
+            /^Re: \[.*\]\(.*project-lead-worker.*\)\nRelocked dictation$/,
+          ),
+        }),
+      ),
+    );
+    expect(
+      dispatchedCommands().some(
+        (command) => command.type === "message.dispatch" && command.text === "Relocked dictation",
+      ),
+    ).toBe(false);
+
+    await page.getByRole("button", { name: "Send here anyway" }).click();
+    dictation.submit = null;
+    await userEvent.click(editor);
+    await userEvent.keyboard("Detached relocked dictation{Enter}");
+    await vi.waitFor(() => expect(dictation.submit).not.toBeNull());
+    await router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: ENVIRONMENT_ID, threadId: ordinary.id },
+    });
+    await act(() => setProjectLeadUnlocked(scopedThreadKey(workerRef), false));
+    await act(() => dictation.submit?.("Detached relocked dictation"));
+    await vi.waitFor(() =>
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({
+          type: "message.dispatch",
+          threadId: lead.id,
+          dispatchMode: { type: "queue_after_active" },
+          text: expect.stringMatching(
+            /^Re: \[.*\]\(.*project-lead-worker.*\)\nDetached relocked dictation$/,
+          ),
         }),
       ),
     );
@@ -295,10 +390,12 @@ it("shows LeadRunBanner only on delegated workers and routes typed and dictated 
     dictation.active = false;
     dictation.submit = null;
   }
-  await userEvent.keyboard("{Enter}");
-  expect(
-    dispatchedCommands().filter((command) => command.type === "message.dispatch"),
-  ).toHaveLength(5);
+  await router.navigate({
+    to: "/$environmentId/$threadId",
+    params: { environmentId: ENVIRONMENT_ID, threadId: worker.id },
+  });
+  await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
+  await expect.element(editor).toBeVisible();
   await page.getByRole("button", { name: "Message lead" }).click();
   await expect.element(editor).toHaveFocus();
   useComposerDraftStore.getState().setPrompt(leadRef, "Prompt to lead");
@@ -312,15 +409,26 @@ it("shows LeadRunBanner only on delegated workers and routes typed and dictated 
       }),
     ),
   );
+});
+
+it("shows LeadRunBanner only on delegated workers and keeps peers unbannered", async () => {
+  using scenario = makeProjectLeadScenario();
+  const { subagentWorker, humanInPmProject, schedulesHolder, unrelatedAgent, ordinary } = scenario;
+  await page.viewport(1400, 900);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${subagentWorker.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  const editor = page.getByTestId("composer-editor");
 
   // Local subagent delegated by the PM also gets LeadRunBanner.
-  await router.navigate({
-    to: "/$environmentId/$threadId",
-    params: { environmentId: ENVIRONMENT_ID, threadId: subagentWorker.id },
-  });
   await expect.element(page.getByText(`Answer 0 for ${subagentWorker.id}.`)).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
-  await expect.element(editor).not.toBeInTheDocument();
+  await expect.element(editor).toBeVisible();
 
   // Human threads, schedules holder, and non-delegated agent threads in the PM project never get LeadRunBanner.
   for (const nonWorker of [humanInPmProject, schedulesHolder, unrelatedAgent]) {

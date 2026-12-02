@@ -7,6 +7,7 @@ import { v2Project, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
   appendLeadMessageReference,
   directMessageForSubmission,
+  formatLeadRoutedMessage,
   getProjectLeadUnlockToken,
   isProjectLeadSchedulesHolder,
   isProjectLeadUnlocked,
@@ -15,6 +16,7 @@ import {
   projectLeadThreadKey,
   resolveProjectLead,
   resolveWorkerLead,
+  resolveWorkerSendRoute,
   setProjectLeadUnlocked,
   subscribeProjectLeadUnlocks,
   workerDelegationParentRef,
@@ -208,11 +210,124 @@ describe("projectLead", () => {
     expect(projectLeadThreadKey(lead)).toBe(`${envId}:${lead.id}`);
   });
 
-  it("formats lead reference prefill prompts", () => {
+  it("formats lead reference prefill prompts and lead-routed submissions", () => {
     expect(appendLeadMessageReference("", "[worker](link)")).toBe("Re: [worker](link)\n");
     expect(appendLeadMessageReference("Existing draft", "[worker](link)")).toBe(
       "Existing draft\n\nRe: [worker](link)\n",
     );
+    expect(formatLeadRoutedMessage("[worker](link)", "check status")).toBe(
+      "Re: [worker](link)\ncheck status",
+    );
+    expect(formatLeadRoutedMessage("[worker](link)", "Re: [worker](link)\ncheck status")).toBe(
+      "Re: [worker](link)\ncheck status",
+    );
+    expect(formatLeadRoutedMessage("[worker](link)", "   ")).toBe("Re: [worker](link)");
+  });
+
+  it("routes locked or relocked worker sends to lead and valid unlocked sends to worker", () => {
+    const key = "env-local:worker-routing";
+    const ref = "[worker](t3-thread://v2/env-local/worker)";
+    try {
+      expect(
+        resolveWorkerSendRoute({
+          text: "check status",
+          workerText: "Ultrathink:\ncheck status",
+          workerKey: key,
+          workerReference: ref,
+          hasWorkerLead: true,
+          directPermission: undefined,
+        }),
+      ).toEqual({
+        target: "lead",
+        text: `Re: ${ref}\ncheck status`,
+      });
+
+      expect(
+        resolveWorkerSendRoute({
+          text: "check status",
+          workerKey: key,
+          workerReference: ref,
+          hasWorkerLead: false,
+          directPermission: undefined,
+        }),
+      ).toEqual({
+        target: "worker",
+        text: "check status",
+      });
+
+      setProjectLeadUnlocked(key, true);
+      const token = getProjectLeadUnlockToken(key);
+      expect(
+        resolveWorkerSendRoute({
+          text: "check status",
+          workerText: "Ultrathink:\ncheck status",
+          workerKey: key,
+          workerReference: ref,
+          hasWorkerLead: true,
+          directPermission: token,
+        }),
+      ).toEqual({
+        target: "worker",
+        text: "!direct Ultrathink:\ncheck status",
+      });
+
+      expect(
+        resolveWorkerSendRoute({
+          text: "/cost",
+          workerKey: key,
+          workerReference: ref,
+          hasWorkerLead: true,
+          directPermission: token,
+        }),
+      ).toEqual({
+        target: "worker",
+        text: "/cost",
+      });
+
+      expect(
+        resolveWorkerSendRoute({
+          text: "",
+          workerText: "",
+          workerKey: key,
+          workerReference: ref,
+          hasWorkerLead: true,
+          directPermission: token,
+        }),
+      ).toEqual({
+        target: "worker",
+        text: "",
+      });
+
+      setProjectLeadUnlocked(key, false);
+      expect(
+        resolveWorkerSendRoute({
+          text: "late dictation",
+          workerKey: key,
+          workerReference: ref,
+          hasWorkerLead: true,
+          directPermission: token,
+        }),
+      ).toEqual({
+        target: "lead",
+        text: `Re: ${ref}\nlate dictation`,
+      });
+
+      setProjectLeadUnlocked(key, true);
+      expect(
+        resolveWorkerSendRoute({
+          text: "stale token dictation",
+          workerKey: key,
+          workerReference: ref,
+          hasWorkerLead: true,
+          directPermission: token,
+        }),
+      ).toEqual({
+        target: "lead",
+        text: `Re: ${ref}\nstale token dictation`,
+      });
+    } finally {
+      setProjectLeadUnlocked(key, false);
+    }
   });
 
   it("tracks per-thread unlocks with token invalidation and !direct formatting", () => {

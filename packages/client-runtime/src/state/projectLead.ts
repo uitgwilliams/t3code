@@ -115,6 +115,13 @@ export function appendLeadMessageReference(previousPrompt: string, reference: st
   return `${previousPrompt ? `${previousPrompt}\n\n` : ""}Re: ${reference}\n`;
 }
 
+export function formatLeadRoutedMessage(reference: string, text: string): string {
+  const trimmed = text.trim();
+  const prefix = `Re: ${reference}`;
+  if (!trimmed) return prefix;
+  return trimmed.startsWith(prefix) ? trimmed : `${prefix}\n${trimmed}`;
+}
+
 const projectLeadUnlocks = new Map<string, symbol>();
 const projectLeadUnlockListeners = new Set<() => void>();
 
@@ -166,4 +173,38 @@ export function directMessageForSubmission(
     projectLeadUnlocks.get(threadKey) === permission
     ? prefixDirectMessage(text)
     : text;
+}
+
+export type WorkerSendRoute =
+  | { readonly target: "worker"; readonly text: string }
+  | { readonly target: "lead"; readonly text: string };
+
+export function resolveWorkerSendRoute(input: {
+  readonly text: string;
+  readonly workerText?: string;
+  readonly workerKey: string;
+  readonly workerReference: string;
+  readonly hasWorkerLead: boolean;
+  readonly directPermission: symbol | undefined;
+}): WorkerSendRoute {
+  const workerText = input.workerText ?? input.text;
+  if (!input.hasWorkerLead) {
+    return { target: "worker", text: workerText };
+  }
+  const hasValidDirectUnlock =
+    input.directPermission !== undefined &&
+    projectLeadUnlocks.get(input.workerKey) === input.directPermission;
+  if (hasValidDirectUnlock) {
+    return {
+      target: "worker",
+      text:
+        workerText.trim() !== "" && !isSlashCommandPrompt(workerText)
+          ? prefixDirectMessage(workerText)
+          : workerText,
+    };
+  }
+  return {
+    target: "lead",
+    text: formatLeadRoutedMessage(input.workerReference, input.text),
+  };
 }

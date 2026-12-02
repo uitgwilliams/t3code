@@ -1426,10 +1426,15 @@ function ThreadDetailBody(
             );
           }
         : undefined;
+    const routedToLead =
+      workerLead !== null &&
+      !isProjectLeadUnlocked(selectedThreadKey) &&
+      declineBeforeDispatch === undefined;
     let dismissingKeyboard = false;
     const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
       if (
         scope.aborted ||
+        routedToLead ||
         Platform.OS !== "ios" ||
         !hasUserMessage ||
         !KeyboardController.isVisible()
@@ -1439,6 +1444,10 @@ function ThreadDetailBody(
       dismissingKeyboard = true;
     });
     if (messageId === null || scope.aborted) {
+      return messageId;
+    }
+    if (routedToLead) {
+      composerEditorRef.current?.blur();
       return messageId;
     }
 
