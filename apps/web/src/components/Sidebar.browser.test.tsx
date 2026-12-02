@@ -1941,4 +1941,89 @@ describe("PM sidebar redesign", () => {
         ?.previousElementSibling?.querySelector("svg image"),
     ).not.toBeNull();
   });
+
+  it.each([false, true])(
+    "keeps human threads and schedules holders as peers of the PM row with folders=%s",
+    async (folders) => {
+      using stack = new DisposableStack();
+      const previousSettings = getClientSettings();
+      const { projectExpandedById } = useUiStateStore.getState();
+      stack.defer(() => {
+        useUiStateStore.setState({ projectExpandedById });
+        __setClientSettingsForTests(previousSettings);
+      });
+      __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: folders });
+
+      const active = { ...project("pm-peers-project"), title: "Server" };
+      const pm = { ...threadShell(active.id, 300), title: "Server PM" };
+      const worker = {
+        ...threadShell(active.id, 301),
+        title: "Server · Fix CI",
+        delegatedFrom: { environmentId: pm.environmentId, threadId: pm.id, title: pm.title },
+        runtime: {
+          status: "running" as const,
+          activeRunId: null,
+          providerInstanceId: pm.modelSelection.instanceId,
+          providerName: "Codex",
+          lastError: null,
+          updatedAt: "2026-11-30T19:00:00.000Z",
+        },
+      };
+      const human = {
+        ...threadShell(active.id, 302),
+        title: "Disk usage question",
+        updatedAt: "2026-11-30T18:55:00.000Z",
+      };
+      const holder = {
+        ...threadShell(active.id, 303),
+        title: "Server schedules",
+        createdBy: "agent" as const,
+        updatedAt: "2026-11-30T18:50:00.000Z",
+      };
+      const agentOther = {
+        ...threadShell(active.id, 304),
+        title: "Unrelated agent thread",
+        createdBy: "agent" as const,
+        updatedAt: "2026-11-30T18:45:00.000Z",
+      };
+
+      vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: pm.id }]);
+      vi.mocked(useQuietThreadShells).mockReturnValue([pm, worker, human, holder, agentOther]);
+
+      await using screen = await render(
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>,
+      );
+
+      await expect.element(screen.getByText("Server PM", { exact: true })).toBeVisible();
+      await expect.element(screen.getByRole("img", { name: "1 working" })).toBeVisible();
+      await expect.element(screen.getByText(human.title, { exact: true })).toBeVisible();
+      await expect.element(screen.getByText(holder.title, { exact: true })).toBeVisible();
+      await expect.element(screen.getByText(agentOther.title, { exact: true })).toBeVisible();
+      await expect.element(screen.getByText("Fix CI", { exact: true })).not.toBeInTheDocument();
+
+      if (folders) {
+        expect(screen.container.querySelector('[data-testid="sidebar-project-folder"]')).toBeNull();
+      }
+
+      const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
+      for (const peer of [human, holder, agentOther]) {
+        const peerKey = scopedThreadKey(scopeThreadRef(peer.environmentId, peer.id));
+        const peerRow = screen.container.querySelector<HTMLElement>(
+          `[data-sidebar-row="${peerKey}"]`,
+        );
+        expect(peerRow).not.toBeNull();
+        expect(peerRow?.getAttribute("data-sidebar-parent")).toBeNull();
+      }
+
+      await screen.getByRole("button", { name: "Toggle project lead group" }).click();
+      await expect.element(screen.getByText("Fix CI", { exact: true })).toBeVisible();
+      const workerKey = scopedThreadKey(scopeThreadRef(worker.environmentId, worker.id));
+      const workerRow = screen.container.querySelector<HTMLElement>(
+        `[data-sidebar-row="${workerKey}"]`,
+      );
+      expect(workerRow?.getAttribute("data-sidebar-parent")).toBe(pmKey);
+    },
+  );
 });

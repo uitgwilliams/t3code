@@ -3,62 +3,23 @@ import {
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { isListedThreadLineage } from "@t3tools/contracts";
+import {
+  isProjectLeadWorker,
+  projectLeadThreadKey,
+  resolveProjectLead,
+  workerDelegationParentRef,
+} from "@t3tools/client-runtime/state/threads";
 import { resolveSidebarThreadStatus } from "../Sidebar.logic";
 
 export type LeadThread = EnvironmentThreadShell;
 
-export function projectLeadThreadKey(thread: LeadThread): string {
-  return `${thread.environmentId}:${thread.id}`;
-}
+export { projectLeadThreadKey, resolveProjectLead };
 
-export function resolveProjectLead(
-  project: Pick<EnvironmentProject, "id" | "environmentId" | "leadThreadId">,
-  threads: readonly LeadThread[],
-): LeadThread | undefined {
-  if (project.leadThreadId == null) return undefined;
-  return threads.find(
-    (thread) =>
-      thread.id === project.leadThreadId &&
-      thread.environmentId === project.environmentId &&
-      thread.projectId === project.id &&
-      thread.archivedAt === null &&
-      thread.deletedAt === null,
-  );
-}
-
-function leadMemberRelationship(
-  lead: LeadThread,
-  thread: LeadThread,
-): "worker" | "unmanaged" | null {
-  if (
-    projectLeadThreadKey(lead) === projectLeadThreadKey(thread) ||
-    thread.archivedAt !== null ||
-    thread.deletedAt !== null
-  ) {
+export function leadMemberKind(lead: LeadThread, thread: LeadThread, now: string): "worker" | null {
+  if (thread.pinnedAt != null || effectiveSnoozed(thread, { now })) {
     return null;
   }
-  if (thread.delegatedFrom != null) {
-    return thread.delegatedFrom.threadId === lead.id &&
-      thread.delegatedFrom.environmentId === lead.environmentId
-      ? "worker"
-      : null;
-  }
-  if (thread.environmentId !== lead.environmentId || thread.projectId !== lead.projectId) {
-    return null;
-  }
-  if (
-    thread.lineage.relationshipToParent === "subagent" &&
-    thread.lineage.parentThreadId === lead.id
-  )
-    return "worker";
-  return isListedThreadLineage(thread.lineage) ? "unmanaged" : null;
-}
-
-export function leadMemberKind(lead: LeadThread, thread: LeadThread, now: string) {
-  return thread.pinnedAt != null || effectiveSnoozed(thread, { now })
-    ? null
-    : leadMemberRelationship(lead, thread);
+  return isProjectLeadWorker(lead, thread) ? "worker" : null;
 }
 
 export function leadWorkersWithOwnSection(
@@ -72,7 +33,7 @@ export function leadWorkersWithOwnSection(
   for (const thread of threads) {
     if (
       (thread.pinnedAt != null || effectiveSnoozed(thread, { now })) &&
-      leads.some((lead) => leadMemberRelationship(lead, thread) === "worker")
+      leads.some((lead) => isProjectLeadWorker(lead, thread))
     )
       ownSection.add(projectLeadThreadKey(thread));
   }
@@ -204,10 +165,6 @@ export function planSidebarLeadGroups(input: {
     input.threads.map((thread) => [projectLeadThreadKey(thread), thread]),
   );
   const leadKeys = new Set<string>();
-  const groupsByProject = new Map<
-    string,
-    { lead: LeadThread; members: LeadThread[]; workers: LeadThread[] }
-  >();
   for (const project of input.configuredProjects) {
     const projectKey = `${project.environmentId}:${project.id}`;
     const key = `${project.environmentId}:${project.leadThreadId}`;
@@ -219,26 +176,22 @@ export function planSidebarLeadGroups(input: {
     }
     leadKeys.add(key);
     if (renderedKeys.has(key)) {
-      const group = { lead, members: [], workers: [] };
-      byLead.set(key, group);
-      groupsByProject.set(projectKey, group);
+      byLead.set(key, { lead, members: [], workers: [] });
     }
   }
   if (byLead.size > 0) {
     for (const thread of input.threads) {
       const key = projectLeadThreadKey(thread);
       if (leadKeys.has(key)) continue;
-      const projectGroup = groupsByProject.get(`${thread.environmentId}:${thread.projectId}`);
-      const group =
-        thread.delegatedFrom != null
-          ? byLead.get(`${thread.delegatedFrom.environmentId}:${thread.delegatedFrom.threadId}`)
-          : projectGroup;
+      const parentRef = workerDelegationParentRef(thread);
+      const group = parentRef
+        ? byLead.get(`${parentRef.environmentId}:${parentRef.threadId}`)
+        : undefined;
       if (!group) continue;
-      const kind = leadMemberKind(group.lead, thread, input.now);
-      if (kind === null) continue;
+      if (leadMemberKind(group.lead, thread, input.now) === null) continue;
       group.members.push(thread);
+      group.workers.push(thread);
       memberKeys.add(key);
-      if (kind === "worker") group.workers.push(thread);
     }
   }
   if (!input.folderMode) {

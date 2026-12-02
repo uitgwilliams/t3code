@@ -4790,6 +4790,8 @@
   "188db618b91bf237": "Konversationen kunde inte visas",
   "86ba20bb0ac0e5d0": "Skicka feedback för att avböja den här begäran",
   "880aa376639f0b04": "Skicka ett meddelande för att avböja och styra om agenten",
+  "33199082b156a831": "Skriv till {title}…",
+  "3a894161d6278a8c": "Skriv direkt i den här tråden…",
   "ef76f7e28f1a71f7": "Startar uppgiften…",
   "f496ce44f0581269": "Kopiera promptlänk",
   "5b7dfaf95a5da994": "{title} {before} → {after} token",
@@ -4925,6 +4927,24 @@
   "dd83da696367a07f": "Försök spela ljudet igen",
   "5cb179f8751a59f6": "Spela upp ljudet",
   "df880341ff5855a4": "Inte tillgängligt · tryck på spela för att försöka igen",
+  "2fa5b9e1695371be": "Skicka hit",
+  "5d664b4aacd5874f": "Skriv till huvudtråden",
+  "f7e511c5a0bb4c86": "Tillbaka till huvudtråden",
+  "7f328d55cde75733": [
+    "Kördes av",
+    " ",
+    {
+      "t": "AppText",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ],
+  "2bf45a203a7e6313": "Meddelanden som skrivs här skickas till huvudtråden.",
+  "20882ff5d957bd7d": "Direkt till den här tråden: skrivna och dikterade meddelanden skickas hit med !direct.",
   "c789ca71fee32889": "Markdown-bild",
   "b544b6d03b40aa09": "Bilden är inte tillgänglig. {detail}",
   "280c97ea2a4db41e": "Läser in bild…",

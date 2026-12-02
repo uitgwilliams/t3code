@@ -4784,6 +4784,8 @@
   "188db618b91bf237": "Não foi possível exibir a conversa",
   "86ba20bb0ac0e5d0": "Envie um feedback para recusar esta solicitação",
   "880aa376639f0b04": "Envie uma mensagem para recusar e redirecionar o agente",
+  "33199082b156a831": "Enviar mensagem para {title}…",
+  "3a894161d6278a8c": "Enviar mensagem diretamente neste thread…",
   "ef76f7e28f1a71f7": "Iniciando a tarefa…",
   "f496ce44f0581269": "Copiar link do prompt",
   "5b7dfaf95a5da994": "{title} {before} → {after} tokens",
@@ -4919,6 +4921,24 @@
   "dd83da696367a07f": "Tentar o áudio novamente",
   "5cb179f8751a59f6": "Reproduzir áudio",
   "df880341ff5855a4": "Indisponível · toque em reproduzir para tentar novamente",
+  "2fa5b9e1695371be": "Enviar aqui",
+  "5d664b4aacd5874f": "Enviar mensagem ao thread principal",
+  "f7e511c5a0bb4c86": "Voltar ao thread principal",
+  "7f328d55cde75733": [
+    "Executado por",
+    " ",
+    {
+      "t": "AppText",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ],
+  "2bf45a203a7e6313": "As mensagens digitadas aqui vão para o thread principal.",
+  "20882ff5d957bd7d": "Direto para este thread: mensagens digitadas e ditadas vão para cá com !direct.",
   "c789ca71fee32889": "Imagem Markdown",
   "b544b6d03b40aa09": "Imagem indisponível. {detail}",
   "280c97ea2a4db41e": "Carregando a imagem…",

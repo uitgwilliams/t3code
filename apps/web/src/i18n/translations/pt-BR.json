@@ -3850,7 +3850,7 @@
   "2bf45a203a7e6313": "As mensagens digitadas aqui vão para o thread principal.",
   "8796ea8b53edac32": "Enviar aqui mesmo assim",
   "6efa0ebd49c7e226": "Enviar mensagem ao thread principal",
-  "f3db50eced3b0707": "Direto para este thread: as mensagens enviadas aqui levam o prefixo !direct. As mensagens ditadas ainda vão para o thread principal.",
+  "20882ff5d957bd7d": "Direto para este thread: mensagens digitadas e ditadas vão para cá com !direct.",
   "c232162970f84886": "Voltar ao thread principal",
   "63fd02d55f0e4417": "Vincular uma máquina a este ambiente",
   "4136b6bb217cc0b8": "Vincular {target} a este ambiente",

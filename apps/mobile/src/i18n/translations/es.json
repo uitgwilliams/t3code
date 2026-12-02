@@ -4783,6 +4783,8 @@
   "188db618b91bf237": "No se pudo mostrar la conversación",
   "86ba20bb0ac0e5d0": "Envía comentarios para rechazar esta solicitud",
   "880aa376639f0b04": "Envía un mensaje para rechazar y redirigir al agente",
+  "33199082b156a831": "Escribir a {title}…",
+  "3a894161d6278a8c": "Escribir directamente a este hilo…",
   "ef76f7e28f1a71f7": "Iniciando la tarea…",
   "f496ce44f0581269": "Copiar enlace del prompt",
   "5b7dfaf95a5da994": "{title} {before} → {after} tokens",
@@ -4918,6 +4920,24 @@
   "dd83da696367a07f": "Reintentar audio",
   "5cb179f8751a59f6": "Reproducir audio",
   "df880341ff5855a4": "No disponible · toca reproducir para reintentar",
+  "2fa5b9e1695371be": "Enviar aquí",
+  "5d664b4aacd5874f": "Escribir al hilo principal",
+  "f7e511c5a0bb4c86": "Volver al hilo principal",
+  "7f328d55cde75733": [
+    "Ejecutado por",
+    " ",
+    {
+      "t": "AppText",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ],
+  "2bf45a203a7e6313": "Los mensajes de aquí van al hilo principal.",
+  "20882ff5d957bd7d": "Directo a este hilo: los mensajes escritos y dictados van aquí con !direct.",
   "c789ca71fee32889": "Imagen de Markdown",
   "b544b6d03b40aa09": "Imagen no disponible. {detail}",
   "280c97ea2a4db41e": "Cargando la imagen…",

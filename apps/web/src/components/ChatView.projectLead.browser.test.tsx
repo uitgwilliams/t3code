@@ -1,8 +1,14 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { ProjectId } from "@t3tools/contracts";
+import {
+  ProjectId,
+  type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2ThreadStreamItem,
+} from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
+import type * as Stream from "effect/Stream";
 import { expect, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -22,13 +28,82 @@ import {
 } from "../../test/fakeEnvironment";
 import { act, render } from "../../test/render";
 
+type ThreadShellPatch = Partial<
+  Pick<OrchestrationV2ThreadShell, "delegatedFrom" | "lineage" | "createdBy">
+>;
+
+const threadPatches = vi.hoisted(() => new Map<string, ThreadShellPatch>());
+
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
-  const [actual, { fakeDriver }, Layer] = await Promise.all([
+  const [actual, contracts, { fakeDriver }, Effect, Layer, Stream] = await Promise.all([
     importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
+    import("@t3tools/contracts"),
     import("../../test/fakeEnvironment"),
+    import("effect/Effect"),
     import("effect/Layer"),
+    import("effect/Stream"),
   ]);
-  return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
+  const patchShell = (shell: OrchestrationV2ThreadShell): OrchestrationV2ThreadShell => {
+    const patch = threadPatches.get(shell.id);
+    return patch ? { ...shell, ...patch } : shell;
+  };
+  const wrappedDriver: FakeDriver = {
+    ...fakeDriver,
+    connect: (entry) =>
+      fakeDriver.connect(entry).pipe(
+        Effect.map((lease) => {
+          const baseClient = lease.session.client;
+          const client = new Proxy(baseClient, {
+            get: (target, method, receiver) => {
+              const fn = Reflect.get(target, method, receiver) as (input: never) => unknown;
+              if (method === contracts.ORCHESTRATION_V2_WS_METHODS.subscribeShell) {
+                return (input: never) =>
+                  (fn(input) as Stream.Stream<OrchestrationV2ShellStreamItem>).pipe(
+                    Stream.map((item) =>
+                      item.kind === "snapshot"
+                        ? {
+                            ...item,
+                            snapshot: {
+                              ...item.snapshot,
+                              threads: item.snapshot.threads.map(patchShell),
+                            },
+                          }
+                        : item.kind === "thread.updated"
+                          ? { ...item, thread: patchShell(item.thread) }
+                          : item,
+                    ),
+                  );
+              }
+              if (method === contracts.ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
+                return (input: never) =>
+                  (fn(input) as Stream.Stream<OrchestrationV2ThreadStreamItem>).pipe(
+                    Stream.map((item) =>
+                      item.kind === "snapshot"
+                        ? {
+                            ...item,
+                            projection: {
+                              ...item.projection,
+                              thread: {
+                                ...item.projection.thread,
+                                ...threadPatches.get(item.projection.thread.id),
+                              },
+                            },
+                          }
+                        : item,
+                    ),
+                  );
+              }
+              return fn;
+            },
+          });
+          return {
+            ...lease,
+            session: { ...lease.session, client: client as unknown as typeof lease.session.client },
+          };
+        }),
+      ),
+  };
+  return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, wrappedDriver) };
 });
 
 const dictation = vi.hoisted(() => ({
@@ -55,16 +130,44 @@ vi.mock("../speech/useEnvironmentSpeechInput", async (importOriginal) => {
   };
 });
 
-it("prefills the project lead without sending and prefixes an explicit worker message", async () => {
-  const lead = threadWithHistory("project-lead-chat", 1);
+it("shows LeadRunBanner only on delegated workers and routes typed and dictated direct messages", async () => {
+  const lead = { ...threadWithHistory("project-lead-chat", 1), title: "Server PM" };
   const worker = threadWithHistory("project-lead-worker", 1);
+  const subagentWorker = threadWithHistory("project-lead-subagent", 1);
+  const humanInPmProject = threadWithHistory("human-in-pm-project", 1);
+  const schedulesHolder = {
+    ...threadWithHistory("server-schedules-holder", 1),
+    title: "Server schedules",
+  };
+  const unrelatedAgent = threadWithHistory("unrelated-agent-thread", 1);
   const ordinaryProject = { id: ProjectId.make("ordinary-project"), title: "No Lead" };
   const ordinary = { ...threadWithHistory("ordinary-thread", 1), projectId: ordinaryProject.id };
-  using _environment = installFakeEnvironment([lead, worker, ordinary], {
-    acceptCommands: true,
-    leadThreadId: lead.id,
-    extraProjects: [ordinaryProject],
+
+  threadPatches.clear();
+  threadPatches.set(worker.id, {
+    delegatedFrom: { environmentId: ENVIRONMENT_ID, threadId: lead.id, title: lead.title },
+    createdBy: "agent",
   });
+  threadPatches.set(subagentWorker.id, {
+    lineage: {
+      rootThreadId: lead.id,
+      parentThreadId: lead.id,
+      relationshipToParent: "subagent",
+    },
+    createdBy: "agent",
+  });
+  threadPatches.set(schedulesHolder.id, { createdBy: "agent" });
+  threadPatches.set(unrelatedAgent.id, { createdBy: "agent" });
+  using _clearPatches = { [Symbol.dispose]: () => threadPatches.clear() };
+
+  using _environment = installFakeEnvironment(
+    [lead, worker, subagentWorker, humanInPmProject, schedulesHolder, unrelatedAgent, ordinary],
+    {
+      acceptCommands: true,
+      leadThreadId: lead.id,
+      extraProjects: [ordinaryProject],
+    },
+  );
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     followUpBehavior: "queue",
@@ -101,6 +204,11 @@ it("prefills the project lead without sending and prefixes an explicit worker me
   await page.getByRole("button", { name: "Send here anyway" }).click();
   await expect.element(editor).toBeVisible();
   await expect.element(editor).toHaveTextContent("Restored worker draft");
+  await expect
+    .element(
+      page.getByText("Direct to this thread: typed and dictated messages go here with !direct."),
+    )
+    .toBeVisible();
   expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
   await userEvent.click(editor);
   await userEvent.keyboard("{Control>}a{/Control}Explicit worker prompt{Enter}");
@@ -141,7 +249,7 @@ it("prefills the project lead without sending and prefixes an explicit worker me
         expect.objectContaining({
           type: "message.dispatch",
           threadId: worker.id,
-          text: "Dictated worker prompt",
+          text: "!direct Dictated worker prompt",
         }),
       ),
     );
@@ -159,7 +267,7 @@ it("prefills the project lead without sending and prefixes an explicit worker me
         expect.objectContaining({
           type: "message.dispatch",
           threadId: worker.id,
-          text: "Detached dictation",
+          text: "!direct Detached dictation",
         }),
       ),
     );
@@ -167,16 +275,30 @@ it("prefills the project lead without sending and prefixes an explicit worker me
       to: "/$environmentId/$threadId",
       params: { environmentId: ENVIRONMENT_ID, threadId: worker.id },
     });
+    dictation.submit = null;
+    await userEvent.click(editor);
+    await userEvent.keyboard("Relocked dictation{Enter}");
+    await vi.waitFor(() => expect(dictation.submit).not.toBeNull());
+    await page.getByRole("button", { name: "Back to lead" }).click();
+    await expect.element(editor).not.toBeInTheDocument();
+    await act(() => dictation.submit?.("Relocked dictation"));
+    await vi.waitFor(() =>
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({
+          type: "message.dispatch",
+          threadId: worker.id,
+          text: "Relocked dictation",
+        }),
+      ),
+    );
   } finally {
     dictation.active = false;
     dictation.submit = null;
   }
-  await page.getByRole("button", { name: "Back to lead" }).click();
-  await expect.element(editor).not.toBeInTheDocument();
   await userEvent.keyboard("{Enter}");
   expect(
     dispatchedCommands().filter((command) => command.type === "message.dispatch"),
-  ).toHaveLength(4);
+  ).toHaveLength(5);
   await page.getByRole("button", { name: "Message lead" }).click();
   await expect.element(editor).toHaveFocus();
   useComposerDraftStore.getState().setPrompt(leadRef, "Prompt to lead");
@@ -190,6 +312,45 @@ it("prefills the project lead without sending and prefixes an explicit worker me
       }),
     ),
   );
+
+  // Local subagent delegated by the PM also gets LeadRunBanner.
+  await router.navigate({
+    to: "/$environmentId/$threadId",
+    params: { environmentId: ENVIRONMENT_ID, threadId: subagentWorker.id },
+  });
+  await expect.element(page.getByText(`Answer 0 for ${subagentWorker.id}.`)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
+  await expect.element(editor).not.toBeInTheDocument();
+
+  // Human threads, schedules holder, and non-delegated agent threads in the PM project never get LeadRunBanner.
+  for (const nonWorker of [humanInPmProject, schedulesHolder, unrelatedAgent]) {
+    await router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: ENVIRONMENT_ID, threadId: nonWorker.id },
+    });
+    await expect.element(page.getByText(`Answer 0 for ${nonWorker.id}.`)).toBeVisible();
+    await expect.element(editor).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Message lead" }))
+      .not.toBeInTheDocument();
+  }
+
+  await router.navigate({
+    to: "/$environmentId/$threadId",
+    params: { environmentId: ENVIRONMENT_ID, threadId: humanInPmProject.id },
+  });
+  await userEvent.click(editor);
+  await userEvent.keyboard("Human peer prompt{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: humanInPmProject.id,
+        text: "Human peer prompt",
+      }),
+    ),
+  );
+
   await router.navigate({
     to: "/$environmentId/$threadId",
     params: { environmentId: ENVIRONMENT_ID, threadId: ordinary.id },

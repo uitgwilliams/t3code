@@ -1,7 +1,5 @@
-import { resolveProjectLead } from "./sidebar/projectLead.logic";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { LeadDirectNotice, LeadRunBanner } from "./chat/LeadRunBanner";
-import { setProjectLeadUnlocked, useProjectLeadUnlocks } from "../projectLeadStore";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -126,10 +124,16 @@ import {
 import { resolvePendingHandoff } from "@t3tools/client-runtime/handoff";
 import { HandoffRow } from "./chat/V2LifecycleRow";
 import {
+  appendLeadMessageReference,
   codexFeedbackMessage,
   deriveWorkspaceMutationId,
   isCompleteTurnItemRow,
+  isProjectLeadUnlocked,
+  resolveWorkerLead,
+  setProjectLeadUnlocked,
   shouldShowLoadEarlierControl,
+  subscribeProjectLeadUnlocks,
+  workerDelegationParentRef,
   type CodexFeedbackSubmission,
 } from "@t3tools/client-runtime/state/threads";
 import {
@@ -154,6 +158,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { BackgroundThreadContext } from "./chat/backgroundThread";
 import { WorkspaceMutationIdContext } from "./chat/ChatMarkdownMedia";
@@ -1246,17 +1251,21 @@ export default function ChatView(props: ChatViewProps) {
       ? scopeProjectRef(activeThreadEnvironmentId, activeThreadProjectId)
       : null;
   const activeProject = useProject(activeProjectRef);
-  const projectLeadId = activeProject?.leadThreadId;
-  const projectLeadRef =
-    projectLeadId == null || !isServerThread || projectLeadId === threadId
-      ? null
-      : scopeThreadRef(environmentId, projectLeadId);
-  const projectLead = useThreadShell(projectLeadRef);
-  const workerLead =
-    activeProject && projectLead
-      ? (resolveProjectLead(activeProject, [projectLead]) ?? null)
-      : null;
-  const unlockedForLead = useProjectLeadUnlocks((keys) => keys.has(routeThreadKey));
+  const delegationParentRef = isServerThread ? workerDelegationParentRef(activeThread) : null;
+  const delegationParent = useThreadShell(delegationParentRef);
+  const delegationParentProjectRef = delegationParent
+    ? scopeProjectRef(delegationParent.environmentId, delegationParent.projectId)
+    : null;
+  const delegationParentProject = useProject(delegationParentProjectRef);
+  const workerLead = resolveWorkerLead(delegationParentProject, delegationParent, activeThread);
+  const projectLeadRef = workerLead
+    ? scopeThreadRef(workerLead.environmentId, workerLead.id)
+    : null;
+  const unlockedForLead = useSyncExternalStore(
+    subscribeProjectLeadUnlocks,
+    () => isProjectLeadUnlocked(routeThreadKey),
+    () => false,
+  );
   const directToWorker = workerLead !== null && unlockedForLead;
   function messageProjectLead() {
     if (!projectLeadRef || !workerLead || !activeThread) return;
@@ -1264,7 +1273,7 @@ export default function ChatView(props: ChatViewProps) {
     const previous = store.getComposerDraft(projectLeadRef)?.prompt ?? "";
     const reference = formatThreadLink(routeThreadRef, activeThread.title);
     requestComposerFocusOnNavigation(projectLeadRef);
-    store.setPrompt(projectLeadRef, `${previous ? `${previous}\n\n` : ""}Re: ${reference}\n`);
+    store.setPrompt(projectLeadRef, appendLeadMessageReference(previous, reference));
     void navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(projectLeadRef),

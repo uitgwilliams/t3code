@@ -2493,8 +2493,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       event,
       onSend: (sendEvent) => {
         providerInputRejectedRef.current = false;
-        const send =
-          options?.afterDictation || options?.deferred ? onSend : (onExplicitSend ?? onSend);
+        const send = options?.deferred ? onSend : (onExplicitSend ?? onSend);
         send(
           sendEvent,
           dispatchMode ??

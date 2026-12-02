@@ -1,13 +1,12 @@
+import {
+  directMessageForSubmission,
+  getProjectLeadUnlockToken,
+  prefixDirectMessage,
+  setProjectLeadUnlocked,
+} from "@t3tools/client-runtime/state/threads";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
-
-import {
-  directMessageForSubmission,
-  prefixDirectMessage,
-  setProjectLeadUnlocked,
-  useProjectLeadUnlocks,
-} from "../../projectLeadStore";
 import { makeThreadFixture } from "../../test-fixtures";
 import {
   LEAD_MEMBER_PREVIEW_COUNT,
@@ -23,10 +22,25 @@ import {
 } from "./projectLead.logic";
 
 const now = "2026-11-30T18:00:00.000Z";
-const lead = makeThreadFixture({ id: ThreadId.make("lead") });
+const lead = makeThreadFixture({ id: ThreadId.make("lead"), title: "Server PM" });
 const worker = makeThreadFixture({
   id: ThreadId.make("worker"),
   delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
+});
+const localSubagentWorker = makeThreadFixture({
+  id: ThreadId.make("local-subagent-worker"),
+  createdBy: "agent",
+  lineage: { rootThreadId: lead.id, parentThreadId: lead.id, relationshipToParent: "subagent" },
+});
+const schedulesHolder = makeThreadFixture({
+  id: ThreadId.make("schedules-holder"),
+  title: "Server schedules",
+  createdBy: "agent",
+});
+const unrelatedAgentThread = makeThreadFixture({
+  id: ThreadId.make("agent-other"),
+  title: "Standalone agent thread",
+  createdBy: "agent",
 });
 const unmanaged = makeThreadFixture();
 const completed = {
@@ -57,9 +71,12 @@ describe("project lead groups", () => {
     ).toBeUndefined();
   });
 
-  it("nests the lead's workers and listed peers while honoring triage", () => {
+  it("nests only the lead's delegated workers while keeping non-workers as peers", () => {
     expect(leadMemberKind(lead, worker, now)).toBe("worker");
-    expect(leadMemberKind(lead, unmanaged, now)).toBe("unmanaged");
+    expect(leadMemberKind(lead, localSubagentWorker, now)).toBe("worker");
+    expect(leadMemberKind(lead, unmanaged, now)).toBeNull();
+    expect(leadMemberKind(lead, schedulesHolder, now)).toBeNull();
+    expect(leadMemberKind(lead, unrelatedAgentThread, now)).toBeNull();
     expect(leadMemberKind(lead, { ...worker, pinnedAt: now }, now)).toBeNull();
     const pinned = { ...worker, pinnedAt: now };
     const project = {
@@ -210,7 +227,7 @@ describe("project lead groups", () => {
     expect(expandedAll.canShowLess).toBe(true);
   });
 
-  it("counts only workers, not unmanaged project threads", () => {
+  it("keeps non-workers out of PM groups and counts only delegated workers", () => {
     const runtime = {
       status: "running" as const,
       activeRunId: null,
@@ -220,6 +237,12 @@ describe("project lead groups", () => {
       updatedAt: now,
     };
     const runningUnmanaged = { ...unmanaged, id: ThreadId.make("running-unmanaged"), runtime };
+    const runningHolder = { ...schedulesHolder, id: ThreadId.make("running-holder"), runtime };
+    const runningAgentOther = {
+      ...unrelatedAgentThread,
+      id: ThreadId.make("running-agent-other"),
+      runtime,
+    };
     const runningWorker = { ...worker, id: ThreadId.make("running-worker"), runtime };
     const project = {
       id: lead.projectId,
@@ -240,15 +263,15 @@ describe("project lead groups", () => {
         now,
         folderMode: true,
       }).byLead.get(projectLeadThreadKey(lead))!;
-    const unmanagedOnly = plan([runningUnmanaged]);
-    expect(unmanagedOnly.members.map((thread) => thread.id)).toEqual([runningUnmanaged.id]);
-    expect(visibleLeadMembers(unmanagedOnly, null, false, false).counts).toEqual({
+    const nonWorkersOnly = plan([runningUnmanaged, runningHolder, runningAgentOther]);
+    expect(nonWorkersOnly.members).toEqual([]);
+    expect(visibleLeadMembers(nonWorkersOnly, null, false, false).counts).toEqual({
       working: 0,
       waiting: 0,
       done: 0,
     });
-    const mixed = plan([runningUnmanaged, runningWorker]);
-    expect(mixed.members).toHaveLength(2);
+    const mixed = plan([runningUnmanaged, runningHolder, runningAgentOther, runningWorker]);
+    expect(mixed.members.map((thread) => thread.id)).toEqual([runningWorker.id]);
     expect(visibleLeadMembers(mixed, null, true, false).counts.working).toBe(1);
   });
 
@@ -267,7 +290,7 @@ describe("project lead groups", () => {
     expect(collapsed.visibleMembers).toEqual([members[2]]);
   });
 
-  it("plans PM groups with all non-pinned non-snoozed project threads and reports missing leads", () => {
+  it("plans PM groups with only non-pinned non-snoozed workers and reports missing leads", () => {
     const project = {
       id: lead.projectId,
       environmentId: lead.environmentId,
@@ -294,7 +317,17 @@ describe("project lead groups", () => {
     };
     const planned = planSidebarLeadGroups({
       configuredProjects: [project],
-      threads: [lead, worker, unmanaged, pinnedWorker, snoozedWorker, settledWorker],
+      threads: [
+        lead,
+        worker,
+        localSubagentWorker,
+        unmanaged,
+        schedulesHolder,
+        unrelatedAgentThread,
+        pinnedWorker,
+        snoozedWorker,
+        settledWorker,
+      ],
       renderedThreads: [lead],
       now,
       folderMode: true,
@@ -302,13 +335,13 @@ describe("project lead groups", () => {
     const group = planned.byLead.get(projectLeadThreadKey(lead));
     expect(group?.members.map((thread) => thread.id)).toEqual([
       worker.id,
-      unmanaged.id,
+      localSubagentWorker.id,
       settledWorker.id,
     ]);
     expect(planned.memberKeys).toEqual(
       new Set([
         projectLeadThreadKey(worker),
-        projectLeadThreadKey(unmanaged),
+        projectLeadThreadKey(localSubagentWorker),
         projectLeadThreadKey(settledWorker),
       ]),
     );
@@ -355,7 +388,7 @@ it.each([
 ] as const)("handles a %s submission for %s", (state, text, expected) => {
   const key = "test-worker";
   setProjectLeadUnlocked(key, true);
-  const unlocked = useProjectLeadUnlocks.getState().get(key);
+  const unlocked = getProjectLeadUnlockToken(key);
   try {
     if (state !== "valid" && state !== "other thread") {
       setProjectLeadUnlocked(key, false);
@@ -365,7 +398,7 @@ it.each([
       directMessageForSubmission(
         text,
         state === "other thread" ? "other-worker" : key,
-        state === "missing" ? useProjectLeadUnlocks.getState().get(key) : unlocked,
+        state === "missing" ? getProjectLeadUnlockToken(key) : unlocked,
       ),
     ).toBe(expected);
   } finally {

@@ -4784,6 +4784,8 @@
   "188db618b91bf237": "La conversation n’a pas pu être affichée",
   "86ba20bb0ac0e5d0": "Envoyez un commentaire pour refuser cette demande",
   "880aa376639f0b04": "Envoyez un message pour refuser et réorienter l’agent",
+  "33199082b156a831": "Écrire à {title}…",
+  "3a894161d6278a8c": "Écrire directement dans ce fil…",
   "ef76f7e28f1a71f7": "Démarrage de la tâche…",
   "f496ce44f0581269": "Copier le lien du prompt",
   "5b7dfaf95a5da994": "{title} {before} → {after} jetons",
@@ -4919,6 +4921,24 @@
   "dd83da696367a07f": "Relancer l’audio",
   "5cb179f8751a59f6": "Lire l’audio",
   "df880341ff5855a4": "Indisponible · touchez Lecture pour réessayer",
+  "2fa5b9e1695371be": "Envoyer ici",
+  "5d664b4aacd5874f": "Écrire au fil principal",
+  "f7e511c5a0bb4c86": "Revenir au fil principal",
+  "7f328d55cde75733": [
+    "Exécuté par",
+    " ",
+    {
+      "t": "AppText",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ],
+  "2bf45a203a7e6313": "Les messages saisis ici sont envoyés au fil principal.",
+  "20882ff5d957bd7d": "Envoi direct à ce fil : les messages saisis et dictés sont envoyés ici avec !direct.",
   "c789ca71fee32889": "Image Markdown",
   "b544b6d03b40aa09": "Image indisponible. {detail}",
   "280c97ea2a4db41e": "Chargement de l’image…",

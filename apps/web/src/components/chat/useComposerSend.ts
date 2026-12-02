@@ -1,4 +1,3 @@
-import { directMessageForSubmission, useProjectLeadUnlocks } from "../../projectLeadStore";
 import * as Equal from "effect/Equal";
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -44,6 +43,8 @@ import {
   sendApprovalFeedback,
 } from "@t3tools/client-runtime/state/thread-requests";
 import {
+  directMessageForSubmission,
+  getProjectLeadUnlockToken,
   parseCodexFeedbackCommand,
   submitCodexFeedback,
   type CodexFeedbackSubmission,
@@ -1722,7 +1723,7 @@ export function useComposerSend(input: ComposerSendInput) {
             attachments: turnAttachmentsResult.value,
             ...withMessageContext({
               text:
-                messageTextForSend.trim() !== "" && input.directToWorker && !detachedOverride
+                messageTextForSend.trim() !== "" && input.directToWorker
                   ? directMessageForSubmission(
                       outgoingMessageText,
                       scopedThreadKey(scopeThreadRef(environmentId, threadIdForSend)),
@@ -2083,22 +2084,43 @@ export function useComposerSend(input: ComposerSendInput) {
     if (result === false || result === "moved" || !draftReady || !sameRoute) return;
     return sendWithEnvironmentRefreshLatest(...args);
   };
+  const readDirectPermission = (hasText: boolean) =>
+    input.directToWorker &&
+    !activePendingUserInput &&
+    pendingApprovals.length === 0 &&
+    !queuedRunEdit.isEditing &&
+    hasText
+      ? getProjectLeadUnlockToken(routeThreadKey)
+      : undefined;
   // No load-balancing refresh: it bails once the draft is no longer displayed, which is the
   // only time a detached send runs, so the draft keeps the environment it was dictated for.
-  const captureDetachedSend = useStableCallback(() => onSend);
+  const captureDetachedSend = useStableCallback(() => {
+    const capturedPermission = readDirectPermission(true);
+    return (
+      e?: { preventDefault: () => void },
+      dispatchMode?: ComposerDispatchMode,
+      submissionIntent?: ComposerSubmissionIntent,
+      directAnnotation?: {
+        annotation: PreviewAnnotationPayload;
+        image: ComposerImageAttachment | null;
+      },
+      detachedOverride?: DetachedSend,
+    ) =>
+      onSend(
+        e,
+        dispatchMode,
+        submissionIntent,
+        directAnnotation,
+        detachedOverride,
+        capturedPermission,
+      );
+  });
   const onExplicitSend = (
     event?: { preventDefault: () => void },
     mode?: ComposerDispatchMode,
     intent?: ComposerSubmissionIntent,
   ) => {
-    const directPermission =
-      input.directToWorker &&
-      !activePendingUserInput &&
-      pendingApprovals.length === 0 &&
-      !queuedRunEdit.isEditing &&
-      promptRef.current.trim() !== ""
-        ? useProjectLeadUnlocks.getState().get(routeThreadKey)
-        : undefined;
+    const directPermission = readDirectPermission(promptRef.current.trim() !== "");
     return onSendWithRouting(event, mode, intent, undefined, undefined, directPermission);
   };
   return { onSend: onSendWithRouting, onExplicitSend, captureDetachedSend };

@@ -37,10 +37,16 @@ import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connect
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { HandoffEndpoints } from "@t3tools/client-runtime/handoff";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  appendLeadMessageReference,
   childThreadInputsTitle,
+  isProjectLeadUnlocked,
+  setProjectLeadUnlocked,
+  subscribeProjectLeadUnlocks,
   type CodexFeedbackSubmission,
 } from "@t3tools/client-runtime/state/threads";
+import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
 import { resolveProviderSkillsForCwd } from "@t3tools/client-runtime/providerSkills";
 import type { LegendListRef } from "@legendapp/list/react-native";
@@ -141,9 +147,12 @@ import type { StatusTone } from "../../components/StatusPill";
 import {
   captureComposerDraftInsertion,
   getComposerDraftSnapshot,
+  setComposerDraftText,
   setFreshSessionPending,
   insertComposerDraftText,
 } from "../../state/use-composer-drafts";
+import { useWorkerProjectLead } from "../../state/use-worker-project-lead";
+import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { assistantCitationDraftWithinLimit } from "../../lib/composerContext";
 import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import type { AssistantCitation } from "@t3tools/contracts";
@@ -196,6 +205,7 @@ import { ComposerFeedback } from "./ComposerFeedback";
 import { ComposerUsageLimits } from "./ComposerUsageLimits";
 import { PendingUserInputCard } from "./PendingUserInputCard";
 import { ProviderSubagentBar } from "./ProviderSubagentBar";
+import { ThreadLeadDirectNotice, ThreadLeadRunBanner } from "./ThreadLeadRunBanner";
 import { ThreadCreationFailedCard } from "./ThreadCreationFailedCard";
 import {
   FLOATING_WORKING_CONTROL_COVERAGE,
@@ -455,6 +465,7 @@ function ThreadDetailBody(
   const [composerOwnsKeyboard, setComposerOwnsKeyboard] = useState(false);
   if (sidebarSearchActive && composerOwnsKeyboard) setComposerOwnsKeyboard(false);
   const navigation = useNavigation();
+  const selectDetail = useSelectWorkspaceDetail();
   const openLinkedThread = useOpenLinkedThread();
   const openInspector = useOpenThreadInspector();
   const { session: voiceInputSession } = useGlobalVoiceInput();
@@ -547,6 +558,44 @@ function ThreadDetailBody(
   const defaultComposerEditorRef = useRef<ComposerEditorHandle>(null);
   const composerEditorRef = props.draftMode?.editorRef ?? defaultComposerEditorRef;
   const isProviderSubagent = isProviderNativeSubagentThread(props.selectedThread.source);
+  const workerLead = useWorkerProjectLead(props.draftMode ? null : props.selectedThread);
+  const unlockedForLead = useSyncExternalStore(
+    subscribeProjectLeadUnlocks,
+    () => isProjectLeadUnlocked(selectedThreadKey),
+    () => false,
+  );
+  const directToWorker = workerLead !== null && unlockedForLead;
+  const showLeadBannerArea =
+    !props.draftMode &&
+    workerLead !== null &&
+    !props.activePendingApproval &&
+    !props.activePendingUserInput;
+  const openProjectLead = () => {
+    if (!workerLead) return;
+    Keyboard.dismiss();
+    selectDetail({
+      name: "Thread",
+      params: { environmentId: workerLead.environmentId, threadId: workerLead.id },
+    });
+  };
+  const messageProjectLead = () => {
+    if (!workerLead) return;
+    const leadKey = scopedThreadKey(workerLead.environmentId, workerLead.id);
+    const previous = getComposerDraftSnapshot(leadKey).text;
+    const reference = formatThreadLink(
+      scopeThreadRef(props.environmentId, props.selectedThread.id),
+      props.selectedThread.title,
+    );
+    setComposerDraftText(leadKey, appendLeadMessageReference(previous, reference));
+    openProjectLead();
+  };
+  const unlockProjectLead = () => {
+    setProjectLeadUnlocked(selectedThreadKey, true);
+    composerEditorRef.current?.focus();
+  };
+  const lockProjectLead = () => {
+    setProjectLeadUnlocked(selectedThreadKey, false);
+  };
   const editingRunId = props.queuedRunEdit?.runId ?? null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the composer editor on the next animation frame when a queued run edit starts
   useEffect(() => {
@@ -1965,6 +2014,26 @@ function ThreadDetailBody(
                     </View>
                   ) : (
                     <>
+                      {showLeadBannerArea && workerLead ? (
+                        <View
+                          className="self-center px-3 pb-1.5"
+                          style={{
+                            width: "100%",
+                            maxWidth: contentMaxWidth,
+                          }}
+                        >
+                          {directToWorker ? (
+                            <ThreadLeadDirectNotice onLock={lockProjectLead} />
+                          ) : (
+                            <ThreadLeadRunBanner
+                              title={workerLead.title}
+                              onOpenLead={openProjectLead}
+                              onUnlock={unlockProjectLead}
+                              onMessageLead={messageProjectLead}
+                            />
+                          )}
+                        </View>
+                      ) : null}
                       <ThreadComposer
                         isDraft={Boolean(props.draftMode)}
                         canOperateThread={props.canOperateThread}
@@ -1975,7 +2044,11 @@ function ThreadDetailBody(
                             ? props.activePendingApproval.supportsFeedback
                               ? gt("Send feedback to decline this request")
                               : gt("Send a message to decline and redirect the agent")
-                            : gt("Ask anything")
+                            : showLeadBannerArea && !directToWorker && workerLead
+                              ? gt("Message {title}…", { title: workerLead.title })
+                              : showLeadBannerArea && directToWorker
+                                ? gt("Message this thread directly…")
+                                : gt("Ask anything")
                         }
                         contentMaxWidth={contentMaxWidth}
                         draftControls={props.draftMode?.controls(draftViewportHeight)}

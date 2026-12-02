@@ -74,10 +74,7 @@ export function LeadDirectNotice({ onLock }: { onLock: () => void }) {
           <TriangleAlertIcon />
         </ComposerBanner.Icon>
         <ComposerBanner.Content className="text-warning-foreground">
-          <T>
-            Direct to this thread: messages you send here go with !direct. Dictated messages still
-            go to the lead.
-          </T>
+          <T>Direct to this thread: typed and dictated messages go here with !direct.</T>
         </ComposerBanner.Content>
         <ComposerBanner.Actions>
           <Button size="xs" variant="ghost" onClick={onLock}>

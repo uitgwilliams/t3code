@@ -582,6 +582,8 @@ function useSidebarThreads(input: {
   const {
     configuredProjects,
     resolvedLeadProjectKeys,
+    folderLeadKeys,
+    folderProjectKeys,
     unpinnedFolderLeads,
     partition,
     folders,
@@ -629,6 +631,14 @@ function useSidebarThreads(input: {
   const visibleWorkingThreads = workingShelfExpanded
     ? workingThreads
     : routeThreadOnly(workingThreads, routeRowThreadKey);
+  const unfolderedActiveThreads =
+    folderProjectKeys === null
+      ? EMPTY_THREADS
+      : activeThreads.filter(
+          (thread) =>
+            !folderLeadKeys.has(projectLeadThreadKey(thread)) &&
+            !folderProjectKeys.has(`${thread.environmentId}:${thread.projectId}`),
+        );
   const projectFolders =
     folders?.map(({ group, collapsed, sorted, retained, showAll, previewCount }) => {
       const topLevel = withoutMembers(sorted);
@@ -674,7 +684,11 @@ function useSidebarThreads(input: {
     ...new Map(
       [
         ...visibleRows(pinnedThreads),
-        ...visibleRows(projectFolders === null ? activeThreads : unpinnedFolderLeads),
+        ...visibleRows(
+          projectFolders === null
+            ? activeThreads
+            : [...unpinnedFolderLeads, ...unfolderedActiveThreads],
+        ),
         ...visibleRows(folderThreads(true)),
         ...visibleRows(visibleWorkingThreads),
         ...visibleRows(visibleSnoozedThreads),
@@ -701,6 +715,7 @@ function useSidebarThreads(input: {
     configuredProjects,
     resolvedLeadProjectKeys,
     unpinnedFolderLeads,
+    unfolderedActiveThreads,
     leadGroups,
     leadDisplay,
     snoozedThreads: snoozedCandidates,
@@ -883,6 +898,14 @@ function useSidebarThreadPlan(
               resolvedLeadProjectKeys.has(`${project.environmentId}:${project.id}`),
             ),
         );
+  const folderProjectKeys =
+    leaderlessFolderGroups === null
+      ? null
+      : new Set(
+          leaderlessFolderGroups.flatMap((group) =>
+            group.memberProjectRefs.map((ref) => `${ref.environmentId}:${ref.projectId}`),
+          ),
+        );
   const folders =
     leaderlessFolderGroups === null
       ? null
@@ -941,6 +964,8 @@ function useSidebarThreadPlan(
   return {
     configuredProjects,
     resolvedLeadProjectKeys,
+    folderLeadKeys,
+    folderProjectKeys,
     unpinnedFolderLeads,
     partition,
     folders,
@@ -1661,6 +1686,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     configuredProjects,
     resolvedLeadProjectKeys,
     unpinnedFolderLeads,
+    unfolderedActiveThreads,
     leadGroups,
     leadDisplay,
     toggleLeadGroup,
@@ -2464,6 +2490,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const listMotionLayoutKey = [
     sidebarListItemsKey,
     unpinnedFolderLeads.map(threadShellKey).join(","),
+    unfolderedActiveThreads.map(threadShellKey).join(","),
     [...leadDisplay]
       .map(
         ([key, display]) =>
@@ -4248,6 +4275,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               ? "settled"
                               : "active";
                           items.push(renderLeadAwareRow(lead, section));
+                        }
+                        for (const thread of unfolderedActiveThreads) {
+                          items.push(renderLeadAwareRow(thread, "active"));
                         }
                         renderFolders(true);
                         continue;
