@@ -345,10 +345,13 @@ const delegatedWatchFixture = Effect.fnUntraced(function* (fixtureId: string) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const sink = yield* EventSink.EventSinkV2;
   const projectId = ProjectId.make(`runtime-delegated-pr-watch-${fixtureId}`);
+  const workspaceRoot = yield* Effect.flatMap(FileSystem.FileSystem, (fileSystem) =>
+    fileSystem.makeTempDirectoryScoped({ prefix: "t3-delegated-pr-watch-" }),
+  ).pipe(Effect.provide(NodeServices.layer));
   yield* seedProject({
     projectId,
     title: "Delegated PR watch",
-    workspaceRoot: "/workspace/delegated-pr-watch",
+    workspaceRoot,
     defaultModelSelection: null,
     createdAt: "2026-10-01T00:00:00.000Z",
   });
