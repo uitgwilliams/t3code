@@ -6,6 +6,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
+import { PROJECT_LEAD_DELIVERY_ID_PREFIX } from "./projectLeadRedirect.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import type {
@@ -573,6 +574,10 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadAttachmentIds: (
     threadId: ThreadId,
     options?: { readonly includeShownByLiveFork?: boolean },
+  ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
+  readonly getRedirectAttachmentReferences: (
+    threadId: ThreadId,
+    attachmentIds: ReadonlyArray<string>,
   ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
   readonly getThreadHistoryPage: (
     threadId: ThreadId,
@@ -7223,6 +7228,63 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
     );
 
+    const getRedirectAttachmentReferences: ProjectionStoreV2Shape["getRedirectAttachmentReferences"] =
+      Effect.fn("ProjectionStore.getRedirectAttachmentReferences")(
+        function* (threadId, attachmentIds) {
+          if (attachmentIds.length === 0) return [];
+          // The delivery id encodes the worker message's key. Use the message-id index
+          // to check both ends of redirects without walking unrelated transcripts.
+          const matches = yield* sql<{
+            id: string;
+            thread_id: ThreadId;
+            deleted_at: string | null;
+            ordinal: number;
+          }>`
+            WITH deliveries AS (
+              SELECT thread_id, message_id,
+                substr(message_id, ${PROJECT_LEAD_DELIVERY_ID_PREFIX.length + 1}) AS source
+              FROM orchestration_v2_projection_messages
+              WHERE message_id GLOB ${PROJECT_LEAD_DELIVERY_ID_PREFIX + "*"}
+            ), redirects AS (
+              SELECT thread_id, message_id FROM deliveries
+              UNION ALL
+              SELECT json_extract(source, '$[0]'), json_extract(source, '$[1]')
+              FROM deliveries WHERE json_valid(source)
+            )
+            SELECT DISTINCT candidate.value AS id, thread.thread_id, thread.deleted_at,
+              COALESCE(run.ordinal, -1) AS ordinal
+            FROM redirects
+            JOIN orchestration_v2_projection_messages AS message
+              ON message.message_id = redirects.message_id AND message.thread_id = redirects.thread_id
+            JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = message.thread_id
+            LEFT JOIN orchestration_v2_projection_runs AS run
+              ON run.run_id = message.run_id AND run.thread_id = thread.thread_id
+            CROSS JOIN json_each(message.payload_json, '$.attachments') AS attachment
+            JOIN json_each(${encodeIdList(attachmentIds)}) AS candidate
+              ON candidate.value = json_extract(attachment.value, '$.id')
+            WHERE thread.thread_id <> ${threadId}
+          `;
+          const retained = new Set<string>();
+          const forkOrdinals = new Map<ThreadId, number | null>();
+          for (const match of matches) {
+            if (retained.has(match.id)) continue;
+            if (match.deleted_at === null) {
+              retained.add(match.id);
+              continue;
+            }
+            let through = forkOrdinals.get(match.thread_id);
+            if (through === undefined) {
+              through = (yield* lastRunsShownByLiveForks(match.thread_id, threadId)).with_fork;
+              forkOrdinals.set(match.thread_id, through);
+            }
+            if (through !== null && match.ordinal <= through) retained.add(match.id);
+          }
+          return [...retained];
+        },
+        (effect, threadId) =>
+          sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
+      );
+
     const getMessagesById = Effect.fn("ProjectionStore.getMessagesById")(
       function* (threadId: ThreadId, messageIds: ReadonlyArray<MessageId>) {
         if (messageIds.length === 0)
@@ -10409,6 +10471,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       searchThread: readOnReader(searchThread),
       searchThreadStream,
       getThreadAttachmentIds: readOnReader(getThreadAttachmentIds),
+      getRedirectAttachmentReferences: readOnReader(getRedirectAttachmentReferences),
     } satisfies ProjectionStoreV2Shape;
   }),
 );

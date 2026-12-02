@@ -1,9 +1,11 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ChatAttachmentId,
   CommandId,
   EnvironmentId,
   EventId,
+  IDLE_COMPACTION_TEXT,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -13,13 +15,22 @@ import {
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 
+import { resolveAttachmentPath } from "../attachmentStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as DeviceService from "../device/DeviceService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as PreviewManager from "../preview/Manager.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as TerminalManager from "../terminal/Manager.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as EffectWorker from "./EffectWorker.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import { HumanMessageEnvironment } from "./UserInputProvenance.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -40,6 +51,29 @@ const layer = Layer.merge(
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
     { databaseLayer: database, runEffectWorker: false },
   ),
+);
+const layerCleanup = layer.pipe(
+  Layer.provide(
+    ResourceCleanupService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
+          Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
+          Layer.mock(DeviceService.DeviceService)({ sessionsForThread: () => Effect.succeed([]) }),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+            deleteForThread: () => Effect.void,
+          }),
+        ),
+      ),
+    ),
+  ),
+  Layer.provideMerge(
+    Layer.effect(
+      ServerConfig.ServerConfig,
+      ProviderReplayHarness.makeReplayServerConfig("redirect-attachment-cleanup"),
+    ),
+  ),
+  Layer.provideMerge(NodeServices.layer),
 );
 
 const environmentId = EnvironmentId.make("environment");
@@ -227,6 +261,114 @@ describe("project lead message routing", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect.each(["delete worker", "edit lead queue"] as const)(
+    "keeps a redirected upload until its last reference is removed when we %s first",
+    (first) =>
+      Effect.gen(function* () {
+        const { orchestrator, message, send, records } = yield* setup();
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const attachment = {
+          id: ChatAttachmentId.make("worker-11111111-1111-4111-8111-111111111111-txt"),
+          name: "notes.txt",
+          mimeType: "text/plain",
+          sizeBytes: 10,
+          type: "file",
+        } as const;
+        const path = resolveAttachmentPath({ attachmentsDir, attachment });
+        if (path === null) return yield* Effect.die("Missing test attachment path");
+        yield* fileSystem.writeFileString(path, "lead notes");
+        yield* send(
+          message("lead-is-busy", { threadId: leadId, dispatchMode: { type: "defer_start" } }),
+        );
+        yield* send(message("with-file", { attachments: [attachment] }));
+        const queued = (yield* records(leadId)).runs.find((run) => run.status === "queued");
+        if (queued === undefined) return yield* Effect.die("Missing queued lead run");
+        const deleteThread = (threadId: ThreadId) =>
+          orchestrator.dispatch({
+            type: "thread.delete",
+            commandId: CommandId.make(`delete:${threadId}`),
+            threadId,
+          });
+        const edit = orchestrator.dispatch({
+          type: "queued-run.edit",
+          commandId: CommandId.make("drop-forwarded-attachment"),
+          threadId: leadId,
+          runId: queued.id,
+          text: "Proceed without the attachment.",
+          attachments: [],
+        });
+        yield* first === "delete worker" ? deleteThread(workerId) : edit;
+        yield* worker.drain();
+        assert.equal(yield* fileSystem.readFileString(path), "lead notes");
+        yield* first === "delete worker" ? deleteThread(leadId) : deleteThread(workerId);
+        yield* worker.drain();
+        assert.isFalse(yield* fileSystem.exists(path));
+      }).pipe(Effect.provide(layerCleanup)),
+  );
+
+  it.effect.each([
+    [IDLE_COMPACTION_TEXT, "web"],
+    ["/logout", "web"],
+    ["/goal Work on this thread", "web"],
+    ["  /context all", "mobile"],
+    ["/plugin:command.v2", "web"],
+  ] as const)("runs %s on the worker when sent from %s", ([text, creationSource]) =>
+    Effect.gen(function* () {
+      const { message, send, records } = yield* setup();
+      yield* send(message("native-command", { text, creationSource }));
+      const worker = yield* records(workerId);
+      assert.deepEqual(
+        worker.runs.map((run) => run.userMessageId),
+        ["native-command"],
+      );
+      assert.equal(worker.messages[0]?.text, text);
+      assert.isEmpty((yield* records(leadId)).messages);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps a resumed run and subsequent queue edits on the worker", () =>
+    Effect.gen(function* () {
+      const { message, send, records, orchestrator } = yield* setup();
+      yield* send(message("start-worker", { text: "!direct Start on this worker." }));
+      const source = (yield* records(workerId)).runs[0];
+      if (source === undefined) return yield* Effect.die("Missing worker run");
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("stop-worker"),
+        threadId: workerId,
+      });
+      yield* send(message("resume-worker", { manualContinuationOfRunId: source.id }));
+      const resumed = (yield* records(workerId)).runs[1];
+      assert.equal(resumed?.manualContinuationOfRunId, source.id);
+
+      const queued = message("queued-worker", {
+        text: "!direct Keep this on the worker.",
+        dispatchMode: { type: "queue_after_active" },
+      });
+      yield* send(queued);
+      const run = (yield* records(workerId)).runs.find(
+        (run) => run.userMessageId === queued.messageId,
+      );
+      if (run === undefined) return yield* Effect.die("Missing queued worker run");
+      yield* orchestrator
+        .dispatch({
+          type: "queued-run.edit",
+          commandId: CommandId.make("edit-worker"),
+          threadId: workerId,
+          runId: run.id,
+          text: "Edited without the direct prefix.",
+        })
+        .pipe(Effect.provideService(HumanMessageEnvironment, environmentId));
+      assert.equal(
+        (yield* records(workerId)).messages.find((item) => item.id === queued.messageId)?.text,
+        "Edited without the direct prefix.",
+      );
+      assert.isEmpty((yield* records(leadId)).messages);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect.each(["web", "mobile"] as const)(
     "acknowledges the original %s message and shows the lead notice in replay and history",
     (creationSource) =>
@@ -338,16 +480,18 @@ describe("project lead message routing", () => {
       }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("passes the direct prefix through and preserves the token boundary", () =>
+  it.effect("redirects ordinary prompts while preserving the direct prefix boundary", () =>
     Effect.gen(function* () {
       const { message, send, records } = yield* setup();
       yield* send(message("direct", { text: "!direct\nProceed here." }));
       yield* send(message("not-direct", { text: "!directly" }));
+      yield* send(message("file-path", { text: "/src/example.ts needs a fix." }));
       const worker = yield* records(workerId);
       assert.isTrue(worker.messages.some((item) => item.text === "!direct\nProceed here."));
       const lead = yield* records(leadId);
-      assert.lengthOf(lead.messages, 1);
-      assert.include(lead.messages[0]?.text, "message ID: not-direct");
+      assert.lengthOf(lead.messages, 2);
+      assert.isTrue(lead.messages.some((item) => item.text.includes("message ID: not-direct")));
+      assert.isTrue(lead.messages.some((item) => item.text.includes("message ID: file-path")));
     }).pipe(Effect.provide(layer)),
   );
 

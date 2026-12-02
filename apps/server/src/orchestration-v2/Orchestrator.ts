@@ -90,7 +90,7 @@ import {
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { threadToolOverridesEqual } from "@t3tools/shared/agentTools";
-import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { isSlashCommandPrompt, modelSelectionsEqual } from "@t3tools/shared/model";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { modelSwitchSince } from "./modelSwitch.ts";
 import {
@@ -132,6 +132,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
+import { redirectMessageId } from "./projectLeadRedirect.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -1759,12 +1760,6 @@ function canRouteProjectLeadMessage(thread: OrchestrationV2AppThread): boolean {
     thread.deletedAt === null &&
     thread.handoff?.state !== "departing" &&
     thread.handoff?.state !== "departed"
-  );
-}
-
-function redirectMessageId(command: MessageDispatch, kind: "notice" | "delivery"): MessageId {
-  return MessageId.make(
-    `project-lead-redirect:${kind}:${JSON.stringify([command.threadId, command.messageId])}`,
   );
 }
 
@@ -7596,7 +7591,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const resolveProjectLeadRedirect = Effect.fn("Orchestrator.resolveProjectLeadRedirect")(
     function* (command: MessageDispatch, environmentId: EnvironmentId) {
-      if (/^!direct(?:\s|$)/u.test(command.text)) return;
+      if (
+        (command.attachments.length === 0 && isSlashCommandPrompt(command.text.trim())) ||
+        /^!direct(?:\s|$)/u.test(command.text)
+      )
+        return;
       const worker = yield* findThread(command.threadId);
       if (
         worker === null ||

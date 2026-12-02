@@ -702,8 +702,12 @@ export const layerExecutor: Layer.Layer<
                     })
                   : [],
               );
+              const candidates = request.attachmentIds.filter((id) => !referenced.has(id));
+              const redirected = new Set(
+                yield* projectionStore.getRedirectAttachmentReferences(effect.threadId, candidates),
+              );
               yield* resourceCleanup.cleanupAttachments(
-                request.attachmentIds.filter((id) => !referenced.has(id)),
+                candidates.filter((id) => !redirected.has(id)),
               );
             }).pipe(
               Effect.mapError(
