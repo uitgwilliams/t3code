@@ -3,7 +3,7 @@ import { resolveThreadCurrentPullRequestLink } from "@t3tools/client-runtime/thr
 import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId, ProjectId, ThreadPullRequestLink } from "@t3tools/contracts";
 import { ChevronDownIcon } from "lucide-react";
-import { useGT, useMessages } from "gt-react";
+import { plural, part, useGT, useMessages } from "gt-react";
 
 import {
   isSettledWithoutChecks,
@@ -54,28 +54,24 @@ export function ThreadCiProgress({
   const observedAt = result?.observedAt ?? 0;
   const estimate = estimateThreadCiProgress(checks, observedAt);
   const state = {
-    waiting: gt("Waiting for checks"),
-    queued: gt("CI queued"),
-    failed: gt("CI failed"),
-    passed: gt("CI passed"),
-    blocked: gt("Awaiting approval"),
-    running: gt("CI running"),
+    waiting: gt`Waiting for checks`,
+    queued: gt`CI queued`,
+    failed: gt`CI failed`,
+    passed: gt`CI passed`,
+    blocked: gt`Awaiting approval`,
+    running: gt`CI running`,
   }[estimate.state];
   const timing =
     estimate.state !== "running" && estimate.state !== "queued"
       ? null
       : estimate.overrunMs > 0
-        ? gt("+{minutes} min over estimate", { minutes: Math.ceil(estimate.overrunMs / 60_000) })
+        ? gt`+${{ minutes: Math.ceil(estimate.overrunMs / 60_000) }} min over estimate`
         : estimate.remainingMs !== null
-          ? gt("~{minutes} min left", {
-              minutes: Math.max(1, Math.ceil(estimate.remainingMs / 60_000)),
-            })
+          ? gt`~${{ minutes: Math.max(1, Math.ceil(estimate.remainingMs / 60_000)) }} min left`
           : estimate.queuedCount > 0
-            ? gt("{count, plural, one {{count} job queued} other {{count} jobs queued}}", {
-                count: estimate.queuedCount,
-              })
+            ? gt`${plural({ count: estimate.queuedCount }, { one: part`${{ count: estimate.queuedCount }} job queued`, other: part`${{ count: estimate.queuedCount }} jobs queued` })}`
             : estimate.percent === null
-              ? gt("Estimating…")
+              ? gt`Estimating…`
               : null;
 
   const occurrences = new Map<string, number>();
@@ -95,7 +91,7 @@ export function ThreadCiProgress({
               <>
                 <progress
                   className="h-1.5 w-16 overflow-hidden rounded-full border-0 bg-muted accent-info [&::-moz-progress-bar]:bg-info [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:bg-info"
-                  aria-label={gt("Estimated CI progress")}
+                  aria-label={gt`Estimated CI progress`}
                   max={100}
                   value={estimate.percent}
                 />

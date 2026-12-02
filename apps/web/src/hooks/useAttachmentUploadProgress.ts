@@ -21,6 +21,6 @@ export function useAttachmentUploadProgress(
   // Behind a tunnel the first progress event can take seconds; a frozen 0% reads as stuck.
   const percent = formatAttachmentUploadProgress(upload.progress);
   return percent === "0%"
-    ? gt("Uploading…", { $context: "attachment upload status before any progress is reported" })
+    ? gt({ context: "attachment upload status before any progress is reported" })`Uploading…`
     : percent;
 }

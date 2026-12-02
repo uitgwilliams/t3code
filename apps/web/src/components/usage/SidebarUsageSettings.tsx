@@ -31,7 +31,7 @@ export function SidebarUsageSettings({ pools }: { readonly pools: readonly Limit
           <T>Sidebar counters</T>
         </h2>
         <ToggleGroup
-          aria-label={gt("Sidebar usage display")}
+          aria-label={gt`Sidebar usage display`}
           variant="segmented"
           value={[preferences.spent ? "spent" : "remaining"]}
           onValueChange={([mode]) => {
@@ -81,8 +81,8 @@ export function SidebarUsageSettings({ pools }: { readonly pools: readonly Limit
                     aria-pressed={pinned}
                     aria-label={
                       pinned
-                        ? gt("Unpin {window}", { window: usageWindowLabel(window, m) })
-                        : gt("Pin {window}", { window: usageWindowLabel(window, m) })
+                        ? gt`Unpin ${{ window: usageWindowLabel(window, m) }}`
+                        : gt`Pin ${{ window: usageWindowLabel(window, m) }}`
                     }
                     onClick={() =>
                       setPreferences((current) => {
