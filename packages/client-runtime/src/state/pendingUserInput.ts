@@ -1,3 +1,5 @@
+import type { UserInputAnswerSources } from "@t3tools/contracts";
+
 /** The question fields answer handling reads. Web and mobile question types both fit it. */
 export interface PendingUserInputQuestion {
   readonly id: string;
@@ -57,18 +59,23 @@ export function normalizeSelectedOptionValues(
   );
 }
 
+function resolveCustomAnswer(
+  question: PendingUserInputQuestion,
+  draft: PendingUserInputDraftAnswer | undefined,
+): string | null {
+  if (question.allowCustomAnswer === false) return null;
+  return question.initialAnswer !== undefined
+    ? (draft?.customAnswer ?? null)
+    : normalizeDraftAnswer(draft?.customAnswer);
+}
+
 /** The answer to submit for one question, or null while it is unanswered. */
 export function resolvePendingUserInputAnswer(
   question: PendingUserInputQuestion,
   draft: PendingUserInputDraftAnswer | undefined,
 ): PendingUserInputAnswer | null {
   if (draft?.attachmentsBlocked) return null;
-  const customAnswer =
-    question.allowCustomAnswer === false
-      ? null
-      : question.initialAnswer !== undefined
-        ? (draft?.customAnswer ?? null)
-        : normalizeDraftAnswer(draft?.customAnswer);
+  const customAnswer = resolveCustomAnswer(question, draft);
   if (customAnswer !== null && customAnswer.length > 0) {
     return customAnswer;
   }
@@ -180,5 +187,26 @@ export function buildPendingUserInputAnswers(
     entries.push([question.id, answer]);
   }
 
+  return Object.fromEntries(entries);
+}
+
+export function buildPendingUserInputAnswerSources(
+  questions: ReadonlyArray<PendingUserInputQuestion>,
+  draftAnswers: Record<string, PendingUserInputDraftAnswer>,
+  answers: Record<string, PendingUserInputAnswer>,
+): UserInputAnswerSources {
+  const entries: Array<[string, UserInputAnswerSources[string]]> = [];
+  for (const question of questions) {
+    if (!Object.hasOwn(answers, question.id)) continue;
+    const draft = draftAnswers[question.id];
+    const selected = resolveCustomAnswer(question, draft)
+      ? []
+      : normalizeSelectedOptionValues(question, draft?.selectedOptionValues);
+    const optionIds = question.multiSelect ? selected : selected.slice(0, 1);
+    entries.push([
+      question.id,
+      optionIds.length > 0 ? { source: "option", optionIds } : { source: "freeText" },
+    ]);
+  }
   return Object.fromEntries(entries);
 }

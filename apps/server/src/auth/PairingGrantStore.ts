@@ -2,6 +2,7 @@ import {
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
   type AuthClientMetadata,
+  type AuthClientSessionProvenance,
   type AuthConnectDevice,
   type AuthEnvironmentScope,
   type AuthMcpClientAccess,
@@ -40,6 +41,7 @@ export interface BootstrapGrant {
   readonly subject: string;
   readonly label?: string;
   readonly proofKeyThumbprint?: string;
+  readonly provenance?: AuthClientSessionProvenance;
   readonly expiresAt: DateTime.DateTime;
 }
 
@@ -253,6 +255,7 @@ export class PairingGrantStore extends Context.Service<
       readonly subject?: string;
       readonly label?: string;
       readonly proofKeyThumbprint?: string;
+      readonly provenance?: AuthClientSessionProvenance;
       readonly purpose?: "startup";
       /** Issues a hidden `<LEVEL>-` code that only an agent sign-in at this level can spend. */
       readonly mcpApproval?: AuthMcpClientAccess;
@@ -494,6 +497,7 @@ const make = Effect.gen(function* () {
         subject,
         label: input?.label ?? null,
         proofKeyThumbprint: input?.proofKeyThumbprint ?? null,
+        ...(input?.provenance ? { provenance: input.provenance } : {}),
         ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
         createdAt: now,
         expiresAt: expiresAt,
@@ -666,6 +670,7 @@ const make = Effect.gen(function* () {
           method: consumed.value.method,
           scopes: consumed.value.scopes,
           subject: consumed.value.subject,
+          ...(consumed.value.provenance ? { provenance: consumed.value.provenance } : {}),
           ...(consumed.value.label ? { label: consumed.value.label } : {}),
           ...(consumed.value.proofKeyThumbprint
             ? { proofKeyThumbprint: consumed.value.proofKeyThumbprint }

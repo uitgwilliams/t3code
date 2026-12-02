@@ -5,10 +5,13 @@ import * as Exit from "effect/Exit";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { g3MigrationEntries } from "./G3Migrations.ts";
 import { migrationManifest, runMigrations } from "./Migrations.ts";
 import PullRequestFilesViewed from "./Migrations/053_PullRequestFilesViewed.ts";
 import RemoveRedundantProjectionIndexes from "./Migrations/056_RemoveRedundantProjectionIndexes.ts";
 import OrchestrationV2 from "./Migrations/055_OrchestrationV2.ts";
+
+const g3Migrations = g3MigrationEntries.map(([id, name]) => [id, name] as const);
 
 const seedPreview = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -100,7 +103,7 @@ describe("V2 preview upgrade", () => {
         [118, "WorkflowPools"],
         [119, "WorkflowRunSubject"],
         [120, "PeerLinkReachabilityErrors"],
-        [1, "ProjectLeadThread"],
+        ...g3Migrations,
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -244,7 +247,7 @@ describe("V2 preview upgrade", () => {
         [118, "WorkflowPools"],
         [119, "WorkflowRunSubject"],
         [120, "PeerLinkReachabilityErrors"],
-        [1, "ProjectLeadThread"],
+        ...g3Migrations,
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

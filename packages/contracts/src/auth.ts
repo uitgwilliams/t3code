@@ -28,6 +28,25 @@ export const ServerAuthSessionMethod = Schema.Literals([
 ]);
 export type ServerAuthSessionMethod = typeof ServerAuthSessionMethod.Type;
 
+export const AuthClientSessionOrigin = Schema.Literals([
+  "ownerUi",
+  "connectDevice",
+  "pairedDevice",
+  "cliPairing",
+  "agentToken",
+  "mcpClient",
+  "unknown",
+]);
+
+export const AuthClientSessionProvenance = Schema.Struct({
+  authKind: AuthClientSessionOrigin,
+  agentOriginated: Schema.NullOr(Schema.Boolean),
+  pairedBy: Schema.optionalKey(
+    Schema.Struct({ sessionId: AuthSessionId, authKind: AuthClientSessionOrigin }),
+  ),
+});
+export type AuthClientSessionProvenance = typeof AuthClientSessionProvenance.Type;
+
 export const AuthOrchestrationReadScope = "orchestration:read" as const;
 export const AuthOrchestrationOperateScope = "orchestration:operate" as const;
 export const AuthSettingsWriteScope = "settings:write" as const;

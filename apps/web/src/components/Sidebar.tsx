@@ -684,15 +684,16 @@ function useSidebarThreads(input: {
     ...new Map(
       [
         ...visibleRows(pinnedThreads),
-        ...visibleRows(
-          projectFolders === null
-            ? activeThreads
-            : [...unpinnedFolderLeads, ...unfolderedActiveThreads],
-        ),
-        ...visibleRows(folderThreads(true)),
+        ...(projectFolders === null
+          ? visibleRows(activeThreads)
+          : [
+              ...visibleRows(folderThreads(true)),
+              ...visibleRows(unpinnedFolderLeads),
+              ...visibleRows(unfolderedActiveThreads),
+              ...visibleRows(folderThreads(false)),
+            ]),
         ...visibleRows(visibleWorkingThreads),
         ...visibleRows(visibleSnoozedThreads),
-        ...visibleRows(folderThreads(false)),
         ...visibleRows(renderedSettledThreads),
       ].map((thread) => [threadShellKey(thread), thread] as const),
     ).values(),
@@ -4267,6 +4268,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         continue;
                       }
                       if (projectFolders !== null && item.marker === "active-placeholder") {
+                        if (
+                          hasProjectFolders ||
+                          unpinnedFolderLeads.length > 0 ||
+                          unfolderedActiveThreads.length > 0
+                        ) {
+                          items.push(
+                            <li
+                              key="projects-section-heading"
+                              className={cn(
+                                "list-none px-2 pb-1 text-xs font-medium text-sidebar-muted-foreground",
+                                pinnedThreads.length > 0 ? "pt-2.5" : "pt-1.5",
+                              )}
+                            >
+                              {gt("Projects", { $context: "sidebar section" })}
+                            </li>,
+                          );
+                        }
+                        renderFolders(true);
                         for (const lead of unpinnedFolderLeads) {
                           const key = threadShellKey(lead);
                           const section = snoozedThreadKeys.has(key)
@@ -4279,7 +4298,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         for (const thread of unfolderedActiveThreads) {
                           items.push(renderLeadAwareRow(thread, "active"));
                         }
-                        renderFolders(true);
+                        renderFolders(false);
                         continue;
                       }
                       switch (item.marker) {
@@ -4353,9 +4372,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             <SidebarSectionHeader
                               key="snoozed-shelf-header"
                               marker="snoozed-header"
-                              className={cn(
-                                projectFolders === null && workingThreads.length === 0 && "mt-auto",
-                              )}
+                              className={cn(workingThreads.length === 0 && "mt-auto")}
                               label={gt("Snoozed", { $context: "sidebar section" })}
                               count={snoozedThreads.length}
                               toggle={{
@@ -4366,34 +4383,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           );
                           break;
                         case "settled-header":
-                          if (projectFolders?.some((folder) => folder.group.title !== "General")) {
-                            items.push(
-                              <li
-                                key="project-dock-space"
-                                aria-hidden
-                                className="mt-auto list-none"
-                              />,
-                            );
-                            items.push(
-                              <li
-                                key="projects-section-heading"
-                                className="list-none px-2 pt-2.5 pb-1 text-xs font-medium text-sidebar-muted-foreground"
-                              >
-                                {gt("Projects", { $context: "sidebar section" })}
-                              </li>,
-                            );
-                            renderFolders(false);
-                          }
                           items.push(
                             <SidebarSectionHeader
                               key="settled-shelf-header"
                               marker="settled-header"
                               className={cn(
-                                !projectFolders?.some(
-                                  (folder) => folder.group.title !== "General",
-                                ) &&
-                                  workingThreads.length + snoozedThreads.length === 0 &&
-                                  "mt-auto",
+                                workingThreads.length + snoozedThreads.length === 0 && "mt-auto",
                               )}
                               label={gt("Settled", { $context: "sidebar section" })}
                               count={settledCount}

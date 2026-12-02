@@ -47,7 +47,12 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
-import { AuthMcpClientAccess } from "./auth.ts";
+import {
+  AuthClientSessionOrigin,
+  AuthClientSessionProvenance,
+  AuthMcpClientAccess,
+  ServerAuthSessionMethod,
+} from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
@@ -1476,6 +1481,30 @@ export function isQueuedProviderThreadPlaceholder(
   );
 }
 
+export const UserInputAnswerSources = Schema.Record(
+  Schema.String,
+  Schema.Union([
+    Schema.Struct({ source: Schema.Literal("freeText") }),
+    Schema.Struct({ source: Schema.Literal("option"), optionIds: Schema.Array(Schema.String) }),
+  ]),
+);
+export type UserInputAnswerSources = typeof UserInputAnswerSources.Type;
+
+const UserInputResponder = Schema.Struct({
+  ...AuthClientSessionProvenance.fields,
+  authKind: Schema.Literals([...AuthClientSessionOrigin.literals, "agentThread", "delegatedChild"]),
+  sessionId: Schema.String,
+  sessionMethod: Schema.optional(ServerAuthSessionMethod),
+  threadId: Schema.optional(ThreadId),
+});
+export type UserInputResponder = typeof UserInputResponder.Type;
+
+export const UserInputAnswerProvenance = Schema.Struct({
+  responder: Schema.optional(UserInputResponder),
+  // Absent sources are unknown, including tool answers and responses from older clients.
+  sources: Schema.optional(UserInputAnswerSources),
+});
+
 export const OrchestrationV2RuntimeRequest = Schema.Struct({
   id: RuntimeRequestId,
   nodeId: NodeId,
@@ -1500,6 +1529,7 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   decision: Schema.optional(ProviderApprovalDecision),
   feedback: Schema.optional(Schema.String),
   answers: Schema.optional(ProviderUserInputAnswers),
+  answerProvenance: Schema.optional(UserInputAnswerProvenance),
 });
 export type OrchestrationV2RuntimeRequest = typeof OrchestrationV2RuntimeRequest.Type;
 
@@ -3880,6 +3910,7 @@ export const OrchestrationV2Command = Schema.Union([
     decision: Schema.optional(ProviderApprovalDecision),
     feedback: Schema.optional(Schema.String),
     answers: Schema.optional(ProviderUserInputAnswers),
+    answerSources: Schema.optional(UserInputAnswerSources),
     attachmentsByQuestionId: Schema.optional(UserInputAttachments),
   }),
   Schema.Struct({

@@ -2027,3 +2027,144 @@ describe("PM sidebar redesign", () => {
     },
   );
 });
+
+describe("sidebar folder ordering", () => {
+  it.each([false, true])(
+    "renders General first, then unpinned leads, then other folders above bottom-anchored shelves (withSnoozed=%s)",
+    async (withSnoozed) => {
+      using stack = new DisposableStack();
+      const previousSettings = getClientSettings();
+      const selection = useThreadSelectionStore.getState();
+      selection.clearSelection();
+      stack.defer(() => {
+        selection.clearSelection();
+        __setClientSettingsForTests(previousSettings);
+      });
+      __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+      const alphaProject = { ...project("alpha-repo"), title: "Alpha" };
+      const generalProject = { ...project("general-repo"), title: "General" };
+      const pmProject = { ...project("pm-repo"), title: "PM Repo" };
+      const zetaProject = { ...project("zeta-repo"), title: "Zeta" };
+
+      const pinnedThread = {
+        ...threadShell(alphaProject.id, 301),
+        title: "Pinned item",
+        pinnedAt: "2026-11-30T19:00:00.000Z",
+      };
+      const generalThread = {
+        ...threadShell(generalProject.id, 302),
+        title: "General task",
+      };
+      const unpinnedLead = {
+        ...threadShell(pmProject.id, 303),
+        title: "Repo PM",
+      };
+      const alphaThread = {
+        ...threadShell(alphaProject.id, 304),
+        title: "Alpha task",
+      };
+      const zetaThread = {
+        ...threadShell(zetaProject.id, 305),
+        title: "Zeta task",
+      };
+      const snoozedThread = {
+        ...threadShell(alphaProject.id, 306),
+        title: "Snoozed task",
+        snoozedUntil: "2099-01-01T00:00:00.000Z",
+      };
+      const settledThread = {
+        ...threadShell(alphaProject.id, 307),
+        title: "Settled task",
+        settledOverride: "settled" as const,
+        settledAt: "2026-11-30T17:00:00.000Z",
+      };
+
+      const routeRef = scopeThreadRef(generalThread.environmentId, generalThread.id);
+      vi.mocked(useProjects).mockReturnValue([
+        alphaProject,
+        generalProject,
+        { ...pmProject, leadThreadId: unpinnedLead.id },
+        zetaProject,
+      ]);
+      vi.mocked(useQuietThreadShells).mockReturnValue([
+        pinnedThread,
+        generalThread,
+        unpinnedLead,
+        alphaThread,
+        zetaThread,
+        ...(withSnoozed ? [snoozedThread] : []),
+        settledThread,
+      ]);
+      vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: routeRef });
+
+      await using screen = await render(
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>,
+      );
+
+      const list = screen.container.querySelector("ul")!;
+      const folders = [
+        ...list.querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]'),
+      ];
+      expect(folders.map((folder) => folder.textContent)).toEqual([
+        expect.stringContaining("General"),
+        expect.stringContaining("Alpha"),
+        expect.stringContaining("Zeta"),
+      ]);
+
+      const projectsHeadings = [...list.children].filter(
+        (child) => child.textContent === "Projects",
+      );
+      expect(projectsHeadings).toHaveLength(1);
+
+      // No bottom-dock spacer; only the first bottom shelf carries mt-auto.
+      expect(list.querySelector("li[aria-hidden]")).toBeNull();
+      const mtAutoItems = [...list.querySelectorAll<HTMLElement>(":scope > li.mt-auto")];
+      expect(mtAutoItems).toHaveLength(1);
+      const snoozedHeader = list.querySelector<HTMLElement>(
+        '[data-testid="sidebar-snoozed-header"]',
+      );
+      const settledHeader = list.querySelector<HTMLElement>(
+        '[data-testid="sidebar-settled-header"]',
+      )!;
+      if (withSnoozed) {
+        expect(mtAutoItems[0]).toBe(snoozedHeader);
+        expect(settledHeader.classList.contains("mt-auto")).toBe(false);
+      } else {
+        expect(snoozedHeader).toBeNull();
+        expect(mtAutoItems[0]).toBe(settledHeader);
+      }
+
+      const orderedNodes: Element[] = [
+        screen.getByText("Pinned", { exact: true }).element(),
+        screen.getByText(pinnedThread.title, { exact: true }).element(),
+        projectsHeadings[0]!,
+        folders[0]!,
+        screen.getByText(generalThread.title, { exact: true }).element(),
+        screen.getByText(unpinnedLead.title, { exact: true }).element(),
+        folders[1]!,
+        screen.getByText(alphaThread.title, { exact: true }).element(),
+        folders[2]!,
+        screen.getByText(zetaThread.title, { exact: true }).element(),
+        ...(snoozedHeader ? [snoozedHeader] : []),
+        settledHeader,
+      ];
+      for (let index = 0; index < orderedNodes.length - 1; index += 1) {
+        expect(
+          orderedNodes[index]!.compareDocumentPosition(orderedNodes[index + 1]!),
+          `expected node ${index} before node ${index + 1}`,
+        ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      }
+
+      // Navigable thread order matches visual order: General -> unpinned lead -> Alpha.
+      await screen.getByText(alphaThread.title, { exact: true }).click({ modifiers: ["Shift"] });
+      expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([
+        scopedThreadKey(scopeThreadRef(generalThread.environmentId, generalThread.id)),
+        scopedThreadKey(scopeThreadRef(unpinnedLead.environmentId, unpinnedLead.id)),
+        scopedThreadKey(scopeThreadRef(alphaThread.environmentId, alphaThread.id)),
+      ]);
+    },
+  );
+});
