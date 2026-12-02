@@ -169,7 +169,7 @@ export function resolvePullRequestDetailChecks(
   };
 }
 
-/** Checks still running (or a brand-new empty head) poll tighter, then back off. */
+/** Checks still running (or a brand-new empty head) poll tighter, then back off to a slow poll. */
 export function pullRequestChecksRefreshIntervalMs(
   checks: ReadonlyArray<PullRequestCheck>,
   options: PullRequestChecksTiming & {
@@ -187,29 +187,31 @@ export function pullRequestChecksRefreshIntervalMs(
         ? PULL_REQUEST_CHECKS_ACTIVE_POLL_INTERVAL_MS
         : PULL_REQUEST_CHECKS_BACKOFF_POLL_INTERVAL_MS;
     }
+    return PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS;
   }
   return PULL_REQUEST_CHECKS_SETTLED_POLL_INTERVAL_MS;
 }
 
 /**
- * Poll while checks are active, during a fresh head's grace window, or on settled non-empty runs.
- * Stop polling drafts without active checks and empty heads past the grace window.
+ * Poll open non-draft PRs (dropping to a slow cadence after the empty-head grace window) and
+ * drafts with active checks. Stop only for closed/merged PRs or drafts without active checks
+ * (which use `shouldPollPullRequestDraftState`).
  */
 export function shouldPollPullRequestChecks(
   input: {
+    readonly state?: PullRequestState | undefined;
     readonly checks: ReadonlyArray<PullRequestCheck>;
     readonly loaded: boolean;
     readonly isDraft?: boolean | undefined;
   } & PullRequestChecksTiming,
 ): boolean {
+  if (input.state !== undefined && input.state !== "open") return false;
   if (
     input.checks.some((check) => check.status === "pending" || check.status === "action-required")
   ) {
     return true;
   }
-  if (input.isDraft === true) return false;
-  if (input.checks.length === 0) return isWaitingForFreshHeadChecks(input);
-  return true;
+  return input.isDraft !== true;
 }
 
 /** Keep a slow PR-state refresh on open drafts without active checks to notice draft-to-ready. */

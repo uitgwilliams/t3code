@@ -355,16 +355,19 @@ describe("pull request list decoding", () => {
   it("does not report skipped-only or neutral-only rollups as passing", () => {
     const withRollup = (
       state: string,
-      contexts: {
-        readonly checkRunCountsByState: ReadonlyArray<{
-          readonly state: string;
-          readonly count: number;
-        }> | null;
-        readonly statusContextCountsByState: ReadonlyArray<{
-          readonly state: string;
-          readonly count: number;
-        }> | null;
-      } | null,
+      contexts:
+        | {
+            readonly checkRunCountsByState?: ReadonlyArray<{
+              readonly state: string;
+              readonly count: number;
+            }> | null;
+            readonly statusContextCountsByState?: ReadonlyArray<{
+              readonly state: string;
+              readonly count: number;
+            }> | null;
+          }
+        | null
+        | Record<string, never>,
     ) => ({
       commits: { nodes: [{ commit: { statusCheckRollup: { state, contexts } } }] },
     });
@@ -401,6 +404,32 @@ describe("pull request list decoding", () => {
             checkRunCountsByState: null,
             statusContextCountsByState: null,
           }),
+          // FAILURE with partial counts must stay failing (never upgraded to passing).
+          withRollup("FAILURE", {
+            checkRunCountsByState: [{ state: "SUCCESS", count: 1 }],
+            statusContextCountsByState: null,
+          }),
+          // ERROR rollup is authoritative even when check counts are skipped.
+          withRollup("ERROR", {
+            checkRunCountsByState: [{ state: "SKIPPED", count: 1 }],
+            statusContextCountsByState: [],
+          }),
+          // Superseded CANCELLED run alongside a successful rerun under SUCCESS rollup stays passing.
+          withRollup("SUCCESS", {
+            checkRunCountsByState: [
+              { state: "CANCELLED", count: 1 },
+              { state: "SUCCESS", count: 1 },
+            ],
+            statusContextCountsByState: [],
+          }),
+          // Partial counts under SUCCESS fall back to rollup.state rather than clearing to null.
+          withRollup("SUCCESS", {
+            checkRunCountsByState: [{ state: "SKIPPED", count: 2 }],
+            statusContextCountsByState: null,
+          }),
+          // Null or empty contexts blocks must decode and fall back to rollup.state.
+          withRollup("SUCCESS", null),
+          withRollup("SUCCESS", {}),
         ]),
       ),
     );
@@ -409,6 +438,12 @@ describe("pull request list decoding", () => {
       null,
       "passing",
       "pending",
+      "passing",
+      "passing",
+      "failing",
+      "failing",
+      "passing",
+      "passing",
       "passing",
       "passing",
     ]);

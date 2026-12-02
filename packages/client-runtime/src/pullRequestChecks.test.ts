@@ -133,7 +133,7 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
   it("uses the tighter poll only while checks are pending or awaiting action", () => {
     expect(pullRequestChecksRefreshIntervalMs([check("pending")])).toBe(45_000);
     expect(pullRequestChecksRefreshIntervalMs([check("action-required")])).toBe(45_000);
-    expect(pullRequestChecksRefreshIntervalMs([])).toBe(60_000);
+    expect(pullRequestChecksRefreshIntervalMs([])).toBe(120_000);
     expect(pullRequestChecksRefreshIntervalMs([check("skipped")])).toBe(60_000);
     expect(pullRequestChecksRefreshIntervalMs([check("success")])).toBe(60_000);
   });
@@ -155,12 +155,13 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
     expect(pullRequestChecksRollupState([check("success"), check("skipped")])).toBe("passing");
   });
 
-  it("stops polling drafts without active checks and snapshots with no runs", () => {
+  it("keeps polling open PRs with empty CI on a slow cadence and stops only for closed/merged or drafts", () => {
     const now = Date.parse("2026-11-27T19:00:00Z");
     expect(shouldPollPullRequestChecks({ checks: [], loaded: false })).toBe(true);
-    expect(shouldPollPullRequestChecks({ checks: [], loaded: true })).toBe(false);
+    expect(shouldPollPullRequestChecks({ checks: [], loaded: true })).toBe(true);
     expect(
       shouldPollPullRequestChecks({
+        state: "open",
         checks: [],
         loaded: true,
         observedAt: now,
@@ -169,10 +170,27 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
     ).toBe(true);
     expect(
       shouldPollPullRequestChecks({
+        state: "open",
         checks: [],
         loaded: true,
         observedAt: now,
         headUpdatedAt: "2026-11-27T18:56:00Z",
+      }),
+    ).toBe(true);
+    expect(
+      shouldPollPullRequestChecks({
+        state: "merged",
+        checks: [],
+        loaded: true,
+        observedAt: now,
+        headUpdatedAt: "2026-11-27T18:59:30Z",
+      }),
+    ).toBe(false);
+    expect(
+      shouldPollPullRequestChecks({
+        state: "closed",
+        checks: [check("pending")],
+        loaded: true,
       }),
     ).toBe(false);
     expect(shouldPollPullRequestChecks({ checks: [], loaded: false, isDraft: true })).toBe(false);
@@ -186,7 +204,7 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
     expect(shouldPollPullRequestChecks({ checks: [check("success")], loaded: true })).toBe(true);
   });
 
-  it("backs off empty-head polling during the fresh-head grace window", () => {
+  it("backs off empty-head polling during the fresh-head grace window then settles to slow poll", () => {
     const now = Date.parse("2026-11-27T19:00:00Z");
     expect(
       pullRequestChecksRefreshIntervalMs([], {
@@ -202,6 +220,13 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         headUpdatedAt: "2026-11-27T18:58:00Z",
       }),
     ).toBe(90_000);
+    expect(
+      pullRequestChecksRefreshIntervalMs([], {
+        loaded: true,
+        observedAt: now,
+        headUpdatedAt: "2026-11-27T18:56:00Z",
+      }),
+    ).toBe(120_000);
   });
 
   it("keeps slow draft PR state refreshes enabled until checks run or the PR leaves draft", () => {
