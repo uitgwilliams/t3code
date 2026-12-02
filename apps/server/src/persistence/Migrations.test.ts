@@ -127,7 +127,7 @@ describe("runMigrations", () => {
         [121, "AgentFeedbackErrorCode"],
         [122, "WorkflowOpenedRunReceipts"],
       ]);
-      yield* sql`SELECT lead_thread_id FROM projection_projects`;
+      yield* sql`SELECT lead_thread_id, schedule_holder_thread_id FROM projection_projects`;
       yield* sql`SELECT error_code FROM agent_feedback`;
       yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
@@ -158,6 +158,7 @@ describe("runMigrations", () => {
           [121, "AgentFeedbackErrorCode"],
           [122, "WorkflowOpenedRunReceipts"],
           [2, "AuthClientProvenance"],
+          [3, "ProjectScheduleHolderThread"],
         ]);
         assert.deepStrictEqual((yield* history).slice(120), [
           [121, "AgentFeedbackErrorCode"],
@@ -166,9 +167,10 @@ describe("runMigrations", () => {
         assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations WHERE migration_id = 1`, [
           { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
         ]);
-        assert.deepStrictEqual(yield* sql`SELECT lead_thread_id FROM projection_projects`, [
-          { lead_thread_id: "lead" },
-        ]);
+        assert.deepStrictEqual(
+          yield* sql`SELECT lead_thread_id, schedule_holder_thread_id FROM projection_projects`,
+          [{ lead_thread_id: "lead", schedule_holder_thread_id: null }],
+        );
         yield* sql`SELECT error_code FROM agent_feedback`;
         yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
         assert.deepStrictEqual(recordedMigrations(filename)?.slice(120), [
@@ -203,6 +205,7 @@ describe("runMigrations", () => {
       assert.deepStrictEqual(yield* rebasedG3.runMigrations(), [
         [122, "WorkflowOpenedRunReceipts"],
         [2, "AuthClientProvenance"],
+        [3, "ProjectScheduleHolderThread"],
       ]);
       assert.isFalse(yield* rebasedG3.hasPendingMigrations());
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
@@ -233,7 +236,10 @@ describe("runMigrations", () => {
       const sql = yield* SqlClient.SqlClient;
       yield* seedPreLedgerG3Database;
       const before = yield* history;
-      assert.deepStrictEqual(yield* runMigrations(), [[2, "AuthClientProvenance"]]);
+      assert.deepStrictEqual(yield* runMigrations(), [
+        [2, "AuthClientProvenance"],
+        [3, "ProjectScheduleHolderThread"],
+      ]);
 
       assert.deepStrictEqual(yield* history, before);
       assert.deepStrictEqual(yield* runPreLedgerG3Build, []);
@@ -260,7 +266,7 @@ describe("runMigrations", () => {
       assert.deepStrictEqual(yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`, [
         { idempotency_key: "receipt" },
       ]);
-      yield* sql`SELECT lead_thread_id FROM projection_projects`;
+      yield* sql`SELECT lead_thread_id, schedule_holder_thread_id FROM projection_projects`;
       yield* sql`PRAGMA query_only = ON`;
       assert.isFalse(yield* hasPendingMigrations());
       assert.deepStrictEqual(yield* runMigrations(), []);

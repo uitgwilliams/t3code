@@ -139,7 +139,10 @@ import * as McpSignIn from "./mcpApps/McpSignIn.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
-import { AnsweringClient } from "./orchestration-v2/UserInputProvenance.ts";
+import {
+  AnsweringClient,
+  HumanMessageEnvironment,
+} from "./orchestration-v2/UserInputProvenance.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
@@ -1612,6 +1615,10 @@ export const layerWsRpc = (
         yield* LayoutCommandApprovalWrites.LayoutCommandApprovalWrites;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+      const humanMessageEnvironmentId =
+        currentSession.provenance?.agentOriginated === false
+          ? yield* serverEnvironment.getEnvironmentId
+          : undefined;
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
       yield* Effect.addFinalizer(() =>
@@ -2097,6 +2104,7 @@ export const layerWsRpc = (
                             currentSession.scopes.includes(AuthProvidersManageScope),
                         },
                       ).pipe(
+                        Effect.provideService(HumanMessageEnvironment, humanMessageEnvironmentId),
                         Effect.provideService(AnsweringClient, {
                           sessionId: currentSessionId,
                           sessionMethod: currentSession.method,

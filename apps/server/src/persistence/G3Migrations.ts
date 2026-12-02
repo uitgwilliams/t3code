@@ -3,6 +3,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import ProjectLeadThread from "./G3Migrations/001_ProjectLeadThread.ts";
 import AuthClientProvenance from "./G3Migrations/002_AuthClientProvenance.ts";
+import ProjectScheduleHolderThread from "./G3Migrations/003_ProjectScheduleHolderThread.ts";
 
 type MigrationRow = { readonly id: number; readonly name: string };
 
@@ -12,6 +13,7 @@ const projectLeadThread = [1, "ProjectLeadThread", ProjectLeadThread] as const;
 export const g3MigrationEntries = [
   projectLeadThread,
   [2, "AuthClientProvenance", AuthClientProvenance],
+  [3, "ProjectScheduleHolderThread", ProjectScheduleHolderThread],
 ] as const;
 
 // G3 builds before g3_sql_migrations recorded ProjectLeadThread as upstream 121. That receipt stays

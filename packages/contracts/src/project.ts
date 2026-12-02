@@ -190,6 +190,7 @@ export const Project = Schema.Struct({
   // Opt-in because background sync performs network I/O and may move the checkout.
   autoPull: Schema.optional(Schema.Boolean),
   leadThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  scheduleHolderThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   scripts: Schema.Array(ProjectScript),
   // Absent from older servers; that means a single-folder project.
   trackedFolders: Schema.optional(ProjectTrackedFolders),
@@ -225,7 +226,12 @@ export const ProjectUpdatePayload = Schema.Struct({
   leadThreadId: Schema.optional(
     Schema.NullOr(ThreadId).annotate({
       description:
-        "Thread that runs this project. Messages to other threads go to it. null clears.",
+        "Thread that runs this project. User messages to its delegated workers go to it. null clears.",
+    }),
+  ),
+  scheduleHolderThreadId: Schema.optional(
+    Schema.NullOr(ThreadId).annotate({
+      description: "Thread in this project that holds its schedules. null clears.",
     }),
   ),
   projectIcon: Schema.optional(Schema.NullOr(ProjectIconOverride)),

@@ -22,6 +22,7 @@ const row = (overrides: Partial<ProjectRow> = {}): ProjectRow => ({
   hasCustomTitle: false,
   autoPull: false,
   leadThreadId: null,
+  scheduleHolderThreadId: null,
   faviconPath: null,
   projectIcon: null,
   scripts: [],

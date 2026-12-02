@@ -1,5 +1,6 @@
 import type {
   OrchestrationV2ThreadLinkMetadata,
+  EnvironmentId,
   GuestShareId,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -13,7 +14,7 @@ import {
   runRanAfter,
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import { threadIssueKeysEqual } from "@t3tools/contracts";
+import { isListedThreadLineage, threadIssueKeysEqual } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -187,6 +188,9 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   AnsweringClient,
+  HumanMessageEnvironment,
+  isHumanTurn,
+  type MessageDispatch,
   UserInputBeforeAttachments,
   validateUserInputAnswerSources,
 } from "./UserInputProvenance.ts";
@@ -1748,6 +1752,23 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
       task.childThreadId !== null &&
       isOrchestrationV2WorkActive(task.status),
   );
+
+function isOpenForProjectLead(thread: OrchestrationV2AppThread): boolean {
+  return (
+    thread.archivedAt === null &&
+    thread.deletedAt === null &&
+    thread.settledOverride !== "settled" &&
+    (thread.settledOverride === "active" || thread.settledAt === null) &&
+    thread.handoff?.state !== "departing" &&
+    thread.handoff?.state !== "departed"
+  );
+}
+
+function redirectMessageId(command: MessageDispatch, kind: "notice" | "delivery"): MessageId {
+  return MessageId.make(
+    `project-lead-redirect:${kind}:${JSON.stringify([command.threadId, command.messageId])}`,
+  );
+}
 
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
   const checkpointService = yield* CheckpointServiceV2;
@@ -7574,6 +7595,65 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     return thread;
   });
+
+  const resolveProjectLeadRedirect = Effect.fn("Orchestrator.resolveProjectLeadRedirect")(
+    function* (command: MessageDispatch, environmentId: EnvironmentId) {
+      if (/^!direct(?:\s|$)/u.test(command.text)) return;
+      const worker = yield* findThread(command.threadId);
+      if (
+        worker === null ||
+        !isOpenForProjectLead(worker) ||
+        isProviderNativeSubagentThread(worker)
+      )
+        return;
+      const delegatedFrom = worker.delegatedFrom;
+      const parentId =
+        delegatedFrom != null
+          ? delegatedFrom.environmentId === environmentId
+            ? delegatedFrom.threadId
+            : null
+          : worker.lineage.relationshipToParent === "subagent"
+            ? worker.lineage.parentThreadId
+            : null;
+      if (parentId === null || parentId === worker.id) return;
+      const project = yield* projects.get(worker.projectId).pipe(mapDispatchError(command));
+      if (
+        Option.isNone(project) ||
+        project.value.leadThreadId !== parentId ||
+        project.value.scheduleHolderThreadId === worker.id
+      )
+        return;
+      const lead = yield* findThread(parentId);
+      if (
+        lead !== null &&
+        lead.projectId === worker.projectId &&
+        lead.delegatedFrom == null &&
+        isListedThreadLineage(lead.lineage) &&
+        isOpenForProjectLead(lead)
+      )
+        return lead;
+    },
+  );
+
+  function projectLeadMessage(
+    command: MessageDispatch,
+    lead: OrchestrationV2AppThread,
+    environmentId: EnvironmentId,
+  ): MessageDispatch {
+    const source = `/threads/${encodeURIComponent(environmentId)}/${encodeURIComponent(command.threadId)}`;
+    return {
+      type: "message.dispatch",
+      commandId: command.commandId,
+      threadId: lead.id,
+      messageId: redirectMessageId(command, "delivery"),
+      text: `Forwarded from [worker thread](${source}) (thread ID: ${command.threadId}, message ID: ${command.messageId}).\n\n${command.text}`,
+      attachments: command.attachments,
+      ...(command.context === undefined ? {} : { context: command.context }),
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "user",
+      creationSource: "server",
+    };
+  }
 
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
@@ -16718,6 +16798,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     cascadeIds: ReadonlyArray<ThreadId>,
     pullRequestWatchOwner: NodeId | undefined,
+    redirectedFrom?: MessageDispatch,
   ): Effect.fn.Return<
     {
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -17240,6 +17321,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       default:
         return yield* dispatchUnsupported(command);
     }
+    if (redirectedFrom !== undefined) {
+      const now = yield* DateTime.now;
+      yield* emit(
+        events,
+        redirectedFrom,
+      )({
+        type: "message.updated",
+        threadId: redirectedFrom.threadId,
+        occurredAt: now,
+        payload: {
+          id: redirectMessageId(redirectedFrom, "notice"),
+          threadId: redirectedFrom.threadId,
+          runId: null,
+          nodeId: null,
+          role: "system",
+          text: `Message ${redirectedFrom.messageId} was forwarded to project lead thread ${commandThreadId(command)}.`,
+          attachments: [],
+          streaming: false,
+          createdBy: "system",
+          creationSource: "server",
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+    }
     return {
       events: yield* Ref.get(events),
       effects: yield* Ref.get(effects),
@@ -17309,6 +17415,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly taskId: NodeId;
       readonly marker: OrchestrationV2Subagent | undefined;
     },
+    forwardedMessage?: MessageDispatch,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     const cancelledTask = delegatedCancellation?.marker;
     yield* Effect.annotateCurrentSpan({
@@ -17332,15 +17439,50 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* replayCommandReceipt(command, existingReceipt.value);
     }
 
+    const humanTurn =
+      command.type === "message.dispatch" &&
+      isHumanTurn(command) &&
+      (yield* HumanMessageEnvironment) !== undefined;
+    if (humanTurn) {
+      const noticeId = redirectMessageId(command, "notice");
+      const messages = yield* projectionStore
+        .getMessagesById(command.threadId, [noticeId])
+        .pipe(mapDispatchError(command));
+      if (messages.get(noticeId)?.role === "system") {
+        return {
+          sequence: yield* eventSink
+            .latestSequence({ threadId: command.threadId })
+            .pipe(mapDispatchError(command)),
+          storedEvents: [],
+          replayed: true,
+        };
+      }
+    }
+
+    const targetCommand = forwardedMessage ?? command;
     // Recheck under the lock; the user may have raised modes since sender preflight.
     const limit = yield* DispatchModeLimit;
-    if (limit !== undefined) {
+    if (limit !== undefined || humanTurn) {
       // Fork and merge-back sources are unlocked; validate the modes copied by their dispatch.
-      const threadId = commandThreadId(command);
+      const threadId = commandThreadId(targetCommand);
       const shell = yield* projectionStore
         .getThreadShell(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
-      if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
+      if (shell !== null) {
+        if (limit !== undefined) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
+        if (humanTurn && targetCommand.type === "message.dispatch") {
+          const { projectId } = shell;
+          const { instanceId } = targetCommand.modelSelection ?? shell.modelSelection;
+          const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+          if (!resolveProjectProviderInstanceEnabled(settings, projectId, instanceId)) {
+            return yield* new OrchestratorCommandRejectedError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: `Provider instance "${instanceId}" is disabled for project ${projectId}.`,
+            });
+          }
+        }
+      }
     }
 
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
@@ -17348,21 +17490,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
     if (
-      command.type === "message.dispatch" &&
-      command.restartContinuationOfRunId === undefined &&
-      command.steerFollowUpOfRunId === undefined &&
-      (command.dispatchMode.type === "start_immediately" ||
-        command.dispatchMode.type === "queue_after_active" ||
-        command.dispatchMode.type === "defer_start")
+      targetCommand.type === "message.dispatch" &&
+      targetCommand.restartContinuationOfRunId === undefined &&
+      targetCommand.steerFollowUpOfRunId === undefined &&
+      (targetCommand.dispatchMode.type === "start_immediately" ||
+        targetCommand.dispatchMode.type === "queue_after_active" ||
+        targetCommand.dispatchMode.type === "defer_start")
     ) {
       yield* mapDispatchError(command)(
-        requeueUnreadSteers(command.threadId).pipe(
-          Effect.andThen(startNextQueuedRun(command.threadId, { latestRunEnded: true })),
+        requeueUnreadSteers(targetCommand.threadId).pipe(
+          Effect.andThen(startNextQueuedRun(targetCommand.threadId, { latestRunEnded: true })),
         ),
       );
     }
 
-    const plan = yield* dispatchOnce(command, cascadeIds, delegatedCancellation?.taskId).pipe(
+    const plan = yield* dispatchOnce(
+      targetCommand,
+      cascadeIds,
+      delegatedCancellation?.taskId,
+      forwardedMessage !== undefined && command.type === "message.dispatch" ? command : undefined,
+    ).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
         (planned) =>
@@ -17615,6 +17762,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  const dispatchHumanMessage = Effect.fn("Orchestrator.dispatchHumanMessage")(function* (
+    command: MessageDispatch,
+    environmentId: EnvironmentId,
+    waitForWorktree: Effect.Effect<void, OrchestratorV2Error>,
+    normalDispatch: Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>,
+  ) {
+    const lead = yield* resolveProjectLeadRedirect(command, environmentId);
+    if (lead === undefined) return yield* waitForWorktree.pipe(Effect.andThen(normalDispatch));
+    yield* awaitLaunchWorktree(lead.id);
+    // Subagent follow-up and deletion take the parent lock before the child lock.
+    return yield* threadDispatch.withLock(
+      lead.id,
+      threadDispatch.withLock(
+        command.threadId,
+        Effect.gen(function* () {
+          const currentLead = yield* resolveProjectLeadRedirect(command, environmentId);
+          if (currentLead?.id !== lead.id) {
+            return yield* new OrchestratorCommandRejectedError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "The project lead changed while the message was being sent. Try again.",
+            });
+          }
+          return yield* dispatchCommandWithReceipt(
+            command,
+            [],
+            undefined,
+            projectLeadMessage(command, currentLead, environmentId),
+          );
+        }),
+      ),
+    );
+  });
+
   // dispatchCommandWithReceipt owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: OrchestrationV2ServerCommand) {
     // The latest stable run is the one with a checkpoint. Wait for a just-completed run's capture,
@@ -17624,13 +17805,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.sourcePoint.type === "latest_stable"
     ) {
       yield* awaitLatestRunCapture(command.sourceThreadId);
-    }
-    if (
-      command.type === "message.dispatch" &&
-      (command.dispatchMode.type === "start_immediately" ||
-        command.dispatchMode.type === "queue_after_active")
-    ) {
-      yield* awaitLaunchWorktree(command.threadId);
     }
     const dispatch = threadDispatch.withLock(
       commandThreadId(command),
@@ -17688,13 +17862,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // place ahead of later messages to the same thread.
     const message =
       command.type === "thread.metadata.update" ? metadataUpdateContinuation(command) : command;
-    if (message?.type === "message.dispatch")
-      return yield* messageIntake.withLock(
-        message.threadId,
-        mayStartSubagentFollowup(message)
-          ? withSubagentParentLock(message.threadId, dispatch)
-          : dispatch,
+    if (message?.type === "message.dispatch") {
+      const normalDispatch = mayStartSubagentFollowup(message)
+        ? withSubagentParentLock(message.threadId, dispatch)
+        : dispatch;
+      const waitForWorktree =
+        command.type === "message.dispatch" &&
+        (command.dispatchMode.type === "start_immediately" ||
+          command.dispatchMode.type === "queue_after_active")
+          ? awaitLaunchWorktree(command.threadId)
+          : Effect.void;
+      if (command.type === "message.dispatch" && isHumanTurn(command)) {
+        const environmentId = yield* HumanMessageEnvironment;
+        if (environmentId !== undefined) {
+          return yield* messageIntake.withLock(
+            command.threadId,
+            dispatchHumanMessage(command, environmentId, waitForWorktree, normalDispatch),
+          );
+        }
+      }
+      return yield* waitForWorktree.pipe(
+        Effect.andThen(messageIntake.withLock(message.threadId, normalDispatch)),
       );
+    }
     // Answering a message-mode question or waking a watched PR can join an open follow-up.
     return yield* command.type === "runtime-request.respond" ||
     (command.type === "thread.pull-request-watch.sync" && command.wake !== undefined)

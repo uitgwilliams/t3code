@@ -1289,7 +1289,7 @@ it.effect("rejects an update that waited on the lock while its project was delet
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
-it.effect("validates, persists and clears the project's lead thread", () =>
+it.effect("validates, persists and clears the project's lead and schedule holder threads", () =>
   Effect.gen(function* () {
     const service = yield* ProjectService.ProjectService;
     const projection = yield* ProjectionStore.ProjectionStoreV2;
@@ -1382,6 +1382,24 @@ it.effect("validates, persists and clears the project's lead thread", () =>
         "ProjectInvalidError",
       );
     }
+    const updateHolder = (command: string, scheduleHolderThreadId: ThreadId | null) =>
+      service.update({ commandId: CommandId.make(command), projectId, scheduleHolderThreadId });
+    assert.equal(
+      (yield* updateHolder("set-holder", delegatedId)).scheduleHolderThreadId,
+      delegatedId,
+    );
+    assert.equal(
+      Option.getOrThrow(yield* reloadedStore.getShell(projectId)).scheduleHolderThreadId,
+      delegatedId,
+    );
+    for (const invalidId of [foreignId, ThreadId.make("missing-holder")]) {
+      assert.equal(
+        (yield* updateHolder(`reject-holder:${invalidId}`, invalidId).pipe(Effect.flip))._tag,
+        "ProjectInvalidError",
+      );
+    }
+    assert.isNull((yield* updateHolder("clear-holder", null)).scheduleHolderThreadId);
+    assert.isNull(Option.getOrThrow(yield* reloadedStore.get(projectId)).scheduleHolderThreadId);
     assert.isNull((yield* updateLead("clear-lead", null)).leadThreadId);
     assert.isNull(Option.getOrThrow(yield* reloadedStore.get(projectId)).leadThreadId);
   }).pipe(

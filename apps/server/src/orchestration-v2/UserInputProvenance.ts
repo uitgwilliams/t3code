@@ -1,4 +1,6 @@
 import type {
+  EnvironmentId,
+  OrchestrationV2Command,
   OrchestrationV2UserInputQuestion,
   ProviderUserInputAnswers,
   UserInputAnswerSources,
@@ -11,6 +13,35 @@ export const AnsweringClient = Context.Reference<UserInputResponder | undefined>
   "t3/orchestration-v2/AnsweringClient",
   { defaultValue: () => undefined },
 );
+
+// The transport sets this from the authenticated session, never from command fields.
+export const HumanMessageEnvironment = Context.Reference<EnvironmentId | undefined>(
+  "t3/orchestration-v2/HumanMessageEnvironment",
+  { defaultValue: () => undefined },
+);
+
+export type MessageDispatch = Extract<
+  OrchestrationV2Command,
+  { readonly type: "message.dispatch" }
+>;
+
+export function isHumanTurn(command: MessageDispatch): boolean {
+  return (
+    command.createdBy === "user" &&
+    (command.creationSource === "web" || command.creationSource === "mobile") &&
+    command.scheduledTaskId === undefined &&
+    command.senderThreadId === undefined &&
+    command.linkedSender === undefined &&
+    command.guestMessageId === undefined &&
+    command.notification === undefined &&
+    command.idleCompaction === undefined &&
+    command.delegatedCompletion === undefined &&
+    command.restartContinuationOfRunId === undefined &&
+    command.usageLimitContinuationOfRunId === undefined &&
+    command.manualContinuationOfRunId === undefined &&
+    command.steerFollowUpOfRunId === undefined
+  );
+}
 
 // Attachment intake can append paths before provider delivery, after the client chose its answer.
 export const UserInputBeforeAttachments = Context.Reference<ProviderUserInputAnswers | undefined>(
