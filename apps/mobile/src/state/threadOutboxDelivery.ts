@@ -22,6 +22,7 @@ import {
   MessageId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type EnvironmentId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { buildTemporaryWorktreeBranchName } from "@t3tools/shared/git";
 import * as Cause from "effect/Cause";
@@ -609,14 +610,6 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
   },
 );
 
-function workerLeadChanged(message: QueuedThreadMessage): boolean {
-  if (!message.workerDraft) return false;
-  return !workerStillRoutesToLead(
-    { environmentId: message.environmentId, threadId: message.workerDraft.threadId },
-    message,
-  );
-}
-
 const leadUnavailableError = () =>
   m(msg("Lead thread is unavailable. Send directly with !direct or unlock the thread."));
 
@@ -818,7 +811,7 @@ export function createThreadOutboxDelivery(): {
   >();
   // Targets the shell may have left out hold their thread family until they leave the queue, so
   // the row stays readable through dispatch.
-  const familyMounts = new Map<MessageId, () => void>();
+  const familyMounts = new Map<string, () => void>();
   const blockedRecoveries = new Map<
     MessageId,
     { readonly message: QueuedThreadMessage; readonly unsubscribe: () => void }
@@ -878,6 +871,39 @@ export function createThreadOutboxDelivery(): {
     blockedRecoveries.set(queuedMessage.messageId, { message: queuedMessage, unsubscribe });
   });
 
+  function readQueuedFamily(environmentId: EnvironmentId, threadId: ThreadId) {
+    const key = scopedThreadKey(environmentId, threadId);
+    if (!familyMounts.has(key)) {
+      familyMounts.set(key, threadFamilies.mount(appAtomRegistry, environmentId, threadId));
+    }
+    const read = threadFamilyRead(
+      appAtomRegistry.get(threadFamilies.familyAtom(environmentId, threadId)),
+    );
+    if (read === "failed") threadFamilies.refresh(appAtomRegistry, environmentId, threadId);
+    return read;
+  }
+
+  const workerLeadChanged = Effect.fn("ThreadOutbox.workerLeadChanged")(function* (
+    message: QueuedThreadMessage,
+  ) {
+    if (!message.workerDraft) return false;
+    const workerRef = {
+      environmentId: message.environmentId,
+      threadId: message.workerDraft.threadId,
+    };
+    if (!appAtomRegistry.get(environmentThreadShells.threadShellAtom(workerRef))) {
+      const config = appAtomRegistry.get(serverEnvironment.configValueAtom(message.environmentId));
+      if (
+        !config ||
+        (config.shellThreadFamilies === true &&
+          readQueuedFamily(workerRef.environmentId, workerRef.threadId) !== "settled")
+      ) {
+        return yield* retryDelivery;
+      }
+    }
+    return !workerStillRoutesToLead(workerRef, message);
+  });
+
   const sendQueuedMessage = Effect.fn("ThreadOutbox.sendQueuedMessage")(function* (
     queuedMessage: QueuedThreadMessage,
     thread: EnvironmentThreadShell,
@@ -885,7 +911,7 @@ export function createThreadOutboxDelivery(): {
     const hasAccess = () =>
       readEnvironmentScope(queuedMessage.environmentId, AuthOrchestrationOperateScope);
     if (!hasAccess()) return;
-    if (workerLeadChanged(queuedMessage))
+    if (yield* workerLeadChanged(queuedMessage))
       return yield* restoreQueuedMessage(queuedMessage, leadUnavailableError());
     const serverConfig = appAtomRegistry.get(
       serverEnvironment.configValueAtom(queuedMessage.environmentId),
@@ -929,7 +955,7 @@ export function createThreadOutboxDelivery(): {
 
     if (settings.interactionMode !== thread.interactionMode) {
       if (!hasAccess()) return;
-      if (workerLeadChanged(queuedMessage))
+      if (yield* workerLeadChanged(queuedMessage))
         return yield* restoreQueuedMessage(queuedMessage, leadUnavailableError());
       const interactionResult = yield* deliveryCommand(threadEnvironment.setInteractionMode, {
         environmentId: queuedMessage.environmentId,
@@ -992,7 +1018,7 @@ export function createThreadOutboxDelivery(): {
     );
     if (queuedMessage.compactBeforeSend === true) {
       if (!hasAccess()) return;
-      if (workerLeadChanged(persistedMessage))
+      if (yield* workerLeadChanged(persistedMessage))
         return yield* restoreQueuedMessage(persistedMessage, leadUnavailableError());
       // Queued, since steering a running turn with a compaction is rejected.
       const compactionResult = yield* deliveryCommand(threadEnvironment.startTurn, {
@@ -1025,7 +1051,7 @@ export function createThreadOutboxDelivery(): {
       if (!isQueuedMessagePayloadCurrent(persistedMessage, deliveryRevision)) return;
     }
     if (!hasAccess()) return;
-    if (workerLeadChanged(persistedMessage))
+    if (yield* workerLeadChanged(persistedMessage))
       return yield* restoreQueuedMessage(persistedMessage, leadUnavailableError());
     const deliveryResult = yield* deliveryCommand(threadEnvironment.startTurn, {
       environmentId: queuedMessage.environmentId,
@@ -1326,33 +1352,13 @@ export function createThreadOutboxDelivery(): {
     ) {
       // The family keeps the row readable through dispatch once it loads; the current shell
       // generation's read decides whether the thread is gone.
-      if (!familyMounts.has(nextQueuedMessage.messageId)) {
-        familyMounts.set(
-          nextQueuedMessage.messageId,
-          threadFamilies.mount(
-            appAtomRegistry,
-            nextQueuedMessage.environmentId,
-            nextQueuedMessage.threadId,
-          ),
-        );
-      }
-      familyRead = threadFamilyRead(
-        appAtomRegistry.get(
-          threadFamilies.familyAtom(nextQueuedMessage.environmentId, nextQueuedMessage.threadId),
-        ),
-      );
+      familyRead = readQueuedFamily(nextQueuedMessage.environmentId, nextQueuedMessage.threadId);
       if (familyRead === "settled") {
         // The rows read at the start of this pass can lag the family that just settled;
         // decide from the merged rows as they are now.
         thread = findThread(
           appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
           nextQueuedMessage,
-        );
-      } else if (familyRead === "failed") {
-        threadFamilies.refresh(
-          appAtomRegistry,
-          nextQueuedMessage.environmentId,
-          nextQueuedMessage.threadId,
         );
       }
     }
@@ -1563,10 +1569,16 @@ export function createThreadOutboxDelivery(): {
     for (const messageId of launchedCreations.keys()) {
       if (!queuedMessageIds.has(messageId)) launchedCreations.delete(messageId);
     }
-    for (const [messageId, release] of familyMounts) {
-      if (!queuedMessageIds.has(messageId)) {
-        release();
-        familyMounts.delete(messageId);
+    if (familyMounts.size > 0) {
+      const queuedThreadKeys = new Set(Object.keys(queuedMessagesByThreadKey));
+      for (const message of queued) {
+        if (message.workerDraft) queuedThreadKeys.add(recoveryThreadKey(message));
+      }
+      for (const [key, release] of familyMounts) {
+        if (!queuedThreadKeys.has(key)) {
+          familyMounts.delete(key);
+          release();
+        }
       }
     }
 

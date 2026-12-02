@@ -471,9 +471,12 @@ vi.mock("../speech/useEnvironmentSpeechInput", async (importOriginal) => {
   };
 });
 
-function makeProjectLeadScenario(holdCommand?: (command: OrchestrationV2Command) => boolean) {
+function makeProjectLeadScenario(
+  holdCommand?: (command: OrchestrationV2Command) => boolean,
+  workerTurns = 1,
+) {
   const lead = { ...threadWithHistory("project-lead-chat", 1), title: "Server PM" };
-  const worker = threadWithHistory("project-lead-worker", 1);
+  const worker = threadWithHistory("project-lead-worker", workerTurns);
   const subagentWorker = threadWithHistory("project-lead-subagent", 1);
   const humanInPmProject = threadWithHistory("human-in-pm-project", 1);
   const schedulesHolder = {
@@ -1285,32 +1288,49 @@ async function pasteImage(name: string) {
   await expect.element(page.getByRole("img", { name })).toBeVisible();
 }
 
-it("restores a locked worker send when its PM changes during upload", async () => {
-  using scenario = makeProjectLeadScenario();
-  await using _app = await renderWorker(scenario.worker.id);
-  const transfer = Promise.withResolvers<void>();
-  using _uploads = acceptAttachmentUploads({ promise: transfer.promise });
-  await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
-  await pasteImage("queued.png");
-  await userEvent.keyboard("Check this upload{Enter}");
-  await expect
-    .element(page.getByTestId("composer-editor"))
-    .not.toHaveTextContent("Check this upload");
-  primaryShell.replacementLead = scenario.humanInPmProject.id;
-  await refreshPrimaryShell();
-  transfer.resolve();
-  await vi.waitFor(() =>
-    expect(
-      dispatchedCommands().some((command) => command.type === "message.dispatch") ||
-        page.getByText(/Lead thread is unavailable/i).query() !== null,
-    ).toBe(true),
-  );
-  expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([]);
-  await expect.element(page.getByText(/Lead thread is unavailable/i)).toBeVisible();
-  const draft = useComposerDraftStore.getState().getComposerDraft(scenario.workerRef);
-  expect(draft?.prompt).toContain("Check this upload");
-  expect(draft?.images.map((image) => image.name)).toEqual(["queued.png"]);
-});
+it.each([false, true])(
+  "restores a locked worker send when its PM changes (retry: %s)",
+  async (retry) => {
+    using scenario = makeProjectLeadScenario();
+    await using _app = await renderWorker(scenario.worker.id);
+    const transfer = Promise.withResolvers<void>();
+    using _uploads = acceptAttachmentUploads({ promise: transfer.promise, failFirst: retry });
+    await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
+    await pasteImage("queued.png");
+    await userEvent.keyboard("Check this upload{Enter}");
+    await expect
+      .element(page.getByTestId("composer-editor"))
+      .not.toHaveTextContent("Check this upload");
+    const failure = page.getByRole("dialog", { name: "Message not sent" });
+    if (retry) {
+      transfer.resolve();
+      await expect.element(failure).toBeVisible();
+    }
+    primaryShell.replacementLead = scenario.humanInPmProject.id;
+    await refreshPrimaryShell();
+    if (retry) {
+      await expect
+        .element(page.getByRole("button", { name: "Message lead" }))
+        .not.toBeInTheDocument();
+      await failure.getByRole("button", { name: "Retry", exact: true }).click();
+    } else {
+      transfer.resolve();
+    }
+    await vi.waitFor(() =>
+      expect(
+        dispatchedCommands().some((command) => command.type === "message.dispatch") ||
+          page.getByText(/Lead thread is unavailable/i).query() !== null,
+      ).toBe(true),
+    );
+    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual(
+      [],
+    );
+    await expect.element(page.getByText(/Lead thread is unavailable/i)).toBeVisible();
+    const draft = useComposerDraftStore.getState().getComposerDraft(scenario.workerRef);
+    expect(draft?.prompt).toContain("Check this upload");
+    expect(draft?.images.map((image) => image.name)).toEqual(["queued.png"]);
+  },
+);
 
 it.each([false, true])(
   "merges rejected PM text and attachments into newer worker edits (draft full: %s)",
@@ -1377,4 +1397,45 @@ it("sends a preview annotation to the unlocked worker", async () => {
       }),
     ]),
   );
+});
+
+it("keeps both reply references when a PM rejects one reply during another draft", async () => {
+  using scenario = makeProjectLeadScenario((command) => command.type === "message.dispatch", 2);
+  await using _app = await renderWorker(scenario.worker.id);
+  await expect.element(page.getByText(`Answer 1 for ${scenario.worker.id}.`)).toBeVisible();
+  const replies = page.getByRole("button", { name: "Reply to this response" });
+  const currentDraft = () => useComposerDraftStore.getState().getComposerDraft(scenario.workerRef);
+  await replies.first().click();
+  const first = currentDraft()?.replyTo?.contextId;
+  expect(first).toBeTruthy();
+  const editor = page.getByTestId("composer-editor");
+  await editor.click();
+  await userEvent.keyboard("First reply{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        threadId: scenario.lead.id,
+        context: expect.objectContaining({
+          records: expect.arrayContaining([expect.objectContaining({ contextId: first })]),
+        }),
+      }),
+    ),
+  );
+  await replies.last().click();
+  const second = currentDraft()?.replyTo?.contextId;
+  expect(second).toBeTruthy();
+  expect(second).not.toBe(first);
+  await editor.click();
+  await userEvent.keyboard("Second reply");
+  await rejectPendingCommand("PM rejected the first reply");
+  await expect.element(page.getByText("PM rejected the first reply")).toBeVisible();
+  expect(currentDraft()?.prompt).toContain("Second reply");
+  expect(currentDraft()?.prompt).not.toContain("First reply");
+  expect(currentDraft()?.replyTo?.contextId).toBe(second);
+  const recovery = page.getByRole("dialog", { name: "Failed to restore draft" });
+  await expect.element(recovery).toBeVisible();
+  await act(() => useComposerDraftStore.getState().clearComposerContent(scenario.workerRef));
+  await recovery.getByRole("button", { name: "Retry" }).click();
+  expect(currentDraft()?.prompt).toContain("First reply");
+  expect(currentDraft()?.replyTo?.contextId).toBe(first);
 });

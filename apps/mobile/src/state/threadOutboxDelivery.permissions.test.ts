@@ -47,6 +47,7 @@ const state = vi.hoisted(() => ({
       ),
   }),
   modelUnavailable: vi.fn(() => false),
+  familyPending: false,
   familyMount: vi.fn(() => () => {}),
   threadShells: null as unknown as Atom.Writable<ReadonlyArray<TestThread>>,
   manager: null as unknown as ReturnType<
@@ -123,7 +124,8 @@ vi.mock("./threads", async () => {
     },
     threadFamilies: {
       mount: state.familyMount,
-      familyAtom: () => Atom.make(AsyncResult.success({})),
+      familyAtom: () =>
+        Atom.make(state.familyPending ? AsyncResult.initial(true) : AsyncResult.success({})),
       refresh: vi.fn(),
     },
     environmentThreadDetails: { stateAtom: () => Atom.make(null) },
@@ -251,6 +253,7 @@ beforeEach(() => {
   appAtomRegistry.set(state.projectLeads, []);
   state.config.shellThreadFamilies = false;
   state.modelUnavailable.mockReset().mockReturnValue(false);
+  state.familyPending = false;
   state.familyMount.mockReset().mockReturnValue(() => {});
   appAtomRegistry.set(state.threadShells, [state.thread]);
   appAtomRegistry.set(state.manager.queuedMessagesByThreadKeyAtom, {});
@@ -891,6 +894,42 @@ describe("queued worker messages", () => {
     );
     expect(remaining()).toEqual([]);
     expect(state.draftText).toBe("Keep this draft separate");
+  });
+
+  it("waits for an omitted worker's family before delivering to its PM", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    state.cleanups.push(() => vi.useRealTimers());
+    state.config.shellThreadFamilies = true;
+    state.familyPending = true;
+    const release = vi.fn();
+    state.familyMount.mockReturnValueOnce(release);
+    appAtomRegistry.set(state.threadShells, [lead]);
+    await runDrain();
+    expect(state.familyMount).toHaveBeenCalledWith(
+      appAtomRegistry,
+      worker.environmentId,
+      worker.id,
+    );
+    expect(remaining()).toEqual([queued]);
+    expect(state.start).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+    state.familyPending = false;
+    appAtomRegistry.set(state.threadShells, [lead, worker]);
+    const completed = runDrain();
+    vi.advanceTimersByTime(threadOutboxRetryDelayMs(1));
+    await completed;
+    expect(state.start).toHaveBeenCalledOnce();
+    expect(state.start).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: expect.objectContaining({
+          threadId: lead.id,
+          message: expect.objectContaining({ text: queued.text }),
+        }),
+      }),
+    );
+    expect(remaining()).toEqual([]);
+    expect(state.draftText).toBe("Keep this draft separate");
+    expect(release).toHaveBeenCalledOnce();
   });
 
   it("restores the worker draft when its PM is missing before delivery", async () => {

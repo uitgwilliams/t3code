@@ -340,7 +340,11 @@ interface ComposerSendInput {
 type DetachedSend = {
   readonly prompt: string;
   readonly sendContext: ReturnType<NonNullable<ComposerHandleRef["current"]>["getSendContext"]>;
-  readonly retry?: { replyTo: ComposerSendSnapshot["replyTo"]; accept: () => void };
+  readonly retry?: {
+    expectedLead: Pick<EnvironmentThreadShell, "id" | "environmentId" | "title"> | null;
+    replyTo: ComposerSendSnapshot["replyTo"];
+    accept: () => void;
+  };
 };
 
 // Toast actions can outlive the ChatView that originally submitted the message.
@@ -501,10 +505,11 @@ export function useComposerSend(input: ComposerSendInput) {
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
     let promptAtSend = detachedOverride ? detachedOverride.prompt : promptRef.current;
-    const workerLeadState: WorkerLeadState<EnvironmentThreadShell> = isServerThread
+    const renderedLeadState: WorkerLeadState<EnvironmentThreadShell> = isServerThread
       ? (input.workerLeadState ?? { status: "none" })
       : { status: "none" };
-    const leadAtSend = workerLeadState.status === "live" ? workerLeadState.lead : null;
+    const leadAtSend =
+      retry?.expectedLead ?? (renderedLeadState.status === "live" ? renderedLeadState.lead : null);
     const readLiveWorkerLeadState = (
       expectedLead = leadAtSend,
     ): WorkerLeadState<EnvironmentThreadShell> => {
@@ -533,6 +538,7 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       return liveState;
     };
+    const workerLeadState = retry?.expectedLead ? readLiveWorkerLeadState() : renderedLeadState;
     const leadUnavailableError = () =>
       m(msg("Lead thread is unavailable. Send directly with !direct or unlock the thread."));
     const leadDeliverabilityError = (lead: EnvironmentThreadShell) => {
@@ -1955,33 +1961,43 @@ export function useComposerSend(input: ComposerSendInput) {
             ? (store.getPromotedDraftRedirect(draftId) ?? composerDraftTarget)
             : composerDraftTarget;
           const current = store.getComposerDraft(target);
-          if (current && sendSnapshot.attachments.length > 0) {
+          let restoreError: string | undefined;
+          if (
+            current?.replyTo &&
+            sendSnapshot.replyTo &&
+            current.replyTo.contextId !== sendSnapshot.replyTo.contextId
+          ) {
+            restoreError = m(msg("Your new draft was kept."));
+          } else if (current && sendSnapshot.attachments.length > 0) {
             const ids = new Set(
               [...current.files, ...current.images, ...sendSnapshot.attachments].map(
                 (attachment) => attachment.id,
               ),
             );
             if (ids.size > PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
-              if (restoreNotice) return;
-              restoreNotice = toastManager.add(
-                stackedThreadToast({
-                  type: "error",
-                  title: m(msg("Failed to restore draft")),
-                  description: m(
-                    msg("A message can have at most {max} attachments.", {
-                      max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-                    }),
-                  ),
-                  timeout: 0,
-                  data: { threadRef: scopeThreadRef(environmentId, threadIdForSend) },
-                  actionProps: {
-                    children: m(msg("Retry")),
-                    onClick: restoreDraft,
-                  },
+              restoreError = m(
+                msg("A message can have at most {max} attachments.", {
+                  max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
                 }),
               );
-              return;
             }
+          }
+          if (restoreError) {
+            if (restoreNotice) return;
+            restoreNotice = toastManager.add(
+              stackedThreadToast({
+                type: "error",
+                title: m(msg("Failed to restore draft")),
+                description: restoreError,
+                timeout: 0,
+                data: { threadRef: scopeThreadRef(environmentId, threadIdForSend) },
+                actionProps: {
+                  children: m(msg("Retry")),
+                  onClick: restoreDraft,
+                },
+              }),
+            );
+            return;
           }
           draftRestored = true;
           if (restoreNotice) toastManager.close(restoreNotice);
@@ -2341,6 +2357,7 @@ export function useComposerSend(input: ComposerSendInput) {
                     environmentContexts: sendSnapshot.environmentContexts,
                   },
                   retry: {
+                    expectedLead: retry?.expectedLead ?? initialRoutedLead,
                     replyTo: sendSnapshot.replyTo,
                     accept: () => {
                       accepted = true;
