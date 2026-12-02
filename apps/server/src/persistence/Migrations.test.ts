@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Ref from "effect/Ref";
 import * as Logger from "effect/Logger";
@@ -16,11 +17,27 @@ import {
   DATABASE_MIGRATION_PROGRESS_MESSAGE,
 } from "@t3tools/shared/databaseMigrationLog";
 import * as DatabaseMigrationProgress from "./DatabaseMigrationProgress.ts";
+import { recordedMigrations } from "./databaseMigrationHead.ts";
+import { g3MigrationEntries } from "./G3Migrations.ts";
 
-import { migrationManifest, runMigrations } from "./Migrations.ts";
+import { hasPendingMigrations, migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
+const g3Migrations = g3MigrationEntries.map(([id, name]) => [id, name] as const);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
+
+const applyUpstream121And122 = Migrator.make({})({
+  loader: Migrator.fromRecord({
+    "121_AgentFeedbackErrorCode": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`ALTER TABLE agent_feedback ADD COLUMN error_code TEXT`;
+    }),
+    "122_WorkflowOpenedRunReceipts": Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE workflow_opened_run_receipts (workflow TEXT, idempotency_key TEXT)`;
+    }),
+  }),
+});
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -39,6 +56,96 @@ const v2TableCount = Effect.gen(function* () {
 });
 
 describe("runMigrations", () => {
+  it.effect("applies shared and G3 migrations to a fresh database", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      assert.deepStrictEqual(yield* runMigrations(), [...migrationManifest, ...g3Migrations]);
+      yield* applyUpstream121And122;
+
+      assert.deepStrictEqual((yield* history).slice(0, 120), migrationManifest.slice(0, 120));
+      assert.deepStrictEqual((yield* history).slice(120, 122), [
+        [121, "AgentFeedbackErrorCode"],
+        [122, "WorkflowOpenedRunReceipts"],
+      ]);
+      yield* sql`SELECT lead_thread_id FROM projection_projects`;
+      yield* sql`SELECT error_code FROM agent_feedback`;
+      yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("preserves the legacy G3 schema and frees id 121 for upstream", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-legacy-g3-migrations-" });
+      const filename = path.join(dir, "statev2.sqlite");
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 120 });
+        yield* sql`ALTER TABLE projection_projects ADD COLUMN lead_thread_id TEXT`;
+        yield* sql`
+          INSERT INTO effect_sql_migrations (migration_id, name, created_at)
+          VALUES (121, 'ProjectLeadThread', '2026-01-01')
+        `;
+        yield* sql`
+          INSERT INTO projection_projects (
+            project_id, title, workspace_root, scripts_json, created_at, updated_at, lead_thread_id
+          ) VALUES ('project', 'Project', '/workspace', '[]', '2026-01-01', '2026-01-01', 'lead')
+        `;
+
+        const before = recordedMigrations(filename);
+        const wasPending = yield* hasPendingMigrations();
+        yield* runMigrations();
+        yield* applyUpstream121And122;
+
+        assert.deepStrictEqual((yield* history).slice(120, 122), [
+          [121, "AgentFeedbackErrorCode"],
+          [122, "WorkflowOpenedRunReceipts"],
+        ]);
+        assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations`, [
+          { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
+        ]);
+        assert.deepStrictEqual(yield* sql`SELECT lead_thread_id FROM projection_projects`, [
+          { lead_thread_id: "lead" },
+        ]);
+        yield* sql`SELECT error_code FROM agent_feedback`;
+        yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
+        assert.isTrue(wasPending);
+        assert.deepStrictEqual(
+          before,
+          migrationManifest.filter(([id]) => id <= 120).map(([id, name]) => ({ id, name })),
+        );
+        assert.deepStrictEqual(recordedMigrations(filename)?.slice(120, 122), [
+          { id: 121, name: "AgentFeedbackErrorCode" },
+          { id: 122, name: "WorkflowOpenedRunReceipts" },
+        ]);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("applies G3 migrations to a database already on upstream 122", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 120 });
+      yield* applyUpstream121And122;
+      const upstreamHistory = yield* history;
+      yield* sql`INSERT INTO workflow_opened_run_receipts VALUES ('workflow', 'receipt')`;
+
+      assert.isTrue(yield* hasPendingMigrations());
+      assert.deepStrictEqual(yield* runMigrations(), g3Migrations);
+
+      assert.deepStrictEqual(yield* history, upstreamHistory);
+      assert.deepStrictEqual(yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`, [
+        { idempotency_key: "receipt" },
+      ]);
+      yield* sql`SELECT lead_thread_id FROM projection_projects`;
+      yield* sql`PRAGMA query_only = ON`;
+      assert.isFalse(yield* hasPendingMigrations());
+      assert.deepStrictEqual(yield* runMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("refuses to start when another migration took a V2 id", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -106,11 +213,14 @@ describe("runMigrations", () => {
             },
           }),
         ),
-        v2Migrations,
+        [...v2Migrations, ...g3Migrations],
       );
       assert.deepStrictEqual(
         steps,
-        v2Migrations.map((_, index) => ({ current: index + 1, total: v2Migrations.length })),
+        [...v2Migrations, ...g3Migrations].map((_, index) => ({
+          current: index + 1,
+          total: v2Migrations.length + g3Migrations.length,
+        })),
       );
       assert.deepStrictEqual(loggedSteps, steps);
       assert.isNull(yield* Ref.get(current));
@@ -177,7 +287,7 @@ describe("runMigrations", () => {
         UPDATE effect_sql_migrations SET name = 'SiteLocalMigration' WHERE migration_id = ${id}
       `;
 
-      assert.deepStrictEqual(yield* runMigrations(), v2Migrations);
+      assert.deepStrictEqual(yield* runMigrations(), [...v2Migrations, ...g3Migrations]);
       assert.isAbove(yield* v2TableCount, 0);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
@@ -232,10 +342,10 @@ describe("runMigrations", () => {
       yield* runMigrations({ toMigrationInclusive: 72 });
       yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id BETWEEN 70 AND 72`;
 
-      assert.deepStrictEqual(
-        yield* runMigrations(),
-        migrationManifest.filter(([id]) => id >= 70),
-      );
+      assert.deepStrictEqual(yield* runMigrations(), [
+        ...migrationManifest.filter(([id]) => id >= 70),
+        ...g3Migrations,
+      ]);
       assert.deepStrictEqual(yield* history, migrationManifest);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
@@ -254,19 +364,22 @@ describe("runMigrations", () => {
   );
 });
 
-// The npm launcher reads the highest migration id from these file names.
-it.effect("registers every migration file", () =>
+// The npm launcher reads the upstream migration head from the Migrations directory.
+it.effect.each([
+  ["Migrations", migrationManifest],
+  ["G3Migrations", g3Migrations],
+] as const)("registers every %s file", ([directory, manifest]) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const dir = path.join(import.meta.dirname, "Migrations");
+    const dir = path.join(import.meta.dirname, directory);
     const files = (yield* fs.readDirectory(dir)).flatMap((name) => {
       const match = /^(\d+)_(\w+)\.ts$/.exec(name);
       return match ? [[Number(match[1]), match[2]] as const] : [];
     });
     assert.deepStrictEqual(
       files.toSorted(([a], [b]) => a - b),
-      migrationManifest,
+      manifest,
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );

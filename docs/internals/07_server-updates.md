@@ -27,6 +27,14 @@ restarts never depend on npm cache eviction or a moving tag.
    release activation gates and accept work. A failed or timed-out trial stops and restores the
    snapshot before booting the old version.
 
+## G3 fork migrations
+
+Register fork-only schema changes in [G3Migrations](../../apps/server/src/persistence/G3Migrations.ts).
+Its SQLite ledger runs after the upstream sequence and has its own increasing IDs. The launcher
+uses the upstream sequence for compatibility checks, and preflight accounts for startup moving the
+legacy G3 `121_ProjectLeadThread` receipt. Restoring a build that still expects that receipt in the
+upstream ledger requires its pre-update database snapshot.
+
 ## Client acknowledgement
 
 An accepted update RPC is only pending. Clients correlate the launcher's update ID with the
