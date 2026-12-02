@@ -1466,6 +1466,18 @@ it.each([
       ...threadShell(active.id, pinned ? 40 : 41),
       title: "Router PM",
       pinnedAt: pinned ? "2026-11-30T18:00:00.000Z" : null,
+      pullRequests: [
+        {
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 4343,
+          url: "https://github.com/pingdotgg/t3code/pull/4343",
+          source: "manual" as const,
+          linkedAt: "2026-11-30T18:00:00.000Z",
+          snapshot: null,
+          stack: null,
+        },
+      ],
     };
     const worker = {
       ...threadShell(active.id, 42),
@@ -1500,6 +1512,22 @@ it.each([
     using _restoreEnv = {
       [Symbol.dispose]: () => vi.mocked(useEnvironmentIdentities).mockRestore(),
     };
+    const previousServerConfigs = vi.mocked(useServerConfigs).getMockImplementation();
+    using _restoreServerConfigs = {
+      [Symbol.dispose]: () => {
+        if (previousServerConfigs)
+          vi.mocked(useServerConfigs).mockImplementation(previousServerConfigs);
+      },
+    };
+    // A server config is what lets rows show linked pull requests.
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          active.environmentId,
+          { environment: { capabilities: {} } } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
     vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: lead.id }]);
     vi.mocked(useQuietThreadShells).mockReturnValue([
       lead,
@@ -1539,6 +1567,11 @@ it.each([
     expect(leadRow?.nextElementSibling).toBe(workerRow);
     const leadRows = [...screen.container.querySelectorAll(`[data-thread-item$=":${lead.id}"]`)];
     expect(leadRows).toHaveLength(1);
+    if (pinned) {
+      const prLink = screen.getByRole("link", { name: /PR #4343/ });
+      await expect.element(prLink).toBeInTheDocument();
+      expect(leadRow?.contains(prLink.element()), "pinned PM keeps its PR badge").toBe(true);
+    }
     const folder = screen.container.querySelector('[data-testid="sidebar-project-folder"]');
     if (folders) {
       expect(folder).toBeNull();

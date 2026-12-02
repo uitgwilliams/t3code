@@ -109,8 +109,15 @@ describe("resolveLeaderlessFolderNewThreadTarget", () => {
       ledProjectKeys: new Set([`${pmHostId}:${led.id}`]),
       preferredProjectRef: { environmentId: pmHostId, projectId: led.id },
     });
-    expect(target.environmentId).toBe(otherHostId);
-    expect(target.id).toBe(leaderless.id);
+    expect(target?.environmentId).toBe(otherHostId);
+    expect(target?.id).toBe(leaderless.id);
+
+    const allLed = resolveLeaderlessFolderNewThreadTarget({
+      group: group!,
+      ledProjectKeys: new Set([`${pmHostId}:${led.id}`, `${otherHostId}:${leaderless.id}`]),
+      preferredProjectRef: null,
+    });
+    expect(allLed).toBeNull();
   });
 });
 

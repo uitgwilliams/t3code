@@ -2216,6 +2216,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 {props.projectDisplayName ? (
                   <span className="min-w-0 truncate">{props.projectDisplayName}</span>
                 ) : null}
+                {props.isPinned && isCard && shows("pullRequest") ? prBadge : null}
                 {props.leadDetails.summary}
               </div>
               {line2HostIcon}

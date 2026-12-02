@@ -1147,7 +1147,7 @@ export function resolveLeaderlessFolderNewThreadTarget(input: {
     groups: [{ ...input.group, memberProjects }],
     preferredProjectRef: input.preferredProjectRef,
   });
-  return entry?.targetProject ?? memberProjects[0] ?? input.group;
+  return entry?.targetProject ?? memberProjects[0] ?? null;
 }
 
 export type SidebarV2TopStatusKind =
