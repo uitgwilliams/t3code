@@ -126,12 +126,20 @@ export function resolveWorkerLeadState<T extends ProjectLeadThread>(
       candidate.environmentId === parentRef.environmentId &&
       candidate.leadThreadId === parentRef.threadId,
   );
-  if (!project) return { status: "none" };
+  // Until the remote catalog arrives, a delegated parent could be its project's lead.
+  if (
+    !project &&
+    (parentRef.environmentId === thread.environmentId ||
+      projects.some((candidate) => candidate.environmentId === parentRef.environmentId))
+  ) {
+    return { status: "none" };
+  }
   const knownTitle = leadCandidate?.title ?? thread.delegatedFrom?.title ?? null;
   if (knownTitle !== null && isProjectLeadSchedulesHolder(knownTitle, thread.title)) {
     return { status: "none" };
   }
-  const liveLead = leadCandidate ? resolveProjectLead(project, [leadCandidate]) : undefined;
+  const liveLead =
+    project && leadCandidate ? resolveProjectLead(project, [leadCandidate]) : undefined;
   if (liveLead && isProjectLeadWorker(liveLead, thread)) {
     return { status: "live", lead: liveLead };
   }

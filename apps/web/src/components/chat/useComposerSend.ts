@@ -2414,7 +2414,15 @@ export function useComposerSend(input: ComposerSendInput) {
         mode: ComposerDispatchMode,
         intent: ComposerSubmissionIntent,
         input: DetachedSend,
-      ) => onSendLatest(undefined, mode, intent, undefined, input),
+      ) =>
+        onSendLatest(
+          undefined,
+          mode,
+          intent,
+          undefined,
+          input,
+          getProjectLeadUnlockToken(routeThreadKey),
+        ),
     };
     mountedComposers.set(routeThreadKey, mounted);
     return () => {

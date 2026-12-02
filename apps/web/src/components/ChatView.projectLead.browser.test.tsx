@@ -815,7 +815,7 @@ it("shows LeadRunBanner only on delegated workers and keeps peers unbannered", a
 
 function acceptAttachmentUploads(hold?: {
   readonly promise: Promise<void>;
-  readonly onStart?: () => void;
+  readonly failFirst?: boolean;
 }): Disposable {
   const mint = answerRpc(WS_METHODS.attachmentsCreateUploadUrl, () =>
     Effect.succeed({ attachmentId: "upload-1", relativeUrl: "/upload", expiresAt: 0 }),
@@ -828,10 +828,12 @@ function acceptAttachmentUploads(hold?: {
     this: XMLHttpRequest,
   ) {
     if (hold) {
-      hold.onStart?.();
-      void hold.promise.then(() => {
+      const event = hold.failFirst ? "error" : "load";
+      const gate = hold.promise;
+      hold = undefined;
+      void gate.then(() => {
         queueMicrotask(() => {
-          this.dispatchEvent(new ProgressEvent("load"));
+          this.dispatchEvent(new ProgressEvent(event));
           this.dispatchEvent(new ProgressEvent("loadend"));
         });
       });
@@ -1173,4 +1175,46 @@ it("clears worker sending state when relocked back to lead during an in-flight u
     ),
   );
   expect(page.getByText("Still sending your previous message.").query()).toBeNull();
+});
+
+it("retries a failed upload directly to the unlocked worker", async () => {
+  using scenario = makeProjectLeadScenario();
+  const { worker } = scenario;
+  await refreshPrimaryShell();
+  await page.viewport(1400, 900);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worker.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const transfer = Promise.withResolvers<void>();
+  using _uploads = acceptAttachmentUploads({ promise: transfer.promise, failFirst: true });
+
+  await page.getByRole("button", { name: "Send here anyway" }).click();
+  const editor = page.getByTestId("composer-editor");
+  await editor.click();
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([PNG], "retry.png", { type: "image/png" }));
+  editor
+    .element()
+    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  await expect.element(page.getByRole("img", { name: "retry.png" })).toBeVisible();
+  await userEvent.keyboard("Retry this screenshot{Enter}");
+  await expect.element(editor).not.toHaveTextContent("Retry this screenshot");
+  await userEvent.keyboard("Next draft");
+  transfer.resolve();
+  await page
+    .getByRole("dialog", { name: "Message not sent" })
+    .getByRole("button", { name: "Retry", exact: true })
+    .click();
+  await vi.waitFor(() =>
+    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([
+      expect.objectContaining({
+        threadId: worker.id,
+        text: "!direct Retry this screenshot",
+        attachments: [expect.objectContaining({ id: "upload-1" })],
+      }),
+    ]),
+  );
+  await expect.element(editor).toHaveTextContent("Next draft");
 });

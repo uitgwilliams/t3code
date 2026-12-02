@@ -229,11 +229,21 @@ export function useThreadDraftForThread(input: {
   };
 }
 
-async function runWithCleanup<T>(work: () => Promise<T>, cleanup: () => void): Promise<T> {
+async function sendWithDraftRecovery(
+  send: () => Promise<MessageId | null>,
+  restore: () => Promise<void>,
+  release: () => void,
+) {
+  let sent: MessageId | null = null;
   try {
-    return await work();
+    sent = await send();
+    return sent;
   } finally {
-    cleanup();
+    try {
+      if (sent === null) await restore();
+    } finally {
+      release();
+    }
   }
 }
 
@@ -781,6 +791,16 @@ export function useThreadComposerState(input: {
       return null;
     }
 
+    const restoreSentDraft = async () => {
+      // Merge text and context first. The uncapped restore keeps attachments added mid-send.
+      await mergeComposerDraftContent(threadKey, {
+        text: draft.text,
+        context: draft.context,
+        attachments: [],
+      }).catch(() => undefined);
+      appendComposerDraftAttachments(threadKey, attachments, { restore: true });
+    };
+
     // A redirect's text answers its approval, so `/side` there is that text, not the command.
     const sideChatCommand =
       beforeDispatch === undefined && routedLead === null ? parseSideChatCommand(text) : null;
@@ -839,14 +859,7 @@ export function useThreadComposerState(input: {
         if (AsyncResult.isSuccess(started) && started.value) {
           scheduleUnusedComposerAttachmentCleanup(attachments);
         } else {
-          // Restore with uncapped append; a capped merge could drop attachments added meanwhile.
-          // A failed disk write still leaves the merged draft in memory, and the append saves again.
-          await mergeComposerDraftContent(threadKey, {
-            text: draft.text,
-            context: draft.context,
-            attachments: [],
-          }).catch(() => undefined);
-          appendComposerDraftAttachments(threadKey, attachments, { restore: true });
+          await restoreSentDraft();
           if (AsyncResult.isFailure(started)) {
             const error = squashAtomCommandFailure(started);
             Dialog.alert(
@@ -991,7 +1004,8 @@ export function useThreadComposerState(input: {
       const fileHolds = attachments
         .filter(isFileBackedComposerAttachment)
         .map(retainComposerAttachmentFileForPreview);
-      return await runWithCleanup(
+      clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+      return await sendWithDraftRecovery(
         async () => {
           const preparedResult = await settlePromise(() =>
             Effect.runPromise(
@@ -1063,11 +1077,10 @@ export function useThreadComposerState(input: {
             return null;
           }
           clearThreadComposerError(threadKey);
-          clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
-          if (freshContext) setFreshSessionPending(threadKey, false);
           scheduleUnusedComposerAttachmentCleanup(attachments);
           return messageId;
         },
+        restoreSentDraft,
         () => {
           sendingCrossEnvLeadRef.current = false;
           for (const release of fileHolds) release();

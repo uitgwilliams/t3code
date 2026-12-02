@@ -1142,7 +1142,7 @@ describe("mobile handoff preview and submission", () => {
     }
   });
 
-  it("handles cross-environment PM grants, failures, and verified delivery consistently", async () => {
+  function setupCrossEnvironmentWorker() {
     const previousThread = state.thread;
     const leadId = ThreadId.make("remote-lead");
     const workerId = ThreadId.make("local-worker");
@@ -1203,69 +1203,104 @@ describe("mobile handoff preview and submission", () => {
       attachments: [attachment],
     };
     setProjectLeadUnlocked(workerKey, false);
+    return {
+      leadId,
+      workerKey,
+      attachment,
+      [Symbol.dispose]() {
+        clearThreadComposerError(workerKey);
+        setProjectLeadUnlocked(workerKey, false);
+        state.thread = previousThread;
+      },
+    };
+  }
 
-    try {
-      state.grantedEnvironments = new Set(["secondary"]);
-      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
-      expect(state.enqueue).not.toHaveBeenCalled();
-      expect(state.startTurn).not.toHaveBeenCalled();
-      expect(state.clearDraft).not.toHaveBeenCalled();
-      expect(state.draft.text).toBe("Status for remote PM");
-      expect(state.draft.attachments).toEqual([attachment]);
-      expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(
-        /cannot change threads/i,
-      );
+  it("handles cross-environment PM grants, failures, and verified delivery consistently", async () => {
+    using scenario = setupCrossEnvironmentWorker();
+    const { leadId, workerKey, attachment } = scenario;
+    state.grantedEnvironments = new Set(["secondary"]);
+    expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
+    expect(state.enqueue).not.toHaveBeenCalled();
+    expect(state.startTurn).not.toHaveBeenCalled();
+    expect(state.clearDraft).not.toHaveBeenCalled();
+    expect(state.draft.text).toBe("Status for remote PM");
+    expect(state.draft.attachments).toEqual([attachment]);
+    expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(
+      /cannot change threads/i,
+    );
 
-      state.grantedEnvironments.add("primary");
-      state.remoteRuntimes.set("primary", {
-        connectionState: "disconnected",
-        serverConfig: state.serverConfig,
-      });
-      clearThreadComposerError(workerKey);
-      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
-      expect(state.startTurn).not.toHaveBeenCalled();
-      expect(state.clearDraft).not.toHaveBeenCalled();
-      expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(
-        /not connected/i,
-      );
+    state.grantedEnvironments.add("primary");
+    state.remoteRuntimes.set("primary", {
+      connectionState: "disconnected",
+      serverConfig: state.serverConfig,
+    });
+    clearThreadComposerError(workerKey);
+    expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
+    expect(state.startTurn).not.toHaveBeenCalled();
+    expect(state.clearDraft).not.toHaveBeenCalled();
+    expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(
+      /not connected/i,
+    );
 
-      state.remoteRuntimes.set("primary", {
-        connectionState: "connected",
-        serverConfig: state.serverConfig,
-      });
-      state.startTurn.mockResolvedValueOnce(AsyncResult.fail(new Error("Lead rejected")));
-      clearThreadComposerError(workerKey);
-      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
-      expect(state.enqueue).not.toHaveBeenCalled();
-      expect(state.clearDraft).not.toHaveBeenCalled();
-      expect(state.draft.text).toBe("Status for remote PM");
-      expect(state.draft.attachments).toEqual([attachment]);
-      expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toContain(
-        "Lead rejected",
-      );
+    state.remoteRuntimes.set("primary", {
+      connectionState: "connected",
+      serverConfig: state.serverConfig,
+    });
+    state.startTurn.mockResolvedValueOnce(AsyncResult.fail(new Error("Lead rejected")));
+    state.clearDraft.mockImplementationOnce(() => {
+      state.draft = { ...state.draft, text: "", attachments: [], context: undefined };
+    });
+    state.mergeDraft.mockImplementationOnce(async (_key, content) => {
+      state.draft = { ...state.draft, text: content.text, context: content.context };
+    });
+    state.appendAttachments.mockImplementationOnce((_key, attachments) => {
+      state.draft = { ...state.draft, attachments };
+    });
+    clearThreadComposerError(workerKey);
+    expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
+    expect(state.enqueue).not.toHaveBeenCalled();
+    expect(state.clearDraft).toHaveBeenCalledTimes(1);
+    expect(state.draft.text).toBe("Status for remote PM");
+    expect(state.draft.attachments).toEqual([attachment]);
+    expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toContain(
+      "Lead rejected",
+    );
 
-      state.startTurn.mockResolvedValueOnce(AsyncResult.success(undefined));
-      expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
-      expect(state.startTurn).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          environmentId: "primary",
-          input: expect.objectContaining({
-            threadId: leadId,
-            dispatchMode: "queue",
-            message: expect.objectContaining({
-              text: expect.stringMatching(
-                /^Re: \[Remote worker\]\(.*local-worker.*\)\nStatus for remote PM$/,
-              ),
-            }),
+    state.startTurn.mockResolvedValueOnce(AsyncResult.success(undefined));
+    expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+    expect(state.startTurn).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        environmentId: "primary",
+        input: expect.objectContaining({
+          threadId: leadId,
+          dispatchMode: "queue",
+          message: expect.objectContaining({
+            text: expect.stringMatching(
+              /^Re: \[Remote worker\]\(.*local-worker.*\)\nStatus for remote PM$/,
+            ),
           }),
         }),
-      );
-      expect(state.clearDraft).toHaveBeenCalledTimes(1);
-      expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]).toBeUndefined();
-    } finally {
-      clearThreadComposerError(workerKey);
-      setProjectLeadUnlocked(workerKey, false);
-      state.thread = previousThread;
-    }
+      }),
+    );
+    expect(state.clearDraft).toHaveBeenCalledTimes(2);
+    expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]).toBeUndefined();
+  });
+
+  it("keeps edits made while a remote PM send is awaiting acknowledgement", async () => {
+    using scenario = setupCrossEnvironmentWorker();
+    const { attachment } = scenario;
+    const nextAttachment = { ...attachment, id: "next-image" };
+    state.clearDraft.mockImplementationOnce(() => {
+      state.draft = { ...state.draft, text: "", attachments: [], context: undefined };
+    });
+    state.startTurn.mockImplementationOnce(async () => {
+      state.draft = { ...state.draft, text: "Next draft", attachments: [nextAttachment] };
+      return AsyncResult.success(undefined);
+    });
+    expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+    expect(state.draft.text).toBe("Next draft");
+    expect(state.draft.attachments).toEqual([nextAttachment]);
+    expect(state.startTurn).toHaveBeenCalledTimes(1);
+    expect(state.enqueue).not.toHaveBeenCalled();
   });
 });

@@ -244,6 +244,39 @@ describe("projectLead", () => {
     expect(projectLeadThreadKey(lead)).toBe(`${envId}:${lead.id}`);
   });
 
+  it("blocks ordinary sends until the delegation parent's environment projects are available", () => {
+    const worker = makeShell({
+      environmentId: remoteEnvId,
+      delegatedFrom: { environmentId: envId, threadId: lead.id, title: lead.title },
+    });
+    const localProjects = [{ ...project, environmentId: remoteEnvId }];
+    const leadState = resolveWorkerLeadState(localProjects, null, worker);
+    expect(leadState).toEqual({
+      status: "unavailable",
+      leadRef: { environmentId: envId, threadId: lead.id },
+      title: lead.title,
+    });
+    const route = (text: string) =>
+      resolveWorkerSendRoute({
+        text,
+        workerKey: projectLeadThreadKey(worker),
+        workerReference: "worker",
+        leadStatus: leadState.status,
+        directPermission: undefined,
+      });
+    expect(route("status")).toEqual({ target: "blocked", reason: "lead_unavailable" });
+    expect(route("!direct status")).toEqual({ target: "worker", text: "!direct status" });
+    expect(resolveWorkerLeadState([...localProjects, project], lead, worker)).toEqual({
+      status: "live",
+      lead,
+    });
+    expect(
+      resolveWorkerLeadState([...localProjects, { ...project, leadThreadId: null }], lead, worker),
+    ).toEqual({
+      status: "none",
+    });
+  });
+
   it("formats lead reference prefill prompts and lead-routed submissions", () => {
     expect(appendLeadMessageReference("", "[worker](link)")).toBe("Re: [worker](link)\n");
     expect(appendLeadMessageReference("Existing draft", "[worker](link)")).toBe(
