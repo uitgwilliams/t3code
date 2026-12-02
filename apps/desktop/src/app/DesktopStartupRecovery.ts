@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - Recovery checks the native database with a read-only SQLite connection.
+import * as NodeSqlite from "node:sqlite";
+
 import type { DesktopUpdateState } from "@t3tools/contracts";
 import { CLI_RELEASES_PAGE_URL as RELEASES_URL } from "@t3tools/shared/cliRelease";
 import * as Effect from "effect/Effect";
@@ -17,6 +20,7 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { m } from "../i18n/messages.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import type { BackendStartupFailure } from "../backend/DesktopBackendManager.ts";
+import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopState from "./DesktopState.ts";
@@ -68,6 +72,29 @@ export function resolveStartupRecoveryOffer(
     return { _tag: "Reinstall", version: lastStartedVersion };
   }
   return { _tag: "Releases" };
+}
+
+function readReinstallMigrationHistory(databasePath: string): string | null {
+  try {
+    using database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+    const hasLedger = database
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'",
+      )
+      .get();
+    if (hasLedger === undefined) return "";
+    const receipts = database
+      .prepare(
+        `SELECT migration_id, name FROM effect_sql_migrations
+          WHERE migration_id >= 121
+            AND (migration_id <> 121 OR name <> 'ProjectLeadThread')
+          ORDER BY migration_id`,
+      )
+      .all();
+    return receipts.length === 0 ? "" : JSON.stringify(receipts);
+  } catch {
+    return null;
+  }
 }
 
 const escapeHtml = (value: string) =>
@@ -177,6 +204,7 @@ export const listen: Effect.Effect<
   | DesktopState.DesktopState
   | DesktopUpdates.DesktopUpdates
   | DesktopEnvironment.DesktopEnvironment
+  | DesktopBackendPool.DesktopBackendPool
   | ElectronApp.ElectronApp
   | ElectronShell.ElectronShell
   | ElectronTheme.ElectronTheme
@@ -192,16 +220,29 @@ export const listen: Effect.Effect<
   const electronTheme = yield* ElectronTheme.ElectronTheme;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
   const fileSystem = yield* FileSystem.FileSystem;
+  const backends = yield* DesktopBackendPool.DesktopBackendPool;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
 
   const lastStartedVersionPath = environment.path.join(
     environment.stateDir,
     LAST_STARTED_VERSION_FILE,
   );
-  const lastStartedVersion = yield* fileSystem.readFileString(lastStartedVersionPath).pipe(
-    Effect.map((text) => text.trim() || null),
-    Effect.orElseSucceed(() => null),
+  const lastStarted = yield* fileSystem.readFileString(lastStartedVersionPath).pipe(
+    Effect.map((text) => text.trim()),
+    Effect.orElseSucceed(() => ""),
   );
+  const [lastStartedVersion = "", lastStartedHistory = ""] = lastStarted.split("\n", 2);
+  const databasePath = environment.path.join(environment.stateDir, "statev2.sqlite");
+  const readMigrationHistory = Effect.gen(function* () {
+    if (environment.platform === "win32") {
+      const primary = yield* backends.primary;
+      const config = yield* primary.currentConfig;
+      // The Windows database cannot establish whether the WSL database can be downgraded.
+      if (Option.isNone(config) || config.value.executablePath === "wsl.exe") return null;
+    }
+    const exists = yield* fileSystem.exists(databasePath).pipe(Effect.orElseSucceed(() => true));
+    return exists ? yield* Effect.sync(() => readReinstallMigrationHistory(databasePath)) : "";
+  });
 
   const windowRef = yield* Ref.make(Option.none<Electron.BrowserWindow>());
   // The failure that opened the window; later restarts do not reload its details.
@@ -212,15 +253,21 @@ export const listen: Effect.Effect<
   const { latest, changes: updateChanges } = yield* updates.subscribe;
   const updateStateRef = yield* Ref.make(latest);
 
-  const offer = Effect.all([Ref.get(updateStateRef), Ref.get(failureRef)]).pipe(
-    Effect.map(([state, failure]) =>
-      resolveStartupRecoveryOffer(
-        state,
-        lastStartedVersion,
-        Option.exists(failure, ({ managedPolicy }) => managedPolicy),
-      ),
-    ),
-  );
+  const offer = Effect.gen(function* () {
+    const state = yield* Ref.get(updateStateRef);
+    const failure = yield* Ref.get(failureRef);
+    const candidate = resolveStartupRecoveryOffer(
+      state,
+      lastStartedVersion || null,
+      Option.exists(failure, ({ managedPolicy }) => managedPolicy),
+    );
+    if (candidate._tag !== "Reinstall") return candidate;
+
+    const history = yield* readMigrationHistory;
+    return history === "" || history === lastStartedHistory
+      ? candidate
+      : ({ _tag: "Releases" } as const);
+  });
 
   const render = Effect.gen(function* () {
     const window = yield* Ref.get(windowRef);
@@ -356,8 +403,10 @@ export const listen: Effect.Effect<
   );
 
   const rememberStartedVersion = Effect.gen(function* () {
-    if (lastStartedVersion === environment.appVersion) return;
-    yield* fileSystem.writeFileString(lastStartedVersionPath, environment.appVersion);
+    const history = yield* readMigrationHistory;
+    // Older builds read this file as a version string. Add history only past their schema boundary.
+    const started = history ? `${environment.appVersion}\n${history}` : environment.appVersion;
+    if (started !== lastStarted) yield* fileSystem.writeFileString(lastStartedVersionPath, started);
   }).pipe(
     Effect.catch((error) =>
       logWarning("could not record the started version", { errorTag: error._tag }),

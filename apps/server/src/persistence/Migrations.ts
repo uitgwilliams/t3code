@@ -328,7 +328,7 @@ const isV2Preview = ({ id, name }: MigrationRow) =>
 const run = Migrator.make({});
 
 export interface RunMigrationsOptions {
-  /** A bounded run applies only upstream migrations through this id. */
+  /** A bounded run applies upstream migrations through this id, with required ledger repairs. */
   readonly toMigrationInclusive?: number | undefined;
 }
 
@@ -361,10 +361,15 @@ export function makeMigrations(upstreamEntries: ReadonlyArray<MigrationEntry>) {
     );
     const includesG3 = toMigrationInclusive === undefined;
     let recorded = yield* readMigrationHistory();
-    let g3Recorded = includesG3 ? yield* readMigrationHistory(g3MigrationTable) : [];
+    const replacingLegacyG3 =
+      upstreamTakesLegacyG3Id &&
+      (toMigrationInclusive ?? Infinity) >= legacyG3MigrationId &&
+      recorded.some(isLegacyG3Migration);
+    const checksG3History = includesG3 || replacingLegacyG3;
+    let g3Recorded = checksG3History ? yield* readMigrationHistory(g3MigrationTable) : [];
     const needsPreviewRepair =
       (includesG3 || toMigrationInclusive >= FIRST_V2_MIGRATION_ID) && recorded.some(isV2Preview);
-    const needsG3Mirror = includesG3 && legacyG3MigrationUnmirrored(recorded, g3Recorded);
+    const needsG3Mirror = checksG3History && legacyG3MigrationUnmirrored(recorded, g3Recorded);
     const repairsHistory = needsPreviewRepair || needsG3Mirror;
     // The desktop waits past its readiness budget until the finished line follows this one.
     if (repairsHistory) yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
@@ -372,7 +377,7 @@ export function makeMigrations(upstreamEntries: ReadonlyArray<MigrationEntry>) {
     if (needsG3Mirror) yield* mirrorLegacyG3Migration();
     if (repairsHistory) {
       recorded = yield* readMigrationHistory();
-      if (includesG3) g3Recorded = yield* readMigrationHistory(g3MigrationTable);
+      if (checksG3History) g3Recorded = yield* readMigrationHistory(g3MigrationTable);
     }
 
     const upstreamRecorded = upstreamHistory(recorded);
@@ -384,14 +389,14 @@ export function makeMigrations(upstreamEntries: ReadonlyArray<MigrationEntry>) {
         skipped: skippedMigrations(upstreamV2Manifest, upstreamRecorded, toMigrationInclusive),
         limit: toMigrationInclusive ?? Infinity,
       },
-      ...(includesG3
+      ...(checksG3History
         ? [
             {
               table: g3MigrationTable,
               entries: g3MigrationEntries,
               recorded: g3Recorded,
               skipped: skippedMigrations(g3Manifest, g3Recorded),
-              limit: Infinity,
+              limit: includesG3 ? Infinity : 0,
             },
           ]
         : []),

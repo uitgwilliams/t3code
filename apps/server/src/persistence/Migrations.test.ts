@@ -26,6 +26,7 @@ import {
   migrationEntries,
   migrationManifest,
   runMigrations,
+  skippedV2Migrations,
 } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
@@ -61,8 +62,7 @@ const applyUpstream121And122 = Migrator.make({})({
 });
 const rebasedG3 = makeMigrations([...migrationEntries, ...upstream121And122]);
 
-// A G3 build from before g3_sql_migrations, which desktop recovery may reinstall.
-const runPreLedgerG3Build = Migrator.make({})({
+const applyLegacyG3 = Migrator.make({})({
   loader: Migrator.fromRecord({
     "121_ProjectLeadThread": Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -71,10 +71,31 @@ const runPreLedgerG3Build = Migrator.make({})({
   }),
 });
 
+// Pre-ledger startup validates V2 receipt names through its own 121 before applying migrations.
+const runPreLedgerG3Build = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly id: number; readonly name: string }>`
+    SELECT migration_id AS id, name FROM effect_sql_migrations
+  `;
+  const skipped = skippedV2Migrations(rows);
+  const legacyReceipt = rows.find(({ id }) => id === 121);
+  if (rows.some(({ id }) => id >= 121) && legacyReceipt?.name !== "ProjectLeadThread") {
+    skipped.push(`121_ProjectLeadThread (recorded: ${legacyReceipt?.name ?? "nothing"})`);
+  }
+  if (skipped.length > 0) {
+    return yield* new Migrator.MigrationError({
+      kind: "BadState",
+      message: `This database's migration history would skip required schema migrations: ${skipped.join(", ")}`,
+    });
+  }
+  const head = Math.max(...rows.map(({ id }) => id));
+  return head < 121 ? yield* applyLegacyG3 : [];
+});
+
 const seedPreLedgerG3Database = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* runMigrations({ toMigrationInclusive: 120 });
-  yield* runPreLedgerG3Build;
+  yield* applyLegacyG3;
   yield* sql`UPDATE effect_sql_migrations SET created_at = '2026-01-01' WHERE migration_id = 121`;
 });
 
@@ -155,11 +176,34 @@ describe("runMigrations", () => {
         ]);
         assert.isFalse(yield* rebasedG3.hasPendingMigrations());
 
-        // Restoring an older G3 build onto the rebased database runs nothing.
-        assert.deepStrictEqual(yield* runPreLedgerG3Build, []);
+        const rebasedHistory = yield* history;
+        yield* sql`PRAGMA query_only = ON`;
+        const failure = yield* Effect.flip(runPreLedgerG3Build);
+        assert.strictEqual(failure._tag, "MigrationError");
+        assert.propertyVal(failure, "kind", "BadState");
+        assert.include(String(failure), "121_ProjectLeadThread (recorded: AgentFeedbackErrorCode)");
+        assert.deepStrictEqual(yield* history, rebasedHistory);
         assert.deepStrictEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("mirrors the G3 receipt before a bounded run replaces upstream 121", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* seedPreLedgerG3Database;
+
+      assert.deepStrictEqual(yield* rebasedG3.runMigrations({ toMigrationInclusive: 121 }), [
+        [121, "AgentFeedbackErrorCode"],
+      ]);
+      assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations`, [
+        { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
+      ]);
+      assert.deepStrictEqual(yield* rebasedG3.runMigrations(), [
+        [122, "WorkflowOpenedRunReceipts"],
+      ]);
+      assert.isFalse(yield* rebasedG3.hasPendingMigrations());
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
   it.effect("keeps the legacy G3 receipt when upstream 121 fails", () =>
