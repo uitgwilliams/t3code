@@ -4411,6 +4411,9 @@
     }
   ],
   "779182f1a6be4e1a": "Waiting for checks",
+  "1b381201aba745c2": "No checks reported",
+  "1ac3da6a98485635": "Draft: CI runs when ready",
+  "bc1f4ce2fa0c86cf": "Checks skipped",
   "daaf51c167d72eba": "CI queued",
   "2f1ccf9c753c9815": "CI failed",
   "684038505b5a7c27": "CI passed",
@@ -6946,7 +6949,6 @@
   "ef8d60e92c2f08a2": "Loading breakdown",
   "64d0189be492147c": "Unable to open check details",
   "600347ca50400a54": "Loading checks…",
-  "1b381201aba745c2": "No checks reported",
   "a6d75a4380173c60": "Open checks: {summary}",
   "be3d1766bad18693": "Checks: {summary}",
   "cb116c139cdace98": "No checks reported",

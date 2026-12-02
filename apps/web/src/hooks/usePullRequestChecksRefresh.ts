@@ -4,6 +4,8 @@ import type { PullRequestCheck } from "@t3tools/contracts";
 
 import { useLiveRefresh } from "./useLiveRefresh";
 
+const EMPTY_PULL_REQUEST_CHECKS_REFRESH_INTERVAL_MS = 45_000;
+
 export const isSettledWithoutChecks = (result: AsyncResult.AsyncResult<unknown, unknown>) =>
   result._tag === "Success" && result.value === null;
 
@@ -17,6 +19,9 @@ export function usePullRequestChecksRefresh(input: {
     key: input.key,
     enabled: input.enabled,
     coalesceInterval: true,
-    intervalMs: pullRequestChecksRefreshIntervalMs(input.checks),
+    intervalMs:
+      input.checks.length === 0
+        ? EMPTY_PULL_REQUEST_CHECKS_REFRESH_INTERVAL_MS
+        : pullRequestChecksRefreshIntervalMs(input.checks),
   });
 }

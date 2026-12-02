@@ -4410,6 +4410,9 @@
     }
   ],
   "779182f1a6be4e1a": "En attente des vérifications",
+  "1b381201aba745c2": "Aucun check signalé",
+  "1ac3da6a98485635": "Brouillon : la CI s’exécute une fois prêt",
+  "bc1f4ce2fa0c86cf": "Checks ignorés",
   "daaf51c167d72eba": "CI en file d’attente",
   "2f1ccf9c753c9815": "Échec de la CI",
   "684038505b5a7c27": "CI réussie",
@@ -6940,7 +6943,6 @@
   "ef8d60e92c2f08a2": "Chargement de la répartition",
   "64d0189be492147c": "Impossible d’ouvrir les détails du check",
   "600347ca50400a54": "Chargement des checks…",
-  "1b381201aba745c2": "Aucun check signalé",
   "a6d75a4380173c60": "Ouvrir les checks : {summary}",
   "be3d1766bad18693": "Checks : {summary}",
   "cb116c139cdace98": "Aucun check signalé",

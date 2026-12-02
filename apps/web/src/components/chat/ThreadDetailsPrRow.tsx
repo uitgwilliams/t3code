@@ -1,4 +1,9 @@
-import { resolvePullRequestDetailChecks } from "@t3tools/client-runtime/pull-request-checks";
+import {
+  PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
+  pullRequestChecksRefreshIntervalMs,
+  resolvePullRequestDetailChecks,
+  shouldPollPullRequestChecks,
+} from "@t3tools/client-runtime/pull-request-checks";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../pullRequest/changeRequestTerm";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -20,10 +25,7 @@ import { useState, type MouseEvent as ReactMouseEvent } from "react";
 
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
-import {
-  isSettledWithoutChecks,
-  usePullRequestChecksRefresh,
-} from "~/hooks/usePullRequestChecksRefresh";
+import { isSettledWithoutChecks } from "~/hooks/usePullRequestChecksRefresh";
 import { cn } from "~/lib/utils";
 import { useServerConfigs } from "~/state/entities";
 import { pullRequestEnvironment } from "~/state/pullRequests";
@@ -149,21 +151,40 @@ export function ThreadDetailsPrRow({
   ).changeRequest;
   const term = changeRequestTermKind(terminology);
   const open = reference !== null && (detail?.state ?? pr?.state) === "open";
+  const isDraft = (detail?.isDraft ?? pr?.isDraft) === true;
+  const checks = detail?.checks ?? [];
+  const checksPollTiming = {
+    loaded: detail !== null,
+    isDraft,
+    observedAt: checksData?.observedAt ?? detail?.observedAt,
+    headUpdatedAt: detail?.updatedAt,
+  };
   const refreshKey = `${environmentId}:${project?.id}:${reference?.host}:${reference?.repository}:${number}`;
   useLiveRefresh(
     () => {
       if (!detailQuery.isPending()) detailQuery.refresh();
     },
-    { enabled: open, key: `workspace-pr:${refreshKey}`, intervalMs: 10 * 60_000 },
+    {
+      enabled: open,
+      key: `workspace-pr:${refreshKey}`,
+      intervalMs: isDraft ? PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS : 10 * 60_000,
+    },
   );
-  usePullRequestChecksRefresh({
-    refresh: () => {
+  useLiveRefresh(
+    () => {
       if (!checksQuery.isPending() && !detailQuery.isPending()) checksQuery.refresh();
     },
-    enabled: open && supportsChecks && !checksSettledEmpty,
-    key: `workspace-pr-checks:${refreshKey}`,
-    checks: detail?.checks ?? [],
-  });
+    {
+      enabled:
+        open &&
+        supportsChecks &&
+        !checksSettledEmpty &&
+        shouldPollPullRequestChecks({ checks, ...checksPollTiming }),
+      key: `workspace-pr-checks:${refreshKey}`,
+      coalesceInterval: true,
+      intervalMs: pullRequestChecksRefreshIntervalMs(checks, checksPollTiming),
+    },
+  );
 
   const [armedMergeHead, setArmedMergeHead] = useState<string>();
   const { actionPending, pendingAction, perform } = usePullRequestActionRunner({
@@ -195,7 +216,10 @@ export function ThreadDetailsPrRow({
     setConfirmingMerge(false);
   }
   const conflicting = isPullRequestConflicting(detail);
-  const checksState = detail === null ? "none" : classifyPullRequestChecks(detail.checks);
+  const checksState =
+    detail === null
+      ? "none"
+      : classifyPullRequestChecks(detail.checks, { isDraft: detail.isDraft });
   const checksRollup = detail === null ? null : pullRequestChecksState(detail.checks);
   const selectedMergeMethod = resolvePullRequestMergeMethod(
     allowedPullRequestMergeMethods(detail),
@@ -342,7 +366,7 @@ export function ThreadDetailsPrRow({
                 {detail.baseBranch} ← {detail.headBranch}
               </div>
             </div>
-            {detail.state === "open" && checksState !== "none" ? (
+            {detail.state === "open" ? (
               <div className="flex min-w-0 items-center gap-2">
                 <PullRequestCheckStatusIcon
                   status={
@@ -350,11 +374,15 @@ export function ThreadDetailsPrRow({
                       ? "failure"
                       : checksState === "pending"
                         ? "pending"
-                        : "success"
+                        : checksState === "passing"
+                          ? "success"
+                          : checksState === "skipped"
+                            ? "skipped"
+                            : "neutral"
                   }
                 />
                 <div className="min-w-0 truncate text-foreground/75">
-                  {describePullRequestChecks(detail.checks, m)}
+                  {describePullRequestChecks(detail.checks, m, { isDraft: detail.isDraft })}
                 </div>
               </div>
             ) : null}

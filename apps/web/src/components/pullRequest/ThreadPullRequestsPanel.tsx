@@ -1,4 +1,5 @@
 import type { ProjectId, ScopedThreadRef, ThreadPullRequestLink } from "@t3tools/contracts";
+import { resolvePullRequestSummaryChecksState } from "@t3tools/client-runtime/pull-request-checks";
 import {
   sourceControlClients,
   UNKNOWN_SOURCE_CONTROL_CLIENT,
@@ -231,7 +232,12 @@ function LinkRowImpl({
                     <EyeIcon role="img" aria-label={gt("Watching")} className="size-3.5" />
                   </SharedTooltipTrigger>
                 ) : null}
-                {snapshot?.checksState ? <ChecksGlyph state={snapshot.checksState} /> : null}
+                {(() => {
+                  const checksState = snapshot
+                    ? resolvePullRequestSummaryChecksState(snapshot)
+                    : null;
+                  return checksState ? <ChecksGlyph state={checksState} /> : null;
+                })()}
                 {snapshot?.reviewDecision ? (
                   <PullRequestReviewDecisionGlyph decision={snapshot.reviewDecision} />
                 ) : null}

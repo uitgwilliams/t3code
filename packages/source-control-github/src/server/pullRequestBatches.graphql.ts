@@ -51,10 +51,39 @@ export const LatestReviewsPullRequestReviewConnection = Schema.Struct({
 })
 export interface LatestReviewsPullRequestReviewConnection extends Schema.Struct.Type<typeof LatestReviewsPullRequestReviewConnection.fields> {}
 
+/** Represents a count of the state of a check run. */
+export const CheckRunStateCount = Schema.Struct({
+  /** The state of a check run. */
+  state: GraphQL.enumLiterals(Shared.CheckRunState.literals),
+  /** The number of check runs with this state. */
+  count: Shared.Int
+})
+export interface CheckRunStateCount extends Schema.Struct.Type<typeof CheckRunStateCount.fields> {}
+
+/** Represents a count of the state of a status context. */
+export const StatusContextStateCount = Schema.Struct({
+  /** The state of a status context. */
+  state: GraphQL.enumLiterals(Shared.StatusState.literals),
+  /** The number of statuses with this state. */
+  count: Shared.Int
+})
+export interface StatusContextStateCount extends Schema.Struct.Type<typeof StatusContextStateCount.fields> {}
+
+/** The connection type for StatusCheckRollupContext. */
+export const StatusCheckRollupContextConnection = Schema.Struct({
+  /** Counts of check runs by state. */
+  checkRunCountsByState: Schema.NullOr(Schema.Array(CheckRunStateCount)),
+  /** Counts of status contexts by state. */
+  statusContextCountsByState: Schema.NullOr(Schema.Array(StatusContextStateCount))
+})
+export interface StatusCheckRollupContextConnection extends Schema.Struct.Type<typeof StatusCheckRollupContextConnection.fields> {}
+
 /** Represents the rollup for both the check runs and status for a commit. */
 export const PullRequestSummaryRepositoryPullRequestCommitsNodesCommitStatusCheckRollupStatusCheckRollup = Schema.Struct({
   /** The combined status for the commit. */
-  state: GraphQL.enumLiterals(Shared.StatusState.literals)
+  state: GraphQL.enumLiterals(Shared.StatusState.literals),
+  /** A list of status contexts and check runs for this commit. */
+  contexts: StatusCheckRollupContextConnection
 })
 export interface PullRequestSummaryRepositoryPullRequestCommitsNodesCommitStatusCheckRollupStatusCheckRollup extends Schema.Struct.Type<typeof PullRequestSummaryRepositoryPullRequestCommitsNodesCommitStatusCheckRollupStatusCheckRollup.fields> {}
 
@@ -162,7 +191,7 @@ export const PullRequestSummary = GraphQL.query("PullRequestSummary", {
       { name: "stacks", body: "Boolean!" }
     ],
     selections: [
-      { name: "repository", body: ["(owner:$", "owner", " name:$", "name", "){pullRequest(number:$", "number", "){number title url state isDraft mergeable reviewDecision additions deletions changedFiles updatedAt mergedAt closedAt headRefName baseRefName author{__typename login avatarUrl...on User{name}}latestReviews(first:20){nodes{state isMinimized author{__typename login}}}commits(last:1){nodes{commit{statusCheckRollup{state}}}}stack@include(if:$", "stacks", "){number size baseRefName}stackEntry@include(if:$", "stacks", "){position}}}"] }
+      { name: "repository", body: ["(owner:$", "owner", " name:$", "name", "){pullRequest(number:$", "number", "){number title url state isDraft mergeable reviewDecision additions deletions changedFiles updatedAt mergedAt closedAt headRefName baseRefName author{__typename login avatarUrl...on User{name}}latestReviews(first:20){nodes{state isMinimized author{__typename login}}}commits(last:1){nodes{commit{statusCheckRollup{state contexts{checkRunCountsByState{state count}statusContextCountsByState{state count}}}}}}stack@include(if:$", "stacks", "){number size baseRefName}stackEntry@include(if:$", "stacks", "){position}}}"] }
     ],
     fragments: []
   },
@@ -315,33 +344,6 @@ export const PullRequestTimelineItemsConnection = Schema.Struct({
   filteredCount: Shared.Int
 })
 export interface PullRequestTimelineItemsConnection extends Schema.Struct.Type<typeof PullRequestTimelineItemsConnection.fields> {}
-
-/** Represents a count of the state of a check run. */
-export const CheckRunStateCount = Schema.Struct({
-  /** The state of a check run. */
-  state: GraphQL.enumLiterals(Shared.CheckRunState.literals),
-  /** The number of check runs with this state. */
-  count: Shared.Int
-})
-export interface CheckRunStateCount extends Schema.Struct.Type<typeof CheckRunStateCount.fields> {}
-
-/** Represents a count of the state of a status context. */
-export const StatusContextStateCount = Schema.Struct({
-  /** The state of a status context. */
-  state: GraphQL.enumLiterals(Shared.StatusState.literals),
-  /** The number of statuses with this state. */
-  count: Shared.Int
-})
-export interface StatusContextStateCount extends Schema.Struct.Type<typeof StatusContextStateCount.fields> {}
-
-/** The connection type for StatusCheckRollupContext. */
-export const StatusCheckRollupContextConnection = Schema.Struct({
-  /** Counts of check runs by state. */
-  checkRunCountsByState: Schema.NullOr(Schema.Array(CheckRunStateCount)),
-  /** Counts of status contexts by state. */
-  statusContextCountsByState: Schema.NullOr(Schema.Array(StatusContextStateCount))
-})
-export interface StatusCheckRollupContextConnection extends Schema.Struct.Type<typeof StatusCheckRollupContextConnection.fields> {}
 
 /** Represents the rollup for both the check runs and status for a commit. */
 export const PullRequestWatchFingerprintRepositoryPullRequestCommitsNodesCommitStatusCheckRollupStatusCheckRollup = Schema.Struct({

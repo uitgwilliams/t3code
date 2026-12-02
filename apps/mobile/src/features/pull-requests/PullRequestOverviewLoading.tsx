@@ -1,3 +1,4 @@
+import { resolvePullRequestSummaryChecksState } from "@t3tools/client-runtime/pull-request-checks";
 import { Chip } from "../../components/ui/Chip";
 import { PullRequestSectionHeading } from "./PullRequestSectionHeading";
 import type { PullRequestListEntry, PullRequestSummary } from "@t3tools/contracts";
@@ -30,6 +31,7 @@ export function PullRequestOverviewLoading({
   );
   const conflicting = summary.mergeability === "conflicting";
   const clean = summary.mergeability === "mergeable";
+  const checksState = resolvePullRequestSummaryChecksState(summary);
   return (
     <View
       className="gap-5"
@@ -41,25 +43,29 @@ export function PullRequestOverviewLoading({
         <PullRequestCardRow
           compact
           title={
-            summary.checksState === "passing"
+            checksState === "passing"
               ? gt("Checks completed")
-              : summary.checksState === "failing"
+              : checksState === "failing"
                 ? gt("Checks failing")
-                : summary.checksState === "pending"
+                : checksState === "pending"
                   ? gt("Checks running")
-                  : gt("Checks", { $context: "CI checks row" })
+                  : summary.isDraft
+                    ? gt("Draft: CI runs when ready")
+                    : gt("Checks", { $context: "CI checks row" })
           }
           icon={
-            summary.checksState === "passing"
+            checksState === "passing"
               ? "checkmark.circle"
-              : summary.checksState === "failing"
+              : checksState === "failing"
                 ? "exclamationmark.circle"
-                : "clock"
+                : summary.isDraft && !checksState
+                  ? "minus"
+                  : "clock"
           }
           tint={
-            summary.checksState === "passing"
+            checksState === "passing"
               ? "accent-adaptive-emerald-600-400"
-              : summary.checksState === "failing"
+              : checksState === "failing"
                 ? "accent-danger-foreground"
                 : "accent-icon-muted"
           }

@@ -4411,6 +4411,9 @@
     }
   ],
   "779182f1a6be4e1a": "Waiting for checks",
+  "1b381201aba745c2": "Brak zgłoszonych sprawdzeń",
+  "1ac3da6a98485635": "Wersja robocza: CI uruchomi się po oznaczeniu jako gotowy",
+  "bc1f4ce2fa0c86cf": "Sprawdzenia pominięte",
   "daaf51c167d72eba": "CI queued",
   "2f1ccf9c753c9815": "CI failed",
   "684038505b5a7c27": "CI passed",
@@ -6946,7 +6949,6 @@
   "ef8d60e92c2f08a2": "Wczytywanie analizy",
   "64d0189be492147c": "Nie udało się otworzyć szczegółów sprawdzeń",
   "600347ca50400a54": "Wczytywanie sprawdzeń…",
-  "1b381201aba745c2": "Brak zgłoszonych sprawdzeń",
   "a6d75a4380173c60": "Otwórz sprawdzenia: {summary}",
   "be3d1766bad18693": "Sprawdzenia: {summary}",
   "cb116c139cdace98": "Brak zgłoszonych sprawdzeń",

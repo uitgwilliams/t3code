@@ -1,15 +1,23 @@
-import { pullRequestCheckDisplayName } from "@t3tools/client-runtime/pull-request-checks";
+import {
+  PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
+  pullRequestCheckDisplayName,
+  pullRequestChecksRefreshIntervalMs,
+  shouldPollPullRequestChecks,
+  shouldPollPullRequestDraftState,
+} from "@t3tools/client-runtime/pull-request-checks";
 import { resolveThreadCurrentPullRequestLink } from "@t3tools/client-runtime/thread-pull-requests";
 import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId, ProjectId, ThreadPullRequestLink } from "@t3tools/contracts";
 import { ChevronDownIcon } from "lucide-react";
 import { useGT, useMessages } from "gt-react";
 
+import { useLiveRefresh } from "~/hooks/useLiveRefresh";
+import { isSettledWithoutChecks } from "~/hooks/usePullRequestChecksRefresh";
 import {
-  isSettledWithoutChecks,
-  usePullRequestChecksRefresh,
-} from "~/hooks/usePullRequestChecksRefresh";
-import { pullRequestEnvironment } from "~/state/pullRequests";
+  linkedPullRequestDetailAtom,
+  pullRequestEnvironment,
+  useSharedPullRequestSummary,
+} from "~/state/pullRequests";
 import { useEnvironmentQueryRefresh, useEnvironmentQuerySelector } from "~/state/query";
 
 import { pullRequestCheckStatusLabel } from "../pullRequest/pullRequestPresentation";
@@ -28,33 +36,77 @@ export function ThreadCiProgress({
   const gt = useGT();
   const messages = useMessages();
   const link = resolveThreadCurrentPullRequestLink(links);
+  const reference =
+    link === null
+      ? null
+      : { projectId, host: link.host, repository: link.repository, number: link.number };
   const atom =
-    link === null || (link.snapshot !== null && link.snapshot.state !== "open")
+    reference === null ||
+    (link !== null && link.snapshot !== null && link.snapshot.state !== "open")
       ? null
       : pullRequestEnvironment.checks({
           environmentId,
-          input: { projectId, host: link.host, repository: link.repository, number: link.number },
+          input: reference,
         });
+  const sharedSummary = useSharedPullRequestSummary(environmentId, reference);
   const result = useEnvironmentQuerySelector(atom, selectEnvironmentQueryData);
   const checksSettledEmpty = useEnvironmentQuerySelector(atom, isSettledWithoutChecks);
   const query = useEnvironmentQueryRefresh(atom);
   const checks = result?.checks ?? [];
+  const isDraft = (sharedSummary?.isDraft ?? link?.snapshot?.isDraft) === true;
+  const prState = result?.state ?? sharedSummary?.state ?? link?.snapshot?.state ?? "open";
+  const headUpdatedAt = sharedSummary?.updatedAt ?? link?.snapshot?.updatedAt ?? link?.linkedAt;
   const key = `workspace-pr-checks:${environmentId}:${projectId}:${link?.host}:${link?.repository}:${link?.number}`;
-  const enabled =
+  const visible =
     atom !== null && !checksSettledEmpty && (result === null || result.state === "open");
-  usePullRequestChecksRefresh({
-    refresh: () => {
+  const pollTiming = {
+    loaded: result !== null,
+    isDraft,
+    observedAt: result?.observedAt,
+    headUpdatedAt,
+  };
+  const pollEnabled = visible && shouldPollPullRequestChecks({ checks, ...pollTiming });
+  const draftRefreshEnabled =
+    visible && shouldPollPullRequestDraftState({ state: prState, isDraft, checks });
+  const summaryAtom =
+    draftRefreshEnabled && reference !== null
+      ? linkedPullRequestDetailAtom({ environmentId, input: reference })
+      : null;
+  const summaryQuery = useEnvironmentQueryRefresh(summaryAtom);
+  useLiveRefresh(
+    () => {
       if (!query.isPending()) query.refresh();
     },
-    enabled,
-    key,
-    checks,
-  });
-  if (!enabled || link === null) return null;
+    {
+      enabled: pollEnabled,
+      key,
+      coalesceInterval: true,
+      intervalMs: pullRequestChecksRefreshIntervalMs(checks, pollTiming),
+    },
+  );
+  useLiveRefresh(
+    () => {
+      if (!summaryQuery.isPending()) summaryQuery.refresh();
+    },
+    {
+      enabled: draftRefreshEnabled,
+      key: `workspace-pr-draft:${key}`,
+      coalesceInterval: true,
+      intervalMs: PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
+    },
+  );
+  if (!visible || link === null) return null;
   const observedAt = result?.observedAt ?? 0;
-  const estimate = estimateThreadCiProgress(checks, observedAt);
+  const estimate = estimateThreadCiProgress(checks, observedAt, {
+    isDraft,
+    loaded: result !== null,
+    headUpdatedAt,
+  });
   const state = {
     waiting: gt("Waiting for checks"),
+    none: gt("No checks reported"),
+    draft: gt("Draft: CI runs when ready"),
+    skipped: gt("Checks skipped"),
     queued: gt("CI queued"),
     failed: gt("CI failed"),
     passed: gt("CI passed"),

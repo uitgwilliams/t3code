@@ -1,4 +1,14 @@
+import {
+  classifyPullRequestChecks,
+  isWaitingForFreshHeadChecks,
+} from "@t3tools/client-runtime/pull-request-checks";
 import type { PullRequestCheck } from "@t3tools/contracts";
+
+export interface EstimateThreadCiProgressOptions {
+  readonly isDraft?: boolean | undefined;
+  readonly loaded?: boolean | undefined;
+  readonly headUpdatedAt?: string | number | null | undefined;
+}
 
 export function estimateCiJob(check: PullRequestCheck, now: number) {
   const start = Date.parse(check.startedAt ?? "");
@@ -13,22 +23,39 @@ export function estimateCiJob(check: PullRequestCheck, now: number) {
   };
 }
 
-export function estimateThreadCiProgress(checks: ReadonlyArray<PullRequestCheck>, now: number) {
+export function estimateThreadCiProgress(
+  checks: ReadonlyArray<PullRequestCheck>,
+  now: number,
+  options: EstimateThreadCiProgressOptions = {},
+) {
+  const classification = classifyPullRequestChecks(checks, { isDraft: options.isDraft });
   const pending = checks.filter((check) => check.status === "pending");
-  const failed = checks.some((check) => check.status === "failure" || check.status === "cancelled");
   const blocked = checks.some((check) => check.status === "action-required");
+  const waitingForFreshHead = isWaitingForFreshHeadChecks({
+    checks,
+    loaded: options.loaded === true,
+    isDraft: options.isDraft,
+    observedAt: now,
+    headUpdatedAt: options.headUpdatedAt,
+  });
   const state =
-    checks.length === 0
-      ? "waiting"
-      : failed
-        ? "failed"
-        : blocked
+    classification === "failing"
+      ? "failed"
+      : classification === "pending"
+        ? blocked
           ? "blocked"
-          : pending.length === 0
-            ? "passed"
-            : pending.every((check) => check.queued === true)
-              ? "queued"
-              : "running";
+          : pending.every((check) => check.queued === true)
+            ? "queued"
+            : "running"
+        : classification === "passing"
+          ? "passed"
+          : classification === "draft"
+            ? "draft"
+            : classification === "skipped"
+              ? "skipped"
+              : waitingForFreshHead
+                ? "waiting"
+                : "none";
 
   const timings = pending.flatMap((check) => estimateCiJob(check, now) ?? []);
   const longest = timings.reduce<(typeof timings)[number] | null>(

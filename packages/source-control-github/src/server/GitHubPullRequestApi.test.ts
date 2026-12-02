@@ -294,7 +294,23 @@ function rows(
           }),
       ...(checks === undefined
         ? {}
-        : { commits: { nodes: [{ commit: { statusCheckRollup: { state: checks } } }] } }),
+        : {
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    statusCheckRollup: {
+                      state: checks,
+                      contexts: {
+                        checkRunCountsByState: null,
+                        statusContextCountsByState: null,
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          }),
       ...rest,
     };
   });
@@ -1261,7 +1277,29 @@ layer("GitHubPullRequestApi.layer", (it) => {
         updatedAt: "2026-08-24T12:34:56.000Z",
         mergedAt: null,
         closedAt: null,
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+        commits: {
+          nodes: [
+            {
+              commit: {
+                statusCheckRollup: {
+                  state: "SUCCESS",
+                  contexts:
+                    number === 9
+                      ? {}
+                      : number === 10
+                        ? null
+                        : {
+                            checkRunCountsByState:
+                              number === 8
+                                ? [{ state: "SKIPPED", count: 2 }]
+                                : [{ state: "SUCCESS", count: 1 }],
+                            statusContextCountsByState: [],
+                          },
+                },
+              },
+            },
+          ],
+        },
       });
       mockedExecute.mockReturnValueOnce(
         Effect.succeed(
@@ -1270,6 +1308,8 @@ layer("GitHubPullRequestApi.layer", (it) => {
               data: {
                 _0_repository: { pullRequest: node(7) },
                 _1_repository: { pullRequest: node(8) },
+                _2_repository: { pullRequest: node(9) },
+                _3_repository: { pullRequest: node(10) },
               },
             }),
           ),
@@ -1278,7 +1318,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
 
       const reads = yield* Effect.forEach(
-        [7, 8],
+        [7, 8, 9, 10],
         (number) =>
           cli.getPullRequestSummary({
             cwd: "/w",
@@ -1289,7 +1329,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         { concurrency: "unbounded" },
       ).pipe(Effect.forkChild);
       yield* TestClock.adjust("10 millis");
-      const [seven, eight] = yield* Fiber.join(reads);
+      const [seven, eight, nine, ten] = yield* Fiber.join(reads);
 
       assert.deepStrictEqual(
         {
@@ -1314,6 +1354,9 @@ layer("GitHubPullRequestApi.layer", (it) => {
         },
       );
       assert.strictEqual(eight?.headBranch, "feat/8");
+      assert.strictEqual(eight?.checksState, null);
+      assert.strictEqual(nine?.checksState, "passing");
+      assert.strictEqual(ten?.checksState, "passing");
       expect(mockedExecute).toHaveBeenCalledOnce();
       expect(queryAt(0)).toContain(
         "_0_repository:repository(owner:$_0_owner name:$_0_name){pullRequest(number:$_0_number)",

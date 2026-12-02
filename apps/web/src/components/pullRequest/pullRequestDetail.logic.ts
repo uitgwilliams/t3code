@@ -44,6 +44,10 @@ import {
   type VcsRef,
 } from "@t3tools/contracts";
 import {
+  classifyPullRequestChecks,
+  type ClassifyPullRequestChecksOptions,
+} from "@t3tools/client-runtime/pull-request-checks";
+import {
   legacyThreadPullRequestKey,
   resolveThreadCurrentPullRequestLink,
   threadPullRequestKeysEqual,
@@ -322,26 +326,17 @@ export function isPullRequestConflicting(
   return detail?.state === "open" && detail.mergeability === "conflicting";
 }
 
-export type PullRequestChecksState = "none" | "pending" | "failing" | "passing";
-
-export function classifyPullRequestChecks(
-  checks: ReadonlyArray<PullRequestCheck>,
-): PullRequestChecksState {
-  if (checks.length === 0) return "none";
-  if (checks.some((check) => check.status === "failure" || check.status === "cancelled")) {
-    return "failing";
-  }
-  if (checks.some((check) => check.status === "pending" || check.status === "action-required")) {
-    return "pending";
-  }
-  return "passing";
-}
+export { classifyPullRequestChecks };
 
 export function describePullRequestChecks(
   checks: ReadonlyArray<PullRequestCheck>,
   resolve: MessageResolver = m,
+  options?: ClassifyPullRequestChecksOptions,
 ): string {
-  if (checks.length === 0) return resolve(msg("No checks reported"));
+  const state = classifyPullRequestChecks(checks, options);
+  if (state === "draft") return resolve(msg("Draft: CI runs when ready"));
+  if (state === "none") return resolve(msg("No checks reported"));
+  if (state === "skipped") return resolve(msg("Checks skipped"));
   const failed = checks.filter(
     (check) => check.status === "failure" || check.status === "cancelled",
   ).length;

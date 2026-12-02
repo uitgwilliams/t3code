@@ -54,7 +54,11 @@ import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubPullRequestEvents from "./gitHubPullRequestEvents.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import * as GitHubGraphQlClient from "./gitHubGraphQlClient.ts";
-import { PullRequestBatchesGraphQLGroup } from "./pullRequestBatches.graphql.ts";
+import {
+  PullRequestStackMembership,
+  PullRequestStats,
+  PullRequestWatchFingerprint,
+} from "./pullRequestBatches.graphql.ts";
 import {
   PullRequestMutationsGraphQLGroup,
   type PullRequestActionSummary,
@@ -80,6 +84,7 @@ import {
   isSubjectOfPullRequest,
   LenientPullRequestList,
   LenientPullRequestSearch,
+  LenientPullRequestSummary,
   pageRows,
   pullRequestLookup,
   toLabelCandidates,
@@ -1058,7 +1063,12 @@ const GRAPHQL_MERGE_METHODS: Partial<
 > = { merge: "MERGE", squash: "SQUASH", rebase: "REBASE" };
 
 const PullRequestGraphQLGroup = GraphQLGroup.merge(
-  PullRequestBatchesGraphQLGroup,
+  GraphQLGroup.make(
+    LenientPullRequestSummary,
+    PullRequestStats,
+    PullRequestStackMembership,
+    PullRequestWatchFingerprint,
+  ),
   GraphQLGroup.make(LenientPullRequestSearch, LenientPullRequestList),
   PullRequestReadsGraphQLGroup,
   PullRequestReviewsGraphQLGroup,

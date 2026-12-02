@@ -1,7 +1,7 @@
 import type { PullRequestCheck } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { describePullRequestChecks } from "./pullRequestDetail.logic";
+import { classifyPullRequestChecks, describePullRequestChecks } from "./pullRequestDetail.logic";
 import {
   pullRequestCheckStatusLabel,
   pullRequestChecksCountLabel,
@@ -43,5 +43,31 @@ describe("pullRequestChecksCountLabel", () => {
   it("shows nothing once no check is failed, waiting or running", () => {
     expect(pullRequestChecksCountLabel(checks("success", "skipped", "neutral"))).toBeNull();
     expect(pullRequestChecksCountLabel([])).toBeNull();
+  });
+
+  it("treats skipped-only and draft pull requests truthfully instead of passing", () => {
+    expect(classifyPullRequestChecks(checks("skipped", "skipped"))).toBe("skipped");
+    expect(classifyPullRequestChecks(checks("neutral"))).toBe("skipped");
+    expect(describePullRequestChecks(checks("skipped", "skipped"))).toBe("Checks skipped");
+    expect(summarizePullRequestChecks(checks("skipped", "skipped"))).toBe("Checks skipped");
+    expect(describePullRequestChecks(checks("neutral"))).toBe("Checks skipped");
+    expect(summarizePullRequestChecks(checks("neutral"))).toBe("Checks skipped");
+
+    expect(classifyPullRequestChecks([], { isDraft: true })).toBe("draft");
+    expect(classifyPullRequestChecks(checks("skipped", "skipped"), { isDraft: true })).toBe(
+      "draft",
+    );
+    expect(describePullRequestChecks([], undefined, { isDraft: true })).toBe(
+      "Draft: CI runs when ready",
+    );
+    expect(
+      describePullRequestChecks(checks("skipped", "skipped"), undefined, { isDraft: true }),
+    ).toBe("Draft: CI runs when ready");
+    expect(
+      summarizePullRequestChecks(checks("skipped", "skipped"), undefined, { isDraft: true }),
+    ).toBe("Draft: CI runs when ready");
+    expect(describePullRequestChecks(checks("failure"), undefined, { isDraft: true })).toBe(
+      "1 of 1 failing",
+    );
   });
 });

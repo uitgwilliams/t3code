@@ -45,15 +45,19 @@ import {
 import type { ProviderChangeRequestSummary } from "@t3tools/source-control-core/server/PullRequestProvider";
 
 import type * as GitHubSchema from "../../schema/github.graphql.ts";
-import type {
-  PullRequestSummaryRepositoryPullRequestPullRequest as SummarizedPullRequest,
-  PullRequestWatchFingerprintRepositoryPullRequestPullRequest as WatchedPullRequest,
+import {
+  PullRequestSummary,
+  PullRequestSummaryRepositoryPullRequestPullRequest,
+  type PullRequestWatchFingerprintRepositoryPullRequestPullRequest as WatchedPullRequest,
 } from "./pullRequestBatches.graphql.ts";
 import {
+  CheckRunStateCount,
   PageInfo as ListingPageInfo,
   PullRequestList,
   PullRequestRow,
   PullRequestSearch,
+  StatusCheckRollup,
+  StatusContextStateCount,
 } from "./pullRequestListings.graphql.ts";
 import type { PullRequestActionSummary } from "./pullRequestMutations.graphql.ts";
 import type {
@@ -854,10 +858,57 @@ function toDetail(raw: DetailFields): GitHubPullRequestDetail {
   };
 }
 
+const LenientStatusCheckRollupContexts = Schema.Struct({
+  checkRunCountsByState: Schema.optionalKey(Schema.NullOr(Schema.Array(CheckRunStateCount))),
+  statusContextCountsByState: Schema.optionalKey(
+    Schema.NullOr(Schema.Array(StatusContextStateCount)),
+  ),
+});
+
+const LenientStatusCheckRollup = Schema.Struct({
+  state: StatusCheckRollup.fields.state,
+  contexts: Schema.optionalKey(Schema.NullOr(LenientStatusCheckRollupContexts)),
+});
+
+const LenientRollupCommits = Schema.Struct({
+  nodes: Schema.NullOr(
+    Schema.Array(
+      Schema.NullOr(
+        Schema.Struct({
+          commit: Schema.Struct({
+            statusCheckRollup: Schema.NullOr(LenientStatusCheckRollup),
+          }),
+        }),
+      ),
+    ),
+  ),
+});
+
+const LenientPullRequestRow = Schema.Struct({
+  ...PullRequestRow.fields,
+  commits: LenientRollupCommits,
+});
+
+const LenientSummarizedPullRequest = Schema.Struct({
+  ...PullRequestSummaryRepositoryPullRequestPullRequest.fields,
+  commits: LenientRollupCommits,
+});
+type SummarizedPullRequest = typeof LenientSummarizedPullRequest.Type;
+
+export const LenientPullRequestSummary = GraphQL.query(PullRequestSummary.name, {
+  document: PullRequestSummary.template ?? PullRequestSummary.document,
+  variables: PullRequestSummary.variables,
+  result: Schema.Struct({
+    repository: Schema.NullOr(
+      Schema.Struct({ pullRequest: Schema.NullOr(LenientSummarizedPullRequest) }),
+    ),
+  }),
+});
+
 const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeWorkflowRuns = decodeJsonResult(RawWorkflowRunsSchema);
 const decodeFileEntry = Schema.decodeUnknownExit(RawPullRequestFileSchema);
-const decodeRow = Schema.decodeUnknownExit(PullRequestRow);
+const decodeRow = Schema.decodeUnknownExit(LenientPullRequestRow);
 
 /** Decode rows individually so one invalid node cannot blank the entire listing. */
 const LenientRows = Schema.Struct({
@@ -939,12 +990,35 @@ function toRow(
 
 function rollupStates(commits: {
   readonly nodes: ReadonlyArray<{
-    readonly commit: { readonly statusCheckRollup: { readonly state: string } | null };
+    readonly commit: {
+      readonly statusCheckRollup: {
+        readonly state: string;
+        readonly contexts?: {
+          readonly checkRunCountsByState?: StateCounts | undefined;
+          readonly statusContextCountsByState?: StateCounts | undefined;
+        } | null;
+      } | null;
+    };
   } | null> | null;
 }): ReadonlyArray<CheckFields> {
-  return nodesOf(commits).flatMap((commitNode) => {
-    const state = trimmed(commitNode.commit.statusCheckRollup?.state);
-    return state === null ? [] : [{ state }];
+  return nodesOf(commits).flatMap((commitNode): ReadonlyArray<CheckFields> => {
+    const rollup = commitNode.commit.statusCheckRollup;
+    if (rollup === null) return [];
+    const state = trimmed(rollup.state);
+    if (state === null) return [];
+    // Rollup state is authoritative for failure/error/pending; counts only refine SUCCESS
+    // to null when both complete count lists show zero actual passing checks.
+    if (state.toUpperCase() === "SUCCESS") {
+      const checkRuns = rollup.contexts?.checkRunCountsByState ?? null;
+      const statusContexts = rollup.contexts?.statusContextCountsByState ?? null;
+      if (checkRuns !== null && statusContexts !== null) {
+        const hasSuccess = [...checkRuns, ...statusContexts].some(
+          (entry) => entry.count > 0 && trimmed(entry.state)?.toUpperCase() === "SUCCESS",
+        );
+        return hasSuccess ? [{ state }] : [];
+      }
+    }
+    return [{ state }];
   });
 }
 

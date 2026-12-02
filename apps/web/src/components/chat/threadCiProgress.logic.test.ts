@@ -125,4 +125,69 @@ describe("estimateThreadCiProgress", () => {
       estimateThreadCiProgress([{ ...running, startedAt: "2026-11-27T18:59:00Z" }], now),
     ).toMatchObject({ state: "running", percent: 10 });
   });
+
+  it("reports skipped-only heads as skipped without a 100 percent pass", () => {
+    const skipped: PullRequestCheck = {
+      name: "Check",
+      status: "skipped",
+      description: null,
+      url: null,
+    };
+    const neutral: PullRequestCheck = { ...skipped, name: "Optional", status: "neutral" };
+    expect(estimateThreadCiProgress([skipped, skipped], now)).toMatchObject({
+      state: "skipped",
+      percent: null,
+    });
+    expect(estimateThreadCiProgress([neutral], now)).toMatchObject({
+      state: "skipped",
+      percent: null,
+    });
+    expect(
+      estimateThreadCiProgress([{ ...skipped, name: "Build", status: "success" }, skipped], now),
+    ).toMatchObject({
+      state: "passed",
+      percent: 100,
+    });
+  });
+
+  it("reports draft pull requests and loaded no-run heads without waiting or passing", () => {
+    const skipped: PullRequestCheck = {
+      name: "Check",
+      status: "skipped",
+      description: null,
+      url: null,
+    };
+    expect(estimateThreadCiProgress([], now, { loaded: true })).toMatchObject({
+      state: "none",
+      percent: null,
+    });
+    expect(
+      estimateThreadCiProgress([], now, {
+        loaded: true,
+        headUpdatedAt: "2026-11-27T18:59:30Z",
+      }),
+    ).toMatchObject({
+      state: "waiting",
+      percent: null,
+    });
+    expect(
+      estimateThreadCiProgress([], now, {
+        loaded: true,
+        headUpdatedAt: "2026-11-27T18:56:00Z",
+      }),
+    ).toMatchObject({
+      state: "none",
+      percent: null,
+    });
+    expect(estimateThreadCiProgress([], now, { isDraft: true, loaded: true })).toMatchObject({
+      state: "draft",
+      percent: null,
+    });
+    expect(
+      estimateThreadCiProgress([skipped, skipped], now, { isDraft: true, loaded: true }),
+    ).toMatchObject({
+      state: "draft",
+      percent: null,
+    });
+  });
 });
