@@ -6,7 +6,7 @@ import {
   type SidebarLeadRowDetails,
 } from "./sidebar/SidebarLeadGroup";
 import {
-  visibleLeadMembers,
+  visibleLeadHub,
   resolveProjectLead,
   leadWorkersWithOwnSection,
   projectLeadThreadKey,
@@ -17,7 +17,11 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { m } from "../i18n/messages";
 import { attachSidebarTree } from "../lib/sidebarTree";
-import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  type EnvironmentMachineKind,
+  type ScopedProjectRef,
+} from "@t3tools/contracts";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
   dropThreadContext,
@@ -133,6 +137,7 @@ import {
   projectGroupsSpanEnvironments,
   resolveSidebarProjectScopeKeys,
   getSidebarProjectSettingsKey,
+  type SidebarProjectGroupMember,
   type SidebarProjectSnapshot,
 } from "../sidebarProjectGrouping";
 import { resolveProjectExpanded, useUiStateStore } from "../uiStateStore";
@@ -294,9 +299,15 @@ import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
 import {
   SidebarSearchResultRow,
   SortableThreadRow,
+  type SidebarNestedHubOptions,
   type SidebarProviderEntry,
   type SidebarSweepAction,
 } from "./sidebar/SidebarThreadRow";
+import {
+  generalHostShowAllKey,
+  planGeneralHostSections,
+  SidebarGeneralHostHeader,
+} from "./sidebar/SidebarGeneralHostHeader";
 import {
   draftTerminalLabel,
   SidebarDraftBlock,
@@ -504,6 +515,9 @@ function useSidebarThreads(input: {
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
+  readonly environmentLabelById: ReadonlyMap<EnvironmentId, string>;
+  readonly environmentMachineById: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
+  readonly primaryEnvironmentId: EnvironmentId | null;
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly threads: readonly EnvironmentThreadShell[];
   readonly projects: SidebarThreadPartitionInput["projects"];
@@ -521,6 +535,9 @@ function useSidebarThreads(input: {
     scopedProjectKeys,
     serverConfigs,
     connectedEnvironmentIds,
+    environmentLabelById,
+    environmentMachineById,
+    primaryEnvironmentId,
     optimisticDrop,
     threads,
     delegatedUnderParent,
@@ -568,7 +585,13 @@ function useSidebarThreads(input: {
   );
   const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
   const [showAllFolderKeys, setShowAllFolderKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [showAllGeneralHostKeys, setShowAllGeneralHostKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [showAllLeadKeys, setShowAllLeadKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsedLeadSubgroups, setCollapsedLeadSubgroups] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [settledTail, setSettledTail] = useState({
     scopeKey: projectScopeKey,
     count: SETTLED_TAIL_INITIAL_COUNT,
@@ -639,9 +662,34 @@ function useSidebarThreads(input: {
             !folderLeadKeys.has(projectLeadThreadKey(thread)) &&
             !folderProjectKeys.has(`${thread.environmentId}:${thread.projectId}`),
         );
+  const connectedEnvironmentIdSet = new Set(connectedEnvironmentIds);
   const projectFolders =
     folders?.map(({ group, collapsed, sorted, retained, showAll, previewCount }) => {
       const topLevel = withoutMembers(sorted);
+      const generalHosts = planGeneralHostSections({
+        group,
+        resolvedLeadProjectKeys,
+        folderThreads: topLevel,
+        allEnvironmentThreads: threads,
+        environmentLabelById,
+        environmentMachineById,
+        connectedEnvironmentIds: connectedEnvironmentIdSet,
+        primaryEnvironmentId,
+        collapsed,
+        showAllHostKeys: showAllGeneralHostKeys,
+        routeRowThreadKey,
+      });
+      if (generalHosts !== null) {
+        return {
+          group,
+          collapsed,
+          allThreads: topLevel,
+          threads: generalHosts.flatMap((host) => host.threads),
+          hiddenThreads: generalHosts.flatMap((host) => host.hiddenThreads),
+          canShowLess: false,
+          generalHosts,
+        };
+      }
       const tail = topLevel.slice(previewCount);
       const hidden = tail.filter((thread) => !retained(thread));
       const listsAll = showAll || hidden.length === 0;
@@ -654,6 +702,7 @@ function useSidebarThreads(input: {
           : [...topLevel.slice(0, previewCount), ...tail.filter(retained)],
         hiddenThreads: listsAll ? EMPTY_THREADS : hidden,
         canShowLess: showAll && hidden.length > 0,
+        generalHosts: null,
       };
     }) ?? null;
   const folderThreads = (general: boolean) =>
@@ -664,13 +713,24 @@ function useSidebarThreads(input: {
   const leadDisplay = new Map(
     [...leadGroups.byLead].map(([key, group]) => {
       const expanded = projectExpandedById[`lead:${key}`] ?? false;
-      const showAll = expanded && showAllLeadKeys.has(key);
+      const subagentsExpanded = !collapsedLeadSubgroups.has(`${key}:subagents`);
+      const projectThreadsExpanded = !collapsedLeadSubgroups.has(`${key}:threads`);
+      const showAllProjectThreads = expanded && showAllLeadKeys.has(key);
       return [
         key,
         {
           expanded,
-          showAll,
-          ...visibleLeadMembers(group, routeThreadKey, expanded, showAll),
+          subagentsExpanded,
+          projectThreadsExpanded,
+          showAllProjectThreads,
+          ...visibleLeadHub(group, {
+            currentThreadKey: routeThreadKey,
+            expanded,
+            subagentsExpanded,
+            projectThreadsExpanded,
+            showAllProjectThreads,
+            now: partition.snoozeNow,
+          }),
         },
       ] as const;
     }),
@@ -678,7 +738,7 @@ function useSidebarThreads(input: {
   const visibleRows = (rows: readonly EnvironmentThreadShell[]) =>
     rows.flatMap((thread) => {
       const display = leadDisplay.get(projectLeadThreadKey(thread));
-      return display ? [thread, ...display.visibleMembers] : [thread];
+      return display ? [thread, ...display.visibleThreads] : [thread];
     });
   const navigableThreads = [
     ...new Map(
@@ -722,10 +782,30 @@ function useSidebarThreads(input: {
     snoozedThreads: snoozedCandidates,
     toggleLeadGroup: (key: string) =>
       setProjectExpanded(`lead:${key}`, !(projectExpandedById[`lead:${key}`] ?? false)),
+    toggleLeadSubagents: (key: string) =>
+      setCollapsedLeadSubgroups((current) => {
+        const subgroupKey = `${key}:subagents`;
+        const next = new Set(current);
+        if (!next.delete(subgroupKey)) next.add(subgroupKey);
+        return next;
+      }),
+    toggleLeadProjectThreads: (key: string) =>
+      setCollapsedLeadSubgroups((current) => {
+        const subgroupKey = `${key}:threads`;
+        const next = new Set(current);
+        if (!next.delete(subgroupKey)) next.add(subgroupKey);
+        return next;
+      }),
     toggleLeadShowAll: (key: string) =>
       setShowAllLeadKeys((current) => {
         const next = new Set(current);
         if (!next.delete(key)) next.add(key);
+        return next;
+      }),
+    toggleGeneralHostShowAll: (hostKey: string) =>
+      setShowAllGeneralHostKeys((current) => {
+        const next = new Set(current);
+        if (!next.delete(hostKey)) next.add(hostKey);
         return next;
       }),
     threads,
@@ -916,6 +996,7 @@ function useSidebarThreadPlan(
           (group) =>
             keepEmptyFolders ||
             (group.pinned && !group.archived) ||
+            (group.title === "General" && group.memberProjects.length > 1) ||
             group.memberProjects.some(
               (project) =>
                 project.leadThreadId != null &&
@@ -1691,7 +1772,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     leadGroups,
     leadDisplay,
     toggleLeadGroup,
+    toggleLeadSubagents,
+    toggleLeadProjectThreads,
     toggleLeadShowAll,
+    toggleGeneralHostShowAll,
     snoozeNow,
     searchableThreads,
     settledVisibleCount,
@@ -1725,6 +1809,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     scopedProjectKeys,
     serverConfigs,
     connectedEnvironmentIds,
+    environmentLabelById,
+    environmentMachineById,
+    primaryEnvironmentId,
     optimisticDrop,
     threads: listedThreads,
     projects,
@@ -1738,6 +1825,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         : scopedProjectGroups
       : null,
     keepEmptyFolders: scopedProjectGroups.length > 0,
+  });
+  const startThreadInHostProject = useStableCallback((member: SidebarProjectGroupMember) => {
+    if (isMobile) setOpenMobile(false);
+    void handleNewThread(scopeProjectRef(member.environmentId, member.id));
   });
   const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
     if (isMobile) setOpenMobile(false);
@@ -2495,7 +2586,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     [...leadDisplay]
       .map(
         ([key, display]) =>
-          `${key}:${display.expanded}:${display.showAll}:${display.visibleMembers.map(threadShellKey).join(",")}`,
+          `${key}:${display.expanded}:${display.subagentsExpanded}:${display.projectThreadsExpanded}:${display.showAllProjectThreads}:${display.visibleThreads.map(threadShellKey).join(",")}`,
       )
       .join("\n"),
     projectFolders
@@ -3994,11 +4085,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       nestedUnderLeadTitle?: string,
                       leadDetails?: SidebarLeadRowDetails,
                       leadRelated = false,
+                      nestedHub?: SidebarNestedHubOptions,
+                      dimmed = false,
+                      inShelf = true,
                     ) => {
                       const threadKey = scopedThreadKey(
                         scopeThreadRef(thread.environmentId, thread.id),
                       );
-                      const nested = nestedUnderLeadTitle !== undefined;
+                      const nested = nestedUnderLeadTitle !== undefined || nestedHub !== undefined;
                       const isCard =
                         section === "active" || section === "pinned" || section === "working";
                       const rowVariant = leadDetails
@@ -4028,6 +4122,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           thread={thread}
                           variant={rowVariant}
                           nested={nested}
+                          nestedHub={nestedHub}
+                          dimmed={dimmed}
                           leadLabel={leadLabel}
                           leadDetails={leadDetails}
                           leadRelated={leadRelated || nested || leadDetails !== undefined}
@@ -4039,7 +4135,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           }
                           navigationParent={
                             folderRow ??
-                            (section === "working" || section === "snoozed" || section === "settled"
+                            (inShelf &&
+                            (section === "working" ||
+                              section === "snoozed" ||
+                              section === "settled")
                               ? `shelf:${section}`
                               : undefined)
                           }
@@ -4137,6 +4236,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       thread: EnvironmentThreadShell,
                       section: SidebarSection,
                       folderRow?: string,
+                      inShelf = true,
                     ) => {
                       const key = projectLeadThreadKey(thread);
                       const group = byLead.get(key);
@@ -4151,6 +4251,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             ) ? (
                             <LeadMissingBadge />
                           ) : undefined,
+                          undefined,
+                          undefined,
+                          false,
+                          undefined,
+                          false,
+                          inShelf,
                         );
                       }
                       const { lead } = group;
@@ -4162,7 +4268,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           leadRowKey={leadRowKey}
                           display={leadDisplay.get(key)!}
                           onToggle={() => toggleLeadGroup(key)}
-                          onToggleShowAll={() => toggleLeadShowAll(key)}
+                          onToggleSubagents={() => toggleLeadSubagents(key)}
+                          onToggleProjectThreads={() => toggleLeadProjectThreads(key)}
+                          onToggleShowAllProjectThreads={() => toggleLeadShowAll(key)}
                           renderLead={(details) =>
                             renderThreadRow(
                               thread,
@@ -4172,15 +4280,43 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               undefined,
                               details,
                               true,
+                              undefined,
+                              false,
+                              inShelf,
                             )
                           }
-                          renderMember={(member) =>
+                          renderSubagent={(node, parentRowKey) =>
                             renderThreadRow(
-                              member,
-                              member.settledOverride === "settled" ? "settled" : "active",
-                              leadRowKey,
+                              node.thread,
+                              node.thread.settledOverride === "settled" ? "settled" : "active",
+                              parentRowKey,
                               undefined,
                               lead.title,
+                              undefined,
+                              true,
+                              {
+                                kind: "subagent",
+                                depth: node.depth,
+                                isInProcessSubagent: node.kind === "in_process",
+                                finished: node.finished,
+                                awaitingSettle: node.awaitingSettle,
+                              },
+                            )
+                          }
+                          renderProjectThread={(item, parentRowKey) =>
+                            renderThreadRow(
+                              item.thread,
+                              item.thread.settledOverride === "settled" ? "settled" : "active",
+                              parentRowKey,
+                              undefined,
+                              undefined,
+                              undefined,
+                              true,
+                              {
+                                kind: "project_thread",
+                                depth: 1,
+                                isScheduleHolder: item.isScheduleHolder,
+                              },
                             )
                           }
                         />
@@ -4190,7 +4326,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       for (const folder of projectFolders ?? []) {
                         if ((folder.group.title === "General") !== general) continue;
                         const folderRow = sidebarFolderRowId(folder.group.projectKey);
-                        const showMore = !folder.collapsed && folder.hiddenThreads.length > 0;
                         const hosts = [
                           ...new Set(
                             leaderlessMemberProjects(
@@ -4211,7 +4346,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             collapsed={folder.collapsed}
                             allThreads={folder.allThreads}
                             hiddenThreads={folder.hiddenThreads}
-                            hosts={hosts}
+                            hosts={folder.generalHosts && !folder.collapsed ? [] : hosts}
                             leadMissing={folder.group.memberProjects.some((project) =>
                               confirmedMissingLeadProjects.has(
                                 `${project.environmentId}:${project.id}`,
@@ -4222,6 +4357,101 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             onContextMenu={handleProjectFolderContextMenu}
                           />,
                         );
+                        if (folder.generalHosts !== null) {
+                          if (folder.collapsed) {
+                            for (const host of folder.generalHosts) {
+                              for (const thread of host.threads) {
+                                const key = threadShellKey(thread);
+                                const section = snoozedThreadKeys.has(key)
+                                  ? "snoozed"
+                                  : settledThreadKeys.has(key)
+                                    ? "settled"
+                                    : "active";
+                                items.push(
+                                  renderThreadRow(
+                                    thread,
+                                    section,
+                                    folderRow,
+                                    undefined,
+                                    undefined,
+                                    undefined,
+                                    false,
+                                    { kind: "project_thread", depth: 1 },
+                                    !host.online,
+                                  ),
+                                );
+                              }
+                            }
+                          } else {
+                            for (const host of folder.generalHosts) {
+                              items.push(
+                                <SidebarGeneralHostHeader
+                                  key={`general-host:${folder.group.projectKey}:${host.environmentId}`}
+                                  host={host}
+                                  onNewThread={startThreadInHostProject}
+                                />,
+                              );
+                              for (const thread of host.threads) {
+                                const key = threadShellKey(thread);
+                                const section = snoozedThreadKeys.has(key)
+                                  ? "snoozed"
+                                  : settledThreadKeys.has(key)
+                                    ? "settled"
+                                    : "active";
+                                items.push(
+                                  renderThreadRow(
+                                    thread,
+                                    section,
+                                    folderRow,
+                                    undefined,
+                                    undefined,
+                                    undefined,
+                                    false,
+                                    { kind: "project_thread", depth: 1 },
+                                    !host.online,
+                                  ),
+                                );
+                              }
+                              const showHostMore = host.hiddenThreads.length > 0;
+                              if (showHostMore || host.canShowLess) {
+                                const hostKey = generalHostShowAllKey(
+                                  folder.group.projectKey,
+                                  host.environmentId,
+                                );
+                                items.push(
+                                  <li
+                                    key={`general-host-more:${hostKey}`}
+                                    className="ms-5.5 list-none border-s border-sidebar-border ps-1"
+                                  >
+                                    <button
+                                      type="button"
+                                      data-sidebar-row={`${folderRow}:${host.environmentId}:more`}
+                                      data-sidebar-parent={folderRow}
+                                      onClick={() => toggleGeneralHostShowAll(hostKey)}
+                                      className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                                    >
+                                      <ChevronDownIcon
+                                        aria-hidden
+                                        className={cn(
+                                          "size-3.5 shrink-0",
+                                          !showHostMore && "rotate-180",
+                                        )}
+                                      />
+                                      {showHostMore
+                                        ? gt(
+                                            "{count, plural, one {Show {count} more} other {Show {count} more}}",
+                                            { count: host.hiddenThreads.length },
+                                          )
+                                        : gt("Show less")}
+                                    </button>
+                                  </li>,
+                                );
+                              }
+                            }
+                          }
+                          continue;
+                        }
+                        const showMore = !folder.collapsed && folder.hiddenThreads.length > 0;
                         for (const thread of folder.threads) {
                           const key = threadShellKey(thread);
                           const section = snoozedThreadKeys.has(key)
@@ -4293,7 +4523,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             : settledThreadKeys.has(key)
                               ? "settled"
                               : "active";
-                          items.push(renderLeadAwareRow(lead, section));
+                          items.push(renderLeadAwareRow(lead, section, undefined, false));
                         }
                         for (const thread of unfolderedActiveThreads) {
                           items.push(renderLeadAwareRow(thread, "active"));

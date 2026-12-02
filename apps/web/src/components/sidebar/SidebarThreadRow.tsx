@@ -1,6 +1,10 @@
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import type { SidebarLeadRowDetails } from "./SidebarLeadGroup";
-import { displayWorkerTitle } from "./projectLead.logic";
+import { LeadIcon, type SidebarLeadRowDetails } from "./SidebarLeadGroup";
+import {
+  displayProjectLeadTitle,
+  displayWorkerTitle,
+  LEAD_SUBAGENT_MAX_VISUAL_DEPTH,
+} from "./projectLead.logic";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
 import { ThreadHoverCard, ThreadHoverCardTrigger } from "../ThreadHoverCard";
@@ -45,6 +49,7 @@ import {
   AlarmClockOffIcon,
   ArrowRightLeftIcon,
   BotIcon,
+  CalendarIcon,
   CheckIcon,
   CircleAlertIcon,
   CircleCheckIcon,
@@ -53,6 +58,7 @@ import {
   ClockIcon,
   FolderGit2Icon,
   GitBranchIcon,
+  MessageCircleIcon,
   MessageCircleQuestionIcon,
   PinIcon,
   PinOffIcon,
@@ -714,8 +720,19 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className: 
   return <Icon aria-hidden className={cn("shrink-0", props.className)} />;
 }
 
+export interface SidebarNestedHubOptions {
+  readonly kind: "subagent" | "project_thread";
+  readonly depth: number;
+  readonly isInProcessSubagent?: boolean;
+  readonly isScheduleHolder?: boolean;
+  readonly finished?: boolean;
+  readonly awaitingSettle?: boolean;
+}
+
 type SidebarThreadRowProps = {
   nested?: boolean | undefined;
+  nestedHub?: SidebarNestedHubOptions | undefined;
+  dimmed?: boolean | undefined;
   nestedUnderLeadTitle?: string | undefined;
   leadLabel?: ReactNode;
   leadDetails?: SidebarLeadRowDetails | undefined;
@@ -1948,15 +1965,48 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     />
   );
 
+  const isFinishedInProcessSubagent =
+    props.nestedHub?.isInProcessSubagent === true && props.nestedHub.finished === true;
+  const isAwaitingSettleWorker = props.nestedHub?.awaitingSettle === true;
+
   const topLevelRightCluster = (
-    <span className="inline-flex shrink-0 items-center gap-2">
-      <span aria-hidden className="pointer-events-none inline-flex shrink-0 items-center">
-        <SidebarProviderStack
-          thread={thread}
-          providerEntryByInstanceId={props.providerEntryByInstanceId}
-          iconClassName="opacity-90"
-        />
-      </span>
+    <span className="inline-flex shrink-0 items-center gap-1.5">
+      {isAwaitingSettleWorker ? (
+        <SharedTooltipTrigger
+          render={
+            <span
+              data-testid="subagent-to-settle-chip"
+              className="pointer-events-auto shrink-0 rounded-full bg-secondary px-1.5 text-3xs leading-4 text-sidebar-muted-foreground"
+            />
+          }
+          label={gt("Done, awaiting PM settle")}
+        >
+          <T>to settle</T>
+        </SharedTooltipTrigger>
+      ) : null}
+      {isFinishedInProcessSubagent ? (
+        <SharedTooltipTrigger
+          render={
+            <span
+              role="img"
+              data-testid="in-process-subagent-bot-icon"
+              aria-label={gt("In-process subagent")}
+              className="pointer-events-auto inline-flex shrink-0 items-center text-sidebar-muted-foreground"
+            />
+          }
+          label={gt("In-process subagent (no thread). Drops ~5 min after finishing")}
+        >
+          <BotIcon aria-hidden className="size-3.5 shrink-0" />
+        </SharedTooltipTrigger>
+      ) : (
+        <span aria-hidden className="pointer-events-none inline-flex shrink-0 items-center">
+          <SidebarProviderStack
+            thread={thread}
+            providerEntryByInstanceId={props.providerEntryByInstanceId}
+            iconClassName="opacity-90"
+          />
+        </span>
+      )}
       <span className="min-w-7 text-right text-xs tabular-nums text-sidebar-muted-foreground">
         {rightAgeText}
       </span>
@@ -1989,10 +2039,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const renderTopLevelRightSlot = (fullCardControls: boolean) => {
     if (sortable?.isDragging) return dragDestination;
     const hasHoverControls =
-      (variantAction === "unsnooze" && props.snoozeSupported) ||
-      (variantAction === "unsettle" && props.settlementSupported) ||
-      (variantAction === "settle" &&
-        (props.settlementSupported || (fullCardControls && (showSnoozeButton || hasUnsentDraft))));
+      !isFinishedInProcessSubagent &&
+      ((variantAction === "unsnooze" && props.snoozeSupported) ||
+        (variantAction === "unsettle" && props.settlementSupported) ||
+        (variantAction === "settle" &&
+          (props.settlementSupported ||
+            (fullCardControls && (showSnoozeButton || hasUnsentDraft)))));
     return (
       <>
         <span
@@ -2134,6 +2186,46 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   if (props.leadDetails !== undefined) {
     const isCard = variant === "card";
+    const leadDisplayTitle = displayProjectLeadTitle(thread.title, props.projectDisplayName);
+    const leadDotClassName = (() => {
+      switch (leadOrChildStatus.icon) {
+        case "working":
+          return "bg-info";
+        case "approval":
+        case "input":
+        case "request":
+        case "waiting":
+        case "woke":
+          return "bg-warning";
+        case "failed":
+          return "bg-error";
+        case "done":
+        default:
+          return "bg-success";
+      }
+    })();
+    const leadMarkerIcon = (
+      <SharedTooltipTrigger
+        render={
+          <span
+            role="img"
+            aria-label={gt("Project lead")}
+            className="relative inline-flex shrink-0 items-center text-sidebar-foreground"
+          />
+        }
+        label={gt("Project lead")}
+      >
+        <LeadIcon aria-hidden className="size-3.5 shrink-0" />
+        <span
+          aria-hidden
+          data-lead-status-dot={leadOrChildStatus.icon}
+          className={cn(
+            "absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-sidebar",
+            leadDotClassName,
+          )}
+        />
+      </SharedTooltipTrigger>
+    );
     const pmTitleContent = isRenaming ? (
       <ThreadRenameInput
         title={renamingTitle}
@@ -2148,11 +2240,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           "min-w-0 flex-1 truncate text-start text-sm font-semibold text-foreground transition-opacity motion-reduce:transition-none",
           isRegeneratingTitle && "relative text-muted-foreground",
         )}
-        dir={textDirection(thread.title)}
+        dir={textDirection(leadDisplayTitle)}
       >
-        {thread.title}
+        {leadDisplayTitle}
         {isRegeneratingTitle ? (
-          <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
+          <ActivityShimmerOverlay className="truncate">{leadDisplayTitle}</ActivityShimmerOverlay>
         ) : null}
       </span>
     );
@@ -2197,7 +2289,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             <div className="flex h-5 min-w-0 items-center gap-1.5">
               {props.leadDetails.toggle}
               <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-                {leadOrChildStatusIcon}
+                {leadMarkerIcon}
                 {/* The draft icon trails the name so the name stays over the workers' status icons. */}
                 {pmTitleContent}
                 {draftIndicator}
@@ -2216,7 +2308,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 {props.projectDisplayName ? (
                   <span className="min-w-0 truncate">{props.projectDisplayName}</span>
                 ) : null}
-                {props.isPinned && isCard && shows("pullRequest") ? prBadge : null}
                 {props.leadDetails.summary}
               </div>
               {line2HostIcon}
@@ -2228,54 +2319,123 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   }
 
   if (props.nested) {
+    const depth = props.nestedHub?.depth ?? 1;
+    const visualDepth = Math.min(Math.max(depth, 1), LEAD_SUBAGENT_MAX_VISUAL_DEPTH);
+    const isDimmedNested =
+      (props.dimmed === true || props.nestedHub?.finished === true) &&
+      !props.isActive &&
+      !isSelected;
+    const isProjectThreadRow = props.nestedHub?.kind === "project_thread";
+    const projectThreadHasLiveStatus =
+      status === "preparing" ||
+      status === "working" ||
+      status === "approval" ||
+      status === "input" ||
+      status === "request" ||
+      status === "failed" ||
+      status === "limited";
+    const nestedLeadingIcon = isProjectThreadRow ? (
+      projectThreadHasLiveStatus ? (
+        leadOrChildStatusIcon
+      ) : props.nestedHub?.isScheduleHolder ? (
+        <CalendarIcon
+          aria-hidden
+          data-testid="project-thread-schedule-icon"
+          className="size-3.5 shrink-0 text-sidebar-muted-foreground"
+        />
+      ) : (
+        <MessageCircleIcon
+          aria-hidden
+          data-testid="project-thread-chat-icon"
+          className="size-3.5 shrink-0 text-sidebar-muted-foreground"
+        />
+      )
+    ) : (
+      leadOrChildStatusIcon
+    );
+    const depthChip =
+      depth > LEAD_SUBAGENT_MAX_VISUAL_DEPTH ? (
+        <SharedTooltipTrigger
+          render={
+            <span
+              data-testid="subagent-depth-chip"
+              className="shrink-0 rounded bg-secondary px-1 text-3xs font-semibold leading-4 text-sidebar-muted-foreground"
+            />
+          }
+          label={gt("Nesting level {depth}", { depth })}
+        >
+          {`L${depth}`}
+        </SharedTooltipTrigger>
+      ) : null;
+    const nestedRowContent = (
+      <ThreadHoverCardTrigger
+        card={detailsTooltip}
+        disabled={isRenaming || sortable?.isDragging || props.preview}
+        render={
+          <div
+            ref={rowRef}
+            role="button"
+            tabIndex={0}
+            data-sidebar-row={props.navigationKey ?? threadKey}
+            data-sidebar-parent={props.navigationParent}
+            data-dimmed={isDimmedNested ? "true" : undefined}
+            data-nesting-depth={depth}
+            data-visual-depth={visualDepth}
+            aria-label={accessibility.label}
+            aria-current={accessibility.current}
+            data-testid="sidebar-row-folder"
+            aria-busy={isRegeneratingTitle || undefined}
+            className={cn(
+              rowSurfaceClassName,
+              "flex h-8 items-center gap-1.5 px-2",
+              isDimmedNested && "opacity-55 hover:opacity-100 focus-visible:opacity-100",
+            )}
+            onClick={handleClick}
+            onPointerEnter={intentPrefetch.onPointerEnter}
+            onPointerLeave={intentPrefetch.onPointerLeave}
+            onPointerDown={intentPrefetch.onPointerDown}
+            onDoubleClick={handleDoubleClick}
+            onKeyDown={handleKeyDown}
+            onContextMenu={handleContextMenu}
+          />
+        }
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          {nestedLeadingIcon}
+          {depthChip}
+          {draftIndicator}
+          {threadTitle}
+          {hostPressureIcon}
+        </div>
+        {isRegeneratingTitle ? (
+          <span role="status" className="sr-only">
+            <T>Regenerating title</T>
+          </span>
+        ) : null}
+        {renderTopLevelRightSlot(false)}
+      </ThreadHoverCardTrigger>
+    );
+    const wrappedNestedContent =
+      visualDepth === 1 ? (
+        nestedRowContent
+      ) : visualDepth === 2 ? (
+        <div className="ms-2.5 border-s border-sidebar-border ps-1">{nestedRowContent}</div>
+      ) : (
+        <div className="ms-2.5 border-s border-sidebar-border ps-1">
+          <div className="ms-2.5 border-s border-sidebar-border ps-1">{nestedRowContent}</div>
+        </div>
+      );
     return (
       <li
         data-thread-item={threadKey}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
-          "ms-9 list-none border-s border-sidebar-border ps-1.25 [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)]",
+          "ms-5.5 list-none border-s border-sidebar-border ps-1 [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)]",
           sortable?.isDragging && "relative z-20",
         )}
       >
-        <ThreadHoverCardTrigger
-          card={detailsTooltip}
-          disabled={isRenaming || sortable?.isDragging || props.preview}
-          render={
-            <div
-              ref={rowRef}
-              role="button"
-              tabIndex={0}
-              data-sidebar-row={props.navigationKey ?? threadKey}
-              data-sidebar-parent={props.navigationParent}
-              aria-label={accessibility.label}
-              aria-current={accessibility.current}
-              data-testid="sidebar-row-folder"
-              aria-busy={isRegeneratingTitle || undefined}
-              className={cn(rowSurfaceClassName, "flex h-8 items-center gap-1.5 px-2")}
-              onClick={handleClick}
-              onPointerEnter={intentPrefetch.onPointerEnter}
-              onPointerLeave={intentPrefetch.onPointerLeave}
-              onPointerDown={intentPrefetch.onPointerDown}
-              onDoubleClick={handleDoubleClick}
-              onKeyDown={handleKeyDown}
-              onContextMenu={handleContextMenu}
-            />
-          }
-        >
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-            {leadOrChildStatusIcon}
-            {draftIndicator}
-            {threadTitle}
-            {hostPressureIcon}
-          </div>
-          {isRegeneratingTitle ? (
-            <span role="status" className="sr-only">
-              <T>Regenerating title</T>
-            </span>
-          ) : null}
-          {renderTopLevelRightSlot(false)}
-        </ThreadHoverCardTrigger>
+        {wrappedNestedContent}
       </li>
     );
   }
@@ -2382,6 +2542,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   if (variant !== "card") {
     const multiline = variant === "folder-multiline";
     const inFolder = variant === "folder" || multiline;
+    const isDimmedRow = props.dimmed === true && !props.isActive && !isSelected;
     return (
       <li
         data-thread-item={threadKey}
@@ -2403,6 +2564,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               tabIndex={0}
               data-sidebar-row={props.navigationKey ?? threadKey}
               data-sidebar-parent={props.navigationParent}
+              data-dimmed={isDimmedRow ? "true" : undefined}
               aria-label={accessibility.label}
               aria-current={accessibility.current}
               data-testid={inFolder ? "sidebar-row-folder" : "sidebar-row-slim"}
@@ -2414,6 +2576,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   : "flex h-9 items-center gap-2.5 px-2.5",
                 // Lines titles up with the folder name, past its chevron.
                 inFolder && !props.leadRelated && "ps-9",
+                isDimmedRow && "opacity-55 hover:opacity-100 focus-visible:opacity-100",
               )}
               onClick={handleClick}
               onPointerEnter={intentPrefetch.onPointerEnter}

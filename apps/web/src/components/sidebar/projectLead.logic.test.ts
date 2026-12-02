@@ -6,22 +6,27 @@ import {
 } from "@t3tools/client-runtime/state/threads";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 import { makeThreadFixture } from "../../test-fixtures";
 import {
-  LEAD_MEMBER_PREVIEW_COUNT,
+  LEAD_IN_PROCESS_RETENTION_MS,
+  LEAD_PROJECT_THREADS_PREVIEW_COUNT,
   compareLeadMembers,
-  countLeadMemberStates,
+  countLeadHubStates,
+  displayProjectLeadTitle,
   displayWorkerTitle,
+  isInProcessSubagent,
   leadMemberKind,
   leadWorkersWithOwnSection,
   planSidebarLeadGroups,
   projectLeadThreadKey,
   resolveProjectLead,
-  visibleLeadMembers,
+  shouldRetainSubagent,
+  visibleLeadHub,
 } from "./projectLead.logic";
 
 const now = "2026-11-30T18:00:00.000Z";
+const nowMs = Date.parse(now);
 const lead = makeThreadFixture({ id: ThreadId.make("lead"), title: "Server PM" });
 const worker = makeThreadFixture({
   id: ThreadId.make("worker"),
@@ -32,6 +37,29 @@ const localSubagentWorker = makeThreadFixture({
   createdBy: "agent",
   lineage: { rootThreadId: lead.id, parentThreadId: lead.id, relationshipToParent: "subagent" },
 });
+const inProcessSubagent = (() => {
+  const base = makeThreadFixture({
+    id: ThreadId.make("in-process-subagent"),
+    title: "Explore: find LeadIcon usages",
+    createdBy: "agent",
+    lineage: { rootThreadId: lead.id, parentThreadId: lead.id, relationshipToParent: "subagent" },
+    updatedAt: "2026-11-30T17:57:00.000Z",
+    runtime: null,
+    latestRun: {
+      runId: RunId.make("in-process-run"),
+      status: "completed" as const,
+      requestedAt: "2026-11-30T17:56:00.000Z",
+      startedAt: "2026-11-30T17:56:00.000Z",
+      completedAt: "2026-11-30T17:57:00.000Z",
+      assistantMessageId: null,
+    },
+  });
+  return {
+    ...base,
+    runtime: null,
+    source: { ...base.source, creationSource: "provider" as const },
+  };
+})();
 const schedulesHolder = makeThreadFixture({
   id: ThreadId.make("schedules-holder"),
   title: "Server schedules",
@@ -55,7 +83,19 @@ const completed = {
   },
 };
 
-describe("project lead groups", () => {
+const makeProject = () => ({
+  id: lead.projectId,
+  environmentId: lead.environmentId,
+  title: "t3code",
+  workspaceRoot: "/tmp/t3code",
+  defaultModelSelection: lead.modelSelection,
+  scripts: [],
+  createdAt: now,
+  updatedAt: now,
+  leadThreadId: lead.id,
+});
+
+describe("project lead hub groups", () => {
   it("resolves only a live lead in its project and environment", () => {
     const project = {
       id: lead.projectId,
@@ -71,13 +111,56 @@ describe("project lead groups", () => {
     ).toBeUndefined();
   });
 
-  it("nests only the lead's delegated workers while keeping non-workers as peers", () => {
+  it("strips trailing PM from lead display titles", () => {
+    expect(displayProjectLeadTitle("G3 PM", "T3 Code fork")).toBe("G3");
+    expect(displayProjectLeadTitle("Router pm", "uit-router")).toBe("Router");
+    expect(displayProjectLeadTitle("Server Setup PM", "uit-gwserver-setup")).toBe("Server Setup");
+    expect(displayProjectLeadTitle("PM", "T3 Code fork")).toBe("T3 Code fork");
+    expect(displayProjectLeadTitle("Custom Lead", "T3 Code fork")).toBe("Custom Lead");
+  });
+
+  it("distinguishes delegated workers from in-process subagents and applies retention", () => {
+    expect(isInProcessSubagent(inProcessSubagent)).toBe(true);
+    expect(isInProcessSubagent(worker)).toBe(false);
+    expect(isInProcessSubagent(localSubagentWorker)).toBe(false);
+
+    // Finished in-process subagent stays within 5 minutes and drops after 5 minutes.
+    expect(shouldRetainSubagent(inProcessSubagent, nowMs, LEAD_IN_PROCESS_RETENTION_MS)).toBe(true);
+    const sixMinutesLater = Date.parse("2026-11-30T18:03:00.000Z");
+    expect(
+      shouldRetainSubagent(inProcessSubagent, sixMinutesLater, LEAD_IN_PROCESS_RETENTION_MS),
+    ).toBe(false);
+
+    // Finished delegated worker stays indefinitely until settled by the PM.
+    const oldFinishedWorker = {
+      ...worker,
+      updatedAt: "2026-11-30T10:00:00.000Z",
+      latestRun: {
+        runId: RunId.make("old-worker-run"),
+        status: "completed" as const,
+        requestedAt: "2026-11-30T09:50:00.000Z",
+        startedAt: "2026-11-30T09:50:00.000Z",
+        completedAt: "2026-11-30T10:00:00.000Z",
+        assistantMessageId: null,
+      },
+    };
+    expect(shouldRetainSubagent(oldFinishedWorker, nowMs)).toBe(true);
+    expect(
+      shouldRetainSubagent(
+        { ...oldFinishedWorker, settledOverride: "settled", settledAt: now },
+        nowMs,
+      ),
+    ).toBe(false);
+  });
+
+  it("identifies lead workers and keeps pinned/snoozed workers in their own sections", () => {
     expect(leadMemberKind(lead, worker, now)).toBe("worker");
     expect(leadMemberKind(lead, localSubagentWorker, now)).toBe("worker");
     expect(leadMemberKind(lead, unmanaged, now)).toBeNull();
     expect(leadMemberKind(lead, schedulesHolder, now)).toBeNull();
     expect(leadMemberKind(lead, unrelatedAgentThread, now)).toBeNull();
     expect(leadMemberKind(lead, { ...worker, pinnedAt: now }, now)).toBeNull();
+
     const pinned = { ...worker, pinnedAt: now };
     const project = {
       id: lead.projectId,
@@ -95,68 +178,178 @@ describe("project lead groups", () => {
         now,
       ),
     ).toBeNull();
-    expect(
-      leadMemberKind(
-        lead,
-        {
-          ...worker,
-          delegatedFrom: {
-            environmentId: lead.environmentId,
-            threadId: worker.id,
-            title: worker.title,
-          },
-        },
-        now,
-      ),
-    ).toBeNull();
-    const settled = { ...worker, settledOverride: "settled" as const, settledAt: now };
-    expect(leadMemberKind(lead, settled, now)).toBe("worker");
   });
 
-  it("counts working, waiting, and done states across members", () => {
-    const working = {
-      ...worker,
-      id: ThreadId.make("m-working"),
-      runtime: {
-        status: "running" as const,
-        activeRunId: null,
-        providerInstanceId: unmanaged.modelSelection.instanceId,
-        providerName: "Claude",
-        lastError: null,
-        updatedAt: now,
-      },
+  it("groups PM subagents (with nested sub-subagents) separately from Project threads (with their own subagents)", () => {
+    const project = makeProject();
+    const runtime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: unmanaged.modelSelection.instanceId,
+      providerName: "Codex",
+      lastError: null,
+      updatedAt: now,
     };
-    const preparing = {
-      ...worker,
-      id: ThreadId.make("m-preparing"),
-      runtime: { ...working.runtime, status: "preparing" as const },
+    const l1 = { ...worker, id: ThreadId.make("sub-l1"), title: "Level 1", runtime };
+    const l2 = {
+      ...makeThreadFixture({
+        id: ThreadId.make("sub-l2"),
+        title: "Level 2",
+        delegatedFrom: { environmentId: l1.environmentId, threadId: l1.id, title: l1.title },
+      }),
+      runtime,
     };
-    const waitingInput = {
-      ...worker,
-      id: ThreadId.make("m-input"),
-      hasPendingUserInput: true,
+    const l3 = {
+      ...makeThreadFixture({
+        id: ThreadId.make("sub-l3"),
+        title: "Level 3",
+        delegatedFrom: { environmentId: l2.environmentId, threadId: l2.id, title: l2.title },
+      }),
+      runtime,
     };
-    const waitingIdle = {
-      ...worker,
-      id: ThreadId.make("m-idle"),
-      runtime: { ...working.runtime, status: "idle" as const },
+    const l4 = {
+      ...makeThreadFixture({
+        id: ThreadId.make("sub-l4"),
+        title: "Level 4",
+        delegatedFrom: { environmentId: l3.environmentId, threadId: l3.id, title: l3.title },
+      }),
+      runtime,
     };
-    const settled = {
-      ...worker,
-      id: ThreadId.make("m-settled"),
-      settledOverride: "settled" as const,
-      settledAt: now,
-    };
-    expect(
-      countLeadMemberStates([working, preparing, waitingInput, waitingIdle, settled, completed]),
-    ).toEqual({
-      working: 2,
-      waiting: 2,
-      done: 2,
+    const humanThread = makeThreadFixture({
+      id: ThreadId.make("human-thread"),
+      title: "Try mobile build on Pixel",
+      updatedAt: "2026-11-30T17:50:00.000Z",
     });
+    const humanSubagent = {
+      ...makeThreadFixture({
+        id: ThreadId.make("human-subagent"),
+        title: "Gradle cache warmup",
+        delegatedFrom: {
+          environmentId: humanThread.environmentId,
+          threadId: humanThread.id,
+          title: humanThread.title,
+        },
+      }),
+      runtime,
+    };
+
+    const planned = planSidebarLeadGroups({
+      configuredProjects: [project],
+      threads: [
+        lead,
+        l1,
+        l2,
+        l3,
+        l4,
+        inProcessSubagent,
+        humanThread,
+        humanSubagent,
+        schedulesHolder,
+      ],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    });
+    const group = planned.byLead.get(projectLeadThreadKey(lead))!;
+
+    // PM subagents contain l1 -> l2 -> l3 -> l4 and inProcessSubagent, NOT humanSubagent.
+    expect(group.subagents.map((node) => node.thread.id)).toEqual([l1.id, inProcessSubagent.id]);
+    expect(group.subagents[0]?.depth).toBe(1);
+    expect(group.subagents[0]?.children[0]?.thread.id).toBe(l2.id);
+    expect(group.subagents[0]?.children[0]?.depth).toBe(2);
+    expect(group.subagents[0]?.children[0]?.children[0]?.thread.id).toBe(l3.id);
+    expect(group.subagents[0]?.children[0]?.children[0]?.depth).toBe(3);
+    expect(group.subagents[0]?.children[0]?.children[0]?.children[0]?.thread.id).toBe(l4.id);
+    expect(group.subagents[0]?.children[0]?.children[0]?.children[0]?.depth).toBe(4);
+
+    // Project threads hold humanThread (with humanSubagent nested at depth 2) and schedulesHolder.
+    const humanItem = group.projectThreads.find((item) => item.thread.id === humanThread.id);
+    const holderItem = group.projectThreads.find((item) => item.thread.id === schedulesHolder.id);
+    expect(humanItem?.isScheduleHolder).toBe(false);
+    expect(humanItem?.subagents.map((node) => [node.thread.id, node.depth])).toEqual([
+      [humanSubagent.id, 2],
+    ]);
+    expect(holderItem?.isScheduleHolder).toBe(true);
+
+    const visible = visibleLeadHub(group, {
+      currentThreadKey: null,
+      expanded: true,
+      subagentsExpanded: true,
+      projectThreadsExpanded: true,
+      showAllProjectThreads: false,
+      now,
+    });
+    expect(visible.counts).toEqual({
+      working: 1,
+      waiting: 0,
+      finished: 1,
+      live: 1,
+      projectThreads: 2,
+    });
+    expect(
+      countLeadHubStates(visible.visibleSubagents, visible.visibleProjectThreads.length),
+    ).toEqual(visible.counts);
   });
 
-  it("sorts working before waiting before active before settled, then latest first", () => {
+  it("caps Project threads at 5 newest, retains open route thread, and reveals hidden threads on showAll", () => {
+    const project = makeProject();
+    const projectThreads = Array.from(
+      { length: LEAD_PROJECT_THREADS_PREVIEW_COUNT + 2 },
+      (_, index) =>
+        makeThreadFixture({
+          id: ThreadId.make(`proj-thread-${index}`),
+          updatedAt: `2026-11-30T1${9 - index}:00:00.000Z`,
+        }),
+    );
+    const planned = planSidebarLeadGroups({
+      configuredProjects: [project],
+      threads: [lead, ...projectThreads],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    });
+    const group = planned.byLead.get(projectLeadThreadKey(lead))!;
+    const tailKey = projectLeadThreadKey(projectThreads[LEAD_PROJECT_THREADS_PREVIEW_COUNT + 1]!);
+
+    const collapsed = visibleLeadHub(group, {
+      currentThreadKey: tailKey,
+      expanded: false,
+      subagentsExpanded: true,
+      projectThreadsExpanded: true,
+      showAllProjectThreads: false,
+      now,
+    });
+    expect(collapsed.visibleProjectThreads.map((item) => item.thread.id)).toEqual([
+      projectThreads[LEAD_PROJECT_THREADS_PREVIEW_COUNT + 1]!.id,
+    ]);
+    expect(collapsed.hiddenProjectThreadCount).toBe(0);
+
+    const expanded = visibleLeadHub(group, {
+      currentThreadKey: tailKey,
+      expanded: true,
+      subagentsExpanded: true,
+      projectThreadsExpanded: true,
+      showAllProjectThreads: false,
+      now,
+    });
+    expect(expanded.visibleProjectThreads).toHaveLength(LEAD_PROJECT_THREADS_PREVIEW_COUNT + 1);
+    expect(expanded.hiddenProjectThreadCount).toBe(1);
+    expect(expanded.canShowLessProjectThreads).toBe(false);
+
+    const expandedAll = visibleLeadHub(group, {
+      currentThreadKey: tailKey,
+      expanded: true,
+      subagentsExpanded: true,
+      projectThreadsExpanded: true,
+      showAllProjectThreads: true,
+      now,
+    });
+    expect(expandedAll.visibleProjectThreads).toHaveLength(projectThreads.length);
+    expect(expandedAll.hiddenProjectThreadCount).toBe(0);
+    expect(expandedAll.canShowLessProjectThreads).toBe(true);
+  });
+
+  it("sorts working before waiting before finished before settled, then latest first", () => {
     const working = {
       ...worker,
       id: ThreadId.make("sort-working"),
@@ -179,11 +372,13 @@ describe("project lead groups", () => {
     const readyNewer = {
       ...completed,
       id: ThreadId.make("sort-ready-new"),
+      latestRun: { ...completed.latestRun, completedAt: "2026-11-30T20:00:00.000Z" },
       updatedAt: "2026-11-30T20:00:00.000Z",
     };
     const readyOlder = {
       ...completed,
       id: ThreadId.make("sort-ready-old"),
+      latestRun: { ...completed.latestRun, completedAt: "2026-11-30T18:00:00.000Z" },
       updatedAt: "2026-11-30T18:00:00.000Z",
     };
     const settled = {
@@ -199,152 +394,8 @@ describe("project lead groups", () => {
     ).toEqual([working.id, waiting.id, readyNewer.id, readyOlder.id, settled.id]);
   });
 
-  it("retains the active thread when collapsed or capped and reveals hidden members on showAll", () => {
-    const members = Array.from({ length: LEAD_MEMBER_PREVIEW_COUNT + 2 }, (_, index) =>
-      makeThreadFixture({
-        id: ThreadId.make(`member-${index}`),
-        updatedAt: `2026-11-30T1${9 - index}:00:00.000Z`,
-      }),
-    );
-    const tailKey = projectLeadThreadKey(members[LEAD_MEMBER_PREVIEW_COUNT + 1]!);
-
-    const collapsed = visibleLeadMembers({ members, workers: members }, tailKey, false, false);
-    expect(collapsed.visibleMembers.map((thread) => thread.id)).toEqual([
-      members[LEAD_MEMBER_PREVIEW_COUNT + 1]!.id,
-    ]);
-    expect(collapsed.hiddenCount).toBe(0);
-    expect(collapsed.canShowLess).toBe(false);
-
-    const expanded = visibleLeadMembers({ members, workers: members }, tailKey, true, false);
-    expect(expanded.visibleMembers).toHaveLength(LEAD_MEMBER_PREVIEW_COUNT + 1);
-    expect(expanded.visibleMembers.at(-1)?.id).toBe(members[LEAD_MEMBER_PREVIEW_COUNT + 1]!.id);
-    expect(expanded.hiddenCount).toBe(1);
-    expect(expanded.canShowLess).toBe(false);
-
-    const expandedAll = visibleLeadMembers({ members, workers: members }, tailKey, true, true);
-    expect(expandedAll.visibleMembers).toHaveLength(members.length);
-    expect(expandedAll.hiddenCount).toBe(0);
-    expect(expandedAll.canShowLess).toBe(true);
-  });
-
-  it("keeps non-workers out of PM groups and counts only delegated workers", () => {
-    const runtime = {
-      status: "running" as const,
-      activeRunId: null,
-      providerInstanceId: unmanaged.modelSelection.instanceId,
-      providerName: "Claude",
-      lastError: null,
-      updatedAt: now,
-    };
-    const runningUnmanaged = { ...unmanaged, id: ThreadId.make("running-unmanaged"), runtime };
-    const runningHolder = { ...schedulesHolder, id: ThreadId.make("running-holder"), runtime };
-    const runningAgentOther = {
-      ...unrelatedAgentThread,
-      id: ThreadId.make("running-agent-other"),
-      runtime,
-    };
-    const runningWorker = { ...worker, id: ThreadId.make("running-worker"), runtime };
-    const project = {
-      id: lead.projectId,
-      environmentId: lead.environmentId,
-      title: "t3code",
-      workspaceRoot: "/tmp/t3code",
-      defaultModelSelection: lead.modelSelection,
-      scripts: [],
-      createdAt: now,
-      updatedAt: now,
-      leadThreadId: lead.id,
-    };
-    const plan = (threads: readonly (typeof lead)[]) =>
-      planSidebarLeadGroups({
-        configuredProjects: [project],
-        threads: [lead, ...threads],
-        renderedThreads: [lead],
-        now,
-        folderMode: true,
-      }).byLead.get(projectLeadThreadKey(lead))!;
-    const nonWorkersOnly = plan([runningUnmanaged, runningHolder, runningAgentOther]);
-    expect(nonWorkersOnly.members).toEqual([]);
-    expect(visibleLeadMembers(nonWorkersOnly, null, false, false).counts).toEqual({
-      working: 0,
-      waiting: 0,
-      done: 0,
-    });
-    const mixed = plan([runningUnmanaged, runningHolder, runningAgentOther, runningWorker]);
-    expect(mixed.members.map((thread) => thread.id)).toEqual([runningWorker.id]);
-    expect(visibleLeadMembers(mixed, null, true, false).counts.working).toBe(1);
-  });
-
-  it("does not sort members of a collapsed group", () => {
-    const members = Array.from({ length: 3 }, (_, index) =>
-      makeThreadFixture({ id: ThreadId.make(`collapsed-${index}`) }),
-    );
-    const toSorted = vi.spyOn(members, "toSorted");
-    const collapsed = visibleLeadMembers(
-      { members, workers: members },
-      projectLeadThreadKey(members[2]!),
-      false,
-      false,
-    );
-    expect(toSorted).not.toHaveBeenCalled();
-    expect(collapsed.visibleMembers).toEqual([members[2]]);
-  });
-
-  it("plans PM groups with only non-pinned non-snoozed workers and reports missing leads", () => {
-    const project = {
-      id: lead.projectId,
-      environmentId: lead.environmentId,
-      title: "t3code",
-      workspaceRoot: "/tmp/t3code",
-      defaultModelSelection: lead.modelSelection,
-      scripts: [],
-      createdAt: now,
-      updatedAt: now,
-      leadThreadId: lead.id,
-    };
-    const pinnedWorker = { ...worker, id: ThreadId.make("pinned-worker"), pinnedAt: now };
-    const snoozedWorker = {
-      ...worker,
-      id: ThreadId.make("snoozed-worker"),
-      snoozedAt: now,
-      snoozedUntil: "2026-12-01T18:00:00.000Z",
-    };
-    const settledWorker = {
-      ...worker,
-      id: ThreadId.make("settled-worker"),
-      settledOverride: "settled" as const,
-      settledAt: now,
-    };
-    const planned = planSidebarLeadGroups({
-      configuredProjects: [project],
-      threads: [
-        lead,
-        worker,
-        localSubagentWorker,
-        unmanaged,
-        schedulesHolder,
-        unrelatedAgentThread,
-        pinnedWorker,
-        snoozedWorker,
-        settledWorker,
-      ],
-      renderedThreads: [lead],
-      now,
-      folderMode: true,
-    });
-    const group = planned.byLead.get(projectLeadThreadKey(lead));
-    expect(group?.members.map((thread) => thread.id)).toEqual([
-      worker.id,
-      localSubagentWorker.id,
-      settledWorker.id,
-    ]);
-    expect(planned.memberKeys).toEqual(
-      new Set([
-        projectLeadThreadKey(worker),
-        projectLeadThreadKey(localSubagentWorker),
-        projectLeadThreadKey(settledWorker),
-      ]),
-    );
+  it("reports stale projects when configured lead thread is missing", () => {
+    const project = makeProject();
     const stale = planSidebarLeadGroups({
       configuredProjects: [project],
       threads: [unmanaged],

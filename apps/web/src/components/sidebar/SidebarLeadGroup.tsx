@@ -5,9 +5,10 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import {
   ChevronDownIcon,
+  CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
-  CircleDotDashedIcon,
+  MessageCircleIcon,
   NetworkIcon,
 } from "lucide-react";
 import { cn } from "~/lib/utils";
@@ -16,8 +17,10 @@ import { useProjectLeadFamilies } from "./useProjectLeadFamilies";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   projectLeadThreadKey,
-  type visibleLeadMembers,
+  type LeadProjectThreadItem,
+  type LeadSubagentNode,
   type LeadThread,
+  type VisibleLeadHub,
 } from "./projectLead.logic";
 
 export const LeadIcon = NetworkIcon;
@@ -60,18 +63,34 @@ export function LoadOmittedProjectLead(props: {
 export function SidebarLeadGroup(props: {
   lead: LeadThread;
   leadRowKey: string;
-  display: ReturnType<typeof visibleLeadMembers> & {
+  display: VisibleLeadHub & {
     expanded: boolean;
-    showAll: boolean;
+    subagentsExpanded: boolean;
+    projectThreadsExpanded: boolean;
+    showAllProjectThreads: boolean;
   };
   onToggle: () => void;
-  onToggleShowAll: () => void;
+  onToggleSubagents: () => void;
+  onToggleProjectThreads: () => void;
+  onToggleShowAllProjectThreads: () => void;
   renderLead: (details: SidebarLeadRowDetails) => ReactNode;
-  renderMember: (thread: LeadThread) => ReactNode;
+  renderSubagent: (node: LeadSubagentNode, parentRowKey: string) => ReactNode;
+  renderProjectThread: (item: LeadProjectThreadItem, parentRowKey: string) => ReactNode;
 }) {
   const gt = useGT();
-  const { lead, display } = props;
-  const { counts, visibleMembers, hiddenCount, canShowLess, expanded } = display;
+  const { lead, leadRowKey, display } = props;
+  const {
+    counts,
+    hasSubagents,
+    hasProjectThreads,
+    visibleSubagents,
+    visibleProjectThreads,
+    hiddenProjectThreadCount,
+    canShowLessProjectThreads,
+    expanded,
+    subagentsExpanded,
+    projectThreadsExpanded,
+  } = display;
   useProjectLeadFamilies(
     expanded ? [{ environmentId: lead.environmentId, leadThreadId: lead.id }] : [],
   );
@@ -91,17 +110,29 @@ export function SidebarLeadGroup(props: {
           key: "waiting",
           count: counts.waiting,
           label: gt("{count} waiting", { count: counts.waiting }),
-          Icon: CircleDotDashedIcon,
-          iconClassName: "text-muted-foreground",
+          Icon: CircleAlertIcon,
+          iconClassName: "text-warning-foreground",
         }
       : null,
-    counts.done > 0
+    counts.finished > 0
       ? {
-          key: "done",
-          count: counts.done,
-          label: gt("{count} done", { count: counts.done }),
+          key: "finished",
+          count: counts.finished,
+          label: gt("{count} done", { count: counts.finished }),
           Icon: CircleCheckIcon,
           iconClassName: "text-success-foreground",
+        }
+      : null,
+    counts.projectThreads > 0
+      ? {
+          key: "project-threads",
+          count: counts.projectThreads,
+          label: gt(
+            "{count, plural, one {{count} project thread} other {{count} project threads}}",
+            { count: counts.projectThreads },
+          ),
+          Icon: MessageCircleIcon,
+          iconClassName: "text-sidebar-muted-foreground",
         }
       : null,
   ].filter((item) => item !== null);
@@ -169,30 +200,111 @@ export function SidebarLeadGroup(props: {
     summary,
   });
 
-  const showMore = expanded && hiddenCount > 0;
+  const subagentsGroupRowKey = `${leadRowKey}:subagents`;
+  const projectThreadsGroupRowKey = `${leadRowKey}:threads`;
+
+  const renderSubagentTree = (nodes: readonly LeadSubagentNode[], parentKey: string): ReactNode =>
+    nodes.map((node) => {
+      const nodeKey = projectLeadThreadKey(node.thread);
+      return (
+        <Fragment key={nodeKey}>
+          {props.renderSubagent(node, parentKey)}
+          {node.children.length > 0 ? renderSubagentTree(node.children, nodeKey) : null}
+        </Fragment>
+      );
+    });
+
+  const showMoreProjectThreads = expanded && projectThreadsExpanded && hiddenProjectThreadCount > 0;
+  const showLessProjectThreads = expanded && projectThreadsExpanded && canShowLessProjectThreads;
 
   return (
     <>
       {leadRow}
-      {visibleMembers.map((thread) => (
-        <Fragment key={projectLeadThreadKey(thread)}>{props.renderMember(thread)}</Fragment>
-      ))}
-      {expanded && (showMore || canShowLess) ? (
-        <li className="ms-9 list-none border-s border-sidebar-border ps-1.25">
+      {expanded && hasSubagents ? (
+        <li
+          data-testid="sidebar-lead-subagents-group"
+          className="ms-5.5 list-none border-s border-sidebar-border ps-1"
+        >
           <button
             type="button"
-            data-sidebar-row={`${props.leadRowKey}:more`}
-            data-sidebar-parent={props.leadRowKey}
-            onClick={props.onToggleShowAll}
+            data-sidebar-row={subagentsGroupRowKey}
+            data-sidebar-parent={leadRowKey}
+            aria-expanded={subagentsExpanded}
+            onClick={props.onToggleSubagents}
+            className="flex h-6 w-full cursor-pointer items-center gap-1 rounded-sm px-2 text-left text-3xs font-medium uppercase tracking-wider text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <ChevronDownIcon
+              aria-hidden
+              className={cn(
+                "size-3 shrink-0 transition-transform",
+                !subagentsExpanded && "-rotate-90",
+              )}
+            />
+            {counts.live > 0
+              ? gt("Subagents · {count} live", { count: counts.live })
+              : gt("Subagents")}
+          </button>
+        </li>
+      ) : null}
+      {renderSubagentTree(
+        visibleSubagents,
+        expanded && hasSubagents ? subagentsGroupRowKey : leadRowKey,
+      )}
+      {expanded && hasProjectThreads ? (
+        <li
+          data-testid="sidebar-lead-threads-group"
+          className={cn(
+            "ms-5.5 list-none border-s border-sidebar-border ps-1",
+            hasSubagents && "pt-1",
+          )}
+        >
+          <button
+            type="button"
+            data-sidebar-row={projectThreadsGroupRowKey}
+            data-sidebar-parent={leadRowKey}
+            aria-expanded={projectThreadsExpanded}
+            onClick={props.onToggleProjectThreads}
+            className="flex h-6 w-full cursor-pointer items-center gap-1 rounded-sm px-2 text-left text-3xs font-medium uppercase tracking-wider text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <ChevronDownIcon
+              aria-hidden
+              className={cn(
+                "size-3 shrink-0 transition-transform",
+                !projectThreadsExpanded && "-rotate-90",
+              )}
+            />
+            {gt("Project threads · {count}", { count: counts.projectThreads })}
+          </button>
+        </li>
+      ) : null}
+      {visibleProjectThreads.map((item) => {
+        const itemKey = projectLeadThreadKey(item.thread);
+        return (
+          <Fragment key={itemKey}>
+            {props.renderProjectThread(
+              item,
+              expanded && hasProjectThreads ? projectThreadsGroupRowKey : leadRowKey,
+            )}
+            {item.subagents.length > 0 ? renderSubagentTree(item.subagents, itemKey) : null}
+          </Fragment>
+        );
+      })}
+      {showMoreProjectThreads || showLessProjectThreads ? (
+        <li className="ms-5.5 list-none border-s border-sidebar-border ps-1">
+          <button
+            type="button"
+            data-sidebar-row={`${leadRowKey}:more`}
+            data-sidebar-parent={projectThreadsGroupRowKey}
+            onClick={props.onToggleShowAllProjectThreads}
             className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <ChevronDownIcon
               aria-hidden
-              className={cn("size-3.5 shrink-0", !showMore && "rotate-180")}
+              className={cn("size-3.5 shrink-0", !showMoreProjectThreads && "rotate-180")}
             />
-            {showMore
+            {showMoreProjectThreads
               ? gt("{count, plural, one {Show {count} more} other {Show {count} more}}", {
-                  count: hiddenCount,
+                  count: hiddenProjectThreadCount,
                 })
               : gt("Show less")}
           </button>
