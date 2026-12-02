@@ -1,6 +1,11 @@
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
 import {
   deriveProviderEntriesByEnvironment,
@@ -8,23 +13,40 @@ import {
 } from "../providerInstances";
 import { environmentSnapshotAtom } from "../state/shell";
 import appCss from "../index.css?inline";
-import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  EnvironmentRegistry,
+  EnvironmentSupervisor,
+  PrimaryConnectionTarget,
+  type EnvironmentServerConfig,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "@t3tools/client-runtime/connection";
 import {
   scopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import type { RpcSession, WsRpcProtocolClient } from "@t3tools/client-runtime/rpc";
+import {
+  EMPTY_SHELL_STATE,
+  type EnvironmentShellState,
+  type EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/shell";
+import { createThreadFamilyAtoms } from "@t3tools/client-runtime/state/threads";
 import * as shelfHooks from "../state/olderSettledShelf";
 import { threadFamilies } from "../state/threads";
 import { useUiStateStore } from "../uiStateStore";
 import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../lib/workspaceFocus";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
   IssueTrackerKind,
+  ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2GetShellSnapshotError,
   type LocalApi,
+  type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadFamily,
   ProjectId,
   ProviderInstanceId,
@@ -1438,16 +1460,16 @@ it("loads only the opened lead family and omits nested workers from Working", as
       <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
     </SidebarProvider>,
   );
-  // Visible PM mounts its family while collapsed so post-reconnect counts stay accurate; hidden PM does not.
+  expect(mount).not.toHaveBeenCalled();
+  await expect.element(screen.getByText(worker.title, { exact: true })).not.toBeInTheDocument();
+  expect(screen.container.querySelector('[data-testid="sidebar-working-header"]')).toBeNull();
+  await screen.getByRole("button", { name: "Toggle project lead group" }).click();
   expect(mount).toHaveBeenCalledWith(expect.anything(), lead.environmentId, lead.id);
   expect(mount).not.toHaveBeenCalledWith(
     expect.anything(),
     hiddenLead.environmentId,
     hiddenLead.id,
   );
-  await expect.element(screen.getByText(worker.title, { exact: true })).not.toBeInTheDocument();
-  expect(screen.container.querySelector('[data-testid="sidebar-working-header"]')).toBeNull();
-  await screen.getByRole("button", { name: "Toggle project lead group" }).click();
   await expect.element(screen.getByText(worker.title, { exact: true })).toBeVisible();
 });
 
@@ -2631,7 +2653,217 @@ describe("PM sidebar hub", () => {
     expect(runCommand).not.toHaveBeenCalled();
   });
 
-  it("mounts a collapsed PM family so post-reconnect counts include idle workers and recent in-process subagents", async () => {
+  function setupRealThreadFamilyHarness(input: {
+    readonly environmentId: EnvironmentId;
+    readonly shellThreads: readonly EnvironmentThreadShell[];
+    readonly allThreads: readonly EnvironmentThreadShell[];
+    readonly olderSettled?: OrchestrationV2ShellSnapshot["olderSettled"];
+    readonly onGetThreadFamily: (
+      threadId: ThreadId,
+    ) => Effect.Effect<OrchestrationV2ThreadFamily, OrchestrationV2GetShellSnapshotError>;
+  }) {
+    const client = {
+      [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (args: { readonly threadId: ThreadId }) =>
+        input.onGetThreadFamily(args.threadId),
+    } as unknown as WsRpcProtocolClient;
+    const session = {
+      client,
+      initialConfig: Effect.succeed({ shellThreadFamilies: true } as never),
+      ready: Effect.void,
+      probe: Effect.void,
+      closed: Effect.never,
+    } as unknown as RpcSession;
+    const runtime = Atom.runtime(
+      Layer.effect(
+        EnvironmentRegistry.EnvironmentRegistry,
+        Effect.gen(function* () {
+          const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+            target: new PrimaryConnectionTarget({
+              environmentId: input.environmentId,
+              label: "Local",
+              httpBaseUrl: "https://local.example.test",
+              wsBaseUrl: "wss://local.example.test",
+            }),
+            state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+              ...AVAILABLE_CONNECTION_STATE,
+              desired: true,
+              network: "online",
+              phase: "connected",
+              attempt: 1,
+              generation: 1,
+            }),
+            session: yield* SubscriptionRef.make(Option.some(session)),
+            prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+            connect: Effect.void,
+            disconnect: Effect.void,
+            retryNow: Effect.void,
+          } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+          const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (
+            _environmentId,
+            effect,
+          ) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+          const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+            _environmentId,
+            stream,
+          ) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+          return EnvironmentRegistry.EnvironmentRegistry.of({
+            run,
+            followStream,
+          } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        }),
+      ),
+    );
+    const makeShellState = (
+      generation: number,
+      threads: readonly EnvironmentThreadShell[],
+      olderSettled = input.olderSettled,
+    ): EnvironmentShellState => ({
+      ...EMPTY_SHELL_STATE,
+      status: "live",
+      generation,
+      snapshot: Option.some({
+        schemaVersion: 1,
+        snapshotSequence: olderSettled?.asOfSequence ?? 3,
+        projects: [],
+        threads: threads.map((t) => t.source),
+        archivedThreads: [],
+        ...(olderSettled ? { olderSettled } : {}),
+      } as OrchestrationV2ShellSnapshot),
+    });
+    const shellStateAtom = Atom.make<AsyncResult.AsyncResult<EnvironmentShellState>>(
+      AsyncResult.success(makeShellState(1, input.shellThreads)),
+    );
+    const rawSnapshotAtom = Atom.make((get): OrchestrationV2ShellSnapshot | null =>
+      Option.match(AsyncResult.value(get(shellStateAtom)), {
+        onNone: () => null,
+        onSome: (state) => Option.getOrNull(state.snapshot),
+      }),
+    );
+    const families = createThreadFamilyAtoms(runtime, () => shellStateAtom);
+    const shellsById = new Map(input.allThreads.map((t) => [t.id, t] as const));
+    const mergedShellsAtom = Atom.make((get): readonly EnvironmentThreadShell[] => {
+      const merged = get(families.snapshotAtom(input.environmentId));
+      return (merged?.threads ?? []).flatMap((raw) => {
+        const shell = shellsById.get(raw.id);
+        return shell ? [shell] : [];
+      });
+    });
+    return { families, shellStateAtom, rawSnapshotAtom, mergedShellsAtom, makeShellState };
+  }
+
+  it("triggers no family read while collapsed and hides unverified finished counts while showing reliable shell counts", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const pmProject = { ...project("collapsed-pm-no-read"), title: "Collapsed PM Repo" };
+    const pm = { ...threadShell(pmProject.id, 465), title: "G3 PM" };
+    const liveWorker = {
+      ...threadShell(pmProject.id, 466),
+      title: "Working worker",
+      delegatedFrom: { environmentId: pm.environmentId, threadId: pm.id, title: pm.title },
+      runtime: {
+        status: "running" as const,
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: "2026-11-30T19:00:00.000Z",
+      },
+    };
+    const crossHostFinishedWorker = {
+      ...threadShell(pmProject.id, 467),
+      title: "Cross-host finished worker",
+      delegatedFrom: { environmentId: pm.environmentId, threadId: pm.id, title: pm.title },
+      runtime: null,
+    };
+
+    const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
+    useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, false);
+
+    let familyRpcCalls = 0;
+    const harness = setupRealThreadFamilyHarness({
+      environmentId: pm.environmentId,
+      shellThreads: [pm, liveWorker, crossHostFinishedWorker],
+      allThreads: [pm, liveWorker, crossHostFinishedWorker],
+      onGetThreadFamily: () =>
+        Effect.sync(() => {
+          familyRpcCalls += 1;
+          return { snapshotSequence: 3, threads: [pm.source] };
+        }),
+    });
+
+    vi.mocked(useProjects).mockReturnValue([{ ...pmProject, leadThreadId: pm.id }]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          pm.environmentId,
+          {
+            scratchWorkspaceRoot: null,
+            shellThreadFamilies: true,
+          } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
+    vi.mocked(environmentSnapshotAtom).mockReturnValue(harness.rawSnapshotAtom);
+    stack.defer(() => vi.mocked(environmentSnapshotAtom).mockRestore());
+    vi.mocked(useQuietThreadShells).mockImplementation(() =>
+      useAtomValue(harness.mergedShellsAtom),
+    );
+    stack.defer(() => vi.mocked(useQuietThreadShells).mockRestore());
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "mount")
+        .mockImplementation((reg, envId, threadId) => harness.families.mount(reg, envId, threadId)),
+    );
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "familyAtom")
+        .mockImplementation((envId, threadId) => harness.families.familyAtom(envId, threadId)),
+    );
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "refresh")
+        .mockImplementation((reg, envId, threadId) =>
+          harness.families.refresh(reg, envId, threadId),
+        ),
+    );
+
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByRole("img", { name: "1 working" })).toBeVisible();
+    await expect.element(screen.getByRole("img", { name: "1 done" })).not.toBeInTheDocument();
+    expect(familyRpcCalls).toBe(0);
+
+    // A reconnect (new shell generation) must still not trigger any family read for a collapsed PM.
+    await act(() => {
+      appAtomRegistry.set(
+        harness.shellStateAtom,
+        AsyncResult.success(harness.makeShellState(2, [pm, liveWorker, crossHostFinishedWorker])),
+      );
+    });
+    expect(familyRpcCalls).toBe(0);
+    await expect.element(screen.getByRole("img", { name: "1 working" })).toBeVisible();
+    await expect.element(screen.getByRole("img", { name: "1 done" })).not.toBeInTheDocument();
+  });
+
+  it("merges omitted workers via real threadFamilies on expand and retries on expand after a failed read", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     const { projectExpandedById } = useUiStateStore.getState();
@@ -2701,28 +2933,211 @@ describe("PM sidebar hub", () => {
     const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
     useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, false);
 
+    let familyRpcCalls = 0;
+    const harness = setupRealThreadFamilyHarness({
+      environmentId: pm.environmentId,
+      shellThreads: [pm],
+      allThreads: [pm, idleSameHostWorker, recentInProcess],
+      onGetThreadFamily: () =>
+        Effect.suspend(() => {
+          familyRpcCalls += 1;
+          if (familyRpcCalls === 1) {
+            return Effect.fail(
+              new OrchestrationV2GetShellSnapshotError({ message: "read failed" }),
+            );
+          }
+          return Effect.succeed({
+            snapshotSequence: 3,
+            threads: [pm.source, idleSameHostWorker.source, recentInProcess.source],
+          });
+        }),
+    });
+
     vi.mocked(useProjects).mockReturnValue([{ ...pmProject, leadThreadId: pm.id }]);
-    vi.mocked(useQuietThreadShells).mockReturnValue([pm]);
-    using mount = vi.spyOn(threadFamilies, "mount").mockReturnValue(() => {});
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          pm.environmentId,
+          {
+            scratchWorkspaceRoot: null,
+            shellThreadFamilies: true,
+          } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
+    vi.mocked(environmentSnapshotAtom).mockReturnValue(harness.rawSnapshotAtom);
+    stack.defer(() => vi.mocked(environmentSnapshotAtom).mockRestore());
+    vi.mocked(useQuietThreadShells).mockImplementation(() =>
+      useAtomValue(harness.mergedShellsAtom),
+    );
+    stack.defer(() => vi.mocked(useQuietThreadShells).mockRestore());
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "mount")
+        .mockImplementation((reg, envId, threadId) => harness.families.mount(reg, envId, threadId)),
+    );
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "familyAtom")
+        .mockImplementation((envId, threadId) => harness.families.familyAtom(envId, threadId)),
+    );
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "refresh")
+        .mockImplementation((reg, envId, threadId) =>
+          harness.families.refresh(reg, envId, threadId),
+        ),
+    );
 
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
     );
 
     const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
     await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(mount).toHaveBeenCalledWith(expect.anything(), pm.environmentId, pm.id);
+    expect(familyRpcCalls).toBe(0);
 
-    // Once the mounted family merges the omitted rows, the collapsed PM count updates without expanding.
-    vi.mocked(useQuietThreadShells).mockReturnValue([pm, idleSameHostWorker, recentInProcess]);
-    await screen.rerender(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
-    );
+    // First expand hits the failed family read; omitted workers stay absent and done count stays hidden.
+    await toggle.click();
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect.poll(() => familyRpcCalls).toBe(1);
+    await expect
+      .element(screen.getByText("Idle same-host worker", { exact: true }))
+      .not.toBeInTheDocument();
+    await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
+
+    // Collapsing and re-expanding retries the failed read and merges omitted rows via threadFamilies.
+    await toggle.click();
     await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+    await toggle.click();
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect.poll(() => familyRpcCalls).toBe(2);
+    await expect.element(screen.getByText("Idle same-host worker", { exact: true })).toBeVisible();
+    await expect
+      .element(screen.getByText("Explore: recent in-process", { exact: true }))
+      .toBeVisible();
     await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
+
+    // Collapsing again drops the mount and hides the finished count without issuing another read.
+    await toggle.click();
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
+    expect(familyRpcCalls).toBe(2);
+  });
+
+  it("retries a stale PM family read on expand when olderSettled cutoff is newer", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const pmProject = { ...project("stale-pm"), title: "Stale Repo" };
+    const pm = { ...threadShell(pmProject.id, 475), title: "Stale PM" };
+    const idleWorkerLineage = {
+      rootThreadId: pm.id,
+      parentThreadId: pm.id,
+      relationshipToParent: "subagent" as const,
+    };
+    const idleWorkerBase = threadShell(pmProject.id, 476);
+    const idleSameHostWorker = {
+      ...idleWorkerBase,
+      title: "Recovered stale worker",
+      createdBy: "agent" as const,
+      lineage: idleWorkerLineage,
+      runtime: null,
+      source: {
+        ...idleWorkerBase.source,
+        lineage: idleWorkerLineage,
+        creationSource: "mcp" as const,
+      },
+    };
+
+    const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
+    useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, false);
+
+    let familyRpcCalls = 0;
+    const harness = setupRealThreadFamilyHarness({
+      environmentId: pm.environmentId,
+      shellThreads: [pm],
+      allThreads: [pm, idleSameHostWorker],
+      olderSettled: { before: "2026-11-30T18:00:00.000Z", asOfSequence: 5, counts: [] },
+      onGetThreadFamily: () =>
+        Effect.sync(() => {
+          familyRpcCalls += 1;
+          return {
+            snapshotSequence: familyRpcCalls === 1 ? 2 : 5,
+            threads: [pm.source, idleSameHostWorker.source],
+          };
+        }),
+    });
+
+    vi.mocked(useProjects).mockReturnValue([{ ...pmProject, leadThreadId: pm.id }]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          pm.environmentId,
+          {
+            scratchWorkspaceRoot: null,
+            shellThreadFamilies: true,
+          } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
+    vi.mocked(environmentSnapshotAtom).mockReturnValue(harness.rawSnapshotAtom);
+    stack.defer(() => vi.mocked(environmentSnapshotAtom).mockRestore());
+    vi.mocked(useQuietThreadShells).mockImplementation(() =>
+      useAtomValue(harness.mergedShellsAtom),
+    );
+    stack.defer(() => vi.mocked(useQuietThreadShells).mockRestore());
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "mount")
+        .mockImplementation((reg, envId, threadId) => harness.families.mount(reg, envId, threadId)),
+    );
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "familyAtom")
+        .mockImplementation((envId, threadId) => harness.families.familyAtom(envId, threadId)),
+    );
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "refresh")
+        .mockImplementation((reg, envId, threadId) =>
+          harness.families.refresh(reg, envId, threadId),
+        ),
+    );
+
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
+    await toggle.click();
+    await expect.poll(() => familyRpcCalls).toBe(1);
+    await expect
+      .element(screen.getByText("Recovered stale worker", { exact: true }))
+      .not.toBeInTheDocument();
+
+    // Collapse and re-expand refreshes the stale read (snapshotSequence 2 < asOfSequence 5).
+    await toggle.click();
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+    await toggle.click();
+    await expect.poll(() => familyRpcCalls).toBe(2);
+    await expect.element(screen.getByText("Recovered stale worker", { exact: true })).toBeVisible();
+    await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
   });
 });

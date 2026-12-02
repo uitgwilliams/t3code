@@ -1,7 +1,13 @@
 import type { ReactNode } from "react";
-import { Fragment } from "react";
+import { Fragment, useEffect } from "react";
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationV2ShellSnapshot,
+  OrchestrationV2ThreadFamily,
+  ThreadId,
+} from "@t3tools/contracts";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import {
   ChevronDownIcon,
@@ -12,7 +18,9 @@ import {
   NetworkIcon,
 } from "lucide-react";
 import { cn } from "~/lib/utils";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { environmentSnapshotAtom } from "../../state/shell";
+import { threadFamilies } from "../../state/threads";
 import { useProjectLeadFamilies } from "./useProjectLeadFamilies";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
@@ -60,9 +68,30 @@ export function LoadOmittedProjectLead(props: {
   return null;
 }
 
+const IDLE_FAMILY_ATOM = Atom.make<AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>>(
+  AsyncResult.initial(false),
+).pipe(Atom.withLabel("sidebar-lead-family:idle"));
+
+const olderSettledCutBySnapshotAtom = new WeakMap<
+  Atom.Atom<OrchestrationV2ShellSnapshot | null>,
+  Atom.Atom<number>
+>();
+
+function olderSettledCutAtom(snapshotAtom: Atom.Atom<OrchestrationV2ShellSnapshot | null>) {
+  let derived = olderSettledCutBySnapshotAtom.get(snapshotAtom);
+  if (!derived) {
+    derived = Atom.make((get) => get(snapshotAtom)?.olderSettled?.asOfSequence ?? 0).pipe(
+      Atom.withLabel("sidebar-lead-older-settled-cut"),
+    );
+    olderSettledCutBySnapshotAtom.set(snapshotAtom, derived);
+  }
+  return derived;
+}
+
 export function SidebarLeadGroup(props: {
   lead: LeadThread;
   leadRowKey: string;
+  shellOmitsIdleSubagents?: boolean;
   display: VisibleLeadHub & {
     expanded: boolean;
     subagentsExpanded: boolean;
@@ -91,9 +120,39 @@ export function SidebarLeadGroup(props: {
     subagentsExpanded,
     projectThreadsExpanded,
   } = display;
-  // Mount each rendered PM's family once per shell generation (staleTimeMs: Infinity) so collapsed
-  // counts include idle same-host workers and recently finished subagents omitted from the shell.
-  useProjectLeadFamilies([{ environmentId: lead.environmentId, leadThreadId: lead.id }]);
+  const olderSettledCut = useAtomValue(
+    olderSettledCutAtom(environmentSnapshotAtom(lead.environmentId)),
+  );
+  const shellOmitsIdleSubagents = props.shellOmitsIdleSubagents === true || olderSettledCut > 0;
+  // Never subscribe to familyAtom while collapsed: reading it triggers an RPC per PM.
+  const familyResult = useAtomValue(
+    expanded && shellOmitsIdleSubagents
+      ? threadFamilies.familyAtom(lead.environmentId, lead.id)
+      : IDLE_FAMILY_ATOM,
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mounts the PM family only while expanded and retries failed or stale reads
+  useEffect(() => {
+    if (!expanded) return;
+    const release = threadFamilies.mount(appAtomRegistry, lead.environmentId, lead.id);
+    if (olderSettledCut > 0) {
+      const read = appAtomRegistry.get(threadFamilies.familyAtom(lead.environmentId, lead.id));
+      if (
+        !read.waiting &&
+        AsyncResult.isSuccess(read) &&
+        read.value.snapshotSequence < olderSettledCut
+      ) {
+        threadFamilies.refresh(appAtomRegistry, lead.environmentId, lead.id);
+      }
+    }
+    return release;
+  }, [expanded, lead.environmentId, lead.id, olderSettledCut]);
+
+  const familyLoaded =
+    expanded &&
+    !familyResult.waiting &&
+    AsyncResult.isSuccess(familyResult) &&
+    familyResult.value.snapshotSequence >= olderSettledCut;
+  const showFinishedCount = !shellOmitsIdleSubagents || familyLoaded;
 
   const countItems = [
     counts.working > 0
@@ -114,7 +173,7 @@ export function SidebarLeadGroup(props: {
           iconClassName: "text-warning-foreground",
         }
       : null,
-    counts.finished > 0
+    showFinishedCount && counts.finished > 0
       ? {
           key: "finished",
           count: counts.finished,

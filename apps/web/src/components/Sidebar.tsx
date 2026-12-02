@@ -4266,6 +4266,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           key={key}
                           lead={lead}
                           leadRowKey={leadRowKey}
+                          shellOmitsIdleSubagents={
+                            !serverConfigs.has(lead.environmentId) ||
+                            serverConfigs.get(lead.environmentId)?.shellThreadFamilies === true
+                          }
                           display={leadDisplay.get(key)!}
                           onToggle={() => toggleLeadGroup(key)}
                           onToggleSubagents={() => toggleLeadSubagents(key)}
