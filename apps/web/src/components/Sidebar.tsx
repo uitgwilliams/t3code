@@ -747,8 +747,8 @@ function useSidebarThreads(input: {
         ...(projectFolders === null
           ? visibleRows(activeThreads)
           : [
-              ...visibleRows(folderThreads(true)),
               ...visibleRows(unpinnedFolderLeads),
+              ...visibleRows(folderThreads(true)),
               ...visibleRows(unfolderedActiveThreads),
               ...visibleRows(folderThreads(false)),
             ]),
@@ -4498,17 +4498,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         continue;
                       }
                       if (projectFolders !== null && item.marker === "active-placeholder") {
-                        if (
-                          hasProjectFolders ||
-                          unpinnedFolderLeads.length > 0 ||
-                          unfolderedActiveThreads.length > 0
-                        ) {
+                        if (hasProjectFolders || unfolderedActiveThreads.length > 0) {
                           items.push(
                             <li
                               key="projects-section-heading"
                               className={cn(
                                 "list-none px-2 pb-1 text-xs font-medium text-sidebar-muted-foreground",
-                                pinnedThreads.length > 0 ? "pt-2.5" : "pt-1.5",
+                                pinnedThreads.length + unpinnedFolderLeads.length > 0
+                                  ? "pt-2.5"
+                                  : "pt-1.5",
                               )}
                             >
                               {gt("Projects", { $context: "sidebar section" })}
@@ -4516,15 +4514,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           );
                         }
                         renderFolders(true);
-                        for (const lead of unpinnedFolderLeads) {
-                          const key = threadShellKey(lead);
-                          const section = snoozedThreadKeys.has(key)
-                            ? "snoozed"
-                            : settledThreadKeys.has(key)
-                              ? "settled"
-                              : "active";
-                          items.push(renderLeadAwareRow(lead, section, undefined, false));
-                        }
                         for (const thread of unfolderedActiveThreads) {
                           items.push(renderLeadAwareRow(thread, "active"));
                         }
@@ -4542,7 +4531,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               isDropTarget={dragTargetSection === "pinned"}
                             />,
                           );
-                          if (from === null && pinnedThreads.length > 0) {
+                          if (
+                            from === null &&
+                            (pinnedThreads.length > 0 || unpinnedFolderLeads.length > 0)
+                          ) {
                             items.push(
                               <li
                                 key="pinned-section-heading"
@@ -4554,6 +4546,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           }
                           break;
                         case "pinned-divider":
+                          for (const lead of unpinnedFolderLeads) {
+                            const key = threadShellKey(lead);
+                            const section = snoozedThreadKeys.has(key)
+                              ? "snoozed"
+                              : settledThreadKeys.has(key)
+                                ? "settled"
+                                : "active";
+                            items.push(renderLeadAwareRow(lead, section, undefined, false));
+                          }
                           items.push(
                             <SidebarDragBoundary
                               key="pinned-divider"

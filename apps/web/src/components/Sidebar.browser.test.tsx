@@ -1438,17 +1438,17 @@ it("loads only the opened lead family and omits nested workers from Working", as
       <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
     </SidebarProvider>,
   );
-  expect(mount).not.toHaveBeenCalled();
-  await expect.element(screen.getByText(worker.title, { exact: true })).not.toBeInTheDocument();
-  expect(screen.container.querySelector('[data-testid="sidebar-working-header"]')).toBeNull();
-  await screen.getByRole("button", { name: "Toggle project lead group" }).click();
-  await expect.element(screen.getByText(worker.title, { exact: true })).toBeInTheDocument();
+  // Visible PM mounts its family while collapsed so post-reconnect counts stay accurate; hidden PM does not.
   expect(mount).toHaveBeenCalledWith(expect.anything(), lead.environmentId, lead.id);
   expect(mount).not.toHaveBeenCalledWith(
     expect.anything(),
     hiddenLead.environmentId,
     hiddenLead.id,
   );
+  await expect.element(screen.getByText(worker.title, { exact: true })).not.toBeInTheDocument();
+  expect(screen.container.querySelector('[data-testid="sidebar-working-header"]')).toBeNull();
+  await screen.getByRole("button", { name: "Toggle project lead group" }).click();
+  await expect.element(screen.getByText(worker.title, { exact: true })).toBeVisible();
 });
 
 it.each([
@@ -2148,10 +2148,10 @@ describe("sidebar folder ordering", () => {
       const orderedNodes: Element[] = [
         screen.getByText("Pinned", { exact: true }).element(),
         screen.getByText(pinnedThread.title, { exact: true }).element(),
+        screen.getByText("Repo", { exact: true }).element(),
         projectsHeadings[0]!,
         folders[0]!,
         screen.getByText(generalThread.title, { exact: true }).element(),
-        screen.getByText("Repo", { exact: true }).element(),
         folders[1]!,
         screen.getByText(alphaThread.title, { exact: true }).element(),
         folders[2]!,
@@ -2166,11 +2166,10 @@ describe("sidebar folder ordering", () => {
         ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
       }
 
-      // Navigable thread order matches visual order: General -> unpinned lead -> Alpha.
+      // Navigable thread order matches visual order: Pinned -> General -> Alpha.
       await screen.getByText(alphaThread.title, { exact: true }).click({ modifiers: ["Shift"] });
       expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([
         scopedThreadKey(scopeThreadRef(generalThread.environmentId, generalThread.id)),
-        scopedThreadKey(scopeThreadRef(unpinnedLead.environmentId, unpinnedLead.id)),
         scopedThreadKey(scopeThreadRef(alphaThread.environmentId, alphaThread.id)),
       ]);
     },
@@ -2584,5 +2583,146 @@ describe("PM sidebar hub", () => {
     await userEvent.keyboard("{ArrowLeft}");
     expect(document.activeElement).toBe(leadRowEl);
     expect(document.activeElement?.getAttribute("data-sidebar-row")).not.toBe("shelf:settled");
+  });
+
+  it("displays an unpinned configured PM in Pinned before Projects without calling pin APIs", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const pmProject = { ...project("new-pm-repo"), title: "New PM Repo" };
+    const generalProject = { ...project("general-only"), title: "General" };
+    const unpinnedPm = {
+      ...threadShell(pmProject.id, 460),
+      title: "Router PM",
+      pinnedAt: null,
+    };
+    const generalThread = {
+      ...threadShell(generalProject.id, 461),
+      title: "Quick question",
+    };
+
+    const runCommand = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(useOrchestrationCommand).mockReturnValue(runCommand as never);
+    stack.defer(() => vi.mocked(useOrchestrationCommand).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([
+      { ...pmProject, leadThreadId: unpinnedPm.id },
+      generalProject,
+    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([unpinnedPm, generalThread]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const pinnedHeading = screen.getByText("Pinned", { exact: true }).element();
+    const pmTitle = screen.getByText("Router", { exact: true }).element();
+    const projectsHeading = screen.getByText("Projects", { exact: true }).element();
+    const generalLabel = screen.getByText("General", { exact: true }).element();
+
+    expect(pinnedHeading.compareDocumentPosition(pmTitle)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(pmTitle.compareDocumentPosition(projectsHeading)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(projectsHeading.compareDocumentPosition(generalLabel)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+
+  it("mounts a collapsed PM family so post-reconnect counts include idle workers and recent in-process subagents", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const nowIso = "2026-11-30T19:00:00.000Z";
+    vi.mocked(useNowMinute).mockReturnValue("2026-11-30T19:00");
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    using _timers = fakeTimers({ now: new Date(nowIso) });
+
+    const pmProject = { ...project("reconnect-pm"), title: "Reconnect Repo" };
+    const pm = { ...threadShell(pmProject.id, 470), title: "G3 PM" };
+    const idleWorkerLineage = {
+      rootThreadId: pm.id,
+      parentThreadId: pm.id,
+      relationshipToParent: "subagent" as const,
+    };
+    const idleWorkerBase = threadShell(pmProject.id, 471);
+    const idleSameHostWorker = {
+      ...idleWorkerBase,
+      title: "Idle same-host worker",
+      createdBy: "agent" as const,
+      lineage: idleWorkerLineage,
+      runtime: null,
+      updatedAt: "2026-11-30T18:30:00.000Z",
+      latestRun: {
+        runId: "run-471" as never,
+        status: "completed" as const,
+        requestedAt: "2026-11-30T18:25:00.000Z",
+        startedAt: "2026-11-30T18:25:00.000Z",
+        completedAt: "2026-11-30T18:30:00.000Z",
+        assistantMessageId: null,
+      },
+      source: {
+        ...idleWorkerBase.source,
+        lineage: idleWorkerLineage,
+        creationSource: "mcp" as const,
+      },
+    };
+    const recentInProcessBase = threadShell(pmProject.id, 472);
+    const recentInProcess = {
+      ...recentInProcessBase,
+      title: "Explore: recent in-process",
+      createdBy: "agent" as const,
+      lineage: idleWorkerLineage,
+      runtime: null,
+      updatedAt: "2026-11-30T18:58:00.000Z",
+      latestRun: {
+        runId: "run-472" as never,
+        status: "completed" as const,
+        requestedAt: "2026-11-30T18:57:00.000Z",
+        startedAt: "2026-11-30T18:57:00.000Z",
+        completedAt: "2026-11-30T18:58:00.000Z",
+        assistantMessageId: null,
+      },
+      source: {
+        ...recentInProcessBase.source,
+        lineage: idleWorkerLineage,
+        creationSource: "provider" as const,
+      },
+    };
+
+    const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
+    useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, false);
+
+    vi.mocked(useProjects).mockReturnValue([{ ...pmProject, leadThreadId: pm.id }]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([pm]);
+    using mount = vi.spyOn(threadFamilies, "mount").mockReturnValue(() => {});
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(mount).toHaveBeenCalledWith(expect.anything(), pm.environmentId, pm.id);
+
+    // Once the mounted family merges the omitted rows, the collapsed PM count updates without expanding.
+    vi.mocked(useQuietThreadShells).mockReturnValue([pm, idleSameHostWorker, recentInProcess]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
   });
 });

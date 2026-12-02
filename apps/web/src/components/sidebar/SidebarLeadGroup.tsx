@@ -91,9 +91,9 @@ export function SidebarLeadGroup(props: {
     subagentsExpanded,
     projectThreadsExpanded,
   } = display;
-  useProjectLeadFamilies(
-    expanded ? [{ environmentId: lead.environmentId, leadThreadId: lead.id }] : [],
-  );
+  // Mount each rendered PM's family once per shell generation (staleTimeMs: Infinity) so collapsed
+  // counts include idle same-host workers and recently finished subagents omitted from the shell.
+  useProjectLeadFamilies([{ environmentId: lead.environmentId, leadThreadId: lead.id }]);
 
   const countItems = [
     counts.working > 0
