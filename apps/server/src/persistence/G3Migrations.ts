@@ -2,13 +2,17 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import ProjectLeadThread from "./G3Migrations/001_ProjectLeadThread.ts";
+import AuthClientProvenance from "./G3Migrations/002_AuthClientProvenance.ts";
 
 type MigrationRow = { readonly id: number; readonly name: string };
 
 export const g3MigrationTable = "g3_sql_migrations";
 
 const projectLeadThread = [1, "ProjectLeadThread", ProjectLeadThread] as const;
-export const g3MigrationEntries = [projectLeadThread] as const;
+export const g3MigrationEntries = [
+  projectLeadThread,
+  [2, "AuthClientProvenance", AuthClientProvenance],
+] as const;
 
 // G3 builds before g3_sql_migrations recorded ProjectLeadThread as upstream 121. That receipt stays
 // until upstream takes the id, so a restored older G3 build never reruns its 121.
