@@ -674,7 +674,8 @@ function Toasts({ position }: { position: ToastPosition }) {
                 if (!dismissible && event.key === "Escape") event.preventBaseUIHandler();
               }}
               swipeDirection={dismissible ? swipeDirections : []}
-              toast={toast}
+              // Base UI counts other threads toward its limit and makes limited toasts inert.
+              toast={toast.limited && !dismissible ? { ...toast, limited: false } : toast}
             >
               <ThreadToastVisibleAutoDismiss
                 dismissAfterVisibleMs={toast.data?.dismissAfterVisibleMs}

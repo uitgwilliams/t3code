@@ -30,6 +30,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { testWithCleanComposerDrafts as it } from "../../test/cleanComposerDrafts";
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
+import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { environmentCatalog } from "~/connection/catalog";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -1396,7 +1397,7 @@ it("sends a preview annotation to the unlocked worker", async () => {
   );
 });
 
-it("keeps both reply references when a PM rejects one reply during another draft", async () => {
+it("keeps a rejected reply recoverable after three other workers need recovery", async () => {
   using scenario = makeProjectLeadScenario((command) => command.type === "message.dispatch", 2);
   await using _app = await renderWorker(scenario.worker.id);
   await expect.element(page.getByText(`Answer 1 for ${scenario.worker.id}.`)).toBeVisible();
@@ -1439,6 +1440,23 @@ it("keeps both reply references when a PM rejects one reply during another draft
   await expect
     .element(recovery.getByRole("button", { name: "Dismiss notification" }))
     .not.toBeInTheDocument();
+  await act(() => {
+    for (const id of ["worker-b", "worker-c", "worker-d"]) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "Failed to restore draft",
+          timeout: 0,
+          data: {
+            threadRef: scopeThreadRef(ENVIRONMENT_ID, ThreadId.make(id)),
+            dismissible: false,
+          },
+          actionProps: { children: "Retry" },
+        }),
+      );
+    }
+  });
+  await expect.element(retry).toBeEnabled();
   await act(() => useComposerDraftStore.getState().clearComposerContent(scenario.workerRef));
   await retry.click();
   expect(currentDraft()?.prompt).toContain("First reply");
