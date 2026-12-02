@@ -139,6 +139,7 @@ import * as McpSignIn from "./mcpApps/McpSignIn.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
+import { AnsweringClient } from "./orchestration-v2/UserInputProvenance.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
@@ -1471,6 +1472,7 @@ export const layerWsRpc = (
   Layer.effectContext(
     Effect.gen(function* () {
       const currentSessionId = currentSession.sessionId;
+      const authKind = SessionStore.clientSessionOrigin(currentSessionId);
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const intakeContext = yield* Effect.context<
@@ -2095,6 +2097,18 @@ export const layerWsRpc = (
                           managesProviders:
                             currentSession.scopes.includes(AuthProvidersManageScope),
                         },
+                      ).pipe(
+                        Effect.provideService(AnsweringClient, {
+                          sessionId: currentSessionId,
+                          sessionMethod: currentSession.method,
+                          authKind,
+                          agentOriginated:
+                            authKind === "ownerUi"
+                              ? false
+                              : authKind === "agentToken"
+                                ? true
+                                : null,
+                        }),
                       )
                   ).pipe(Effect.provide(intakeContext)),
                 )

@@ -43,6 +43,12 @@ import {
   resolveSessionCookieName,
 } from "./utils.ts";
 
+const CLIENT_SESSION_ORIGINS = ["ownerUi", "pairedDevice", "agentToken"] as const;
+type ClientSessionOrigin = (typeof CLIENT_SESSION_ORIGINS)[number];
+
+export const clientSessionOrigin = (sessionId: AuthSessionId): ClientSessionOrigin | "unknown" =>
+  CLIENT_SESSION_ORIGINS.find((origin) => sessionId.startsWith(`${origin}:`)) ?? "unknown";
+
 export interface IssuedSession {
   readonly sessionId: AuthSessionId;
   readonly token: string;
@@ -406,6 +412,7 @@ export class SessionStore extends Context.Service<
     readonly issue: (input?: {
       readonly ttl?: Duration.Duration;
       readonly subject?: string;
+      readonly origin?: ClientSessionOrigin;
       readonly method?: ServerAuthSessionMethod;
       readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly client?: AuthClientMetadata;
@@ -726,10 +733,12 @@ const make = Effect.gen(function* () {
   });
   const issue: SessionStore["Service"]["issue"] = Effect.fn("SessionStore.issue")(
     function* (input) {
+      const uuid = yield* random
+        .uuidV4()
+        .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ cause })));
+      // The signed ID carries issuance provenance through ticket exchange and renewal.
       const sessionId = AuthSessionId.make(
-        yield* random
-          .uuidV4()
-          .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ cause }))),
+        input?.origin === undefined ? uuid : `${input.origin}:${uuid}`,
       );
       const issuedAt = yield* DateTime.now;
       const expiresAt = DateTime.add(issuedAt, {

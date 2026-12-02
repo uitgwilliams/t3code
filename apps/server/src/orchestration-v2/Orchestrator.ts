@@ -186,6 +186,11 @@ import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
+  AnsweringClient,
+  UserInputBeforeAttachments,
+  validateUserInputAnswerSources,
+} from "./UserInputProvenance.ts";
+import {
   DispatchModeLimit,
   exceededDispatchModeLimit,
   narrowToCeiling,
@@ -12275,6 +12280,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.decision === "decline" || command.decision === "cancel"
           ? ("cancelled" as const)
           : ("completed" as const);
+      const answeredUserInput =
+        runtimeRequest.kind === "user_input" &&
+        answers !== undefined &&
+        resolvedNodeStatus === "completed";
+      const responder = answeredUserInput ? yield* AnsweringClient : undefined;
+      const submittedAnswers = (yield* UserInputBeforeAttachments) ?? answers;
+      const sources =
+        answeredUserInput &&
+        approvalTurnItem?.type === "user_input_request" &&
+        submittedAnswers !== undefined &&
+        command.answerSources !== undefined
+          ? validateUserInputAnswerSources(
+              approvalTurnItem.questions,
+              submittedAnswers,
+              command.answerSources,
+            )
+          : undefined;
+      const answerProvenance =
+        responder === undefined && sources === undefined
+          ? undefined
+          : {
+              ...(responder === undefined ? {} : { responder }),
+              ...(sources === undefined ? {} : { sources }),
+            };
       const replies: string[] = [];
       if (
         runtimeRequest.responseCapability.type === "message" &&
@@ -12362,6 +12391,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.decision === undefined ? {} : { decision: command.decision }),
         ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
         ...(answers === undefined ? {} : { answers }),
+        ...(answerProvenance === undefined ? {} : { answerProvenance }),
       };
       const emitEvent = emit(events, command);
       const requestNode = context.node;
@@ -12575,6 +12605,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.decision === undefined ? {} : { decision: command.decision }),
             ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
             ...(answers === undefined ? {} : { answers }),
+            ...(answerProvenance === undefined ? {} : { answerProvenance }),
           },
         } satisfies PendingOrchestrationEffectV2,
       ]);

@@ -1021,6 +1021,11 @@ export const make = Effect.gen(function* () {
         .issue({
           method: "browser-session-cookie",
           subject: grant.subject,
+          origin:
+            grant.method === "desktop-bootstrap" ||
+            grant.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT
+              ? "ownerUi"
+              : "pairedDevice",
           scopes: grant.scopes,
           ...(previousSession?.method === "browser-session-cookie"
             ? { replaceSessionId: previousSession.sessionId }
@@ -1176,6 +1181,11 @@ export const make = Effect.gen(function* () {
                 .issue({
                   method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
                   subject: grant.subject,
+                  ...(grant.method === "reusable-dev-token"
+                    ? {}
+                    : {
+                        origin: grant.method === "desktop-bootstrap" ? "ownerUi" : "pairedDevice",
+                      }),
                   scopes: grantedScopes,
                   ...(input?.proofKeyThumbprint
                     ? {
@@ -1383,6 +1393,7 @@ export const make = Effect.gen(function* () {
       .issue({
         subject: input?.subject ?? DEFAULT_SESSION_SUBJECT,
         method: "bearer-access-token",
+        origin: "agentToken",
         scopes: input?.scopes ?? AuthStandardClientScopes,
         client: {
           ...(input?.label ? { label: input.label } : {}),

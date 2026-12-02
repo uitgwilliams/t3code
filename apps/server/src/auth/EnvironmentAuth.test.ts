@@ -739,6 +739,45 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       ),
     );
 
+    it.effect("keeps UI, pairing, and CLI origins distinct through RPC authentication", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const desktop = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          "desktop-bootstrap-token",
+          undefined,
+          requestMetadata,
+        );
+        const pairing = yield* serverAuth.issuePairingCredential({ label: "T3 Code Desktop" });
+        const paired = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          pairing.credential,
+          undefined,
+          requestMetadata,
+        );
+        // CLI subjects are configurable and have no authority to identify an owner UI session.
+        const cli = yield* serverAuth.issueSession({ subject: "desktop-bootstrap" });
+        for (const [token, origin] of [
+          [desktop.access_token, "ownerUi"],
+          [paired.access_token, "pairedDevice"],
+          [cli.token, "agentToken"],
+        ] as const) {
+          const session = yield* serverAuth.authenticateHttpRequest(makeBearerRequest(token));
+          const ticket = yield* serverAuth.issueWebSocketTicket(session, { use: "rpc" });
+          const websocket = yield* serverAuth.authenticateWebSocketUpgrade(
+            {
+              url: `/ws?wsTicket=${encodeURIComponent(Redacted.value(ticket.ticket))}`,
+              cookies: {},
+              headers: { host: "localhost:13773" },
+            } as never,
+            "rpc",
+          );
+          expect(websocket.sessionId).toBe(session.sessionId);
+          expect(SessionStore.clientSessionOrigin(websocket.sessionId)).toBe(origin);
+        }
+      }).pipe(
+        Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
+      ),
+    );
+
     it.effect("rotates desktop bearer sessions without accumulating authorized clients", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

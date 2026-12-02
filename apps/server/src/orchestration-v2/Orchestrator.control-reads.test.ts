@@ -6,6 +6,7 @@ import {
   MessageId,
   EventId,
   NodeId,
+  OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
@@ -33,6 +34,7 @@ import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
@@ -52,6 +54,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import { AnsweringClient } from "./UserInputProvenance.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 declare module "node:sqlite" {
@@ -62,6 +65,7 @@ declare module "node:sqlite" {
 }
 
 const instanceId = ProviderInstanceId.make("codex");
+const decodeCommand = Schema.decodeUnknownSync(OrchestrationV2Command);
 const modelSelection = { instanceId, model: "gpt-5.1-codex" };
 const adapter = {
   instanceId,
@@ -770,8 +774,9 @@ it.effect(
           lastError: null,
         },
       });
-      for (const mode of ["live", "message"] as const) {
+      for (const mode of ["legacy", "live", "message"] as const) {
         const requestId = RuntimeRequestId.make(`request:${mode}`);
+        const commandId = CommandId.make(`respond:${mode}`);
         yield* projections.apply({
           id: EventId.make(`request:${mode}`),
           type: "runtime-request.updated",
@@ -785,7 +790,7 @@ it.effect(
             kind: "user_input",
             status: "pending",
             responseCapability:
-              mode === "live"
+              mode !== "message"
                 ? { type: "live", providerSessionId: sessionId }
                 : { type: "message" },
             createdAt: now,
@@ -830,7 +835,7 @@ it.effect(
             providerTurnId: null,
             nativeItemRef: null,
             parentItemId: null,
-            ordinal: mode === "live" ? 1 : 2,
+            ordinal: mode === "legacy" ? 1 : mode === "live" ? 2 : 3,
             status: "waiting",
             title: null,
             startedAt: now,
@@ -838,12 +843,23 @@ it.effect(
             updatedAt: now,
             type: "user_input_request",
             requestId,
-            questions: [],
+            questions:
+              mode === "live"
+                ? ["clicked", "typed", "mismatch", "invalid"].map((id) => ({
+                    id,
+                    header: "Color",
+                    question: "Which color?",
+                    options: [
+                      { label: "Blue", description: "Blue" },
+                      { label: "Red", description: "Red", value: "r" },
+                    ],
+                  }))
+                : [],
           },
         });
         const answers = { text: "Blue", list: ["Red"], codex: { answers: ["Green"] } };
         const normalizedAnswers = { ...answers, codex: ["Green"] };
-        if (mode === "live") {
+        if (mode === "legacy") {
           const pending = yield* projections.getRuntimeResponseContext(threadId, requestId);
           const sequence = yield* orchestrator.getThreadEventSequence(threadId);
           for (const [index, value] of [
@@ -872,38 +888,59 @@ it.effect(
             assert.deepEqual(yield* outbox.listByCommandId(commandId), []);
           }
         }
-        if (mode === "live") {
+        if (mode !== "message") {
           yield* orchestrator.dispatch({
             type: "thread.snooze",
-            commandId: CommandId.make("snooze-live-control"),
+            commandId: CommandId.make(`snooze-${mode}-control`),
             threadId,
             snoozedUntil: "2099-07-25T09:00:00.000Z",
           });
         }
-        yield* orchestrator.dispatch(
-          mode === "live"
+        const responder = {
+          authKind: "ownerUi",
+          sessionId: "owner-ui-session",
+          sessionMethod: "browser-session-cookie",
+          agentOriginated: false,
+        } as const;
+        const responseCommand = decodeCommand(
+          mode !== "message"
             ? {
                 type: "runtime-request.respond",
-                commandId: CommandId.make(`respond:${mode}`),
+                commandId,
                 threadId,
                 requestId,
-                answers,
+                ...(mode === "legacy"
+                  ? { answers }
+                  : {
+                      answers: { clicked: "Blue", typed: "Blue", mismatch: "Blue", invalid: "x" },
+                      answerSources: {
+                        clicked: { source: "option", optionIds: ["Blue"] },
+                        typed: { source: "freeText" },
+                        mismatch: { source: "option", optionIds: ["r"] },
+                        invalid: { source: "option", optionIds: ["x"] },
+                      },
+                      answerProvenance: { responder: { authKind: "agentToken" } },
+                    }),
               }
             : {
                 type: "thread.user-input.dismiss",
-                commandId: CommandId.make(`respond:${mode}`),
+                commandId,
                 threadId,
                 requestId,
               },
         );
+        assert.notProperty(responseCommand, "answerProvenance");
+        yield* orchestrator
+          .dispatch(responseCommand)
+          .pipe(Effect.provideService(AnsweringClient, mode === "live" ? responder : undefined));
         assert.equal(
           (yield* projections.getRuntimeRequest(threadId, requestId))?.status,
           "resolved",
         );
         const response = yield* projections.getRuntimeResponseContext(threadId, requestId);
-        assert.equal(response.node?.status, mode === "live" ? "completed" : "cancelled");
-        assert.equal(response.item?.status, mode === "live" ? "completed" : "cancelled");
-        if (mode === "live") {
+        assert.equal(response.node?.status, mode !== "message" ? "completed" : "cancelled");
+        assert.equal(response.item?.status, mode !== "message" ? "completed" : "cancelled");
+        if (mode === "legacy") {
           assert.isNull((yield* projections.getThread(threadId)).snoozedUntil);
           assert.isNull((yield* projections.getThread(threadId)).snoozedAt);
           assert.deepEqual(response.request?.answers, normalizedAnswers);
@@ -923,6 +960,41 @@ it.effect(
               },
             ],
           );
+        }
+        if (mode === "live") {
+          const sources = {
+            clicked: { source: "option", optionIds: ["Blue"] },
+            typed: { source: "freeText" },
+            mismatch: { source: "freeText" },
+            invalid: { source: "freeText" },
+          } as const;
+          assert.deepEqual(response.request?.answerProvenance, { responder, sources });
+          const rows = yield* sql`
+            SELECT
+              json_extract(outbox.payload_json, '$.answerProvenance.responder.authKind') AS authKind,
+              json_extract(outbox.payload_json, '$.answerProvenance.responder.sessionId') AS sessionId,
+              json_extract(outbox.payload_json, '$.answerProvenance.sources.clicked.source') AS clicked,
+              json_extract(outbox.payload_json, '$.answerProvenance.sources.clicked.optionIds[0]') AS optionId,
+              json_extract(outbox.payload_json, '$.answerProvenance.sources.typed.source') AS typed,
+              json_extract(outbox.payload_json, '$.answerProvenance.sources.mismatch.source') AS mismatch,
+              json_extract(outbox.payload_json, '$.answerProvenance.sources.invalid.source') AS invalid
+            FROM orchestration_v2_effect_outbox AS outbox
+            JOIN orchestration_command_receipts AS receipt USING (command_id)
+            WHERE command_id = ${commandId}
+              AND receipt.status = 'accepted'
+              AND outbox.effect_type = 'runtime-request.respond'
+          `;
+          assert.deepEqual(rows, [
+            {
+              authKind: responder.authKind,
+              sessionId: responder.sessionId,
+              clicked: "option",
+              optionId: "Blue",
+              typed: "freeText",
+              mismatch: "freeText",
+              invalid: "freeText",
+            },
+          ]);
         }
       }
       yield* orchestrator.dispatch({
