@@ -1,6 +1,6 @@
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
-import { ProjectId, RunId, ThreadId, type ThreadPullRequestLink } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   directMessageForSubmission,
@@ -10,14 +10,16 @@ import {
 } from "../../projectLeadStore";
 import { makeThreadFixture } from "../../test-fixtures";
 import {
+  LEAD_MEMBER_PREVIEW_COUNT,
   compareLeadMembers,
+  countLeadMemberStates,
   displayWorkerTitle,
-  leadMemberBlocker,
   leadMemberKind,
-  leadMemberOutcome,
   leadWorkersWithOwnSection,
+  planSidebarLeadGroups,
+  projectLeadThreadKey,
   resolveProjectLead,
-  splitLeadMembers,
+  visibleLeadMembers,
 } from "./projectLead.logic";
 
 const now = "2026-11-30T18:00:00.000Z";
@@ -38,8 +40,6 @@ const completed = {
     assistantMessageId: null,
   },
 };
-const pullRequest = (state: "open" | "merged") =>
-  ({ snapshot: { state } }) as ThreadPullRequestLink;
 
 describe("project lead groups", () => {
   it("resolves only a live lead in its project and environment", () => {
@@ -94,29 +94,233 @@ describe("project lead groups", () => {
     ).toBeNull();
     const settled = { ...worker, settledOverride: "settled" as const, settledAt: now };
     expect(leadMemberKind(lead, settled, now)).toBe("worker");
-    expect(splitLeadMembers([unmanaged, settled])).toEqual({
-      active: [unmanaged],
-      done: [settled],
+  });
+
+  it("counts working, waiting, and done states across members", () => {
+    const working = {
+      ...worker,
+      id: ThreadId.make("m-working"),
+      runtime: {
+        status: "running" as const,
+        activeRunId: null,
+        providerInstanceId: unmanaged.modelSelection.instanceId,
+        providerName: "Claude",
+        lastError: null,
+        updatedAt: now,
+      },
+    };
+    const preparing = {
+      ...worker,
+      id: ThreadId.make("m-preparing"),
+      runtime: { ...working.runtime, status: "preparing" as const },
+    };
+    const waitingInput = {
+      ...worker,
+      id: ThreadId.make("m-input"),
+      hasPendingUserInput: true,
+    };
+    const waitingIdle = {
+      ...worker,
+      id: ThreadId.make("m-idle"),
+      runtime: { ...working.runtime, status: "idle" as const },
+    };
+    const settled = {
+      ...worker,
+      id: ThreadId.make("m-settled"),
+      settledOverride: "settled" as const,
+      settledAt: now,
+    };
+    expect(
+      countLeadMemberStates([working, preparing, waitingInput, waitingIdle, settled, completed]),
+    ).toEqual({
+      working: 2,
+      waiting: 2,
+      done: 2,
     });
   });
 
-  it("derives done outcomes and blockers from existing thread state", () => {
-    expect(leadMemberOutcome({ ...completed, pullRequests: [pullRequest("merged")] })).toBe(
-      "merged",
-    );
+  it("sorts working before waiting before active before settled, then latest first", () => {
+    const working = {
+      ...worker,
+      id: ThreadId.make("sort-working"),
+      updatedAt: "2026-11-30T10:00:00.000Z",
+      runtime: {
+        status: "running" as const,
+        activeRunId: null,
+        providerInstanceId: unmanaged.modelSelection.instanceId,
+        providerName: "Claude",
+        lastError: null,
+        updatedAt: "2026-11-30T10:00:00.000Z",
+      },
+    };
+    const waiting = {
+      ...unmanaged,
+      id: ThreadId.make("sort-waiting"),
+      hasPendingUserInput: true,
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    };
+    const readyNewer = {
+      ...completed,
+      id: ThreadId.make("sort-ready-new"),
+      updatedAt: "2026-11-30T20:00:00.000Z",
+    };
+    const readyOlder = {
+      ...completed,
+      id: ThreadId.make("sort-ready-old"),
+      updatedAt: "2026-11-30T18:00:00.000Z",
+    };
+    const settled = {
+      ...completed,
+      id: ThreadId.make("sort-settled"),
+      settledOverride: "settled" as const,
+      settledAt: "2026-11-30T21:00:00.000Z",
+    };
     expect(
-      leadMemberOutcome({ ...completed, latestRun: { ...completed.latestRun, status: "failed" } }),
-    ).toBe("failed");
-    expect(leadMemberOutcome({ ...worker, latestRun: completed.latestRun })).toBe("reported");
-    expect(leadMemberBlocker({ ...completed, hasPendingApprovals: true }, false)).toBe("question");
-    expect(leadMemberBlocker({ ...completed, pullRequests: [pullRequest("open")] }, false)).toBe(
-      "pull-request",
+      [readyOlder, settled, waiting, readyNewer, working]
+        .toSorted(compareLeadMembers)
+        .map((thread) => thread.id),
+    ).toEqual([working.id, waiting.id, readyNewer.id, readyOlder.id, settled.id]);
+  });
+
+  it("retains the active thread when collapsed or capped and reveals hidden members on showAll", () => {
+    const members = Array.from({ length: LEAD_MEMBER_PREVIEW_COUNT + 2 }, (_, index) =>
+      makeThreadFixture({
+        id: ThreadId.make(`member-${index}`),
+        updatedAt: `2026-11-30T1${9 - index}:00:00.000Z`,
+      }),
     );
-    expect(leadMemberBlocker(completed, true)).toBe("schedule");
-    expect(leadMemberBlocker(completed, false)).toBeNull();
-    expect(leadMemberBlocker({ ...completed, settledOverride: "settled" }, true)).toBeNull();
-    const question = { ...unmanaged, hasPendingUserInput: true };
-    expect(compareLeadMembers(question, completed)).toBeLessThan(0);
+    const tailKey = projectLeadThreadKey(members[LEAD_MEMBER_PREVIEW_COUNT + 1]!);
+
+    const collapsed = visibleLeadMembers({ members, workers: members }, tailKey, false, false);
+    expect(collapsed.visibleMembers.map((thread) => thread.id)).toEqual([
+      members[LEAD_MEMBER_PREVIEW_COUNT + 1]!.id,
+    ]);
+    expect(collapsed.hiddenCount).toBe(0);
+    expect(collapsed.canShowLess).toBe(false);
+
+    const expanded = visibleLeadMembers({ members, workers: members }, tailKey, true, false);
+    expect(expanded.visibleMembers).toHaveLength(LEAD_MEMBER_PREVIEW_COUNT + 1);
+    expect(expanded.visibleMembers.at(-1)?.id).toBe(members[LEAD_MEMBER_PREVIEW_COUNT + 1]!.id);
+    expect(expanded.hiddenCount).toBe(1);
+    expect(expanded.canShowLess).toBe(false);
+
+    const expandedAll = visibleLeadMembers({ members, workers: members }, tailKey, true, true);
+    expect(expandedAll.visibleMembers).toHaveLength(members.length);
+    expect(expandedAll.hiddenCount).toBe(0);
+    expect(expandedAll.canShowLess).toBe(true);
+  });
+
+  it("counts only workers, not unmanaged project threads", () => {
+    const runtime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: unmanaged.modelSelection.instanceId,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: now,
+    };
+    const runningUnmanaged = { ...unmanaged, id: ThreadId.make("running-unmanaged"), runtime };
+    const runningWorker = { ...worker, id: ThreadId.make("running-worker"), runtime };
+    const project = {
+      id: lead.projectId,
+      environmentId: lead.environmentId,
+      title: "t3code",
+      workspaceRoot: "/tmp/t3code",
+      defaultModelSelection: lead.modelSelection,
+      scripts: [],
+      createdAt: now,
+      updatedAt: now,
+      leadThreadId: lead.id,
+    };
+    const plan = (threads: readonly (typeof lead)[]) =>
+      planSidebarLeadGroups({
+        configuredProjects: [project],
+        threads: [lead, ...threads],
+        renderedThreads: [lead],
+        now,
+        folderMode: true,
+      }).byLead.get(projectLeadThreadKey(lead))!;
+    const unmanagedOnly = plan([runningUnmanaged]);
+    expect(unmanagedOnly.members.map((thread) => thread.id)).toEqual([runningUnmanaged.id]);
+    expect(visibleLeadMembers(unmanagedOnly, null, false, false).counts).toEqual({
+      working: 0,
+      waiting: 0,
+      done: 0,
+    });
+    const mixed = plan([runningUnmanaged, runningWorker]);
+    expect(mixed.members).toHaveLength(2);
+    expect(visibleLeadMembers(mixed, null, true, false).counts.working).toBe(1);
+  });
+
+  it("does not sort members of a collapsed group", () => {
+    const members = Array.from({ length: 3 }, (_, index) =>
+      makeThreadFixture({ id: ThreadId.make(`collapsed-${index}`) }),
+    );
+    const toSorted = vi.spyOn(members, "toSorted");
+    const collapsed = visibleLeadMembers(
+      { members, workers: members },
+      projectLeadThreadKey(members[2]!),
+      false,
+      false,
+    );
+    expect(toSorted).not.toHaveBeenCalled();
+    expect(collapsed.visibleMembers).toEqual([members[2]]);
+  });
+
+  it("plans PM groups with all non-pinned non-snoozed project threads and reports missing leads", () => {
+    const project = {
+      id: lead.projectId,
+      environmentId: lead.environmentId,
+      title: "t3code",
+      workspaceRoot: "/tmp/t3code",
+      defaultModelSelection: lead.modelSelection,
+      scripts: [],
+      createdAt: now,
+      updatedAt: now,
+      leadThreadId: lead.id,
+    };
+    const pinnedWorker = { ...worker, id: ThreadId.make("pinned-worker"), pinnedAt: now };
+    const snoozedWorker = {
+      ...worker,
+      id: ThreadId.make("snoozed-worker"),
+      snoozedAt: now,
+      snoozedUntil: "2026-12-01T18:00:00.000Z",
+    };
+    const settledWorker = {
+      ...worker,
+      id: ThreadId.make("settled-worker"),
+      settledOverride: "settled" as const,
+      settledAt: now,
+    };
+    const planned = planSidebarLeadGroups({
+      configuredProjects: [project],
+      threads: [lead, worker, unmanaged, pinnedWorker, snoozedWorker, settledWorker],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    });
+    const group = planned.byLead.get(projectLeadThreadKey(lead));
+    expect(group?.members.map((thread) => thread.id)).toEqual([
+      worker.id,
+      unmanaged.id,
+      settledWorker.id,
+    ]);
+    expect(planned.memberKeys).toEqual(
+      new Set([
+        projectLeadThreadKey(worker),
+        projectLeadThreadKey(unmanaged),
+        projectLeadThreadKey(settledWorker),
+      ]),
+    );
+    const stale = planSidebarLeadGroups({
+      configuredProjects: [project],
+      threads: [unmanaged],
+      renderedThreads: [unmanaged],
+      now,
+      folderMode: false,
+    });
+    expect(stale.staleProjects.has(`${project.environmentId}:${project.id}`)).toBe(true);
+    expect(stale.warnings.has(projectLeadThreadKey(unmanaged))).toBe(true);
   });
 });
 

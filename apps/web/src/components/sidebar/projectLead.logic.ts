@@ -1,11 +1,10 @@
 import {
-  threadRuntimeIsActive,
   type EnvironmentProject,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
-import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { isListedThreadLineage } from "@t3tools/contracts";
+import { resolveSidebarThreadStatus } from "../Sidebar.logic";
 
 export type LeadThread = EnvironmentThreadShell;
 
@@ -80,77 +79,97 @@ export function leadWorkersWithOwnSection(
   return ownSection;
 }
 
-export function leadMemberNeedsInput(thread: LeadThread): boolean {
+export const LEAD_MEMBER_PREVIEW_COUNT = 6;
+
+export function countLeadMemberStates(members: readonly LeadThread[]): {
+  readonly working: number;
+  readonly waiting: number;
+  readonly done: number;
+} {
+  let working = 0;
+  let waiting = 0;
+  let done = 0;
+  for (const thread of members) {
+    if (thread.settledOverride === "settled") {
+      done += 1;
+      continue;
+    }
+    switch (resolveSidebarThreadStatus(thread)) {
+      case "preparing":
+      case "working":
+        working += 1;
+        break;
+      case "waiting":
+      case "approval":
+      case "input":
+      case "request":
+        waiting += 1;
+        break;
+      case "ready":
+        done += 1;
+        break;
+    }
+  }
+  return { working, waiting, done };
+}
+
+function leadMemberSortRank(thread: LeadThread): number {
+  if (thread.settledOverride === "settled") return 3;
+  switch (resolveSidebarThreadStatus(thread)) {
+    case "preparing":
+    case "working":
+      return 0;
+    case "waiting":
+    case "approval":
+    case "input":
+    case "request":
+      return 1;
+    default:
+      return 2;
+  }
+}
+
+function leadMemberSortTimestamp(thread: LeadThread): string {
+  return thread.settledOverride === "settled"
+    ? (thread.settledAt ?? thread.updatedAt)
+    : thread.updatedAt;
+}
+
+export function compareLeadMembers(a: LeadThread, b: LeadThread): number {
   return (
-    thread.hasPendingApprovals ||
-    thread.hasPendingUserInput ||
-    thread.pendingSubagentRequest != null
+    leadMemberSortRank(a) - leadMemberSortRank(b) ||
+    leadMemberSortTimestamp(b).localeCompare(leadMemberSortTimestamp(a))
   );
 }
 
-export function leadMemberBlocker(thread: LeadThread, hasSchedule: boolean) {
-  if (
-    thread.settledOverride === "settled" ||
-    thread.latestRun?.status !== "completed" ||
-    threadRuntimeIsActive(thread.runtime) ||
-    isThreadWorking(thread)
-  )
-    return null;
-  if (leadMemberNeedsInput(thread)) return "question";
-  if (thread.pullRequests.some((link) => link.snapshot?.state === "open")) return "pull-request";
-  return hasSchedule ? "schedule" : null;
-}
-
-export function leadMemberOutcome(thread: LeadThread) {
-  if (thread.pullRequests.some((link) => link.snapshot?.state === "merged")) return "merged";
-  const status: string | undefined = thread.latestRun?.status;
-  if (status === "failed" || status === "errored" || status === "interrupted") return "failed";
-  if (
-    thread.pullRequests.some(
-      (link) =>
-        link.snapshot?.reviewDecision === "approved" ||
-        link.snapshot?.reviewDecision === "changes-requested",
-    )
-  )
-    return "reviewed";
-  return "reported";
-}
-
-export function compareLeadMembers(a: LeadThread, b: LeadThread) {
-  const rank = (thread: LeadThread) =>
-    leadMemberNeedsInput(thread) ? 0 : isThreadWorking(thread) ? 1 : 2;
-  return rank(a) - rank(b) || b.updatedAt.localeCompare(a.updatedAt);
-}
-
-export function splitLeadMembers(threads: readonly LeadThread[]) {
-  return {
-    active: threads.filter((thread) => thread.settledOverride !== "settled"),
-    done: threads
-      .filter((thread) => thread.settledOverride === "settled")
-      .toSorted((a, b) => (b.settledAt ?? b.updatedAt).localeCompare(a.settledAt ?? a.updatedAt)),
-  };
-}
-
-export const LEAD_DONE_PAGE_SIZE = 20;
-
 export function visibleLeadMembers(
-  members: readonly LeadThread[],
+  group: { readonly members: readonly LeadThread[]; readonly workers: readonly LeadThread[] },
   currentThreadKey: string | null,
   expanded: boolean,
-  doneExpanded: boolean,
-  doneLimit: number,
+  showAll: boolean,
+  previewCount = LEAD_MEMBER_PREVIEW_COUNT,
 ) {
-  const { active, done } = splitLeadMembers(members);
-  const current = (thread: LeadThread) => projectLeadThreadKey(thread) === currentThreadKey;
+  const retained = (thread: LeadThread) => projectLeadThreadKey(thread) === currentThreadKey;
+  const counts = countLeadMemberStates(group.workers);
+  if (!expanded) {
+    return {
+      counts,
+      visibleMembers: group.members.filter(retained),
+      hiddenCount: 0,
+      canShowLess: false,
+    };
+  }
+  const sorted = group.members.toSorted(compareLeadMembers);
+  const tail = sorted.slice(previewCount);
+  const hidden = tail.filter((thread) => !retained(thread));
+  const listsAll = showAll || hidden.length === 0;
   return {
-    active,
-    done,
-    visibleActive: active
-      .filter((thread) => expanded || current(thread))
-      .toSorted(compareLeadMembers),
-    visibleDone: done.filter(
-      (thread, index) => (expanded && doneExpanded && index < doneLimit) || current(thread),
-    ),
+    counts,
+    visibleMembers: listsAll
+      ? sorted
+      : [...sorted.slice(0, previewCount), ...tail.filter(retained)],
+    hiddenCount: listsAll ? 0 : hidden.length,
+    canShowLess: showAll && hidden.length > 0,
   };
 }
 
@@ -167,24 +186,28 @@ export function planSidebarLeadGroups(input: {
   configuredProjects: readonly EnvironmentProject[];
   threads: readonly LeadThread[];
   renderedThreads: readonly LeadThread[];
-  activeThreads: readonly LeadThread[];
-  workingThreads: readonly LeadThread[];
   now: string;
   folderMode: boolean;
 }) {
-  const byLead = new Map<string, { lead: LeadThread; members: LeadThread[] }>();
+  const byLead = new Map<
+    string,
+    { lead: LeadThread; members: LeadThread[]; workers: LeadThread[] }
+  >();
   const memberKeys = new Set<string>();
   const staleProjects = new Set<string>();
   const warnings = new Set<string>();
-  const unmanagedKeys = new Set<string>();
-  if (input.configuredProjects.length === 0)
-    return { byLead, memberKeys, staleProjects, warnings, unmanagedKeys };
+  if (input.configuredProjects.length === 0) {
+    return { byLead, memberKeys, staleProjects, warnings };
+  }
   const renderedKeys = new Set(input.renderedThreads.map(projectLeadThreadKey));
   const threadsByKey = new Map(
     input.threads.map((thread) => [projectLeadThreadKey(thread), thread]),
   );
   const leadKeys = new Set<string>();
-  const groupsByProject = new Map<string, { lead: LeadThread; members: LeadThread[] }>();
+  const groupsByProject = new Map<
+    string,
+    { lead: LeadThread; members: LeadThread[]; workers: LeadThread[] }
+  >();
   for (const project of input.configuredProjects) {
     const projectKey = `${project.environmentId}:${project.id}`;
     const key = `${project.environmentId}:${project.leadThreadId}`;
@@ -196,15 +219,12 @@ export function planSidebarLeadGroups(input: {
     }
     leadKeys.add(key);
     if (renderedKeys.has(key)) {
-      const group = { lead, members: [] };
+      const group = { lead, members: [], workers: [] };
       byLead.set(key, group);
       groupsByProject.set(projectKey, group);
     }
   }
   if (byLead.size > 0) {
-    const inbox = new Set(
-      [...input.activeThreads, ...input.workingThreads].map(projectLeadThreadKey),
-    );
     for (const thread of input.threads) {
       const key = projectLeadThreadKey(thread);
       if (leadKeys.has(key)) continue;
@@ -215,17 +235,10 @@ export function planSidebarLeadGroups(input: {
           : projectGroup;
       if (!group) continue;
       const kind = leadMemberKind(group.lead, thread, input.now);
-      if (kind === "unmanaged" && input.folderMode) {
-        unmanagedKeys.add(key);
-        continue;
-      }
-      if (
-        kind === "worker" ||
-        (kind === "unmanaged" && (thread.settledOverride === "settled" || inbox.has(key)))
-      ) {
-        group.members.push(thread);
-        memberKeys.add(key);
-      }
+      if (kind === null) continue;
+      group.members.push(thread);
+      memberKeys.add(key);
+      if (kind === "worker") group.workers.push(thread);
     }
   }
   if (!input.folderMode) {
@@ -236,5 +249,5 @@ export function planSidebarLeadGroups(input: {
       }
     }
   }
-  return { byLead, memberKeys, staleProjects, warnings, unmanagedKeys };
+  return { byLead, memberKeys, staleProjects, warnings };
 }

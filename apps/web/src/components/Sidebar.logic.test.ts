@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import {
+  resolveLeaderlessFolderNewThreadTarget,
   ADD_PROJECT_SCOPE_ITEM_VALUE,
   filterSidebarProjectScopeItems,
   filterSidebarV2VisibleThreads,
@@ -49,6 +50,7 @@ import {
   sortPinnedThreadsByOrderKey,
 } from "@t3tools/client-runtime/state/thread-sort";
 import { resolveProjectExpanded } from "../uiStateStore";
+import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 
@@ -66,6 +68,58 @@ import {
 } from "./sidebar/routeReveal";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");
+
+describe("resolveLeaderlessFolderNewThreadTarget", () => {
+  it("never targets the PM's project in a folder grouped across hosts", () => {
+    const pmHostId = EnvironmentId.make("environment-pm-host");
+    const otherHostId = EnvironmentId.make("environment-other-host");
+    const repositoryIdentity = {
+      canonicalKey: "github.com/example/shared",
+      locator: {
+        source: "git-remote" as const,
+        remoteName: "origin",
+        remoteUrl: "https://github.com/example/shared.git",
+      },
+    };
+    const project = (environmentId: EnvironmentId, id: string) => ({
+      id: ProjectId.make(id),
+      environmentId,
+      title: "shared",
+      workspaceRoot: `/repo/${id}`,
+      repositoryIdentity,
+      defaultModelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      scripts: [],
+    });
+    const led = project(pmHostId, "led");
+    const leaderless = project(otherHostId, "leaderless");
+    const [group] = buildSidebarProjectSnapshots({
+      projects: [led, leaderless],
+      settings: {
+        sidebarProjectGroupingMode: "repository",
+        sidebarProjectGroupingOverrides: {},
+      },
+      primaryEnvironmentId: pmHostId,
+      resolveEnvironmentLabel: (id) => id,
+    });
+    expect(group?.memberProjects).toHaveLength(2);
+    const target = resolveLeaderlessFolderNewThreadTarget({
+      group: group!,
+      ledProjectKeys: new Set([`${pmHostId}:${led.id}`]),
+      preferredProjectRef: { environmentId: pmHostId, projectId: led.id },
+    });
+    expect(target?.environmentId).toBe(otherHostId);
+    expect(target?.id).toBe(leaderless.id);
+
+    const allLed = resolveLeaderlessFolderNewThreadTarget({
+      group: group!,
+      ledProjectKeys: new Set([`${pmHostId}:${led.id}`, `${otherHostId}:${leaderless.id}`]),
+      preferredProjectRef: null,
+    });
+    expect(allLed).toBeNull();
+  });
+});
 
 describe("deleteSelectedThreadEntries", () => {
   const entries = [{ threadKey: "one" }, { threadKey: "two" }, { threadKey: "three" }] as const;
