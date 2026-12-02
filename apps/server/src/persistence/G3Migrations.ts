@@ -3,30 +3,31 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import ProjectLeadThread from "./G3Migrations/001_ProjectLeadThread.ts";
 
+type MigrationRow = { readonly id: number; readonly name: string };
+
 export const g3MigrationTable = "g3_sql_migrations";
 
 const projectLeadThread = [1, "ProjectLeadThread", ProjectLeadThread] as const;
 export const g3MigrationEntries = [projectLeadThread] as const;
 
-const legacyProjectLeadId = 121;
+// G3 builds before g3_sql_migrations recorded ProjectLeadThread as upstream 121. That receipt stays
+// until upstream takes the id, so a restored older G3 build never reruns its 121.
+export const legacyG3MigrationId = 121;
 
-export function isLegacyG3Migration({ id, name }: { readonly id: number; readonly name: string }) {
-  return id === legacyProjectLeadId && name === projectLeadThread[1];
+export function isLegacyG3Migration({ id, name }: MigrationRow) {
+  return id === legacyG3MigrationId && name === projectLeadThread[1];
 }
 
-export const reconcileLegacyG3Migration = Effect.fn("reconcileLegacyG3Migration")(function* () {
+export const legacyG3MigrationUnmirrored = (
+  upstream: ReadonlyArray<MigrationRow>,
+  g3: ReadonlyArray<MigrationRow>,
+) => upstream.some(isLegacyG3Migration) && !g3.some(({ id }) => id === projectLeadThread[0]);
+
+export const mirrorLegacyG3Migration = Effect.fn("mirrorLegacyG3Migration")(function* () {
   const sql = yield* SqlClient.SqlClient;
   const [id, name] = projectLeadThread;
-
-  return yield* sql.withTransaction(
+  yield* sql.withTransaction(
     Effect.gen(function* () {
-      const [legacy] = yield* sql<{ readonly created_at: string }>`
-        DELETE FROM effect_sql_migrations
-        WHERE migration_id = ${legacyProjectLeadId} AND name = ${name}
-        RETURNING created_at
-      `;
-      if (!legacy) return false;
-
       yield* sql`
         CREATE TABLE IF NOT EXISTS ${sql(g3MigrationTable)} (
           migration_id INTEGER PRIMARY KEY NOT NULL,
@@ -35,10 +36,19 @@ export const reconcileLegacyG3Migration = Effect.fn("reconcileLegacyG3Migration"
         )
       `;
       yield* sql`
-        INSERT INTO ${sql(g3MigrationTable)} (migration_id, created_at, name)
-        VALUES (${id}, ${legacy.created_at}, ${name})
+        INSERT OR IGNORE INTO ${sql(g3MigrationTable)} (migration_id, created_at, name)
+        SELECT ${id}, created_at, name FROM effect_sql_migrations
+        WHERE migration_id = ${legacyG3MigrationId} AND name = ${name}
       `;
-      return true;
     }),
   );
+});
+
+/** Run only in the transaction that records the upstream migration taking id 121. */
+export const retireLegacyG3Migration = Effect.fn("retireLegacyG3Migration")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    DELETE FROM effect_sql_migrations
+    WHERE migration_id = ${legacyG3MigrationId} AND name = ${projectLeadThread[1]}
+  `;
 });

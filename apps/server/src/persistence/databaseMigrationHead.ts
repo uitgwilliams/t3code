@@ -7,8 +7,8 @@ import { migrationManifest } from "./Migrations.ts";
 
 export const BUILD_MIGRATION_HEAD = Math.max(...migrationManifest.map(([id]) => id));
 
-/** Read-only upstream history, accounting for startup's move of the legacy G3 record. A missing
- * or new database records none. An unreadable database returns null. */
+/** Read-only upstream history without the legacy G3 receipt, which only holds id 121 for older G3
+ * builds. A missing or new database records none. An unreadable database returns null. */
 export function recordedMigrations(
   databasePath: string,
 ): ReadonlyArray<{ readonly id: number; readonly name: string }> | null {

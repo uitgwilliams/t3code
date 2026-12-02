@@ -31,9 +31,14 @@ restarts never depend on npm cache eviction or a moving tag.
 
 Register fork-only schema changes in [G3Migrations](../../apps/server/src/persistence/G3Migrations.ts).
 Its SQLite ledger runs after the upstream sequence and has its own increasing IDs. The launcher
-uses the upstream sequence for compatibility checks, and preflight accounts for startup moving the
-legacy G3 `121_ProjectLeadThread` receipt. Restoring a build that still expects that receipt in the
-upstream ledger requires its pre-update database snapshot.
+uses the upstream sequence for compatibility checks.
+
+G3 builds before that ledger recorded `ProjectLeadThread` as upstream `121`. Startup copies that
+receipt into the G3 ledger but leaves it in the upstream ledger (preflight ignores it), so desktop
+recovery can reinstall an older G3 build without it rerunning `121`. Once G3 rebases onto
+upstream's own `121`, startup deletes the receipt in the transaction that applies upstream `121`;
+the upstream head never drops, so restoring any older build runs nothing. Databases created with
+the G3 ledger never get that receipt and stay compatible with upstream builds.
 
 ## Client acknowledgement
 
