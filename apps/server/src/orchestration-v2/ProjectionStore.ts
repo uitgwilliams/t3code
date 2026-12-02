@@ -573,7 +573,8 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadAttachmentIds: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
-  readonly getReferencedAttachmentIds: (
+  /** Closes unreferenced attachments to new sends before the filesystem cleanup runs. */
+  readonly claimUnreferencedAttachmentIds: (
     threadId: ThreadId,
     attachmentIds: ReadonlyArray<string>,
     options?: { readonly includeLocalNonMessageReferences: boolean },
@@ -7237,11 +7238,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
     );
 
-    const getReferencedAttachmentIds: ProjectionStoreV2Shape["getReferencedAttachmentIds"] =
-      Effect.fn("ProjectionStore.getReferencedAttachmentIds")(
-        function* (threadId, attachmentIds, options) {
-          if (attachmentIds.length === 0) return [];
-          const matches = yield* sql<{ id: string }>`
+    const getReferencedAttachmentIds = Effect.fn("ProjectionStore.getReferencedAttachmentIds")(
+      function* (
+        threadId: ThreadId,
+        attachmentIds: ReadonlyArray<string>,
+        includeLocalNonMessageReferences: boolean,
+      ) {
+        const matches = yield* sql<{ id: string }>`
             WITH RECURSIVE matches AS MATERIALIZED (
               SELECT ref.attachment_id, thread.thread_id, thread.deleted_at,
                 COALESCE(run.ordinal, -1) AS ordinal
@@ -7266,21 +7269,41 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             LEFT JOIN fork_limits ON fork_limits.source_thread_id = matches.thread_id
             WHERE matches.deleted_at IS NULL OR matches.ordinal <= fork_limits.through
           `;
-          const referenced = matches.map((row) => row.id);
-          if (
-            !options?.includeLocalNonMessageReferences ||
-            referenced.length === attachmentIds.length
-          ) {
-            return referenced;
+        const referenced = matches.map((row) => row.id);
+        if (!includeLocalNonMessageReferences || referenced.length === attachmentIds.length) {
+          return referenced;
+        }
+        const [other, pending] = yield* Effect.all([
+          nonMessageRunAttachmentIds(threadId, -1, Number.MAX_SAFE_INTEGER),
+          pendingGuestAttachmentIds(threadId),
+        ]);
+        const liveReferences = new Set([...referenced, ...other, ...pending]);
+        return attachmentIds.filter((id) => liveReferences.has(id));
+      },
+    );
+
+    const claimUnreferencedAttachmentIds: ProjectionStoreV2Shape["claimUnreferencedAttachmentIds"] =
+      Effect.fn("ProjectionStore.claimUnreferencedAttachmentIds")(
+        function* (threadId, attachmentIds, options) {
+          if (attachmentIds.length === 0) return [];
+          const referenced = new Set(
+            yield* getReferencedAttachmentIds(
+              threadId,
+              attachmentIds,
+              options?.includeLocalNonMessageReferences === true,
+            ),
+          );
+          const claimed = attachmentIds.filter((id) => !referenced.has(id));
+          if (claimed.length > 0) {
+            yield* sql`
+              INSERT OR IGNORE INTO orchestration_v2_attachment_cleanup_claims (attachment_id)
+              SELECT value FROM json_each(${encodeIdList(claimed)})
+            `;
           }
-          const [other, pending] = yield* Effect.all([
-            nonMessageRunAttachmentIds(threadId, -1, Number.MAX_SAFE_INTEGER),
-            pendingGuestAttachmentIds(threadId),
-          ]);
-          const liveReferences = new Set([...referenced, ...other, ...pending]);
-          return attachmentIds.filter((id) => liveReferences.has(id));
+          return claimed;
         },
-        (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+        (effect, threadId) =>
+          sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
       );
 
     const getMessagesById = Effect.fn("ProjectionStore.getMessagesById")(
@@ -10469,7 +10492,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       searchThread: readOnReader(searchThread),
       searchThreadStream,
       getThreadAttachmentIds: readOnReader(getThreadAttachmentIds),
-      getReferencedAttachmentIds: readOnReader(getReferencedAttachmentIds),
+      claimUnreferencedAttachmentIds,
     } satisfies ProjectionStoreV2Shape;
   }),
 );

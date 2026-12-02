@@ -694,16 +694,12 @@ export const layerExecutor: Layer.Layer<
           case "attachment.cleanup": {
             const request = effect.request;
             return Effect.gen(function* () {
-              const referenced = new Set(
-                yield* projectionStore.getReferencedAttachmentIds(
-                  effect.threadId,
-                  request.attachmentIds,
-                  { includeLocalNonMessageReferences: request.skipReferenced === true },
-                ),
+              const claimed = yield* projectionStore.claimUnreferencedAttachmentIds(
+                effect.threadId,
+                request.attachmentIds,
+                { includeLocalNonMessageReferences: request.skipReferenced === true },
               );
-              yield* resourceCleanup.cleanupAttachments(
-                request.attachmentIds.filter((id) => !referenced.has(id)),
-              );
+              yield* resourceCleanup.cleanupAttachments(claimed);
             }).pipe(
               Effect.mapError(
                 (cause) =>

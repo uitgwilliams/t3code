@@ -15,9 +15,12 @@ import {
   ThreadId,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -54,29 +57,46 @@ const layer = Layer.merge(
     { databaseLayer: database, runEffectWorker: false },
   ),
 );
-const layerCleanup = layer.pipe(
-  Layer.provide(
-    ResourceCleanupService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
-          Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
-          Layer.mock(DeviceService.DeviceService)({ sessionsForThread: () => Effect.succeed([]) }),
-          Layer.mock(ScheduledTaskService.ScheduledTaskService)({
-            deleteForThread: () => Effect.void,
-          }),
+const makeLayerCleanup = (
+  beforeRemove: (path: string) => Effect.Effect<void> = () => Effect.void,
+) =>
+  layer.pipe(
+    Layer.provide(
+      ResourceCleanupService.layer.pipe(
+        Layer.provide(
+          Layer.effect(
+            FileSystem.FileSystem,
+            Effect.map(FileSystem.FileSystem, (fs) => ({
+              ...fs,
+              remove: (path, options) =>
+                beforeRemove(path).pipe(Effect.andThen(fs.remove(path, options))),
+            })),
+          ),
+        ),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
+            Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
+            Layer.mock(DeviceService.DeviceService)({
+              sessionsForThread: () => Effect.succeed([]),
+            }),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+              deleteForThread: () => Effect.void,
+            }),
+          ),
         ),
       ),
     ),
-  ),
-  Layer.provideMerge(
-    Layer.effect(
-      ServerConfig.ServerConfig,
-      ProviderReplayHarness.makeReplayServerConfig("redirect-attachment-cleanup"),
+    Layer.provideMerge(
+      Layer.effect(
+        ServerConfig.ServerConfig,
+        ProviderReplayHarness.makeReplayServerConfig("redirect-attachment-cleanup"),
+      ),
     ),
-  ),
-  Layer.provideMerge(NodeServices.layer),
-);
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+const layerCleanup = makeLayerCleanup();
 
 const environmentId = EnvironmentId.make("environment");
 const projectId = ProjectId.make("project");
@@ -85,6 +105,7 @@ const workerId = ThreadId.make("worker");
 const leadTitle = "Planning lead";
 const modelSelection = { instanceId, model: "gpt-5" };
 const now = "2026-12-02T18:00:00.000Z";
+const uploadId = ChatAttachmentId.make("worker-11111111-1111-4111-8111-111111111111-txt");
 
 type Send = Extract<OrchestrationV2Command, { type: "message.dispatch" }>;
 
@@ -193,7 +214,7 @@ const setupAttachmentCleanup = Effect.fn("ProjectLeadRedirectTest.setupAttachmen
     const { attachmentsDir } = yield* ServerConfig.ServerConfig;
     const fileSystem = yield* FileSystem.FileSystem;
     const attachment = {
-      id: ChatAttachmentId.make("worker-11111111-1111-4111-8111-111111111111-txt"),
+      id: uploadId,
       name: "notes.txt",
       mimeType: "text/plain",
       sizeBytes: 10,
@@ -357,6 +378,67 @@ describe("project lead message routing", () => {
       yield* fixture.drain;
       assert.isFalse(yield* fixture.fileExists);
     }).pipe(Effect.provide(layerCleanup)),
+  );
+
+  it.effect("refuses a send reusing a redirected upload while cleanup is unlinking it", () =>
+    Effect.gen(function* () {
+      const beforeUnlink = yield* Deferred.make<void>();
+      const unlink = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const fixture = yield* setupAttachmentCleanup();
+        yield* fixture.send(
+          fixture.message("lead-is-busy", {
+            threadId: leadId,
+            dispatchMode: { type: "defer_start" },
+          }),
+        );
+        const queued = yield* fixture.sendRedirect;
+        yield* fixture.dropForwardedAttachment(queued.id);
+        yield* fixture.drain;
+        yield* fixture.deleteThread(workerId);
+        const cleanup = yield* fixture.drain.pipe(Effect.forkChild);
+        yield* Deferred.await(beforeUnlink);
+        assert.isTrue(yield* fixture.fileExists);
+        const reuse = (id: string) =>
+          fixture.send(
+            fixture.message(id, { threadId: leadId, attachments: [fixture.attachment] }),
+          );
+        const duringCleanup = yield* reuse("reuse-during-cleanup").pipe(Effect.result);
+        yield* Deferred.succeed(unlink, undefined);
+        yield* Fiber.join(cleanup);
+        assert.isFalse(yield* fixture.fileExists);
+        assert.isTrue(
+          Result.isFailure(duringCleanup),
+          "a send committed before the file was unlinked",
+        );
+        const afterCleanup = yield* reuse("reuse-after-cleanup").pipe(Effect.result);
+        for (const result of [duringCleanup, afterCleanup]) {
+          assert.isTrue(Result.isFailure(result));
+          if (Result.isFailure(result)) {
+            assert.instanceOf(
+              result.failure,
+              Orchestrator.OrchestratorCommandPreviouslyRejectedError,
+            );
+            assert.include(result.failure.message, "An attachment is no longer available.");
+          }
+        }
+        assert.isFalse(
+          (yield* fixture.records(leadId)).messages.some((message) =>
+            message.attachments.some((attachment) => attachment.id === fixture.attachment.id),
+          ),
+        );
+      }).pipe(
+        Effect.provide(
+          makeLayerCleanup((path) =>
+            path.endsWith(`/${uploadId}.txt`)
+              ? Deferred.succeed(beforeUnlink, undefined).pipe(
+                  Effect.andThen(Deferred.await(unlink)),
+                )
+              : Effect.void,
+          ),
+        ),
+      );
+    }),
   );
 
   it.effect(

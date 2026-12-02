@@ -243,6 +243,9 @@ describe("runMigrations", () => {
         ) VALUES (
           'earlier-message', 'lead', 'user', 0, '2026-01-01', '2026-01-01',
           '{"attachments":[{"id":"shared-file"},{"id":"shared-file"}]}'
+        ), (
+          'legacy-malformed', 'lead', 'user', 0, '2026-01-01', '2026-01-01',
+          '{"attachments":'
         )
       `;
       const before = yield* history;
@@ -263,6 +266,39 @@ describe("runMigrations", () => {
       ]);
       assert.isFalse(yield* hasPendingMigrations());
       assert.deepStrictEqual(yield* runMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("ignores malformed attachment JSON as message rows change", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+      const invalid = '{"attachments":';
+      const valid = '{"attachments":[{"id":"shared-file"},"invalid entry"]}';
+      const references = sql`
+        SELECT attachment_id, message_id FROM orchestration_v2_projection_message_attachments
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_messages (
+          message_id, thread_id, role, streaming, created_at, updated_at, payload_json
+        ) VALUES ('edited-message', 'lead', 'user', 0, '2026-01-01', '2026-01-01', ${invalid})
+      `;
+      assert.deepStrictEqual(yield* references, []);
+      yield* sql`
+        UPDATE orchestration_v2_projection_messages SET payload_json = ${valid}
+        WHERE message_id = 'edited-message'
+      `;
+      assert.deepStrictEqual(yield* references, [
+        { attachment_id: "shared-file", message_id: "edited-message" },
+      ]);
+      yield* sql`
+        UPDATE orchestration_v2_projection_messages SET payload_json = ${invalid}
+        WHERE message_id = 'edited-message'
+      `;
+      assert.deepStrictEqual(yield* references, []);
+      yield* sql`
+        DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'edited-message'
+      `;
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
