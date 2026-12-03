@@ -66,7 +66,7 @@ class FailureSummaryTests(unittest.TestCase):
 
             md = summary.render_summary("Check", reports, workspace)
             self.assertIn("## Check failure summary", md)
-            self.assertIn("### Test Web (browser 1/2) (exit 1)", md)
+            self.assertIn("### Test Web \\(browser 1/2\\) (exit 1)", md)
             self.assertIn("Failed: **1** test(s) across **2** file(s) (5008 passed).", md)
             self.assertIn(
                 "`apps/web/src/components/files/AttachmentFilePreview.office.browser.test.tsx` — AttachmentFilePreview unlocks protected docx (`AssertionError: expected undefined to contain 'ok'`)",
@@ -102,7 +102,7 @@ class FailureSummaryTests(unittest.TestCase):
 
             md = summary.render_summary("Check", reports, Path("/work/t3code"))
             self.assertIn(
-                "`apps/mobile/src/state/thread-task-permissions.test.ts` — mobile task permissions > blocks submission",
+                "`apps/mobile/src/state/thread-task-permissions.test.ts` — mobile task permissions &gt; blocks submission",
                 md,
             )
 
@@ -146,7 +146,7 @@ class FailureSummaryTests(unittest.TestCase):
 
             md = summary.render_summary("Check", reports, Path("/work/t3code"))
             self.assertIn("`apps/web/src/Foo.tsx` — formatting", md)
-            self.assertIn("`apps/web/src/Bar.tsx:42:7` — eslint(no-unused-vars):", md)
+            self.assertIn("`apps/web/src/Bar.tsx:42:7` — eslint\\(no-unused-vars\\):", md)
             self.assertNotIn("WarnOnly.tsx", md)
 
     def test_parallel_vitest_log_resolves_workspace_owner_despite_interleaving(self) -> None:
@@ -171,7 +171,7 @@ class FailureSummaryTests(unittest.TestCase):
             )
 
             md = summary.render_summary("Check", reports, ws)
-            self.assertIn("`apps/mobile/src/state/foo.test.ts` — suite > case", md)
+            self.assertIn("`apps/mobile/src/state/foo.test.ts` — suite &gt; case", md)
             self.assertNotIn("packages/other/src/state/foo.test.ts", md)
 
     def test_knip_and_build_and_crash_fallback(self) -> None:
@@ -235,6 +235,248 @@ class FailureSummaryTests(unittest.TestCase):
             self.assertEqual(tsv, "bad-step\tFailing step\t7\n")
             log_text = (Path(tmp) / "bad-step.log").read_text(encoding="utf-8")
             self.assertIn(r"boom \U0001f680", log_text)
+
+    def test_markdown_and_html_injection_is_neutralized_and_fences_are_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 1,
+                "numPassedTests": 0,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/evil`file.test.ts",
+                        "status": "failed",
+                        "assertionResults": [
+                            {
+                                "fullName": (
+                                    "breaks\n# Injected Heading\n[click](https://evil.test) "
+                                    "<img src=x onerror=alert(1)> | col1 | col2 | www.evil.test a@b.test"
+                                ),
+                                "status": "failed",
+                                "failureMessages": [
+                                    "bad ``inline`` `code` <script>alert(1)</script>\nsecond line"
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text(
+                "web-unit\tTest [Web](https://evil.test) <b>1</b>\t1\n"
+                "tail-step\tTail step\t1\n",
+                encoding="utf-8",
+            )
+            (reports / "tail-step.log").write_text(
+                "first line\n````\n# injected outside fence\n```text\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check <script>", reports, Path("/work/t3code"))
+            self.assertIn("## Check &lt;script&gt; failure summary", md)
+            self.assertIn(
+                "### Test \\[Web\\]\\(https\\://evil.test\\) &lt;b&gt;1&lt;/b&gt; (exit 1)",
+                md,
+            )
+            # No raw HTML tags, markdown links, headings, or table pipes injected into bullets.
+            self.assertNotIn("<img", md)
+            self.assertNotIn("<script>", md.split("``bad", 1)[0])
+            self.assertNotIn("[click](https://evil.test)", md)
+            self.assertNotIn("\n# Injected Heading", md)
+            self.assertIn("\\# Injected Heading", md)
+            self.assertIn("\\| col1 \\| col2 \\|", md)
+            self.assertIn("www\\.evil.test", md)
+            self.assertIn("a\\@b.test", md)
+            # Backticks inside file path and failure message use longer code delimiters.
+            self.assertIn("``apps/web/src/evil`file.test.ts``", md)
+            self.assertIn("(```bad ``inline`` `code` <script>alert(1)</script>```)", md)
+            # Tail containing 4 backticks uses a 5-backtick outer fence.
+            self.assertIn("`````text\nfirst line\n````\n# injected outside fence\n```text\n`````", md)
+
+    def test_malformed_and_partial_vitest_json_falls_back_to_log(self) -> None:
+        bad_payloads: list[bytes] = [
+            b'{"success": false, "testResults": [',
+            b'{"success": false, "testResults": "\xff\xfe"}',
+            json.dumps({"success": False, "testResults": None}).encode("utf-8"),
+            json.dumps({"success": False, "testResults": "not-a-list"}).encode("utf-8"),
+            json.dumps(
+                {
+                    "success": False,
+                    "testResults": [{"name": "a.test.ts", "assertionResults": 123}],
+                }
+            ).encode("utf-8"),
+            json.dumps(
+                {
+                    "success": False,
+                    "testResults": [
+                        {
+                            "name": "a.test.ts",
+                            "assertionResults": [
+                                {"status": "failed", "fullName": "t", "failureMessages": "not-a-list"}
+                            ],
+                        }
+                    ],
+                }
+            ).encode("utf-8"),
+            json.dumps(
+                {
+                    "success": False,
+                    "numFailedTests": "not-an-int",
+                    "testResults": [],
+                }
+            ).encode("utf-8"),
+        ]
+        for idx, payload in enumerate(bad_payloads):
+            with self.subTest(idx=idx), tempfile.TemporaryDirectory() as tmp:
+                reports = Path(tmp)
+                (reports / "vitest-web-unit.json").write_bytes(payload)
+                (reports / "failed-steps.tsv").write_text("web-unit\tTest Web\t1\n", encoding="utf-8")
+                (reports / "web-unit.log").write_text(
+                    " FAIL  apps/web/src/fallback.test.ts > falls back cleanly\n",
+                    encoding="utf-8",
+                )
+
+                self.assertIsNone(
+                    summary.parse_vitest_json(reports / "vitest-web-unit.json", Path("/work/t3code"))
+                )
+                md = summary.render_summary("Check", reports, Path("/work/t3code"))
+                self.assertIn("`apps/web/src/fallback.test.ts` — falls back cleanly", md)
+
+    def test_lone_surrogate_in_vitest_json_does_not_crash_writer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            out_file = reports / "summary.md"
+            raw_json = (
+                '{"success": false, "numFailedTests": 1, "numPassedTests": 0, '
+                '"testResults": [{"name": "/work/t3code/apps/web/src/surrogate.test.ts", '
+                '"status": "failed", "assertionResults": [{'
+                '"fullName": "handles \\ud800 lone surrogate", '
+                '"status": "failed", '
+                '"failureMessages": ["bad \\udfff char"]'
+                "}]}]}"
+            )
+            (reports / "vitest-web-unit.json").write_text(raw_json, encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web\t1\n", encoding="utf-8")
+
+            rc = summary.main(
+                [
+                    "--job",
+                    "Check",
+                    "--reports-dir",
+                    str(reports),
+                    "--workspace",
+                    "/work/t3code",
+                    "--summary",
+                    str(out_file),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            written = out_file.read_text(encoding="utf-8")
+            self.assertIn("handles \ufffd lone surrogate", written)
+            self.assertIn("`bad \ufffd char`", written)
+
+    def test_run_step_propagates_sanitizer_and_tee_failures_without_masking_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+
+            # Case 1: command succeeds, sanitizer fails -> must fail with sanitizer status.
+            san_reports = root / "san-only"
+            fake_python = fake_bin / "python3"
+            fake_python.write_text("#!/bin/sh\ncat >/dev/null\nexit 19\n", encoding="utf-8")
+            fake_python.chmod(0o755)
+            env_san = dict(
+                os.environ,
+                CI_REPORTS_DIR=str(san_reports),
+                PATH=f"{fake_bin}:{os.environ['PATH']}",
+            )
+            san_only = subprocess.run(
+                ["bash", str(RUN_STEP_SCRIPT), "--safe-output", "san-fail", "Sanitizer fail", "true"],
+                env=env_san,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(san_only.returncode, 19)
+            self.assertEqual(
+                (san_reports / "failed-steps.tsv").read_text(encoding="utf-8"),
+                "san-fail\tSanitizer fail\t19\n",
+            )
+
+            # Case 2: command fails with 7 AND sanitizer fails with 19 -> must keep command's 7.
+            both_reports = root / "san-both"
+            env_both = dict(env_san, CI_REPORTS_DIR=str(both_reports))
+            both_fail = subprocess.run(
+                [
+                    "bash",
+                    str(RUN_STEP_SCRIPT),
+                    "--safe-output",
+                    "both-fail",
+                    "Both fail",
+                    "sh",
+                    "-c",
+                    "echo boom; exit 7",
+                ],
+                env=env_both,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(both_fail.returncode, 7)
+            self.assertEqual(
+                (both_reports / "failed-steps.tsv").read_text(encoding="utf-8"),
+                "both-fail\tBoth fail\t7\n",
+            )
+
+            # Case 3: command succeeds, tee fails -> must fail with tee status.
+            fake_python.unlink()
+            fake_tee = fake_bin / "tee"
+            fake_tee.write_text("#!/bin/sh\ncat >/dev/null\nexit 23\n", encoding="utf-8")
+            fake_tee.chmod(0o755)
+            tee_reports = root / "tee-only"
+            env_tee = dict(
+                os.environ,
+                CI_REPORTS_DIR=str(tee_reports),
+                PATH=f"{fake_bin}:{os.environ['PATH']}",
+            )
+            tee_only = subprocess.run(
+                ["bash", str(RUN_STEP_SCRIPT), "tee-fail", "Tee fail", "true"],
+                env=env_tee,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(tee_only.returncode, 23)
+            self.assertEqual(
+                (tee_reports / "failed-steps.tsv").read_text(encoding="utf-8"),
+                "tee-fail\tTee fail\t23\n",
+            )
+
+            # Case 4: command fails with 7 AND tee fails with 23 -> must keep command's 7.
+            tee_both_reports = root / "tee-both"
+            env_tee_both = dict(env_tee, CI_REPORTS_DIR=str(tee_both_reports))
+            tee_both = subprocess.run(
+                [
+                    "bash",
+                    str(RUN_STEP_SCRIPT),
+                    "tee-both",
+                    "Tee both",
+                    "sh",
+                    "-c",
+                    "echo boom; exit 7",
+                ],
+                env=env_tee_both,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(tee_both.returncode, 7)
+            self.assertEqual(
+                (tee_both_reports / "failed-steps.tsv").read_text(encoding="utf-8"),
+                "tee-both\tTee both\t7\n",
+            )
 
 
 if __name__ == "__main__":

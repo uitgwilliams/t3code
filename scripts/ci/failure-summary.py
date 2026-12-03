@@ -11,6 +11,12 @@ import sys
 from pathlib import Path
 
 ANSI_RE = re.compile(r"(?:\x1b|\^\[)\[[0-9;?]*[ -/]*[@-~]")
+SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+MD_ESCAPE_RE = re.compile(r"([\\`*_\[\](){}#|+!~=])")
+BACKTICK_RUN_RE = re.compile(r"`+")
+URL_SCHEME_RE = re.compile(r"(https?)://", re.IGNORECASE)
+WWW_AUTOLINK_RE = re.compile(r"(?i)\b(www)\.")
 MAX_ITEMS_PER_STEP = 40
 MAX_MSG_LEN = 200
 MAX_TAIL_LINES = 20
@@ -46,16 +52,56 @@ FILE_PATH_RE = re.compile(
 )
 
 
+def sanitize_text(text: str) -> str:
+    return SURROGATE_RE.sub("\ufffd", text)
+
+
+def collapse_inline(text: str) -> str:
+    cleaned = " ".join(sanitize_text(text).split())
+    return CONTROL_CHARS_RE.sub("", cleaned)
+
+
+def escape_md(text: str) -> str:
+    s = collapse_inline(text)
+    s = MD_ESCAPE_RE.sub(r"\\\1", s)
+    s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    s = URL_SCHEME_RE.sub(r"\1\\://", s)
+    s = WWW_AUTOLINK_RE.sub(r"\1\\.", s)
+    s = s.replace("@", r"\@")
+    return s
+
+
+def md_code(text: str) -> str:
+    s = collapse_inline(text)
+    if not s:
+        return ""
+    max_ticks = max((len(m.group(0)) for m in BACKTICK_RUN_RE.finditer(s)), default=0)
+    fence = "`" * (max_ticks + 1)
+    if s.startswith("`") or s.endswith("`"):
+        return f"{fence} {s} {fence}"
+    return f"{fence}{s}{fence}"
+
+
+def md_fenced_block(lines: list[str], info: str = "text") -> list[str]:
+    cleaned = [sanitize_text(line).replace("\r", "").replace("\n", " ") for line in lines]
+    max_ticks = max(
+        (len(m.group(0)) for line in cleaned for m in BACKTICK_RUN_RE.finditer(line)),
+        default=0,
+    )
+    fence = "`" * max(3, max_ticks + 1)
+    return [f"{fence}{info}", *cleaned, fence]
+
+
 def strip_ansi(text: str) -> str:
     # Handle both raw ANSI escapes and backslash-escaped unicode from runner-safe-output.py.
-    cleaned = ANSI_RE.sub("", text)
+    cleaned = ANSI_RE.sub("", sanitize_text(text))
     if "\r" in cleaned:
         cleaned = cleaned.split("\r")[-1]
     return cleaned
 
 
 def truncate(text: str, limit: int = MAX_MSG_LEN) -> str:
-    compact = " ".join(text.strip().split())
+    compact = collapse_inline(text)
     if len(compact) <= limit:
         return compact
     return compact[: limit - 1].rstrip() + "…"
@@ -97,58 +143,102 @@ def qualify_pkg_path(raw_path: str, pkg_dir: str | None, workspace: Path | None)
     return raw_path
 
 
-def first_meaningful_line(messages: list[str]) -> str:
+def first_meaningful_line(messages: list[object]) -> str:
     for msg in messages:
-        for raw_line in str(msg).splitlines():
+        if msg is None:
+            continue
+        for raw_line in sanitize_text(str(msg)).splitlines():
             line = strip_ansi(raw_line).strip()
             if line:
                 return truncate(line)
     return ""
 
 
+def _parse_optional_int(data: dict, key: str) -> int:
+    if key not in data:
+        return 0
+    val = data[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"Expected int for {key}")
+    return val
+
+
 def parse_vitest_json(report_path: Path, workspace: Path | None) -> dict | None:
     try:
         data = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(data, dict) or "testResults" not in data:
+            return None
+        test_results = data["testResults"]
+        if not isinstance(test_results, list):
+            return None
+
+        failures: list[str] = []
+        failed_files: set[str] = set()
+        for suite in test_results:
+            if not isinstance(suite, dict):
+                return None
+            raw_suite_name = suite.get("name", "<unknown>")
+            if raw_suite_name is None:
+                raw_suite_name = "<unknown>"
+            elif not isinstance(raw_suite_name, str):
+                return None
+            file_path = to_relpath(raw_suite_name, workspace)
+
+            assertions = suite.get("assertionResults")
+            if assertions is None:
+                assertions = []
+            elif not isinstance(assertions, list):
+                return None
+
+            suite_has_assertion_fail = False
+            for assertion in assertions:
+                if not isinstance(assertion, dict):
+                    return None
+                if assertion.get("status") != "failed":
+                    continue
+                suite_has_assertion_fail = True
+                failed_files.add(file_path)
+                raw_name = assertion.get("fullName")
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    raw_name = assertion.get("title")
+                name = (
+                    raw_name.strip()
+                    if isinstance(raw_name, str) and raw_name.strip()
+                    else "<unnamed>"
+                )
+                raw_messages = assertion.get("failureMessages")
+                if raw_messages is None:
+                    raw_messages = []
+                elif not isinstance(raw_messages, list):
+                    return None
+                reason = first_meaningful_line(raw_messages)
+                entry = f"{md_code(file_path)} — {escape_md(strip_ansi(name))}"
+                if reason:
+                    entry += f" ({md_code(reason)})"
+                failures.append(entry)
+
+            if suite.get("status") == "failed" and not suite_has_assertion_fail:
+                failed_files.add(file_path)
+                raw_suite_msg = suite.get("message", "")
+                if raw_suite_msg is None:
+                    raw_suite_msg = ""
+                elif not isinstance(raw_suite_msg, str):
+                    return None
+                reason = first_meaningful_line([raw_suite_msg])
+                entry = f"{md_code(file_path)} — suite failed to load"
+                if reason:
+                    entry += f" ({md_code(reason)})"
+                failures.append(entry)
+
+        return {
+            "success": bool(data.get("success", len(failures) == 0)),
+            "num_failed_tests": _parse_optional_int(data, "numFailedTests"),
+            "num_passed_tests": _parse_optional_int(data, "numPassedTests"),
+            "num_failed_suites": len(failed_files),
+            "items": failures,
+        }
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
         return None
-    if not isinstance(data, dict) or "testResults" not in data:
-        return None
-
-    failures: list[str] = []
-    failed_files: set[str] = set()
-    for suite in data.get("testResults", []):
-        if not isinstance(suite, dict):
-            continue
-        file_path = to_relpath(str(suite.get("name", "<unknown>")), workspace)
-        assertions = suite.get("assertionResults") or []
-        suite_has_assertion_fail = False
-        for assertion in assertions:
-            if not isinstance(assertion, dict) or assertion.get("status") != "failed":
-                continue
-            suite_has_assertion_fail = True
-            failed_files.add(file_path)
-            name = str(assertion.get("fullName") or assertion.get("title") or "<unnamed>").strip()
-            reason = first_meaningful_line(assertion.get("failureMessages") or [])
-            entry = f"`{file_path}` — {name}"
-            if reason:
-                entry += f" (`{reason}`)"
-            failures.append(entry)
-
-        if suite.get("status") == "failed" and not suite_has_assertion_fail:
-            failed_files.add(file_path)
-            reason = first_meaningful_line([str(suite.get("message", ""))])
-            entry = f"`{file_path}` — suite failed to load"
-            if reason:
-                entry += f" (`{reason}`)"
-            failures.append(entry)
-
-    return {
-        "success": bool(data.get("success", len(failures) == 0)),
-        "num_failed_tests": int(data.get("numFailedTests", 0)),
-        "num_passed_tests": int(data.get("numPassedTests", 0)),
-        "num_failed_suites": len(failed_files),
-        "items": failures,
-    }
 
 
 def dedupe_preserve(items: list[str]) -> list[str]:
@@ -186,7 +276,7 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
         if vitest_fail:
             rel = qualify_pkg_path(to_relpath(vitest_fail.group(1), workspace), pkg_dir, workspace)
             test_name = (vitest_fail.group(2) or "").strip()
-            entry = f"`{rel}` — {truncate(test_name)}" if test_name else f"`{rel}`"
+            entry = f"{md_code(rel)} — {escape_md(truncate(test_name))}" if test_name else md_code(rel)
             items.append(entry)
             continue
 
@@ -194,8 +284,9 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
         ts_match = TS_ERROR_COLON_RE.match(line) or TS_ERROR_PAREN_RE.match(line)
         if ts_match:
             rel = qualify_pkg_path(to_relpath(ts_match.group(1), workspace), pkg_dir, workspace)
+            loc = f"{rel}:{ts_match.group(2)}:{ts_match.group(3)}"
             items.append(
-                f"`{rel}:{ts_match.group(2)}:{ts_match.group(3)}` — {ts_match.group(4)}: {truncate(ts_match.group(5))}"
+                f"{md_code(loc)} — {escape_md(ts_match.group(4))}: {escape_md(truncate(ts_match.group(5)))}"
             )
             continue
 
@@ -212,14 +303,15 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
         oxc_loc = OXC_LOCATION_RE.match(line)
         if oxc_loc and last_oxc_diag:
             rel = to_relpath(oxc_loc.group(1), workspace)
-            items.append(f"`{rel}:{oxc_loc.group(2)}:{oxc_loc.group(3)}` — {last_oxc_diag}")
+            loc = f"{rel}:{oxc_loc.group(2)}:{oxc_loc.group(3)}"
+            items.append(f"{md_code(loc)} — {escape_md(last_oxc_diag)}")
             last_oxc_diag = None
             continue
 
         # Oxfmt unformatted files list: file paths immediately preceding `Format issues found`.
         if "Format issues found" in stripped and oxfmt_candidates:
             for candidate in oxfmt_candidates:
-                items.append(f"`{candidate}` — formatting")
+                items.append(f"{md_code(candidate)} — formatting")
             oxfmt_candidates = []
             continue
         if key == "lint" and re.match(r"^(?:apps|packages|scripts|native|infra|\.github)/\S+\.[A-Za-z0-9]+$", stripped):
@@ -232,30 +324,30 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
             in_knip_section = knip_sec.group(1)
             continue
         if in_knip_section and not stripped.startswith(("Configuration", "$ ")):
-            items.append(f"{in_knip_section}: `{truncate(stripped)}`")
+            items.append(f"{escape_md(in_knip_section)}: {md_code(truncate(stripped))}")
             continue
 
         # Cargo fmt / cargo test.
         cargo_fmt = CARGO_FMT_DIFF_RE.match(stripped)
         if cargo_fmt:
             rel = to_relpath(cargo_fmt.group(1), workspace)
-            items.append(f"`{rel}:{cargo_fmt.group(2)}` — rustfmt diff")
+            items.append(f"{md_code(f'{rel}:{cargo_fmt.group(2)}')} — rustfmt diff")
             continue
 
         cargo_test = CARGO_TEST_FAIL_RE.match(stripped)
         if cargo_test:
-            items.append(f"`{cargo_test.group(1)}` — FAILED")
+            items.append(f"{md_code(cargo_test.group(1))} — FAILED")
             continue
 
         # Node --test and Python unittest.
         if key in ("test-release", "test-preview"):
             node_fail = NODE_TEST_FAIL_RE.match(line)
             if node_fail and not node_fail.group(1).startswith("failing tests"):
-                items.append(truncate(node_fail.group(1)))
+                items.append(escape_md(truncate(node_fail.group(1))))
                 continue
             py_fail = PY_UNITTEST_FAIL_RE.match(stripped)
             if py_fail:
-                items.append(truncate(py_fail.group(1)))
+                items.append(escape_md(truncate(py_fail.group(1))))
                 continue
 
         # Build / Vite / Rolldown / general error lines mentioning a file.
@@ -267,9 +359,9 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
                 continue
             paths = FILE_PATH_RE.findall(stripped)
             if paths:
-                items.append(f"`{to_relpath(paths[0], workspace)}` — {truncate(stripped)}")
+                items.append(f"{md_code(to_relpath(paths[0], workspace))} — {escape_md(truncate(stripped))}")
             else:
-                items.append(truncate(stripped))
+                items.append(escape_md(truncate(stripped)))
 
     # Secondary check for Vitest `❯ file:line:col` lines if `FAIL` lines weren't captured.
     if not items and key.startswith(("test-", "web-")):
@@ -278,7 +370,7 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
             if arrow:
                 rel = to_relpath(arrow.group(1), workspace)
                 loc = f"{rel}:{arrow.group(2)}" if arrow.group(2) else rel
-                items.append(f"`{loc}`")
+                items.append(md_code(loc))
 
     # Secondary check for file paths in build/lint/i18n/graphql logs when no error regex matched.
     if not items:
@@ -286,7 +378,7 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
             [to_relpath(m, workspace) for line in lines for m in FILE_PATH_RE.findall(line)]
         )
         for path in found_paths[:MAX_ITEMS_PER_STEP]:
-            items.append(f"`{path}`")
+            items.append(md_code(path))
 
     tail = [
         line.rstrip()
@@ -333,9 +425,9 @@ def render_summary(job: str, reports_dir: Path, workspace: Path | None) -> str:
     if not failed_steps:
         return ""
 
-    out: list[str] = [f"## {job} failure summary", ""]
+    out: list[str] = [f"## {escape_md(job)} failure summary", ""]
     for key, label, exit_code in failed_steps:
-        out.append(f"### {label} (exit {exit_code})")
+        out.append(f"### {escape_md(label)} (exit {exit_code})")
         out.append("")
 
         json_report = reports_dir / f"vitest-{key}.json"
@@ -367,9 +459,7 @@ def render_summary(job: str, reports_dir: Path, workspace: Path | None) -> str:
                     out.append(f"- … and {remaining} more")
                 out.append("")
             elif tail:
-                out.append("```text")
-                out.extend(tail)
-                out.append("```")
+                out.extend(md_fenced_block(tail, "text"))
                 out.append("")
             else:
                 out.append("- No failure output captured.")
@@ -378,7 +468,7 @@ def render_summary(job: str, reports_dir: Path, workspace: Path | None) -> str:
             out.append("- Step failed before writing a report or log.")
             out.append("")
 
-    return "\n".join(out).rstrip() + "\n"
+    return sanitize_text("\n".join(out).rstrip() + "\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -390,19 +480,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     workspace = Path(args.workspace) if args.workspace else None
-    markdown = render_summary(args.job, Path(args.reports_dir), workspace)
+    markdown = sanitize_text(render_summary(args.job, Path(args.reports_dir), workspace))
     if not markdown:
         return 0
 
     if args.summary:
         summary_path = Path(args.summary)
         summary_path.parent.mkdir(parents=True, exist_ok=True)
-        with summary_path.open("a", encoding="utf-8") as fh:
+        with summary_path.open("a", encoding="utf-8", errors="replace") as fh:
             if summary_path.exists() and summary_path.stat().st_size > 0:
                 fh.write("\n")
             fh.write(markdown)
     else:
-        sys.stdout.write(markdown)
+        stdout_encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe_out = markdown.encode(stdout_encoding, errors="replace").decode(
+            stdout_encoding, errors="replace"
+        )
+        sys.stdout.write(safe_out)
     return 0
 
 
