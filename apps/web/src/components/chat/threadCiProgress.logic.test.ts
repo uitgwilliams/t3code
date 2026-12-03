@@ -1,7 +1,12 @@
 import type { PullRequestCheck } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { estimateThreadCiProgress } from "./threadCiProgress.logic";
+import {
+  advanceCiProgressClock,
+  clampCiProgressPercent,
+  estimateThreadCiProgress,
+  isThreadCiProgressActive,
+} from "./threadCiProgress.logic";
 
 const now = Date.parse("2026-11-27T19:00:00Z");
 const running: PullRequestCheck = {
@@ -189,5 +194,121 @@ describe("estimateThreadCiProgress", () => {
       state: "draft",
       percent: null,
     });
+  });
+
+  it("advances percent and remaining time between polls from the local 5s clock", () => {
+    const scopeKey = "pr:owner/repo#7";
+    const localStart = now + 120_000;
+    const atPoll = advanceCiProgressClock(null, scopeKey, now, localStart);
+    expect(estimateThreadCiProgress([running], atPoll.now)).toMatchObject({
+      state: "running",
+      percent: 60,
+      remainingMs: 240_000,
+    });
+
+    // 10s later on the local clock without a new GitHub poll (observedAt unchanged).
+    const after10s = advanceCiProgressClock(atPoll.anchor, scopeKey, now, localStart + 10_000);
+    expect(after10s.anchor).toBe(atPoll.anchor);
+    expect(estimateThreadCiProgress([running], after10s.now)).toMatchObject({
+      state: "running",
+      percent: 61,
+      remainingMs: 230_000,
+    });
+
+    // 65s later crosses a minute boundary (~4 min left -> ~3 min left).
+    const after65s = advanceCiProgressClock(after10s.anchor, scopeKey, now, localStart + 65_000);
+    expect(estimateThreadCiProgress([running], after65s.now)).toMatchObject({
+      state: "running",
+      percent: 70,
+      remainingMs: 175_000,
+    });
+
+    // Backward local clock jitter never moves the estimate before observedAt.
+    const jitter = advanceCiProgressClock(atPoll.anchor, scopeKey, now, localStart - 5_000);
+    expect(jitter.now).toBe(now);
+
+    // Next poll re-anchors to the fresh observedAt.
+    const nextPoll = advanceCiProgressClock(
+      after10s.anchor,
+      scopeKey,
+      now + 45_000,
+      localStart + 45_000,
+    );
+    expect(nextPoll.now).toBe(now + 45_000);
+    expect(nextPoll.anchor).toEqual({
+      scopeKey,
+      observedAt: now + 45_000,
+      localAt: localStart + 45_000,
+    });
+
+    // Stopping the ticker clears the anchor and falls back to observedAt.
+    const stopped = advanceCiProgressClock(nextPoll.anchor, scopeKey, now + 45_000, 0);
+    expect(stopped).toEqual({ anchor: null, now: now + 45_000 });
+  });
+
+  it("activates the local ticker only for running or queued checks", () => {
+    expect(isThreadCiProgressActive([running])).toBe(true);
+    expect(isThreadCiProgressActive([{ ...running, startedAt: undefined, queued: true }])).toBe(
+      true,
+    );
+    expect(isThreadCiProgressActive([{ ...running, status: "success" }])).toBe(false);
+    expect(isThreadCiProgressActive([{ ...running, status: "failure" }])).toBe(false);
+    expect(isThreadCiProgressActive([{ ...running, status: "action-required" }])).toBe(false);
+    expect(isThreadCiProgressActive([], { isDraft: true })).toBe(false);
+  });
+
+  it("clamps percent monotonically for the same PR head SHA and resets on a new head", () => {
+    const head1 = "pr:owner/repo#7:sha-1";
+    const head2 = "pr:owner/repo#7:sha-2";
+
+    const initial = clampCiProgressPercent(null, head1, 60);
+    expect(initial).toEqual({ headKey: head1, percent: 60 });
+
+    // A newly added queued job lowers the raw estimate to 30%, but the bar holds at 60%.
+    const addedJob = estimateThreadCiProgress(
+      [running, { ...running, name: "Build", startedAt: undefined, queued: true }],
+      now,
+    );
+    expect(addedJob.percent).toBe(30);
+    const heldAfterNewJob = clampCiProgressPercent(initial, head1, addedJob.percent);
+    expect(heldAfterNewJob).toBe(initial);
+    expect(heldAfterNewJob.percent).toBe(60);
+
+    // An unestimated job finishing early also lowers raw percent, but the bar holds.
+    const { estimatedDurationMs: _, ...noHistory } = running;
+    const beforeFinish = estimateThreadCiProgress(
+      [
+        { ...running, startedAt: "2026-11-27T18:58:20Z" },
+        { ...noHistory, name: "Quick", startedAt: "2026-11-27T18:50:00Z" },
+      ],
+      now,
+    );
+    const afterFinish = estimateThreadCiProgress(
+      [
+        { ...running, startedAt: "2026-11-27T18:58:20Z" },
+        { ...noHistory, name: "Quick", status: "success" },
+      ],
+      now,
+    );
+    expect(beforeFinish.percent).toBe(58);
+    expect(afterFinish.percent).toBe(16);
+    const heldAfterFinish = clampCiProgressPercent(
+      clampCiProgressPercent(null, head1, beforeFinish.percent),
+      head1,
+      afterFinish.percent,
+    );
+    expect(heldAfterFinish.percent).toBe(58);
+
+    // Progress above the high-water mark advances normally.
+    const advanced = clampCiProgressPercent(heldAfterNewJob, head1, 68);
+    expect(advanced).toEqual({ headKey: head1, percent: 68 });
+
+    // A null estimate (e.g. failed or estimating) keeps the head's high-water unchanged.
+    const onNull = clampCiProgressPercent(advanced, head1, null);
+    expect(onNull).toBe(advanced);
+
+    // Pushing a new head SHA resets the floor to the new head's estimate.
+    const newHead = clampCiProgressPercent(advanced, head2, 10);
+    expect(newHead).toEqual({ headKey: head2, percent: 10 });
   });
 });

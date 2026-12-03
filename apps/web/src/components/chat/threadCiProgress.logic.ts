@@ -4,10 +4,79 @@ import {
 } from "@t3tools/client-runtime/pull-request-checks";
 import type { PullRequestCheck } from "@t3tools/contracts";
 
+export const CI_PROGRESS_TICK_INTERVAL_MS = 5_000;
+
 export interface EstimateThreadCiProgressOptions {
   readonly isDraft?: boolean | undefined;
   readonly loaded?: boolean | undefined;
   readonly headUpdatedAt?: string | number | null | undefined;
+}
+
+export interface CiProgressClockAnchor {
+  readonly scopeKey: string;
+  readonly observedAt: number;
+  readonly localAt: number;
+}
+
+export interface CiProgressHighWater {
+  readonly headKey: string;
+  readonly percent: number | null;
+}
+
+export function isThreadCiProgressActive(
+  checks: ReadonlyArray<PullRequestCheck>,
+  options: { readonly isDraft?: boolean | undefined } = {},
+): boolean {
+  return (
+    classifyPullRequestChecks(checks, { isDraft: options.isDraft }) === "pending" &&
+    !checks.some((check) => check.status === "action-required")
+  );
+}
+
+/**
+ * Advance a poll's `observedAt` using local clock ticks between 45s checks polls so the bar moves
+ * smoothly without coupling to client/server clock skew.
+ */
+export function advanceCiProgressClock(
+  anchor: CiProgressClockAnchor | null,
+  scopeKey: string,
+  observedAt: number,
+  localNow: number,
+): { readonly anchor: CiProgressClockAnchor | null; readonly now: number } {
+  if (
+    observedAt <= 0 ||
+    !Number.isFinite(observedAt) ||
+    localNow <= 0 ||
+    !Number.isFinite(localNow)
+  ) {
+    return { anchor: null, now: observedAt };
+  }
+  const nextAnchor =
+    anchor !== null && anchor.scopeKey === scopeKey && anchor.observedAt === observedAt
+      ? anchor
+      : { scopeKey, observedAt, localAt: localNow };
+  return {
+    anchor: nextAnchor,
+    now: observedAt + Math.max(0, localNow - nextAnchor.localAt),
+  };
+}
+
+/**
+ * Keep the displayed percent monotonic for a single PR head SHA so newly queued jobs or early
+ * completions do not pull the bar backward; reset when the PR or head SHA changes.
+ */
+export function clampCiProgressPercent(
+  previous: CiProgressHighWater | null,
+  headKey: string,
+  percent: number | null,
+): CiProgressHighWater {
+  if (previous === null || previous.headKey !== headKey) {
+    return { headKey, percent };
+  }
+  if (percent === null) return previous;
+  const nextPercent = previous.percent === null ? percent : Math.max(previous.percent, percent);
+  if (nextPercent === previous.percent) return previous;
+  return { headKey, percent: nextPercent };
 }
 
 export function estimateCiJob(check: PullRequestCheck, now: number) {
