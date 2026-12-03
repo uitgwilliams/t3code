@@ -12515,7 +12515,6 @@
   "18fc8976ddb6783d": ", fehlgeschlagen",
   "10ae251c9435642b": ", fertig",
   "ef436cc0f1cee213": ", arbeitet",
-  "b4581ef2c95f7549": "{count, plural, one {{count} Thread · neuester {age}} other {{count} Threads · neuester {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} Thread} other {{count} Threads}}",
   "2c3bb8ccf6c38078": "Hinweis zum Anbieter-Update schließen",
   "3cef7762c22f5fb1": "Ausblenden, bis sich der Anbieterstatus ändert",

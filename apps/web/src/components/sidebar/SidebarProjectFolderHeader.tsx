@@ -11,6 +11,7 @@ import { cn } from "~/lib/utils";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useUiStateStore } from "../../uiStateStore";
 import { resolveSidebarFolderDot, resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
@@ -37,31 +38,10 @@ export function sidebarFolderRowId(projectKey: string) {
   return `folder:${projectKey}`;
 }
 
-function ProjectFolderSubtitle(props: { count: number; newestTimestamp: string | null }) {
-  const gt = useGT();
+function ProjectFolderNewestAge(props: { timestamp: string }) {
   const nowMinute = useNowMinute();
   const m = useMessages();
-  const age =
-    props.newestTimestamp === null
-      ? ""
-      : compactSidebarTimeLabel(props.newestTimestamp, Date.parse(`${nowMinute}:00.000Z`), m);
-  if (age) {
-    return (
-      <>
-        {gt(
-          "{count, plural, one {{count} thread · newest {age}} other {{count} threads · newest {age}}}",
-          { count: props.count, age },
-        )}
-      </>
-    );
-  }
-  return (
-    <>
-      {gt("{count, plural, one {{count} thread} other {{count} threads}}", {
-        count: props.count,
-      })}
-    </>
-  );
+  return <>{compactSidebarTimeLabel(props.timestamp, Date.parse(`${nowMinute}:00.000Z`), m)}</>;
 }
 
 /**
@@ -88,6 +68,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
 }) {
   const gt = useGT();
   const m = useMessages();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const { group, collapsed, allThreads, hiddenThreads } = props;
   const rowId = sidebarFolderRowId(group.projectKey);
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
@@ -106,6 +87,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
       )
     : null;
   const totalCount = allThreads.length;
+  const showCount = !props.hideCount && totalCount > 0;
   let newestTimestamp: string | null = null;
   if (!props.hideSubtitle) {
     let newestMs = Number.NEGATIVE_INFINITY;
@@ -119,14 +101,12 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
       }
     }
   }
-  const hostIcons = props.hosts?.length ? (
-    <span
-      className={cn(
-        "flex shrink-0 items-center justify-end gap-1",
-        !props.hideSubtitle && "min-w-7",
-      )}
-    >
-      {props.hosts.map(({ id, name, kind }) => (
+  const visibleHosts = props.hideSubtitle
+    ? (props.hosts ?? [])
+    : (props.hosts ?? []).filter((host) => host.id !== primaryEnvironmentId);
+  const hostIcons = visibleHosts.length ? (
+    <span className="flex shrink-0 items-center justify-end gap-1">
+      {visibleHosts.map(({ id, name, kind }) => (
         <SharedTooltipTrigger
           key={id}
           render={<span role="img" aria-label={name} className="inline-flex items-center" />}
@@ -141,6 +121,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
       ))}
     </span>
   ) : null;
+  const countLabel = showCount
+    ? gt("{count, plural, one {{count} thread} other {{count} threads}}", { count: totalCount })
+    : null;
   return (
     <li
       data-testid="sidebar-project-folder"
@@ -159,49 +142,48 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             contextMenuSourceOf(event),
           );
         }}
-        className="flex w-full cursor-pointer flex-col justify-center rounded-(--control-radius) px-2 py-1.5 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
-        <span className="flex h-5 w-full min-w-0 items-center gap-1.5">
-          <ChevronDownIcon
-            aria-hidden
-            className={cn(
-              "size-3 shrink-0 text-sidebar-muted-foreground transition-transform",
-              collapsed && "-rotate-90",
-            )}
-          />
-          {props.showFolderIcon ? (
-            <FolderIcon aria-hidden className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
-          ) : null}
-          <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
-            {group.displayName}
-          </span>
-          {props.leadMissing ? <LeadMissingBadge /> : null}
-          {dot ? (
-            <span className={cn("size-1.5 shrink-0 rounded-full", FOLDER_DOT_CLASS_NAME[dot])}>
-              <span className="sr-only">{m(FOLDER_DOT_LABEL[dot])}</span>
-            </span>
-          ) : null}
-          {props.hideSubtitle ? hostIcons : null}
-          <span className="w-7 shrink-0 text-right text-xs tabular-nums text-sidebar-muted-foreground group-hover/project-folder:invisible group-has-[[data-sidebar-action-for]:focus]/project-folder:invisible pointer-coarse:invisible">
-            {!props.hideCount && totalCount > 0 ? totalCount : null}
-          </span>
+        <ChevronDownIcon
+          aria-hidden
+          className={cn(
+            "size-3 shrink-0 text-sidebar-muted-foreground transition-transform",
+            collapsed && "-rotate-90",
+          )}
+        />
+        {props.showFolderIcon ? (
+          <FolderIcon aria-hidden className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
+        ) : null}
+        <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
+          {group.displayName}
         </span>
-        {props.hideSubtitle ? null : (
-          <span className="mt-0.5 flex h-4.5 w-full min-w-0 items-center gap-2">
-            <span className="min-w-0 flex-1 truncate ps-4.5 text-xs text-sidebar-muted-foreground">
-              <ProjectFolderSubtitle count={totalCount} newestTimestamp={newestTimestamp} />
-            </span>
-            {hostIcons}
+        {props.leadMissing ? <LeadMissingBadge /> : null}
+        {dot ? (
+          <span className={cn("size-1.5 shrink-0 rounded-full", FOLDER_DOT_CLASS_NAME[dot])}>
+            <span className="sr-only">{m(FOLDER_DOT_LABEL[dot])}</span>
           </span>
-        )}
+        ) : null}
+        {showCount && newestTimestamp !== null ? (
+          <SharedTooltipTrigger
+            render={
+              <span className="shrink-0 text-xs tabular-nums text-sidebar-muted-foreground" />
+            }
+            label={countLabel}
+          >
+            {totalCount}
+          </SharedTooltipTrigger>
+        ) : null}
+        {hostIcons}
+        <span className="min-w-7 shrink-0 text-right text-xs tabular-nums text-sidebar-muted-foreground group-hover/project-folder:invisible group-has-[[data-sidebar-action-for]:focus]/project-folder:invisible pointer-coarse:invisible">
+          {newestTimestamp !== null ? (
+            <ProjectFolderNewestAge timestamp={newestTimestamp} />
+          ) : showCount ? (
+            totalCount
+          ) : null}
+        </span>
       </button>
-      {/* Sits over Line 1's count, which hides on hover or focus. */}
-      <span
-        className={cn(
-          "absolute right-2 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100",
-          props.hideSubtitle ? "inset-y-0" : "top-1",
-        )}
-      >
+      {/* Sits over the right age/count slot, which hides on hover or focus. */}
+      <span className="absolute inset-y-0 right-2 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
         <SharedTooltipTrigger
           render={
             <Button

@@ -12513,7 +12513,6 @@
   "18fc8976ddb6783d": ", en échec",
   "10ae251c9435642b": ", terminé",
   "ef436cc0f1cee213": ", en cours",
-  "b4581ef2c95f7549": "{count, plural, one {{count} fil · plus récent {age}} other {{count} fils · plus récent {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} fil} other {{count} fils}}",
   "2c3bb8ccf6c38078": "Ignorer l’avis de mise à jour du fournisseur",
   "3cef7762c22f5fb1": "Ignorer jusqu’au prochain changement de statut du fournisseur",

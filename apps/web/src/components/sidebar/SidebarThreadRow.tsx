@@ -100,6 +100,7 @@ import {
   useEnvironmentScope,
   useEnvironmentScopeDenied,
 } from "../../state/session";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { formatRelativeTime, parseTimestampDate } from "../../timestampFormat";
 import type { SidebarThreadSummary } from "../../types";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -909,6 +910,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const canOperateThread = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
   const canTriageThread = !useEnvironmentScopeDenied(
     thread.environmentId,
@@ -2101,7 +2103,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       </span>
     );
 
-  const renderTopLevelRightSlot = (fullCardControls: boolean) => {
+  const renderTopLevelRightSlot = (fullCardControls: boolean, includeProvider = true) => {
     if (sortable?.isDragging) return dragDestination;
     const hasHoverControls =
       !isFinishedInProcessSubagent &&
@@ -2114,7 +2116,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       <>
         <span
           className={cn(
-            "group/sidebar-status-slot relative ml-auto flex h-5 shrink-0 items-stretch justify-end text-xs",
+            "group/sidebar-status-slot relative flex h-5 shrink-0 items-stretch justify-end text-xs",
+            includeProvider && "ml-auto",
             props.sweepAction !== null && "hidden",
             jumpHintLabel && JUMP_HINT_SLOT_CLASS_NAME,
           )}
@@ -2127,7 +2130,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               snoozeMenuOpen && "pointer-events-none absolute right-0 opacity-0",
             )}
           >
-            {topLevelRightCluster}
+            {includeProvider ? (
+              topLevelRightCluster
+            ) : (
+              <span className="min-w-7 text-right text-xs tabular-nums text-sidebar-muted-foreground">
+                {rightAgeText}
+              </span>
+            )}
           </span>
           {hasHoverControls ? (
             <span
@@ -2287,7 +2296,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       <span
         ref={isRegeneratingTitle ? observeVisibleAnimation : undefined}
         className={cn(
-          "min-w-0 flex-1 truncate text-start text-sm font-semibold text-foreground transition-opacity motion-reduce:transition-none",
+          "min-w-0 truncate text-start text-sm font-semibold text-foreground transition-opacity motion-reduce:transition-none",
           isRegeneratingTitle && "relative text-muted-foreground",
         )}
         dir={textDirection(leadDisplayTitle)}
@@ -2298,16 +2307,50 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         ) : null}
       </span>
     );
+    const leadProviderIcon =
+      providerEntry !== null ? (
+        <span
+          aria-hidden
+          data-testid="sidebar-lead-provider-icon"
+          className="pointer-events-none inline-flex shrink-0 items-center"
+        >
+          <SidebarProviderStack
+            thread={thread}
+            providerEntryByInstanceId={props.providerEntryByInstanceId}
+            iconClassName="opacity-90"
+            currentOnly
+          />
+        </span>
+      ) : null;
+    const leadHostIcon =
+      props.environmentLabel !== null && thread.environmentId !== primaryEnvironmentId ? (
+        <SharedTooltipTrigger
+          render={
+            <span
+              role="img"
+              aria-label={props.environmentLabel}
+              className="inline-flex shrink-0 items-center"
+            />
+          }
+          side="top"
+          label={props.environmentLabel}
+        >
+          <EnvironmentMachineIcon
+            aria-hidden
+            kind={props.environmentMachine}
+            className="size-3.5 shrink-0 text-sidebar-muted-foreground"
+          />
+        </SharedTooltipTrigger>
+      ) : null;
     return (
       <li
         data-thread-item={threadKey}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
-          "list-none py-0.5 [content-visibility:auto]",
+          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)]",
           sortable?.isDragging && "relative z-20",
         )}
-        style={{ ...sortableRootProps.style, containIntrinsicSize: "auto 3.5rem" }}
       >
         <ThreadHoverCardTrigger
           card={detailsTooltip}
@@ -2323,7 +2366,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               aria-current={accessibility.current}
               data-testid={isCard ? "sidebar-row-card" : "sidebar-row-folder"}
               aria-busy={isRegeneratingTitle || undefined}
-              className={cn(rowSurfaceClassName, "px-2 py-1.5")}
+              className={cn(rowSurfaceClassName, "flex h-8 items-center gap-1.5 px-2")}
               onClick={handleClick}
               onPointerEnter={intentPrefetch.onPointerEnter}
               onPointerLeave={intentPrefetch.onPointerLeave}
@@ -2335,34 +2378,27 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             />
           }
         >
-          <div className="relative z-10 flex flex-col">
-            <div className="flex h-5 min-w-0 items-center gap-1.5">
-              {props.leadDetails.toggle}
-              <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-                {leadMarkerIcon}
-                {/* The draft icon trails the name so the name stays over the workers' status icons. */}
-                {pmTitleContent}
-                {draftIndicator}
-                {props.isPinned ? pinButton : null}
-                {hostPressureIcon}
-              </div>
-              {isRegeneratingTitle ? (
-                <span role="status" className="sr-only">
-                  <T>Regenerating title</T>
-                </span>
-              ) : null}
-              {renderTopLevelRightSlot(isCard)}
-            </div>
-            <div className="mt-0.5 flex h-4.5 min-w-0 items-center gap-2">
-              <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden ps-10.5 text-xs text-sidebar-muted-foreground">
-                {props.projectDisplayName ? (
-                  <span className="min-w-0 truncate">{props.projectDisplayName}</span>
-                ) : null}
-                {props.leadDetails.summary}
-              </div>
-              {line2HostIcon}
-            </div>
+          {props.leadDetails.toggle}
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            {leadMarkerIcon}
+            {pmTitleContent}
+            {leadProviderIcon}
+            {draftIndicator}
+            {props.isPinned ? pinButton : null}
+            {hostPressureIcon}
           </div>
+          {isRegeneratingTitle ? (
+            <span role="status" className="sr-only">
+              <T>Regenerating title</T>
+            </span>
+          ) : null}
+          {props.leadDetails.summary ? (
+            <span className="inline-flex shrink-0 items-center text-xs text-sidebar-muted-foreground">
+              {props.leadDetails.summary}
+            </span>
+          ) : null}
+          {leadHostIcon}
+          {renderTopLevelRightSlot(isCard, false)}
         </ThreadHoverCardTrigger>
       </li>
     );

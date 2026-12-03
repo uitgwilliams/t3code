@@ -12522,7 +12522,6 @@
   "18fc8976ddb6783d": ", niepowodzenie",
   "10ae251c9435642b": ", gotowe",
   "ef436cc0f1cee213": ", pracuje",
-  "b4581ef2c95f7549": "{count, plural, one {{count} wątek · najnowszy {age}} few {{count} wątki · najnowszy {age}} many {{count} wątków · najnowszy {age}} other {{count} wątków · najnowszy {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} wątek} few {{count} wątki} many {{count} wątków} other {{count} wątków}}",
   "2c3bb8ccf6c38078": "Ukryj powiadomienie o aktualizacji dostawcy",
   "3cef7762c22f5fb1": "Ukryj do zmiany stanu dostawcy",

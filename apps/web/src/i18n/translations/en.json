@@ -12522,7 +12522,6 @@
   "18fc8976ddb6783d": ", failed",
   "10ae251c9435642b": ", done",
   "ef436cc0f1cee213": ", working",
-  "b4581ef2c95f7549": "{count, plural, one {{count} thread · newest {age}} other {{count} threads · newest {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} thread} other {{count} threads}}",
   "2c3bb8ccf6c38078": "Dismiss provider update notice",
   "3cef7762c22f5fb1": "Dismiss until provider status changes",

@@ -1534,8 +1534,17 @@ it.each([
     vi.mocked(useEnvironmentIdentities).mockReturnValue([
       { environmentId: active.environmentId, label: "server" },
     ]);
+    const previousPrimaryEnv = vi.mocked(usePrimaryEnvironmentId).getMockImplementation();
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(EnvironmentId.make("this-device"));
     using _restoreEnv = {
-      [Symbol.dispose]: () => vi.mocked(useEnvironmentIdentities).mockRestore(),
+      [Symbol.dispose]: () => {
+        vi.mocked(useEnvironmentIdentities).mockRestore();
+        if (previousPrimaryEnv) {
+          vi.mocked(usePrimaryEnvironmentId).mockImplementation(previousPrimaryEnv);
+        } else {
+          vi.mocked(usePrimaryEnvironmentId).mockRestore();
+        }
+      },
     };
     const previousServerConfigs = vi.mocked(useServerConfigs).getMockImplementation();
     using _restoreServerConfigs = {
@@ -1624,7 +1633,7 @@ it.each([
 describe("PM sidebar redesign", () => {
   const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
 
-  it("removes resolved PM projects from Projects and renders leaderless projects with two lines and no folder icons", async () => {
+  it("removes resolved PM projects from Projects and renders leaderless projects on one line without folder icons", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -1653,6 +1662,15 @@ describe("PM sidebar redesign", () => {
       { environmentId: pmProject.environmentId, label: "uit-gwserver" },
     ]);
     stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    const previousPrimaryEnv = vi.mocked(usePrimaryEnvironmentId).getMockImplementation();
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(EnvironmentId.make("this-device"));
+    stack.defer(() => {
+      if (previousPrimaryEnv) {
+        vi.mocked(usePrimaryEnvironmentId).mockImplementation(previousPrimaryEnv);
+      } else {
+        vi.mocked(usePrimaryEnvironmentId).mockRestore();
+      }
+    });
     vi.mocked(useProjects).mockReturnValue([
       { ...pmProject, leadThreadId: pm.id },
       leaderlessProject,
@@ -1675,16 +1693,22 @@ describe("PM sidebar redesign", () => {
     const list = screen.container.querySelector("ul")!;
     expect(list.querySelector(".lucide-folder")).toBeNull();
     expect(list.querySelector('[data-testid="project-favicon"]')).toBeNull();
-    expect(folders[0]?.textContent).toMatch(/2 threads · newest/);
+    expect(folders[0]?.textContent).not.toMatch(/threads?\s*·\s*newest/);
 
     const folderButton = folders[0]!.querySelector("button")!;
+    expect(folderButton.getBoundingClientRect().height).toBeLessThanOrEqual(36);
     const countSpan = [...folderButton.querySelectorAll("span")].find(
       (span) => span.textContent === "2",
     )!;
     const hostIcon = folderButton.querySelector('[role="img"][aria-label="uit-gwserver"]')!;
-    expect(
-      Math.abs(countSpan.getBoundingClientRect().right - hostIcon.getBoundingClientRect().right),
-    ).toBeLessThanOrEqual(2);
+    const ageSpan = folderButton.querySelector<HTMLElement>(".min-w-7.text-right")!;
+    expect(ageSpan.textContent?.trim()).not.toBe("");
+    const buttonMidY =
+      folderButton.getBoundingClientRect().top + folderButton.getBoundingClientRect().height / 2;
+    for (const el of [countSpan, hostIcon, ageSpan]) {
+      const rect = el.getBoundingClientRect();
+      expect(Math.abs(rect.top + rect.height / 2 - buttonMidY)).toBeLessThanOrEqual(4);
+    }
   });
 
   it("navigates on PM click, toggles only via chevron and ArrowRight/ArrowLeft, and persists expansion", async () => {
@@ -1892,6 +1916,15 @@ describe("PM sidebar redesign", () => {
       { environmentId: envId, label: "uit-gwserver" },
     ]);
     stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    const previousPrimaryEnv = vi.mocked(usePrimaryEnvironmentId).getMockImplementation();
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(EnvironmentId.make("this-device"));
+    stack.defer(() => {
+      if (previousPrimaryEnv) {
+        vi.mocked(usePrimaryEnvironmentId).mockImplementation(previousPrimaryEnv);
+      } else {
+        vi.mocked(usePrimaryEnvironmentId).mockRestore();
+      }
+    });
     vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: pm.id }]);
     vi.mocked(useQuietThreadShells).mockReturnValue([pinnedThread, pm, w1, w2, w3]);
 
@@ -1913,25 +1946,24 @@ describe("PM sidebar redesign", () => {
     expect(pmNameEl.className).toContain("font-semibold");
     const pmRowEl = pmNameEl.closest<HTMLElement>("[data-sidebar-row]")!;
     expect(pmRowEl.getAttribute("aria-label")).toContain("G3 PM");
-    const pmProjectEl = [...pmRowEl.querySelectorAll("span")].find(
-      (span) => span.textContent === "t3code",
-    )!;
+    expect(pmRowEl.textContent).not.toContain("t3code");
     const w1Key = scopedThreadKey(scopeThreadRef(w1.environmentId, w1.id));
     const w1RowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w1Key}"]`)!;
 
     await expect
       .element(screen.getByTestId(`sidebar-draft-indicator-${pm.id}`))
       .toBeInTheDocument();
-    const pmNameLeft = pmNameEl.getBoundingClientRect().left;
-    expect(Math.abs(pmProjectEl.getBoundingClientRect().left - pmNameLeft)).toBeLessThanOrEqual(2);
 
-    // Check right-edge alignment (age on Line 1 of PM/workers, host icon on Line 2 of PM).
+    // Check single-line PM layout and right-edge alignment with workers.
     const pmHostEl = pmRowEl.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwserver"]')!;
     const pmAgeEl = pmRowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
     const w1AgeEl = w1RowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
     expect(
-      Math.abs(pmHostEl.getBoundingClientRect().right - pmAgeEl.getBoundingClientRect().right),
-    ).toBeLessThanOrEqual(2);
+      Math.abs(pmRowEl.getBoundingClientRect().height - w1RowEl.getBoundingClientRect().height),
+    ).toBeLessThanOrEqual(1);
+    expect(pmHostEl.getBoundingClientRect().right).toBeLessThanOrEqual(
+      pmAgeEl.getBoundingClientRect().left + 1,
+    );
     expect(
       Math.abs(w1AgeEl.getBoundingClientRect().right - pmAgeEl.getBoundingClientRect().right),
     ).toBeLessThanOrEqual(2);
@@ -1945,12 +1977,18 @@ describe("PM sidebar redesign", () => {
     const prLink = screen.getByRole("link", { name: /PR #4242/ });
     await expect.element(prLink).toBeInTheDocument();
     expect(pinnedRowEl.contains(prLink.element())).toBe(true);
+    const pmProviderSlot = pmRowEl.querySelector<HTMLElement>(
+      '[data-testid="sidebar-lead-provider-icon"]',
+    );
+    expect(pmProviderSlot?.querySelector("svg")).not.toBeNull();
+    expect(pmNameEl.getBoundingClientRect().right).toBeLessThanOrEqual(
+      pmProviderSlot!.getBoundingClientRect().left + 1,
+    );
     const w2Key = scopedThreadKey(scopeThreadRef(w2.environmentId, w2.id));
     const w3Key = scopedThreadKey(scopeThreadRef(w3.environmentId, w3.id));
     const w3RowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w3Key}"]`)!;
     for (const [label, rowEl] of [
       ["pinned", pinnedRowEl],
-      ["pm", pmRowEl],
       ["w1", w1RowEl],
       ["w2", screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w2Key}"]`)!],
       ["w3", w3RowEl],
@@ -3286,11 +3324,10 @@ describe("PM sidebar hub", () => {
 
     const generalFolder = folders[0]!;
     const generalToggle = generalFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-    expect(generalToggle.children).toHaveLength(1);
     expect(generalFolder.textContent?.trim()).toBe("General");
     expect(generalFolder.textContent).not.toMatch(/\bthreads?\b/i);
     expect(generalFolder.textContent).not.toMatch(/\d/);
-    expect(generalToggle.firstElementChild?.lastElementChild?.textContent).toBe("");
+    expect(generalToggle.lastElementChild?.textContent).toBe("");
 
     const chevronIcon = generalToggle.querySelector("svg.lucide-chevron-down");
     const folderIcon = generalToggle.querySelector("svg.lucide-folder");
@@ -3308,20 +3345,23 @@ describe("PM sidebar hub", () => {
     // Collapsing General keeps the single-line header with its folder icon, inline host icons, and no count.
     await screen.getByRole("button", { name: /^General/ }).click();
     expect(generalToggle.getAttribute("aria-expanded")).toBe("false");
-    expect(generalToggle.children).toHaveLength(1);
     expect(generalFolder.textContent).not.toMatch(/\bthreads?\b/i);
     expect(generalFolder.textContent).not.toMatch(/\d/);
-    expect(generalToggle.firstElementChild?.lastElementChild?.textContent).toBe("");
+    expect(generalToggle.lastElementChild?.textContent).toBe("");
     expect(generalToggle.querySelector("svg.lucide-folder")).not.toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="Server"]')).not.toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).not.toBeNull();
 
-    // Non-General project folders keep their Line 1 count, two-line subtitle, and omit the folder icon.
+    // Non-General project folders render on one line with count and newest age, omit the folder icon and local host icon.
     const websiteFolder = folders[1]!;
     const websiteToggle = websiteFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-    expect(websiteToggle.children).toHaveLength(2);
-    expect(websiteToggle.firstElementChild?.lastElementChild?.textContent).toBe("2");
-    expect(websiteToggle.children[1]?.textContent).toMatch(/2 threads · newest/);
+    expect(websiteToggle.textContent).toContain("Website");
+    expect(websiteToggle.textContent).not.toMatch(/threads?\s*·\s*newest/);
+    expect(
+      [...websiteToggle.querySelectorAll("span")].some((span) => span.textContent === "2"),
+    ).toBe(true);
+    expect(websiteToggle.lastElementChild?.textContent?.trim()).not.toBe("");
+    expect(websiteToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
     expect(websiteFolder.querySelector("svg.lucide-folder")).toBeNull();
   });
 
@@ -4125,7 +4165,7 @@ describe("PM sidebar hub", () => {
   });
 
   it.each([true, false])(
-    "keeps ordinary folder rows single-line with inline metadata and one current provider icon while PM rows stay multiline (multilineRows=%s)",
+    "keeps ordinary folder rows and PM rows single-line with one current provider icon (multilineRows=%s)",
     async (multilineRows) => {
       using stack = new DisposableStack();
       const style = document.createElement("style");
@@ -4305,12 +4345,14 @@ describe("PM sidebar hub", () => {
 
       const pmTitleEl = screen.getByText("G3", { exact: true }).element();
       const pmRowEl = pmTitleEl.closest<HTMLElement>("[data-sidebar-row]")!;
-      const pmProjectEl = [...pmRowEl.querySelectorAll("span")].find(
-        (span) => span.textContent === "t3code",
-      )!;
-      expect(pmRowEl.getBoundingClientRect().height).toBeGreaterThan(folderRowRect.height + 8);
-      expect(pmProjectEl.getBoundingClientRect().top).toBeGreaterThanOrEqual(
-        pmTitleEl.getBoundingClientRect().bottom - 2,
+      expect(pmRowEl.textContent).not.toContain("t3code");
+      expect(pmRowEl.getBoundingClientRect().height).toBeLessThanOrEqual(folderRowRect.height);
+      const pmProviderIcon = pmRowEl.querySelector<HTMLElement>(
+        '[data-testid="sidebar-lead-provider-icon"]',
+      );
+      expect(pmProviderIcon?.querySelectorAll("svg")).toHaveLength(1);
+      expect(pmTitleEl.getBoundingClientRect().right).toBeLessThanOrEqual(
+        pmProviderIcon!.getBoundingClientRect().left + 1,
       );
     },
   );
