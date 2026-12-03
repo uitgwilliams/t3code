@@ -304,7 +304,9 @@ import {
   type SidebarSweepAction,
 } from "./sidebar/SidebarThreadRow";
 import {
+  consolidateGeneralFolderGroups,
   generalHostShowAllKey,
+  isGeneralFolderGroup,
   planGeneralHostSections,
   SidebarGeneralHostHeader,
 } from "./sidebar/SidebarGeneralHostHeader";
@@ -573,14 +575,20 @@ function useSidebarThreads(input: {
     false,
     Schema.Boolean,
   );
+  const effectiveFolderGroups =
+    folderGroups === null
+      ? null
+      : consolidateGeneralFolderGroups(folderGroups, primaryEnvironmentId);
   // Shared with the old per-project sidebar, so folders keep their open state.
-  const collapsedFolders = useUiStateStore(
+  const collapsedFolderKeys = useUiStateStore(
     useShallow(
       (store) =>
-        folderGroups?.filter(
-          (group) =>
-            !resolveProjectExpanded(store.projectExpandedById, sidebarFolderExpansionKeys(group)),
-        ) ?? [],
+        effectiveFolderGroups
+          ?.filter(
+            (group) =>
+              !resolveProjectExpanded(store.projectExpandedById, sidebarFolderExpansionKeys(group)),
+          )
+          .map((group) => group.projectKey) ?? [],
     ),
   );
   const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
@@ -627,9 +635,9 @@ function useSidebarThreads(input: {
     connectedEnvironmentIds,
     optimisticDrop,
     workingShelfEnabled,
-    folderGroups,
+    folderGroups: effectiveFolderGroups,
     clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
-    collapsedFolders,
+    collapsedFolderKeys,
     keepEmptyFolders,
     showAllFolderKeys,
     routeRowThreadKey,
@@ -707,7 +715,7 @@ function useSidebarThreads(input: {
     }) ?? null;
   const folderThreads = (general: boolean) =>
     projectFolders?.flatMap((folder) =>
-      (folder.group.title === "General") === general ? folder.threads : [],
+      isGeneralFolderGroup(folder.group) === general ? folder.threads : [],
     ) ?? [];
   const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
   const leadDisplay = new Map(
@@ -873,7 +881,7 @@ function useSidebarThreads(input: {
 function useSidebarThreadPlan(
   input: Omit<SidebarThreadPartitionInput, "sortActiveBySend"> & {
     readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
-    readonly collapsedFolders: readonly SidebarProjectSnapshot[];
+    readonly collapsedFolderKeys: readonly string[];
     readonly keepEmptyFolders: boolean;
     readonly showAllFolderKeys: ReadonlySet<string>;
     readonly routeRowThreadKey: string | null;
@@ -895,7 +903,7 @@ function useSidebarThreadPlan(
     workingShelfEnabled,
     folderGroups,
     clockKey,
-    collapsedFolders,
+    collapsedFolderKeys,
     keepEmptyFolders,
     showAllFolderKeys,
     routeRowThreadKey,
@@ -969,7 +977,7 @@ function useSidebarThreadPlan(
   const visibleSnoozedThreads = snoozedShelfExpanded
     ? snoozedCandidates
     : routeThreadOnly(snoozedCandidates, shelfRouteThreadKey);
-  const collapsedFolderSet = new Set(collapsedFolders);
+  const collapsedFolderSet = new Set(collapsedFolderKeys);
   const leaderlessFolderGroups =
     folderGroups === null
       ? null
@@ -996,14 +1004,14 @@ function useSidebarThreadPlan(
           (group) =>
             keepEmptyFolders ||
             (group.pinned && !group.archived) ||
-            (group.title === "General" && group.memberProjects.length > 1) ||
+            (isGeneralFolderGroup(group) && !group.archived) ||
             group.memberProjects.some(
               (project) =>
                 project.leadThreadId != null &&
                 !resolvedLeadProjectKeys.has(`${project.environmentId}:${project.id}`),
             ),
         ).map((folder) => {
-          const collapsed = collapsedFolderSet.has(folder.group);
+          const collapsed = collapsedFolderSet.has(folder.group.projectKey);
           const retained = (thread: EnvironmentThreadShell) =>
             threadShellKey(thread) === routeRowThreadKey;
           return {
@@ -4328,7 +4336,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     };
                     const renderFolders = (general: boolean) => {
                       for (const folder of projectFolders ?? []) {
-                        if ((folder.group.title === "General") !== general) continue;
+                        if (isGeneralFolderGroup(folder.group) !== general) continue;
                         const folderRow = sidebarFolderRowId(folder.group.projectKey);
                         const hosts = [
                           ...new Set(

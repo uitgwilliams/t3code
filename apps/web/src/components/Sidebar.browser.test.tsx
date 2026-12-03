@@ -2562,6 +2562,209 @@ describe("PM sidebar hub", () => {
       .not.toBeInTheDocument();
   });
 
+  it("renders one General block at the top with host sub-headers and + actions when two ungrouped General projects have only settled or no threads", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const serverEnv = EnvironmentId.make("env-server");
+    const macEnv = EnvironmentId.make("env-macbook");
+    const serverGeneral: Project = {
+      ...project("general-server"),
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      repositoryIdentity: null,
+      title: "General",
+    };
+    const macGeneral: Project = {
+      ...project("general-mac"),
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      repositoryIdentity: null,
+      title: "General",
+    };
+    const haloDispatch: Project = {
+      ...project("halo-dispatch"),
+      environmentId: serverEnv,
+      title: "Halo Dispatch",
+    };
+    const bitlocker: Project = {
+      ...project("uit-ninja-bitlocker"),
+      environmentId: serverEnv,
+      title: "UIT-Ninja-Bitlocker",
+    };
+
+    const settledGeneralThread = {
+      ...makeThreadFixture({
+        id: ThreadId.make("general-settled-1"),
+        environmentId: serverEnv,
+        projectId: serverGeneral.id,
+        title: "Old server note",
+        updatedAt: "2026-11-30T17:00:00.000Z",
+      }),
+      settledOverride: "settled" as const,
+      settledAt: "2026-11-30T17:30:00.000Z",
+    };
+    const haloThread = makeThreadFixture({
+      id: ThreadId.make("halo-active-1"),
+      environmentId: serverEnv,
+      projectId: haloDispatch.id,
+      title: "Halo ticket",
+      updatedAt: "2026-11-30T18:50:00.000Z",
+    });
+    const bitlockerThread = makeThreadFixture({
+      id: ThreadId.make("bitlocker-active-1"),
+      environmentId: serverEnv,
+      projectId: bitlocker.id,
+      title: "Bitlocker audit",
+      updatedAt: "2026-11-30T18:40:00.000Z",
+    });
+
+    const handleNewThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(serverEnv, serverGeneral.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread,
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(serverEnv);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([serverEnv, macEnv]);
+    stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: serverEnv, label: "Server" },
+      { environmentId: macEnv, label: "MacBook" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useEnvironmentMachines).mockReturnValue(
+      new Map([
+        [serverEnv, "server" as const],
+        [macEnv, "laptop" as const],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
+    const serverConfig = {
+      environment: { capabilities: {} },
+    } as unknown as EnvironmentServerConfig;
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [serverEnv, serverConfig],
+        [macEnv, serverConfig],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([haloDispatch, serverGeneral, bitlocker, macGeneral]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      settledGeneralThread,
+      haloThread,
+      bitlockerThread,
+    ]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const folders = [
+      ...screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]'),
+    ];
+    expect(folders.map((folder) => folder.textContent)).toEqual([
+      expect.stringContaining("General"),
+      expect.stringContaining("Halo Dispatch"),
+      expect.stringContaining("UIT-Ninja-Bitlocker"),
+    ]);
+
+    const hostHeaders = [
+      ...screen.container.querySelectorAll<HTMLElement>(
+        '[data-testid="sidebar-general-host-header"]',
+      ),
+    ];
+    expect(hostHeaders).toHaveLength(2);
+    expect(hostHeaders[0]?.textContent).toContain("Server");
+    expect(hostHeaders[1]?.textContent).toContain("MacBook");
+
+    const serverPlus = screen.getByRole("button", { name: "New chat on Server" });
+    const macPlus = screen.getByRole("button", { name: "New chat on MacBook" });
+    await expect.element(serverPlus).toBeEnabled();
+    await expect.element(macPlus).toBeEnabled();
+    await serverPlus.click();
+    expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(serverEnv, serverGeneral.id));
+    await macPlus.click();
+    expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(macEnv, macGeneral.id));
+
+    // Collapsing the merged General folder hides host sub-headers; clicking again restores them.
+    const generalToggle = screen.getByRole("button", { name: /^General/ });
+    await generalToggle.click();
+    expect(
+      screen.container.querySelectorAll('[data-testid="sidebar-general-host-header"]'),
+    ).toHaveLength(0);
+    await generalToggle.click();
+    expect(
+      screen.container.querySelectorAll('[data-testid="sidebar-general-host-header"]'),
+    ).toHaveLength(2);
+  });
+
+  it("renders General at the top when a single General project has only settled threads", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const generalProject = { ...project("general-solo"), title: "General" };
+    const alphaProject = { ...project("alpha-repo"), title: "Alpha" };
+    const zetaProject = { ...project("zeta-repo"), title: "Zeta" };
+
+    const settledGeneralThread = {
+      ...threadShell(generalProject.id, 470),
+      title: "Settled general chat",
+      settledOverride: "settled" as const,
+      settledAt: "2026-11-30T17:00:00.000Z",
+    };
+    const alphaThread = { ...threadShell(alphaProject.id, 471), title: "Alpha task" };
+    const zetaThread = { ...threadShell(zetaProject.id, 472), title: "Zeta task" };
+
+    const serverConfig = {
+      environment: { capabilities: {} },
+    } as unknown as EnvironmentServerConfig;
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[generalProject.environmentId, serverConfig]]),
+    );
+    stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([alphaProject, generalProject, zetaProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      settledGeneralThread,
+      alphaThread,
+      zetaThread,
+    ]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const folders = [
+      ...screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]'),
+    ];
+    expect(folders.map((folder) => folder.textContent)).toEqual([
+      expect.stringContaining("General"),
+      expect.stringContaining("Alpha"),
+      expect.stringContaining("Zeta"),
+    ]);
+    expect(
+      screen.container.querySelectorAll('[data-testid="sidebar-general-host-header"]'),
+    ).toHaveLength(0);
+  });
+
   it("does not jump to the Settled shelf on ArrowLeft from an unpinned settled PM lead under Projects", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
