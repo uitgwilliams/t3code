@@ -155,10 +155,16 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
     """Return (structured_items, fallback_tail_lines)."""
     lines = [strip_ansi(line) for line in log_text.splitlines()]
     items: list[str] = []
+    seen_identities: set[tuple[str, ...]] = set()
     pkg_dir: str | None = None
     last_oxc_diag: str | None = None
     in_knip_section: str | None = None
     oxfmt_candidates: list[str] = []
+
+    def add_item(identity: tuple[str, ...], display: str) -> None:
+        if identity not in seen_identities:
+            seen_identities.add(identity)
+            items.append(display)
 
     for line in lines:
         stripped = line.strip()
@@ -177,7 +183,7 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
             rel = qualify_pkg_path(to_relpath(vitest_fail.group(1), workspace), pkg_dir, workspace)
             test_name = (vitest_fail.group(2) or "").strip()
             entry = f"{md_code(rel)} — {escape_md(truncate(test_name))}" if test_name else md_code(rel)
-            items.append(entry)
+            add_item(("vitest", rel, collapse_inline(test_name)), entry)
             continue
 
         # TypeScript / effect-tsgo errors (ignore suggestions/warnings).
@@ -185,8 +191,11 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
         if ts_match:
             rel = qualify_pkg_path(to_relpath(ts_match.group(1), workspace), pkg_dir, workspace)
             loc = f"{rel}:{ts_match.group(2)}:{ts_match.group(3)}"
-            items.append(
-                f"{md_code(loc)} — {escape_md(ts_match.group(4))}: {escape_md(truncate(ts_match.group(5)))}"
+            code = ts_match.group(4)
+            msg = ts_match.group(5)
+            add_item(
+                ("ts", loc, code, collapse_inline(msg)),
+                f"{md_code(loc)} — {escape_md(code)}: {escape_md(truncate(msg))}",
             )
             continue
 
@@ -197,21 +206,21 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
 
         oxc_diag = OXC_DIAG_RE.match(line)
         if oxc_diag:
-            last_oxc_diag = truncate(oxc_diag.group(1))
+            last_oxc_diag = collapse_inline(oxc_diag.group(1))
             continue
 
         oxc_loc = OXC_LOCATION_RE.match(line)
         if oxc_loc and last_oxc_diag:
             rel = to_relpath(oxc_loc.group(1), workspace)
             loc = f"{rel}:{oxc_loc.group(2)}:{oxc_loc.group(3)}"
-            items.append(f"{md_code(loc)} — {escape_md(last_oxc_diag)}")
+            add_item(("oxc", loc, last_oxc_diag), f"{md_code(loc)} — {escape_md(truncate(last_oxc_diag))}")
             last_oxc_diag = None
             continue
 
         # Oxfmt unformatted files list: file paths immediately preceding `Format issues found`.
         if "Format issues found" in stripped and oxfmt_candidates:
             for candidate in oxfmt_candidates:
-                items.append(f"{md_code(candidate)} — formatting")
+                add_item(("oxfmt", candidate), f"{md_code(candidate)} — formatting")
             oxfmt_candidates = []
             continue
         if key == "lint" and re.match(r"^(?:apps|packages|scripts|native|infra|\.github)/\S+\.[A-Za-z0-9]+$", stripped):
@@ -224,30 +233,38 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
             in_knip_section = knip_sec.group(1)
             continue
         if in_knip_section and not stripped.startswith(("Configuration", "$ ")):
-            items.append(f"{escape_md(in_knip_section)}: {md_code(truncate(stripped))}")
+            add_item(
+                ("knip", in_knip_section, collapse_inline(stripped)),
+                f"{escape_md(in_knip_section)}: {md_code(truncate(stripped))}",
+            )
             continue
 
         # Cargo fmt / cargo test.
         cargo_fmt = CARGO_FMT_DIFF_RE.match(stripped)
         if cargo_fmt:
             rel = to_relpath(cargo_fmt.group(1), workspace)
-            items.append(f"{md_code(f'{rel}:{cargo_fmt.group(2)}')} — rustfmt diff")
+            add_item(
+                ("cargo-fmt", rel, cargo_fmt.group(2)),
+                f"{md_code(f'{rel}:{cargo_fmt.group(2)}')} — rustfmt diff",
+            )
             continue
 
         cargo_test = CARGO_TEST_FAIL_RE.match(stripped)
         if cargo_test:
-            items.append(f"{md_code(cargo_test.group(1))} — FAILED")
+            add_item(("cargo-test", cargo_test.group(1)), f"{md_code(cargo_test.group(1))} — FAILED")
             continue
 
         # Node --test and Python unittest.
         if key in ("test-release", "test-preview"):
             node_fail = NODE_TEST_FAIL_RE.match(line)
             if node_fail and not node_fail.group(1).startswith("failing tests"):
-                items.append(escape_md(truncate(node_fail.group(1))))
+                msg = node_fail.group(1)
+                add_item(("node-test", collapse_inline(msg)), escape_md(truncate(msg)))
                 continue
             py_fail = PY_UNITTEST_FAIL_RE.match(stripped)
             if py_fail:
-                items.append(escape_md(truncate(py_fail.group(1))))
+                msg = py_fail.group(1)
+                add_item(("py-test", collapse_inline(msg)), escape_md(truncate(msg)))
                 continue
 
         # Build / Vite / Rolldown / general error lines mentioning a file.
@@ -259,9 +276,13 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
                 continue
             paths = FILE_PATH_RE.findall(stripped)
             if paths:
-                items.append(f"{md_code(to_relpath(paths[0], workspace))} — {escape_md(truncate(stripped))}")
+                rel_path = to_relpath(paths[0], workspace)
+                add_item(
+                    ("error", rel_path, collapse_inline(stripped)),
+                    f"{md_code(rel_path)} — {escape_md(truncate(stripped))}",
+                )
             else:
-                items.append(escape_md(truncate(stripped)))
+                add_item(("error", "", collapse_inline(stripped)), escape_md(truncate(stripped)))
 
     # Secondary check for Vitest `❯ file:line:col` lines if `FAIL` lines weren't captured.
     if not items and key.startswith(("test-", "web-")):
@@ -270,7 +291,7 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
             if arrow:
                 rel = qualify_pkg_path(to_relpath(arrow.group(1), workspace), pkg_dir, workspace)
                 loc = f"{rel}:{arrow.group(2)}" if arrow.group(2) else rel
-                items.append(md_code(loc))
+                add_item(("vitest-arrow", loc), md_code(loc))
 
     # Secondary check for file paths in build/lint/i18n/graphql logs when no error regex matched.
     if not items:
@@ -278,7 +299,7 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
             [to_relpath(m, workspace) for line in lines for m in FILE_PATH_RE.findall(line)]
         )
         for path in found_paths[:MAX_ITEMS_PER_STEP]:
-            items.append(md_code(path))
+            add_item(("path", path), md_code(path))
 
     tail = [
         line.rstrip()
@@ -286,7 +307,7 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
         if line.strip() and not line.strip().startswith("##[")
     ][-MAX_TAIL_LINES:]
 
-    return dedupe_preserve(items), tail
+    return items, tail
 
 
 def load_failed_steps(reports_dir: Path) -> list[tuple[str, str, int]]:
@@ -358,17 +379,32 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.summary:
         summary_path = Path(args.summary)
-        summary_path.parent.mkdir(parents=True, exist_ok=True)
-        with summary_path.open("a", encoding="utf-8", errors="replace") as fh:
-            if summary_path.exists() and summary_path.stat().st_size > 0:
-                fh.write("\n")
-            fh.write(markdown)
+        try:
+            summary_path.parent.mkdir(parents=True, exist_ok=True)
+            with summary_path.open("a", encoding="utf-8", errors="replace") as fh:
+                if summary_path.exists() and summary_path.stat().st_size > 0:
+                    fh.write("\n")
+                fh.write(markdown)
+        except OSError as exc:
+            print(
+                f"failure-summary: failed to write summary to {sanitize_text(str(summary_path))}: {sanitize_text(str(exc))}",
+                file=sys.stderr,
+            )
+            return 0
     else:
         stdout_encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
         safe_out = markdown.encode(stdout_encoding, errors="replace").decode(
             stdout_encoding, errors="replace"
         )
-        sys.stdout.write(safe_out)
+        try:
+            sys.stdout.write(safe_out)
+            sys.stdout.flush()
+        except OSError as exc:
+            print(
+                f"failure-summary: failed to write summary to stdout: {sanitize_text(str(exc))}",
+                file=sys.stderr,
+            )
+            return 0
     return 0
 
 

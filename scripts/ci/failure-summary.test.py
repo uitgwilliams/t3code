@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import importlib.util
+import io
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SUMMARY_SCRIPT = SCRIPT_DIR / "failure-summary.py"
@@ -31,9 +35,6 @@ class FailureSummaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             reports = Path(tmp)
             (reports / "web-unit.log").write_text("all tests passed\n", encoding="utf-8")
-            (reports / "vitest-web-unit.json").write_text(
-                '{"success": false, "numFailedTests": 1, "testResults": []}', encoding="utf-8"
-            )
             self.assertEqual(summary.render_summary("Check", reports, None), "")
 
     def test_multi_package_vitest_log_qualifies_package_path(self) -> None:
@@ -359,6 +360,89 @@ class FailureSummaryTests(unittest.TestCase):
                 (tee_both_reports / "failed-steps.tsv").read_text(encoding="utf-8"),
                 "tee-both\tTee both\t7\n",
             )
+
+    def test_dedupe_uses_untruncated_identity_for_long_titles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            shared_prefix = "suite > " + "a" * 195
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        f" FAIL  /work/t3code/apps/web/src/long.test.ts > {shared_prefix} first case",
+                        f" FAIL  /work/t3code/apps/web/src/long.test.ts > {shared_prefix} second case",
+                        f" FAIL  /work/t3code/apps/web/src/long.test.ts > {shared_prefix} first case",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, Path("/work/t3code"))
+            bullets = [line for line in md.splitlines() if line.startswith("- `apps/web/src/long.test.ts` — ")]
+            self.assertEqual(len(bullets), 2)
+            for bullet in bullets:
+                self.assertTrue(bullet.endswith("…"))
+
+    def test_summary_write_oserror_warns_and_exits_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                " FAIL  /work/t3code/apps/web/src/full.test.ts > disk full case\n",
+                encoding="utf-8",
+            )
+
+            out_file = reports / "summary.md"
+            real_open = Path.open
+
+            def failing_open(path_self: Path, *args, **kwargs):
+                if path_self == out_file:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real_open(path_self, *args, **kwargs)
+
+            err = io.StringIO()
+            with (
+                mock.patch.object(Path, "open", autospec=True, side_effect=failing_open),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = summary.main(
+                    [
+                        "--job",
+                        "Check",
+                        "--reports-dir",
+                        str(reports),
+                        "--workspace",
+                        "/work/t3code",
+                        "--summary",
+                        str(out_file),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("failure-summary:", err.getvalue())
+            self.assertIn("No space left on device", err.getvalue())
+
+            if Path("/dev/full").exists():
+                proc = subprocess.run(
+                    [
+                        "python3",
+                        "-B",
+                        str(SUMMARY_SCRIPT),
+                        "--job",
+                        "Check",
+                        "--reports-dir",
+                        str(reports),
+                        "--workspace",
+                        "/work/t3code",
+                        "--summary",
+                        "/dev/full",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0)
+                self.assertIn("failure-summary:", proc.stderr)
 
 
 if __name__ == "__main__":
