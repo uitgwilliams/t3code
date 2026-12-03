@@ -2,11 +2,14 @@ import type { PullRequestCheck, PullRequestDetail } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  advanceObservedPullRequestHead,
   classifyPullRequestChecks,
+  latestPullRequestHeadUpdatedAt,
   pullRequestCheckDisplayName,
   pullRequestChecksRefreshIntervalMs,
   pullRequestChecksRollupState,
   resolvePullRequestDetailChecks,
+  resolvePullRequestPanelChecksPolling,
   resolvePullRequestSummaryChecksState,
   shouldPollPullRequestChecks,
   shouldPollPullRequestDraftState,
@@ -293,5 +296,156 @@ describe("pullRequestChecksRefreshIntervalMs", () => {
         checks: [check("success")],
       }),
     ).toBe("passing");
+  });
+
+  it("resolves panel checks polling across head timing, providers, and refreshability", () => {
+    expect(
+      latestPullRequestHeadUpdatedAt(
+        "2026-11-27T17:00:00Z",
+        "2026-11-27T18:59:30Z",
+        "2026-11-27T18:00:00Z",
+      ),
+    ).toBe("2026-11-27T18:59:30Z");
+    expect(latestPullRequestHeadUpdatedAt(null, undefined, "")).toBeUndefined();
+
+    const now = Date.parse("2026-11-27T19:00:00Z");
+    expect(
+      pullRequestChecksRefreshIntervalMs([], {
+        provider: "azure-devops",
+        observedAt: now,
+        headUpdatedAt: "2026-11-27T18:00:00Z",
+      }),
+    ).toBe(45_000);
+    expect(
+      pullRequestChecksRefreshIntervalMs([], {
+        provider: "tanstack-source",
+        observedAt: now,
+        headUpdatedAt: "2026-11-27T18:00:00Z",
+      }),
+    ).toBe(45_000);
+
+    const shaA = "a".repeat(40);
+    const shaB = "b".repeat(40);
+    const initialHead = advanceObservedPullRequestHead(
+      { scopeKey: "pr#1", headSha: undefined, changedAt: undefined },
+      { scopeKey: "pr#1", headSha: shaA, observedAt: now },
+    );
+    expect(initialHead).toEqual({ scopeKey: "pr#1", headSha: shaA, changedAt: undefined });
+    const pushedHead = advanceObservedPullRequestHead(initialHead, {
+      scopeKey: "pr#1",
+      headSha: shaB,
+      observedAt: now + 120_000,
+    });
+    expect(pushedHead).toEqual({ scopeKey: "pr#1", headSha: shaB, changedAt: now + 120_000 });
+    expect(
+      advanceObservedPullRequestHead(pushedHead, {
+        scopeKey: "pr#1",
+        headSha: shaB,
+        observedAt: now + 165_000,
+      }),
+    ).toBe(pushedHead);
+
+    expect(
+      resolvePullRequestPanelChecksPolling({
+        state: "open",
+        isDraft: false,
+        provider: "github",
+        checks: [],
+        checksObservedAt: now,
+        headUpdatedAt: "2026-11-27T18:50:00Z",
+        checksHeadSha: shaA,
+        checksUpdatedAt: "2026-11-27T18:50:00Z",
+      }),
+    ).toEqual({ pollDraftState: false, intervalMs: 120_000 });
+
+    expect(
+      resolvePullRequestPanelChecksPolling({
+        state: "open",
+        isDraft: false,
+        provider: "github",
+        checks: [],
+        checksObservedAt: now,
+        headUpdatedAt: "2026-11-27T18:58:00Z",
+        checksHeadSha: shaA,
+        checksUpdatedAt: "2026-11-27T18:58:00Z",
+      }),
+    ).toEqual({ pollDraftState: false, intervalMs: 90_000 });
+
+    // A new SHA first seen 110s after the push restarts 45s polling from first observation.
+    expect(
+      resolvePullRequestPanelChecksPolling({
+        state: "open",
+        isDraft: false,
+        provider: "github",
+        checks: [],
+        checksObservedAt: now,
+        headUpdatedAt: "2026-11-27T18:58:10Z",
+        checksHeadSha: shaB,
+        checksUpdatedAt: "2026-11-27T18:58:10Z",
+        headObservedAt: now,
+      }),
+    ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
+
+    // Checks without their own observedAt must not borrow detail.observedAt to back off.
+    expect(
+      resolvePullRequestPanelChecksPolling({
+        state: "open",
+        isDraft: false,
+        provider: "github",
+        checks: [],
+        observedAt: now,
+        headUpdatedAt: "2026-11-27T18:50:00Z",
+        checksHeadSha: shaA,
+        checksUpdatedAt: "2026-11-27T18:50:00Z",
+      }),
+    ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
+
+    // If checks supply a headSha without updatedAt and detail has an old updatedAt without a SHA,
+    // never trust the unattached timestamp to back off to 120s.
+    expect(
+      resolvePullRequestPanelChecksPolling({
+        state: "open",
+        isDraft: false,
+        provider: "github",
+        checks: [],
+        checksObservedAt: now,
+        headUpdatedAt: "2026-11-27T18:50:00Z",
+        checksHeadSha: shaB,
+      }),
+    ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
+
+    // Without checksHeadSha (older servers / non-GitHub adapters), keep the 45s fallback.
+    expect(
+      resolvePullRequestPanelChecksPolling({
+        state: "open",
+        isDraft: false,
+        provider: "github",
+        checks: [],
+        checksObservedAt: now,
+        headUpdatedAt: "2026-11-27T18:50:00Z",
+        checksUpdatedAt: "2026-11-27T18:50:00Z",
+      }),
+    ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
+
+    expect(
+      resolvePullRequestPanelChecksPolling({
+        state: "open",
+        isDraft: false,
+        provider: "github",
+        checks: [],
+      }),
+    ).toEqual({ pollDraftState: false, intervalMs: 45_000 });
+
+    expect(
+      resolvePullRequestPanelChecksPolling({
+        state: "open",
+        isDraft: true,
+        provider: "github",
+        checks: [],
+        checksObservedAt: now,
+        headUpdatedAt: "2026-11-27T18:50:00Z",
+        checksHeadSha: shaA,
+      }),
+    ).toEqual({ pollDraftState: true, intervalMs: 60_000 });
   });
 });

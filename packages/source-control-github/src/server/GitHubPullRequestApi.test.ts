@@ -3232,6 +3232,57 @@ layer("GitHubPullRequestApi.layer", (it) => {
     ),
   );
 
+  it.effect("populates headSha and updatedAt on both 200 and 304 conditional checks paths", () =>
+    Effect.gen(function* () {
+      let sha = "a".repeat(40);
+      let updatedAt = "2026-09-01T00:00:00Z";
+      let etag = "v1";
+      let reads = 0;
+      mockedExecute.mockImplementation((call) => {
+        if (call.kind !== "rest") return Effect.die("Expected REST");
+        if (call.ifNoneMatch === etag) return Effect.succeed(output("", false, false, {}, 304));
+        const body = call.path.endsWith("/pulls/7")
+          ? { head: { sha, repo: { id: 1 } }, base: { repo: { id: 1 } }, updated_at: updatedAt }
+          : call.path.includes("actions/runs?")
+            ? { workflow_runs: [] }
+            : {};
+        return Effect.succeed(output(encodeJson(body), false, false, { etag }));
+      });
+      const revalidate = yield* makeChecksRevalidator;
+      const read = Effect.sync(() => {
+        reads++;
+        return {
+          state: "open" as const,
+          checks: [],
+          headSha: sha,
+          updatedAt,
+          workflowApprovalsRequired: 0,
+        };
+      });
+
+      const first = yield* revalidate(pullRequestInput, read);
+      expect(first).toMatchObject({ state: "open", checks: [], headSha: sha, updatedAt });
+      expect(reads).toBe(1);
+
+      const cached = yield* revalidate(pullRequestInput, read);
+      expect(cached).toMatchObject({ state: "open", checks: [], headSha: sha, updatedAt });
+      expect(reads).toBe(1);
+
+      sha = "b".repeat(40);
+      updatedAt = "2026-09-01T00:11:40Z";
+      etag = "v2";
+      const pushed = yield* revalidate(pullRequestInput, read);
+      expect(pushed).toMatchObject({ state: "open", checks: [], headSha: sha, updatedAt });
+      expect(reads).toBe(2);
+    }).pipe(
+      Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+        host: "github.com",
+        token: Redacted.make("token"),
+        credentialFingerprint: "head-metadata-cache",
+      }),
+    ),
+  );
+
   it.effect.each(["pinned", "unpinned", "unavailable", "missing workflow id"] as const)(
     "caches workflow IDs and retries failed workflow history lookups after a minute ($0)",
     (mode) =>

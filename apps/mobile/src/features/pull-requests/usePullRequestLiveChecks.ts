@@ -1,12 +1,14 @@
 import { useFocusEffect } from "@react-navigation/native";
 import {
+  advanceObservedPullRequestHead,
+  latestPullRequestHeadUpdatedAt,
   PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
-  pullRequestChecksRefreshIntervalMs,
   resolvePullRequestDetailChecks,
-  shouldPollPullRequestChecks,
-  shouldPollPullRequestDraftState,
+  resolvePullRequestPanelChecksPolling,
+  type ObservedPullRequestHead,
 } from "@t3tools/client-runtime/pull-request-checks";
 import type { PullRequestDetail } from "@t3tools/contracts";
+import { useState } from "react";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { composerPullRequests } from "../../state/pull-requests";
 import { useEnvironmentQuery } from "../../state/query";
@@ -24,6 +26,7 @@ export function usePullRequestLiveChecks(
   refreshDetail?: (() => void) | undefined,
 ): PullRequestDetail | null {
   const target = pullRequestTarget(params);
+  const scopeKey = `${target.environmentId}:${target.input.projectId}:${target.input.host ?? ""}:${target.input.repository}#${target.input.number}`;
   const connected = usePullRequestConnected(target.environmentId);
   const supported =
     useEnvironmentServerConfig(target.environmentId)?.environment.capabilities.pullRequestChecks ===
@@ -34,32 +37,41 @@ export function usePullRequestLiveChecks(
   // Both reads carry the server's observedAt; without it the poll is the fresher stream.
   const live = resolvePullRequestDetailChecks(detail, checks.data, true);
   const liveChecks = live?.checks ?? [];
-  const pollTiming = {
-    loaded: live !== null,
+  const observedHeadSha = checks.data?.headSha ?? live?.headSha;
+  const [observedHead, setObservedHead] = useState<ObservedPullRequestHead>(() => ({
+    scopeKey,
+    headSha: observedHeadSha,
+    changedAt: undefined,
+  }));
+  const nextObservedHead = advanceObservedPullRequestHead(observedHead, {
+    scopeKey,
+    headSha: observedHeadSha,
+    observedAt: checks.data?.observedAt,
+  });
+  if (nextObservedHead !== observedHead) setObservedHead(nextObservedHead);
+  const polling = resolvePullRequestPanelChecksPolling({
+    state: live?.state,
     isDraft: live?.isDraft,
-    observedAt: checks.data?.observedAt ?? live?.observedAt,
-    headUpdatedAt: live?.updatedAt,
-  };
+    provider: live?.provider,
+    checks: liveChecks,
+    headUpdatedAt: latestPullRequestHeadUpdatedAt(checks.data?.updatedAt, live?.updatedAt),
+    checksHeadSha: checks.data?.headSha,
+    checksUpdatedAt: checks.data?.updatedAt,
+    checksObservedAt: checks.data?.observedAt,
+    headObservedAt: nextObservedHead.changedAt,
+  });
   // A failed read keeps polling; only a host that answers "no checks" (null) stops it.
   const checksPollEnabled =
     connected &&
     supported &&
     live?.state === "open" &&
     !(checks.isSuccess && checks.data === null) &&
-    shouldPollPullRequestChecks({ checks: liveChecks, ...pollTiming });
-  const draftRefreshEnabled =
-    connected &&
-    refreshDetail !== undefined &&
-    shouldPollPullRequestDraftState({
-      state: live?.state,
-      isDraft: live?.isDraft,
-      checks: liveChecks,
-    });
-  const intervalMs = pullRequestChecksRefreshIntervalMs(liveChecks, pollTiming);
+    !polling.pollDraftState;
+  const draftRefreshEnabled = connected && refreshDetail !== undefined && polling.pollDraftState;
   const { refresh } = checks;
   useFocusEffect(() => {
     if (checksPollEnabled) {
-      const timer = setInterval(refresh, intervalMs);
+      const timer = setInterval(refresh, polling.intervalMs);
       return () => clearInterval(timer);
     }
     if (draftRefreshEnabled && refreshDetail !== undefined) {
