@@ -22,13 +22,16 @@ import rootPackageJson from "../package.json" with { type: "json" };
 import serverPackageJson from "../apps/server/package.json" with { type: "json" };
 
 import {
-  createStagePatchedDependencies,
   createStageWorkspaceConfig,
   resolveFffNativeDependencies,
   STAGE_INSTALL_ARGS,
 } from "./build-desktop-artifact.ts";
 import { assertLinuxArm64PageCompatibility } from "./lib/linux-arm64-sea.ts";
 import { selectCliRuntimeExternalDependencies } from "./lib/cli-external-packages.ts";
+import {
+  loadStageLockfilePlan,
+  verifyStagedNodeModulesAgainstLockfile,
+} from "./lib/stage-lockfile.ts";
 import { signWithJsign } from "./lib/windows-jsign.ts";
 import { windowsSystemTar } from "./lib/windows-tar.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
@@ -132,12 +135,13 @@ const requireInput = Effect.fn("requireInput")(function* (inputPath: string, hin
 });
 
 /** Installed runtimes cannot rely on pnpm's store layout surviving archival. */
-const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (input: {
+export const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (input: {
   readonly repoRoot: string;
   readonly stageDir: string;
   readonly platform: BuildPlatform;
   readonly arch: BuildArch;
   readonly version: string;
+  readonly serverDependencies?: Readonly<Record<string, string>>;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -146,7 +150,7 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
   );
   const catalog = workspace.catalog ?? {};
   const serverDependencies = resolveCatalogDependencies(
-    serverPackageJson.dependencies,
+    { ...(input.serverDependencies ?? serverPackageJson.dependencies) },
     catalog,
     "apps/server",
   );
@@ -157,14 +161,29 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
       hint: "The archive stages fff's platform binary from this version.",
     });
   }
-  const dependencies = {
-    ...selectCliRuntimeExternalDependencies(serverDependencies),
-    ...resolveFffNativeDependencies(input.platform, input.arch, fffNodeVersion),
-  };
-  const patchedDependencies = createStagePatchedDependencies(
-    workspace.patchedDependencies ?? {},
-    dependencies,
+  const selectedServerDependencies = selectCliRuntimeExternalDependencies(serverDependencies);
+  const fffNativeDependencies = resolveFffNativeDependencies(
+    input.platform,
+    input.arch,
+    fffNodeVersion,
   );
+  const resolvedOverrides = resolveCatalogDependencies(
+    workspace.overrides ?? {},
+    catalog,
+    "apps/server",
+  );
+  const lockfilePlan = yield* loadStageLockfilePlan({
+    repoRoot: input.repoRoot,
+    sources: [
+      {
+        importer: "apps/server",
+        dependencyNames: Object.keys(selectedServerDependencies),
+      },
+    ],
+    extraDirectDependencies: Object.keys(fffNativeDependencies),
+    workspaceOverrides: resolvedOverrides,
+    workspacePatchedDependencies: workspace.patchedDependencies ?? {},
+  });
 
   yield* fs.writeFileString(
     path.join(input.stageDir, "package.json"),
@@ -173,7 +192,7 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
       version: input.version,
       private: true,
       packageManager: rootPackageJson.packageManager,
-      dependencies,
+      dependencies: lockfilePlan.directDependencies,
     })}\n`,
   );
   yield* fs.writeFileString(
@@ -183,13 +202,14 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
         platform: input.platform,
         arch: input.arch,
         ...(workspace.allowBuilds ? { allowBuilds: workspace.allowBuilds } : {}),
-        patchedDependencies,
-        overrides: resolveCatalogDependencies(workspace.overrides ?? {}, catalog, "apps/server"),
+        patchedDependencies: lockfilePlan.stagePatchedDependencies,
+        overrides: lockfilePlan.stageOverrides,
       }),
       nodeLinker: "hoisted",
     }),
   );
-  if (Object.keys(patchedDependencies).length > 0) {
+  yield* fs.writeFileString(path.join(input.stageDir, "pnpm-lock.yaml"), lockfilePlan.lockfileYaml);
+  if (Object.keys(lockfilePlan.stagePatchedDependencies).length > 0) {
     yield* fs.copy(path.join(input.repoRoot, "patches"), path.join(input.stageDir, "patches"));
   }
 
@@ -201,8 +221,12 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
       stdout: "inherit",
       stderr: "inherit",
     }),
-    "vp install --prod (cli archive runtime externals)",
+    "vp install --prod --frozen-lockfile (cli archive runtime externals)",
   );
+  yield* verifyStagedNodeModulesAgainstLockfile({
+    stageDir: input.stageDir,
+    plan: lockfilePlan,
+  });
 
   const platformKey = cliArchivePlatformKey(input.platform, input.arch);
   const prebuildsDir = path.join(input.stageDir, "node_modules/node-pty/prebuilds");
