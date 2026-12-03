@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SUMMARY_SCRIPT = SCRIPT_DIR / "failure-summary.py"
@@ -85,6 +89,7 @@ class FailureSummaryTests(unittest.TestCase):
                 json.dumps({"success": True, "numFailedTests": 0, "numPassedTests": 10, "testResults": []}),
                 encoding="utf-8",
             )
+            (reports / "web-unit.log").write_text("all tests passed\n", encoding="utf-8")
             self.assertEqual(summary.render_summary("Check", reports, None), "")
 
     def test_multi_package_vitest_log_qualifies_package_path(self) -> None:
@@ -1198,6 +1203,440 @@ class FailureSummaryTests(unittest.TestCase):
             self.assertIn("- `apps/web/src/complete.test.ts` — first failure (`AssertionError: one`)", md)
             self.assertIn("- `apps/web/src/complete.test.ts` — second failure (`AssertionError: two`)", md)
             self.assertNotIn("log-only-sentinel.test.ts", md)
+
+    def test_dedupe_uses_untruncated_identity_for_long_titles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            shared_prefix = "suite > " + "a" * 195
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        f" FAIL  /work/t3code/apps/web/src/long.test.ts > {shared_prefix} first case",
+                        f" FAIL  /work/t3code/apps/web/src/long.test.ts > {shared_prefix} second case",
+                        f" FAIL  /work/t3code/apps/web/src/long.test.ts > {shared_prefix} first case",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, Path("/work/t3code"))
+            bullets = [line for line in md.splitlines() if line.startswith("- `apps/web/src/long.test.ts` — ")]
+            self.assertEqual(len(bullets), 2)
+            for bullet in bullets:
+                self.assertTrue(bullet.endswith("…"))
+
+    def test_summary_write_oserror_warns_and_exits_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                " FAIL  /work/t3code/apps/web/src/full.test.ts > disk full case\n",
+                encoding="utf-8",
+            )
+
+            out_file = reports / "summary.md"
+            real_open = Path.open
+
+            def failing_open(path_self: Path, *args, **kwargs):
+                if path_self == out_file:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real_open(path_self, *args, **kwargs)
+
+            err = io.StringIO()
+            with (
+                mock.patch.object(Path, "open", autospec=True, side_effect=failing_open),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = summary.main(
+                    [
+                        "--job",
+                        "Check",
+                        "--reports-dir",
+                        str(reports),
+                        "--workspace",
+                        "/work/t3code",
+                        "--summary",
+                        str(out_file),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("failure-summary:", err.getvalue())
+            self.assertIn("No space left on device", err.getvalue())
+
+            if Path("/dev/full").exists():
+                proc = subprocess.run(
+                    [
+                        "python3",
+                        "-B",
+                        str(SUMMARY_SCRIPT),
+                        "--job",
+                        "Check",
+                        "--reports-dir",
+                        str(reports),
+                        "--workspace",
+                        "/work/t3code",
+                        "--summary",
+                        "/dev/full",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0)
+                self.assertIn("failure-summary:", proc.stderr)
+
+    def test_duplicate_describe_names_complete_report_skips_log(self) -> None:
+        workspace = Path("/work/t3code")
+
+        with self.subTest("sibling_duplicate_describe"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "numTotalTestSuites": 3,
+                "numPassedTestSuites": 0,
+                "numFailedTestSuites": 3,  # file + first describe("group") + second describe("group")
+                "numFailedTests": 2,
+                "numPassedTests": 0,
+                "success": False,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/dup.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["group"],
+                                "title": "first fails",
+                                "fullName": "group first fails",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: first"],
+                            },
+                            {
+                                "ancestorTitles": ["group"],
+                                "title": "second fails",
+                                "fullName": "group second fails",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: second"],
+                            },
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                " FAIL  apps/web/src/log-sentinel.test.ts > must not trigger fallback\n",
+                encoding="utf-8",
+            )
+
+            parsed = summary.parse_vitest_json(reports / "vitest-web-unit.json", workspace)
+            assert parsed is not None
+            self.assertTrue(parsed["is_complete"])
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **2** test(s) across **1** file(s) (0 passed).", md)
+            self.assertIn("- `apps/web/src/dup.test.ts` — group first fails (`AssertionError: first`)", md)
+            self.assertIn("- `apps/web/src/dup.test.ts` — group second fails (`AssertionError: second`)", md)
+            self.assertNotIn("log-sentinel.test.ts", md)
+
+        with self.subTest("nested_duplicate_describe"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "numTotalTestSuites": 4,
+                "numFailedTestSuites": 4,  # file + outer + inner#1 + inner#2
+                "numFailedTests": 2,
+                "numPassedTests": 1,
+                "success": False,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/dup-nested.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["outer", "inner"],
+                                "title": "case A",
+                                "fullName": "outer inner case A",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: A"],
+                            },
+                            {
+                                "ancestorTitles": ["outer", "inner"],
+                                "title": "case B",
+                                "fullName": "outer inner case B",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: B"],
+                            },
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                " FAIL  apps/web/src/log-sentinel.test.ts > must not trigger fallback\n",
+                encoding="utf-8",
+            )
+
+            parsed = summary.parse_vitest_json(reports / "vitest-web-unit.json", workspace)
+            assert parsed is not None
+            self.assertTrue(parsed["is_complete"])
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertNotIn("log-sentinel.test.ts", md)
+
+    def test_failed_assertion_does_not_hide_same_file_after_all_error(self) -> None:
+        workspace = Path("/work/t3code")
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 1,
+                "numFailedTestSuites": 1,
+                "numPassedTests": 2,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/hooks.test.ts",
+                        "status": "failed",
+                        "message": "Error: afterAll cleanup failed\n    at hooks.test.ts:42:9",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": [],
+                                "title": "renders view",
+                                "fullName": "renders view",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: expected true to be false"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+
+            parsed = summary.parse_vitest_json(reports / "vitest-web-unit.json", workspace)
+            assert parsed is not None
+            self.assertTrue(parsed["is_complete"])
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **1** test(s) across **1** file(s) (2 passed).", md)
+            self.assertIn(
+                "- `apps/web/src/hooks.test.ts` — renders view (`AssertionError: expected true to be false`)",
+                md,
+            )
+            self.assertIn(
+                "- `apps/web/src/hooks.test.ts` — suite/hook error (`Error: afterAll cleanup failed`)",
+                md,
+            )
+
+    def test_nested_after_all_error_when_all_tests_passed_not_counted_as_test(self) -> None:
+        workspace = Path("/work/t3code")
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 0,
+                "numFailedTestSuites": 3,  # file + outer + inner
+                "numPassedTests": 2,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/nested-hook.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["outer", "inner"],
+                                "title": "first passes",
+                                "fullName": "outer inner first passes",
+                                "status": "passed",
+                                "failureMessages": [],
+                            },
+                            {
+                                "ancestorTitles": ["outer", "inner"],
+                                "title": "second passes",
+                                "fullName": "outer inner second passes",
+                                "status": "passed",
+                                "failureMessages": [],
+                            },
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  unit  src/nested-hook.test.ts > outer > inner",
+                        "Error: nested afterAll teardown boom",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **0** test(s) across **1** file(s) (2 passed).", md)
+            self.assertNotIn("Failed: **1** test(s)", md)
+            self.assertIn(
+                "- `apps/web/src/nested-hook.test.ts` — outer &gt; inner (suite/hook error)",
+                md,
+            )
+            self.assertNotIn("```text", md)
+
+    def test_report_log_merge_preserves_titles_differing_only_in_whitespace(self) -> None:
+        workspace = Path("/work/t3code")
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 2,
+                "numFailedTestSuites": 2,
+                "numPassedTests": 0,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/ws.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["suite"],
+                                "title": "handles  spacing",
+                                "fullName": "suite handles  spacing",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: double space"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  unit  src/ws.test.ts > suite > handles  spacing",
+                        " FAIL  unit  src/ws.test.ts > suite > handles spacing",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **2** test(s) across **1** file(s) (0 passed).", md)
+            bullets = [line for line in md.splitlines() if line.startswith("- `apps/web/src/ws.test.ts` — ")]
+            self.assertEqual(len(bullets), 2)
+            self.assertIn(
+                "- `apps/web/src/ws.test.ts` — suite handles spacing (`AssertionError: double space`)",
+                bullets,
+            )
+            self.assertIn("- `apps/web/src/ws.test.ts` — suite &gt; handles spacing", bullets)
+
+    def test_truncated_prefix_collision_preserves_log_only_tests(self) -> None:
+        workspace = Path("/work/t3code")
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            shared_prefix = "a" * 205
+            report = {
+                "success": False,
+                "numFailedTests": 3,
+                "numFailedTestSuites": 2,
+                "numPassedTests": 0,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/long-merge.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["suite"],
+                                "title": f"{shared_prefix} report case",
+                                "fullName": f"suite {shared_prefix} report case",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: from report"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        f" FAIL  unit  src/long-merge.test.ts > suite > {shared_prefix} report case",
+                        f" FAIL  unit  src/long-merge.test.ts > suite > {shared_prefix} log case alpha",
+                        f" FAIL  unit  src/long-merge.test.ts > suite > {shared_prefix} log case beta",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **3** test(s) across **1** file(s) (0 passed).", md)
+            bullets = [
+                line for line in md.splitlines() if line.startswith("- `apps/web/src/long-merge.test.ts` — ")
+            ]
+            self.assertEqual(len(bullets), 3)
+
+    def test_long_prefix_titles_differing_only_in_internal_whitespace_not_collapsed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            shared_prefix = "suite > " + "b" * 195
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        f" FAIL  /work/t3code/apps/web/src/ws-long.test.ts > {shared_prefix} one space",
+                        f" FAIL  /work/t3code/apps/web/src/ws-long.test.ts > {shared_prefix}  one space",
+                        f" FAIL  /work/t3code/apps/web/src/ws-long.test.ts > {shared_prefix} one space",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, Path("/work/t3code"))
+            bullets = [line for line in md.splitlines() if line.startswith("- `apps/web/src/ws-long.test.ts` — ")]
+            self.assertEqual(len(bullets), 2)
+            for bullet in bullets:
+                self.assertTrue(bullet.endswith("…"))
+
+    def test_stdout_redirected_to_dev_full_warns_and_exits_zero(self) -> None:
+        if not Path("/dev/full").exists():
+            self.skipTest("/dev/full not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                " FAIL  /work/t3code/apps/web/src/full.test.ts > stdout disk full case\n",
+                encoding="utf-8",
+            )
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+            with Path("/dev/full").open("wb") as full_stdout:
+                proc = subprocess.run(
+                    [
+                        "python3",
+                        "-B",
+                        str(SUMMARY_SCRIPT),
+                        "--job",
+                        "Check",
+                        "--reports-dir",
+                        str(reports),
+                        "--workspace",
+                        "/work/t3code",
+                    ],
+                    stdout=full_stdout,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("failure-summary:", proc.stderr)
+            self.assertNotIn("Exception ignored", proc.stderr)
 
 
 if __name__ == "__main__":

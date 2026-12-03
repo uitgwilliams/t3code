@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -24,7 +25,7 @@ MAX_TAIL_LINES = 20
 # Patterns for structured extraction from step logs when no complete Vitest JSON report exists.
 VP_RUN_HEADER_RE = re.compile(r"^~/([^$\s]+)\$")
 VITEST_FAIL_RE = re.compile(
-    r"^\s*FAIL\s+(?:(?:\S+\s+(?:\([^)]+\)\s+)?)?)((?:\S+/)?[^\s:]+\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s*>\s*(.+?)|\s*\[[^\]]+\])?\s*$"
+    r"^\s*FAIL\s+(?:(?:\S+\s+(?:\([^)]+\)\s+)?)?)((?:\S+/)?[^\s:]+\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s*> ?(.+)|\s*\[[^\]]+\]\s*|\s*)$"
 )
 VITEST_ARROW_FILE_RE = re.compile(
     r"^\s*(?:❯|\\u276f)\s+([^\s:()]+?\.(?:[cm]?[jt]sx?|py|rs))(?::(\d+)(?::(\d+))?)?"
@@ -171,8 +172,9 @@ def first_meaningful_line(messages: list[object]) -> str:
     return ""
 
 
-def _normalize_dedupe_text(text: str) -> str:
-    return collapse_inline(unescape_safe_output(strip_ansi(text)))
+def _exact_identity_text(text: str) -> str:
+    # Preserve exact whitespace and full length for dedupe; normalization and truncation are display-only.
+    return unescape_safe_output(strip_ansi(text))
 
 
 def _infer_pkg_dir(file_paths: list[str]) -> str | None:
@@ -243,11 +245,16 @@ def parse_vitest_json(report_path: Path, workspace: Path | None) -> dict | None:
         failures: list[str] = []
         fallback_items: list[str] = []
         item_keys: set[tuple[str, str]] = set()
+        known_describe_keys: set[tuple[str, str]] = set()
+        known_test_keys: set[tuple[str, str]] = set()
         failed_files: set[str] = set()
         failed_file_keys: set[str] = set()
         fallback_failed_file_keys: set[str] = set()
-        # Vitest 5 counts both the file and every enclosing describe block in numFailedTestSuites.
-        accounted_suites: set[tuple[str, tuple[str, ...]]] = set()
+        reasonless_suite_indices: dict[str, int] = {}
+        # Vitest 5 counts each failed file and each failed describe block (including duplicate names)
+        # in numFailedTestSuites, without emitting suite IDs on assertionResults.
+        accounted_suites_count = 0
+        accounted_file_keys: set[str] = set()
         suite_files: list[str] = []
         extracted_failed_tests = 0
         has_unusable_failures = False
@@ -265,7 +272,7 @@ def parse_vitest_json(report_path: Path, workspace: Path | None) -> dict | None:
                 file_path = stripped_name or "<unknown>"
             else:
                 return None
-            file_key = _normalize_dedupe_text(file_path)
+            file_key = _exact_identity_text(file_path)
             if suite_has_name:
                 suite_files.append(file_path)
 
@@ -275,43 +282,67 @@ def parse_vitest_json(report_path: Path, workspace: Path | None) -> dict | None:
             elif not isinstance(assertions, list):
                 return None
 
+            file_accounted = file_key in accounted_file_keys
             suite_has_assertion_fail = False
             for assertion in assertions:
                 if not isinstance(assertion, dict):
                     return None
-                if assertion.get("status") != "failed":
-                    continue
-                suite_has_assertion_fail = True
 
                 raw_full_name = assertion.get("fullName")
                 raw_title = assertion.get("title")
                 raw_ancestors = assertion.get("ancestorTitles")
                 if raw_ancestors is None:
                     has_ancestor_titles = False
-                    ancestors: list[str] = []
+                    exact_ancestors: list[str] = []
+                    raw_ancestors_count = 0
                 elif isinstance(raw_ancestors, list) and all(isinstance(a, str) for a in raw_ancestors):
                     has_ancestor_titles = True
-                    ancestors = [a.strip() for a in raw_ancestors if a.strip()]
+                    exact_ancestors = [a for a in raw_ancestors if a.strip()]
+                    raw_ancestors_count = len(raw_ancestors)
                 else:
                     return None
 
-                full_name_str = (
-                    raw_full_name.strip()
+                exact_full_name = (
+                    raw_full_name
                     if isinstance(raw_full_name, str) and raw_full_name.strip()
                     else ""
                 )
-                title_str = (
-                    raw_title.strip()
+                exact_title = (
+                    raw_title
                     if isinstance(raw_title, str) and raw_title.strip()
                     else ""
                 )
 
-                if full_name_str:
-                    name = full_name_str
-                elif ancestors and title_str:
-                    name = " > ".join([*ancestors, title_str])
-                elif title_str:
-                    name = title_str
+                if has_ancestor_titles and exact_title:
+                    dedupe_name = " > ".join([*exact_ancestors, exact_title])
+                elif exact_full_name:
+                    dedupe_name = exact_full_name
+                elif exact_ancestors and exact_title:
+                    dedupe_name = " > ".join([*exact_ancestors, exact_title])
+                elif exact_title:
+                    dedupe_name = exact_title
+                else:
+                    dedupe_name = ""
+
+                if suite_has_name:
+                    if has_ancestor_titles and exact_ancestors:
+                        for depth in range(1, len(exact_ancestors) + 1):
+                            known_describe_keys.add(
+                                (file_key, _exact_identity_text(" > ".join(exact_ancestors[:depth])))
+                            )
+                    if dedupe_name:
+                        known_test_keys.add((file_key, _exact_identity_text(dedupe_name)))
+
+                if assertion.get("status") != "failed":
+                    continue
+                suite_has_assertion_fail = True
+
+                if exact_full_name:
+                    name = exact_full_name
+                elif exact_ancestors and exact_title:
+                    name = " > ".join([*exact_ancestors, exact_title])
+                elif exact_title:
+                    name = exact_title
                 else:
                     name = ""
 
@@ -333,10 +364,11 @@ def parse_vitest_json(report_path: Path, workspace: Path | None) -> dict | None:
                     has_unusable_failures = True
                 else:
                     extracted_failed_tests += 1
-                    accounted_suites.add((file_key, ()))
-                    norm_ancestors = tuple(_normalize_dedupe_text(a) for a in ancestors)
-                    for depth in range(1, len(norm_ancestors) + 1):
-                        accounted_suites.add((file_key, norm_ancestors[:depth]))
+                    if not file_accounted:
+                        accounted_suites_count += 1
+                        accounted_file_keys.add(file_key)
+                        file_accounted = True
+                    accounted_suites_count += raw_ancestors_count
 
                 display_name = name or "<unnamed>"
                 failed_files.add(file_path)
@@ -346,43 +378,40 @@ def parse_vitest_json(report_path: Path, workspace: Path | None) -> dict | None:
                     entry += f" ({md_code(reason)})"
                 failures.append(entry)
 
-                if suite_has_name:
-                    if has_ancestor_titles and title_str:
-                        dedupe_name = " > ".join([*ancestors, title_str])
-                    elif full_name_str:
-                        dedupe_name = full_name_str
-                    elif ancestors and title_str:
-                        dedupe_name = " > ".join([*ancestors, title_str])
-                    elif title_str:
-                        dedupe_name = title_str
-                    else:
-                        dedupe_name = ""
-                    if dedupe_name:
-                        item_keys.add((file_key, _normalize_dedupe_text(dedupe_name)))
+                if suite_has_name and dedupe_name:
+                    item_keys.add((file_key, _exact_identity_text(dedupe_name)))
 
-            if suite.get("status") == "failed" and not suite_has_assertion_fail:
+            if suite.get("status") == "failed":
                 raw_suite_msg = suite.get("message", "")
                 if raw_suite_msg is None:
                     raw_suite_msg = ""
                 elif not isinstance(raw_suite_msg, str):
                     return None
                 reason = first_meaningful_line([raw_suite_msg])
-                entry = f"{md_code(file_path)} — suite failed to load"
-                if reason:
-                    entry += f" ({md_code(reason)})"
-                if not suite_has_name and not reason:
-                    has_unusable_failures = True
-                    fallback_items.append(entry)
-                    fallback_failed_file_keys.add(file_key)
-                else:
-                    failed_files.add(file_path)
-                    failed_file_keys.add(file_key)
-                    failures.append(entry)
-                    if suite_has_name:
-                        accounted_suites.add((file_key, ()))
-                        item_keys.add((file_key, ""))
-                    else:
+                if not suite_has_assertion_fail or reason:
+                    suite_label = "suite/hook error" if assertions else "suite failed to load"
+                    entry = f"{md_code(file_path)} — {suite_label}"
+                    if reason:
+                        entry += f" ({md_code(reason)})"
+                    if not suite_has_name and not reason:
                         has_unusable_failures = True
+                        fallback_items.append(entry)
+                        fallback_failed_file_keys.add(file_key)
+                    else:
+                        failed_files.add(file_path)
+                        failed_file_keys.add(file_key)
+                        if suite_has_name and assertions and not suite_has_assertion_fail and not reason:
+                            reasonless_suite_indices[file_key] = len(failures)
+                            has_unusable_failures = True
+                        failures.append(entry)
+                        if suite_has_name:
+                            if not file_accounted:
+                                accounted_suites_count += 1
+                                accounted_file_keys.add(file_key)
+                                file_accounted = True
+                            item_keys.add((file_key, ""))
+                        else:
+                            has_unusable_failures = True
 
         has_declared_failures = (
             (declared_failed_tests is not None and declared_failed_tests > 0)
@@ -398,7 +427,7 @@ def parse_vitest_json(report_path: Path, workspace: Path | None) -> dict | None:
             declared_failed_tests=declared_failed_tests,
             declared_failed_suites=declared_failed_suites,
             extracted_failed_tests=extracted_failed_tests,
-            accounted_failed_suites=len(accounted_suites),
+            accounted_failed_suites=accounted_suites_count,
             extracted_items_count=len(failures),
             has_unusable_failures=has_unusable_failures,
         )
@@ -411,7 +440,11 @@ def parse_vitest_json(report_path: Path, workspace: Path | None) -> dict | None:
             "declared_failed_tests": declared_failed_tests,
             "declared_failed_suites": declared_failed_suites,
             "extracted_failed_tests": extracted_failed_tests,
-            "accounted_suites": accounted_suites,
+            "accounted_suites_count": accounted_suites_count,
+            "accounted_file_keys": accounted_file_keys,
+            "known_describe_keys": known_describe_keys,
+            "known_test_keys": known_test_keys,
+            "reasonless_suite_indices": reasonless_suite_indices,
             "failed_files": failed_files,
             "failed_file_keys": failed_file_keys,
             "fallback_failed_file_keys": fallback_failed_file_keys,
@@ -441,14 +474,28 @@ def _parse_log_failure_entries(
     workspace: Path | None,
     *,
     default_pkg_dir: str | None = None,
-) -> tuple[list[tuple[str, tuple[str, str] | None, str | None]], list[str]]:
-    """Return (structured_entries, fallback_tail_lines)."""
+) -> tuple[list[tuple[str, tuple[str, ...], tuple[str, str] | None, str | None]], list[str]]:
+    """Return (structured_entries, fallback_tail_lines).
+
+    Each structured entry is (display, exact_identity, vitest_key, file_path).
+    """
     lines = [strip_ansi(line) for line in log_text.splitlines()]
-    entries: list[tuple[str, tuple[str, str] | None, str | None]] = []
+    entries: list[tuple[str, tuple[str, ...], tuple[str, str] | None, str | None]] = []
+    seen_identities: set[tuple[str, ...]] = set()
     pkg_dir: str | None = default_pkg_dir
     last_oxc_diag: str | None = None
     in_knip_section: str | None = None
     oxfmt_candidates: list[str] = []
+
+    def add_entry(
+        identity: tuple[str, ...],
+        display: str,
+        vitest_key: tuple[str, str] | None = None,
+        file_path: str | None = None,
+    ) -> None:
+        if identity not in seen_identities:
+            seen_identities.add(identity)
+            entries.append((display, identity, vitest_key, file_path))
 
     for line in lines:
         stripped = line.strip()
@@ -466,10 +513,12 @@ def _parse_log_failure_entries(
         if vitest_fail:
             raw_rel = unescape_safe_output(vitest_fail.group(1))
             rel = qualify_pkg_path(to_relpath(raw_rel, workspace), pkg_dir, workspace)
-            test_name = unescape_safe_output((vitest_fail.group(2) or "").strip())
-            entry = f"{md_code(rel)} — {escape_md(truncate(test_name))}" if test_name else md_code(rel)
-            dedupe_key = (_normalize_dedupe_text(rel), _normalize_dedupe_text(test_name))
-            entries.append((entry, dedupe_key, rel))
+            raw_test_name = vitest_fail.group(2) or ""
+            test_name = unescape_safe_output(raw_test_name) if raw_test_name.strip() else ""
+            display = f"{md_code(rel)} — {escape_md(truncate(test_name))}" if test_name else md_code(rel)
+            exact_rel = _exact_identity_text(rel)
+            exact_name = _exact_identity_text(test_name)
+            add_entry(("vitest", exact_rel, exact_name), display, (exact_rel, exact_name), rel)
             continue
 
         # TypeScript / effect-tsgo errors (ignore suggestions/warnings).
@@ -477,12 +526,11 @@ def _parse_log_failure_entries(
         if ts_match:
             rel = qualify_pkg_path(to_relpath(ts_match.group(1), workspace), pkg_dir, workspace)
             loc = f"{rel}:{ts_match.group(2)}:{ts_match.group(3)}"
-            entries.append(
-                (
-                    f"{md_code(loc)} — {escape_md(ts_match.group(4))}: {escape_md(truncate(ts_match.group(5)))}",
-                    None,
-                    None,
-                )
+            code = ts_match.group(4)
+            msg = ts_match.group(5)
+            add_entry(
+                ("ts", _exact_identity_text(loc), code, _exact_identity_text(msg)),
+                f"{md_code(loc)} — {escape_md(code)}: {escape_md(truncate(msg))}",
             )
             continue
 
@@ -493,21 +541,24 @@ def _parse_log_failure_entries(
 
         oxc_diag = OXC_DIAG_RE.match(line)
         if oxc_diag:
-            last_oxc_diag = truncate(oxc_diag.group(1))
+            last_oxc_diag = oxc_diag.group(1)
             continue
 
         oxc_loc = OXC_LOCATION_RE.match(line)
         if oxc_loc and last_oxc_diag:
             rel = to_relpath(oxc_loc.group(1), workspace)
             loc = f"{rel}:{oxc_loc.group(2)}:{oxc_loc.group(3)}"
-            entries.append((f"{md_code(loc)} — {escape_md(last_oxc_diag)}", None, None))
+            add_entry(
+                ("oxc", _exact_identity_text(loc), _exact_identity_text(last_oxc_diag)),
+                f"{md_code(loc)} — {escape_md(truncate(last_oxc_diag))}",
+            )
             last_oxc_diag = None
             continue
 
         # Oxfmt unformatted files list: file paths immediately preceding `Format issues found`.
         if "Format issues found" in stripped and oxfmt_candidates:
             for candidate in oxfmt_candidates:
-                entries.append((f"{md_code(candidate)} — formatting", None, None))
+                add_entry(("oxfmt", _exact_identity_text(candidate)), f"{md_code(candidate)} — formatting")
             oxfmt_candidates = []
             continue
         if key == "lint" and re.match(r"^(?:apps|packages|scripts|native|infra|\.github)/\S+\.[A-Za-z0-9]+$", stripped):
@@ -520,30 +571,41 @@ def _parse_log_failure_entries(
             in_knip_section = knip_sec.group(1)
             continue
         if in_knip_section and not stripped.startswith(("Configuration", "$ ")):
-            entries.append((f"{escape_md(in_knip_section)}: {md_code(truncate(stripped))}", None, None))
+            add_entry(
+                ("knip", in_knip_section, _exact_identity_text(stripped)),
+                f"{escape_md(in_knip_section)}: {md_code(truncate(stripped))}",
+            )
             continue
 
         # Cargo fmt / cargo test.
         cargo_fmt = CARGO_FMT_DIFF_RE.match(stripped)
         if cargo_fmt:
             rel = to_relpath(cargo_fmt.group(1), workspace)
-            entries.append((f"{md_code(f'{rel}:{cargo_fmt.group(2)}')} — rustfmt diff", None, None))
+            add_entry(
+                ("cargo-fmt", _exact_identity_text(rel), cargo_fmt.group(2)),
+                f"{md_code(f'{rel}:{cargo_fmt.group(2)}')} — rustfmt diff",
+            )
             continue
 
         cargo_test = CARGO_TEST_FAIL_RE.match(stripped)
         if cargo_test:
-            entries.append((f"{md_code(cargo_test.group(1))} — FAILED", None, None))
+            add_entry(
+                ("cargo-test", _exact_identity_text(cargo_test.group(1))),
+                f"{md_code(cargo_test.group(1))} — FAILED",
+            )
             continue
 
         # Node --test and Python unittest.
         if key in ("test-release", "test-preview"):
             node_fail = NODE_TEST_FAIL_RE.match(line)
             if node_fail and not node_fail.group(1).startswith("failing tests"):
-                entries.append((escape_md(truncate(node_fail.group(1))), None, None))
+                msg = node_fail.group(1)
+                add_entry(("node-test", _exact_identity_text(msg)), escape_md(truncate(msg)))
                 continue
             py_fail = PY_UNITTEST_FAIL_RE.match(stripped)
             if py_fail:
-                entries.append((escape_md(truncate(py_fail.group(1))), None, None))
+                msg = py_fail.group(1)
+                add_entry(("py-test", _exact_identity_text(msg)), escape_md(truncate(msg)))
                 continue
 
         # Build / Vite / Rolldown / general error lines mentioning a file.
@@ -555,11 +617,13 @@ def _parse_log_failure_entries(
                 continue
             paths = FILE_PATH_RE.findall(stripped)
             if paths:
-                entries.append(
-                    (f"{md_code(to_relpath(paths[0], workspace))} — {escape_md(truncate(stripped))}", None, None)
+                rel_path = to_relpath(paths[0], workspace)
+                add_entry(
+                    ("error", _exact_identity_text(rel_path), _exact_identity_text(stripped)),
+                    f"{md_code(rel_path)} — {escape_md(truncate(stripped))}",
                 )
             else:
-                entries.append((escape_md(truncate(stripped)), None, None))
+                add_entry(("error", "", _exact_identity_text(stripped)), escape_md(truncate(stripped)))
 
     # Secondary check for Vitest `❯ file:line:col` lines if `FAIL` lines weren't captured.
     if not entries and key.startswith(("test-", "web-")):
@@ -569,8 +633,9 @@ def _parse_log_failure_entries(
                 raw_rel = unescape_safe_output(arrow.group(1))
                 rel = qualify_pkg_path(to_relpath(raw_rel, workspace), pkg_dir, workspace)
                 loc = f"{rel}:{arrow.group(2)}" if arrow.group(2) else rel
-                dedupe_key = (_normalize_dedupe_text(rel), "") if not arrow.group(2) else None
-                entries.append((md_code(loc), dedupe_key, rel))
+                exact_rel = _exact_identity_text(rel)
+                vitest_key = (exact_rel, "") if not arrow.group(2) else None
+                add_entry(("vitest-arrow", _exact_identity_text(loc)), md_code(loc), vitest_key, rel)
 
     # Secondary check for file paths in build/lint/i18n/graphql logs when no error regex matched.
     if not entries:
@@ -578,8 +643,9 @@ def _parse_log_failure_entries(
             [to_relpath(m, workspace) for line in lines for m in FILE_PATH_RE.findall(line)]
         )
         for path in found_paths[:MAX_ITEMS_PER_STEP]:
-            dedupe_key = (_normalize_dedupe_text(path), "") if ":" not in path else None
-            entries.append((md_code(path), dedupe_key, path.split(":", 1)[0]))
+            exact_path = _exact_identity_text(path)
+            vitest_key = (exact_path, "") if ":" not in path else None
+            add_entry(("path", exact_path), md_code(path), vitest_key, path.split(":", 1)[0])
 
     tail = [
         line.rstrip()
@@ -587,20 +653,13 @@ def _parse_log_failure_entries(
         if line.strip() and not line.strip().startswith("##[")
     ][-MAX_TAIL_LINES:]
 
-    seen_texts: set[str] = set()
-    deduped_entries: list[tuple[str, tuple[str, str] | None, str | None]] = []
-    for entry in entries:
-        if entry[0] not in seen_texts:
-            seen_texts.add(entry[0])
-            deduped_entries.append(entry)
-
-    return deduped_entries, tail
+    return entries, tail
 
 
 def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple[list[str], list[str]]:
     """Return (structured_items, fallback_tail_lines)."""
     entries, tail = _parse_log_failure_entries(key, log_text, workspace)
-    return [text for text, _, _ in entries], tail
+    return [display for display, _, _, _ in entries], tail
 
 
 def load_failed_steps(reports_dir: Path) -> list[tuple[str, str, int]]:
@@ -649,9 +708,12 @@ def render_summary(job: str, reports_dir: Path, workspace: Path | None) -> str:
         if vitest_data and (vitest_data["items"] or vitest_data["fallback_items"]):
             merged_items = list(vitest_data["items"])
             merged_failed_file_keys = set(vitest_data["failed_file_keys"])
-            merged_accounted_suites = set(vitest_data["accounted_suites"])
+            merged_accounted_suites = vitest_data["accounted_suites_count"]
+            merged_accounted_file_keys = set(vitest_data["accounted_file_keys"])
+            reasonless_suite_indices = vitest_data["reasonless_suite_indices"]
+            suppressed_indices: set[int] = set()
             added_log_test_failures = 0
-            log_entries: list[tuple[str, tuple[str, str] | None, str | None]] = []
+            log_entries: list[tuple[str, tuple[str, ...], tuple[str, str] | None, str | None]] = []
             log_tail: list[str] = []
 
             if not vitest_data["is_complete"]:
@@ -662,27 +724,54 @@ def render_summary(job: str, reports_dir: Path, workspace: Path | None) -> str:
                     log_entries, log_tail = _parse_log_failure_entries(
                         key, log_text, workspace, default_pkg_dir=default_pkg_dir
                     )
-                    seen_texts = set(merged_items)
-                    seen_keys = set(vitest_data["item_keys"])
-                    for text, dedupe_key, file_path in log_entries:
-                        if dedupe_key is not None:
-                            if dedupe_key in seen_keys:
+                    seen_identities: set[tuple[str, ...]] = set()
+                    seen_vitest_keys = set(vitest_data["item_keys"])
+                    for display, identity, vitest_key, file_path in log_entries:
+                        if vitest_key is not None:
+                            if vitest_key in seen_vitest_keys:
                                 continue
-                        elif text in seen_texts:
+                        elif identity in seen_identities:
                             continue
-                        seen_texts.add(text)
-                        if dedupe_key is not None:
-                            seen_keys.add(dedupe_key)
-                            file_key, norm_name = dedupe_key
-                            merged_accounted_suites.add((file_key, ()))
-                            if norm_name:
-                                added_log_test_failures += 1
-                                parts = [p.strip() for p in norm_name.split(" > ") if p.strip()]
-                                for depth in range(1, len(parts)):
-                                    merged_accounted_suites.add((file_key, tuple(parts[:depth])))
+                        seen_identities.add(identity)
+                        item_text = display
+                        if vitest_key is not None:
+                            seen_vitest_keys.add(vitest_key)
+                            file_key, name_key = vitest_key
+                            if file_key not in merged_accounted_file_keys:
+                                merged_accounted_file_keys.add(file_key)
+                                merged_accounted_suites += 1
+                            if name_key:
+                                is_suite_or_hook_error = (
+                                    (
+                                        (file_key, name_key) in vitest_data["known_describe_keys"]
+                                        and (file_key, name_key) not in vitest_data["known_test_keys"]
+                                    )
+                                    or vitest_data["declared_failed_tests"] == 0
+                                    or (
+                                        vitest_data["declared_failed_tests"] is not None
+                                        and (vitest_data["extracted_failed_tests"] + added_log_test_failures)
+                                        >= vitest_data["declared_failed_tests"]
+                                        and vitest_data["declared_failed_suites"] is not None
+                                        and merged_accounted_suites < vitest_data["declared_failed_suites"]
+                                    )
+                                )
+                                parts = [p for p in name_key.split(" > ") if p.strip()]
+                                if is_suite_or_hook_error:
+                                    merged_accounted_suites += len(parts)
+                                    item_text = f"{display} (suite/hook error)"
+                                    if file_key in reasonless_suite_indices:
+                                        suppressed_indices.add(reasonless_suite_indices[file_key])
+                                else:
+                                    added_log_test_failures += 1
+                                    merged_accounted_suites += max(0, len(parts) - 1)
                         if file_path:
-                            merged_failed_file_keys.add(_normalize_dedupe_text(file_path))
-                        merged_items.append(text)
+                            merged_failed_file_keys.add(_exact_identity_text(file_path))
+                        merged_items.append(item_text)
+
+            if suppressed_indices:
+                merged_items = [
+                    item for idx, item in enumerate(merged_items) if idx not in suppressed_indices
+                ]
 
             if not merged_items and vitest_data["fallback_items"]:
                 merged_items = list(vitest_data["fallback_items"])
@@ -714,7 +803,7 @@ def render_summary(job: str, reports_dir: Path, workspace: Path | None) -> str:
                 )
                 or (
                     vitest_data["declared_failed_suites"] is not None
-                    and len(merged_accounted_suites) < vitest_data["declared_failed_suites"]
+                    and merged_accounted_suites < vitest_data["declared_failed_suites"]
                 )
             )
             if not vitest_data["is_complete"] and log_tail and (still_short or not log_entries):
@@ -763,6 +852,31 @@ def render_summary(job: str, reports_dir: Path, workspace: Path | None) -> str:
     return sanitize_text("\n".join(out).rstrip() + "\n")
 
 
+def _silence_std_stream(stream: object, real_stream: object) -> None:
+    # Redirect the underlying fd to devnull and drain buffered data so Python's shutdown
+    # flush does not retry a failed write (e.g. /dev/full) and exit with status 120.
+    if stream is not real_stream:
+        return
+    try:
+        fd = stream.fileno()  # type: ignore[attr-defined]
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull_fd, fd)
+        finally:
+            os.close(devnull_fd)
+        stream.flush()  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def _warn(message: str) -> None:
+    try:
+        print(message, file=sys.stderr)
+        sys.stderr.flush()
+    except OSError:
+        _silence_std_stream(sys.stderr, sys.__stderr__)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Write GitHub job failure summary.")
     parser.add_argument("--job", required=True, help="Job display name")
@@ -778,17 +892,29 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.summary:
         summary_path = Path(args.summary)
-        summary_path.parent.mkdir(parents=True, exist_ok=True)
-        with summary_path.open("a", encoding="utf-8", errors="replace") as fh:
-            if summary_path.exists() and summary_path.stat().st_size > 0:
-                fh.write("\n")
-            fh.write(markdown)
+        try:
+            summary_path.parent.mkdir(parents=True, exist_ok=True)
+            with summary_path.open("a", encoding="utf-8", errors="replace") as fh:
+                if summary_path.exists() and summary_path.stat().st_size > 0:
+                    fh.write("\n")
+                fh.write(markdown)
+        except OSError as exc:
+            _warn(
+                f"failure-summary: failed to write summary to {sanitize_text(str(summary_path))}: {sanitize_text(str(exc))}"
+            )
+            return 0
     else:
         stdout_encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
         safe_out = markdown.encode(stdout_encoding, errors="replace").decode(
             stdout_encoding, errors="replace"
         )
-        sys.stdout.write(safe_out)
+        try:
+            sys.stdout.write(safe_out)
+            sys.stdout.flush()
+        except OSError as exc:
+            _warn(f"failure-summary: failed to write summary to stdout: {sanitize_text(str(exc))}")
+            _silence_std_stream(sys.stdout, sys.__stdout__)
+            return 0
     return 0
 
 
