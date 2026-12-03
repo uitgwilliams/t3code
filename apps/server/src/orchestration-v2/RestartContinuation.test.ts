@@ -1557,3 +1557,48 @@ it("does not continue a settled run whose only open subagent is a remote delegat
     assert.isUndefined(restartContinuationRun(projection, now), status);
   }
 });
+
+it.effect("carries preserveThreadModelSelection when continuing a routed run", () =>
+  Effect.gen(function* () {
+    const base = cutMidTurn();
+    const userMessageId = MessageId.make("message:routed-source");
+    const routedRun = {
+      ...base.runs[0]!,
+      userMessageId,
+      modelSelection: { instanceId, model: "gpt-6-routed" },
+    };
+    const withPreserve = {
+      ...base,
+      runs: [routedRun],
+      messages: [
+        {
+          id: userMessageId,
+          role: "user",
+          text: "Run scheduled task",
+          attachments: [],
+          preserveThreadModelSelection: true,
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const preservedDispatches = yield* continuationDispatches(withPreserve);
+    assert.lengthOf(preservedDispatches, 1);
+    assert.deepEqual(preservedDispatches[0]?.modelSelection, routedRun.modelSelection);
+    assert.strictEqual(preservedDispatches[0]?.preserveThreadModelSelection, true);
+
+    const withoutPreserve = {
+      ...base,
+      runs: [routedRun],
+      messages: [
+        {
+          id: userMessageId,
+          role: "user",
+          text: "Normal user turn",
+          attachments: [],
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const normalDispatches = yield* continuationDispatches(withoutPreserve);
+    assert.lengthOf(normalDispatches, 1);
+    assert.isUndefined(normalDispatches[0]?.preserveThreadModelSelection);
+  }),
+);

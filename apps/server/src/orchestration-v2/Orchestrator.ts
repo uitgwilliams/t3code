@@ -16854,8 +16854,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
     switch (command.type) {
       case "thread.create": {
-        yield* dispatchThreadCreate(command, events);
         const initialMessage = threadCreateInitialMessage(command);
+        if (command.initialMessage?.modelSelection !== undefined) {
+          const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+          const { instanceId } = command.initialMessage.modelSelection;
+          if (!resolveProjectProviderInstanceEnabled(settings, command.projectId, instanceId)) {
+            return yield* new OrchestratorCommandRejectedError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: `Provider instance "${instanceId}" is disabled for project ${command.projectId}.`,
+            });
+          }
+        }
+        yield* dispatchThreadCreate(command, events);
         if (initialMessage !== undefined) {
           cancelUnsettledEffects = yield* dispatchMessage(
             withoutGuestAttribution(initialMessage),

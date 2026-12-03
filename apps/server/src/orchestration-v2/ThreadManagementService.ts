@@ -800,6 +800,27 @@ const make = Effect.gen(function* () {
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
     switch (command.type) {
+      case "thread.create":
+        return command.initialMessage === undefined
+          ? Effect.void
+          : Effect.gen(function* () {
+              yield* assertProviderInstanceEnabled({
+                projectId: command.projectId,
+                commandId: command.commandId,
+                instanceId: command.modelSelection.instanceId,
+              });
+              if (
+                command.initialMessage?.modelSelection !== undefined &&
+                command.initialMessage.modelSelection.instanceId !==
+                  command.modelSelection.instanceId
+              ) {
+                yield* assertProviderInstanceEnabled({
+                  projectId: command.projectId,
+                  commandId: command.commandId,
+                  instanceId: command.initialMessage.modelSelection.instanceId,
+                });
+              }
+            });
       case "thread.metadata.update":
         return command.continuation === undefined
           ? Effect.void

@@ -16,7 +16,7 @@ import {
   type ServerSettings as ServerSettingsData,
   ThreadId,
 } from "@t3tools/contracts";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import type { DeepPartial } from "@t3tools/shared/Struct";
 import * as DateTime from "effect/DateTime";
@@ -28,6 +28,7 @@ import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -1478,4 +1479,642 @@ it.live(
         expect(entry).not.toContain(stdoutCanary);
       }
     }),
+);
+
+it.live(
+  "preserves thread model selection across declined and turn-completed steer follow-ups",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("model-route-steer-decline");
+      const claudeEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const startedTurns = new Map<
+        ProviderTurnId,
+        Extract<
+          ProviderAdapter.ProviderAdapterV2Event,
+          { readonly type: "provider_turn.updated" }
+        >["providerTurn"]
+      >();
+      let steerOutcome: "decline" | "turn_completed" = "decline";
+
+      const claudeAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+        instanceId: claudeInstanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        getCapabilities: () =>
+          Effect.succeed({
+            ...CodexProviderCapabilitiesV2,
+            turns: {
+              ...CodexProviderCapabilitiesV2.turns,
+              supportsActiveSteering: true,
+            },
+          }),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: (input) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const driver = ProviderDriverKind.make("claudeAgent");
+            return {
+              instanceId: claudeInstanceId,
+              driver,
+              providerSessionId: input.providerSessionId,
+              providerSession: {
+                id: input.providerSessionId,
+                driver,
+                providerInstanceId: claudeInstanceId,
+                status: "ready",
+                cwd,
+                model: storedSelection.model,
+                capabilities: {
+                  ...CodexProviderCapabilitiesV2,
+                  turns: {
+                    ...CodexProviderCapabilitiesV2.turns,
+                    supportsActiveSteering: true,
+                  },
+                },
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+              events: Stream.fromQueue(claudeEvents),
+              ensureThread: ({ threadId }) =>
+                Effect.succeed({
+                  id: ProviderThreadId.make(`provider-thread:claude:${threadId}`),
+                  driver,
+                  providerInstanceId: claudeInstanceId,
+                  providerSessionId: input.providerSessionId,
+                  appThreadId: threadId,
+                  ownerNodeId: null,
+                  nativeThreadRef: {
+                    driver,
+                    nativeId: "native:claude",
+                    strength: "strong",
+                  },
+                  nativeConversationHeadRef: null,
+                  status: "idle",
+                  firstRunOrdinal: null,
+                  lastRunOrdinal: null,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                }),
+              resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+              startTurn: (turn) =>
+                Effect.gen(function* () {
+                  const startedAt = yield* DateTime.now;
+                  const providerTurn = {
+                    id: ProviderTurnId.make(`provider-turn:claude:${turn.attemptId}`),
+                    providerThreadId: turn.providerThread.id,
+                    nodeId: turn.rootNodeId,
+                    runAttemptId: turn.attemptId,
+                    nativeTurnRef: {
+                      driver,
+                      nativeId: `native-turn:${turn.attemptId}`,
+                      strength: "strong" as const,
+                    },
+                    ordinal: turn.providerTurnOrdinal,
+                    status: "running" as const,
+                    startedAt,
+                    completedAt: null,
+                  };
+                  startedTurns.set(providerTurn.id, providerTurn);
+                  yield* Queue.offer(claudeEvents, {
+                    type: "provider_turn.updated",
+                    driver,
+                    providerTurn,
+                  });
+                }),
+              steerTurn: (turn) =>
+                steerOutcome === "decline"
+                  ? Effect.fail(
+                      new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                        driver,
+                        providerThreadId: turn.providerThread.id,
+                        providerTurnId: turn.providerTurnId,
+                      }),
+                    )
+                  : Effect.fail(
+                      new ProviderAdapter.ProviderAdapterSteerRunError({
+                        driver,
+                        providerThreadId: turn.providerThread.id,
+                        providerTurnId: turn.providerTurnId,
+                        cause: new Error("turn already completed"),
+                      }),
+                    ),
+              interruptTurn: () => Effect.void,
+              respondToRuntimeRequest: () => Effect.void,
+              readThreadSnapshot: () => Effect.die("unused"),
+              rollbackThread: () => Effect.die("unused"),
+              forkThread: () => Effect.die("unused"),
+            };
+          }),
+      };
+
+      const layer = ProviderReplayHarness.layerWithRegistry(
+        { name: "scheduled-route-steer-decline" },
+        ProviderAdapterRegistry.layerFromAdapters([claudeAdapter]),
+        { runEffectWorker: false },
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = ThreadId.make("thread:steer-decline-route");
+        const driver = ProviderDriverKind.make("claudeAgent");
+        const watchRunningTurn = (attemptPredicate: (attemptId: string | null) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "provider-turn.updated" &&
+                event.payload.status === "running" &&
+                attemptPredicate(event.payload.runAttemptId),
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+        const watchCompletedTurn = (turnId: ProviderTurnId) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "provider-turn.updated" &&
+                event.payload.id === turnId &&
+                event.payload.status === "completed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+        const completeTurn = (turnId: ProviderTurnId, runOrdinal: number) =>
+          Effect.gen(function* () {
+            const active = startedTurns.get(turnId)!;
+            yield* Queue.offer(claudeEvents, {
+              type: "provider_turn.updated",
+              driver,
+              providerTurn: {
+                ...active,
+                status: "completed",
+                completedAt: yield* DateTime.now,
+              },
+            });
+            yield* Queue.offer(claudeEvents, {
+              type: "turn.terminal",
+              driver,
+              providerThreadId: active.providerThreadId,
+              providerTurnId: active.id,
+              runOrdinal,
+              status: "completed",
+              failure: null,
+              threadDisposition: "reusable",
+            });
+          });
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create-decline-thread"),
+          threadId,
+          projectId,
+          title: "Steer decline route thread",
+          modelSelection: storedSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        // 1. Declined steer follow-up: requeued run starts on routed model without overwriting thread model.
+        const run1Started = yield* watchRunningTurn(() => true);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:decline-run-1"),
+          threadId,
+          messageId: MessageId.make("msg:decline-run-1"),
+          text: "First active turn",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(run1Started);
+        const run1 = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const run1Turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns.find(
+          (turn) => turn.runAttemptId === run1.activeAttemptId,
+        )!;
+
+        const declinedRoutedModel = { instanceId: claudeInstanceId, model: "claude-haiku-5-5" };
+        steerOutcome = "decline";
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:declined-routed-steer"),
+          threadId,
+          messageId: MessageId.make("msg:declined-routed-steer"),
+          text: "Scheduled routed steer",
+          attachments: [],
+          modelSelection: declinedRoutedModel,
+          preserveThreadModelSelection: true,
+          dispatchMode: { type: "steer_active", targetRunId: run1.id },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* worker.drain();
+
+        const afterDecline = yield* orchestrator.getThreadProjection(threadId);
+        const followUpMessage = afterDecline.messages.find(
+          (msg) => msg.id === MessageId.make("msg:declined-routed-steer"),
+        );
+        expect(followUpMessage?.preserveThreadModelSelection).toBe(true);
+        const queuedFollowUpRun = afterDecline.runs.find(
+          (run) => run.userMessageId === MessageId.make("msg:declined-routed-steer"),
+        );
+        expect(queuedFollowUpRun?.status).toBe("queued");
+        expect(queuedFollowUpRun?.modelSelection).toEqual(declinedRoutedModel);
+
+        // Complete run 1 so the requeued follow-up run starts.
+        const run1Settled = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === run1.id &&
+              event.payload.status === "completed",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        const followUpStarted = yield* watchRunningTurn(
+          (attemptId) => attemptId !== run1.activeAttemptId,
+        );
+        yield* completeTurn(run1Turn.id, run1.ordinal);
+        yield* Fiber.join(run1Settled);
+        yield* worker.drain();
+        yield* orchestrator.resumeQueuedRuns;
+        yield* worker.drain();
+        yield* Fiber.join(followUpStarted);
+
+        const afterFollowUpStarted = yield* orchestrator.getThreadProjection(threadId);
+        expect(afterFollowUpStarted.thread.modelSelection).toEqual(storedSelection);
+        const run2 = afterFollowUpStarted.runs.find(
+          (run) => run.userMessageId === MessageId.make("msg:declined-routed-steer"),
+        )!;
+        expect(run2.modelSelection).toEqual(declinedRoutedModel);
+        const run2Turn = afterFollowUpStarted.providerTurns.find(
+          (turn) => turn.runAttemptId === run2.activeAttemptId,
+        )!;
+
+        // 2. Turn-completed steer follow-up: keeps routed model AND preserves thread model.
+        const completedRoutedModel = { instanceId: claudeInstanceId, model: "claude-sonnet-5-5" };
+        steerOutcome = "turn_completed";
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:completed-race-steer"),
+          threadId,
+          messageId: MessageId.make("msg:completed-race-steer"),
+          text: "Scheduled steer racing completion",
+          attachments: [],
+          modelSelection: completedRoutedModel,
+          preserveThreadModelSelection: true,
+          dispatchMode: { type: "steer_active", targetRunId: run2.id },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        // Mark run 2's provider turn completed (before turn.terminal) so steerTurn hits turnCompleted: true.
+        const run2Completed = yield* watchCompletedTurn(run2Turn.id);
+        const activeRun2Turn = startedTurns.get(run2Turn.id)!;
+        yield* Queue.offer(claudeEvents, {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: {
+            ...activeRun2Turn,
+            status: "completed",
+            completedAt: yield* DateTime.now,
+          },
+        });
+        yield* Fiber.join(run2Completed);
+        yield* worker.drain();
+
+        const run2Settled = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === run2.id &&
+              event.payload.status === "completed",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        const run3Started = yield* watchRunningTurn(
+          (attemptId) => attemptId !== run1.activeAttemptId && attemptId !== run2.activeAttemptId,
+        );
+        yield* Queue.offer(claudeEvents, {
+          type: "turn.terminal",
+          driver,
+          providerThreadId: activeRun2Turn.providerThreadId,
+          providerTurnId: activeRun2Turn.id,
+          runOrdinal: run2.ordinal,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+        yield* Fiber.join(run2Settled);
+        yield* worker.drain();
+        yield* orchestrator.resumeQueuedRuns;
+        yield* worker.drain();
+        yield* Fiber.join(run3Started);
+
+        const afterCompletedRace = yield* orchestrator.getThreadProjection(threadId);
+        expect(afterCompletedRace.thread.modelSelection).toEqual(storedSelection);
+        const run3 = afterCompletedRace.runs.find(
+          (run) => run.userMessageId === MessageId.make("msg:completed-race-steer"),
+        )!;
+        expect(run3.modelSelection).toEqual(completedRoutedModel);
+        expect(
+          afterCompletedRace.messages.find(
+            (msg) => msg.id === MessageId.make("msg:completed-race-steer"),
+          )?.preserveThreadModelSelection,
+        ).toBe(true);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.live(
+  "rejects disallowed project providers on direct thread.create with an initial message",
+  () =>
+    Effect.gen(function* () {
+      const makeStubAdapter = (
+        instanceId: ProviderInstanceId,
+        driverName: "claudeAgent" | "codex",
+      ): ProviderAdapter.ProviderAdapterV2["Service"] => ({
+        instanceId,
+        driver: ProviderDriverKind.make(driverName),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: () => Effect.die("openSession should not run"),
+      });
+
+      const layerDatabase = SqlitePersistence.layerMemory;
+      const disabledProjectSettings = {
+        projectSettingsOverrides: {
+          [projectId]: {
+            providerInstances: {
+              [codexInstanceId]: { enabled: false },
+            },
+          },
+        },
+      };
+      const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
+        { name: "direct-thread-create-disabled-provider" },
+        ProviderAdapterRegistry.layerFromAdapters([
+          makeStubAdapter(claudeInstanceId, "claudeAgent"),
+          makeStubAdapter(codexInstanceId, "codex"),
+        ]),
+        {
+          databaseLayer: layerDatabase,
+          runEffectWorker: false,
+          serverSettings: disabledProjectSettings,
+        },
+      );
+      const layer = ThreadManagementService.layer.pipe(
+        Layer.provideMerge(layerOrchestrator),
+        Layer.provideMerge(ServerSettings.layerTest(disabledProjectSettings)),
+        Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const disallowedSelection = { instanceId: codexInstanceId, model: "gpt-6-astra" };
+
+        // 1. Direct Orchestrator.dispatch with disallowed initialMessage.modelSelection override.
+        const directOverrideThreadId = ThreadId.make("thread:direct-create-override-disabled");
+        const directOverrideError = yield* Effect.flip(
+          orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd:direct-create-override-disabled"),
+            threadId: directOverrideThreadId,
+            projectId,
+            title: "Direct create override disabled",
+            modelSelection: storedSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "agent",
+            creationSource: "mcp",
+            initialMessage: {
+              messageId: MessageId.make("msg:direct-create-override-disabled"),
+              text: "Run on disabled provider",
+              attachments: [],
+              modelSelection: disallowedSelection,
+              preserveThreadModelSelection: true,
+            },
+          }),
+        );
+        expect(directOverrideError._tag).toBe("OrchestratorCommandRejectedError");
+        expect(yield* orchestrator.getThreadShell(directOverrideThreadId)).toBeNull();
+
+        // 2. Direct ThreadManagementService.dispatch with disallowed base modelSelection + initialMessage.
+        const managedBaseThreadId = ThreadId.make("thread:managed-create-base-disabled");
+        const managedBaseError = yield* Effect.flip(
+          threads.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd:managed-create-base-disabled"),
+            threadId: managedBaseThreadId,
+            projectId,
+            title: "Managed create base disabled",
+            modelSelection: disallowedSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "agent",
+            creationSource: "mcp",
+            initialMessage: {
+              messageId: MessageId.make("msg:managed-create-base-disabled"),
+              text: "Run on disabled base provider",
+              attachments: [],
+            },
+          }),
+        );
+        expect(managedBaseError).toBeInstanceOf(
+          ThreadManagementService.ThreadManagementProviderInstanceDisabledError,
+        );
+        expect(managedBaseError).toMatchObject({ projectId, instanceId: codexInstanceId });
+        expect(yield* orchestrator.getThreadShell(managedBaseThreadId)).toBeNull();
+
+        // 3. Direct ThreadManagementService.dispatch with disallowed initialMessage.modelSelection.
+        const managedOverrideThreadId = ThreadId.make("thread:managed-create-override-disabled");
+        const managedOverrideError = yield* Effect.flip(
+          threads.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd:managed-create-override-disabled"),
+            threadId: managedOverrideThreadId,
+            projectId,
+            title: "Managed create override disabled",
+            modelSelection: storedSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "agent",
+            creationSource: "mcp",
+            initialMessage: {
+              messageId: MessageId.make("msg:managed-create-override-disabled"),
+              text: "Run on disabled provider via ThreadManagementService",
+              attachments: [],
+              modelSelection: disallowedSelection,
+              preserveThreadModelSelection: true,
+            },
+          }),
+        );
+        expect(managedOverrideError).toBeInstanceOf(
+          ThreadManagementService.ThreadManagementProviderInstanceDisabledError,
+        );
+        expect(managedOverrideError).toMatchObject({ projectId, instanceId: codexInstanceId });
+        expect(yield* orchestrator.getThreadShell(managedOverrideThreadId)).toBeNull();
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect("records interrupted runs in scheduled_task_runs during restart recovery", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const startedAt = "2026-09-09T11:55:00.000Z";
+    const createdAt = "2026-09-09T11:00:00.000Z";
+    const route = { role: "worker", class: "hard" };
+    const strategy = JSON.stringify({ type: "root" });
+    const selection = JSON.stringify(storedSelection);
+
+    yield* sql`
+        INSERT INTO scheduled_tasks (
+          task_id, title, prompt, enabled, schedule_json, project_id, thread_id,
+          workspace_strategy_json, model_selection_json, model_route_json,
+          runtime_mode, interaction_mode, created_by, creation_source,
+          created_at, updated_at, next_run_at, last_run_at, last_run_status,
+          last_run_error, run_count
+        ) VALUES (
+          'task-restart-interrupted',
+          'Interrupted on restart',
+          'Check status',
+          1,
+          ${JSON.stringify({ type: "interval", everyMs: 600_000 })},
+          ${projectId},
+          NULL,
+          ${strategy},
+          ${selection},
+          ${JSON.stringify(route)},
+          'full-access',
+          'default',
+          'user',
+          'web',
+          ${createdAt},
+          ${startedAt},
+          NULL,
+          ${startedAt},
+          'running',
+          NULL,
+          0
+        )
+      `;
+    yield* sql`
+        INSERT INTO scheduled_tasks (
+          task_id, title, prompt, enabled, schedule_json, project_id, thread_id,
+          workspace_strategy_json, model_selection_json, model_route_json,
+          runtime_mode, interaction_mode, created_by, creation_source,
+          created_at, updated_at, next_run_at, last_run_at, last_run_status,
+          last_run_error, last_run_webhook_delivery_id, run_count
+        ) VALUES (
+          'task-restart-pending-webhook',
+          'Pending webhook on restart',
+          'Handle hook',
+          1,
+          ${JSON.stringify({ type: "webhook" })},
+          ${projectId},
+          NULL,
+          ${strategy},
+          ${selection},
+          NULL,
+          'full-access',
+          'default',
+          'user',
+          'web',
+          ${createdAt},
+          ${startedAt},
+          NULL,
+          ${startedAt},
+          'running',
+          NULL,
+          'delivery-running-1',
+          0
+        )
+      `;
+    yield* sql`
+        INSERT INTO scheduled_task_webhook_pending (
+          delivery_id, task_id, coalesce_key, due_at, state, delivery_ids_json, task_json, request_json
+        ) VALUES (
+          'delivery-running-1',
+          'task-restart-pending-webhook',
+          'key-1',
+          ${Date.parse(startedAt)},
+          'running',
+          '["delivery-running-1"]',
+          '{}',
+          '{}'
+        )
+      `;
+
+    const serviceLayer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(SqlClient.SqlClient, sql),
+          ServerSettings.layerTest(),
+          ManagedPolicy.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(defaultProviders),
+          }),
+          Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+            spawn: () => Effect.die("unused"),
+          }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          NodeCrypto.layer,
+          Scheduler.layer,
+        ),
+      ),
+    );
+
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { runs } = yield* service.listRuns({
+        id: "task-restart-interrupted" as never,
+      });
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({
+        taskId: "task-restart-interrupted",
+        trigger: "scheduled",
+        startedAt,
+        status: "failed",
+        error: "Run was interrupted by a server restart.",
+        threadId: null,
+        modelRoute: route,
+        resolvedModelSelection: null,
+        modelRouteFallback: false,
+        modelRouteError: null,
+      });
+      expect(runs[0]?.completedAt).not.toBeNull();
+
+      // A pending running webhook delivery will be retried on restart, so recovery does not double-record it.
+      const pendingRuns = yield* service.listRuns({
+        id: "task-restart-pending-webhook" as never,
+      });
+      expect(pendingRuns.runs).toEqual([]);
+    }).pipe(Effect.provide(serviceLayer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -354,6 +354,9 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         },
         attachments: [],
         modelSelection: source.modelSelection,
+        ...(sourceMessage?.preserveThreadModelSelection === true
+          ? { preserveThreadModelSelection: true as const }
+          : {}),
         dispatchMode: { type: "start_immediately" },
         createdBy: "agent",
         creationSource: "server",
