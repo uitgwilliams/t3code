@@ -1549,7 +1549,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     );
   // A worktree's own icon names its branch too, so icon only keeps it for worktree threads.
   const compactBranch = checkoutThread.worktreePath?.trim() ? (
-    <ThreadWorktreeIndicator thread={checkoutThread} />
+    <span className="inline-flex shrink-0 items-center">
+      <ThreadWorktreeIndicator thread={checkoutThread} />
+    </span>
   ) : checkoutThread.branch ? (
     <SharedTooltipTrigger
       render={
@@ -1678,7 +1680,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         return null;
       case "branch":
         if (!checkoutThread.branch) return null;
-        return token.form === "compact" ? (
+        return token.form === "compact" || isOrdinaryFolderRow ? (
           compactBranch
         ) : (
           <span
@@ -1761,25 +1763,36 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         token.id !== "title" &&
         token.id !== "time",
     );
+  const otherFolderLinesTokens = (["top", "middle", "bottom"] as const)
+    .filter((line) => line !== titleLine)
+    .flatMap((line) => withoutFolderItems(layout[line]));
   const resolvedLines = resolveSidebarRowLines(
     inFolderVariant
-      ? {
-          lines: {
-            top: [],
-            middle: isOrdinaryFolderRow
-              ? withoutStraySpacers(withoutFolderItems(layout[titleLine]))
-              : withoutFolderItems(layout[titleLine]),
-            bottom: withoutStraySpacers(
-              (["top", "middle", "bottom"] as const)
-                .filter((line) => line !== titleLine)
-                .flatMap((line) => withoutFolderItems(layout[line])),
-            ),
-          },
-          titleLine: "middle",
-          // Ordinary folder rows stay single-line so agents fold inline beside the title.
-          keepLines: isOrdinaryFolderRow ? [] : layout.keepLines.length > 0 ? ["bottom"] : [],
-          hasContent: isOrdinaryFolderRow ? () => false : (token) => nodeFor(token) !== null,
-        }
+      ? isOrdinaryFolderRow
+        ? {
+            lines: {
+              top: [],
+              // Ordinary folder rows stay single-line, keeping visible metadata compact and inline beside the title.
+              middle: [...withoutFolderItems(layout[titleLine]), ...otherFolderLinesTokens].filter(
+                (token) => token.id !== "spacer",
+              ),
+              bottom: [],
+            },
+            titleLine: "middle",
+            keepLines: [],
+            hasContent: (token) => nodeFor(token) !== null,
+          }
+        : {
+            lines: {
+              top: [],
+              middle: withoutFolderItems(layout[titleLine]),
+              bottom: withoutStraySpacers(otherFolderLinesTokens),
+            },
+            titleLine: "middle",
+            // The merged line keeps whenever any of the card's lines is kept.
+            keepLines: layout.keepLines.length > 0 ? ["bottom"] : [],
+            hasContent: (token) => nodeFor(token) !== null,
+          }
       : {
           lines: layout,
           titleLine,
@@ -1790,7 +1803,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const middleFolds = resolvedLines.middle === null;
   const bottomFolds = resolvedLines.bottom === null;
   const tokensFor = (line: "top" | "middle" | "bottom") => resolvedLines[line] ?? [];
-  const middleTokens = tokensFor("middle");
   // A time that ends the top line sits in the status slot, where hover swaps it for row controls.
   // Read from the layout: agents folded in from another line join after it.
   const slotTime = layout.top.at(-1)?.id === "time" ? layout.top.at(-1) : undefined;
@@ -1811,7 +1823,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       {renderLine("bottom", tokensFor("bottom"))}
     </div>
   );
-  const titleLineItems = renderLine("middle", middleTokens);
+  const titleLineItems = renderLine("middle", tokensFor("middle"));
   // Matches the rendered height so content-visibility reserves the right space before a row paints.
   // A growing title is hinted at one line: a card that has not painted yet can be one line short.
   // Summed in px at the 16px default, then set in rem so the card grows with the interface font
@@ -2542,8 +2554,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     const multiline = variant === "folder-multiline" && !isOrdinaryFolderRow;
     const inFolder = inFolderVariant;
     const isDimmedRow = props.dimmed === true && !props.isActive && !isSelected;
-    const middleHasTerminals = middleTokens.some((token) => token.id === "terminals");
-    const middleHasIssues = middleTokens.some((token) => token.id === "issues");
     return (
       <li
         data-thread-item={threadKey}
@@ -2617,12 +2627,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {isOrdinaryFolderRow || (multiline && !props.leadRelated) ? titleLineItems : null}
               {props.isPinned ? pinButton : null}
               {hostPressureIcon}
-              {multiline || !shows("terminals") || (isOrdinaryFolderRow && middleHasTerminals)
-                ? null
-                : terminalStatusIcon}
-              {multiline || !shows("issues") || (isOrdinaryFolderRow && middleHasIssues)
-                ? null
-                : issueBadge}
+              {multiline || isOrdinaryFolderRow || !shows("terminals") ? null : terminalStatusIcon}
+              {multiline || isOrdinaryFolderRow || !shows("issues") ? null : issueBadge}
             </div>
             {isRegeneratingTitle ? (
               <span role="status" className="sr-only">

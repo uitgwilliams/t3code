@@ -4123,7 +4123,7 @@ describe("PM sidebar hub", () => {
   });
 
   it.each([true, false])(
-    "keeps ordinary folder rows single-line with one current provider icon while PM rows stay multiline (multilineRows=%s)",
+    "keeps ordinary folder rows single-line with inline metadata and one current provider icon while PM rows stay multiline (multilineRows=%s)",
     async (multilineRows) => {
       using stack = new DisposableStack();
       const style = document.createElement("style");
@@ -4193,6 +4193,7 @@ describe("PM sidebar hub", () => {
         title: "Recurring Dispatcher Issue with a long title that truncates on one line",
         modelSelection: { instanceId: codexId, model: "gpt-5.4" },
         providerInstanceHistory: [claudeId, codexId],
+        pendingBackgroundTasks: [{ taskId: "subagent-1", kind: "subagent" as const }],
         pullRequests: [
           {
             host: "github.com",
@@ -4228,7 +4229,7 @@ describe("PM sidebar hub", () => {
       await using screen = await render(
         <RegistryContext.Provider value={registry}>
           <SidebarProvider>
-            {/* The app sidebar's width, so long titles have to truncate beside the icon. */}
+            {/* The app sidebar's width, so long titles have to truncate beside the metadata. */}
             <div className="flex w-64 min-w-0 flex-col overflow-hidden">
               <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
             </div>
@@ -4249,22 +4250,45 @@ describe("PM sidebar hub", () => {
       const folderRowRect = folderRowEl.getBoundingClientRect();
       const titleRect = folderTitleEl.getBoundingClientRect();
       const containerRect = folderTitleEl.parentElement!.getBoundingClientRect();
+      const titleCenterY = (titleRect.top + titleRect.bottom) / 2;
       expect(Math.round(folderRowRect.height)).toBe(36);
       expect(titleRect.height).toBeLessThanOrEqual(24);
       expect(folderTitleEl.scrollWidth).toBeGreaterThan(folderTitleEl.clientWidth);
       expect(getComputedStyle(folderTitleEl).textOverflow).toBe("ellipsis");
 
-      const providerSlot = folderTitleEl.nextElementSibling as HTMLElement | null;
+      const subagentEl = folderRowEl.querySelector<HTMLElement>(
+        '[role="img"][aria-label="1 subagent running"]',
+      );
+      expect(subagentEl).not.toBeNull();
+      const subagentRect = subagentEl!.getBoundingClientRect();
+      expect(subagentRect.width).toBeGreaterThan(0);
+      expect(subagentRect.left).toBeGreaterThanOrEqual(titleRect.right - 1);
+      expect(subagentRect.right).toBeLessThanOrEqual(containerRect.right + 1);
+      expect(
+        Math.abs((subagentRect.top + subagentRect.bottom) / 2 - titleCenterY),
+      ).toBeLessThanOrEqual(4);
+
+      const prBadgeEl = folderRowEl.querySelector<HTMLElement>(
+        'a[href="https://github.com/uitgwilliams/t3code/pull/99"]',
+      );
+      expect(prBadgeEl).not.toBeNull();
+      expect(prBadgeEl!.textContent).toContain("99");
+      const prRect = prBadgeEl!.getBoundingClientRect();
+      expect(prRect.width).toBeGreaterThan(0);
+      expect(prRect.left).toBeGreaterThanOrEqual(subagentRect.right - 1);
+      expect(prRect.right).toBeLessThanOrEqual(containerRect.right + 1);
+      expect(prBadgeEl!.scrollWidth).toBeLessThanOrEqual(prBadgeEl!.clientWidth + 1);
+      expect(Math.abs((prRect.top + prRect.bottom) / 2 - titleCenterY)).toBeLessThanOrEqual(4);
+
+      const providerSlot = prBadgeEl!.nextElementSibling as HTMLElement | null;
       expect(providerSlot).not.toBeNull();
       expect(providerSlot!.querySelectorAll("svg")).toHaveLength(1);
       expect(providerSlot!.querySelector(".grayscale")).toBeNull();
       const iconRect = providerSlot!.getBoundingClientRect();
       expect(iconRect.width).toBeGreaterThan(0);
-      expect(iconRect.left).toBeGreaterThanOrEqual(titleRect.right - 1);
+      expect(iconRect.left).toBeGreaterThanOrEqual(prRect.right - 1);
       expect(iconRect.right).toBeLessThanOrEqual(containerRect.right + 1);
-      expect(
-        Math.abs((iconRect.top + iconRect.bottom) / 2 - (titleRect.top + titleRect.bottom) / 2),
-      ).toBeLessThanOrEqual(4);
+      expect(Math.abs((iconRect.top + iconRect.bottom) / 2 - titleCenterY)).toBeLessThanOrEqual(4);
 
       const pinnedKey = scopedThreadKey(
         scopeThreadRef(pinnedThread.environmentId, pinnedThread.id),
@@ -4286,6 +4310,164 @@ describe("PM sidebar hub", () => {
       expect(pmProjectEl.getBoundingClientRect().top).toBeGreaterThanOrEqual(
         pmTitleEl.getBoundingClientRect().bottom - 2,
       );
+    },
+  );
+
+  it.each([true, false])(
+    "renders configured branch metadata compactly inline on ordinary folder rows (multilineRows=%s)",
+    async (multilineRows) => {
+      using stack = new DisposableStack();
+      const style = document.createElement("style");
+      style.textContent = appCss;
+      document.head.append(style);
+      stack.defer(() => style.remove());
+
+      const previousSettings = getClientSettings();
+      const { projectExpandedById } = useUiStateStore.getState();
+      stack.defer(() => {
+        useUiStateStore.setState({ projectExpandedById });
+        __setClientSettingsForTests(previousSettings);
+      });
+      __setClientSettingsForTests({
+        ...DEFAULT_CLIENT_SETTINGS,
+        boringSidebarEnabled: true,
+        boringSidebarMultilineRows: multilineRows,
+        sidebarRowLayout: {
+          top: ["projectIcon", "title", "spacer", "time"],
+          middle: ["projectName"],
+          bottom: [
+            "environment:wide",
+            "branch:wide",
+            "spacer",
+            "terminals",
+            "subagents",
+            "pullRequest",
+            "issues",
+            "agents",
+          ],
+          hidden: [],
+        },
+      });
+
+      const folderProject = { ...project("dispatcher-branch-repo"), title: "Dispatcher" };
+      const envId = folderProject.environmentId;
+      const claudeId = ProviderInstanceId.make("claudeAgent");
+      const codexId = ProviderInstanceId.make("codex");
+      const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
+      const makeProvider = (instanceId: ProviderInstanceId, driver: string) =>
+        decodeServerProvider({
+          instanceId,
+          driver,
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-11-30T18:00:00.000Z",
+          models: [],
+        });
+      const entries = deriveProviderInstanceEntries([
+        makeProvider(claudeId, "claudeAgent"),
+        makeProvider(codexId, "codex"),
+      ]);
+      vi.mocked(deriveProviderEntriesByEnvironment).mockReturnValue(
+        new Map([
+          [
+            envId as string,
+            new Map(entries.map((entry) => [entry.instanceId as string, entry] as const)),
+          ],
+        ]),
+      );
+      stack.defer(() => vi.mocked(deriveProviderEntriesByEnvironment).mockRestore());
+      const registry = AtomRegistry.make();
+      stack.defer(() => registry.dispose());
+      const previousServerConfigs = vi.mocked(useServerConfigs).getMockImplementation();
+      stack.defer(() => {
+        if (previousServerConfigs) {
+          vi.mocked(useServerConfigs).mockImplementation(previousServerConfigs);
+        }
+      });
+      vi.mocked(useServerConfigs).mockReturnValue(
+        new Map([
+          [envId, { environment: { capabilities: {} } } as unknown as EnvironmentServerConfig],
+        ]),
+      );
+
+      const branchFolderThread = {
+        ...threadShell(folderProject.id, 483),
+        title: "Branch metadata stays compact inline on a single folder row",
+        branch: "g3/folder-row-oneline",
+        modelSelection: { instanceId: codexId, model: "gpt-5.4" },
+        providerInstanceHistory: [claudeId, codexId],
+        pendingBackgroundTasks: [{ taskId: "subagent-1", kind: "subagent" as const }],
+        pullRequests: [
+          {
+            host: "github.com",
+            repository: "uitgwilliams/t3code",
+            number: 99,
+            url: "https://github.com/uitgwilliams/t3code/pull/99",
+            source: "manual" as const,
+            linkedAt: "2026-11-30T18:00:00.000Z",
+            snapshot: null,
+            stack: null,
+          },
+        ],
+      };
+
+      vi.mocked(useProjects).mockReturnValue([folderProject]);
+      vi.mocked(useQuietThreadShells).mockReturnValue([branchFolderThread]);
+
+      await using screen = await render(
+        <RegistryContext.Provider value={registry}>
+          <SidebarProvider>
+            <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+              <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+            </div>
+          </SidebarProvider>
+        </RegistryContext.Provider>,
+      );
+
+      const titleEl = screen.getByText(branchFolderThread.title, { exact: true }).element();
+      await expect
+        .element(screen.getByText(branchFolderThread.title, { exact: true }))
+        .toBeVisible();
+      const rowKey = scopedThreadKey(
+        scopeThreadRef(branchFolderThread.environmentId, branchFolderThread.id),
+      );
+      const rowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${rowKey}"]`)!;
+      const rowRect = rowEl.getBoundingClientRect();
+      const titleRect = titleEl.getBoundingClientRect();
+      const containerRect = titleEl.parentElement!.getBoundingClientRect();
+      const titleCenterY = (titleRect.top + titleRect.bottom) / 2;
+
+      expect(Math.round(rowRect.height)).toBe(36);
+      expect(titleEl.scrollWidth).toBeGreaterThan(titleEl.clientWidth);
+
+      const branchEl = rowEl.querySelector<HTMLElement>(
+        '[role="img"][aria-label="g3/folder-row-oneline"]',
+      );
+      const subagentEl = rowEl.querySelector<HTMLElement>(
+        '[role="img"][aria-label="1 subagent running"]',
+      );
+      const prBadgeEl = rowEl.querySelector<HTMLElement>(
+        'a[href="https://github.com/uitgwilliams/t3code/pull/99"]',
+      );
+      const providerSlot = prBadgeEl?.nextElementSibling as HTMLElement | null;
+
+      expect(branchEl).not.toBeNull();
+      expect(branchEl!.textContent).toBe("");
+      expect(subagentEl).not.toBeNull();
+      expect(prBadgeEl).not.toBeNull();
+      expect(providerSlot).not.toBeNull();
+      expect(providerSlot!.querySelectorAll("svg")).toHaveLength(1);
+
+      for (const el of [branchEl!, subagentEl!, prBadgeEl!, providerSlot!]) {
+        const rect = el.getBoundingClientRect();
+        expect(rect.width).toBeGreaterThan(0);
+        expect(rect.left).toBeGreaterThanOrEqual(titleRect.right - 1);
+        expect(rect.right).toBeLessThanOrEqual(containerRect.right + 1);
+        expect(Math.abs((rect.top + rect.bottom) / 2 - titleCenterY)).toBeLessThanOrEqual(4);
+      }
     },
   );
 });
