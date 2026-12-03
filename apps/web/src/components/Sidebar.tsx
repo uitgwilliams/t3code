@@ -308,6 +308,7 @@ import {
   generalHostShowAllKey,
   isGeneralFolderGroup,
   planGeneralHostSections,
+  resolveGeneralPinTargetMembers,
   SidebarGeneralHostHeader,
 } from "./sidebar/SidebarGeneralHostHeader";
 import {
@@ -1840,8 +1841,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   });
   const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
     if (isMobile) setOpenMobile(false);
+    const candidateGroup = isGeneralFolderGroup(group)
+      ? {
+          ...group,
+          memberProjects: group.memberProjects.filter(
+            (member) =>
+              member.archivedAt == null && connectedEnvironmentIds.includes(member.environmentId),
+          ),
+        }
+      : group;
     const target = resolveLeaderlessFolderNewThreadTarget({
-      group,
+      group: candidateGroup,
       ledProjectKeys: resolvedLeadProjectKeys,
       preferredProjectRef: resolveThreadActionProjectRef({
         ...newThreadContext,
@@ -1859,13 +1869,31 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     ) => {
       const api = readLocalApi();
       if (!api) return;
+      const canStartThreadInFolder =
+        !isGeneralFolderGroup(group) ||
+        group.memberProjects.some(
+          (member) =>
+            member.archivedAt == null && connectedEnvironmentIds.includes(member.environmentId),
+        );
+      const pinTargetGroup = isGeneralFolderGroup(group)
+        ? {
+            ...group,
+            memberProjects: resolveGeneralPinTargetMembers(group, !group.pinned),
+          }
+        : group;
+      const showPinAction =
+        pinTargetGroup.memberProjects.length > 0 && canPinProject(pinTargetGroup);
       void (async () => {
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             [
-              { id: "new-thread", label: gt("New thread") },
+              {
+                id: "new-thread",
+                label: gt("New thread"),
+                ...(!canStartThreadInFolder ? { disabled: true } : {}),
+              },
               { id: "copy-path", label: gt("Copy path") },
-              ...(canPinProject(group)
+              ...(showPinAction
                 ? [
                     group.pinned
                       ? { id: "unpin", label: gt("Unpin project"), icon: "pin-off" }
@@ -1888,7 +1916,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "pin":
           case "unpin":
-            setProjectGroupPinned(group, clicked.value === "pin");
+            setProjectGroupPinned(pinTargetGroup, clicked.value === "pin");
             return;
           case "project-settings":
             openProjectSettings(group);
@@ -4338,19 +4366,28 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       for (const folder of projectFolders ?? []) {
                         if (isGeneralFolderGroup(folder.group) !== general) continue;
                         const folderRow = sidebarFolderRowId(folder.group.projectKey);
-                        const hosts = [
-                          ...new Set(
-                            leaderlessMemberProjects(
-                              folder.group.memberProjects,
-                              resolvedLeadProjectKeys,
-                            ).map((project) => project.environmentId),
-                          ),
-                        ].flatMap((id) => {
-                          const name = environmentLabelById.get(id);
-                          return name
-                            ? [{ id, name, kind: environmentMachineById.get(id) ?? "server" }]
-                            : [];
-                        });
+                        const hosts =
+                          folder.generalHosts !== null
+                            ? folder.collapsed
+                              ? folder.generalHosts.map((host) => ({
+                                  id: host.environmentId,
+                                  name: host.label,
+                                  kind: host.machineKind,
+                                }))
+                              : []
+                            : [
+                                ...new Set(
+                                  leaderlessMemberProjects(
+                                    folder.group.memberProjects,
+                                    resolvedLeadProjectKeys,
+                                  ).map((project) => project.environmentId),
+                                ),
+                              ].flatMap((id) => {
+                                const name = environmentLabelById.get(id);
+                                return name
+                                  ? [{ id, name, kind: environmentMachineById.get(id) ?? "server" }]
+                                  : [];
+                              });
                         items.push(
                           <SidebarProjectFolderHeader
                             key={`project-folder:${folder.group.projectKey}`}
@@ -4358,7 +4395,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             collapsed={folder.collapsed}
                             allThreads={folder.allThreads}
                             hiddenThreads={folder.hiddenThreads}
-                            hosts={folder.generalHosts && !folder.collapsed ? [] : hosts}
+                            hosts={hosts}
                             leadMissing={folder.group.memberProjects.some((project) =>
                               confirmedMissingLeadProjects.has(
                                 `${project.environmentId}:${project.id}`,

@@ -68,12 +68,17 @@ import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSett
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { useProjects, useServerConfigs, useQuietThreadShells } from "../state/entities";
 import {
+  readEnvironment,
   useConnectedEnvironmentIds,
   useEnvironmentIdentities,
   useEnvironmentMachines,
   usePrimaryEnvironmentId,
 } from "../state/environments";
-import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
+import {
+  readEnvironmentScope,
+  useEnvironmentScope,
+  useEnvironmentsWithScope,
+} from "../state/session";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
@@ -2701,7 +2706,6 @@ describe("PM sidebar hub", () => {
     await macPlus.click();
     expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(macEnv, macGeneral.id));
 
-    // Collapsing the merged General folder hides host sub-headers; clicking again restores them.
     const generalToggle = screen.getByRole("button", { name: /^General/ });
     await generalToggle.click();
     expect(
@@ -2713,25 +2717,37 @@ describe("PM sidebar hub", () => {
     ).toHaveLength(2);
   });
 
-  it("renders General at the top when a single General project has only settled threads", async () => {
+  it("renders General at the top when a single General project has only settled threads and shows offline state when disconnected", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
 
+    vi.mocked(useNowMinute).mockReturnValue("2026-11-30T19:00");
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+
     const generalProject = { ...project("general-solo"), title: "General" };
     const alphaProject = { ...project("alpha-repo"), title: "Alpha" };
     const zetaProject = { ...project("zeta-repo"), title: "Zeta" };
 
-    const settledGeneralThread = {
+    const activeGeneralThread = {
       ...threadShell(generalProject.id, 470),
-      title: "Settled general chat",
-      settledOverride: "settled" as const,
-      settledAt: "2026-11-30T17:00:00.000Z",
+      title: "Offline general chat",
+      updatedAt: "2026-11-30T17:00:00.000Z",
     };
     const alphaThread = { ...threadShell(alphaProject.id, 471), title: "Alpha task" };
     const zetaThread = { ...threadShell(zetaProject.id, 472), title: "Zeta task" };
 
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([]);
+    stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: generalProject.environmentId, label: "Server" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useEnvironmentMachines).mockReturnValue(
+      new Map([[generalProject.environmentId, "server" as const]]),
+    );
+    stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
     const serverConfig = {
       environment: { capabilities: {} },
     } as unknown as EnvironmentServerConfig;
@@ -2740,11 +2756,7 @@ describe("PM sidebar hub", () => {
     );
     stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
     vi.mocked(useProjects).mockReturnValue([alphaProject, generalProject, zetaProject]);
-    vi.mocked(useQuietThreadShells).mockReturnValue([
-      settledGeneralThread,
-      alphaThread,
-      zetaThread,
-    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([activeGeneralThread, alphaThread, zetaThread]);
 
     await using screen = await render(
       <SidebarProvider>
@@ -2760,9 +2772,216 @@ describe("PM sidebar hub", () => {
       expect.stringContaining("Alpha"),
       expect.stringContaining("Zeta"),
     ]);
-    expect(
-      screen.container.querySelectorAll('[data-testid="sidebar-general-host-header"]'),
-    ).toHaveLength(0);
+    const hostHeaders = [
+      ...screen.container.querySelectorAll<HTMLElement>(
+        '[data-testid="sidebar-general-host-header"]',
+      ),
+    ];
+    expect(hostHeaders).toHaveLength(1);
+    expect(hostHeaders[0]?.getAttribute("data-offline")).toBe("true");
+    expect(hostHeaders[0]?.textContent).toContain("Server");
+    expect(hostHeaders[0]?.textContent).toContain("Offline · seen 2h ago");
+    await expect.element(screen.getByRole("button", { name: "New chat on Server" })).toBeDisabled();
+    const generalRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(generalProject.environmentId, activeGeneralThread.id))}"]`,
+    )!;
+    expect(generalRow.getAttribute("data-dimmed")).toBe("true");
+  });
+
+  it("keeps exactly one General block when an archived General project has an active chat", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const serverEnv = EnvironmentId.make("env-server");
+    const macEnv = EnvironmentId.make("env-macbook");
+    const serverGeneral: Project = {
+      ...project("general-server"),
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      title: "General",
+    };
+    const archivedMacGeneral: Project = {
+      ...project("general-mac-archived"),
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      title: "General",
+      archivedAt: "2026-11-29T00:00:00.000Z",
+    };
+    const archivedMacThread = makeThreadFixture({
+      id: ThreadId.make("mac-archived-active"),
+      environmentId: macEnv,
+      projectId: archivedMacGeneral.id,
+      title: "Archived mac active chat",
+      updatedAt: "2026-11-30T18:00:00.000Z",
+    });
+
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(serverEnv);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([serverEnv, macEnv]);
+    stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: serverEnv, label: "Server" },
+      { environmentId: macEnv, label: "MacBook" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useEnvironmentMachines).mockReturnValue(
+      new Map([
+        [serverEnv, "server" as const],
+        [macEnv, "laptop" as const],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([serverGeneral, archivedMacGeneral]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([archivedMacThread]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const folders = [
+      ...screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]'),
+    ];
+    expect(folders).toHaveLength(1);
+    expect(folders[0]?.textContent).toContain("General");
+
+    const hostHeaders = [
+      ...screen.container.querySelectorAll<HTMLElement>(
+        '[data-testid="sidebar-general-host-header"]',
+      ),
+    ];
+    expect(hostHeaders.map((header) => header.getAttribute("data-environment-id"))).toEqual([
+      serverEnv,
+      macEnv,
+    ]);
+    await expect
+      .element(screen.getByText("Archived mac active chat", { exact: true }))
+      .toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "New chat on Server" })).toBeEnabled();
+    await expect
+      .element(screen.getByRole("button", { name: "New chat on MacBook" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("unpins only pinned General projects and pins all active General projects without touching other projects", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const serverEnv = EnvironmentId.make("env-server");
+    const macEnv = EnvironmentId.make("env-macbook");
+    const serverGeneral: Project = {
+      ...project("general-server"),
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      title: "General",
+      pinnedAt: "2026-11-30T10:00:00.000Z",
+    };
+    const macGeneral: Project = {
+      ...project("general-mac"),
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      title: "General",
+    };
+    const otherProject: Project = {
+      ...project("other-repo"),
+      environmentId: serverEnv,
+      title: "Other",
+    };
+
+    const serverConfig = {
+      environment: { capabilities: { projectOrganization: true } },
+    } as unknown as EnvironmentServerConfig;
+    const show = vi.fn().mockResolvedValue("unpin");
+    const updateProject = vi.fn().mockResolvedValue({ _tag: "Success" });
+    vi.mocked(readLocalApi).mockReturnValue({ contextMenu: { show } } as unknown as LocalApi);
+    stack.defer(() => vi.mocked(readLocalApi).mockRestore());
+    vi.mocked(useOrchestrationCommand).mockReturnValue(updateProject as never);
+    stack.defer(() => vi.mocked(useOrchestrationCommand).mockRestore());
+    vi.mocked(readEnvironmentScope).mockReturnValue(true);
+    stack.defer(() => vi.mocked(readEnvironmentScope).mockRestore());
+    vi.mocked(useEnvironmentsWithScope).mockReturnValue(new Set([serverEnv, macEnv]));
+    stack.defer(() => vi.mocked(useEnvironmentsWithScope).mockRestore());
+    vi.mocked(readEnvironment).mockImplementation(
+      (environmentId) =>
+        ({
+          connection: { phase: "connected" },
+          serverConfig,
+          environmentId,
+        }) as never,
+    );
+    stack.defer(() => vi.mocked(readEnvironment).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(serverEnv);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([serverEnv, macEnv]);
+    stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: serverEnv, label: "Server" },
+      { environmentId: macEnv, label: "MacBook" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [serverEnv, serverConfig],
+        [macEnv, serverConfig],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([serverGeneral, macGeneral, otherProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const generalToggle = screen.getByRole("button", { name: /^General/ }).element();
+    generalToggle.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }),
+    );
+    await vi.waitFor(() => expect(updateProject).toHaveBeenCalledTimes(1));
+    expect(updateProject).toHaveBeenCalledWith({
+      environmentId: serverEnv,
+      input: { projectId: serverGeneral.id, pinned: false },
+    });
+
+    updateProject.mockClear();
+    show.mockResolvedValueOnce("pin");
+    vi.mocked(useProjects).mockReturnValue([
+      { ...serverGeneral, pinnedAt: null },
+      macGeneral,
+      otherProject,
+    ]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    screen
+      .getByRole("button", { name: /^General/ })
+      .element()
+      .dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 10,
+          clientY: 10,
+        }),
+      );
+    await vi.waitFor(() => expect(updateProject).toHaveBeenCalledTimes(2));
+    expect(updateProject).toHaveBeenNthCalledWith(1, {
+      environmentId: serverEnv,
+      input: { projectId: serverGeneral.id, pinned: true },
+    });
+    expect(updateProject).toHaveBeenNthCalledWith(2, {
+      environmentId: macEnv,
+      input: { projectId: macGeneral.id, pinned: true },
+    });
   });
 
   it("does not jump to the Settled shelf on ArrowLeft from an unpinned settled PM lead under Projects", async () => {

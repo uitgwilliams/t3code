@@ -8,6 +8,7 @@ import {
   consolidateGeneralFolderGroups,
   isGeneralFolderGroup,
   planGeneralHostSections,
+  resolveGeneralPinTargetMembers,
 } from "./generalFolder.logic";
 
 const DEFAULT_GROUPING_SETTINGS = {
@@ -113,7 +114,7 @@ describe("generalFolder.logic", () => {
     ]);
   });
 
-  it("does not merge archived General groups into active General", () => {
+  it("consolidates archived General groups into the active General block and only surfaces archived host sections that have active threads", () => {
     const activeGeneral = makeProject({
       id: "gen-active",
       title: "General",
@@ -126,6 +127,7 @@ describe("generalFolder.logic", () => {
       environmentId: macEnv,
       workspaceRoot: "/Users/gwilliams/general",
       archivedAt: "2026-11-29T00:00:00.000Z",
+      pinnedAt: "2026-11-28T00:00:00.000Z",
     });
 
     const snapshots = buildSidebarProjectSnapshots({
@@ -138,7 +140,110 @@ describe("generalFolder.logic", () => {
     });
 
     const consolidated = consolidateGeneralFolderGroups(snapshots, serverEnv);
-    expect(consolidated).toBe(snapshots);
+    expect(consolidated).toHaveLength(1);
+    const general = consolidated[0]!;
+    expect(general.archived).toBe(false);
+    expect(general.pinned).toBe(false);
+
+    const emptyHosts = planGeneralHostSections({
+      group: general,
+      resolvedLeadProjectKeys: new Set(),
+      folderThreads: [],
+      allEnvironmentThreads: [],
+      environmentLabelById: new Map([
+        [serverEnv, "Server"],
+        [macEnv, "MacBook"],
+      ]),
+      environmentMachineById: new Map([
+        [serverEnv, "server"],
+        [macEnv, "laptop"],
+      ]),
+      connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+      primaryEnvironmentId: serverEnv,
+      collapsed: false,
+      showAllHostKeys: new Set(),
+      routeRowThreadKey: null,
+    });
+    expect(emptyHosts?.map((host) => host.environmentId)).toEqual([serverEnv]);
+
+    const archivedActiveThread = makeThreadFixture({
+      id: ThreadId.make("mac-archived-active"),
+      environmentId: macEnv,
+      projectId: archivedGeneral.id,
+      title: "Active chat in archived General",
+      updatedAt: "2026-11-30T18:00:00.000Z",
+    });
+    const hostsWithArchivedChat = planGeneralHostSections({
+      group: general,
+      resolvedLeadProjectKeys: new Set(),
+      folderThreads: [archivedActiveThread],
+      allEnvironmentThreads: [archivedActiveThread],
+      environmentLabelById: new Map([
+        [serverEnv, "Server"],
+        [macEnv, "MacBook"],
+      ]),
+      environmentMachineById: new Map([
+        [serverEnv, "server"],
+        [macEnv, "laptop"],
+      ]),
+      connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+      primaryEnvironmentId: serverEnv,
+      collapsed: false,
+      showAllHostKeys: new Set(),
+      routeRowThreadKey: null,
+    });
+    expect(hostsWithArchivedChat?.map((host) => host.environmentId)).toEqual([serverEnv, macEnv]);
+    expect(hostsWithArchivedChat?.[1]?.threads).toEqual([archivedActiveThread]);
+  });
+
+  it("plans a host section with offline state for a single General host", () => {
+    const soloGeneral = makeProject({
+      id: "gen-solo",
+      title: "General",
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+    });
+
+    const [general] = buildSidebarProjectSnapshots({
+      projects: [soloGeneral],
+      groupScratchProjects: true,
+      scratchProjectLabel: "No project",
+      settings: DEFAULT_GROUPING_SETTINGS,
+      primaryEnvironmentId: serverEnv,
+      resolveEnvironmentLabel: () => "Server",
+    });
+
+    const soloThread = makeThreadFixture({
+      id: ThreadId.make("solo-chat"),
+      environmentId: serverEnv,
+      projectId: soloGeneral.id,
+      title: "Solo chat",
+      updatedAt: "2026-11-30T17:00:00.000Z",
+    });
+
+    const hosts = planGeneralHostSections({
+      group: general!,
+      resolvedLeadProjectKeys: new Set(),
+      folderThreads: [soloThread],
+      allEnvironmentThreads: [soloThread],
+      environmentLabelById: new Map([[serverEnv, "Server"]]),
+      environmentMachineById: new Map([[serverEnv, "server"]]),
+      connectedEnvironmentIds: new Set(),
+      primaryEnvironmentId: serverEnv,
+      collapsed: false,
+      showAllHostKeys: new Set(),
+      routeRowThreadKey: null,
+    });
+
+    expect(hosts).not.toBeNull();
+    expect(hosts).toHaveLength(1);
+    expect(hosts![0]).toMatchObject({
+      environmentId: serverEnv,
+      label: "Server",
+      online: false,
+      lastSeenAt: "2026-11-30T17:00:00.000Z",
+      threads: [soloThread],
+    });
   });
 
   it("plans host sections for consolidated General even when both hosts have zero active threads", () => {
@@ -214,5 +319,149 @@ describe("generalFolder.logic", () => {
       allThreads: [],
       threads: [],
     });
+  });
+
+  it("buckets interleaved General threads by host in a single pass while preserving per-host order", () => {
+    const serverGeneral = makeProject({
+      id: "gen-srv",
+      title: "General",
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+    });
+    const macGeneral = makeProject({
+      id: "gen-mac",
+      title: "General",
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+    });
+    const snapshots = buildSidebarProjectSnapshots({
+      projects: [serverGeneral, macGeneral],
+      groupScratchProjects: true,
+      scratchProjectLabel: "No project",
+      settings: DEFAULT_GROUPING_SETTINGS,
+      primaryEnvironmentId: serverEnv,
+      resolveEnvironmentLabel: (envId) => (envId === serverEnv ? "Server" : "MacBook"),
+    });
+    const [general] = consolidateGeneralFolderGroups(snapshots, serverEnv);
+
+    const srv1 = makeThreadFixture({
+      id: ThreadId.make("srv-1"),
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Server 1",
+    });
+    const mac1 = makeThreadFixture({
+      id: ThreadId.make("mac-1"),
+      environmentId: macEnv,
+      projectId: macGeneral.id,
+      title: "Mac 1",
+    });
+    const srv2 = makeThreadFixture({
+      id: ThreadId.make("srv-2"),
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Server 2",
+    });
+    const otherEnvThread = makeThreadFixture({
+      id: ThreadId.make("other-1"),
+      environmentId: EnvironmentId.make("env-other"),
+      projectId: ProjectId.make("other-proj"),
+      title: "Other",
+    });
+
+    const hosts = planGeneralHostSections({
+      group: general!,
+      resolvedLeadProjectKeys: new Set(),
+      folderThreads: [srv1, mac1, otherEnvThread, srv2],
+      allEnvironmentThreads: [srv1, mac1, otherEnvThread, srv2],
+      environmentLabelById: new Map([
+        [serverEnv, "Server"],
+        [macEnv, "MacBook"],
+      ]),
+      environmentMachineById: new Map([
+        [serverEnv, "server"],
+        [macEnv, "laptop"],
+      ]),
+      connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+      primaryEnvironmentId: serverEnv,
+      collapsed: false,
+      showAllHostKeys: new Set(),
+      routeRowThreadKey: null,
+    });
+
+    expect(hosts?.[0]?.allThreads.map((t) => t.id)).toEqual([srv1.id, srv2.id]);
+    expect(hosts?.[1]?.allThreads.map((t) => t.id)).toEqual([mac1.id]);
+  });
+
+  it("selects minimal non-archived General pin and unpin targets", () => {
+    const serverGeneral = makeProject({
+      id: "gen-srv",
+      title: "General",
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      pinnedAt: "2026-11-30T10:00:00.000Z",
+    });
+    const macGeneral = makeProject({
+      id: "gen-mac",
+      title: "General",
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+    });
+    const archivedGeneral = makeProject({
+      id: "gen-archived",
+      title: "General",
+      environmentId: EnvironmentId.make("env-old"),
+      workspaceRoot: "/old/general",
+      archivedAt: "2026-11-29T00:00:00.000Z",
+      pinnedAt: "2026-11-28T00:00:00.000Z",
+    });
+
+    const snapshots = buildSidebarProjectSnapshots({
+      projects: [serverGeneral, macGeneral, archivedGeneral],
+      groupScratchProjects: true,
+      scratchProjectLabel: "No project",
+      settings: DEFAULT_GROUPING_SETTINGS,
+      primaryEnvironmentId: serverEnv,
+      resolveEnvironmentLabel: (envId) => envId,
+    });
+    const [general] = consolidateGeneralFolderGroups(snapshots, serverEnv);
+
+    expect(resolveGeneralPinTargetMembers(general!, false).map((m) => m.id)).toEqual([
+      serverGeneral.id,
+    ]);
+    expect(resolveGeneralPinTargetMembers(general!, true).map((m) => m.id)).toEqual([
+      macGeneral.id,
+    ]);
+  });
+
+  it("consolidates multiple archived General groups into one archived General group", () => {
+    const archivedServer = makeProject({
+      id: "gen-srv-archived",
+      title: "General",
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      archivedAt: "2026-11-29T00:00:00.000Z",
+    });
+    const archivedMac = makeProject({
+      id: "gen-mac-archived",
+      title: "General",
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      archivedAt: "2026-11-29T00:00:00.000Z",
+    });
+
+    const snapshots = buildSidebarProjectSnapshots({
+      projects: [archivedServer, archivedMac],
+      groupScratchProjects: true,
+      scratchProjectLabel: "No project",
+      settings: DEFAULT_GROUPING_SETTINGS,
+      primaryEnvironmentId: serverEnv,
+      resolveEnvironmentLabel: (envId) => (envId === serverEnv ? "Server" : "MacBook"),
+    });
+    const consolidated = consolidateGeneralFolderGroups(snapshots, serverEnv);
+
+    expect(consolidated).toHaveLength(1);
+    expect(consolidated[0]?.archived).toBe(true);
+    expect(resolveGeneralPinTargetMembers(consolidated[0]!, true)).toEqual([]);
   });
 });

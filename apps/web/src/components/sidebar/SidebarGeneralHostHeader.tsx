@@ -17,6 +17,7 @@ export {
   generalHostShowAllKey,
   isGeneralFolderGroup,
   planGeneralHostSections,
+  resolveGeneralPinTargetMembers,
 } from "./generalFolder.logic";
 
 export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(props: {
@@ -74,22 +75,24 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
             {offlineStatusLabel}
           </span>
         )}
-        <span className="ms-auto shrink-0">
-          <SharedTooltipTrigger
-            render={
-              <Button
-                size="icon-xs"
-                variant="secondary"
-                disabled={!host.online}
-                aria-label={gt("New chat on {host}", { host: host.label })}
-                onClick={() => props.onNewThread(host.project)}
-              />
-            }
-            label={host.online ? gt("New chat") : gt("{host} is offline", { host: host.label })}
-          >
-            <PlusIcon aria-hidden />
-          </SharedTooltipTrigger>
-        </span>
+        {host.project.archivedAt == null ? (
+          <span className="ms-auto shrink-0">
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  size="icon-xs"
+                  variant="secondary"
+                  disabled={!host.online}
+                  aria-label={gt("New chat on {host}", { host: host.label })}
+                  onClick={() => props.onNewThread(host.project)}
+                />
+              }
+              label={host.online ? gt("New chat") : gt("{host} is offline", { host: host.label })}
+            >
+              <PlusIcon aria-hidden />
+            </SharedTooltipTrigger>
+          </span>
+        ) : null}
       </div>
     </li>
   );

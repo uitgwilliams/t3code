@@ -38,23 +38,29 @@ export function consolidateGeneralFolderGroups(
   groups: readonly SidebarProjectSnapshot[],
   primaryEnvironmentId: EnvironmentId | null,
 ): readonly SidebarProjectSnapshot[] {
-  const generalGroups = groups.filter((group) => !group.archived && isGeneralFolderGroup(group));
+  const generalGroups = groups.filter((group) => isGeneralFolderGroup(group));
   if (generalGroups.length < 2) {
     return groups;
   }
 
+  const activeGeneralGroups = generalGroups.filter((group) => !group.archived);
+  const archivedGeneralGroups = generalGroups.filter((group) => group.archived);
+  const representativePool =
+    activeGeneralGroups.length > 0 ? activeGeneralGroups : archivedGeneralGroups;
+
   const representative =
     (primaryEnvironmentId !== null
-      ? generalGroups.find(
+      ? representativePool.find(
           (group) =>
             group.environmentId === primaryEnvironmentId ||
             group.memberProjects.some((member) => member.environmentId === primaryEnvironmentId),
         )
-      : undefined) ?? generalGroups[0]!;
+      : undefined) ?? representativePool[0]!;
 
   const orderedGeneralGroups = [
     representative,
-    ...generalGroups.filter((group) => group !== representative),
+    ...activeGeneralGroups.filter((group) => group !== representative),
+    ...archivedGeneralGroups.filter((group) => group !== representative),
   ];
 
   const memberProjects: SidebarProjectGroupMember[] = [];
@@ -100,6 +106,7 @@ export function consolidateGeneralFolderGroups(
   const generalTitle =
     orderedGeneralGroups.find((group) => group.displayName === GENERAL_PROJECT_TITLE)
       ?.displayName ?? representative.title;
+  const pinnedSource = activeGeneralGroups.length > 0 ? activeGeneralGroups : orderedGeneralGroups;
   const merged: SidebarProjectSnapshot = {
     ...representative,
     title: generalTitle,
@@ -111,8 +118,8 @@ export function consolidateGeneralFolderGroups(
     memberProjects,
     memberProjectRefs,
     remoteEnvironmentLabels,
-    pinned: orderedGeneralGroups.some((group) => group.pinned),
-    archived: false,
+    pinned: pinnedSource.some((group) => group.pinned),
+    archived: activeGeneralGroups.length === 0,
   };
 
   const mergedSet = new Set(generalGroups);
@@ -129,6 +136,15 @@ export function consolidateGeneralFolderGroups(
     }
   }
   return consolidated;
+}
+
+export function resolveGeneralPinTargetMembers(
+  group: Pick<SidebarProjectSnapshot, "memberProjects">,
+  pinned: boolean,
+): readonly SidebarProjectGroupMember[] {
+  return group.memberProjects.filter(
+    (member) => member.archivedAt == null && (member.pinnedAt != null) !== pinned,
+  );
 }
 
 export function generalHostShowAllKey(projectKey: string, environmentId: EnvironmentId): string {
@@ -155,11 +171,23 @@ export function planGeneralHostSections(input: {
     input.group.memberProjects,
     input.resolvedLeadProjectKeys,
   )) {
-    if (!membersByEnv.has(project.environmentId)) {
+    const existing = membersByEnv.get(project.environmentId);
+    if (existing === undefined || (existing.archivedAt != null && project.archivedAt == null)) {
       membersByEnv.set(project.environmentId, project);
     }
   }
-  if (membersByEnv.size < 2) return null;
+  if (membersByEnv.size === 0) return null;
+
+  const threadsByEnv = new Map<EnvironmentId, EnvironmentThreadShell[]>();
+  for (const thread of input.folderThreads) {
+    if (!membersByEnv.has(thread.environmentId)) continue;
+    const bucket = threadsByEnv.get(thread.environmentId);
+    if (bucket === undefined) {
+      threadsByEnv.set(thread.environmentId, [thread]);
+    } else {
+      bucket.push(thread);
+    }
+  }
 
   const newestByEnv = new Map<EnvironmentId, { timestamp: string; ms: number }>();
   for (const thread of input.allEnvironmentThreads) {
@@ -176,14 +204,15 @@ export function planGeneralHostSections(input: {
   const retained = (thread: EnvironmentThreadShell) =>
     scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === input.routeRowThreadKey;
 
-  const entries = [...membersByEnv.entries()].map(([environmentId, project]) => {
+  const entries: GeneralHostSection[] = [];
+  for (const [environmentId, project] of membersByEnv) {
+    const allThreads = threadsByEnv.get(environmentId) ?? [];
+    if (project.archivedAt != null && allThreads.length === 0) continue;
+
     const label =
       input.environmentLabelById.get(environmentId) ?? project.environmentLabel ?? environmentId;
     const machineKind = input.environmentMachineById.get(environmentId) ?? "server";
     const online = input.connectedEnvironmentIds.has(environmentId);
-    const allThreads = input.folderThreads.filter(
-      (thread) => thread.environmentId === environmentId,
-    );
     const showAll =
       !input.collapsed &&
       input.showAllHostKeys.has(generalHostShowAllKey(input.group.projectKey, environmentId));
@@ -207,7 +236,7 @@ export function planGeneralHostSections(input: {
       canShowLess = showAll && hidden.length > 0;
     }
 
-    return {
+    entries.push({
       environmentId,
       project,
       label,
@@ -218,8 +247,9 @@ export function planGeneralHostSections(input: {
       threads,
       hiddenThreads,
       canShowLess,
-    } satisfies GeneralHostSection;
-  });
+    });
+  }
+  if (entries.length === 0) return null;
 
   const hostOrderRank = (host: GeneralHostSection) => {
     if (host.environmentId === input.primaryEnvironmentId) return 0;
