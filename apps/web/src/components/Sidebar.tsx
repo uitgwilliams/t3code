@@ -4404,6 +4404,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             hosts={hosts}
                             showFolderIcon={general}
                             hideSubtitle={general}
+                            hideCount={general}
                             leadMissing={folder.group.memberProjects.some((project) =>
                               confirmedMissingLeadProjects.has(
                                 `${project.environmentId}:${project.id}`,

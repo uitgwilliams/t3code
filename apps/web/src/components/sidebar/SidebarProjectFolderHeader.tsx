@@ -74,6 +74,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   newThreadDisabled?: boolean;
   showFolderIcon?: boolean;
   hideSubtitle?: boolean;
+  hideCount?: boolean;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
   allThreads: readonly EnvironmentThreadShell[];
   hiddenThreads: readonly EnvironmentThreadShell[];
@@ -182,7 +183,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           ) : null}
           {props.hideSubtitle ? hostIcons : null}
           <span className="w-7 shrink-0 text-right text-xs tabular-nums text-sidebar-muted-foreground group-hover/project-folder:invisible group-has-[[data-sidebar-action-for]:focus]/project-folder:invisible pointer-coarse:invisible">
-            {totalCount > 0 ? totalCount : null}
+            {!props.hideCount && totalCount > 0 ? totalCount : null}
           </span>
         </span>
         {props.hideSubtitle ? null : (
