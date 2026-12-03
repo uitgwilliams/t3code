@@ -25,8 +25,8 @@ import { pullRequestCheckStatusLabel } from "../pullRequest/pullRequestPresentat
 import { ComposerBanner } from "./ComposerBanner";
 import {
   advanceCiProgressClock,
-  CI_PROGRESS_TICK_INTERVAL_MS,
   clampCiProgressPercent,
+  createCiProgressTicker,
   estimateCiJob,
   estimateThreadCiProgress,
   isThreadCiProgressActive,
@@ -37,46 +37,7 @@ import {
 const never = () => () => {};
 const noTick = () => 0;
 
-// Shared 5s ticker; runs only while at least one visible running/queued banner subscribes.
-const ciProgressTick = (() => {
-  const read = () => Math.floor(Date.now() / 1_000) * 1_000;
-  let value = read();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const listeners = new Set<() => void>();
-
-  const schedule = () => {
-    timer = setTimeout(() => {
-      timer = undefined;
-      const next = read();
-      if (next !== value) {
-        value = next;
-        for (const listener of listeners) listener();
-      }
-      if (listeners.size > 0 && timer === undefined) schedule();
-    }, CI_PROGRESS_TICK_INTERVAL_MS);
-  };
-
-  return {
-    subscribe: (listener: () => void) => {
-      if (listeners.size === 0) {
-        value = read();
-        schedule();
-      }
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-        if (listeners.size === 0) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-      };
-    },
-    getSnapshot: () => {
-      if (timer === undefined) value = read();
-      return value;
-    },
-  };
-})();
+const ciProgressTick = createCiProgressTicker();
 
 export function ThreadCiProgress({
   environmentId,
@@ -155,7 +116,7 @@ export function ThreadCiProgress({
   const localNow = useSyncExternalStore(
     active ? ciProgressTick.subscribe : never,
     active ? ciProgressTick.getSnapshot : noTick,
-    active ? ciProgressTick.getSnapshot : noTick,
+    noTick,
   );
   const [storedAnchor, setAnchor] = useState<CiProgressClockAnchor | null>(null);
   const [storedHighWater, setHighWater] = useState<CiProgressHighWater | null>(null);
@@ -176,7 +137,9 @@ export function ThreadCiProgress({
   const highWater = clampCiProgressPercent(
     storedHighWater,
     headKey,
+    checks,
     active && estimate !== null ? estimate.percent : null,
+    active,
   );
   if (highWater !== storedHighWater) setHighWater(highWater);
 
@@ -184,7 +147,7 @@ export function ThreadCiProgress({
   const percent = active
     ? estimate.percent === null
       ? null
-      : highWater.percent
+      : (highWater?.percent ?? estimate.percent)
     : estimate.percent;
   const state = {
     waiting: gt("Waiting for checks"),

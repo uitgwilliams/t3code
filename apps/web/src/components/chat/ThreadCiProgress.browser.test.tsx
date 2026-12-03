@@ -8,13 +8,25 @@ import { AsyncResult } from "effect/reactivity";
 import { page, userEvent } from "vite-plus/test/browser";
 import { expect, it, vi } from "vite-plus/test";
 
+const DEFAULT_OBSERVED_AT = Date.parse("2026-11-27T19:00:00Z");
+
 const { queryResult } = vi.hoisted(() => ({
   queryResult: {
     settledNull: false,
     withQueuedJob: false,
+    observedAt: Date.parse("2026-11-27T19:00:00Z"),
+    headSha: "sha-1" as string | undefined,
     customChecks: null as ReadonlyArray<PullRequestCheck> | null,
   },
 }));
+
+function resetQueryResult() {
+  queryResult.settledNull = false;
+  queryResult.withQueuedJob = false;
+  queryResult.observedAt = DEFAULT_OBSERVED_AT;
+  queryResult.headSha = "sha-1";
+  queryResult.customChecks = null;
+}
 
 vi.mock(import("~/state/query"), async (original) => ({
   ...(await original()),
@@ -24,7 +36,8 @@ vi.mock(import("~/state/query"), async (original) => ({
         ? AsyncResult.success(null)
         : AsyncResult.success({
             state: "open",
-            observedAt: Date.parse("2026-11-27T19:00:00Z"),
+            observedAt: queryResult.observedAt,
+            ...(queryResult.headSha === undefined ? {} : { headSha: queryResult.headSha }),
             checks: queryResult.customChecks ?? [
               {
                 name: "Integration tests",
@@ -64,8 +77,9 @@ vi.mock(import("~/state/query"), async (original) => ({
   useEnvironmentQueryRefresh: () => ({ refresh: vi.fn(), isPending: () => false }),
 }));
 
-import { render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
 import { ThreadCiProgress } from "./ThreadCiProgress";
+import { CI_PROGRESS_TICK_INTERVAL_MS } from "./threadCiProgress.logic";
 
 const strip = (
   snapshot: ThreadPullRequestLink["snapshot"] = null,
@@ -165,5 +179,151 @@ it("shows skipped, draft, and no-run states without a progress bar or endless wa
   await expect.element(page.getByText("No checks reported").first()).toBeVisible();
   await expect.element(page.getByText("Waiting for checks")).not.toBeInTheDocument();
   await expect.element(page.getByRole("progressbar")).not.toBeInTheDocument();
-  queryResult.customChecks = null;
+  resetQueryResult();
+});
+
+it("resets displayed progress when a same-SHA rerun starts", async () => {
+  resetQueryResult();
+  queryResult.observedAt = Date.parse("2026-11-27T19:06:00Z");
+  queryResult.customChecks = [
+    {
+      name: "Integration tests",
+      status: "pending",
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/42/job/43",
+      startedAt: "2026-11-27T18:54:00Z",
+      estimatedDurationMs: 600_000,
+    },
+  ];
+  await using screen = await render(strip());
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "99");
+
+  // Previous pass completes, then a rerun starts on the exact same head SHA.
+  queryResult.observedAt = Date.parse("2026-11-27T19:06:30Z");
+  queryResult.customChecks = [
+    {
+      name: "Integration tests",
+      status: "success",
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/42/job/43",
+      estimatedDurationMs: 600_000,
+    },
+  ];
+  await screen.rerender(strip());
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "100");
+
+  queryResult.observedAt = Date.parse("2026-11-27T19:07:12Z");
+  queryResult.customChecks = [
+    {
+      name: "Integration tests",
+      status: "pending",
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/42/job/99",
+      startedAt: "2026-11-27T19:07:00Z",
+      estimatedDurationMs: 600_000,
+    },
+  ];
+  await screen.rerender(strip());
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "2");
+
+  // A direct active-to-active rerun on the same SHA (missed completed poll) also resets.
+  queryResult.observedAt = Date.parse("2026-11-27T19:19:00Z");
+  await screen.rerender(strip());
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "99");
+
+  queryResult.observedAt = Date.parse("2026-11-27T19:20:12Z");
+  queryResult.customChecks = [
+    {
+      name: "Integration tests",
+      status: "pending",
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/42/job/105",
+      startedAt: "2026-11-27T19:20:00Z",
+      estimatedDurationMs: 600_000,
+    },
+  ];
+  await screen.rerender(strip());
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "2");
+});
+
+it("does not start the progress ticker when a pending job has no duration history", async () => {
+  resetQueryResult();
+  queryResult.customChecks = [
+    {
+      name: "External CI",
+      status: "pending",
+      description: null,
+      url: null,
+      startedAt: "2026-11-27T18:54:00Z",
+    },
+  ];
+  using _timers = fakeTimers({ now: DEFAULT_OBSERVED_AT });
+  using setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+  await using _screen = await render(strip());
+  await expect.element(page.getByText("Estimating…")).toBeVisible();
+  await expect.element(page.getByRole("progressbar")).not.toBeInTheDocument();
+  expect(
+    setTimeoutSpy.mock.calls.filter(([, delay]) => delay === CI_PROGRESS_TICK_INTERVAL_MS),
+  ).toHaveLength(0);
+});
+
+it("advances progress from the ticker, pauses while hidden, and cleans up on unmount", async () => {
+  resetQueryResult();
+  let visibility: DocumentVisibilityState = "visible";
+  using _visibility = vi
+    .spyOn(document, "visibilityState", "get")
+    .mockImplementation(() => visibility);
+  using _timers = fakeTimers({ now: DEFAULT_OBSERVED_AT });
+  using setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+  using clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+  using addVisibilitySpy = vi.spyOn(document, "addEventListener");
+  using removeVisibilitySpy = vi.spyOn(document, "removeEventListener");
+  const tickTimers = () =>
+    setTimeoutSpy.mock.calls.flatMap(([, delay], index) =>
+      delay === CI_PROGRESS_TICK_INTERVAL_MS ? [setTimeoutSpy.mock.results[index]?.value] : [],
+    );
+  const visibilityListenerDelta = () =>
+    addVisibilitySpy.mock.calls.filter(([type]) => type === "visibilitychange").length -
+    removeVisibilitySpy.mock.calls.filter(([type]) => type === "visibilitychange").length;
+
+  await using screen = await render(strip());
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "60");
+  await expect.element(page.getByText("~4 min left")).toBeVisible();
+  expect(tickTimers().length).toBeGreaterThan(0);
+
+  // Fails if the ticker subscription is removed.
+  await act(() => vi.advanceTimersByTime(65_000));
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "70");
+  await expect.element(page.getByText("~3 min left")).toBeVisible();
+
+  // Pauses while hidden and resumes immediately when visible again.
+  visibility = "hidden";
+  await act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const ticksBeforeHidden = tickTimers().length;
+  await act(() => vi.advanceTimersByTime(30_000));
+  expect(tickTimers().length).toBe(ticksBeforeHidden);
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "70");
+
+  visibility = "visible";
+  await act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "75");
+  await act(() => vi.advanceTimersByTime(10_000));
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "77");
+
+  // Fails if ticker cleanup (timer or visibility listener removal) is removed.
+  const activeTickTimer = tickTimers().at(-1);
+  await screen.unmount();
+  expect(clearTimeoutSpy).toHaveBeenCalledWith(activeTickTimer);
+  expect(visibilityListenerDelta()).toBe(0);
+  const ticksAfterUnmount = tickTimers().length;
+  vi.advanceTimersByTime(15_000);
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  expect(tickTimers().length).toBe(ticksAfterUnmount);
 });

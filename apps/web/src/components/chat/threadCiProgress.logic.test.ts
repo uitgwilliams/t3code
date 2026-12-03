@@ -1,9 +1,11 @@
 import type { PullRequestCheck } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   advanceCiProgressClock,
+  CI_PROGRESS_TICK_INTERVAL_MS,
   clampCiProgressPercent,
+  createCiProgressTicker,
   estimateThreadCiProgress,
   isThreadCiProgressActive,
 } from "./threadCiProgress.logic";
@@ -246,69 +248,216 @@ describe("estimateThreadCiProgress", () => {
     expect(stopped).toEqual({ anchor: null, now: now + 45_000 });
   });
 
-  it("activates the local ticker only for running or queued checks", () => {
+  it("activates the local ticker only for running or queued checks that render a bar", () => {
+    const { estimatedDurationMs: _, ...withoutHistory } = running;
     expect(isThreadCiProgressActive([running])).toBe(true);
     expect(isThreadCiProgressActive([{ ...running, startedAt: undefined, queued: true }])).toBe(
       true,
     );
+    expect(isThreadCiProgressActive([withoutHistory])).toBe(false);
+    expect(
+      isThreadCiProgressActive([{ ...withoutHistory, startedAt: undefined, queued: true }]),
+    ).toBe(false);
+    expect(
+      isThreadCiProgressActive([withoutHistory, { ...running, name: "Skip", status: "skipped" }]),
+    ).toBe(false);
+    expect(
+      isThreadCiProgressActive([withoutHistory, { ...running, name: "Lint", status: "success" }]),
+    ).toBe(true);
     expect(isThreadCiProgressActive([{ ...running, status: "success" }])).toBe(false);
     expect(isThreadCiProgressActive([{ ...running, status: "failure" }])).toBe(false);
     expect(isThreadCiProgressActive([{ ...running, status: "action-required" }])).toBe(false);
     expect(isThreadCiProgressActive([], { isDraft: true })).toBe(false);
   });
 
-  it("clamps percent monotonically for the same PR head SHA and resets on a new head", () => {
+  it("clamps percent monotonically within a run attempt and resets on reruns or new heads", () => {
     const head1 = "pr:owner/repo#7:sha-1";
     const head2 = "pr:owner/repo#7:sha-2";
+    const job1: PullRequestCheck = {
+      ...running,
+      url: "https://github.com/owner/repo/actions/runs/42/job/43",
+    };
 
-    const initial = clampCiProgressPercent(null, head1, 60);
-    expect(initial).toEqual({ headKey: head1, percent: 60 });
+    const initial = clampCiProgressPercent(null, head1, [job1], 60, true);
+    expect(initial?.percent).toBe(60);
+
+    // Identical check content with a fresh array instance preserves reference stability.
+    expect(clampCiProgressPercent(initial, head1, [{ ...job1 }], 60, true)).toBe(initial);
 
     // A newly added queued job lowers the raw estimate to 30%, but the bar holds at 60%.
-    const addedJob = estimateThreadCiProgress(
-      [running, { ...running, name: "Build", startedAt: undefined, queued: true }],
-      now,
-    );
+    const withQueued: ReadonlyArray<PullRequestCheck> = [
+      job1,
+      {
+        ...running,
+        name: "Build",
+        url: "https://github.com/owner/repo/actions/runs/42/job/44",
+        startedAt: undefined,
+        queued: true,
+      },
+    ];
+    const addedJob = estimateThreadCiProgress(withQueued, now);
     expect(addedJob.percent).toBe(30);
-    const heldAfterNewJob = clampCiProgressPercent(initial, head1, addedJob.percent);
-    expect(heldAfterNewJob).toBe(initial);
-    expect(heldAfterNewJob.percent).toBe(60);
+    const heldAfterNewJob = clampCiProgressPercent(
+      initial,
+      head1,
+      withQueued,
+      addedJob.percent,
+      true,
+    );
+    expect(heldAfterNewJob?.percent).toBe(60);
+
+    // A queued job starting within the same run does not reset the high-water mark.
+    const startedQueued: ReadonlyArray<PullRequestCheck> = [
+      job1,
+      {
+        ...running,
+        name: "Build",
+        url: "https://github.com/owner/repo/actions/runs/42/job/44",
+        startedAt: "2026-11-27T19:00:00Z",
+        queued: false,
+      },
+    ];
+    const heldAfterStart = clampCiProgressPercent(heldAfterNewJob, head1, startedQueued, 30, true);
+    expect(heldAfterStart?.percent).toBe(60);
 
     // An unestimated job finishing early also lowers raw percent, but the bar holds.
     const { estimatedDurationMs: _, ...noHistory } = running;
-    const beforeFinish = estimateThreadCiProgress(
-      [
-        { ...running, startedAt: "2026-11-27T18:58:20Z" },
-        { ...noHistory, name: "Quick", startedAt: "2026-11-27T18:50:00Z" },
-      ],
-      now,
-    );
-    const afterFinish = estimateThreadCiProgress(
-      [
-        { ...running, startedAt: "2026-11-27T18:58:20Z" },
-        { ...noHistory, name: "Quick", status: "success" },
-      ],
-      now,
-    );
+    const beforeChecks: ReadonlyArray<PullRequestCheck> = [
+      { ...running, startedAt: "2026-11-27T18:58:20Z" },
+      { ...noHistory, name: "Quick", startedAt: "2026-11-27T18:50:00Z" },
+    ];
+    const afterChecks: ReadonlyArray<PullRequestCheck> = [
+      { ...running, startedAt: "2026-11-27T18:58:20Z" },
+      { ...noHistory, name: "Quick", status: "success" },
+    ];
+    const beforeFinish = estimateThreadCiProgress(beforeChecks, now);
+    const afterFinish = estimateThreadCiProgress(afterChecks, now);
     expect(beforeFinish.percent).toBe(58);
     expect(afterFinish.percent).toBe(16);
     const heldAfterFinish = clampCiProgressPercent(
-      clampCiProgressPercent(null, head1, beforeFinish.percent),
+      clampCiProgressPercent(null, head1, beforeChecks, beforeFinish.percent, true),
       head1,
+      afterChecks,
       afterFinish.percent,
+      true,
     );
-    expect(heldAfterFinish.percent).toBe(58);
+    expect(heldAfterFinish?.percent).toBe(58);
 
     // Progress above the high-water mark advances normally.
-    const advanced = clampCiProgressPercent(heldAfterNewJob, head1, 68);
-    expect(advanced).toEqual({ headKey: head1, percent: 68 });
+    const advanced = clampCiProgressPercent(heldAfterStart, head1, startedQueued, 99, true);
+    expect(advanced?.percent).toBe(99);
 
-    // A null estimate (e.g. failed or estimating) keeps the head's high-water unchanged.
-    const onNull = clampCiProgressPercent(advanced, head1, null);
-    expect(onNull).toBe(advanced);
+    // Same-SHA rerun after the previous pass finishes resets to the fresh estimate.
+    const afterPass = clampCiProgressPercent(
+      advanced,
+      head1,
+      [{ ...job1, status: "success" }],
+      null,
+      false,
+    );
+    expect(afterPass).toBeNull();
+    const rerunAfterPass = clampCiProgressPercent(
+      afterPass,
+      head1,
+      [
+        {
+          ...job1,
+          url: "https://github.com/owner/repo/actions/runs/42/job/99",
+          startedAt: "2026-11-27T19:07:00Z",
+        },
+      ],
+      2,
+      true,
+    );
+    expect(rerunAfterPass?.percent).toBe(2);
+
+    // Direct active-to-active same-SHA rerun (new job URL / attempt or new startedAt) resets.
+    const nearDone = clampCiProgressPercent(null, head1, [job1], 99, true);
+    const newAttempt = clampCiProgressPercent(
+      nearDone,
+      head1,
+      [
+        {
+          ...job1,
+          url: "https://github.com/owner/repo/actions/runs/42/job/105",
+          startedAt: "2026-11-27T19:07:00Z",
+        },
+      ],
+      2,
+      true,
+    );
+    expect(newAttempt?.percent).toBe(2);
+
+    const noUrlRun1 = clampCiProgressPercent(null, head1, [running], 99, true);
+    const noUrlRerun = clampCiProgressPercent(
+      noUrlRun1,
+      head1,
+      [{ ...running, startedAt: "2026-11-27T19:07:00Z" }],
+      2,
+      true,
+    );
+    expect(noUrlRerun?.percent).toBe(2);
 
     // Pushing a new head SHA resets the floor to the new head's estimate.
-    const newHead = clampCiProgressPercent(advanced, head2, 10);
-    expect(newHead).toEqual({ headKey: head2, percent: 10 });
+    const newHead = clampCiProgressPercent(nearDone, head2, [job1], 10, true);
+    expect(newHead?.headKey).toBe(head2);
+    expect(newHead?.percent).toBe(10);
+  });
+
+  it("computes one shared timestamp per tick across subscribers and pauses while hidden", () => {
+    vi.useFakeTimers();
+    try {
+      let visible = true;
+      let calls = 0;
+      const base = Date.parse("2026-11-27T19:00:00Z");
+      const visibilityListeners = new Set<() => void>();
+      const ticker = createCiProgressTicker({
+        // Advances on every call to catch any per-subscriber Date.now() reads within one tick.
+        now: () => base + calls++ * 1_000,
+        isVisible: () => visible,
+        onVisibilityChange: (listener) => {
+          visibilityListeners.add(listener);
+          return () => visibilityListeners.delete(listener);
+        },
+      });
+      const emitVisibility = () => {
+        for (const listener of visibilityListeners) listener();
+      };
+
+      const first: Array<number> = [];
+      const second: Array<number> = [];
+      const unsub1 = ticker.subscribe(() => first.push(ticker.getSnapshot()));
+      const unsub2 = ticker.subscribe(() => second.push(ticker.getSnapshot()));
+      expect(ticker.getSnapshot()).toBe(base);
+      expect(calls).toBe(1);
+
+      vi.advanceTimersByTime(CI_PROGRESS_TICK_INTERVAL_MS);
+      expect(first).toEqual([base + 1_000]);
+      expect(second).toEqual([base + 1_000]);
+      expect(ticker.getSnapshot()).toBe(base + 1_000);
+      expect(calls).toBe(2);
+
+      // Pauses while hidden and fires one shared catch-up snapshot on becoming visible.
+      visible = false;
+      emitVisibility();
+      vi.advanceTimersByTime(CI_PROGRESS_TICK_INTERVAL_MS * 4);
+      expect(first).toHaveLength(1);
+      expect(second).toHaveLength(1);
+
+      visible = true;
+      emitVisibility();
+      expect(first).toEqual([base + 1_000, base + 2_000]);
+      expect(second).toEqual([base + 1_000, base + 2_000]);
+
+      // Cleans up timer and visibility listener once the last subscriber leaves.
+      unsub1();
+      expect(visibilityListeners.size).toBe(1);
+      unsub2();
+      expect(visibilityListeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(ticker.getSnapshot()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
