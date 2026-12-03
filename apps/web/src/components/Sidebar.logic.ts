@@ -1029,6 +1029,53 @@ export function resolveSidebarRowStatus(
   return hasUnseenRunFailure(thread) ? status : "ready";
 }
 
+export type SidebarLeadDotStatus = "attention" | "failed" | "working" | "waiting" | "done" | "idle";
+
+export const SIDEBAR_LEAD_DOT_CLASS_NAME: Record<SidebarLeadDotStatus, string> = {
+  attention: "bg-warning",
+  failed: "bg-error",
+  working: "bg-info",
+  waiting: "bg-info",
+  done: "bg-success",
+  idle: "bg-sidebar-muted-foreground",
+};
+
+/**
+ * Own-state status for the PM hub row dot: ignores subagent request rollups and splits
+ * running thread-waits from runtime-idle so only requests on the PM itself show amber,
+ * and Done clears on visit.
+ */
+export function resolveSidebarLeadDotStatus(
+  thread: ThreadStatusInput & SidebarThreadStatusInput,
+): SidebarLeadDotStatus {
+  const status = resolveSidebarRowStatus({ ...thread, pendingSubagentRequest: null });
+  switch (status) {
+    case "approval":
+    case "input":
+    case "request":
+    case "limited":
+      return "attention";
+    case "failed":
+      return "failed";
+    case "preparing":
+    case "working":
+      return "working";
+    case "waiting":
+      if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
+        return "waiting";
+      }
+      if (hasUnseenRunFailure(thread)) return "failed";
+      return hasUnseenCompletion(thread) ? "done" : "idle";
+    case "ready":
+      if (hasUnseenRunFailure(thread)) return "failed";
+      return hasUnseenCompletion(thread) ? "done" : "idle";
+    case "connecting":
+    case "reconnecting":
+    case "offline":
+      return "idle";
+  }
+}
+
 /** What the window title says the open thread is doing, in the words its announcer uses. */
 export function resolveWindowTitleThreadStatus(
   thread: SidebarThreadStatusInput,

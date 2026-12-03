@@ -11,9 +11,9 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import {
   ChevronDownIcon,
-  CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
+  CircleDotDashedIcon,
   MessageCircleIcon,
   NetworkIcon,
 } from "lucide-react";
@@ -169,8 +169,8 @@ export function SidebarLeadGroup(props: {
           key: "waiting",
           count: counts.waiting,
           label: gt("{count} waiting", { count: counts.waiting }),
-          Icon: CircleAlertIcon,
-          iconClassName: "text-warning-foreground",
+          Icon: CircleDotDashedIcon,
+          iconClassName: "text-muted-foreground",
         }
       : null,
     showFinishedCount && counts.finished > 0
