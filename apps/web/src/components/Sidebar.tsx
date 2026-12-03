@@ -4402,6 +4402,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             allThreads={folder.allThreads}
                             hiddenThreads={folder.hiddenThreads}
                             hosts={hosts}
+                            showFolderIcon={general}
+                            hideSubtitle={general}
+                            hideCount={general}
                             leadMissing={folder.group.memberProjects.some((project) =>
                               confirmedMissingLeadProjects.has(
                                 `${project.environmentId}:${project.id}`,

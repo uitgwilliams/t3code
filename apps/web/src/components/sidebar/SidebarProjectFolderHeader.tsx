@@ -3,7 +3,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import type { ContextMenuSource, EnvironmentMachineKind } from "@t3tools/contracts";
-import { ChevronDownIcon, SquarePenIcon } from "lucide-react";
+import { ChevronDownIcon, FolderIcon, SquarePenIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { memo } from "react";
 
@@ -72,6 +72,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   collapsed: boolean;
   leadMissing?: boolean;
   newThreadDisabled?: boolean;
+  showFolderIcon?: boolean;
+  hideSubtitle?: boolean;
+  hideCount?: boolean;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
   allThreads: readonly EnvironmentThreadShell[];
   hiddenThreads: readonly EnvironmentThreadShell[];
@@ -104,16 +107,40 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
     : null;
   const totalCount = allThreads.length;
   let newestTimestamp: string | null = null;
-  let newestMs = Number.NEGATIVE_INFINITY;
-  for (const thread of allThreads) {
-    const timestamp = resolveThreadActivityTimestamp(thread);
-    if (timestamp === null) continue;
-    const ms = Date.parse(timestamp);
-    if (Number.isFinite(ms) && ms > newestMs) {
-      newestMs = ms;
-      newestTimestamp = timestamp;
+  if (!props.hideSubtitle) {
+    let newestMs = Number.NEGATIVE_INFINITY;
+    for (const thread of allThreads) {
+      const timestamp = resolveThreadActivityTimestamp(thread);
+      if (timestamp === null) continue;
+      const ms = Date.parse(timestamp);
+      if (Number.isFinite(ms) && ms > newestMs) {
+        newestMs = ms;
+        newestTimestamp = timestamp;
+      }
     }
   }
+  const hostIcons = props.hosts?.length ? (
+    <span
+      className={cn(
+        "flex shrink-0 items-center justify-end gap-1",
+        !props.hideSubtitle && "min-w-7",
+      )}
+    >
+      {props.hosts.map(({ id, name, kind }) => (
+        <SharedTooltipTrigger
+          key={id}
+          render={<span role="img" aria-label={name} className="inline-flex items-center" />}
+          label={name}
+        >
+          <EnvironmentMachineIcon
+            kind={kind}
+            aria-hidden
+            className="size-3.5 text-sidebar-muted-foreground"
+          />
+        </SharedTooltipTrigger>
+      ))}
+    </span>
+  ) : null;
   return (
     <li
       data-testid="sidebar-project-folder"
@@ -142,6 +169,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
               collapsed && "-rotate-90",
             )}
           />
+          {props.showFolderIcon ? (
+            <FolderIcon aria-hidden className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
+          ) : null}
           <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
             {group.displayName}
           </span>
@@ -151,37 +181,27 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
               <span className="sr-only">{m(FOLDER_DOT_LABEL[dot])}</span>
             </span>
           ) : null}
+          {props.hideSubtitle ? hostIcons : null}
           <span className="w-7 shrink-0 text-right text-xs tabular-nums text-sidebar-muted-foreground group-hover/project-folder:invisible group-has-[[data-sidebar-action-for]:focus]/project-folder:invisible pointer-coarse:invisible">
-            {totalCount > 0 ? totalCount : null}
+            {!props.hideCount && totalCount > 0 ? totalCount : null}
           </span>
         </span>
-        <span className="mt-0.5 flex h-4.5 w-full min-w-0 items-center gap-2">
-          <span className="min-w-0 flex-1 truncate ps-4.5 text-xs text-sidebar-muted-foreground">
-            <ProjectFolderSubtitle count={totalCount} newestTimestamp={newestTimestamp} />
-          </span>
-          {props.hosts?.length ? (
-            <span className="flex min-w-7 shrink-0 items-center justify-end gap-1">
-              {props.hosts.map(({ id, name, kind }) => (
-                <SharedTooltipTrigger
-                  key={id}
-                  render={
-                    <span role="img" aria-label={name} className="inline-flex items-center" />
-                  }
-                  label={name}
-                >
-                  <EnvironmentMachineIcon
-                    kind={kind}
-                    aria-hidden
-                    className="size-3.5 text-sidebar-muted-foreground"
-                  />
-                </SharedTooltipTrigger>
-              ))}
+        {props.hideSubtitle ? null : (
+          <span className="mt-0.5 flex h-4.5 w-full min-w-0 items-center gap-2">
+            <span className="min-w-0 flex-1 truncate ps-4.5 text-xs text-sidebar-muted-foreground">
+              <ProjectFolderSubtitle count={totalCount} newestTimestamp={newestTimestamp} />
             </span>
-          ) : null}
-        </span>
+            {hostIcons}
+          </span>
+        )}
       </button>
       {/* Sits over Line 1's count, which hides on hover or focus. */}
-      <span className="absolute top-1 right-2 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
+      <span
+        className={cn(
+          "absolute right-2 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100",
+          props.hideSubtitle ? "inset-y-0" : "top-1",
+        )}
+      >
         <SharedTooltipTrigger
           render={
             <Button

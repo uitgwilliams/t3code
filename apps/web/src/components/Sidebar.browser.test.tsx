@@ -3181,6 +3181,148 @@ describe("PM sidebar hub", () => {
     expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(macEnv, macGeneral.id));
   });
 
+  it("renders the General folder header as a single line with chevron, folder icon, no count, and no subline even with threads while leaving other project folders unchanged", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const serverEnv = EnvironmentId.make("env-server");
+    const macEnv = EnvironmentId.make("env-macbook");
+    const serverGeneral: Project = {
+      ...project("general-server-header"),
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      repositoryIdentity: null,
+      title: "General",
+    };
+    const macGeneral: Project = {
+      ...project("general-mac-header"),
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      repositoryIdentity: null,
+      title: "General",
+    };
+    const websiteProject: Project = {
+      ...project("website-header"),
+      environmentId: serverEnv,
+      title: "Website",
+    };
+    const generalThreads = [
+      makeThreadFixture({
+        id: ThreadId.make("general-server-chat-1"),
+        environmentId: serverEnv,
+        projectId: serverGeneral.id,
+        title: "Server scratchpad",
+        updatedAt: "2026-11-30T18:55:00.000Z",
+      }),
+      makeThreadFixture({
+        id: ThreadId.make("general-mac-chat-1"),
+        environmentId: macEnv,
+        projectId: macGeneral.id,
+        title: "Mac scratchpad",
+        updatedAt: "2026-11-30T18:45:00.000Z",
+      }),
+      makeThreadFixture({
+        id: ThreadId.make("general-server-chat-2"),
+        environmentId: serverEnv,
+        projectId: serverGeneral.id,
+        title: "Quick notes",
+        updatedAt: "2026-11-30T18:35:00.000Z",
+      }),
+    ];
+    const websiteThreads = [
+      makeThreadFixture({
+        id: ThreadId.make("website-chat-1"),
+        environmentId: serverEnv,
+        projectId: websiteProject.id,
+        title: "Homepage hero",
+        updatedAt: "2026-11-30T18:50:00.000Z",
+      }),
+      makeThreadFixture({
+        id: ThreadId.make("website-chat-2"),
+        environmentId: serverEnv,
+        projectId: websiteProject.id,
+        title: "Pricing copy",
+        updatedAt: "2026-11-30T18:40:00.000Z",
+      }),
+    ];
+
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(serverEnv);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([serverEnv, macEnv]);
+    stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: serverEnv, label: "Server" },
+      { environmentId: macEnv, label: "MacBook" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useEnvironmentMachines).mockReturnValue(
+      new Map([
+        [serverEnv, "server" as const],
+        [macEnv, "laptop" as const],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([serverGeneral, macGeneral, websiteProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([...generalThreads, ...websiteThreads]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const folders = [
+      ...screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]'),
+    ];
+    expect(folders).toHaveLength(2);
+
+    const generalFolder = folders[0]!;
+    const generalToggle = generalFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(generalToggle.children).toHaveLength(1);
+    expect(generalFolder.textContent?.trim()).toBe("General");
+    expect(generalFolder.textContent).not.toMatch(/\bthreads?\b/i);
+    expect(generalFolder.textContent).not.toMatch(/\d/);
+    expect(generalToggle.firstElementChild?.lastElementChild?.textContent).toBe("");
+
+    const chevronIcon = generalToggle.querySelector("svg.lucide-chevron-down");
+    const folderIcon = generalToggle.querySelector("svg.lucide-folder");
+    const generalLabel = screen.getByText("General", { exact: true }).element();
+    expect(chevronIcon).not.toBeNull();
+    expect(folderIcon).not.toBeNull();
+    expect(folderIcon?.getAttribute("aria-hidden")).toBe("true");
+    expect(chevronIcon!.compareDocumentPosition(folderIcon!)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    expect(folderIcon!.compareDocumentPosition(generalLabel)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+
+    // Collapsing General keeps the single-line header with its folder icon, inline host icons, and no count.
+    await screen.getByRole("button", { name: /^General/ }).click();
+    expect(generalToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(generalToggle.children).toHaveLength(1);
+    expect(generalFolder.textContent).not.toMatch(/\bthreads?\b/i);
+    expect(generalFolder.textContent).not.toMatch(/\d/);
+    expect(generalToggle.firstElementChild?.lastElementChild?.textContent).toBe("");
+    expect(generalToggle.querySelector("svg.lucide-folder")).not.toBeNull();
+    expect(generalToggle.querySelector('[role="img"][aria-label="Server"]')).not.toBeNull();
+    expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).not.toBeNull();
+
+    // Non-General project folders keep their Line 1 count, two-line subtitle, and omit the folder icon.
+    const websiteFolder = folders[1]!;
+    const websiteToggle = websiteFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(websiteToggle.children).toHaveLength(2);
+    expect(websiteToggle.firstElementChild?.lastElementChild?.textContent).toBe("2");
+    expect(websiteToggle.children[1]?.textContent).toMatch(/2 threads · newest/);
+    expect(websiteFolder.querySelector("svg.lucide-folder")).toBeNull();
+  });
+
   it("does not jump to the Settled shelf on ArrowLeft from an unpinned settled PM lead under Projects", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
