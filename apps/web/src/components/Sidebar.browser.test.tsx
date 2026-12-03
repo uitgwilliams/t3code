@@ -3901,4 +3901,224 @@ describe("PM sidebar hub", () => {
     await expect.element(screen.getByText("Recovered stale worker", { exact: true })).toBeVisible();
     await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
   });
+
+  it("renders PM hub status dots from each PM's own state", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const baseRuntime = {
+      status: "idle" as const,
+      activeRunId: null,
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    };
+    const completedRun = {
+      runId: "run-pm" as never,
+      status: "completed" as const,
+      requestedAt: "2026-11-30T18:55:00.000Z",
+      startedAt: "2026-11-30T18:55:00.000Z",
+      completedAt: "2026-11-30T18:58:00.000Z",
+      assistantMessageId: null,
+    };
+
+    const specs = [
+      {
+        name: "input",
+        title: "Input PM",
+        overrides: {
+          hasPendingUserInput: true,
+          runtime: { ...baseRuntime, status: "running" as const },
+        },
+        expectedStatus: "attention",
+        expectedClass: "bg-warning",
+      },
+      {
+        name: "approval",
+        title: "Approval PM",
+        overrides: {
+          hasPendingApprovals: true,
+          runtime: { ...baseRuntime, status: "running" as const },
+        },
+        expectedStatus: "attention",
+        expectedClass: "bg-warning",
+      },
+      {
+        name: "failed",
+        title: "Failed PM",
+        overrides: {
+          runtime: { ...baseRuntime, status: "failed" as const, lastError: "Turn failed" },
+          latestRun: { ...completedRun, status: "failed" as const },
+          lastVisitedAt: "2026-11-30T18:50:00.000Z",
+        },
+        expectedStatus: "failed",
+        expectedClass: "bg-error",
+      },
+      {
+        name: "working",
+        title: "Working PM",
+        overrides: {
+          runtime: { ...baseRuntime, status: "running" as const },
+        },
+        expectedStatus: "working",
+        expectedClass: "bg-info",
+      },
+      {
+        name: "waiting",
+        title: "Waiting PM",
+        overrides: {
+          runtime: { ...baseRuntime, status: "running" as const },
+          blockedOnThreadWait: true,
+        },
+        expectedStatus: "waiting",
+        expectedClass: "bg-info",
+      },
+      {
+        name: "done",
+        title: "Done PM",
+        overrides: {
+          runtime: baseRuntime,
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:50:00.000Z",
+        },
+        expectedStatus: "done",
+        expectedClass: "bg-success",
+      },
+      {
+        name: "idle",
+        title: "Idle PM",
+        overrides: {
+          runtime: baseRuntime,
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:59:00.000Z",
+        },
+        expectedStatus: "idle",
+        expectedClass: "bg-sidebar-muted-foreground",
+      },
+      {
+        name: "idle-worker-approval",
+        title: "Idle PM (worker approval)",
+        overrides: {
+          runtime: baseRuntime,
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:59:00.000Z",
+          pendingSubagentRequest: "approval" as const,
+        },
+        expectedStatus: "idle",
+        expectedClass: "bg-sidebar-muted-foreground",
+      },
+      {
+        name: "idle-worker-input",
+        title: "Idle PM (worker input)",
+        overrides: {
+          runtime: baseRuntime,
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:59:00.000Z",
+          pendingSubagentRequest: "user_input" as const,
+        },
+        expectedStatus: "idle",
+        expectedClass: "bg-sidebar-muted-foreground",
+      },
+      {
+        name: "idle-own-input",
+        title: "Idle PM (own input)",
+        overrides: {
+          runtime: baseRuntime,
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:59:00.000Z",
+          hasPendingUserInput: true,
+        },
+        expectedStatus: "attention",
+        expectedClass: "bg-warning",
+      },
+    ] as const;
+
+    const projectsWithLeads = specs.map((spec, index) => {
+      const proj = project(`pm-dot-${spec.name}`);
+      const lead = {
+        ...threadShell(proj.id, 900 + index),
+        title: spec.title,
+        pinnedAt: `2026-11-30T18:${String(index).padStart(2, "0")}:00.000Z`,
+        ...spec.overrides,
+      };
+      return { proj: { ...proj, leadThreadId: lead.id }, lead, spec };
+    });
+
+    const leadBySpec = (name: (typeof specs)[number]["name"]) =>
+      projectsWithLeads.find((entry) => entry.spec.name === name)!.lead;
+
+    const idlePm = leadBySpec("idle");
+    const activeSubagent = {
+      ...threadShell(idlePm.projectId, 950),
+      title: "Background worker",
+      delegatedFrom: {
+        environmentId: idlePm.environmentId,
+        threadId: idlePm.id,
+        title: idlePm.title,
+      },
+      runtime: { ...baseRuntime, status: "running" as const },
+    };
+
+    const workerApprovalPm = leadBySpec("idle-worker-approval");
+    const approvalWorker = {
+      ...threadShell(workerApprovalPm.projectId, 951),
+      title: "Approval worker",
+      delegatedFrom: {
+        environmentId: workerApprovalPm.environmentId,
+        threadId: workerApprovalPm.id,
+        title: workerApprovalPm.title,
+      },
+      lineage: {
+        rootThreadId: workerApprovalPm.id,
+        parentThreadId: workerApprovalPm.id,
+        relationshipToParent: "subagent" as const,
+      },
+      hasPendingApprovals: true,
+      runtime: { ...baseRuntime, status: "running" as const },
+    };
+
+    const workerInputPm = leadBySpec("idle-worker-input");
+    const inputWorker = {
+      ...threadShell(workerInputPm.projectId, 952),
+      title: "Input worker",
+      delegatedFrom: {
+        environmentId: workerInputPm.environmentId,
+        threadId: workerInputPm.id,
+        title: workerInputPm.title,
+      },
+      lineage: {
+        rootThreadId: workerInputPm.id,
+        parentThreadId: workerInputPm.id,
+        relationshipToParent: "subagent" as const,
+      },
+      hasPendingUserInput: true,
+      runtime: { ...baseRuntime, status: "running" as const },
+    };
+
+    vi.mocked(useProjects).mockReturnValue(projectsWithLeads.map((entry) => entry.proj));
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      ...projectsWithLeads.map((entry) => entry.lead),
+      activeSubagent,
+      approvalWorker,
+      inputWorker,
+    ]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    for (const { lead, spec } of projectsWithLeads) {
+      const key = scopedThreadKey(scopeThreadRef(lead.environmentId, lead.id));
+      const row = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${key}"]`);
+      expect(row).not.toBeNull();
+      const dot = row!.querySelector<HTMLElement>("[data-lead-status-dot]");
+      expect(dot?.getAttribute("data-lead-status-dot")).toBe(spec.expectedStatus);
+      expect(dot?.classList.contains(spec.expectedClass)).toBe(true);
+    }
+  });
 });

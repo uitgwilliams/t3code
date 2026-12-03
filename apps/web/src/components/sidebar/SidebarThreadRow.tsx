@@ -109,7 +109,9 @@ import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import {
   animateSidebarLayoutChanges,
   hasUnseenCompletion,
+  resolveSidebarLeadDotStatus,
   resolveSidebarRowAccessibility,
+  SIDEBAR_LEAD_DOT_CLASS_NAME,
   type SidebarDropVerb,
   resolveSidebarRowStatus,
   resolveThreadLastVisitedAt,
@@ -2187,23 +2189,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   if (props.leadDetails !== undefined) {
     const isCard = variant === "card";
     const leadDisplayTitle = displayProjectLeadTitle(thread.title, props.projectDisplayName);
-    const leadDotClassName = (() => {
-      switch (leadOrChildStatus.icon) {
-        case "working":
-          return "bg-info";
-        case "approval":
-        case "input":
-        case "request":
-        case "waiting":
-        case "woke":
-          return "bg-warning";
-        case "failed":
-          return "bg-error";
-        case "done":
-        default:
-          return "bg-success";
-      }
-    })();
+    const leadDotStatus = resolveSidebarLeadDotStatus({ ...thread, lastVisitedAt });
+    const leadDotClassName = SIDEBAR_LEAD_DOT_CLASS_NAME[leadDotStatus];
     const leadMarkerIcon = (
       <SharedTooltipTrigger
         render={
@@ -2218,7 +2205,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         <LeadIcon aria-hidden className="size-3.5 shrink-0" />
         <span
           aria-hidden
-          data-lead-status-dot={leadOrChildStatus.icon}
+          data-lead-status-dot={leadDotStatus}
           className={cn(
             "absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-sidebar",
             leadDotClassName,
