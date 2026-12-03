@@ -903,20 +903,17 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean.annotate({ description: "Default true." })),
   bindToCurrentThread: Schema.optional(
     Schema.Boolean.annotate({
-      description:
-        "Post here, else new thread per run. Unset: true in own project, else false; updates keep it.",
+      description: "Post here, else new thread/run. Default: true in own project; kept on update.",
     }),
   ),
   freshSession: Schema.optional(
     Schema.Boolean.annotate({
-      description:
-        "Runs share one thread but each starts a fresh session. Unbound: the first run makes the thread.",
+      description: "Shared thread, fresh session/run. Unbound: first run creates thread.",
     }),
   ),
   modelRoute: Schema.optional(
     Schema.NullOr(ScheduledTaskModelRoute).annotate({
-      description:
-        "Optional per-run model route resolved at fire time (`{ role, class? }`). Pass `null` to clear.",
+      description: "Per-run route; null clears.",
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),

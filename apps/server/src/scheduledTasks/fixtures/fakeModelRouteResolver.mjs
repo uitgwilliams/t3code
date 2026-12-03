@@ -45,14 +45,16 @@ switch (mode) {
     );
     break;
   case "nonzero": {
+    const customStderr = flagValue("--stderr-text");
     const len = Number(flagValue("--stderr-len") ?? "0");
-    const detail = len > 0 ? "e".repeat(len) : "quota exceeded";
+    const detail =
+      customStderr !== undefined ? customStderr : len > 0 ? "e".repeat(len) : "quota exceeded";
     process.stderr.write(`${detail}\n`);
     process.exit(2);
     break;
   }
   case "bad-json":
-    process.stdout.write("{not valid json");
+    process.stdout.write(flagValue("--stdout-text") ?? "{not valid json");
     break;
   case "missing-target":
     process.stdout.write(JSON.stringify({ ok: true }));

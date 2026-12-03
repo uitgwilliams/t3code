@@ -9,17 +9,23 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
+  ProviderTurnId,
   ScheduledTaskUpsertInput,
   type ServerProvider,
   type ServerSettings as ServerSettingsData,
   ThreadId,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import type { DeepPartial } from "@t3tools/shared/Struct";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -28,6 +34,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
+import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -98,6 +105,7 @@ function makeHarness(options: {
   readonly settings?: DeepPartial<ServerSettingsData>;
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly spawner?: Layer.Layer<ChildProcessSpawner.ChildProcessSpawner>;
+  readonly isNonGitProject?: () => Effect.Effect<boolean>;
 }) {
   const launches: Array<
     Parameters<ThreadLaunchService.ThreadLaunchService["Service"]["launch"]>[0]
@@ -125,7 +133,7 @@ function makeHarness(options: {
             launches.push(input);
             return Effect.succeed({ threadId: ThreadId.make("thread:launched") } as never);
           },
-          isNonGitProject: () => Effect.succeed(false),
+          isNonGitProject: options.isNonGitProject ?? (() => Effect.succeed(false)),
         }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           getThreadShell: (threadId) =>
@@ -179,7 +187,9 @@ it.live("resolves array and object options via the external command and ignores 
         options: [{ id: "reasoningEffort", value: "high" }],
       };
       expect(arrayHarness.launches).toHaveLength(1);
-      expect(arrayHarness.launches[0]?.modelSelection).toEqual(expectedResolved);
+      expect(arrayHarness.launches[0]?.modelSelection).toEqual(storedSelection);
+      expect(arrayHarness.launches[0]?.initialMessage?.modelSelection).toEqual(expectedResolved);
+      expect(arrayHarness.launches[0]?.initialMessage?.preserveThreadModelSelection).toBe(true);
       expect(ran.task.resolvedModelSelection).toEqual(expectedResolved);
       expect(ran.task.modelRouteFallback).toBe(false);
       expect(ran.task.modelRouteError).toBeNull();
@@ -219,7 +229,9 @@ it.live("resolves array and object options via the external command and ignores 
           { id: "thinking", value: true },
         ],
       };
-      expect(objectHarness.launches[0]?.modelSelection).toEqual(expectedResolved);
+      expect(objectHarness.launches[0]?.modelSelection).toEqual(storedSelection);
+      expect(objectHarness.launches[0]?.initialMessage?.modelSelection).toEqual(expectedResolved);
+      expect(objectHarness.launches[0]?.initialMessage?.preserveThreadModelSelection).toBe(true);
       expect(ran.task.resolvedModelSelection).toEqual(expectedResolved);
       expect(ran.task.modelRouteFallback).toBe(false);
       expect(ran.task.modelRouteError).toBeNull();
@@ -311,7 +323,7 @@ it.live.each([
     errorContains: "resolver not configured",
   },
   {
-    name: "non-zero exit with truncated stderr",
+    name: "non-zero exit without leaking stderr",
     settings: {
       scheduledTaskModelRouteCommand: [
         process.execPath,
@@ -323,7 +335,7 @@ it.live.each([
       ],
     },
     providers: defaultProviders,
-    errorContains: "resolver exited with code 2:",
+    errorContains: "resolver exited with code 2",
   },
   {
     name: "bad JSON",
@@ -674,5 +686,796 @@ it.live(
         expect(afterFollowup.thread.modelSelection).toEqual(storedSelection);
         expect(afterFollowup.thread.providerInstanceId).toBe(claudeInstanceId);
       }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.live(
+  "first fire of an unbound task keeps the schedule's model on the new thread so later fallbacks inherit it",
+  () =>
+    Effect.gen(function* () {
+      const makeStubAdapter = (instanceId: ProviderInstanceId, driver: string) =>
+        ({
+          instanceId,
+          driver: ProviderDriverKind.make(driver),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+          openSession: () => Effect.die("Tests here do not start provider turns"),
+        }) as ProviderAdapter.ProviderAdapterV2["Service"];
+
+      let callCount = 0;
+      const switchingSpawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() => {
+          callCount += 1;
+          const ok = callCount <= 2;
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(callCount),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(ok ? 0 : 2)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: ok
+                ? Stream.fromIterable([
+                    new TextEncoder().encode(
+                      JSON.stringify({
+                        target: { providerInstanceId: "codex", model: "gpt-6-astra" },
+                      }),
+                    ),
+                  ])
+                : Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        }),
+      );
+
+      const layerDatabase = SqlitePersistence.layerMemory;
+      const settingsLayer = ServerSettings.layerTest({
+        scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+      });
+      const layerThreads = ThreadManagementService.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            layerDatabase,
+            ProjectionStore.layer.pipe(
+              Layer.provide(NodeCrypto.layerDigest),
+              Layer.provide(layerDatabase),
+            ),
+            EventStore.layer.pipe(Layer.provide(layerDatabase)),
+            EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "scheduled-first-fire-route" },
+              ProviderAdapterRegistry.layerFromAdapters([
+                makeStubAdapter(claudeInstanceId, "claudeAgent"),
+                makeStubAdapter(codexInstanceId, "codex"),
+              ]),
+              { databaseLayer: layerDatabase, runEffectWorker: false },
+            ),
+          ),
+        ),
+        Layer.provideMerge(settingsLayer),
+        Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+      );
+
+      let launchedSeq = 0;
+      const launchLayer = Layer.effect(
+        ThreadLaunchService.ThreadLaunchService,
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          return ThreadLaunchService.ThreadLaunchService.of({
+            launch: (input) =>
+              Effect.gen(function* () {
+                launchedSeq += 1;
+                const threadId = ThreadId.make(`thread:first-fire-${launchedSeq}`);
+                yield* orchestrator
+                  .dispatch({
+                    type: "thread.create",
+                    commandId: input.commandId,
+                    threadId,
+                    projectId: input.projectId,
+                    title: input.title,
+                    modelSelection: input.modelSelection,
+                    runtimeMode: input.runtimeMode,
+                    interactionMode: input.interactionMode,
+                    branch: null,
+                    worktreePath: null,
+                    createdBy: input.createdBy,
+                    creationSource: input.creationSource,
+                    ...(input.initialMessage === undefined
+                      ? {}
+                      : {
+                          initialMessage: {
+                            messageId:
+                              input.initialMessage.messageId ??
+                              MessageId.make(`msg:first-fire-${launchedSeq}`),
+                            text: input.initialMessage.text,
+                            attachments: input.initialMessage.attachments,
+                            ...(input.initialMessage.scheduledTaskId === undefined
+                              ? {}
+                              : { scheduledTaskId: input.initialMessage.scheduledTaskId }),
+                            ...(input.initialMessage.modelSelection === undefined
+                              ? {}
+                              : { modelSelection: input.initialMessage.modelSelection }),
+                            ...(input.initialMessage.preserveThreadModelSelection === true
+                              ? { preserveThreadModelSelection: true as const }
+                              : {}),
+                          },
+                        }),
+                  })
+                  .pipe(Effect.orDie);
+                return { threadId } as never;
+              }),
+            isNonGitProject: () => Effect.succeed(false),
+            checkWorktreeBase: () => Effect.die("unused"),
+            resolveClientWorkspaceStrategy: () => Effect.die("unused"),
+            retryPreparation: () => Effect.die("unused"),
+            prepareRun: () => Effect.die("unused"),
+          });
+        }),
+      ).pipe(Layer.provide(layerThreads));
+
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provideMerge(layerThreads),
+        Layer.provide(
+          Layer.mergeAll(
+            NodeCrypto.layer,
+            switchingSpawner,
+            Scheduler.layer,
+            ManagedPolicy.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(defaultProviders),
+            }),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            launchLayer,
+            Layer.mock(SecretRequests.SecretRequests)({}),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const schedules = yield* ScheduledTaskService.ScheduledTaskService;
+
+        // 1. Unbound new_thread task: thread keeps schedule's selection, turn runs on routed model.
+        const newThreadTask = yield* schedules.upsert(
+          yield* makeBaseTaskInput({
+            threadMode: "new_thread",
+            modelRoute: { role: "worker" },
+          }),
+        );
+        const firstNew = yield* schedules.runNow({ id: newThreadTask.task.id });
+        expect(firstNew.threadId).not.toBeNull();
+        const newThreadRecords = yield* threads.getThreadRecords(firstNew.threadId!, ["runs"]);
+        expect(newThreadRecords.thread.modelSelection).toEqual(storedSelection);
+        expect(newThreadRecords.thread.providerInstanceId).toBe(claudeInstanceId);
+        expect(newThreadRecords.runs[0]?.modelSelection).toEqual({
+          instanceId: codexInstanceId,
+          model: "gpt-6-astra",
+        });
+
+        // 2. Unbound continue task: first fire binds thread with schedule's selection,
+        //    and a subsequent fallback inherits storedSelection (NOT the routed codex pick).
+        const boundTask = yield* schedules.upsert(
+          yield* makeBaseTaskInput({
+            threadMode: "continue",
+            modelRoute: { role: "worker" },
+          }),
+        );
+        const firstBound = yield* schedules.runNow({ id: boundTask.task.id });
+        expect(firstBound.threadId).not.toBeNull();
+        const boundThreadId = firstBound.threadId!;
+
+        const afterFirst = yield* threads.getThreadRecords(boundThreadId, ["runs"]);
+        expect(afterFirst.thread.modelSelection).toEqual(storedSelection);
+        expect(afterFirst.thread.providerInstanceId).toBe(claudeInstanceId);
+        expect(afterFirst.runs[0]?.modelSelection).toEqual({
+          instanceId: codexInstanceId,
+          model: "gpt-6-astra",
+        });
+
+        // Second fire fails resolver (exit code 2) -> falls back to bound thread's saved model.
+        const secondBound = yield* schedules.runNow({ id: boundTask.task.id });
+        expect(secondBound.task.modelRouteFallback).toBe(true);
+        expect(secondBound.task.modelRouteError).toBe("resolver exited with code 2");
+
+        const afterFallback = yield* threads.getThreadRecords(boundThreadId, ["runs"]);
+        expect(afterFallback.runs).toHaveLength(2);
+        expect(afterFallback.runs[1]?.modelSelection).toEqual(storedSelection);
+        expect(afterFallback.thread.modelSelection).toEqual(storedSelection);
+        expect(afterFallback.thread.providerInstanceId).toBe(claudeInstanceId);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.live("persists per-run model route history without overwriting previous fires", () =>
+  Effect.gen(function* () {
+    let call = 0;
+    const spawner = Layer.succeed(
+      ChildProcessSpawner.ChildProcessSpawner,
+      ChildProcessSpawner.make(() => {
+        call += 1;
+        const ok = call === 1;
+        return Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(call),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(ok ? 0 : 2)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.die("unused"),
+            stdin: null as never,
+            stdout: ok
+              ? Stream.fromIterable([
+                  new TextEncoder().encode(
+                    JSON.stringify({
+                      target: {
+                        providerInstanceId: "codex",
+                        model: "gpt-6-astra",
+                        options: [{ id: "reasoningEffort", value: "high" }],
+                      },
+                    }),
+                  ),
+                ])
+              : Stream.empty,
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => null as never,
+            getOutputFd: () => Stream.empty,
+          }),
+        );
+      }),
+    );
+    const harness = makeHarness({
+      settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
+      spawner,
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* makeBaseTaskInput({ modelRoute: { role: "worker", class: "hard" } }),
+      );
+
+      // Fire 1: resolves successfully.
+      yield* service.runNow({ id: task.id });
+      // Fire 2: fails and falls back.
+      yield* service.runNow({ id: task.id });
+      // Fire 3: route cleared -> runs with no route.
+      yield* service.upsert(yield* makeBaseTaskInput({ id: task.id, modelRoute: null }));
+      yield* service.runNow({ id: task.id });
+
+      const { runs } = yield* service.listRuns({ id: task.id });
+      expect(runs).toHaveLength(3);
+      // Ordered newest first; each run preserves its own route/resolved/fallback/error values.
+      expect(runs[0]).toMatchObject({
+        taskId: task.id,
+        status: "succeeded",
+        modelRoute: null,
+        resolvedModelSelection: null,
+        modelRouteFallback: false,
+        modelRouteError: null,
+      });
+      expect(runs[1]).toMatchObject({
+        taskId: task.id,
+        status: "succeeded",
+        modelRoute: { role: "worker", class: "hard" },
+        resolvedModelSelection: null,
+        modelRouteFallback: true,
+        modelRouteError: "resolver exited with code 2",
+      });
+      expect(runs[2]).toMatchObject({
+        taskId: task.id,
+        status: "succeeded",
+        modelRoute: { role: "worker", class: "hard" },
+        resolvedModelSelection: {
+          instanceId: codexInstanceId,
+          model: "gpt-6-astra",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+        modelRouteFallback: false,
+        modelRouteError: null,
+      });
+
+      yield* service.delete({ id: task.id });
+      expect((yield* service.listRuns({ id: task.id })).runs).toEqual([]);
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+it.live(
+  "concurrent update omitting modelRoute preserves a concurrent route change atomically",
+  () =>
+    Effect.gen(function* () {
+      const paused = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let pauseNext = false;
+      const harness = makeHarness({
+        isNonGitProject: () =>
+          Effect.gen(function* () {
+            if (pauseNext) {
+              pauseNext = false;
+              yield* Deferred.succeed(paused, undefined);
+              yield* Deferred.await(release);
+            }
+            return false;
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            workspaceStrategy: { type: "worktree", baseRef: "main" },
+          }),
+        );
+        expect(task.modelRoute).toBeUndefined();
+
+        // Start Update A omitting modelRoute and pause it after findTask, before saveTask.
+        pauseNext = true;
+        const updateA = yield* Effect.forkChild(
+          service.upsert(
+            yield* makeBaseTaskInput({
+              id: task.id,
+              title: "Renamed concurrently",
+              workspaceStrategy: { type: "worktree", baseRef: "main" },
+            }),
+          ),
+        );
+        yield* Deferred.await(paused);
+
+        // Concurrent Update B sets modelRoute while Update A is in flight.
+        const updateB = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: task.id,
+            workspaceStrategy: { type: "root" },
+            modelRoute: { role: "reviewer", class: "hard" },
+          }),
+        );
+        expect(updateB.task.modelRoute).toEqual({ role: "reviewer", class: "hard" });
+
+        // Unblock Update A: it must NOT overwrite Update B's route.
+        yield* Deferred.succeed(release, undefined);
+        const resultA = yield* Fiber.join(updateA);
+        expect(resultA.task.title).toBe("Renamed concurrently");
+        expect(resultA.task.modelRoute).toEqual({ role: "reviewer", class: "hard" });
+
+        const stored = (yield* service.list()).tasks.find((item) => item.id === task.id);
+        expect(stored?.modelRoute).toEqual({ role: "reviewer", class: "hard" });
+
+        // Explicit value replaces it; explicit null clears it.
+        const replaced = yield* service.upsert(
+          yield* makeBaseTaskInput({ id: task.id, modelRoute: { role: "pm" } }),
+        );
+        expect(replaced.task.modelRoute).toEqual({ role: "pm" });
+        const cleared = yield* service.upsert(
+          yield* makeBaseTaskInput({ id: task.id, modelRoute: null }),
+        );
+        expect(cleared.task.modelRoute).toBeUndefined();
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.live(
+  "orchestrator steer and queue paths preserve thread model selection for per-run overrides",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("model-route-steer");
+      const claudeEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const codexEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+
+      const makeAdapter = (
+        instanceId: ProviderInstanceId,
+        driverName: string,
+        events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>,
+      ): ProviderAdapter.ProviderAdapterV2["Service"] => {
+        const driver = ProviderDriverKind.make(driverName);
+        const startedTurns = new Map<
+          ProviderTurnId,
+          Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { readonly type: "provider_turn.updated" }
+          >["providerTurn"]
+        >();
+        const capabilities = {
+          ...CodexProviderCapabilitiesV2,
+          turns: {
+            ...CodexProviderCapabilitiesV2.turns,
+            supportsActiveSteering: true,
+          },
+        };
+        return {
+          instanceId,
+          driver,
+          getCapabilities: () => Effect.succeed(capabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: (input) =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              return {
+                instanceId,
+                driver,
+                providerSessionId: input.providerSessionId,
+                providerSession: {
+                  id: input.providerSessionId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  status: "ready",
+                  cwd,
+                  model: storedSelection.model,
+                  capabilities,
+                  createdAt: now,
+                  updatedAt: now,
+                  lastError: null,
+                },
+                events: Stream.fromQueue(events),
+                ensureThread: ({ threadId }) =>
+                  Effect.succeed({
+                    id: ProviderThreadId.make(`provider-thread:${driverName}:${threadId}`),
+                    driver,
+                    providerInstanceId: instanceId,
+                    providerSessionId: input.providerSessionId,
+                    appThreadId: threadId,
+                    ownerNodeId: null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: `native:${driverName}`,
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "idle",
+                    firstRunOrdinal: null,
+                    lastRunOrdinal: null,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  }),
+                resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+                startTurn: (turn) =>
+                  Effect.gen(function* () {
+                    const startedAt = yield* DateTime.now;
+                    const providerTurn = {
+                      id: ProviderTurnId.make(`provider-turn:${driverName}:${turn.attemptId}`),
+                      providerThreadId: turn.providerThread.id,
+                      nodeId: turn.rootNodeId,
+                      runAttemptId: turn.attemptId,
+                      nativeTurnRef: {
+                        driver,
+                        nativeId: `native-turn:${turn.attemptId}`,
+                        strength: "strong" as const,
+                      },
+                      ordinal: turn.providerTurnOrdinal,
+                      status: "running" as const,
+                      startedAt,
+                      completedAt: null,
+                    };
+                    startedTurns.set(providerTurn.id, providerTurn);
+                    yield* Queue.offer(events, {
+                      type: "provider_turn.updated",
+                      driver,
+                      providerTurn,
+                    });
+                  }),
+                steerTurn: () => Effect.void,
+                interruptTurn: ({ providerTurnId }) =>
+                  Effect.gen(function* () {
+                    const running = startedTurns.get(providerTurnId);
+                    if (running === undefined) return;
+                    yield* Queue.offer(events, {
+                      type: "provider_turn.updated",
+                      driver,
+                      providerTurn: {
+                        ...running,
+                        status: "interrupted",
+                        completedAt: yield* DateTime.now,
+                      },
+                    });
+                  }),
+                respondToRuntimeRequest: () => Effect.void,
+                readThreadSnapshot: () => Effect.die("unused"),
+                rollbackThread: () => Effect.die("unused"),
+                forkThread: () => Effect.die("unused"),
+              };
+            }),
+        };
+      };
+
+      const layer = ProviderReplayHarness.layerWithRegistry(
+        { name: "scheduled-route-steer" },
+        ProviderAdapterRegistry.layerFromAdapters([
+          makeAdapter(claudeInstanceId, "claudeAgent", claudeEvents),
+          makeAdapter(codexInstanceId, "codex", codexEvents),
+        ]),
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = ThreadId.make("thread:steer-route");
+        const watchRunningTurn = (attemptPredicate: (attemptId: string | null) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "provider-turn.updated" &&
+                event.payload.status === "running" &&
+                attemptPredicate(event.payload.runAttemptId),
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create-steer-thread"),
+          threadId,
+          projectId,
+          title: "Steer route thread",
+          modelSelection: storedSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        // Start active run 1 on Claude (storedSelection).
+        const run1Started = yield* watchRunningTurn(() => true);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:run-1"),
+          threadId,
+          messageId: MessageId.make("msg:run-1"),
+          text: "First turn",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(run1Started);
+        const run1 = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        expect(run1.status).toBe("running");
+
+        // 1. Promote a queued routed message (same provider, different model) to active steer.
+        const sameProviderOverride = { instanceId: claudeInstanceId, model: "claude-haiku-5-5" };
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:queued-same-provider"),
+          threadId,
+          messageId: MessageId.make("msg:queued-same-provider"),
+          text: "Routed same-provider steer",
+          attachments: [],
+          modelSelection: sameProviderOverride,
+          preserveThreadModelSelection: true,
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const queuedSame = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === MessageId.make("msg:queued-same-provider"),
+        )!;
+        yield* orchestrator.dispatch({
+          type: "queued-message.promote-to-steer",
+          commandId: CommandId.make("cmd:promote-same-provider"),
+          threadId,
+          queuedRunId: queuedSame.id,
+          targetRunId: run1.id,
+        });
+        const afterPromoteSame = yield* orchestrator.getThreadProjection(threadId);
+        expect(afterPromoteSame.thread.modelSelection).toEqual(storedSelection);
+        expect(afterPromoteSame.thread.providerInstanceId).toBe(claudeInstanceId);
+        expect(
+          afterPromoteSame.messages.find(
+            (msg) => msg.id === MessageId.make("msg:queued-same-provider"),
+          )?.preserveThreadModelSelection,
+        ).toBe(true);
+
+        // 2. Direct steer_active dispatch with preserveThreadModelSelection: true.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:direct-steer"),
+          threadId,
+          messageId: MessageId.make("msg:direct-steer"),
+          text: "Direct routed steer",
+          attachments: [],
+          modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-5-5" },
+          preserveThreadModelSelection: true,
+          dispatchMode: { type: "steer_active", targetRunId: run1.id },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const afterDirectSteer = yield* orchestrator.getThreadProjection(threadId);
+        expect(afterDirectSteer.thread.modelSelection).toEqual(storedSelection);
+        expect(
+          afterDirectSteer.messages.find((msg) => msg.id === MessageId.make("msg:direct-steer"))
+            ?.preserveThreadModelSelection,
+        ).toBe(true);
+
+        // 3. Promote a queued cross-provider routed message (triggers steering_restart).
+        const crossProviderOverride = { instanceId: codexInstanceId, model: "gpt-6-astra" };
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:queued-cross-provider"),
+          threadId,
+          messageId: MessageId.make("msg:queued-cross-provider"),
+          text: "Routed cross-provider steer",
+          attachments: [],
+          modelSelection: crossProviderOverride,
+          preserveThreadModelSelection: true,
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const queuedCross = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === MessageId.make("msg:queued-cross-provider"),
+        )!;
+        const restartedStarted = yield* watchRunningTurn(
+          (attemptId) => attemptId !== run1.activeAttemptId,
+        );
+        yield* orchestrator.dispatch({
+          type: "queued-message.promote-to-steer",
+          commandId: CommandId.make("cmd:promote-cross-provider"),
+          threadId,
+          queuedRunId: queuedCross.id,
+          targetRunId: run1.id,
+        });
+        yield* worker.drain();
+        yield* Fiber.join(restartedStarted);
+        const afterRestartSteer = yield* orchestrator.getThreadProjection(threadId);
+        expect(afterRestartSteer.thread.modelSelection).toEqual(storedSelection);
+        expect(afterRestartSteer.thread.providerInstanceId).toBe(claudeInstanceId);
+        const restartedRun = afterRestartSteer.runs.find((run) => run.id === run1.id)!;
+        expect(restartedRun.modelSelection).toEqual(crossProviderOverride);
+
+        // 4. Queue path: queue another routed cross-provider message behind the active run,
+        //    complete the active turn so the queued run starts, and verify thread model stays storedSelection.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:queued-after-active"),
+          threadId,
+          messageId: MessageId.make("msg:queued-after-active"),
+          text: "Queued routed turn",
+          attachments: [],
+          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.6-sol" },
+          preserveThreadModelSelection: true,
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const activeTurn = afterRestartSteer.providerTurns.find(
+          (turn) => turn.runAttemptId === restartedRun.activeAttemptId && turn.status === "running",
+        )!;
+        const queuedTurnStarted = yield* watchRunningTurn(
+          (attemptId) =>
+            attemptId !== run1.activeAttemptId && attemptId !== restartedRun.activeAttemptId,
+        );
+        const queuedRunStarting = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.userMessageId === MessageId.make("msg:queued-after-active") &&
+              event.payload.status === "starting",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        yield* Queue.offer(codexEvents, {
+          type: "provider_turn.updated",
+          driver: ProviderDriverKind.make("codex"),
+          providerTurn: {
+            ...activeTurn,
+            status: "completed",
+            completedAt: yield* DateTime.now,
+          },
+        });
+        yield* Queue.offer(codexEvents, {
+          type: "turn.terminal",
+          driver: ProviderDriverKind.make("codex"),
+          providerThreadId: activeTurn.providerThreadId,
+          providerTurnId: activeTurn.id,
+          runOrdinal: restartedRun.ordinal,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+        yield* Fiber.join(queuedRunStarting);
+        yield* worker.drain();
+        yield* Fiber.join(queuedTurnStarted);
+        const afterQueuedStart = yield* orchestrator.getThreadProjection(threadId);
+        expect(afterQueuedStart.thread.modelSelection).toEqual(storedSelection);
+        expect(afterQueuedStart.thread.providerInstanceId).toBe(claudeInstanceId);
+        const startedQueued = afterQueuedStart.runs.find(
+          (run) => run.userMessageId === MessageId.make("msg:queued-after-active"),
+        )!;
+        expect(startedQueued.modelSelection).toEqual({
+          instanceId: codexInstanceId,
+          model: "gpt-5.6-sol",
+        });
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.live(
+  "never surfaces resolver stderr or raw invalid JSON snippets in errors, run history, or logs",
+  () =>
+    Effect.gen(function* () {
+      const stderrCanary = "SECRET_STDERR_CANARY_98765";
+      const stdoutCanary = "SECRET_STDOUT_CANARY_12345";
+      const loggedEntries: Array<string> = [];
+      const captureLogger = Logger.layer(
+        [
+          Logger.make(({ message }) => {
+            loggedEntries.push(JSON.stringify(message));
+          }),
+        ],
+        { mergeWithExisting: false },
+      );
+
+      const stderrHarness = makeHarness({
+        settings: {
+          scheduledTaskModelRouteCommand: [
+            process.execPath,
+            FIXTURE_PATH,
+            "--mode",
+            "nonzero",
+            "--stderr-text",
+            stderrCanary,
+          ],
+        },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({ modelRoute: { role: "worker" } }),
+        );
+        const ran = yield* service.runNow({ id: task.id });
+        expect(ran.task.modelRouteFallback).toBe(true);
+        expect(ran.task.modelRouteError).toBe("resolver exited with code 2");
+        expect(ran.task.modelRouteError).not.toContain(stderrCanary);
+
+        const listed = (yield* service.list()).tasks[0];
+        expect(listed?.modelRouteError).toBe("resolver exited with code 2");
+
+        const { runs } = yield* service.listRuns({ id: task.id });
+        expect(runs[0]?.modelRouteError).toBe("resolver exited with code 2");
+        expect(runs[0]?.modelRouteError).not.toContain(stderrCanary);
+      }).pipe(Effect.provide(Layer.merge(stderrHarness.layer, captureLogger)));
+
+      const invalidJsonHarness = makeHarness({
+        settings: {
+          scheduledTaskModelRouteCommand: [
+            process.execPath,
+            FIXTURE_PATH,
+            "--mode",
+            "bad-json",
+            "--stdout-text",
+            `{"token":"${stdoutCanary}" invalid`,
+          ],
+        },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({ modelRoute: { role: "worker" } }),
+        );
+        const ran = yield* service.runNow({ id: task.id });
+        expect(ran.task.modelRouteFallback).toBe(true);
+        expect(ran.task.modelRouteError).toBe("resolver returned invalid JSON");
+        expect(ran.task.modelRouteError).not.toContain(stdoutCanary);
+      }).pipe(Effect.provide(Layer.merge(invalidJsonHarness.layer, captureLogger)));
+
+      expect(loggedEntries.length).toBeGreaterThan(0);
+      for (const entry of loggedEntries) {
+        expect(entry).not.toContain(stderrCanary);
+        expect(entry).not.toContain(stdoutCanary);
+      }
     }),
 );

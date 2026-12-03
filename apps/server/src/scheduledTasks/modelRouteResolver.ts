@@ -10,7 +10,6 @@ import {
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
-import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { createModelSelection } from "@t3tools/shared/model";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -23,7 +22,6 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 const MODEL_ROUTE_RESOLVER_TIMEOUT_MS = 20_000;
-const MODEL_ROUTE_ERROR_MAX_CHARS = 500;
 const MODEL_ROUTE_MAX_OUTPUT_BYTES = 256 * 1024;
 const FORCE_KILL_AFTER = "1 second";
 
@@ -31,7 +29,6 @@ class ModelRouteResolverRunError extends Schema.TaggedError<ModelRouteResolverRu
   "ModelRouteResolverRunError",
   { cause: Schema.Defect() },
 ) {}
-const isModelRouteResolverRunError = Schema.is(ModelRouteResolverRunError);
 
 const decodeProviderInstanceId = Schema.decodeUnknownOption(ProviderInstanceId);
 const decodeModel = Schema.decodeUnknownOption(TrimmedNonEmptyString);
@@ -54,15 +51,6 @@ export const NO_MODEL_ROUTE_RESOLUTION: ScheduledTaskModelRouteResolution = {
   modelRouteError: null,
 };
 
-function truncateModelRouteError(message: string): string {
-  const trimmed = message.trim();
-  if (trimmed.length <= MODEL_ROUTE_ERROR_MAX_CHARS) return trimmed;
-  const end = splitsSurrogatePair(trimmed, MODEL_ROUTE_ERROR_MAX_CHARS - 1)
-    ? MODEL_ROUTE_ERROR_MAX_CHARS - 2
-    : MODEL_ROUTE_ERROR_MAX_CHARS - 1;
-  return `${trimmed.slice(0, end)}…`;
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -79,11 +67,8 @@ function parseModelRouteResolverOutput(
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
-  } catch (cause) {
-    return {
-      ok: false,
-      error: `resolver returned invalid JSON: ${cause instanceof Error ? cause.message : String(cause)}`,
-    };
+  } catch {
+    return { ok: false, error: "resolver returned invalid JSON" };
   }
   if (!isPlainObject(parsed)) {
     return { ok: false, error: "resolver output must be a JSON object" };
@@ -133,12 +118,8 @@ function fallbackResolution(
     modelRoute,
     resolvedModelSelection: null,
     modelRouteFallback: true,
-    modelRouteError: truncateModelRouteError(error),
+    modelRouteError: error,
   };
-}
-
-function formatError(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
 }
 
 export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.resolveModelRoute")(
@@ -161,10 +142,7 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
 
     const settingsResult = yield* serverSettings.getSettings.pipe(Effect.result);
     if (settingsResult._tag === "Failure") {
-      return fallbackResolution(
-        input.modelRoute,
-        `failed to read server settings: ${formatError(settingsResult.failure)}`,
-      );
+      return fallbackResolution(input.modelRoute, "failed to read server settings");
     }
     const settings = settingsResult.success;
     const command = settings.scheduledTaskModelRouteCommand;
@@ -194,7 +172,7 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
               shell: false,
               stdin: "ignore",
               stdout: "pipe",
-              stderr: "pipe",
+              stderr: "ignore",
               forceKillAfter: FORCE_KILL_AFTER,
             }),
           )
@@ -202,31 +180,18 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
             Effect.catchDefect((cause) => Effect.fail(new ModelRouteResolverRunError({ cause }))),
           );
 
-        const [stdout, stderr] = yield* Effect.all(
-          [
-            collectUint8StreamText({
-              stream: child.stdout,
-              maxBytes: MODEL_ROUTE_MAX_OUTPUT_BYTES,
-              truncatedMarker: "",
-            }),
-            collectUint8StreamText({
-              stream: child.stderr,
-              maxBytes: MODEL_ROUTE_MAX_OUTPUT_BYTES,
-              truncatedMarker: "",
-            }),
-          ],
-          { concurrency: "unbounded" },
-        );
+        const stdout = yield* collectUint8StreamText({
+          stream: child.stdout,
+          maxBytes: MODEL_ROUTE_MAX_OUTPUT_BYTES,
+          truncatedMarker: "",
+        });
         const exitCode = yield* child.exitCode;
-        return { stdout, stderr, exitCode };
+        return { stdout, exitCode };
       }),
     ).pipe(Effect.timeoutOption(Duration.millis(timeoutMs)), Effect.result);
 
     if (execution._tag === "Failure") {
-      const cause = isModelRouteResolverRunError(execution.failure)
-        ? execution.failure.cause
-        : execution.failure;
-      return fallbackResolution(input.modelRoute, `resolver failed to run: ${formatError(cause)}`);
+      return fallbackResolution(input.modelRoute, "resolver failed to run");
     }
     if (Option.isNone(execution.success)) {
       return fallbackResolution(
@@ -235,15 +200,9 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
       );
     }
 
-    const { stdout, stderr, exitCode } = execution.success.value;
+    const { stdout, exitCode } = execution.success.value;
     if (exitCode !== 0) {
-      const detail = stderr.text.trim();
-      return fallbackResolution(
-        input.modelRoute,
-        detail.length > 0
-          ? `resolver exited with code ${exitCode}: ${detail}`
-          : `resolver exited with code ${exitCode}`,
-      );
+      return fallbackResolution(input.modelRoute, `resolver exited with code ${exitCode}`);
     }
     if (stdout.truncated) {
       return fallbackResolution(
@@ -262,19 +221,13 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
       (candidate) => candidate.instanceId === parsed.modelSelection.instanceId,
     );
     if (provider === undefined) {
-      return fallbackResolution(
-        input.modelRoute,
-        `provider instance '${parsed.modelSelection.instanceId}' is unknown`,
-      );
+      return fallbackResolution(input.modelRoute, "provider instance is unknown");
     }
     if (
       !provider.enabled ||
       !resolveProjectProviderInstanceEnabled(settings, input.projectId, provider.instanceId)
     ) {
-      return fallbackResolution(
-        input.modelRoute,
-        `provider instance '${parsed.modelSelection.instanceId}' is disabled`,
-      );
+      return fallbackResolution(input.modelRoute, "provider instance is disabled");
     }
 
     return {

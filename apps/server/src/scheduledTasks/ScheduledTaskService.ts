@@ -18,10 +18,14 @@ import {
   type ScheduledTaskWebhookDeliveryOutcome,
   type ScheduledTaskWebhookFilter,
   type ScheduledTaskListResult,
+  type ScheduledTaskListRunsInput,
+  type ScheduledTaskListRunsResult,
   ScheduledTaskModelRoute,
   type ScheduledTaskMutationResult,
+  ScheduledTaskRun,
   type ScheduledTaskRunNowInput,
   type ScheduledTaskRunNowResult,
+  type ScheduledTaskRunTrigger,
   type ScheduledTaskSetEnabledInput,
   type ScheduledTaskThreadMode,
   type ScheduledTaskUpsertInput,
@@ -203,6 +207,7 @@ const webhookFilters = (filters: ReadonlyArray<ScheduledTaskWebhookFilter> | und
   filters?.length ? { filters } : {};
 
 const decodeTask = Schema.decodeUnknownEffect(ScheduledTask);
+const decodeTaskRun = Schema.decodeUnknownEffect(ScheduledTaskRun);
 const decodeTaskId = Schema.decodeUnknownOption(ScheduledTaskId);
 const decodeScheduleJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTask.fields.schedule),
@@ -210,12 +215,12 @@ const decodeScheduleJson = Schema.decodeUnknownEffect(
 const decodeWorkspaceStrategyJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTask.fields.workspaceStrategy),
 );
-const decodeModelSelectionJson = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(ScheduledTask.fields.modelSelection),
-);
-const decodeModelRouteJson = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(ScheduledTaskModelRoute),
-);
+const ModelSelectionJson = Schema.fromJsonString(ScheduledTask.fields.modelSelection);
+const ModelRouteJson = Schema.fromJsonString(ScheduledTaskModelRoute);
+const decodeModelSelectionJson = Schema.decodeUnknownEffect(ModelSelectionJson);
+const encodeModelSelectionJson = Schema.encodeEffect(ModelSelectionJson);
+const decodeModelRouteJson = Schema.decodeUnknownEffect(ModelRouteJson);
+const encodeModelRouteJson = Schema.encodeEffect(ModelRouteJson);
 const HeadersJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const MissingFieldsJson = Schema.fromJsonString(Schema.Array(Schema.String));
 const decodeHeadersJson = Schema.decodeUnknownOption(HeadersJson);
@@ -267,6 +272,22 @@ interface ScheduledTaskRow {
   readonly webhook_secret: string | null;
 }
 
+interface ScheduledTaskRunRow {
+  readonly id: number;
+  readonly task_id: string;
+  readonly fire_key: string;
+  readonly trigger: string;
+  readonly started_at: string;
+  readonly completed_at: string | null;
+  readonly status: string;
+  readonly error: string | null;
+  readonly thread_id: string | null;
+  readonly model_route_json: string | null;
+  readonly resolved_model_selection_json: string | null;
+  readonly model_route_fallback: number;
+  readonly model_route_error: string | null;
+}
+
 interface WebhookDeliveryRow {
   readonly delivery_id: string;
   readonly task_id: string;
@@ -313,6 +334,9 @@ export class ScheduledTaskService extends Context.Service<
       ScheduledTaskRunNowResult & { readonly threadId: ThreadId | null },
       ScheduledTaskError
     >;
+    readonly listRuns: (
+      input: ScheduledTaskListRunsInput,
+    ) => Effect.Effect<ScheduledTaskListRunsResult, ScheduledTaskError>;
     readonly rotateWebhookToken: (
       input: ScheduledTaskRotateWebhookTokenInput,
     ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
@@ -342,6 +366,8 @@ function iso(value: DateTime.DateTime): string {
 }
 
 const RUN_OUTCOME_WAIT_MS = 24 * 60 * 60 * 1_000;
+const RUN_HISTORY_RETENTION = 200;
+const DEFAULT_RUN_HISTORY_LIMIT = 50;
 const HELD_OCCURRENCE_ERROR =
   "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
 const UNSUCCESSFUL_RUN_ERRORS = {
@@ -477,6 +503,42 @@ const decodeRow = Effect.fnUntraced(
       Effect.mapError((cause) => {
         const taskId = decodeTaskId(row.task_id);
         return taskError("Could not decode schedule task row.", {
+          ...(Option.isSome(taskId) ? { taskId: taskId.value } : {}),
+          cause,
+        });
+      }),
+    ),
+);
+
+const decodeRunRow = Effect.fnUntraced(
+  function* (row: ScheduledTaskRunRow) {
+    const modelRoute =
+      row.model_route_json === null ? null : yield* decodeModelRouteJson(row.model_route_json);
+    const resolvedModelSelection =
+      row.resolved_model_selection_json === null
+        ? null
+        : yield* decodeModelSelectionJson(row.resolved_model_selection_json);
+    return yield* decodeTaskRun({
+      id: row.id,
+      taskId: row.task_id,
+      fireKey: row.fire_key,
+      trigger: row.trigger,
+      startedAt: row.started_at,
+      completedAt: row.completed_at,
+      status: row.status,
+      error: row.error,
+      threadId: row.thread_id,
+      modelRoute,
+      resolvedModelSelection,
+      modelRouteFallback: row.model_route_fallback === 1,
+      modelRouteError: row.model_route_error,
+    });
+  },
+  (effect, row) =>
+    effect.pipe(
+      Effect.mapError((cause) => {
+        const taskId = decodeTaskId(row.task_id);
+        return taskError("Could not decode schedule task run row.", {
           ...(Option.isSome(taskId) ? { taskId: taskId.value } : {}),
           cause,
         });
@@ -718,6 +780,7 @@ export const layer = Layer.effect(
         readonly secret: string | null;
         readonly secretChanged: boolean;
       },
+      modelRouteChanged: boolean,
     ) =>
       sql<{ task_id: string }>`
         INSERT INTO scheduled_tasks (
@@ -790,7 +853,11 @@ export const layer = Layer.effect(
           thread_mode = excluded.thread_mode,
           workspace_strategy_json = excluded.workspace_strategy_json,
           model_selection_json = excluded.model_selection_json,
-          model_route_json = excluded.model_route_json,
+          -- Only an explicit route or null changes it; omitted keeps concurrent updates intact.
+          model_route_json = CASE
+            WHEN ${modelRouteChanged ? 1 : 0} = 1 THEN excluded.model_route_json
+            ELSE scheduled_tasks.model_route_json
+          END,
           runtime_mode = excluded.runtime_mode,
           interaction_mode = excluded.interaction_mode,
           updated_at = excluded.updated_at,
@@ -832,6 +899,7 @@ export const layer = Layer.effect(
       sql
         .withTransaction(
           sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
+            Effect.andThen(sql`DELETE FROM scheduled_task_runs WHERE task_id = ${id}`),
             Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
           ),
         )
@@ -864,36 +932,95 @@ export const layer = Layer.effect(
         ),
       );
 
-    const markCompleted = (input: {
-      readonly id: ScheduledTaskId;
-      readonly completedAtIso: string;
-      readonly nextRunAtIso: string | null;
-      readonly status: "succeeded" | "failed";
-      readonly error: string | null;
-      readonly startedAtIso: string;
-      readonly routeResolution: ScheduledTaskModelRouteResolution;
-    }) =>
-      sql`
-        UPDATE scheduled_tasks
-        SET updated_at = ${input.completedAtIso},
-            next_run_at = ${input.nextRunAtIso},
-            last_run_status = ${input.status},
-            last_run_error = ${input.error},
-            last_run_model_route_json = ${input.routeResolution.modelRoute === null ? null : JSON.stringify(input.routeResolution.modelRoute)},
-            last_run_resolved_model_selection_json = ${input.routeResolution.resolvedModelSelection === null ? null : JSON.stringify(input.routeResolution.resolvedModelSelection)},
-            last_run_model_route_fallback = ${input.routeResolution.modelRouteFallback ? 1 : 0},
-            last_run_model_route_error = ${input.routeResolution.modelRouteError},
-            run_count = run_count + 1
-        WHERE task_id = ${input.id}
-          AND last_run_status = 'running'
-          AND last_run_at = ${input.startedAtIso}
-        RETURNING task_id
-      `.pipe(
-        Effect.map((rows) => rows.length > 0),
-        Effect.mapError((cause) =>
-          taskError("Could not record schedule task run.", { taskId: input.id, cause }),
+    const markCompleted = Effect.fn("ScheduledTaskService.markCompleted")(
+      function* (input: {
+        readonly id: ScheduledTaskId;
+        readonly fireKey: string;
+        readonly trigger: ScheduledTaskRunTrigger;
+        readonly threadId: ThreadId | null;
+        readonly completedAtIso: string;
+        readonly nextRunAtIso: string | null;
+        readonly status: "succeeded" | "failed";
+        readonly error: string | null;
+        readonly startedAtIso: string;
+        readonly routeResolution: ScheduledTaskModelRouteResolution;
+      }) {
+        const modelRouteJson =
+          input.routeResolution.modelRoute === null
+            ? null
+            : yield* encodeModelRouteJson(input.routeResolution.modelRoute);
+        const resolvedModelSelectionJson =
+          input.routeResolution.resolvedModelSelection === null
+            ? null
+            : yield* encodeModelSelectionJson(input.routeResolution.resolvedModelSelection);
+        const fallbackInt = input.routeResolution.modelRouteFallback ? 1 : 0;
+        const rows = yield* sql`
+          UPDATE scheduled_tasks
+          SET updated_at = ${input.completedAtIso},
+              next_run_at = ${input.nextRunAtIso},
+              last_run_status = ${input.status},
+              last_run_error = ${input.error},
+              last_run_model_route_json = ${modelRouteJson},
+              last_run_resolved_model_selection_json = ${resolvedModelSelectionJson},
+              last_run_model_route_fallback = ${fallbackInt},
+              last_run_model_route_error = ${input.routeResolution.modelRouteError},
+              run_count = run_count + 1
+          WHERE task_id = ${input.id}
+            AND last_run_status = 'running'
+            AND last_run_at = ${input.startedAtIso}
+          RETURNING task_id
+        `;
+        if (rows.length === 0) return { written: false, runRowId: null as number | null };
+        const [inserted] = yield* sql<{ id: number }>`
+          INSERT INTO scheduled_task_runs (
+            task_id,
+            fire_key,
+            trigger,
+            started_at,
+            completed_at,
+            status,
+            error,
+            thread_id,
+            model_route_json,
+            resolved_model_selection_json,
+            model_route_fallback,
+            model_route_error
+          )
+          VALUES (
+            ${input.id},
+            ${input.fireKey},
+            ${input.trigger},
+            ${input.startedAtIso},
+            ${input.completedAtIso},
+            ${input.status},
+            ${input.error},
+            ${input.threadId},
+            ${modelRouteJson},
+            ${resolvedModelSelectionJson},
+            ${fallbackInt},
+            ${input.routeResolution.modelRouteError}
+          )
+          RETURNING id
+        `;
+        yield* sql`
+          DELETE FROM scheduled_task_runs
+          WHERE task_id = ${input.id}
+            AND id NOT IN (
+              SELECT id FROM scheduled_task_runs
+              WHERE task_id = ${input.id}
+              ORDER BY started_at DESC, id DESC
+              LIMIT ${RUN_HISTORY_RETENTION}
+            )
+        `;
+        return { written: true, runRowId: inserted?.id ?? null };
+      },
+      (effect, input) =>
+        effect.pipe(
+          Effect.mapError((cause) =>
+            taskError("Could not record schedule task run.", { taskId: input.id, cause }),
+          ),
         ),
-      );
+    );
 
     // A failure between markRunning and markCompleted must still write a terminal record:
     // runDueTasks skips 'running' rows forever, and the dispatch may already have gone out,
@@ -988,6 +1115,7 @@ export const layer = Layer.effect(
       startedAtIso: string,
       threadId: ThreadId,
       messageId: MessageId,
+      runRowId: number | null,
     ) {
       const shell = yield* threadManagement.getThreadShell(threadId);
       if (shell === null) return;
@@ -1010,7 +1138,10 @@ export const layer = Layer.effect(
             AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
           RETURNING task_id
         `;
-        if (removed.length > 0) yield* notifyChanged;
+        if (removed.length > 0) {
+          yield* sql`DELETE FROM scheduled_task_runs WHERE task_id = ${taskId}`;
+          yield* notifyChanged;
+        }
         return;
       }
       // Only the run's failed errors feed latestRootProviderFailure; a long-lived task
@@ -1041,6 +1172,14 @@ export const layer = Layer.effect(
             OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
         RETURNING task_id
       `;
+      if (runRowId !== null) {
+        yield* sql`
+          UPDATE scheduled_task_runs
+          SET status = 'failed', error = ${error}
+          WHERE id = ${runRowId} AND task_id = ${taskId}
+            AND (status = 'succeeded' OR (status = 'failed' AND error = ${HELD_OCCURRENCE_ERROR}))
+        `;
+      }
       if (updated.length > 0) yield* notifyChanged;
     });
 
@@ -1230,8 +1369,8 @@ export const layer = Layer.effect(
                       projectId: active.projectId,
                       title: active.title,
                       titleRenamed: true,
-                      modelSelection:
-                        routeResolution.resolvedModelSelection ?? active.modelSelection,
+                      // Create the thread with the schedule's own selection; a resolved route applies to this turn only.
+                      modelSelection: active.modelSelection,
                       runtimeMode: active.runtimeMode,
                       interactionMode: active.interactionMode,
                       workspaceStrategy,
@@ -1240,6 +1379,12 @@ export const layer = Layer.effect(
                         scheduledTaskId: active.id,
                         text: prompt,
                         attachments: [],
+                        ...(routeResolution.resolvedModelSelection === null
+                          ? {}
+                          : {
+                              modelSelection: routeResolution.resolvedModelSelection,
+                              preserveThreadModelSelection: true as const,
+                            }),
                       },
                       createdBy: active.createdBy,
                       creationSource: active.creationSource,
@@ -1299,12 +1444,15 @@ export const layer = Layer.effect(
             lastRunError,
             runCount: scheduleSource.runCount + 1,
           };
-          if (current === null) return { recorded: completed, written: false };
+          if (current === null) return { recorded: completed, written: false, runRowId: null };
           // startedAtIso in the guard ensures this writes only to the row this
           // run marked as running — a task deleted mid-run and recreated with
           // the same id (idempotent commandId replay) must not be stamped.
           const completion = markCompleted({
             id: task.id,
+            fireKey,
+            trigger,
+            threadId,
             completedAtIso: completed.updatedAt,
             nextRunAtIso: completed.nextRunAt,
             status: lastRunStatus,
@@ -1312,23 +1460,30 @@ export const layer = Layer.effect(
             startedAtIso,
             routeResolution,
           });
-          let written = false;
-          if (webhook === undefined) written = yield* completion;
+          let completionResult: { readonly written: boolean; readonly runRowId: number | null } = {
+            written: false,
+            runRowId: null,
+          };
+          if (webhook === undefined) completionResult = yield* completion;
           else {
             const pending =
               yield* sql`SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId}`;
-            if (pending.length === 0) written = yield* completion;
+            if (pending.length === 0) completionResult = yield* completion;
             else {
               const counted =
                 yield* sql`UPDATE scheduled_task_webhook_pending SET state = ${runSucceeded ? "completed" : "failed"}
                 WHERE delivery_id = ${webhook.deliveryId} AND state NOT IN ('completed', 'failed') RETURNING delivery_id`;
-              if (counted.length > 0) written = yield* completion;
+              if (counted.length > 0) completionResult = yield* completion;
             }
           }
           // A row recreated mid-run is not this run's, so report what is stored.
-          return { recorded: written ? completed : current, written };
+          return {
+            recorded: completionResult.written ? completed : current,
+            written: completionResult.written,
+            runRowId: completionResult.runRowId,
+          };
         });
-        const { recorded, written } = yield* sql
+        const { recorded, written, runRowId } = yield* sql
           .withTransaction(record)
           .pipe(
             Effect.mapError((cause) =>
@@ -1344,7 +1499,7 @@ export const layer = Layer.effect(
           );
         if (written) yield* notifyChanged;
         if (written && threadId !== null) {
-          yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId).pipe(
+          yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId, runRowId).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Could not record scheduled run outcome", {
                 taskId: active.id,
@@ -1755,6 +1910,7 @@ export const layer = Layer.effect(
         scheduleUnchanged ? existingTask.schedule : null,
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,
+        input.modelRoute !== undefined,
       );
       yield* notifyChanged;
       return { task: (yield* findTask(id)) ?? task };
@@ -1858,6 +2014,10 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             yield* sql`
             DELETE FROM scheduled_task_webhook_deliveries
+            WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ${threadId})
+          `;
+            yield* sql`
+            DELETE FROM scheduled_task_runs
             WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ${threadId})
           `;
             return yield* sql<{ task_id: ScheduledTaskId }>`
@@ -2821,6 +2981,42 @@ export const layer = Layer.effect(
     });
     yield* scheduler.register("webhook-coalescing", dispatchPending());
 
+    const listRuns: ScheduledTaskService["Service"]["listRuns"] = Effect.fn(
+      "ScheduledTaskService.listRuns",
+    )(function* (input) {
+      const limit = Math.min(
+        RUN_HISTORY_RETENTION,
+        Math.max(1, input.limit ?? DEFAULT_RUN_HISTORY_LIMIT),
+      );
+      const rows = yield* sql<ScheduledTaskRunRow>`
+        SELECT
+          id,
+          task_id,
+          fire_key,
+          trigger,
+          started_at,
+          completed_at,
+          status,
+          error,
+          thread_id,
+          model_route_json,
+          resolved_model_selection_json,
+          model_route_fallback,
+          model_route_error
+        FROM scheduled_task_runs
+        WHERE task_id = ${input.id}
+        ORDER BY started_at DESC, id DESC
+        LIMIT ${limit}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError((cause) =>
+          taskError("Could not list schedule task runs.", { taskId: input.id, cause }),
+        ),
+      );
+      const runs = yield* Effect.forEach(rows, decodeRunRow, { concurrency: 1 });
+      return { runs };
+    });
+
     return ScheduledTaskService.of({
       list,
       subscribeList,
@@ -2830,6 +3026,7 @@ export const layer = Layer.effect(
       deleteForThread,
       moveThreadTasks,
       runNow,
+      listRuns,
       rotateWebhookToken,
       listWebhookDeliveries,
       getWebhookDelivery,
