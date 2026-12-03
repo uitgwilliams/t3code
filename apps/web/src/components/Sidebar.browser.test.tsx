@@ -3901,4 +3901,167 @@ describe("PM sidebar hub", () => {
     await expect.element(screen.getByText("Recovered stale worker", { exact: true })).toBeVisible();
     await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
   });
+
+  it.each([true, false])(
+    "keeps ordinary folder rows single-line with one current provider icon while PM rows stay multiline (multilineRows=%s)",
+    async (multilineRows) => {
+      using stack = new DisposableStack();
+      const style = document.createElement("style");
+      style.textContent = appCss;
+      document.head.append(style);
+      stack.defer(() => style.remove());
+
+      const previousSettings = getClientSettings();
+      const { projectExpandedById } = useUiStateStore.getState();
+      stack.defer(() => {
+        useUiStateStore.setState({ projectExpandedById });
+        __setClientSettingsForTests(previousSettings);
+      });
+      __setClientSettingsForTests({
+        ...DEFAULT_CLIENT_SETTINGS,
+        boringSidebarEnabled: true,
+        boringSidebarMultilineRows: multilineRows,
+      });
+
+      const folderProject = { ...project("dispatcher-repo"), title: "Dispatcher" };
+      const pmProject = { ...project("pm-multiline-repo"), title: "t3code" };
+      const envId = folderProject.environmentId;
+      const claudeId = ProviderInstanceId.make("claudeAgent");
+      const codexId = ProviderInstanceId.make("codex");
+      const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
+      const makeProvider = (instanceId: ProviderInstanceId, driver: string) =>
+        decodeServerProvider({
+          instanceId,
+          driver,
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-11-30T18:00:00.000Z",
+          models: [],
+        });
+      const entries = deriveProviderInstanceEntries([
+        makeProvider(claudeId, "claudeAgent"),
+        makeProvider(codexId, "codex"),
+      ]);
+      vi.mocked(deriveProviderEntriesByEnvironment).mockReturnValue(
+        new Map([
+          [
+            envId as string,
+            new Map(entries.map((entry) => [entry.instanceId as string, entry] as const)),
+          ],
+        ]),
+      );
+      stack.defer(() => vi.mocked(deriveProviderEntriesByEnvironment).mockRestore());
+      const previousServerConfigs = vi.mocked(useServerConfigs).getMockImplementation();
+      stack.defer(() => {
+        if (previousServerConfigs) {
+          vi.mocked(useServerConfigs).mockImplementation(previousServerConfigs);
+        }
+      });
+      vi.mocked(useServerConfigs).mockReturnValue(
+        new Map([
+          [envId, { environment: { capabilities: {} } } as unknown as EnvironmentServerConfig],
+        ]),
+      );
+
+      const longFolderThread = {
+        ...threadShell(folderProject.id, 480),
+        title: "Recurring Dispatcher Issue with a long title that truncates on one line",
+        modelSelection: { instanceId: codexId, model: "gpt-5.4" },
+        providerInstanceHistory: [claudeId, codexId],
+        pullRequests: [
+          {
+            host: "github.com",
+            repository: "uitgwilliams/t3code",
+            number: 99,
+            url: "https://github.com/uitgwilliams/t3code/pull/99",
+            source: "manual" as const,
+            linkedAt: "2026-11-30T18:00:00.000Z",
+            snapshot: null,
+            stack: null,
+          },
+        ],
+      };
+      const pmThread = {
+        ...threadShell(pmProject.id, 481),
+        title: "G3 PM",
+        modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
+      };
+      const pinnedThread = {
+        ...threadShell(folderProject.id, 482),
+        title: "Pinned multi-provider card",
+        pinnedAt: "2026-11-30T18:00:00.000Z",
+        modelSelection: { instanceId: codexId, model: "gpt-5.4" },
+        providerInstanceHistory: [claudeId, codexId],
+      };
+
+      vi.mocked(useProjects).mockReturnValue([
+        folderProject,
+        { ...pmProject, leadThreadId: pmThread.id },
+      ]);
+      vi.mocked(useQuietThreadShells).mockReturnValue([longFolderThread, pmThread, pinnedThread]);
+
+      await using screen = await render(
+        <SidebarProvider>
+          {/* The app sidebar's width, so long titles have to truncate beside the icon. */}
+          <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+          </div>
+        </SidebarProvider>,
+      );
+
+      const folderTitleEl = screen.getByText(longFolderThread.title, { exact: true }).element();
+      await expect.element(screen.getByText(longFolderThread.title, { exact: true })).toBeVisible();
+      const folderKey = scopedThreadKey(
+        scopeThreadRef(longFolderThread.environmentId, longFolderThread.id),
+      );
+      const folderRowEl = screen.container.querySelector<HTMLElement>(
+        `[data-sidebar-row="${folderKey}"]`,
+      )!;
+      expect(folderRowEl.getAttribute("data-testid")).toBe("sidebar-row-folder");
+
+      const folderRowRect = folderRowEl.getBoundingClientRect();
+      const titleRect = folderTitleEl.getBoundingClientRect();
+      const containerRect = folderTitleEl.parentElement!.getBoundingClientRect();
+      expect(Math.round(folderRowRect.height)).toBe(36);
+      expect(titleRect.height).toBeLessThanOrEqual(24);
+      expect(folderTitleEl.scrollWidth).toBeGreaterThan(folderTitleEl.clientWidth);
+      expect(getComputedStyle(folderTitleEl).textOverflow).toBe("ellipsis");
+
+      const providerSlot = folderTitleEl.nextElementSibling as HTMLElement | null;
+      expect(providerSlot).not.toBeNull();
+      expect(providerSlot!.querySelectorAll("svg")).toHaveLength(1);
+      expect(providerSlot!.querySelector(".grayscale")).toBeNull();
+      const iconRect = providerSlot!.getBoundingClientRect();
+      expect(iconRect.width).toBeGreaterThan(0);
+      expect(iconRect.left).toBeGreaterThanOrEqual(titleRect.right - 1);
+      expect(iconRect.right).toBeLessThanOrEqual(containerRect.right + 1);
+      expect(
+        Math.abs((iconRect.top + iconRect.bottom) / 2 - (titleRect.top + titleRect.bottom) / 2),
+      ).toBeLessThanOrEqual(4);
+
+      const pinnedKey = scopedThreadKey(
+        scopeThreadRef(pinnedThread.environmentId, pinnedThread.id),
+      );
+      const pinnedRowEl = screen.container.querySelector<HTMLElement>(
+        `[data-sidebar-row="${pinnedKey}"]`,
+      )!;
+      const pinnedProviderSlot =
+        pinnedRowEl.querySelector<HTMLElement>(".min-w-7.text-right")?.previousElementSibling;
+      expect(pinnedProviderSlot?.querySelectorAll("svg")).toHaveLength(2);
+      expect(pinnedProviderSlot?.querySelector(".grayscale")).not.toBeNull();
+
+      const pmTitleEl = screen.getByText("G3", { exact: true }).element();
+      const pmRowEl = pmTitleEl.closest<HTMLElement>("[data-sidebar-row]")!;
+      const pmProjectEl = [...pmRowEl.querySelectorAll("span")].find(
+        (span) => span.textContent === "t3code",
+      )!;
+      expect(pmRowEl.getBoundingClientRect().height).toBeGreaterThan(folderRowRect.height + 8);
+      expect(pmProjectEl.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+        pmTitleEl.getBoundingClientRect().bottom - 2,
+      );
+    },
+  );
 });

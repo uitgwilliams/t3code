@@ -315,6 +315,7 @@ function SidebarProviderStack(props: {
   thread: SidebarThreadSummary;
   providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
   iconClassName?: string | undefined;
+  currentOnly?: boolean | undefined;
 }) {
   const stack = resolveThreadProviderStack(props.thread);
   const currentInstanceId = stack[stack.length - 1]!;
@@ -336,7 +337,7 @@ function SidebarProviderStack(props: {
       iconClassName={props.iconClassName ?? "opacity-60"}
     />
   );
-  if (stack.length === 1) {
+  if (props.currentOnly || stack.length === 1) {
     return <span className="inline-flex shrink-0 items-center">{current}</span>;
   }
   return (
@@ -1566,10 +1567,19 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const branchName = checkoutThread.branch ? (
     <MiddleTruncate value={checkoutThread.branch} showTitle={false} />
   ) : null;
+  const inFolderVariant = variant === "folder" || variant === "folder-multiline";
+  const isOrdinaryFolderRow =
+    inFolderVariant &&
+    !props.leadDetails &&
+    !props.leadRelated &&
+    !props.leadLabel &&
+    !props.nested &&
+    !props.isPinned;
   const providerIcon = (
     <SidebarProviderStack
       thread={thread}
       providerEntryByInstanceId={props.providerEntryByInstanceId}
+      currentOnly={isOrdinaryFolderRow}
     />
   );
   const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
@@ -1738,7 +1748,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   // Under Fit, a wrapped title takes a second line only when it needs one. Same height reserves it,
   // and so does the top line, where hover controls narrow the title and would make it rewrap.
   const titleGrows = titleWraps && titleLine !== "top" && layout.keepLines.length === 0;
-  const inFolderVariant = variant === "folder" || variant === "folder-multiline";
   // Folder rows sit under their project and draw the title themselves: the title's line keeps its
   // other items, and every other line joins one line under it.
   const withoutFolderItems = (tokens: ReadonlyArray<SidebarRowToken>) =>
@@ -1755,7 +1764,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       ? {
           lines: {
             top: [],
-            middle: withoutFolderItems(layout[titleLine]),
+            middle: isOrdinaryFolderRow
+              ? withoutStraySpacers(withoutFolderItems(layout[titleLine]))
+              : withoutFolderItems(layout[titleLine]),
             bottom: withoutStraySpacers(
               (["top", "middle", "bottom"] as const)
                 .filter((line) => line !== titleLine)
@@ -1763,9 +1774,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             ),
           },
           titleLine: "middle",
-          // The merged line keeps whenever any of the card's lines is kept.
-          keepLines: layout.keepLines.length > 0 ? ["bottom"] : [],
-          hasContent: (token) => nodeFor(token) !== null,
+          // Ordinary folder rows stay single-line so agents fold inline beside the title.
+          keepLines: isOrdinaryFolderRow ? [] : layout.keepLines.length > 0 ? ["bottom"] : [],
+          hasContent: isOrdinaryFolderRow ? () => false : (token) => nodeFor(token) !== null,
         }
       : {
           lines: layout,
@@ -1777,6 +1788,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const middleFolds = resolvedLines.middle === null;
   const bottomFolds = resolvedLines.bottom === null;
   const tokensFor = (line: "top" | "middle" | "bottom") => resolvedLines[line] ?? [];
+  const middleTokens = tokensFor("middle");
   // A time that ends the top line sits in the status slot, where hover swaps it for row controls.
   // Read from the layout: agents folded in from another line join after it.
   const slotTime = layout.top.at(-1)?.id === "time" ? layout.top.at(-1) : undefined;
@@ -1797,7 +1809,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       {renderLine("bottom", tokensFor("bottom"))}
     </div>
   );
-  const titleLineItems = renderLine("middle", tokensFor("middle"));
+  const titleLineItems = renderLine("middle", middleTokens);
   // Matches the rendered height so content-visibility reserves the right space before a row paints.
   // A growing title is hinted at one line: a card that has not painted yet can be one line short.
   // Summed in px at the 16px default, then set in rem so the card grows with the interface font
@@ -2540,9 +2552,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   }
 
   if (variant !== "card") {
-    const multiline = variant === "folder-multiline";
-    const inFolder = variant === "folder" || multiline;
+    const multiline = variant === "folder-multiline" && !isOrdinaryFolderRow;
+    const inFolder = inFolderVariant;
     const isDimmedRow = props.dimmed === true && !props.isActive && !isSelected;
+    const middleHasTerminals = middleTokens.some((token) => token.id === "terminals");
+    const middleHasIssues = middleTokens.some((token) => token.id === "issues");
     return (
       <li
         data-thread-item={threadKey}
@@ -2613,11 +2627,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {draftIndicator}
               {title}
               {!multiline ? props.leadLabel : null}
-              {multiline && !props.leadRelated ? titleLineItems : null}
+              {isOrdinaryFolderRow || (multiline && !props.leadRelated) ? titleLineItems : null}
               {props.isPinned ? pinButton : null}
               {hostPressureIcon}
-              {multiline || !shows("terminals") ? null : terminalStatusIcon}
-              {multiline || !shows("issues") ? null : issueBadge}
+              {multiline || !shows("terminals") || (isOrdinaryFolderRow && middleHasTerminals)
+                ? null
+                : terminalStatusIcon}
+              {multiline || !shows("issues") || (isOrdinaryFolderRow && middleHasIssues)
+                ? null
+                : issueBadge}
             </div>
             {isRegeneratingTitle ? (
               <span role="status" className="sr-only">
