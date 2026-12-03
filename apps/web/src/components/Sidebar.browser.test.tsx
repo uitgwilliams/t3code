@@ -4721,3 +4721,281 @@ describe("PM sidebar hub", () => {
     expect(iconRect.bottom).toBeLessThanOrEqual(rowRect.bottom);
   });
 });
+
+describe("sidebar folder and General host nesting", () => {
+  it("indents project folder threads under their folder header with a vertical guide line matching PM nested rows", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const pmProject = { ...project("pm-indent-repo"), title: "t3code" };
+    const folderProject = { ...project("bitlocker-repo"), title: "UIT-Ninja-Bitlocker" };
+    const pm = { ...threadShell(pmProject.id, 601), title: "G3 PM" };
+    const pmWorker = {
+      ...threadShell(pmProject.id, 602),
+      title: "Nested worker",
+      delegatedFrom: { environmentId: pm.environmentId, threadId: pm.id, title: pm.title },
+    };
+    const folderThread = {
+      ...threadShell(folderProject.id, 603),
+      title: "Bitlocker audit",
+    };
+
+    const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
+    useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, true);
+
+    vi.mocked(useProjects).mockReturnValue([{ ...pmProject, leadThreadId: pm.id }, folderProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([pm, pmWorker, folderThread]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-72 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    const folderHeaderEl = screen.container.querySelector<HTMLElement>(
+      '[data-testid="sidebar-project-folder"] > button[data-sidebar-row]',
+    )!;
+    const folderThreadKey = scopedThreadKey(
+      scopeThreadRef(folderThread.environmentId, folderThread.id),
+    );
+    const folderThreadItemEl = screen.container.querySelector<HTMLElement>(
+      `li[data-thread-item="${folderThreadKey}"]`,
+    )!;
+    const folderThreadRowEl = folderThreadItemEl.querySelector<HTMLElement>("[data-sidebar-row]")!;
+
+    const pmWorkerKey = scopedThreadKey(scopeThreadRef(pmWorker.environmentId, pmWorker.id));
+    const pmWorkerRowEl = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${pmWorkerKey}"]`,
+    )!;
+
+    expect(folderThreadItemEl.className).toContain("border-s");
+    expect(folderThreadItemEl.className).toContain("border-sidebar-border");
+    expect(Number.parseFloat(getComputedStyle(folderThreadItemEl).borderLeftWidth)).toBeGreaterThan(
+      0,
+    );
+    expect(folderThreadRowEl.getBoundingClientRect().left).toBeGreaterThan(
+      folderHeaderEl.getBoundingClientRect().left + 16,
+    );
+    expect(
+      Math.abs(
+        folderThreadRowEl.getBoundingClientRect().left - pmWorkerRowEl.getBoundingClientRect().left,
+      ),
+    ).toBeLessThanOrEqual(2);
+  });
+
+  it("nests General host threads under each host header, persists per-host collapse, and shows worst-status dot and count while collapsed", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const serverEnv = EnvironmentId.make("env-general-nest-server");
+    const macEnv = EnvironmentId.make("env-general-nest-mac");
+    const serverGeneral: Project = {
+      ...project("general-nest-server"),
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      repositoryIdentity: null,
+      title: "General",
+    };
+    const macGeneral: Project = {
+      ...project("general-nest-mac"),
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      repositoryIdentity: null,
+      title: "General",
+    };
+
+    const serverWorking = makeThreadFixture({
+      id: ThreadId.make("gen-nest-srv-working"),
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Server working chat",
+      updatedAt: "2026-11-30T19:00:00.000Z",
+      runtime: {
+        status: "running",
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: "2026-11-30T19:00:00.000Z",
+      },
+    });
+    const serverFailed = makeThreadFixture({
+      id: ThreadId.make("gen-nest-srv-failed"),
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Server failed chat",
+      updatedAt: "2026-11-30T18:55:00.000Z",
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: "boom",
+        updatedAt: "2026-11-30T18:55:00.000Z",
+      },
+    });
+    const serverIdle = makeThreadFixture({
+      id: ThreadId.make("gen-nest-srv-idle"),
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Server idle chat",
+      updatedAt: "2026-11-30T18:50:00.000Z",
+    });
+    const macAttention = makeThreadFixture({
+      id: ThreadId.make("gen-nest-mac-attention"),
+      environmentId: macEnv,
+      projectId: macGeneral.id,
+      title: "Mac needs input chat",
+      hasPendingUserInput: true,
+      updatedAt: "2026-11-30T18:45:00.000Z",
+    });
+    const macIdle = makeThreadFixture({
+      id: ThreadId.make("gen-nest-mac-idle"),
+      environmentId: macEnv,
+      projectId: macGeneral.id,
+      title: "Mac idle chat",
+      updatedAt: "2026-11-30T18:40:00.000Z",
+    });
+
+    const previousPrimaryEnv = vi.mocked(usePrimaryEnvironmentId).getMockImplementation();
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(serverEnv);
+    stack.defer(() => {
+      if (previousPrimaryEnv) {
+        vi.mocked(usePrimaryEnvironmentId).mockImplementation(previousPrimaryEnv);
+      } else {
+        vi.mocked(usePrimaryEnvironmentId).mockRestore();
+      }
+    });
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([serverEnv, macEnv]);
+    stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: serverEnv, label: "uit-gwserver" },
+      { environmentId: macEnv, label: "uit-gwmbp" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useEnvironmentMachines).mockReturnValue(
+      new Map([
+        [serverEnv, "server" as const],
+        [macEnv, "laptop" as const],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([serverGeneral, macGeneral]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      serverWorking,
+      serverFailed,
+      serverIdle,
+      macAttention,
+      macIdle,
+    ]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-72 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    const generalToggle = screen.container.querySelector<HTMLButtonElement>(
+      '[data-testid="sidebar-project-folder"] > button[data-sidebar-row]',
+    )!;
+    const hostHeaders = [
+      ...screen.container.querySelectorAll<HTMLElement>(
+        '[data-testid="sidebar-general-host-header"]',
+      ),
+    ];
+    expect(hostHeaders).toHaveLength(2);
+    const serverHostLi = hostHeaders[0]!;
+    const macHostLi = hostHeaders[1]!;
+    const serverToggle = serverHostLi.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    const macToggle = macHostLi.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(serverToggle).not.toBeNull();
+    expect(macToggle).not.toBeNull();
+    expect(serverToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(serverToggle.getAttribute("data-sidebar-parent")).toBe(
+      generalToggle.getAttribute("data-sidebar-row"),
+    );
+
+    // Host header nests under General; host threads nest one level deeper (depth 2) under their host header.
+    const serverThreadKey = scopedThreadKey(scopeThreadRef(serverEnv, serverWorking.id));
+    const serverThreadRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${serverThreadKey}"]`,
+    )!;
+    expect(serverThreadRow.getAttribute("data-nesting-depth")).toBe("2");
+    expect(serverThreadRow.getAttribute("data-sidebar-parent")).toBe(
+      serverToggle.getAttribute("data-sidebar-row"),
+    );
+    expect(serverToggle.getBoundingClientRect().left).toBeGreaterThan(
+      generalToggle.getBoundingClientRect().left + 16,
+    );
+    expect(serverThreadRow.getBoundingClientRect().left).toBeGreaterThan(
+      serverToggle.getBoundingClientRect().left + 8,
+    );
+
+    // Collapse uit-gwserver host: hides its threads, persists per-host, keeps + and Online, shows worst-status (failed) + count (3).
+    await userEvent.click(serverToggle);
+    expect(serverToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(useUiStateStore.getState().projectExpandedById[`general-host:${serverEnv}`]).toBe(false);
+    await expect
+      .element(screen.getByText(serverWorking.title, { exact: true }))
+      .not.toBeInTheDocument();
+    await expect.element(screen.getByText(macAttention.title, { exact: true })).toBeVisible();
+    expect(serverHostLi.textContent).toContain("Online");
+    await expect
+      .element(screen.getByRole("button", { name: "New chat on uit-gwserver" }))
+      .toBeEnabled();
+    expect(serverHostLi.querySelector('[data-host-status-dot="failed"]')).not.toBeNull();
+    expect(
+      serverHostLi.querySelector('[data-testid="sidebar-general-host-count"]')?.textContent,
+    ).toBe("3");
+
+    // Collapse uit-gwmbp host: shows worst-status attention dot + count (2).
+    await userEvent.click(macToggle);
+    expect(macToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(useUiStateStore.getState().projectExpandedById[`general-host:${macEnv}`]).toBe(false);
+    await expect
+      .element(screen.getByText(macAttention.title, { exact: true }))
+      .not.toBeInTheDocument();
+    expect(macHostLi.querySelector('[data-host-status-dot="attention"]')).not.toBeNull();
+    expect(macHostLi.querySelector('[data-testid="sidebar-general-host-count"]')?.textContent).toBe(
+      "2",
+    );
+
+    // Re-expand uit-gwserver: restores its threads and clears collapsed count/dot.
+    await userEvent.click(serverToggle);
+    expect(serverToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(useUiStateStore.getState().projectExpandedById[`general-host:${serverEnv}`]).toBe(true);
+    await expect.element(screen.getByText(serverWorking.title, { exact: true })).toBeVisible();
+    expect(serverHostLi.querySelector('[data-testid="sidebar-general-host-count"]')).toBeNull();
+
+    // Collapsing the General folder shows worst-status attention dot on the folder header.
+    await userEvent.click(generalToggle);
+    expect(generalToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(generalToggle.textContent).toContain(", needs you");
+  });
+});

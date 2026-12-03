@@ -1,14 +1,22 @@
-import { PlusIcon } from "lucide-react";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentId } from "@t3tools/contracts";
+import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import { msg, useGT, useMessages } from "gt-react";
 import { memo } from "react";
 
 import { cn } from "~/lib/utils";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
+import { useUiStateStore } from "../../uiStateStore";
+import { resolveSidebarFolderDot, resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { type GeneralHostSection } from "./generalFolder.logic";
+import {
+  SIDEBAR_FOLDER_DOT_CLASS_NAME,
+  SIDEBAR_FOLDER_DOT_LABEL,
+} from "./SidebarProjectFolderHeader";
 import { compactSidebarTimeLabel } from "./SidebarThreadRow";
 
 export {
@@ -20,14 +28,42 @@ export {
   resolveGeneralPinTargetMembers,
 } from "./generalFolder.logic";
 
+export function generalHostExpansionKey(environmentId: EnvironmentId): string {
+  return `general-host:${environmentId}`;
+}
+
+export function sidebarGeneralHostRowId(projectKey: string, environmentId: EnvironmentId): string {
+  return `general-host:${projectKey}:${environmentId}`;
+}
+
 export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(props: {
+  rowId: string;
+  parentRowId: string;
   host: GeneralHostSection;
+  collapsed: boolean;
+  onToggle: () => void;
   onNewThread: (project: SidebarProjectGroupMember) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
   const nowMinute = useNowMinute();
-  const { host } = props;
+  const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
+  const { host, collapsed } = props;
+
+  const dot =
+    host.hiddenThreads.length > 0
+      ? resolveSidebarFolderDot(
+          host.hiddenThreads.map((thread) => ({
+            ...thread,
+            lastVisitedAt: resolveThreadLastVisitedAt(
+              thread.lastVisitedAt,
+              localLastVisitedAtById[
+                scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))
+              ],
+            ),
+          })),
+        )
+      : null;
 
   const offlineStatusLabel = (() => {
     if (host.online) return null;
@@ -51,32 +87,64 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
       data-offline={host.online ? undefined : "true"}
       className="ms-5.5 list-none border-s border-sidebar-border ps-1 pt-1 first:pt-0"
     >
-      <div className="flex h-7 items-center gap-1.5 px-2 text-xs">
-        <EnvironmentMachineIcon
-          kind={host.machineKind}
-          aria-hidden
-          className="size-3.5 shrink-0 text-sidebar-muted-foreground"
-        />
-        <span
-          className={cn(
-            "shrink-0 font-semibold",
-            host.online ? "text-sidebar-foreground" : "text-sidebar-muted-foreground",
-          )}
+      <div className="flex h-7 items-center gap-1 text-xs">
+        <button
+          type="button"
+          data-sidebar-row={props.rowId}
+          data-sidebar-parent={props.parentRowId}
+          aria-expanded={!collapsed}
+          onClick={props.onToggle}
+          className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
-          {host.label}
-        </span>
-        {host.online ? (
-          <span className="inline-flex min-w-0 flex-1 items-center gap-1 truncate text-2xs font-normal text-sidebar-muted-foreground">
-            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />
-            {gt("Online")}
+          <ChevronDownIcon
+            aria-hidden
+            className={cn(
+              "size-3 shrink-0 text-sidebar-muted-foreground transition-transform",
+              collapsed && "-rotate-90",
+            )}
+          />
+          <EnvironmentMachineIcon
+            kind={host.machineKind}
+            aria-hidden
+            className="size-3.5 shrink-0 text-sidebar-muted-foreground"
+          />
+          <span
+            className={cn(
+              "shrink-0 font-semibold",
+              host.online ? "text-sidebar-foreground" : "text-sidebar-muted-foreground",
+            )}
+          >
+            {host.label}
           </span>
-        ) : (
-          <span className="min-w-0 flex-1 truncate text-2xs font-normal text-warning-foreground">
-            {offlineStatusLabel}
-          </span>
-        )}
+          {host.online ? (
+            <span className="inline-flex min-w-0 flex-1 items-center gap-1 truncate text-2xs font-normal text-sidebar-muted-foreground">
+              <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />
+              {gt("Online")}
+            </span>
+          ) : (
+            <span className="min-w-0 flex-1 truncate text-2xs font-normal text-warning-foreground">
+              {offlineStatusLabel}
+            </span>
+          )}
+          {dot ? (
+            <span
+              data-host-status-dot={dot}
+              className={cn("size-1.5 shrink-0 rounded-full", SIDEBAR_FOLDER_DOT_CLASS_NAME[dot])}
+            >
+              <span className="sr-only">{m(SIDEBAR_FOLDER_DOT_LABEL[dot])}</span>
+            </span>
+          ) : null}
+          {collapsed && host.allThreads.length > 0 ? (
+            <span
+              data-testid="sidebar-general-host-count"
+              className="shrink-0 text-xs tabular-nums text-sidebar-muted-foreground"
+            >
+              {host.allThreads.length}
+            </span>
+          ) : null}
+        </button>
         {host.project.archivedAt == null ? (
-          <span className="ms-auto shrink-0">
+          <span className="shrink-0 pe-2">
             <SharedTooltipTrigger
               render={
                 <Button

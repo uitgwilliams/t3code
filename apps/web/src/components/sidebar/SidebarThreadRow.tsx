@@ -2636,6 +2636,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {...(fileDropHandlers ?? {})}
         className={cn(
           "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(9)]",
+          inFolder && "ms-5.5 border-s border-sidebar-border ps-1",
           metaLine !== null && multiline && "[contain-intrinsic-size:auto_--spacing(13.5)]",
           sortable?.isDragging && "relative z-20",
         )}
@@ -2658,10 +2659,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               className={cn(
                 rowSurfaceClassName,
                 multiline
-                  ? "flex flex-col justify-center px-2.5 py-1.5"
-                  : cn("flex h-9 items-center px-2.5", isOrdinaryFolderRow ? "gap-1.5" : "gap-2.5"),
-                // Lines titles up with the folder name, past its chevron.
-                inFolder && !props.leadRelated && "ps-9",
+                  ? cn("flex flex-col justify-center py-1.5", inFolder ? "px-2" : "px-2.5")
+                  : cn(
+                      "flex h-9 items-center",
+                      inFolder ? "px-2" : "px-2.5",
+                      isOrdinaryFolderRow ? "gap-1.5" : "gap-2.5",
+                    ),
                 isDimmedRow && "opacity-55 hover:opacity-100 focus-visible:opacity-100",
               )}
               onClick={handleClick}

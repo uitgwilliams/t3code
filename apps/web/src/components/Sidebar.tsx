@@ -305,11 +305,13 @@ import {
 } from "./sidebar/SidebarThreadRow";
 import {
   consolidateGeneralFolderGroups,
+  generalHostExpansionKey,
   generalHostShowAllKey,
   isGeneralFolderGroup,
   planGeneralHostSections,
   resolveGeneralPinTargetMembers,
   SidebarGeneralHostHeader,
+  sidebarGeneralHostRowId,
 } from "./sidebar/SidebarGeneralHostHeader";
 import {
   draftTerminalLabel,
@@ -592,6 +594,7 @@ function useSidebarThreads(input: {
           .map((group) => group.projectKey) ?? [],
     ),
   );
+  const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
   const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
   const [showAllFolderKeys, setShowAllFolderKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [showAllGeneralHostKeys, setShowAllGeneralHostKeys] = useState<ReadonlySet<string>>(
@@ -689,14 +692,46 @@ function useSidebarThreads(input: {
         routeRowThreadKey,
       });
       if (generalHosts !== null) {
+        const resolvedGeneralHosts = generalHosts.map((host) => {
+          const hostCollapsed =
+            !collapsed &&
+            (projectExpandedById[generalHostExpansionKey(host.environmentId)] ?? true) === false;
+          if (!hostCollapsed) {
+            return { ...host, collapsed: false };
+          }
+          const visibleThreads = host.allThreads.filter(
+            (thread) =>
+              scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) ===
+              routeRowThreadKey,
+          );
+          const hiddenThreads = host.allThreads.filter(
+            (thread) =>
+              scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) !==
+              routeRowThreadKey,
+          );
+          return {
+            ...host,
+            collapsed: true,
+            threads: visibleThreads,
+            hiddenThreads,
+            canShowLess: false,
+          };
+        });
+        const folderHiddenThreads = collapsed
+          ? topLevel.filter(
+              (thread) =>
+                scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) !==
+                routeRowThreadKey,
+            )
+          : resolvedGeneralHosts.flatMap((host) => host.hiddenThreads);
         return {
           group,
           collapsed,
           allThreads: topLevel,
-          threads: generalHosts.flatMap((host) => host.threads),
-          hiddenThreads: generalHosts.flatMap((host) => host.hiddenThreads),
+          threads: resolvedGeneralHosts.flatMap((host) => host.threads),
+          hiddenThreads: folderHiddenThreads,
           canShowLess: false,
-          generalHosts,
+          generalHosts: resolvedGeneralHosts,
         };
       }
       const tail = topLevel.slice(previewCount);
@@ -718,7 +753,6 @@ function useSidebarThreads(input: {
     projectFolders?.flatMap((folder) =>
       isGeneralFolderGroup(folder.group) === general ? folder.threads : [],
     ) ?? [];
-  const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
   const leadDisplay = new Map(
     [...leadGroups.byLead].map(([key, group]) => {
       const expanded = projectExpandedById[`lead:${key}`] ?? false;
@@ -811,6 +845,10 @@ function useSidebarThreads(input: {
         if (!next.delete(key)) next.add(key);
         return next;
       }),
+    toggleGeneralHost: (environmentId: EnvironmentId) => {
+      const key = generalHostExpansionKey(environmentId);
+      setProjectExpanded(key, (projectExpandedById[key] ?? true) === false);
+    },
     toggleGeneralHostShowAll: (hostKey: string) =>
       setShowAllGeneralHostKeys((current) => {
         const next = new Set(current);
@@ -1784,6 +1822,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     toggleLeadSubagents,
     toggleLeadProjectThreads,
     toggleLeadShowAll,
+    toggleGeneralHost,
     toggleGeneralHostShowAll,
     snoozeNow,
     searchableThreads,
@@ -4443,10 +4482,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             }
                           } else {
                             for (const host of folder.generalHosts) {
+                              const hostRowId = sidebarGeneralHostRowId(
+                                folder.group.projectKey,
+                                host.environmentId,
+                              );
                               items.push(
                                 <SidebarGeneralHostHeader
                                   key={`general-host:${folder.group.projectKey}:${host.environmentId}`}
+                                  rowId={hostRowId}
+                                  parentRowId={folderRow}
                                   host={host}
+                                  collapsed={host.collapsed}
+                                  onToggle={() => toggleGeneralHost(host.environmentId)}
                                   onNewThread={startThreadInHostProject}
                                 />,
                               );
@@ -4461,17 +4508,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   renderThreadRow(
                                     thread,
                                     section,
-                                    folderRow,
+                                    hostRowId,
                                     undefined,
                                     undefined,
                                     undefined,
                                     false,
-                                    { kind: "project_thread", depth: 1 },
+                                    { kind: "project_thread", depth: 2 },
                                     !host.online,
                                   ),
                                 );
                               }
-                              const showHostMore = host.hiddenThreads.length > 0;
+                              const showHostMore = !host.collapsed && host.hiddenThreads.length > 0;
                               if (showHostMore || host.canShowLess) {
                                 const hostKey = generalHostShowAllKey(
                                   folder.group.projectKey,
@@ -4482,27 +4529,29 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     key={`general-host-more:${hostKey}`}
                                     className="ms-5.5 list-none border-s border-sidebar-border ps-1"
                                   >
-                                    <button
-                                      type="button"
-                                      data-sidebar-row={`${folderRow}:${host.environmentId}:more`}
-                                      data-sidebar-parent={folderRow}
-                                      onClick={() => toggleGeneralHostShowAll(hostKey)}
-                                      className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                                    >
-                                      <ChevronDownIcon
-                                        aria-hidden
-                                        className={cn(
-                                          "size-3.5 shrink-0",
-                                          !showHostMore && "rotate-180",
-                                        )}
-                                      />
-                                      {showHostMore
-                                        ? gt(
-                                            "{count, plural, one {Show {count} more} other {Show {count} more}}",
-                                            { count: host.hiddenThreads.length },
-                                          )
-                                        : gt("Show less")}
-                                    </button>
+                                    <div className="ms-2.5 border-s border-sidebar-border ps-1">
+                                      <button
+                                        type="button"
+                                        data-sidebar-row={`${folderRow}:${host.environmentId}:more`}
+                                        data-sidebar-parent={hostRowId}
+                                        onClick={() => toggleGeneralHostShowAll(hostKey)}
+                                        className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                                      >
+                                        <ChevronDownIcon
+                                          aria-hidden
+                                          className={cn(
+                                            "size-3.5 shrink-0",
+                                            !showHostMore && "rotate-180",
+                                          )}
+                                        />
+                                        {showHostMore
+                                          ? gt(
+                                              "{count, plural, one {Show {count} more} other {Show {count} more}}",
+                                              { count: host.hiddenThreads.length },
+                                            )
+                                          : gt("Show less")}
+                                      </button>
+                                    </div>
                                   </li>,
                                 );
                               }
@@ -4524,7 +4573,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           items.push(
                             <li
                               key={`project-folder-more:${folder.group.projectKey}`}
-                              className="list-none"
+                              className="ms-5.5 list-none border-s border-sidebar-border ps-1"
                             >
                               <button
                                 type="button"
