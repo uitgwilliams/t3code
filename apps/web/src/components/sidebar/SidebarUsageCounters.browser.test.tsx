@@ -2,8 +2,11 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../../test/render";
+import { useNowMinute } from "../../hooks/useNowMinute";
 import { formatDateTimeTimestamp } from "../../timestampFormat";
 import { SidebarUsageCounters } from "./SidebarUsageCounters";
+
+vi.mock("../../hooks/useNowMinute", { spy: true });
 
 const { resetsAt } = vi.hoisted(() => ({ resetsAt: "2026-12-03T19:00:00Z" }));
 
@@ -56,6 +59,12 @@ vi.mock("../../state/presentation", async (importOriginal) => {
 });
 
 it("shows reset details, toggles auto-order, and preserves manual drag order", async () => {
+  vi.mocked(useNowMinute).mockReturnValue("2026-12-03T18:00");
+  using _clock = {
+    [Symbol.dispose]() {
+      vi.mocked(useNowMinute).mockRestore();
+    },
+  };
   const key = "t3code:sidebar-usage:v1";
   const initial = localStorage.getItem(key);
   using _storage = {
