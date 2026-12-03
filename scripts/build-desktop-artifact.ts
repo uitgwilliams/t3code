@@ -43,6 +43,10 @@ import {
 import { loadRepoEnv } from "./lib/public-config.ts";
 import { selectDesktopRuntimeExternalDependencies } from "./lib/desktop-external-packages.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
+import {
+  loadStageLockfilePlan,
+  verifyStagedNodeModulesAgainstLockfile,
+} from "./lib/stage-lockfile.ts";
 import { resolveTaggedSourceVersion } from "./lib/tagged-source-version.ts";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
@@ -3180,10 +3184,24 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
   yield* fs.makeDirectory(path.join(serverStageDir, "apps/server"), { recursive: true });
   yield* fs.copy(input.serverDistDir, path.join(serverStageDir, "apps/server/dist"));
 
-  const sidecarDependencies = {
-    ...input.runtimeExternalDependencies,
-    ...resolveFffNativeDependencies("win", input.arch, input.fffNodeVersion),
-  };
+  const fffNativeDependencies = resolveFffNativeDependencies(
+    "win",
+    input.arch,
+    input.fffNodeVersion,
+  );
+  const lockfilePlan = yield* loadStageLockfilePlan({
+    repoRoot: input.repoRoot,
+    sources: [
+      {
+        importer: "apps/server",
+        dependencyNames: Object.keys(input.runtimeExternalDependencies),
+      },
+    ],
+    extraDirectDependencies: Object.keys(fffNativeDependencies),
+    workspaceOverrides: input.overrides,
+    optionalPeerExtensions: STAGE_PACKAGE_EXTENSIONS,
+  });
+  const sidecarDependencies = lockfilePlan.directDependencies;
   const sidecarPatchedDependencies = createStagePatchedDependencies(
     input.patchedDependencies,
     sidecarDependencies,
@@ -3206,7 +3224,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
       arch: input.arch,
       allowBuilds: input.allowBuilds,
       patchedDependencies: sidecarPatchedDependencies,
-      overrides: input.overrides,
+      overrides: lockfilePlan.overrides,
     }),
     // server.asar cannot carry pnpm symlinks or junctions; install physical hoisted dependencies.
     nodeLinker: "hoisted" as const,
@@ -3229,6 +3247,10 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
     }),
     { label: "vp install --prod (server sidecar)", verbose: input.verbose },
   );
+  yield* verifyStagedNodeModulesAgainstLockfile({
+    stageDir: serverStageDir,
+    plan: lockfilePlan,
+  });
 
   yield* Effect.log("[desktop-artifact] Packing server.asar...");
   yield* fs.makeDirectory(path.dirname(input.asarPath), { recursive: true });
@@ -3964,7 +3986,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     );
   }
 
-  const stageDependencies =
+  const requestedStageDependencies =
     options.platform === "win"
       ? { ...resolvedDesktopRuntimeDependencies }
       : resolveMergedStageDependencies({
@@ -3974,6 +3996,37 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
           arch: options.arch,
           fffNodeVersion: serverPackageJson.dependencies["@ff-labs/fff-node"],
         });
+  const stageLockfileSources =
+    options.platform === "win"
+      ? [
+          {
+            importer: "apps/desktop",
+            dependencyNames: Object.keys(resolvedDesktopRuntimeDependencies),
+          },
+        ]
+      : [
+          {
+            importer: "apps/server",
+            dependencyNames: Object.keys(resolvedServerRuntimeExternalDependencies),
+          },
+          {
+            importer: "apps/desktop",
+            dependencyNames: Object.keys(resolvedDesktopRuntimeDependencies),
+          },
+        ];
+  const sourcedDependencyNames = new Set(
+    stageLockfileSources.flatMap((source) => source.dependencyNames),
+  );
+  const stageLockfilePlan = yield* loadStageLockfilePlan({
+    repoRoot,
+    sources: stageLockfileSources,
+    extraDirectDependencies: Object.keys(requestedStageDependencies).filter(
+      (name) => !sourcedDependencyNames.has(name),
+    ),
+    workspaceOverrides: resolvedOverrides,
+    optionalPeerExtensions: STAGE_PACKAGE_EXTENSIONS,
+  });
+  const stageDependencies = stageLockfilePlan.directDependencies;
   const stagePatchedDependencies = createStagePatchedDependencies(
     workspacePatchedDependencies,
     stageDependencies,
@@ -4027,7 +4080,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     arch: options.arch,
     allowBuilds: workspaceAllowBuilds,
     patchedDependencies: stagePatchedDependencies,
-    overrides: resolvedOverrides,
+    overrides: stageLockfilePlan.overrides,
   });
   const stageWorkspaceConfigString = yield* encodeStageWorkspaceConfig(stageWorkspaceConfig);
   yield* fs.writeFileString(
@@ -4048,6 +4101,10 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     }),
     { label: "vp install --prod", verbose: options.verbose },
   );
+  yield* verifyStagedNodeModulesAgainstLockfile({
+    stageDir: stageAppDir,
+    plan: stageLockfilePlan,
+  });
   yield* stageClerkPasskeyNativeBinaries(stageAppDir, options.platform, options.arch);
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
 
