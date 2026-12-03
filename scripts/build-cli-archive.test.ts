@@ -18,10 +18,10 @@ import {
   signMacArchiveContents,
   stageRuntimeExternals,
 } from "./build-cli-archive.ts";
-import { resolveFffNativeDependencies } from "./build-desktop-artifact.ts";
+import { resolveFffNativeDependencies, STAGE_INSTALL_ARGS } from "./build-desktop-artifact.ts";
 import { selectCliRuntimeExternalDependencies } from "./lib/cli-external-packages.ts";
 import { selectDesktopRuntimeExternalDependencies } from "./lib/desktop-external-packages.ts";
-import { loadStageLockfilePlan } from "./lib/stage-lockfile.ts";
+import { loadStageLockfilePlan, readPnpmLockfile } from "./lib/stage-lockfile.ts";
 
 const signedEnv = {
   T3CODE_CLI_MAC_SIGN_IDENTITY: "Developer ID Application: Test (TEAM)",
@@ -269,6 +269,9 @@ snapshots: {}
 ---
 lockfileVersion: '9.0'
 
+patchedDependencies:
+  node-pty@1.2.0-beta.15: abc123
+
 importers:
   apps/server:
     dependencies:
@@ -288,12 +291,20 @@ importers:
 packages:
   '@ff-labs/fff-bin-linux-x64-gnu@0.11.0':
     resolution: {integrity: sha512-fffgnu}
+    os: [linux]
+    cpu: [x64]
+    libc: [glibc]
   '@ff-labs/fff-bin-linux-x64-musl@0.11.0':
     resolution: {integrity: sha512-fffmusl}
+    os: [linux]
+    cpu: [x64]
+    libc: [musl]
   '@ff-labs/fff-node@0.11.0':
     resolution: {integrity: sha512-fffnode}
   '@koromix/koffi-linux-x64@3.3.6':
     resolution: {integrity: sha512-koffilinux}
+    os: [linux]
+    cpu: [x64]
   koffi@3.3.6:
     resolution: {integrity: sha512-koffi336}
   node-addon-api@7.1.1:
@@ -306,13 +317,16 @@ packages:
     resolution: {integrity: sha512-zod467}
 
 snapshots:
-  '@ff-labs/fff-bin-linux-x64-gnu@0.11.0': {}
-  '@ff-labs/fff-bin-linux-x64-musl@0.11.0': {}
+  '@ff-labs/fff-bin-linux-x64-gnu@0.11.0':
+    optional: true
+  '@ff-labs/fff-bin-linux-x64-musl@0.11.0':
+    optional: true
   '@ff-labs/fff-node@0.11.0':
     optionalDependencies:
       '@ff-labs/fff-bin-linux-x64-gnu': 0.11.0
       '@ff-labs/fff-bin-linux-x64-musl': 0.11.0
-  '@koromix/koffi-linux-x64@3.3.6': {}
+  '@koromix/koffi-linux-x64@3.3.6':
+    optional: true
   koffi@3.3.6:
     optionalDependencies:
       '@koromix/koffi-linux-x64': 3.3.6
@@ -327,6 +341,9 @@ snapshots:
 `;
 
 const makeStagedLockfileYaml = (koffiVersion: string) => `lockfileVersion: '9.0'
+
+patchedDependencies:
+  node-pty@1.2.0-beta.15: abc123
 
 importers:
   .:
@@ -425,14 +442,18 @@ const makeInstallFixture = Effect.fn("test.makeInstallFixture")(function* () {
 });
 
 const makeInstallSpawner = <E>(
-  onInstall: (cwd: string) => Effect.Effect<void, E, FileSystem.FileSystem | Path.Path>,
+  onInstall: (
+    cwd: string,
+    args: ReadonlyArray<string>,
+  ) => Effect.Effect<void, E, FileSystem.FileSystem | Path.Path>,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     return ChildProcessSpawner.make((command) => {
       const cwd = ChildProcess.isStandardCommand(command) ? (command.options.cwd ?? "") : "";
-      return onInstall(cwd).pipe(
+      const args = ChildProcess.isStandardCommand(command) ? command.args.map(String) : [];
+      return onInstall(cwd, args).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, path),
         Effect.orDie,
@@ -457,7 +478,7 @@ const makeInstallSpawner = <E>(
 
 it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
   it.effect(
-    "pins direct and transitive runtime deps from pnpm-lock.yaml while preserving stage settings and cleanup",
+    "writes a pruned pnpm-lock.yaml and runs --frozen-lockfile while preserving stage settings and cleanup",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -466,15 +487,21 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
 
         let capturedPackageJson: Record<string, unknown> | undefined;
         let capturedWorkspaceYaml: Record<string, unknown> | undefined;
+        let capturedInstallArgs: ReadonlyArray<string> = [];
+        let capturedPrunedLockfile: Effect.Success<ReturnType<typeof readPnpmLockfile>> | undefined;
 
-        const spawner = yield* makeInstallSpawner((cwd) =>
+        const spawner = yield* makeInstallSpawner((cwd, args) =>
           Effect.gen(function* () {
+            capturedInstallArgs = args;
             capturedPackageJson = yield* decodeJsonUnknown(
               yield* fs.readFileString(path.join(cwd, "package.json")),
             );
             capturedWorkspaceYaml = yield* decodeYamlUnknown(
               yield* fs.readFileString(path.join(cwd, "pnpm-workspace.yaml")),
             );
+            capturedPrunedLockfile = yield* readPnpmLockfile(path.join(cwd, "pnpm-lock.yaml"), [
+              ".",
+            ]);
 
             const nodeModules = path.join(cwd, "node_modules");
             yield* writePackageManifest(nodeModules, "@ff-labs/fff-node", "0.11.0");
@@ -500,10 +527,6 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
             yield* fs.makeDirectory(path.join(nodePtyDir, "node_modules/.bin"), {
               recursive: true,
             });
-            yield* fs.writeFileString(
-              path.join(cwd, "pnpm-lock.yaml"),
-              makeStagedLockfileYaml("3.3.6"),
-            );
           }),
         );
 
@@ -516,6 +539,8 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
           serverDependencies: syntheticServerDependencies,
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
+        assert.deepStrictEqual(capturedInstallArgs, [...STAGE_INSTALL_ARGS]);
+        assert.isTrue(capturedInstallArgs.includes("--frozen-lockfile"));
         assert.deepStrictEqual(capturedPackageJson?.dependencies, {
           "@ff-labs/fff-node": "0.11.0",
           "@ff-labs/fff-bin-linux-x64-gnu": "0.11.0",
@@ -525,6 +550,7 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
           zod: "4.6.7",
         });
         assert.equal(capturedWorkspaceYaml?.nodeLinker, "hoisted");
+        assert.isUndefined(capturedWorkspaceYaml?.packageExtensions);
         assert.deepStrictEqual(capturedWorkspaceYaml?.supportedArchitectures, {
           os: ["linux"],
           cpu: ["x64"],
@@ -538,13 +564,29 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
           "node-pty@1.2.0-beta.15": "patches/node-pty@1.2.0-beta.15.patch",
         });
         assert.deepStrictEqual(capturedWorkspaceYaml?.overrides, {
+          koffi: "^3.0.0",
           "dbus-next>usocket": "-",
-          "@ff-labs/fff-node@0.11.0>@ff-labs/fff-bin-linux-x64-gnu": "0.11.0",
-          "@ff-labs/fff-node@0.11.0>@ff-labs/fff-bin-linux-x64-musl": "0.11.0",
-          "koffi@3.3.6>@koromix/koffi-linux-x64": "3.3.6",
-          "node-pty@1.2.0-beta.15>node-addon-api": "7.1.1",
-          "transcribe-cpp@0.4.1>koffi": "3.3.6",
         });
+
+        const prunedLock = capturedPrunedLockfile?.lockfile;
+        assert.isDefined(prunedLock);
+        assert.isDefined(capturedPrunedLockfile?.leadingDocument);
+        assert.deepStrictEqual(prunedLock?.patchedDependencies, {
+          "node-pty@1.2.0-beta.15": "abc123",
+        });
+        assert.equal(
+          prunedLock?.importers?.["."]?.dependencies?.["node-pty"]?.version,
+          "1.2.0-beta.15(patch_hash=abc123)",
+        );
+        assert.equal(prunedLock?.snapshots?.["transcribe-cpp@0.4.1"]?.dependencies?.koffi, "3.3.6");
+        // Promoted direct fff binaries must not stay optional in the pruned lockfile.
+        assert.isUndefined(
+          prunedLock?.snapshots?.["@ff-labs/fff-bin-linux-x64-musl@0.11.0"]?.optional,
+        );
+        // Platform metadata on packages must be preserved for pnpm's platform filtering.
+        assert.deepStrictEqual(prunedLock?.packages?.["@koromix/koffi-linux-x64@3.3.6"]?.os, [
+          "linux",
+        ]);
 
         assert.isFalse(yield* fs.exists(path.join(stageDir, "package.json")));
         assert.isFalse(yield* fs.exists(path.join(stageDir, "pnpm-workspace.yaml")));
@@ -604,10 +646,15 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("resolves the repo pnpm-lock.yaml for both CLI and merged desktop stages", () =>
+  it.effect("builds valid pruned lockfiles from the repo pnpm-lock.yaml for CLI and desktop", () =>
     Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const repoRoot = yield* path.fromFileUrl(new URL("..", import.meta.url));
+      const workspace = yield* decodeYamlUnknown(
+        yield* fs.readFileString(path.join(repoRoot, "pnpm-workspace.yaml")),
+      );
+      const workspacePatchedDependencies = workspace.patchedDependencies as Record<string, string>;
       const serverExternals = Object.keys(
         selectCliRuntimeExternalDependencies(serverPackageJson.dependencies),
       );
@@ -626,13 +673,20 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
         repoRoot,
         sources: [{ importer: "apps/server", dependencyNames: serverExternals }],
         extraDirectDependencies: fffLinux,
+        workspacePatchedDependencies,
       });
 
       const lockedKoffi = [...(cliPlan.versionsByPackage.get("koffi") ?? [])];
       assert.equal(lockedKoffi.length, 1);
       const transcribeVersion = cliPlan.directDependencies["transcribe-cpp"];
       assert.isDefined(transcribeVersion);
-      assert.equal(cliPlan.overrides[`transcribe-cpp@${transcribeVersion}>koffi`], lockedKoffi[0]);
+      assert.equal(
+        cliPlan.requiredEdgesByParentKey.get(`transcribe-cpp@${transcribeVersion}`)?.get("koffi")
+          ?.version,
+        lockedKoffi[0],
+      );
+      assert.isDefined(cliPlan.expectedPatchHashes.get("node-pty@1.2.0-beta.15"));
+      assert.isTrue(cliPlan.lockfileYaml.includes("koffi: 3.3.6"));
       for (const [name, spec] of Object.entries(cliPlan.directDependencies)) {
         assert.notMatch(spec, /^[\^~]|^(catalog|workspace):/, `direct dep ${name} must be exact`);
       }
@@ -643,27 +697,29 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
           { importer: "apps/server", dependencyNames: serverExternals },
           { importer: "apps/desktop", dependencyNames: desktopExternals },
         ],
+        devSources: [{ importer: "apps/desktop", dependencyNames: ["electron"] }],
         extraDirectDependencies: fffLinux,
+        workspacePatchedDependencies,
         optionalPeerExtensions: {
           "electron-webauthn": { peerDependenciesMeta: { typescript: { optional: true } } },
           "@electron-webauthn/macos": { peerDependenciesMeta: { typescript: { optional: true } } },
         },
       });
 
-      assert.equal(
-        desktopPlan.overrides[`transcribe-cpp@${transcribeVersion}>koffi`],
-        lockedKoffi[0],
-      );
       assert.isFalse(desktopPlan.versionsByPackage.has("typescript"));
-      assert.isDefined(
-        desktopPlan.overrides[
-          `node-pty@${desktopPlan.directDependencies["node-pty"]}>node-addon-api`
-        ],
+      assert.isFalse(desktopPlan.versionsByPackage.has("electron"));
+      assert.equal(desktopPlan.devDependencies.electron, desktopPackageJson.dependencies.electron);
+      assert.equal(
+        desktopPlan.requiredEdgesByParentKey
+          .get(`node-pty@${desktopPlan.directDependencies["node-pty"]}`)
+          ?.get("node-addon-api")?.version,
+        "7.1.1",
       );
-      assert.isDefined(
-        desktopPlan.overrides[
-          `objc-js@${[...(desktopPlan.versionsByPackage.get("objc-js") ?? [])][0]}>node-addon-api`
-        ],
+      assert.equal(
+        desktopPlan.requiredEdgesByParentKey
+          .get(`objc-js@${[...(desktopPlan.versionsByPackage.get("objc-js") ?? [])][0]}`)
+          ?.get("node-addon-api")?.version,
+        "8.9.2",
       );
     }),
   );

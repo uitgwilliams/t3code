@@ -22,7 +22,6 @@ import rootPackageJson from "../package.json" with { type: "json" };
 import serverPackageJson from "../apps/server/package.json" with { type: "json" };
 
 import {
-  createStagePatchedDependencies,
   createStageWorkspaceConfig,
   resolveFffNativeDependencies,
   STAGE_INSTALL_ARGS,
@@ -183,11 +182,8 @@ export const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function
     ],
     extraDirectDependencies: Object.keys(fffNativeDependencies),
     workspaceOverrides: resolvedOverrides,
+    workspacePatchedDependencies: workspace.patchedDependencies ?? {},
   });
-  const patchedDependencies = createStagePatchedDependencies(
-    workspace.patchedDependencies ?? {},
-    lockfilePlan.directDependencies,
-  );
 
   yield* fs.writeFileString(
     path.join(input.stageDir, "package.json"),
@@ -206,13 +202,14 @@ export const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function
         platform: input.platform,
         arch: input.arch,
         ...(workspace.allowBuilds ? { allowBuilds: workspace.allowBuilds } : {}),
-        patchedDependencies,
-        overrides: lockfilePlan.overrides,
+        patchedDependencies: lockfilePlan.stagePatchedDependencies,
+        overrides: lockfilePlan.stageOverrides,
       }),
       nodeLinker: "hoisted",
     }),
   );
-  if (Object.keys(patchedDependencies).length > 0) {
+  yield* fs.writeFileString(path.join(input.stageDir, "pnpm-lock.yaml"), lockfilePlan.lockfileYaml);
+  if (Object.keys(lockfilePlan.stagePatchedDependencies).length > 0) {
     yield* fs.copy(path.join(input.repoRoot, "patches"), path.join(input.stageDir, "patches"));
   }
 
@@ -224,7 +221,7 @@ export const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function
       stdout: "inherit",
       stderr: "inherit",
     }),
-    "vp install --prod (cli archive runtime externals)",
+    "vp install --prod --frozen-lockfile (cli archive runtime externals)",
   );
   yield* verifyStagedNodeModulesAgainstLockfile({
     stageDir: input.stageDir,
