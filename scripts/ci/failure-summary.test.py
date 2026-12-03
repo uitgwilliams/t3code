@@ -1638,6 +1638,338 @@ class FailureSummaryTests(unittest.TestCase):
             self.assertIn("failure-summary:", proc.stderr)
             self.assertNotIn("Exception ignored", proc.stderr)
 
+    def test_sibling_and_same_describe_after_all_errors_not_hidden_by_failure_counts(self) -> None:
+        workspace = Path("/work/t3code")
+
+        with self.subTest("two_failures_in_one_describe_and_sibling_after_all"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "numTotalTestSuites": 3,
+                "numPassedTestSuites": 0,
+                "numFailedTestSuites": 3,  # file + alpha + beta
+                "numFailedTests": 2,
+                "numPassedTests": 1,
+                "success": False,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/hooks-sibling.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["alpha"],
+                                "title": "first fails",
+                                "fullName": "alpha first fails",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: first"],
+                            },
+                            {
+                                "ancestorTitles": ["alpha"],
+                                "title": "second fails",
+                                "fullName": "alpha second fails",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: second"],
+                            },
+                            {
+                                "ancestorTitles": ["beta"],
+                                "title": "passes",
+                                "fullName": "beta passes",
+                                "status": "passed",
+                                "failureMessages": [],
+                            },
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  unit  src/hooks-sibling.test.ts > alpha > first fails",
+                        " FAIL  unit  src/hooks-sibling.test.ts > alpha > second fails",
+                        " FAIL  unit  src/hooks-sibling.test.ts > beta",
+                        "Error: sibling afterAll teardown failed",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            parsed = summary.parse_vitest_json(reports / "vitest-web-unit.json", workspace)
+            assert parsed is not None
+            self.assertFalse(parsed["is_complete"])
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **2** test(s) across **1** file(s) (1 passed).", md)
+            self.assertIn(
+                "- `apps/web/src/hooks-sibling.test.ts` — alpha first fails (`AssertionError: first`)",
+                md,
+            )
+            self.assertIn(
+                "- `apps/web/src/hooks-sibling.test.ts` — alpha second fails (`AssertionError: second`)",
+                md,
+            )
+            self.assertIn(
+                "- `apps/web/src/hooks-sibling.test.ts` — beta (suite/hook error)",
+                md,
+            )
+            self.assertNotIn("```text", md)
+
+        with (
+            self.subTest("two_failures_in_one_describe_and_assertionless_sibling_after_all"),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            reports = Path(tmp)
+            report = {
+                "numTotalTestSuites": 3,
+                "numPassedTestSuites": 0,
+                "numFailedTestSuites": 3,  # file + alpha + assertionless beta
+                "numFailedTests": 2,
+                "numPassedTests": 0,
+                "success": False,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/hooks-empty-sibling.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["alpha"],
+                                "title": "first fails",
+                                "fullName": "alpha first fails",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: first"],
+                            },
+                            {
+                                "ancestorTitles": ["alpha"],
+                                "title": "second fails",
+                                "fullName": "alpha second fails",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: second"],
+                            },
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  unit  src/hooks-empty-sibling.test.ts > alpha > first fails",
+                        " FAIL  unit  src/hooks-empty-sibling.test.ts > alpha > second fails",
+                        " FAIL  unit  src/hooks-empty-sibling.test.ts > beta",
+                        "Error: empty sibling afterAll teardown failed",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **2** test(s) across **1** file(s) (0 passed).", md)
+            self.assertIn(
+                "- `apps/web/src/hooks-empty-sibling.test.ts` — beta (suite/hook error)",
+                md,
+            )
+
+        with self.subTest("same_describe_has_failed_test_and_after_all_error"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "numTotalTestSuites": 2,
+                "numPassedTestSuites": 0,
+                "numFailedTestSuites": 2,  # file + alpha
+                "numFailedTests": 1,
+                "numPassedTests": 0,
+                "success": False,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/hooks-same.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["alpha"],
+                                "title": "first fails",
+                                "fullName": "alpha first fails",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: first"],
+                            },
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  unit  src/hooks-same.test.ts > alpha > first fails",
+                        " FAIL  unit  src/hooks-same.test.ts > alpha",
+                        "Error: same describe afterAll teardown failed",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **1** test(s) across **1** file(s) (0 passed).", md)
+            self.assertIn(
+                "- `apps/web/src/hooks-same.test.ts` — alpha first fails (`AssertionError: first`)",
+                md,
+            )
+            self.assertIn(
+                "- `apps/web/src/hooks-same.test.ts` — alpha (suite/hook error)",
+                md,
+            )
+
+    def test_literal_escape_title_does_not_collide_with_decoded_unicode_during_merge(self) -> None:
+        workspace = Path("/work/t3code")
+
+        with self.subTest("literal_escape_in_json_real_char_in_log"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 2,
+                "numFailedTestSuites": 2,
+                "numPassedTests": 0,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/escape.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["suite"],
+                                "title": r"handles \xe9",
+                                "fullName": r"suite handles \xe9",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: literal escape"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        r" FAIL  unit  src/escape.test.ts > suite > handles \xe9",
+                        " FAIL  unit  src/escape.test.ts > suite > handles é",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **2** test(s) across **1** file(s) (0 passed).", md)
+            bullets = [line for line in md.splitlines() if line.startswith("- `apps/web/src/escape.test.ts` — ")]
+            self.assertEqual(len(bullets), 2)
+            self.assertIn(
+                r"- `apps/web/src/escape.test.ts` — suite handles \\xe9 (`AssertionError: literal escape`)",
+                bullets,
+            )
+            self.assertIn("- `apps/web/src/escape.test.ts` — suite &gt; handles é", bullets)
+
+        with self.subTest("real_char_in_json_literal_escape_in_log"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 2,
+                "numFailedTestSuites": 2,
+                "numPassedTests": 0,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/escape.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["suite"],
+                                "title": "handles é",
+                                "fullName": "suite handles é",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: accented char"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  unit  src/escape.test.ts > suite > handles é",
+                        r" FAIL  unit  src/escape.test.ts > suite > handles \xe9",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **2** test(s) across **1** file(s) (0 passed).", md)
+            bullets = [line for line in md.splitlines() if line.startswith("- `apps/web/src/escape.test.ts` — ")]
+            self.assertEqual(len(bullets), 2)
+            self.assertIn(
+                "- `apps/web/src/escape.test.ts` — suite handles é (`AssertionError: accented char`)",
+                bullets,
+            )
+            self.assertIn(r"- `apps/web/src/escape.test.ts` — suite &gt; handles \\xe9", bullets)
+
+        with self.subTest("literal_escape_in_json_pure_ascii_log_dedupes_without_rewriting"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 2,
+                "numFailedTestSuites": 2,
+                "numPassedTests": 0,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/escape.test.ts",
+                        "status": "failed",
+                        "message": "",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["suite"],
+                                "title": r"handles \xe9",
+                                "fullName": r"suite handles \xe9",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: literal escape"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        r" FAIL  unit  src/escape.test.ts > suite > handles \xe9",
+                        " FAIL  unit  src/escape.test.ts > suite > other case",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **2** test(s) across **1** file(s) (0 passed).", md)
+            bullets = [line for line in md.splitlines() if line.startswith("- `apps/web/src/escape.test.ts` — ")]
+            self.assertEqual(len(bullets), 2)
+            self.assertIn(
+                r"- `apps/web/src/escape.test.ts` — suite handles \\xe9 (`AssertionError: literal escape`)",
+                bullets,
+            )
+            self.assertIn("- `apps/web/src/escape.test.ts` — suite &gt; other case", bullets)
+            self.assertNotIn("handles é", md)
+
 
 if __name__ == "__main__":
     unittest.main()
