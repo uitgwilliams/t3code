@@ -47,12 +47,52 @@ jobs:
     outputs:
       test_server: ${{ steps.changes.outputs.test_server }}
     steps:
+      - name: Check VM disk space
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          resolve_path() {
+            local p="$1"
+            while [[ ! -e "$p" && "$p" != "/" ]]; do p="$(dirname "$p")"; done
+            printf '%s\n' "$p"
+          }
+          ws="$(resolve_path "${GITHUB_WORKSPACE:-$PWD}")"
+          tmp_runner="$(resolve_path "${RUNNER_TEMP:-/tmp}")"
+          df -h "$ws" "$tmp_runner" /tmp
+          check_free_mib() {
+            local label="$1" path="$2" min_mib="$3"
+            local avail_kib mount avail_mib
+            read -r avail_kib mount < <(df -Pk "$path" | awk 'NR==2 {print $4, $6}')
+            avail_mib=$((avail_kib / 1024))
+            echo "${label} (${path} on ${mount}): ${avail_mib} MiB free (minimum ${min_mib} MiB)"
+            if (( avail_mib < min_mib )); then
+              msg="Insufficient disk space for ${label} (${path} on ${mount}): ${avail_mib} MiB free < ${min_mib} MiB required"
+              echo "::error::${msg}"
+              {
+                echo "### Disk space check failed"
+                echo ""
+                echo "- ${msg}"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          }
+          check_free_mib "workspace" "$ws" 4096
+          check_free_mib "runner temp" "$tmp_runner" 4096
+          check_free_mib "/tmp" "/tmp" 1024
+
       # Depth 2 brings the base commit ci-changes diffs against for pull requests.
+      # Explicit blob:limit=20m overrides sparse-checkout's implicit blob:none so `git fetch`
+      # transfers a normal packfile (with checkout's retry loop) and `git checkout` does zero
+      # promisor fetches, while still skipping the two 24 MiB iOS Vendor/*.a archives.
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         timeout-minutes: 3
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "30"
         with:
           fetch-depth: 2
+          filter: blob:limit=20m
           sparse-checkout: |
             /*
             !/.repos/
@@ -117,24 +157,24 @@ jobs:
         env:
           # Oxc raw transfer fails to allocate its buffer on the bair-h1 VM.
           KNIP_DISABLE_RAW_TRANSFER: "1"
-        run: vp run knip:check
+        run: bash scripts/ci/run-step.sh knip "Check unused code" vp run knip:check
 
       - name: Check generated GitHub GraphQL operations
         timeout-minutes: 2
-        run: vp run --filter @t3tools/source-control-github generate --check
+        run: bash scripts/ci/run-step.sh graphql-github "Check generated GitHub GraphQL operations" vp run --filter @t3tools/source-control-github generate --check
 
       - name: Check generated Expo GraphQL operations
         timeout-minutes: 2
-        run: vp run --filter t3 generate --check
+        run: bash scripts/ci/run-step.sh graphql-expo "Check generated Expo GraphQL operations" vp run --filter t3 generate --check
 
       - name: Check generated Linear GraphQL operations
         timeout-minutes: 2
-        run: vp run --filter @t3tools/issue-tracker-linear generate --check
+        run: bash scripts/ci/run-step.sh graphql-linear "Check generated Linear GraphQL operations" vp run --filter @t3tools/issue-tracker-linear generate --check
 
       - name: Check i18n catalogs
         if: steps.changes.outputs.i18n != 'false'
         timeout-minutes: 3
-        run: vp run i18n:check
+        run: bash scripts/ci/run-step.sh i18n "Check i18n catalogs" vp run i18n:check
 
       # Oxc's JS plugins reserve multi-GiB virtual arenas on the disposable VM.
       - name: Allow Oxc arena reservations
@@ -143,7 +183,7 @@ jobs:
 
       - name: Check
         timeout-minutes: 5
-        run: vp check
+        run: bash scripts/ci/run-step.sh lint "Check" vp check
 
       - name: Typecheck
         if: steps.changes.outputs.typecheck != 'false'
@@ -161,32 +201,34 @@ jobs:
               VP_REMOTE_CACHE=read-write
             fi
           fi
-          vp run -r --cache --concurrency-limit 4 typecheck
+          bash scripts/ci/run-step.sh typecheck "Typecheck" vp run -r --cache --concurrency-limit 4 typecheck
 
       # The desktop build includes the server package, which builds and bundles the web client.
       - name: Build desktop pipeline
         id: build_desktop
         if: steps.changes.outputs.build_desktop != 'false'
         timeout-minutes: 5
-        run: vp run --filter @t3tools/desktop build
+        run: bash scripts/ci/run-step.sh build-desktop "Build desktop pipeline" vp run --filter @t3tools/desktop build
 
       - name: Build server package
         if: steps.changes.outputs.build_desktop == 'false' && steps.changes.outputs.build_server != 'false'
         timeout-minutes: 5
-        run: vp run --filter t3 build
+        run: bash scripts/ci/run-step.sh build-server "Build server package" vp run --filter t3 build
 
       - name: Verify preload bundle output
         if: steps.build_desktop.outcome == 'success'
         timeout-minutes: 2
-        run: node apps/desktop/scripts/verify-preload-bundle.mjs
+        run: bash scripts/ci/run-step.sh verify-preload "Verify preload bundle output" node apps/desktop/scripts/verify-preload-bundle.mjs
 
       # Release-only otherwise; build-exe rejects imports a single-executable cannot resolve.
       - name: Build CLI single-executable
         if: steps.changes.outputs.test_server != 'false'
         timeout-minutes: 5
         run: |
-          node apps/server/scripts/cli.ts build-exe
-          apps/server/dist-exe/t3 --version
+          set -euo pipefail
+          bash scripts/ci/run-step.sh build-cli-exe "Build CLI single-executable" node apps/server/scripts/cli.ts build-exe
+          bash scripts/ci/run-step.sh verify-cli-exe "Verify CLI single-executable" apps/server/dist-exe/t3 --version
+          rm -rf apps/server/dist-exe
 
       - name: Ensure Electron launch dependencies
         id: electron_deps
@@ -207,7 +249,8 @@ jobs:
         timeout-minutes: 4
         run: |
           electron=$(node -p "require('./apps/desktop/node_modules/electron')")
-          xvfb-run -a node scripts/smoke-desktop-app.ts --executable "$electron" --app apps/desktop \
+          bash scripts/ci/run-step.sh desktop-launch "Desktop launch smoke" \
+            xvfb-run -a node scripts/smoke-desktop-app.ts --executable "$electron" --app apps/desktop \
             --artifacts-dir "$RUNNER_TEMP/desktop-launch-check"
 
       - name: Upload desktop launch check
@@ -254,12 +297,12 @@ jobs:
       - name: Boot the built web client
         if: steps.changes.outputs.test_web != 'false'
         timeout-minutes: 3
-        run: node apps/web/scripts/verify-built-boot.ts
+        run: bash scripts/ci/run-step.sh boot-web "Boot built web client" node apps/web/scripts/verify-built-boot.ts
 
       - name: Exercise release-only workflow steps
         if: steps.changes.outputs.release_smoke != 'false'
         timeout-minutes: 5
-        run: node scripts/release-smoke.ts
+        run: bash scripts/ci/run-step.sh release-smoke "Exercise release-only workflow steps" node scripts/release-smoke.ts
 
       - name: Setup Rust
         if: steps.changes.outputs.rust != 'false'
@@ -288,27 +331,36 @@ jobs:
         if: steps.changes.outputs.rust != 'false'
         timeout-minutes: 2
         run: |
+          set -euo pipefail
           for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
-            cargo fmt --manifest-path "native/$crate/Cargo.toml" -- --check
+            bash scripts/ci/run-step.sh "rust-fmt-$crate" "Check Rust formatting ($crate)" \
+              cargo fmt --manifest-path "native/$crate/Cargo.toml" -- --check
           done
 
       - name: Test Rust crates
         if: steps.changes.outputs.rust != 'false'
         timeout-minutes: 5
         run: |
+          set -euo pipefail
           for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
-            cargo test --locked --manifest-path "native/$crate/Cargo.toml"
+            bash scripts/ci/run-step.sh "rust-test-$crate" "Test Rust crate ($crate)" \
+              cargo test --locked --manifest-path "native/$crate/Cargo.toml"
           done
 
       - name: Test preview artifact validation
         if: steps.changes.outputs.test != 'false'
         timeout-minutes: 2
-        run: python3 -B .github/scripts/stage-preview-bundle.test.py
+        run: |
+          set -euo pipefail
+          bash scripts/ci/run-step.sh test-preview "Test preview artifact validation" \
+            python3 -B .github/scripts/stage-preview-bundle.test.py
+          bash scripts/ci/run-step.sh test-ci-summary "Test CI failure summary" \
+            python3 -B scripts/ci/failure-summary.test.py
 
       - name: Test release checks
         if: steps.changes.outputs.test != 'false'
         timeout-minutes: 2
-        run: node --test .github/scripts/check-nightly-release.test.cjs .github/scripts/vercel-deployment-output.test.cjs .github/scripts/mobile-preview-comment.test.cjs .github/scripts/mobile-ios-preview-record.test.cjs .github/scripts/test-delta.test.cjs .github/scripts/workflow-credentials.test.cjs
+        run: bash scripts/ci/run-step.sh test-release "Test release checks" node --test .github/scripts/check-nightly-release.test.cjs .github/scripts/vercel-deployment-output.test.cjs .github/scripts/mobile-preview-comment.test.cjs .github/scripts/mobile-ios-preview-record.test.cjs .github/scripts/test-delta.test.cjs .github/scripts/workflow-credentials.test.cjs
 
       # `changes` lists the affected packages, or nothing when all of them are.
       - name: Test
@@ -324,7 +376,8 @@ jobs:
             for package in $TEST_PACKAGES; do filters+=(--filter "$package"); done
           fi
           # The runner's trace writer can crash on surrogate pairs in test output.
-          vp run --parallel --concurrency-limit 3 "${filters[@]}" test 2>&1 | python3 -u .github/scripts/runner-safe-output.py
+          bash scripts/ci/run-step.sh --safe-output test-packages "Test" \
+            vp run --parallel --concurrency-limit 3 "${filters[@]}" test
 
       - name: Test Web
         if: steps.changes.outputs.test_web != 'false'
@@ -333,10 +386,25 @@ jobs:
         run: |
           set -euo pipefail
           # Run each suite in its own process to release the module graph between shards.
-          output="$GITHUB_WORKSPACE/.github/scripts/runner-safe-output.py"
-          vp test run --passWithNoTests --project unit 2>&1 | python3 -u "$output"
-          vp test run --passWithNoTests --project browser --maxWorkers 2 --shard 1/2 2>&1 | python3 -u "$output"
-          vp test run --passWithNoTests --project browser --maxWorkers 3 --shard 2/2 2>&1 | python3 -u "$output"
+          run_step="$GITHUB_WORKSPACE/scripts/ci/run-step.sh"
+          bash "$run_step" --safe-output web-unit "Test Web (unit)" \
+            vp test run --passWithNoTests --project unit
+          bash "$run_step" --safe-output web-browser-1 "Test Web (browser 1/2)" \
+            vp test run --passWithNoTests --project browser --maxWorkers 2 --shard 1/2
+          bash "$run_step" --safe-output web-browser-2 "Test Web (browser 2/2)" \
+            vp test run --passWithNoTests --project browser --maxWorkers 3 --shard 2/2
+
+      - name: Publish failure summary
+        if: failure()
+        timeout-minutes: 1
+        run: |
+          if test -f scripts/ci/failure-summary.py; then
+            python3 -B scripts/ci/failure-summary.py \
+              --job "Check" \
+              --reports-dir "$RUNNER_TEMP/ci-reports" \
+              --workspace "$GITHUB_WORKSPACE" \
+              --summary "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Runs in its own VM gated on `ci` detecting a server-affecting change, instead of
   # sharding across 4 VMs on a single-runner host. Running Vitest directly with
@@ -350,10 +418,49 @@ jobs:
     runs-on: [self-hosted, linux, bair-h1]
     timeout-minutes: 25
     steps:
+      - name: Check VM disk space
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          resolve_path() {
+            local p="$1"
+            while [[ ! -e "$p" && "$p" != "/" ]]; do p="$(dirname "$p")"; done
+            printf '%s\n' "$p"
+          }
+          ws="$(resolve_path "${GITHUB_WORKSPACE:-$PWD}")"
+          tmp_runner="$(resolve_path "${RUNNER_TEMP:-/tmp}")"
+          df -h "$ws" "$tmp_runner" /tmp
+          check_free_mib() {
+            local label="$1" path="$2" min_mib="$3"
+            local avail_kib mount avail_mib
+            read -r avail_kib mount < <(df -Pk "$path" | awk 'NR==2 {print $4, $6}')
+            avail_mib=$((avail_kib / 1024))
+            echo "${label} (${path} on ${mount}): ${avail_mib} MiB free (minimum ${min_mib} MiB)"
+            if (( avail_mib < min_mib )); then
+              msg="Insufficient disk space for ${label} (${path} on ${mount}): ${avail_mib} MiB free < ${min_mib} MiB required"
+              echo "::error::${msg}"
+              {
+                echo "### Disk space check failed"
+                echo ""
+                echo "- ${msg}"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          }
+          check_free_mib "workspace" "$ws" 4096
+          check_free_mib "runner temp" "$tmp_runner" 4096
+          check_free_mib "/tmp" "/tmp" 1024
+
+      # Explicit blob:limit=20m avoids sparse-checkout's implicit blob:none promisor fetch
+      # during `git checkout` while still skipping the two 24 MiB iOS Vendor/*.a archives.
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         timeout-minutes: 3
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "30"
         with:
+          filter: blob:limit=20m
           sparse-checkout: |
             /*
             !/.repos/
@@ -420,8 +527,8 @@ jobs:
           T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
         run: |
           set -euo pipefail
-          output="$GITHUB_WORKSPACE/.github/scripts/runner-safe-output.py"
-          vp test run --fileParallelism --maxWorkers 4 2>&1 | python3 -u "$output"
+          bash "$GITHUB_WORKSPACE/scripts/ci/run-step.sh" --safe-output test-server "Test Server" \
+            vp test run --fileParallelism --maxWorkers 4
 
       - name: Save Vitest module cache
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
@@ -430,6 +537,18 @@ jobs:
         with:
           path: node_modules/.vitest-cache
           key: vitest-modules-server-all-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+
+      - name: Publish failure summary
+        if: failure()
+        timeout-minutes: 1
+        run: |
+          if test -f scripts/ci/failure-summary.py; then
+            python3 -B scripts/ci/failure-summary.py \
+              --job "Test Server" \
+              --reports-dir "$RUNNER_TEMP/ci-reports" \
+              --workspace "$GITHUB_WORKSPACE" \
+              --summary "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Publish transfer budget report
         if: always()
