@@ -18,17 +18,10 @@ export interface CiProgressClockAnchor {
   readonly localAt: number;
 }
 
-export interface CiProgressCheckAttempt {
-  readonly name: string;
-  readonly pending: boolean;
-  readonly url: string | null;
-  readonly startedAt: string | undefined;
-}
-
 export interface CiProgressHighWater {
   readonly headKey: string;
   readonly percent: number | null;
-  readonly checks: ReadonlyArray<CiProgressCheckAttempt>;
+  readonly runs: ReadonlyMap<string, number>;
 }
 
 export interface CiProgressTickerOptions {
@@ -160,165 +153,77 @@ export function advanceCiProgressClock(
   };
 }
 
-function toCiProgressCheckAttempts(
-  checks: ReadonlyArray<PullRequestCheck>,
-): ReadonlyArray<CiProgressCheckAttempt> {
-  return checks.flatMap((check) =>
-    check.placeholder === true
-      ? []
-      : [
-          {
-            name: check.name,
-            pending: check.status === "pending",
-            url: check.url,
-            startedAt: check.startedAt,
-          },
-        ],
-  );
+const ACTIONS_WORKFLOW_RUN_URL_PATTERN =
+  /\/actions\/runs\/([^/?#]+)(?:\/attempts\/(\d+))?(?:[/?#]|$)/;
+
+function parseCiProgressRunIdentity(
+  url: string | null,
+): { readonly runId: string; readonly attempt: number } | null {
+  if (url === null) return null;
+  const match = ACTIONS_WORKFLOW_RUN_URL_PATTERN.exec(url);
+  if (match === null || match[1] === undefined) return null;
+  const attempt = match[2] === undefined ? 1 : Math.max(1, Number.parseInt(match[2], 10));
+  return { runId: match[1], attempt };
 }
 
-function sameCiProgressCheckAttempts(
-  left: ReadonlyArray<CiProgressCheckAttempt>,
-  right: ReadonlyArray<CiProgressCheckAttempt>,
-): boolean {
-  if (left.length !== right.length) return false;
-  for (let index = 0; index < left.length; index += 1) {
-    const a = left[index];
-    const b = right[index];
-    if (
-      a === undefined ||
-      b === undefined ||
-      a.name !== b.name ||
-      a.pending !== b.pending ||
-      a.url !== b.url ||
-      a.startedAt !== b.startedAt
-    ) {
-      return false;
+function extractPendingCiProgressRuns(
+  checks: ReadonlyArray<PullRequestCheck>,
+): ReadonlyMap<string, number> {
+  const runs = new Map<string, number>();
+  for (const check of checks) {
+    if (check.placeholder === true || check.status !== "pending") continue;
+    const identity = parseCiProgressRunIdentity(check.url);
+    if (identity === null) continue;
+    const current = runs.get(identity.runId);
+    if (current === undefined || identity.attempt > current) {
+      runs.set(identity.runId, identity.attempt);
     }
   }
-  return true;
+  return runs;
 }
 
-function isRestartedCheckAttempt(
-  prevCheck: CiProgressCheckAttempt,
-  nextCheck: CiProgressCheckAttempt,
+function hasNewOrHigherAttemptRun(
+  previousRuns: ReadonlyMap<string, number>,
+  nextRuns: ReadonlyMap<string, number>,
 ): boolean {
-  if (prevCheck.url !== null && nextCheck.url !== null && prevCheck.url !== nextCheck.url) {
-    return true;
-  }
-  if (!prevCheck.pending && nextCheck.pending) {
-    return true;
-  }
-  if (
-    nextCheck.pending &&
-    prevCheck.startedAt !== undefined &&
-    nextCheck.startedAt !== prevCheck.startedAt
-  ) {
-    return true;
+  for (const [runId, attempt] of nextRuns) {
+    const previousAttempt = previousRuns.get(runId);
+    if (previousAttempt === undefined || attempt > previousAttempt) {
+      return true;
+    }
   }
   return false;
 }
 
-function isSameCiProgressRun(
-  previous: ReadonlyArray<CiProgressCheckAttempt>,
-  next: ReadonlyArray<CiProgressCheckAttempt>,
-): boolean {
-  if (previous.length === 0) return true;
-  if (next.length === 0) return false;
-
-  const prevByName = new Map<string, Array<CiProgressCheckAttempt>>();
-  for (const check of previous) {
-    const group = prevByName.get(check.name);
-    if (group === undefined) prevByName.set(check.name, [check]);
-    else group.push(check);
-  }
-
-  const nextByName = new Map<string, Array<CiProgressCheckAttempt>>();
-  for (const check of next) {
-    const group = nextByName.get(check.name);
-    if (group === undefined) nextByName.set(check.name, [check]);
-    else group.push(check);
-  }
-
-  let matchedAny = false;
-  for (const [name, nextGroup] of nextByName) {
-    const prevGroup = prevByName.get(name);
-    if (prevGroup === undefined) continue;
-    matchedAny = true;
-
-    const remainingPrev = [...prevGroup];
-    const unmatchedAfterUrl: Array<CiProgressCheckAttempt> = [];
-
-    for (const nextCheck of nextGroup) {
-      if (nextCheck.url !== null) {
-        const index = remainingPrev.findIndex((prevCheck) => prevCheck.url === nextCheck.url);
-        if (index !== -1) {
-          const [prevCheck] = remainingPrev.splice(index, 1);
-          if (prevCheck !== undefined && isRestartedCheckAttempt(prevCheck, nextCheck)) {
-            return false;
-          }
-          continue;
-        }
-      }
-      unmatchedAfterUrl.push(nextCheck);
-    }
-
-    const unmatchedNext: Array<CiProgressCheckAttempt> = [];
-    for (const nextCheck of unmatchedAfterUrl) {
-      if (nextCheck.startedAt !== undefined) {
-        const index = remainingPrev.findIndex(
-          (prevCheck) =>
-            prevCheck.startedAt === nextCheck.startedAt &&
-            (prevCheck.url === null || nextCheck.url === null),
-        );
-        if (index !== -1) {
-          const [prevCheck] = remainingPrev.splice(index, 1);
-          if (prevCheck !== undefined && isRestartedCheckAttempt(prevCheck, nextCheck)) {
-            return false;
-          }
-          continue;
-        }
-      }
-      unmatchedNext.push(nextCheck);
-    }
-
-    const pairCount = Math.min(remainingPrev.length, unmatchedNext.length);
-    for (let index = 0; index < pairCount; index += 1) {
-      const prevCheck = remainingPrev[index];
-      const nextCheck = unmatchedNext[index];
-      if (
-        prevCheck !== undefined &&
-        nextCheck !== undefined &&
-        isRestartedCheckAttempt(prevCheck, nextCheck)
-      ) {
-        return false;
-      }
-    }
-  }
-
-  return matchedAny;
-}
-
 /**
- * Keep the displayed percent monotonic within a single CI run attempt so newly queued jobs or
- * early completions do not pull the bar backward; reset when the PR, head SHA, or run attempt
- * changes or when the previous pass ends.
+ * Keep the displayed percent monotonic within a single pending CI pass so newly queued jobs,
+ * queued-to-job transitions, or transient polls without duration estimates do not pull the bar
+ * backward; reset when the PR, head SHA, or workflow run/attempt changes or when the pass ends.
  */
 export function clampCiProgressPercent(
   previous: CiProgressHighWater | null,
   headKey: string,
   checks: ReadonlyArray<PullRequestCheck>,
   percent: number | null,
-  active: boolean,
+  pending: boolean,
 ): CiProgressHighWater | null {
-  if (!active) return null;
-  const nextChecks = toCiProgressCheckAttempts(checks);
+  if (!pending) return null;
+  const nextRuns = extractPendingCiProgressRuns(checks);
   if (
     previous === null ||
     previous.headKey !== headKey ||
-    !isSameCiProgressRun(previous.checks, nextChecks)
+    hasNewOrHigherAttemptRun(previous.runs, nextRuns)
   ) {
-    return { headKey, percent, checks: nextChecks };
+    const runs =
+      previous !== null && previous.headKey === headKey
+        ? new Map(
+            Array.from(nextRuns, ([runId, attempt]) => [
+              runId,
+              Math.max(previous.runs.get(runId) ?? 0, attempt),
+            ]),
+          )
+        : nextRuns;
+    return { headKey, percent, runs };
   }
   const nextPercent =
     percent === null
@@ -326,13 +231,10 @@ export function clampCiProgressPercent(
       : previous.percent === null
         ? percent
         : Math.max(previous.percent, percent);
-  if (
-    nextPercent === previous.percent &&
-    sameCiProgressCheckAttempts(previous.checks, nextChecks)
-  ) {
+  if (nextPercent === previous.percent) {
     return previous;
   }
-  return { headKey, percent: nextPercent, checks: nextChecks };
+  return { headKey, percent: nextPercent, runs: previous.runs };
 }
 
 export function estimateCiJob(check: PullRequestCheck, now: number) {

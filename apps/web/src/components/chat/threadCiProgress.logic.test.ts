@@ -371,9 +371,10 @@ describe("estimateThreadCiProgress", () => {
     );
     expect(rerunAfterPass?.percent).toBe(2);
 
-    // Direct active-to-active same-SHA rerun (new job URL / attempt or new startedAt) resets.
+    // Direct active-to-active same-SHA reruns reset on a new workflow run ID or higher attempt,
+    // without keying on the full job URL or startedAt.
     const nearDone = clampCiProgressPercent(null, head1, [job1], 99, true);
-    const newAttempt = clampCiProgressPercent(
+    const sameRunNewJob = clampCiProgressPercent(
       nearDone,
       head1,
       [
@@ -386,22 +387,239 @@ describe("estimateThreadCiProgress", () => {
       2,
       true,
     );
-    expect(newAttempt?.percent).toBe(2);
+    expect(sameRunNewJob?.percent).toBe(99);
 
-    const noUrlRun1 = clampCiProgressPercent(null, head1, [running], 99, true);
-    const noUrlRerun = clampCiProgressPercent(
-      noUrlRun1,
+    const newRunId = clampCiProgressPercent(
+      nearDone,
       head1,
-      [{ ...running, startedAt: "2026-11-27T19:07:00Z" }],
+      [
+        {
+          ...job1,
+          url: "https://github.com/owner/repo/actions/runs/43/job/105",
+          startedAt: "2026-11-27T19:07:00Z",
+        },
+      ],
       2,
       true,
     );
-    expect(noUrlRerun?.percent).toBe(2);
+    expect(newRunId?.percent).toBe(2);
+
+    const higherAttempt = clampCiProgressPercent(
+      nearDone,
+      head1,
+      [
+        {
+          ...job1,
+          url: "https://github.com/owner/repo/actions/runs/42/attempts/2",
+          queued: true,
+          startedAt: undefined,
+        },
+      ],
+      10,
+      true,
+    );
+    expect(higherAttempt?.percent).toBe(10);
+
+    // Turning an attempt-2 queued workflow row into a job URL without /attempts/2 keeps attempt 2.
+    const higherAttemptJob = clampCiProgressPercent(
+      higherAttempt,
+      head1,
+      [
+        {
+          ...job1,
+          url: "https://github.com/owner/repo/actions/runs/42/job/106",
+          startedAt: "2026-11-27T19:08:00Z",
+        },
+      ],
+      5,
+      true,
+    );
+    expect(higherAttemptJob?.percent).toBe(10);
+
+    // Seeing attempt 2 again does not falsely reset, while attempt 3 does reset.
+    const stillAttempt2 = clampCiProgressPercent(
+      higherAttemptJob,
+      head1,
+      [
+        {
+          ...job1,
+          url: "https://github.com/owner/repo/actions/runs/42/attempts/2/job/107",
+          startedAt: "2026-11-27T19:08:30Z",
+        },
+      ],
+      5,
+      true,
+    );
+    expect(stillAttempt2?.percent).toBe(10);
+
+    const attempt3 = clampCiProgressPercent(
+      stillAttempt2,
+      head1,
+      [
+        {
+          ...job1,
+          url: "https://github.com/owner/repo/actions/runs/42/attempts/3",
+          queued: true,
+          startedAt: undefined,
+        },
+      ],
+      0,
+      true,
+    );
+    expect(attempt3?.percent).toBe(0);
+
+    // Transient poll without duration estimates keeps the floor while the same run is pending.
+    const noEstimatesSameRun = clampCiProgressPercent(
+      nearDone,
+      head1,
+      [{ ...job1, estimatedDurationMs: undefined }],
+      null,
+      true,
+    );
+    expect(noEstimatesSameRun).toBe(nearDone);
+    const estimatesReturnLower = clampCiProgressPercent(
+      noEstimatesSameRun,
+      head1,
+      [job1],
+      25,
+      true,
+    );
+    expect(estimatesReturnLower?.percent).toBe(99);
 
     // Pushing a new head SHA resets the floor to the new head's estimate.
     const newHead = clampCiProgressPercent(nearDone, head2, [job1], 10, true);
     expect(newHead?.headKey).toBe(head2);
     expect(newHead?.percent).toBe(10);
+  });
+
+  it("holds high-water progress when a queued workflow row turns into its first job of the same name", () => {
+    const head1 = "pr:owner/repo#7:sha-1";
+    const poll1Checks: ReadonlyArray<PullRequestCheck> = [
+      {
+        ...running,
+        name: "Lint",
+        url: "https://github.com/owner/repo/actions/runs/41/job/10",
+      },
+      {
+        name: "CI",
+        status: "pending",
+        queued: true,
+        description: null,
+        url: "https://github.com/owner/repo/actions/runs/42",
+        estimatedDurationMs: 600_000,
+      },
+    ];
+    const poll1Estimate = estimateThreadCiProgress(poll1Checks, now);
+    expect(poll1Estimate.percent).toBe(30);
+    const poll1 = clampCiProgressPercent(null, head1, poll1Checks, poll1Estimate.percent, true);
+    expect(poll1?.percent).toBe(30);
+
+    const poll2Checks: ReadonlyArray<PullRequestCheck> = [
+      {
+        ...running,
+        name: "Lint",
+        url: "https://github.com/owner/repo/actions/runs/41/job/10",
+      },
+      {
+        name: "CI",
+        status: "pending",
+        description: null,
+        url: "https://github.com/owner/repo/actions/runs/42/job/44",
+        startedAt: "2026-11-27T19:00:00Z",
+        estimatedDurationMs: 600_000,
+      },
+      {
+        name: "Build",
+        status: "pending",
+        queued: true,
+        description: null,
+        url: "https://github.com/owner/repo/actions/runs/42/job/45",
+        estimatedDurationMs: 400_000,
+      },
+    ];
+    const poll2Estimate = estimateThreadCiProgress(poll2Checks, now);
+    expect(poll2Estimate.percent).toBe(22);
+    const poll2 = clampCiProgressPercent(poll1, head1, poll2Checks, poll2Estimate.percent, true);
+    expect(poll2?.percent).toBe(30);
+  });
+
+  it("resets high-water progress on a queued same-SHA rerun under its workflow name after a missed completion", () => {
+    const head1 = "pr:owner/repo#7:sha-1";
+    const poll1Checks: ReadonlyArray<PullRequestCheck> = [
+      {
+        ...running,
+        name: "Lint",
+        url: "https://github.com/owner/repo/actions/runs/41/job/10",
+        startedAt: "2026-11-27T18:50:00Z",
+      },
+      {
+        ...running,
+        name: "Integration tests",
+        url: "https://github.com/owner/repo/actions/runs/42/job/43",
+        startedAt: "2026-11-27T18:50:00Z",
+      },
+    ];
+    const poll1Estimate = estimateThreadCiProgress(poll1Checks, now);
+    expect(poll1Estimate.percent).toBe(99);
+    const poll1 = clampCiProgressPercent(null, head1, poll1Checks, poll1Estimate.percent, true);
+    expect(poll1?.percent).toBe(99);
+
+    const queuedNewRunChecks: ReadonlyArray<PullRequestCheck> = [
+      {
+        ...running,
+        name: "Lint",
+        url: "https://github.com/owner/repo/actions/runs/41/job/10",
+        startedAt: "2026-11-27T18:50:00Z",
+      },
+      {
+        name: "Typecheck",
+        status: "success",
+        description: null,
+        url: "https://github.com/owner/repo/actions/runs/41/job/11",
+        estimatedDurationMs: 600_000,
+      },
+      {
+        name: "CI",
+        status: "pending",
+        queued: true,
+        description: null,
+        url: "https://github.com/owner/repo/actions/runs/99",
+        estimatedDurationMs: 600_000,
+      },
+    ];
+    const newRunEstimate = estimateThreadCiProgress(queuedNewRunChecks, now);
+    expect(newRunEstimate.percent).toBe(66);
+    const afterNewRun = clampCiProgressPercent(
+      poll1,
+      head1,
+      queuedNewRunChecks,
+      newRunEstimate.percent,
+      true,
+    );
+    expect(afterNewRun?.percent).toBe(66);
+
+    const queuedHigherAttemptChecks: ReadonlyArray<PullRequestCheck> = [
+      queuedNewRunChecks[0]!,
+      queuedNewRunChecks[1]!,
+      {
+        name: "CI",
+        status: "pending",
+        queued: true,
+        description: null,
+        url: "https://github.com/owner/repo/actions/runs/42/attempts/2",
+        estimatedDurationMs: 600_000,
+      },
+    ];
+    const higherAttemptEstimate = estimateThreadCiProgress(queuedHigherAttemptChecks, now);
+    expect(higherAttemptEstimate.percent).toBe(66);
+    const afterHigherAttempt = clampCiProgressPercent(
+      poll1,
+      head1,
+      queuedHigherAttemptChecks,
+      higherAttemptEstimate.percent,
+      true,
+    );
+    expect(afterHigherAttempt?.percent).toBe(66);
   });
 
   it("computes one shared timestamp per tick across subscribers and pauses while hidden", () => {

@@ -237,13 +237,81 @@ it("resets displayed progress when a same-SHA rerun starts", async () => {
       name: "Integration tests",
       status: "pending",
       description: null,
-      url: "https://github.com/owner/repo/actions/runs/42/job/105",
+      url: "https://github.com/owner/repo/actions/runs/43/job/105",
       startedAt: "2026-11-27T19:20:00Z",
       estimatedDurationMs: 600_000,
     },
   ];
   await screen.rerender(strip());
   await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "2");
+});
+
+it("keeps the progress bar and floor across a transient poll with no duration estimates", async () => {
+  resetQueryResult();
+  queryResult.observedAt = Date.parse("2026-11-27T19:00:00Z");
+  queryResult.customChecks = [
+    {
+      name: "Integration tests",
+      status: "pending",
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/42/job/43",
+      startedAt: "2026-11-27T18:57:00Z",
+      estimatedDurationMs: 600_000,
+    },
+  ];
+  await using screen = await render(strip());
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "30");
+
+  // Transient poll drops duration estimates while the same run is still pending.
+  queryResult.observedAt = Date.parse("2026-11-27T19:00:45Z");
+  queryResult.customChecks = [
+    {
+      name: "Integration tests",
+      status: "pending",
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/42/job/43",
+      startedAt: "2026-11-27T18:57:00Z",
+    },
+  ];
+  await screen.rerender(strip());
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "30");
+
+  // Estimates return at a lower raw value (25%) for the same run; floor holds at 30%.
+  queryResult.observedAt = Date.parse("2026-11-27T19:01:30Z");
+  queryResult.customChecks = [
+    {
+      name: "Integration tests",
+      status: "pending",
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/42/job/43",
+      startedAt: "2026-11-27T18:56:30Z",
+      estimatedDurationMs: 600_000,
+    },
+    {
+      name: "Build",
+      status: "pending",
+      queued: true,
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/42/job/44",
+      estimatedDurationMs: 600_000,
+    },
+  ];
+  await screen.rerender(strip());
+  await expect.element(page.getByRole("progressbar")).toHaveAttribute("value", "30");
+
+  // A new workflow run without estimates clears the stale floor instead of carrying 30% forward.
+  queryResult.observedAt = Date.parse("2026-11-27T19:02:15Z");
+  queryResult.customChecks = [
+    {
+      name: "CI",
+      status: "pending",
+      queued: true,
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/43",
+    },
+  ];
+  await screen.rerender(strip());
+  await expect.element(page.getByRole("progressbar")).not.toBeInTheDocument();
 });
 
 it("does not start the progress ticker when a pending job has no duration history", async () => {

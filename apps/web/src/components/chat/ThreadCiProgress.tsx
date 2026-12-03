@@ -134,21 +134,19 @@ export function ThreadCiProgress({
           headUpdatedAt,
         })
       : null;
+  const pending =
+    estimate !== null && (estimate.state === "running" || estimate.state === "queued");
   const highWater = clampCiProgressPercent(
     storedHighWater,
     headKey,
     checks,
-    active && estimate !== null ? estimate.percent : null,
-    active,
+    pending ? estimate.percent : null,
+    pending,
   );
   if (highWater !== storedHighWater) setHighWater(highWater);
 
   if (!visible || link === null || estimate === null) return null;
-  const percent = active
-    ? estimate.percent === null
-      ? null
-      : (highWater?.percent ?? estimate.percent)
-    : estimate.percent;
+  const percent = pending ? (highWater?.percent ?? estimate.percent) : estimate.percent;
   const state = {
     waiting: gt("Waiting for checks"),
     none: gt("No checks reported"),
