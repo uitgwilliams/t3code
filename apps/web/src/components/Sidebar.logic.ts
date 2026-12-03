@@ -1029,48 +1029,6 @@ export function resolveSidebarRowStatus(
   return hasUnseenRunFailure(thread) ? status : "ready";
 }
 
-export type SidebarLeadDotStatus = "attention" | "failed" | "unread";
-
-export const SIDEBAR_LEAD_DOT_CLASS_NAME: Record<SidebarLeadDotStatus, string> = {
-  attention: "bg-warning",
-  failed: "bg-error",
-  unread: "bg-info",
-};
-
-/**
- * Unread-only dot for the PM hub icon: ignores subagent request rollups and renders a dot
- * only when the PM itself needs attention, has an unseen failure, or has an unread reply.
- */
-export function resolveSidebarLeadDotStatus(
-  thread: ThreadStatusInput & SidebarThreadStatusInput,
-): SidebarLeadDotStatus | null {
-  const status = resolveSidebarRowStatus({ ...thread, pendingSubagentRequest: null });
-  switch (status) {
-    case "approval":
-    case "input":
-    case "request":
-    case "limited":
-      return "attention";
-    case "failed":
-      return "failed";
-    case "preparing":
-    case "working":
-    case "connecting":
-    case "reconnecting":
-    case "offline":
-      return null;
-    case "waiting":
-      if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
-        return null;
-      }
-      if (hasUnseenRunFailure(thread)) return "failed";
-      return hasUnseenCompletion(thread) ? "unread" : null;
-    case "ready":
-      if (hasUnseenRunFailure(thread)) return "failed";
-      return hasUnseenCompletion(thread) ? "unread" : null;
-  }
-}
-
 /** What the window title says the open thread is doing, in the words its announcer uses. */
 export function resolveWindowTitleThreadStatus(
   thread: SidebarThreadStatusInput,

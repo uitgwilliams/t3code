@@ -110,9 +110,7 @@ import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import {
   animateSidebarLayoutChanges,
   hasUnseenCompletion,
-  resolveSidebarLeadDotStatus,
   resolveSidebarRowAccessibility,
-  SIDEBAR_LEAD_DOT_CLASS_NAME,
   type SidebarDropVerb,
   resolveSidebarRowStatus,
   resolveThreadLastVisitedAt,
@@ -336,16 +334,16 @@ function SidebarProviderStack(props: {
   thread: SidebarThreadSummary;
   providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
   iconClassName?: string | undefined;
+  showBadge?: boolean | undefined;
   currentOnly?: boolean | undefined;
 }) {
   const stack = resolveThreadProviderStack(props.thread);
   const currentInstanceId = stack[stack.length - 1]!;
   const currentEntry = props.providerEntryByInstanceId.get(currentInstanceId) ?? null;
   if (currentEntry === null) return null;
-  const showInstanceBadge = shouldShowInstanceBadge(
-    currentEntry,
-    props.providerEntryByInstanceId.values(),
-  );
+  const showInstanceBadge =
+    props.showBadge ??
+    shouldShowInstanceBadge(currentEntry, props.providerEntryByInstanceId.values());
   const current = (
     <ProviderInstanceIcon
       driverKind={currentEntry.driverKind}
@@ -2261,36 +2259,36 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   if (props.leadDetails !== undefined) {
     const isCard = variant === "card";
     const leadDisplayTitle = displayProjectLeadTitle(thread.title, props.projectDisplayName);
-    const leadDotStatus = resolveSidebarLeadDotStatus({ ...thread, lastVisitedAt });
     const leadMarkerLabel =
-      leadDotStatus === "attention"
-        ? gt("Project lead, needs you")
-        : leadDotStatus === "failed"
-          ? gt("Project lead, failed")
-          : leadDotStatus === "unread"
-            ? gt("Project lead, unread reply")
-            : gt("Project lead");
+      providerEntry !== null
+        ? gt("Project lead · {provider}", { provider: providerEntry.displayName })
+        : gt("Project lead");
     const leadMarkerIcon = (
       <SharedTooltipTrigger
         render={
           <span
             role="img"
             aria-label={leadMarkerLabel}
-            className="relative inline-flex shrink-0 items-center text-sidebar-foreground"
+            className="relative isolate mr-0.5 inline-flex size-4 shrink-0 items-center justify-center text-sidebar-foreground"
           />
         }
         label={leadMarkerLabel}
       >
-        <LeadIcon aria-hidden className="size-3.5 shrink-0" />
-        {leadDotStatus !== null ? (
+        <LeadIcon aria-hidden className="size-4 shrink-0" />
+        {providerEntry !== null ? (
           <span
             aria-hidden
-            data-lead-status-dot={leadDotStatus}
-            className={cn(
-              "absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-sidebar",
-              SIDEBAR_LEAD_DOT_CLASS_NAME[leadDotStatus],
-            )}
-          />
+            data-testid="sidebar-lead-provider-badge"
+            className="pointer-events-none absolute -right-1 -bottom-1 inline-flex size-3 items-center justify-center rounded-sm bg-sidebar ring-1 ring-sidebar-border"
+          >
+            <SidebarProviderStack
+              thread={thread}
+              providerEntryByInstanceId={props.providerEntryByInstanceId}
+              iconClassName="size-2.5"
+              showBadge={false}
+              currentOnly
+            />
+          </span>
         ) : null}
       </SharedTooltipTrigger>
     );
@@ -2316,21 +2314,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         ) : null}
       </span>
     );
-    const leadProviderIcon =
-      providerEntry !== null ? (
-        <span
-          aria-hidden
-          data-testid="sidebar-lead-provider-icon"
-          className="pointer-events-none inline-flex shrink-0 items-center"
-        >
-          <SidebarProviderStack
-            thread={thread}
-            providerEntryByInstanceId={props.providerEntryByInstanceId}
-            iconClassName="opacity-90"
-            currentOnly
-          />
-        </span>
-      ) : null;
     const leadHostIcon =
       props.environmentLabel !== null && thread.environmentId !== primaryEnvironmentId ? (
         <SharedTooltipTrigger
@@ -2388,10 +2371,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           }
         >
           {props.leadDetails.toggle}
+          {leadMarkerIcon}
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-            {leadMarkerIcon}
             {pmTitleContent}
-            {leadProviderIcon}
             {draftIndicator}
             {props.isPinned ? pinButton : null}
             {hostPressureIcon}

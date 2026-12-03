@@ -18,11 +18,9 @@ import {
   hasUnseenCompletion,
   orderItemsByPreferredIds,
   pinOrderKeyBetween,
-  resolveSidebarLeadDotStatus,
   resolveSidebarSweepKeys,
   resolveSidebarRowStatus,
   resolveSidebarThreadStatus,
-  SIDEBAR_LEAD_DOT_CLASS_NAME,
   resolveThreadStatusPill,
   resolveWindowTitleThreadStatus,
   resolveWorkingStartedAt,
@@ -54,14 +52,7 @@ import {
 import { resolveProjectExpanded } from "../uiStateStore";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
-import {
-  EnvironmentId,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  RuntimeRequestId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 
 import {
   DEFAULT_INTERACTION_MODE,
@@ -440,162 +431,6 @@ describe("resolveSidebarRowStatus", () => {
       expect(hasUnseenCompletion(stopped)).toBe(false);
       expect(resolveThreadStatusPill({ thread: stopped })).toBeNull();
     }
-  });
-});
-
-describe("resolveSidebarLeadDotStatus", () => {
-  const baseRuntime = {
-    status: "idle" as const,
-    activeRunId: null,
-    providerInstanceId: ProviderInstanceId.make("claudeAgent"),
-    providerName: "Claude",
-    lastError: null,
-    updatedAt: "2026-03-09T10:05:00.000Z",
-  };
-  const base = {
-    hasActionableProposedPlan: false,
-    hasPendingApprovals: false,
-    hasPendingUserInput: false,
-    pendingGuestMessageCount: 0,
-    interactionMode: "default" as const,
-    runtime: baseRuntime,
-    latestRun: makeLatestRun(),
-    lastVisitedAt: "2026-03-09T10:06:00.000Z",
-  };
-
-  it("maps needs-you states to amber warning and unseen failures to error", () => {
-    const needsYouCases = [
-      { ...base, hasPendingApprovals: true },
-      { ...base, hasPendingUserInput: true },
-      {
-        ...base,
-        hasPendingUserInput: true,
-        runtime: { ...baseRuntime, status: "running" as const },
-      },
-      { ...base, pendingGuestMessageCount: 1 },
-      {
-        ...base,
-        runtime: {
-          ...baseRuntime,
-          status: "failed" as const,
-          lastError: "Plan limit reached",
-          lastErrorClass: "usage_limit" as const,
-        },
-      },
-    ];
-    for (const thread of needsYouCases) {
-      const dot = resolveSidebarLeadDotStatus(thread);
-      expect(dot).toBe("attention");
-      expect(SIDEBAR_LEAD_DOT_CLASS_NAME.attention).toBe("bg-warning");
-    }
-
-    for (const kind of ["user_input", "command"] as const) {
-      const shell = presentThreadShell(localEnvironmentId, {
-        ...makeThreadFixture().source,
-        pendingRuntimeRequest: {
-          id: RuntimeRequestId.make(`req-${kind}`),
-          kind,
-          createdAt: DateTime.makeUnsafe("2026-03-09T10:05:00.000Z"),
-          blocking: true,
-        },
-      });
-      expect(resolveSidebarLeadDotStatus(shell)).toBe("attention");
-    }
-
-    const unseenFailed = {
-      ...base,
-      runtime: { ...baseRuntime, status: "failed" as const, lastError: "Turn failed" },
-      latestRun: { ...makeLatestRun(), status: "failed" as const },
-      lastVisitedAt: "2026-03-09T10:01:00.000Z",
-    };
-    expect(resolveSidebarLeadDotStatus(unseenFailed)).toBe("failed");
-    expect(SIDEBAR_LEAD_DOT_CLASS_NAME.failed).toBe("bg-error");
-    expect(
-      resolveSidebarLeadDotStatus({ ...unseenFailed, runtime: { ...baseRuntime, status: "idle" } }),
-    ).toBe("failed");
-    // Once opened, a dated failure clears the dot.
-    expect(
-      resolveSidebarLeadDotStatus({ ...unseenFailed, lastVisitedAt: "2026-03-09T10:06:00.000Z" }),
-    ).toBeNull();
-  });
-
-  it("returns null while working or waiting on subagents", () => {
-    for (const status of ["preparing", "queued", "starting", "running", "waiting"] as const) {
-      expect(
-        resolveSidebarLeadDotStatus({
-          ...base,
-          runtime: { ...baseRuntime, status },
-        }),
-      ).toBeNull();
-    }
-
-    expect(
-      resolveSidebarLeadDotStatus({
-        ...base,
-        runtime: { ...baseRuntime, status: "running" },
-        blockedOnThreadWait: true,
-      }),
-    ).toBeNull();
-  });
-
-  it("maps unseen completions to info blue and clears once visited", () => {
-    for (const runtime of [baseRuntime, { ...baseRuntime, status: "completed" as const }, null]) {
-      const unread = { ...base, runtime, lastVisitedAt: "2026-03-09T10:01:00.000Z" };
-      expect(resolveSidebarLeadDotStatus(unread)).toBe("unread");
-      expect(SIDEBAR_LEAD_DOT_CLASS_NAME.unread).toBe("bg-info");
-
-      const seen = { ...base, runtime, lastVisitedAt: "2026-03-09T10:06:00.000Z" };
-      expect(resolveSidebarLeadDotStatus(seen)).toBeNull();
-    }
-
-    for (const status of ["interrupted", "cancelled"] as const) {
-      expect(
-        resolveSidebarLeadDotStatus({
-          ...base,
-          latestRun: { ...makeLatestRun(), status },
-          lastVisitedAt: "2026-03-09T10:01:00.000Z",
-        }),
-      ).toBeNull();
-    }
-
-    for (const connectionPhase of ["connecting", "reconnecting", "offline"] as const) {
-      expect(
-        resolveSidebarLeadDotStatus({
-          ...base,
-          runtime: { ...baseRuntime, status: "running" },
-          connectionPhase,
-        }),
-      ).toBeNull();
-    }
-  });
-
-  it("ignores subagent request rollups while keeping the PM's own requests", () => {
-    expect(resolveSidebarLeadDotStatus({ ...base, pendingSubagentRequest: "approval" })).toBeNull();
-    expect(
-      resolveSidebarLeadDotStatus({ ...base, pendingSubagentRequest: "user_input" }),
-    ).toBeNull();
-
-    expect(resolveSidebarRowStatus({ ...base, pendingSubagentRequest: "approval" })).toBe(
-      "approval",
-    );
-    expect(resolveSidebarRowStatus({ ...base, pendingSubagentRequest: "user_input" })).toBe(
-      "input",
-    );
-
-    expect(
-      resolveSidebarLeadDotStatus({
-        ...base,
-        hasPendingUserInput: true,
-        pendingSubagentRequest: "approval",
-      }),
-    ).toBe("attention");
-    expect(
-      resolveSidebarLeadDotStatus({
-        ...base,
-        hasPendingApprovals: true,
-        pendingSubagentRequest: "user_input",
-      }),
-    ).toBe("attention");
   });
 });
 

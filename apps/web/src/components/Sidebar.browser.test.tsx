@@ -1978,12 +1978,18 @@ describe("PM sidebar redesign", () => {
     const prLink = screen.getByRole("link", { name: /PR #4242/ });
     await expect.element(prLink).toBeInTheDocument();
     expect(pinnedRowEl.contains(prLink.element())).toBe(true);
-    const pmProviderSlot = pmRowEl.querySelector<HTMLElement>(
-      '[data-testid="sidebar-lead-provider-icon"]',
+    const pmLeadMarker = pmRowEl.querySelector<HTMLElement>(
+      '[role="img"][aria-label^="Project lead · "]',
     );
-    expect(pmProviderSlot?.querySelector("svg")).not.toBeNull();
-    expect(pmNameEl.getBoundingClientRect().right).toBeLessThanOrEqual(
-      pmProviderSlot!.getBoundingClientRect().left + 1,
+    expect(pmLeadMarker).not.toBeNull();
+    expect(pmRowEl.querySelector("[data-lead-status-dot]")).toBeNull();
+    expect(pmRowEl.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+    const pmProviderBadge = pmLeadMarker!.querySelector<HTMLElement>(
+      '[data-testid="sidebar-lead-provider-badge"]',
+    );
+    expect(pmProviderBadge?.querySelector("svg")).not.toBeNull();
+    expect(pmLeadMarker!.getBoundingClientRect().right).toBeLessThanOrEqual(
+      pmNameEl.getBoundingClientRect().left + 1,
     );
     const w2Key = scopedThreadKey(scopeThreadRef(w2.environmentId, w2.id));
     const w3Key = scopedThreadKey(scopeThreadRef(w3.environmentId, w3.id));
@@ -3947,16 +3953,46 @@ describe("PM sidebar hub", () => {
     await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
   });
 
-  it("renders PM hub status dots from each PM's own state", async () => {
+  it("renders PM hub corner provider icons without status dots across PM states", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
 
+    const claudeId = ProviderInstanceId.make("claudeAgent");
+    const codexId = ProviderInstanceId.make("codex");
+    const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
+    const makeProvider = (instanceId: ProviderInstanceId, driver: string) =>
+      decodeServerProvider({
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-11-30T18:00:00.000Z",
+        models: [],
+      });
+    const entries = deriveProviderInstanceEntries([
+      makeProvider(claudeId, "claudeAgent"),
+      makeProvider(codexId, "codex"),
+    ]);
+    const envId = project("pm-provider-env").environmentId;
+    vi.mocked(deriveProviderEntriesByEnvironment).mockReturnValue(
+      new Map([
+        [
+          envId as string,
+          new Map(entries.map((entry) => [entry.instanceId as string, entry] as const)),
+        ],
+      ]),
+    );
+    stack.defer(() => vi.mocked(deriveProviderEntriesByEnvironment).mockRestore());
+
     const baseRuntime = {
       status: "idle" as const,
       activeRunId: null,
-      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerInstanceId: claudeId,
       providerName: "Claude",
       lastError: null,
       updatedAt: "2026-11-30T19:00:00.000Z",
@@ -3975,124 +4011,73 @@ describe("PM sidebar hub", () => {
         name: "input",
         title: "Input PM",
         overrides: {
+          modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
           hasPendingUserInput: true,
           runtime: { ...baseRuntime, status: "running" as const },
         },
-        expectedStatus: "attention",
-        expectedClass: "bg-warning",
-        expectedLabel: "Project lead, needs you",
+        expectedLabel: "Project lead · Claude",
       },
       {
         name: "approval",
         title: "Approval PM",
         overrides: {
+          modelSelection: { instanceId: codexId, model: "gpt-5.4" },
           hasPendingApprovals: true,
-          runtime: { ...baseRuntime, status: "running" as const },
+          runtime: {
+            ...baseRuntime,
+            providerInstanceId: codexId,
+            providerName: "Codex",
+            status: "running" as const,
+          },
         },
-        expectedStatus: "attention",
-        expectedClass: "bg-warning",
-        expectedLabel: "Project lead, needs you",
+        expectedLabel: "Project lead · Codex",
       },
       {
         name: "failed",
         title: "Failed PM",
         overrides: {
+          modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
           runtime: { ...baseRuntime, status: "failed" as const, lastError: "Turn failed" },
           latestRun: { ...completedRun, status: "failed" as const },
           lastVisitedAt: "2026-11-30T18:50:00.000Z",
         },
-        expectedStatus: "failed",
-        expectedClass: "bg-error",
-        expectedLabel: "Project lead, failed",
+        expectedLabel: "Project lead · Claude",
       },
       {
         name: "working",
         title: "Working PM",
         overrides: {
+          modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
           runtime: { ...baseRuntime, status: "running" as const },
         },
-        expectedStatus: null,
-        expectedClass: null,
-        expectedLabel: "Project lead",
-      },
-      {
-        name: "waiting",
-        title: "Waiting PM",
-        overrides: {
-          runtime: { ...baseRuntime, status: "running" as const },
-          blockedOnThreadWait: true,
-        },
-        expectedStatus: null,
-        expectedClass: null,
-        expectedLabel: "Project lead",
+        expectedLabel: "Project lead · Claude",
       },
       {
         name: "unread",
         title: "Unread PM",
         overrides: {
+          modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
           runtime: baseRuntime,
           latestRun: completedRun,
           lastVisitedAt: "2026-11-30T18:50:00.000Z",
         },
-        expectedStatus: "unread",
-        expectedClass: "bg-info",
-        expectedLabel: "Project lead, unread reply",
+        expectedLabel: "Project lead · Claude",
       },
       {
         name: "idle",
         title: "Idle PM",
         overrides: {
+          modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
           runtime: baseRuntime,
           latestRun: completedRun,
           lastVisitedAt: "2026-11-30T18:59:00.000Z",
         },
-        expectedStatus: null,
-        expectedClass: null,
-        expectedLabel: "Project lead",
-      },
-      {
-        name: "idle-worker-approval",
-        title: "Idle PM (worker approval)",
-        overrides: {
-          runtime: baseRuntime,
-          latestRun: completedRun,
-          lastVisitedAt: "2026-11-30T18:59:00.000Z",
-          pendingSubagentRequest: "approval" as const,
-        },
-        expectedStatus: null,
-        expectedClass: null,
-        expectedLabel: "Project lead",
-      },
-      {
-        name: "idle-worker-input",
-        title: "Idle PM (worker input)",
-        overrides: {
-          runtime: baseRuntime,
-          latestRun: completedRun,
-          lastVisitedAt: "2026-11-30T18:59:00.000Z",
-          pendingSubagentRequest: "user_input" as const,
-        },
-        expectedStatus: null,
-        expectedClass: null,
-        expectedLabel: "Project lead",
-      },
-      {
-        name: "idle-own-input",
-        title: "Idle PM (own input)",
-        overrides: {
-          runtime: baseRuntime,
-          latestRun: completedRun,
-          lastVisitedAt: "2026-11-30T18:59:00.000Z",
-          hasPendingUserInput: true,
-        },
-        expectedStatus: "attention",
-        expectedClass: "bg-warning",
-        expectedLabel: "Project lead, needs you",
+        expectedLabel: "Project lead · Claude",
       },
     ] as const;
 
     const projectsWithLeads = specs.map((spec, index) => {
-      const proj = project(`pm-dot-${spec.name}`);
+      const proj = project(`pm-provider-${spec.name}`);
       const lead = {
         ...threadShell(proj.id, 900 + index),
         title: spec.title,
@@ -4102,64 +4087,8 @@ describe("PM sidebar hub", () => {
       return { proj: { ...proj, leadThreadId: lead.id }, lead, spec };
     });
 
-    const leadBySpec = (name: (typeof specs)[number]["name"]) =>
-      projectsWithLeads.find((entry) => entry.spec.name === name)!.lead;
-
-    const idlePm = leadBySpec("idle");
-    const activeSubagent = {
-      ...threadShell(idlePm.projectId, 950),
-      title: "Background worker",
-      delegatedFrom: {
-        environmentId: idlePm.environmentId,
-        threadId: idlePm.id,
-        title: idlePm.title,
-      },
-      runtime: { ...baseRuntime, status: "running" as const },
-    };
-
-    const workerApprovalPm = leadBySpec("idle-worker-approval");
-    const approvalWorker = {
-      ...threadShell(workerApprovalPm.projectId, 951),
-      title: "Approval worker",
-      delegatedFrom: {
-        environmentId: workerApprovalPm.environmentId,
-        threadId: workerApprovalPm.id,
-        title: workerApprovalPm.title,
-      },
-      lineage: {
-        rootThreadId: workerApprovalPm.id,
-        parentThreadId: workerApprovalPm.id,
-        relationshipToParent: "subagent" as const,
-      },
-      hasPendingApprovals: true,
-      runtime: { ...baseRuntime, status: "running" as const },
-    };
-
-    const workerInputPm = leadBySpec("idle-worker-input");
-    const inputWorker = {
-      ...threadShell(workerInputPm.projectId, 952),
-      title: "Input worker",
-      delegatedFrom: {
-        environmentId: workerInputPm.environmentId,
-        threadId: workerInputPm.id,
-        title: workerInputPm.title,
-      },
-      lineage: {
-        rootThreadId: workerInputPm.id,
-        parentThreadId: workerInputPm.id,
-        relationshipToParent: "subagent" as const,
-      },
-      hasPendingUserInput: true,
-      runtime: { ...baseRuntime, status: "running" as const },
-    };
-
     vi.mocked(useProjects).mockReturnValue(projectsWithLeads.map((entry) => entry.proj));
-    vi.mocked(useQuietThreadShells).mockReturnValue([
-      ...projectsWithLeads.map((entry) => entry.lead),
-      activeSubagent,
-      approvalWorker,
-      inputWorker,
-    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue(projectsWithLeads.map((entry) => entry.lead));
 
     await using screen = await render(
       <SidebarProvider>
@@ -4171,14 +4100,17 @@ describe("PM sidebar hub", () => {
       const key = scopedThreadKey(scopeThreadRef(lead.environmentId, lead.id));
       const row = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${key}"]`);
       expect(row).not.toBeNull();
-      expect(row!.querySelector(`[role="img"][aria-label="${spec.expectedLabel}"]`)).not.toBeNull();
-      const dot = row!.querySelector<HTMLElement>("[data-lead-status-dot]");
-      if (spec.expectedStatus === null) {
-        expect(dot).toBeNull();
-      } else {
-        expect(dot?.getAttribute("data-lead-status-dot")).toBe(spec.expectedStatus);
-        expect(dot?.classList.contains(spec.expectedClass)).toBe(true);
-      }
+      const leadMarker = row!.querySelector<HTMLElement>(
+        `[role="img"][aria-label="${spec.expectedLabel}"]`,
+      );
+      expect(leadMarker).not.toBeNull();
+      expect(row!.querySelector("[data-lead-status-dot]")).toBeNull();
+      expect(row!.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+      const badge = leadMarker!.querySelector<HTMLElement>(
+        '[data-testid="sidebar-lead-provider-badge"]',
+      );
+      expect(badge).not.toBeNull();
+      expect(badge!.querySelector("svg")).not.toBeNull();
     }
   });
 
@@ -4365,12 +4297,18 @@ describe("PM sidebar hub", () => {
       const pmRowEl = pmTitleEl.closest<HTMLElement>("[data-sidebar-row]")!;
       expect(pmRowEl.textContent).not.toContain("t3code");
       expect(pmRowEl.getBoundingClientRect().height).toBeLessThanOrEqual(folderRowRect.height);
-      const pmProviderIcon = pmRowEl.querySelector<HTMLElement>(
-        '[data-testid="sidebar-lead-provider-icon"]',
+      const pmLeadMarker = pmRowEl.querySelector<HTMLElement>(
+        '[role="img"][aria-label="Project lead · Claude"]',
       );
-      expect(pmProviderIcon?.querySelectorAll("svg")).toHaveLength(1);
-      expect(pmTitleEl.getBoundingClientRect().right).toBeLessThanOrEqual(
-        pmProviderIcon!.getBoundingClientRect().left + 1,
+      expect(pmLeadMarker).not.toBeNull();
+      expect(pmRowEl.querySelector("[data-lead-status-dot]")).toBeNull();
+      expect(pmRowEl.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+      const pmProviderBadge = pmLeadMarker!.querySelector<HTMLElement>(
+        '[data-testid="sidebar-lead-provider-badge"]',
+      );
+      expect(pmProviderBadge?.querySelectorAll("svg")).toHaveLength(1);
+      expect(pmLeadMarker!.getBoundingClientRect().right).toBeLessThanOrEqual(
+        pmTitleEl.getBoundingClientRect().left + 1,
       );
     },
   );

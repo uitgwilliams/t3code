@@ -34,6 +34,8 @@ const NOW_MINUTE = "2026-11-30T19:12";
 const LOCAL_ENV = EnvironmentId.make("env-local");
 const REMOTE_ENV = EnvironmentId.make("env-remote");
 const CLAUDE_ID = ProviderInstanceId.make("claudeAgent");
+const CODEX_ID = ProviderInstanceId.make("codex");
+const ANTIGRAVITY_ID = ProviderInstanceId.make("antigravity");
 
 const PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map([
   [
@@ -43,6 +45,32 @@ const PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map([
       driverKind: ProviderDriverKind.make("claudeAgent"),
       enabled: true,
       displayName: "Claude",
+      accentColor: undefined,
+      acpRegistryAgentId: undefined,
+      acpRegistryIconUrl: undefined,
+      models: [],
+    },
+  ],
+  [
+    CODEX_ID,
+    {
+      instanceId: CODEX_ID,
+      driverKind: ProviderDriverKind.make("codex"),
+      enabled: true,
+      displayName: "Codex",
+      accentColor: undefined,
+      acpRegistryAgentId: undefined,
+      acpRegistryIconUrl: undefined,
+      models: [],
+    },
+  ],
+  [
+    ANTIGRAVITY_ID,
+    {
+      instanceId: ANTIGRAVITY_ID,
+      driverKind: ProviderDriverKind.make("antigravity"),
+      enabled: true,
+      displayName: "Antigravity",
       accentColor: undefined,
       acpRegistryAgentId: undefined,
       acpRegistryIconUrl: undefined,
@@ -159,7 +187,7 @@ function centerY(element: Element) {
 }
 
 describe("SidebarThreadRow PM lead single-line layout", () => {
-  it("renders a single-line PM row matching single-line thread height with provider icon after title, all summary counts, no subtitle line, and project in hover tooltip", async () => {
+  it("renders a single-line PM row matching single-line thread height with corner provider badge, no duplicate provider icon, all summary counts, no subtitle line, and project in hover tooltip", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -255,22 +283,30 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
 
     const chevron = idleRow.querySelector<HTMLElement>('[aria-label="Toggle project lead group"]')!;
     const leadMarker = idleRow.querySelector<HTMLElement>(
-      '[role="img"][aria-label="Project lead"]',
+      '[role="img"][aria-label="Project lead · Claude"]',
     )!;
     const title = [...idleRow.querySelectorAll("span")].find((span) => span.textContent === "G3")!;
-    const providerIcon = idleRow.querySelector<HTMLElement>(
-      '[data-testid="sidebar-lead-provider-icon"]',
+    const providerBadge = leadMarker.querySelector<HTMLElement>(
+      '[data-testid="sidebar-lead-provider-badge"]',
     )!;
     const summary = idleRow.querySelector<HTMLElement>('[data-testid="lead-summary"]')!;
     const hostIcon = idleRow.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
     const age = idleRow.querySelector<HTMLElement>(".min-w-7.text-right")!;
 
     expect(title.className).toContain("font-semibold");
-    expect(providerIcon.querySelector("svg")).not.toBeNull();
-    // Working PM also renders the provider icon immediately after its title.
+    expect(leadMarker.querySelector("[data-lead-status-dot]")).toBeNull();
+    expect(providerBadge.querySelector("svg")).not.toBeNull();
+    // Provider icon is not shown a second time on the right side of the PM row.
+    expect(idleRow.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+    // Working PM also renders the corner provider badge with no status dot or right-side duplicate.
+    const workingLeadMarker = workingRow.querySelector<HTMLElement>(
+      '[role="img"][aria-label="Project lead · Claude"]',
+    )!;
     expect(
-      workingRow.querySelector('[data-testid="sidebar-lead-provider-icon"] svg'),
+      workingLeadMarker.querySelector('[data-testid="sidebar-lead-provider-badge"] svg'),
     ).not.toBeNull();
+    expect(workingRow.querySelector("[data-lead-status-dot]")).toBeNull();
+    expect(workingRow.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
     // Provider icon is not duplicated next to relative time.
     expect(age.previousElementSibling).toBeNull();
 
@@ -283,7 +319,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
 
     // All elements sit on a single horizontal line in the approved left-to-right order.
     const rowMidY = centerY(idleRow);
-    for (const element of [chevron, leadMarker, title, providerIcon, summary, hostIcon, age]) {
+    for (const element of [chevron, leadMarker, title, summary, hostIcon, age]) {
       expect(Math.abs(centerY(element) - rowMidY)).toBeLessThanOrEqual(4);
     }
     expect(chevron.getBoundingClientRect().right).toBeLessThanOrEqual(
@@ -293,9 +329,6 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       title.getBoundingClientRect().left + 1,
     );
     expect(title.getBoundingClientRect().right).toBeLessThanOrEqual(
-      providerIcon.getBoundingClientRect().left + 1,
-    );
-    expect(providerIcon.getBoundingClientRect().right).toBeLessThanOrEqual(
       summary.getBoundingClientRect().left + 1,
     );
     expect(summary.getBoundingClientRect().right).toBeLessThanOrEqual(
@@ -363,7 +396,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     }
   });
 
-  it("renders unread-only PM dot: none while working or idle, blue for unread reply, yellow for question, red for failure", async () => {
+  it("replaces the PM status dot with a corner provider badge across providers and states, and falls back when provider metadata is missing", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -375,9 +408,9 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
     stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
 
-    const projectId = ProjectId.make("project-dot");
+    const projectId = ProjectId.make("project-provider-badge");
     const completedRun = {
-      runId: RunId.make("run-pm-dot"),
+      runId: RunId.make("run-pm-badge"),
       status: "completed" as const,
       requestedAt: "2026-11-30T18:55:00.000Z",
       startedAt: "2026-11-30T18:55:00.000Z",
@@ -390,7 +423,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
         thread: makeThreadFixture({
           environmentId: LOCAL_ENV,
           projectId,
-          id: ThreadId.make("pm-dot-working"),
+          id: ThreadId.make("pm-badge-working"),
           title: "Working PM",
           modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
           runtime: {
@@ -402,56 +435,42 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
             updatedAt: "2026-11-30T19:00:00.000Z",
           },
         }),
-        dotStatus: null,
-        dotClass: null,
-        label: "Project lead",
+        providerMap: PROVIDER_ENTRIES,
+        expectBadge: true,
+        label: "Project lead · Claude",
       },
       {
         thread: makeThreadFixture({
           environmentId: LOCAL_ENV,
           projectId,
-          id: ThreadId.make("pm-dot-idle"),
-          title: "Idle PM",
-          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
-          latestRun: completedRun,
-          lastVisitedAt: "2026-11-30T18:59:00.000Z",
-        }),
-        dotStatus: null,
-        dotClass: null,
-        label: "Project lead",
-      },
-      {
-        thread: makeThreadFixture({
-          environmentId: LOCAL_ENV,
-          projectId,
-          id: ThreadId.make("pm-dot-unread"),
-          title: "Unread PM",
-          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+          id: ThreadId.make("pm-badge-codex-unread"),
+          title: "Unread Codex PM",
+          modelSelection: { instanceId: CODEX_ID, model: "gpt-5.4" },
           latestRun: completedRun,
           lastVisitedAt: "2026-11-30T18:50:00.000Z",
         }),
-        dotStatus: "unread",
-        dotClass: "bg-info",
-        label: "Project lead, unread reply",
+        providerMap: PROVIDER_ENTRIES,
+        expectBadge: true,
+        label: "Project lead · Codex",
       },
       {
         thread: makeThreadFixture({
           environmentId: LOCAL_ENV,
           projectId,
-          id: ThreadId.make("pm-dot-question"),
-          title: "Question PM",
-          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+          id: ThreadId.make("pm-badge-antigravity-question"),
+          title: "Question Antigravity PM",
+          modelSelection: { instanceId: ANTIGRAVITY_ID, model: "gemini-3-pro" },
           hasPendingUserInput: true,
         }),
-        dotStatus: "attention",
-        dotClass: "bg-warning",
-        label: "Project lead, needs you",
+        providerMap: PROVIDER_ENTRIES,
+        expectBadge: true,
+        label: "Project lead · Antigravity",
       },
       {
         thread: makeThreadFixture({
           environmentId: LOCAL_ENV,
           projectId,
-          id: ThreadId.make("pm-dot-failed"),
+          id: ThreadId.make("pm-badge-failed"),
           title: "Failed PM",
           modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
           runtime: {
@@ -465,18 +484,31 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
           latestRun: { ...completedRun, status: "failed" },
           lastVisitedAt: "2026-11-30T18:50:00.000Z",
         }),
-        dotStatus: "failed",
-        dotClass: "bg-error",
-        label: "Project lead, failed",
+        providerMap: PROVIDER_ENTRIES,
+        expectBadge: true,
+        label: "Project lead · Claude",
+      },
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-badge-no-provider"),
+          title: "Unknown Provider PM",
+          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+        }),
+        providerMap: new Map<string, SidebarProviderEntry>(),
+        expectBadge: false,
+        label: "Project lead",
       },
     ] as const;
 
     await using screen = await render(
       <ul className="w-80">
-        {cases.map(({ thread }) => (
+        {cases.map(({ thread, providerMap }) => (
           <SidebarThreadRow
             key={thread.id}
             {...makeRowProps(thread)}
+            providerEntryByInstanceId={providerMap}
             leadDetails={makeLeadDetails()}
             leadRelated
           />
@@ -484,17 +516,22 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       </ul>,
     );
 
-    for (const { thread, dotStatus, dotClass, label } of cases) {
+    for (const { thread, expectBadge, label } of cases) {
       const row = screen.container.querySelector<HTMLElement>(
         `[data-thread-item$=":${thread.id}"] [data-sidebar-row]`,
       )!;
-      expect(row.querySelector(`[role="img"][aria-label="${label}"]`)).not.toBeNull();
-      const dot = row.querySelector<HTMLElement>("[data-lead-status-dot]");
-      if (dotStatus === null) {
-        expect(dot).toBeNull();
+      const leadMarker = row.querySelector<HTMLElement>(`[role="img"][aria-label="${label}"]`);
+      expect(leadMarker).not.toBeNull();
+      expect(row.querySelector("[data-lead-status-dot]")).toBeNull();
+      expect(row.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+      const badge = leadMarker!.querySelector<HTMLElement>(
+        '[data-testid="sidebar-lead-provider-badge"]',
+      );
+      if (expectBadge) {
+        expect(badge).not.toBeNull();
+        expect(badge!.querySelector("svg")).not.toBeNull();
       } else {
-        expect(dot?.getAttribute("data-lead-status-dot")).toBe(dotStatus);
-        expect(dot?.classList.contains(dotClass)).toBe(true);
+        expect(badge).toBeNull();
       }
     }
   });

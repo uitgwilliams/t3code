@@ -13390,7 +13390,5 @@
   "faa3bb26abb39c93": "Review guide failed",
   "b7df38b7d8792d78": "Open guide",
   "9e91e9a77b664e4e": "Could not start a review guide",
-  "37c2892744a36676": "Project lead, needs you",
-  "e637b6c4aee3fcdc": "Project lead, failed",
-  "33efce92eb1907b8": "Project lead, unread reply"
+  "df7707f5167d73b5": "Project lead · {provider}"
 }
