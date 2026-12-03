@@ -4174,6 +4174,8 @@ describe("PM sidebar hub", () => {
         ]),
       );
       stack.defer(() => vi.mocked(deriveProviderEntriesByEnvironment).mockRestore());
+      const registry = AtomRegistry.make();
+      stack.defer(() => registry.dispose());
       const previousServerConfigs = vi.mocked(useServerConfigs).getMockImplementation();
       stack.defer(() => {
         if (previousServerConfigs) {
@@ -4224,12 +4226,14 @@ describe("PM sidebar hub", () => {
       vi.mocked(useQuietThreadShells).mockReturnValue([longFolderThread, pmThread, pinnedThread]);
 
       await using screen = await render(
-        <SidebarProvider>
-          {/* The app sidebar's width, so long titles have to truncate beside the icon. */}
-          <div className="flex w-64 min-w-0 flex-col overflow-hidden">
-            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-          </div>
-        </SidebarProvider>,
+        <RegistryContext.Provider value={registry}>
+          <SidebarProvider>
+            {/* The app sidebar's width, so long titles have to truncate beside the icon. */}
+            <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+              <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+            </div>
+          </SidebarProvider>
+        </RegistryContext.Provider>,
       );
 
       const folderTitleEl = screen.getByText(longFolderThread.title, { exact: true }).element();
