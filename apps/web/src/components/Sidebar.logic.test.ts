@@ -569,6 +569,37 @@ describe("resolveSidebarLeadDotStatus", () => {
       ).toBe("idle");
     }
   });
+
+  it("ignores subagent request rollups while keeping the PM's own requests", () => {
+    expect(resolveSidebarLeadDotStatus({ ...base, pendingSubagentRequest: "approval" })).toBe(
+      "idle",
+    );
+    expect(resolveSidebarLeadDotStatus({ ...base, pendingSubagentRequest: "user_input" })).toBe(
+      "idle",
+    );
+
+    expect(resolveSidebarRowStatus({ ...base, pendingSubagentRequest: "approval" })).toBe(
+      "approval",
+    );
+    expect(resolveSidebarRowStatus({ ...base, pendingSubagentRequest: "user_input" })).toBe(
+      "input",
+    );
+
+    expect(
+      resolveSidebarLeadDotStatus({
+        ...base,
+        hasPendingUserInput: true,
+        pendingSubagentRequest: "approval",
+      }),
+    ).toBe("attention");
+    expect(
+      resolveSidebarLeadDotStatus({
+        ...base,
+        hasPendingApprovals: true,
+        pendingSubagentRequest: "user_input",
+      }),
+    ).toBe("attention");
+  });
 });
 
 describe("searchSidebarThreads", () => {

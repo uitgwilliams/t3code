@@ -3998,6 +3998,42 @@ describe("PM sidebar hub", () => {
         expectedStatus: "idle",
         expectedClass: "bg-sidebar-muted-foreground",
       },
+      {
+        name: "idle-worker-approval",
+        title: "Idle PM (worker approval)",
+        overrides: {
+          runtime: baseRuntime,
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:59:00.000Z",
+          pendingSubagentRequest: "approval" as const,
+        },
+        expectedStatus: "idle",
+        expectedClass: "bg-sidebar-muted-foreground",
+      },
+      {
+        name: "idle-worker-input",
+        title: "Idle PM (worker input)",
+        overrides: {
+          runtime: baseRuntime,
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:59:00.000Z",
+          pendingSubagentRequest: "user_input" as const,
+        },
+        expectedStatus: "idle",
+        expectedClass: "bg-sidebar-muted-foreground",
+      },
+      {
+        name: "idle-own-input",
+        title: "Idle PM (own input)",
+        overrides: {
+          runtime: baseRuntime,
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:59:00.000Z",
+          hasPendingUserInput: true,
+        },
+        expectedStatus: "attention",
+        expectedClass: "bg-warning",
+      },
     ] as const;
 
     const projectsWithLeads = specs.map((spec, index) => {
@@ -4005,13 +4041,16 @@ describe("PM sidebar hub", () => {
       const lead = {
         ...threadShell(proj.id, 900 + index),
         title: spec.title,
-        pinnedAt: `2026-11-30T18:0${index}:00.000Z`,
+        pinnedAt: `2026-11-30T18:${String(index).padStart(2, "0")}:00.000Z`,
         ...spec.overrides,
       };
       return { proj: { ...proj, leadThreadId: lead.id }, lead, spec };
     });
 
-    const idlePm = projectsWithLeads.find((entry) => entry.spec.name === "idle")!.lead;
+    const leadBySpec = (name: (typeof specs)[number]["name"]) =>
+      projectsWithLeads.find((entry) => entry.spec.name === name)!.lead;
+
+    const idlePm = leadBySpec("idle");
     const activeSubagent = {
       ...threadShell(idlePm.projectId, 950),
       title: "Background worker",
@@ -4023,10 +4062,48 @@ describe("PM sidebar hub", () => {
       runtime: { ...baseRuntime, status: "running" as const },
     };
 
+    const workerApprovalPm = leadBySpec("idle-worker-approval");
+    const approvalWorker = {
+      ...threadShell(workerApprovalPm.projectId, 951),
+      title: "Approval worker",
+      delegatedFrom: {
+        environmentId: workerApprovalPm.environmentId,
+        threadId: workerApprovalPm.id,
+        title: workerApprovalPm.title,
+      },
+      lineage: {
+        rootThreadId: workerApprovalPm.id,
+        parentThreadId: workerApprovalPm.id,
+        relationshipToParent: "subagent" as const,
+      },
+      hasPendingApprovals: true,
+      runtime: { ...baseRuntime, status: "running" as const },
+    };
+
+    const workerInputPm = leadBySpec("idle-worker-input");
+    const inputWorker = {
+      ...threadShell(workerInputPm.projectId, 952),
+      title: "Input worker",
+      delegatedFrom: {
+        environmentId: workerInputPm.environmentId,
+        threadId: workerInputPm.id,
+        title: workerInputPm.title,
+      },
+      lineage: {
+        rootThreadId: workerInputPm.id,
+        parentThreadId: workerInputPm.id,
+        relationshipToParent: "subagent" as const,
+      },
+      hasPendingUserInput: true,
+      runtime: { ...baseRuntime, status: "running" as const },
+    };
+
     vi.mocked(useProjects).mockReturnValue(projectsWithLeads.map((entry) => entry.proj));
     vi.mocked(useQuietThreadShells).mockReturnValue([
       ...projectsWithLeads.map((entry) => entry.lead),
       activeSubagent,
+      approvalWorker,
+      inputWorker,
     ]);
 
     await using screen = await render(

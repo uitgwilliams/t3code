@@ -1041,13 +1041,14 @@ export const SIDEBAR_LEAD_DOT_CLASS_NAME: Record<SidebarLeadDotStatus, string> =
 };
 
 /**
- * Own-state status for the PM hub row dot: splits running thread-waits from
- * runtime-idle so only requests needing the user show amber, and Done clears on visit.
+ * Own-state status for the PM hub row dot: ignores subagent request rollups and splits
+ * running thread-waits from runtime-idle so only requests on the PM itself show amber,
+ * and Done clears on visit.
  */
 export function resolveSidebarLeadDotStatus(
   thread: ThreadStatusInput & SidebarThreadStatusInput,
 ): SidebarLeadDotStatus {
-  const status = resolveSidebarRowStatus(thread);
+  const status = resolveSidebarRowStatus({ ...thread, pendingSubagentRequest: null });
   switch (status) {
     case "approval":
     case "input":
