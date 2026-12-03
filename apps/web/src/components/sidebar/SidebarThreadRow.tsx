@@ -277,22 +277,40 @@ function terminalProcessLabel(count: number, resolve: MessageResolver): string {
 
 const SUBAGENT_STACK_LIMIT = 3;
 
-function SidebarSubagentStack(props: { thread: SidebarThreadSummary }) {
+function SidebarSubagentStack(props: {
+  thread: SidebarThreadSummary;
+  compact?: boolean | undefined;
+}) {
   const gt = useGT();
   const agents = props.thread.activeSubagents;
   if (agents.length === 0) return null;
+  const label = gt(
+    "{count, plural, one {{count} subagent working} other {{count} subagents working}}",
+    {
+      count: agents.length,
+    },
+  );
+  if (props.compact) {
+    return (
+      <SharedTooltipTrigger
+        render={
+          <span
+            role="img"
+            aria-label={label}
+            className="inline-flex min-w-0 shrink items-center gap-0.5 truncate text-secondary-label text-xs tabular-nums"
+          />
+        }
+        side="top"
+        label={label}
+      >
+        <BotIcon aria-hidden className="size-3 shrink-0 text-icon-muted" />
+        {agents.length}
+      </SharedTooltipTrigger>
+    );
+  }
   const hidden = agents.length - SUBAGENT_STACK_LIMIT;
   return (
-    <span
-      role="img"
-      aria-label={gt(
-        "{count, plural, one {{count} subagent working} other {{count} subagents working}}",
-        {
-          count: agents.length,
-        },
-      )}
-      className="inline-flex shrink-0 items-center -space-x-1"
-    >
+    <span role="img" aria-label={label} className="inline-flex shrink-0 items-center -space-x-1">
       {agents.slice(0, SUBAGENT_STACK_LIMIT).map((agent) => (
         <EnvironmentSubagentAvatar
           key={agent.id}
@@ -1434,10 +1452,19 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       : gt("{count, plural, one {{count} linked issue} other {{count} linked issues}}", {
           count: issueCount,
         });
+  const inFolderVariant = variant === "folder" || variant === "folder-multiline";
+  const isOrdinaryFolderRow =
+    inFolderVariant &&
+    !props.leadDetails &&
+    !props.leadRelated &&
+    !props.leadLabel &&
+    !props.nested &&
+    !props.isPinned;
   const issueBadge = firstIssue ? (
     <ThreadLinkBadge
       control={
         <InlineButton
+          className={isOrdinaryFolderRow ? "min-w-0 shrink" : undefined}
           aria-label={issueLabel}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => {
@@ -1548,18 +1575,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       </SharedTooltipTrigger>
     );
   // A worktree's own icon names its branch too, so icon only keeps it for worktree threads.
+  const compactBranchClassName = isOrdinaryFolderRow
+    ? "inline-flex min-w-0 shrink-[100] items-center truncate"
+    : "inline-flex shrink-0 items-center";
   const compactBranch = checkoutThread.worktreePath?.trim() ? (
-    <span className="inline-flex shrink-0 items-center">
+    <span className={compactBranchClassName}>
       <ThreadWorktreeIndicator thread={checkoutThread} />
     </span>
   ) : checkoutThread.branch ? (
     <SharedTooltipTrigger
       render={
-        <span
-          role="img"
-          aria-label={checkoutThread.branch}
-          className="inline-flex shrink-0 items-center"
-        />
+        <span role="img" aria-label={checkoutThread.branch} className={compactBranchClassName} />
       }
       side="top"
       label={checkoutThread.branch}
@@ -1571,14 +1597,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const branchName = checkoutThread.branch ? (
     <MiddleTruncate value={checkoutThread.branch} showTitle={false} />
   ) : null;
-  const inFolderVariant = variant === "folder" || variant === "folder-multiline";
-  const isOrdinaryFolderRow =
-    inFolderVariant &&
-    !props.leadDetails &&
-    !props.leadRelated &&
-    !props.leadLabel &&
-    !props.nested &&
-    !props.isPinned;
   const providerIcon = (
     <SidebarProviderStack
       thread={thread}
@@ -1596,20 +1614,28 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   );
   const subagentsBadge =
     thread.activeSubagents.length > 0 ? (
-      <SidebarSubagentStack thread={thread} />
+      <SidebarSubagentStack thread={thread} compact={isOrdinaryFolderRow} />
     ) : runningSubagents > 0 ? (
       <SharedTooltipTrigger
         render={
           <span
             role="img"
             aria-label={subagentsLabel}
-            className="inline-flex shrink-0 items-center gap-1 text-secondary-label text-xs"
+            className={cn(
+              "inline-flex items-center text-secondary-label text-xs",
+              isOrdinaryFolderRow
+                ? "min-w-0 shrink gap-0.5 truncate tabular-nums"
+                : "shrink-0 gap-1",
+            )}
           />
         }
         side="top"
         label={subagentsLabel}
       >
-        <BotIcon aria-hidden className="size-3.5 shrink-0 text-icon-muted" />
+        <BotIcon
+          aria-hidden
+          className={cn("shrink-0 text-icon-muted", isOrdinaryFolderRow ? "size-3" : "size-3.5")}
+        />
         {runningSubagents}
       </SharedTooltipTrigger>
     ) : null;
@@ -1694,13 +1720,27 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </span>
         );
       case "terminals":
-        return runningTerminalIds.length > 0 ? terminalStatusIcon : null;
+        return runningTerminalIds.length > 0 ? (
+          isOrdinaryFolderRow ? (
+            <span className="inline-flex min-w-0 shrink items-center overflow-hidden">
+              {terminalStatusIcon}
+            </span>
+          ) : (
+            terminalStatusIcon
+          )
+        ) : null;
       case "subagents":
         return subagentsBadge;
       case "pullRequest":
         return prBadge;
       case "issues":
-        return issueBadge;
+        return issueBadge && isOrdinaryFolderRow ? (
+          <span className="inline-flex min-w-0 shrink-[100] items-center truncate">
+            {issueBadge}
+          </span>
+        ) : (
+          issueBadge
+        );
       case "agents":
         return (
           <span aria-hidden className="pointer-events-none inline-flex shrink-0 items-center gap-1">
@@ -1772,7 +1812,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         ? {
             lines: {
               top: [],
-              // Ordinary folder rows stay single-line, keeping visible metadata compact and inline beside the title.
               middle: [...withoutFolderItems(layout[titleLine]), ...otherFolderLinesTokens].filter(
                 (token) => token.id !== "spacer",
               ),
@@ -2584,7 +2623,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 rowSurfaceClassName,
                 multiline
                   ? "flex flex-col justify-center px-2.5 py-1.5"
-                  : "flex h-9 items-center gap-2.5 px-2.5",
+                  : cn("flex h-9 items-center px-2.5", isOrdinaryFolderRow ? "gap-1.5" : "gap-2.5"),
                 // Lines titles up with the folder name, past its chevron.
                 inFolder && !props.leadRelated && "ps-9",
                 isDimmedRow && "opacity-55 hover:opacity-100 focus-visible:opacity-100",
@@ -2620,7 +2659,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 ) : null}
               </span>
             )}
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            <div
+              className={cn(
+                "flex min-w-0 flex-1 items-center overflow-hidden",
+                isOrdinaryFolderRow ? "gap-1" : "gap-1.5",
+              )}
+            >
               {draftIndicator}
               {title}
               {!multiline ? props.leadLabel : null}

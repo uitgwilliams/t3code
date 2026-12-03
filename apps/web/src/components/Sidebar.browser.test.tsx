@@ -43,12 +43,14 @@ import {
   DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
   IssueTrackerKind,
+  NodeId,
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2GetShellSnapshotError,
   type LocalApi,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadFamily,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ServerProvider,
   ThreadId,
@@ -4470,4 +4472,210 @@ describe("PM sidebar hub", () => {
       }
     },
   );
+
+  it("degrades heavy inline folder row metadata at 16rem width without clipping the PR badge or provider icon", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: true,
+      boringSidebarMultilineRows: true,
+      sidebarRowLayout: {
+        top: ["projectIcon", "title", "spacer", "time"],
+        middle: ["projectName"],
+        bottom: [
+          "environment:wide",
+          "branch:wide",
+          "spacer",
+          "terminals",
+          "subagents",
+          "pullRequest",
+          "issues",
+          "agents",
+        ],
+        hidden: [],
+      },
+    });
+
+    const folderProject = { ...project("heavy-folder-row-repo"), title: "Dispatcher" };
+    const envId = folderProject.environmentId;
+    const claudeId = ProviderInstanceId.make("claudeAgent");
+    const codexId = ProviderInstanceId.make("codex");
+    const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
+    const makeProvider = (instanceId: ProviderInstanceId, driver: string) =>
+      decodeServerProvider({
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-11-30T18:00:00.000Z",
+        models: [],
+      });
+    const entries = deriveProviderInstanceEntries([
+      makeProvider(claudeId, "claudeAgent"),
+      makeProvider(codexId, "codex"),
+    ]);
+    vi.mocked(deriveProviderEntriesByEnvironment).mockReturnValue(
+      new Map([
+        [
+          envId as string,
+          new Map(entries.map((entry) => [entry.instanceId as string, entry] as const)),
+        ],
+      ]),
+    );
+    stack.defer(() => vi.mocked(deriveProviderEntriesByEnvironment).mockRestore());
+    const registry = AtomRegistry.make();
+    stack.defer(() => registry.dispose());
+    const previousServerConfigs = vi.mocked(useServerConfigs).getMockImplementation();
+    stack.defer(() => {
+      if (previousServerConfigs) {
+        vi.mocked(useServerConfigs).mockImplementation(previousServerConfigs);
+      }
+    });
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [envId, { environment: { capabilities: {} } } as unknown as EnvironmentServerConfig],
+      ]),
+    );
+
+    const heavyFolderThread = {
+      ...threadShell(folderProject.id, 484),
+      title: "Heavy folder row with branch, terminal, four subagents, PR, and long issue key",
+      branch: "g3/folder-row-oneline-heavy-metadata-overflow",
+      modelSelection: { instanceId: codexId, model: "gpt-5.4" },
+      providerInstanceHistory: [claudeId, codexId],
+      activeSubagents: [
+        {
+          id: NodeId.make("sub-1"),
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexId,
+        },
+        {
+          id: NodeId.make("sub-2"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: claudeId,
+        },
+        {
+          id: NodeId.make("sub-3"),
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexId,
+        },
+        {
+          id: NodeId.make("sub-4"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: claudeId,
+        },
+      ],
+      pullRequests: [
+        {
+          host: "github.com",
+          repository: "uitgwilliams/t3code",
+          number: 76,
+          url: "https://github.com/uitgwilliams/t3code/pull/76",
+          source: "manual" as const,
+          linkedAt: "2026-11-30T18:00:00.000Z",
+          snapshot: null,
+          stack: null,
+        },
+      ],
+      issues: [
+        {
+          tracker: IssueTrackerKind.make("linear"),
+          host: "linear.app",
+          scope: "PLATFORM",
+          key: "PLATFORM-123456789",
+          projectId: folderProject.id,
+          url: "https://linear.app/issue/PLATFORM-123456789",
+          source: "manual" as const,
+          linkedAt: "2026-11-30T18:00:00.000Z",
+          displayKey: "PLATFORM-123456789",
+          title: "Very long linked issue key for narrow sidebar overflow check",
+        },
+      ],
+    };
+
+    const runningTerminals = ["term-heavy-1"];
+    vi.mocked(useThreadRunningTerminalIds).mockImplementation(({ threadId }) =>
+      threadId === heavyFolderThread.id ? runningTerminals : [],
+    );
+    stack.defer(() => vi.mocked(useThreadRunningTerminalIds).mockRestore());
+
+    vi.mocked(useProjects).mockReturnValue([folderProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([heavyFolderThread]);
+
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <SidebarProvider>
+          <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+          </div>
+        </SidebarProvider>
+      </RegistryContext.Provider>,
+    );
+
+    const titleEl = screen.getByText(heavyFolderThread.title, { exact: true }).element();
+    await expect.element(screen.getByText(heavyFolderThread.title, { exact: true })).toBeVisible();
+    const rowKey = scopedThreadKey(
+      scopeThreadRef(heavyFolderThread.environmentId, heavyFolderThread.id),
+    );
+    const rowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${rowKey}"]`)!;
+    const rowRect = rowEl.getBoundingClientRect();
+    const titleRect = titleEl.getBoundingClientRect();
+    const containerEl = titleEl.parentElement!;
+    const containerRect = containerEl.getBoundingClientRect();
+
+    expect(Math.round(rowRect.height)).toBe(36);
+    expect(titleRect.width).toBeGreaterThanOrEqual(47);
+    expect(titleEl.scrollWidth).toBeGreaterThan(titleEl.clientWidth);
+    expect(containerEl.scrollWidth).toBeLessThanOrEqual(containerEl.clientWidth + 1);
+
+    const subagentEl = rowEl.querySelector<HTMLElement>(
+      '[role="img"][aria-label="4 subagents working"]',
+    );
+    expect(subagentEl).not.toBeNull();
+    expect(subagentEl!.querySelectorAll("svg")).toHaveLength(1);
+    expect(subagentEl!.textContent).toBe("4");
+
+    const prBadgeEl = rowEl.querySelector<HTMLElement>(
+      'a[href="https://github.com/uitgwilliams/t3code/pull/76"]',
+    );
+    expect(prBadgeEl).not.toBeNull();
+    const prRect = prBadgeEl!.getBoundingClientRect();
+    expect(prRect.width).toBeGreaterThan(0);
+    expect(prBadgeEl!.scrollWidth).toBeLessThanOrEqual(prBadgeEl!.clientWidth + 1);
+    expect(prRect.left).toBeGreaterThanOrEqual(rowRect.left);
+    expect(prRect.right).toBeLessThanOrEqual(rowRect.right);
+    expect(prRect.right).toBeLessThanOrEqual(containerRect.right + 1);
+    expect(prRect.top).toBeGreaterThanOrEqual(rowRect.top);
+    expect(prRect.bottom).toBeLessThanOrEqual(rowRect.bottom);
+
+    const issueBadgeEl = rowEl.querySelector<HTMLElement>(
+      'button[aria-label^="Issue PLATFORM-123456789"]',
+    );
+    expect(issueBadgeEl).not.toBeNull();
+    const issueSlot = issueBadgeEl!.parentElement!;
+    const providerSlot = issueSlot.nextElementSibling as HTMLElement | null;
+    expect(providerSlot).not.toBeNull();
+    expect(providerSlot!.querySelectorAll("svg")).toHaveLength(1);
+    const iconRect = providerSlot!.getBoundingClientRect();
+    expect(iconRect.width).toBeGreaterThan(0);
+    expect(iconRect.left).toBeGreaterThanOrEqual(rowRect.left);
+    expect(iconRect.right).toBeLessThanOrEqual(rowRect.right);
+    expect(iconRect.right).toBeLessThanOrEqual(containerRect.right + 1);
+    expect(iconRect.top).toBeGreaterThanOrEqual(rowRect.top);
+    expect(iconRect.bottom).toBeLessThanOrEqual(rowRect.bottom);
+  });
 });

@@ -90,10 +90,11 @@ function BoringSidebarMultilineRow() {
   return (
     <SettingsRow
       {...searchableSetting("boring-sidebar-multiline")}
+      title={gt("Two-line folder rows (legacy)")}
       devicePreference
       className="px-0 py-2 sm:px-0"
       description={gt(
-        "Show folder threads on two lines: the title, then the items you place on the sidebar thread card in Appearance.",
+        "Ordinary project folder threads stay on one line with inline metadata. Kept for compatibility; this switch currently has no visible effect.",
       )}
       control={
         <Switch
