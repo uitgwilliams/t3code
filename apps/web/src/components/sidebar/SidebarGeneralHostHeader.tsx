@@ -1,6 +1,12 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId } from "@t3tools/contracts";
-import { ChevronDownIcon, PlusIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
+  CircleDashedIcon,
+  PlusIcon,
+} from "lucide-react";
 import { msg, useGT, useMessages } from "gt-react";
 import { memo } from "react";
 
@@ -8,7 +14,11 @@ import { cn } from "~/lib/utils";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { useUiStateStore } from "../../uiStateStore";
-import { resolveSidebarFolderDot, resolveThreadLastVisitedAt } from "../Sidebar.logic";
+import {
+  resolveSidebarFolderDot,
+  resolveSidebarLeadDotStatus,
+  resolveThreadLastVisitedAt,
+} from "../Sidebar.logic";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -49,6 +59,97 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
   const nowMinute = useNowMinute();
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const { host, collapsed } = props;
+
+  let working = 0;
+  let waiting = 0;
+  let failed = 0;
+  let done = 0;
+  for (const thread of host.allThreads) {
+    const withVisited = {
+      ...thread,
+      lastVisitedAt: resolveThreadLastVisitedAt(
+        thread.lastVisitedAt,
+        localLastVisitedAtById[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))],
+      ),
+    };
+    switch (resolveSidebarLeadDotStatus(withVisited)) {
+      case "working":
+        working += 1;
+        break;
+      case "attention":
+      case "waiting":
+        waiting += 1;
+        break;
+      case "done":
+        done += 1;
+        break;
+      case "failed":
+        failed += 1;
+        break;
+      case "idle":
+        break;
+    }
+  }
+
+  const countItems = [
+    working > 0
+      ? {
+          key: "working",
+          count: working,
+          label: gt("{count} working", { count: working }),
+          Icon: CircleDashedIcon,
+          iconClassName: "text-info-foreground",
+        }
+      : null,
+    waiting > 0
+      ? {
+          key: "waiting",
+          count: waiting,
+          label: gt("{count} waiting", { count: waiting }),
+          Icon: CircleAlertIcon,
+          iconClassName: "text-warning-foreground",
+        }
+      : null,
+    done > 0
+      ? {
+          key: "done",
+          count: done,
+          label: gt("{count} done", { count: done }),
+          Icon: CircleCheckIcon,
+          iconClassName: "text-success-foreground",
+        }
+      : null,
+    failed > 0
+      ? {
+          key: "failed",
+          count: failed,
+          label: gt("{count} failed", { count: failed }),
+          Icon: CircleAlertIcon,
+          iconClassName: "text-error-foreground",
+        }
+      : null,
+  ].filter((item) => item !== null);
+
+  const statusSummary =
+    countItems.length > 0 ? (
+      <span
+        data-testid="sidebar-general-host-summary"
+        className="inline-flex shrink-0 items-center gap-2 text-xs tabular-nums text-sidebar-muted-foreground"
+      >
+        {countItems.map(({ key, count, label, Icon, iconClassName }) => (
+          <SharedTooltipTrigger
+            key={key}
+            render={
+              <span role="img" aria-label={label} className="inline-flex items-center gap-0.75" />
+            }
+            label={label}
+          >
+            <Icon className={cn("size-3 shrink-0", iconClassName)} aria-hidden />
+            <span>{count}</span>
+          </SharedTooltipTrigger>
+        ))}
+      </span>
+    ) : null;
 
   const dot =
     host.hiddenThreads.length > 0
@@ -110,22 +211,20 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
           />
           <span
             className={cn(
-              "shrink-0 font-semibold",
+              "min-w-0 truncate font-semibold",
               host.online ? "text-sidebar-foreground" : "text-sidebar-muted-foreground",
             )}
           >
             {host.label}
           </span>
           {host.online ? (
-            <span className="inline-flex min-w-0 flex-1 items-center gap-1 truncate text-2xs font-normal text-sidebar-muted-foreground">
-              <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />
-              {gt("Online")}
-            </span>
+            <span className="min-w-0 flex-1" />
           ) : (
-            <span className="min-w-0 flex-1 truncate text-2xs font-normal text-warning-foreground">
+            <span className="min-w-0 flex-1 truncate text-2xs font-normal text-sidebar-muted-foreground">
               {offlineStatusLabel}
             </span>
           )}
+          {statusSummary}
           {dot ? (
             <span
               data-host-status-dot={dot}

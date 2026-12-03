@@ -52,6 +52,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ServerProvider,
   ThreadId,
   type ScopedThreadRef,
@@ -2571,7 +2572,11 @@ describe("PM sidebar hub", () => {
     ];
     expect(hostHeaders).toHaveLength(2);
     expect(hostHeaders[0]?.textContent).toContain("Server");
-    expect(hostHeaders[0]?.textContent).toContain("Online");
+    expect(hostHeaders[0]?.textContent).not.toContain("Online");
+    expect(hostHeaders[0]?.querySelector(".bg-success")).toBeNull();
+    expect(
+      hostHeaders[0]?.querySelector('[data-testid="sidebar-general-host-summary"]'),
+    ).toBeNull();
     expect(hostHeaders[0]?.getAttribute("data-offline")).toBeNull();
     expect(hostHeaders[1]?.textContent).toContain("MacBook");
     expect(hostHeaders[1]?.textContent).toContain("Offline · seen 2h ago");
@@ -4858,12 +4863,21 @@ describe("sidebar folder and General host nesting", () => {
         updatedAt: "2026-11-30T18:55:00.000Z",
       },
     });
-    const serverIdle = makeThreadFixture({
-      id: ThreadId.make("gen-nest-srv-idle"),
+    const serverDone = makeThreadFixture({
+      id: ThreadId.make("gen-nest-srv-done"),
       environmentId: serverEnv,
       projectId: serverGeneral.id,
-      title: "Server idle chat",
-      updatedAt: "2026-11-30T18:50:00.000Z",
+      title: "Server done chat",
+      latestRun: {
+        runId: RunId.make("run-gen-nest-srv-done"),
+        status: "completed",
+        requestedAt: "2026-11-30T18:51:00.000Z",
+        startedAt: "2026-11-30T18:51:00.000Z",
+        completedAt: "2026-11-30T18:52:00.000Z",
+        assistantMessageId: null,
+      },
+      lastVisitedAt: "2026-11-30T18:50:00.000Z",
+      updatedAt: "2026-11-30T18:52:00.000Z",
     });
     const macAttention = makeThreadFixture({
       id: ThreadId.make("gen-nest-mac-attention"),
@@ -4908,7 +4922,7 @@ describe("sidebar folder and General host nesting", () => {
     vi.mocked(useQuietThreadShells).mockReturnValue([
       serverWorking,
       serverFailed,
-      serverIdle,
+      serverDone,
       macAttention,
       macIdle,
     ]);
@@ -4957,7 +4971,16 @@ describe("sidebar folder and General host nesting", () => {
       serverToggle.getBoundingClientRect().left + 8,
     );
 
-    // Collapse uit-gwserver host: hides its threads, persists per-host, keeps + and Online, shows worst-status (failed) + count (3).
+    // Connected host headers omit "Online" and show status summary counts matching PM rows.
+    expect(serverHostLi.textContent).not.toContain("Online");
+    expect(macHostLi.textContent).not.toContain("Online");
+    expect(serverHostLi.querySelector(".bg-success")).toBeNull();
+    expect(serverHostLi.querySelector('[role="img"][aria-label="1 working"]')).not.toBeNull();
+    expect(serverHostLi.querySelector('[role="img"][aria-label="1 failed"]')).not.toBeNull();
+    expect(serverHostLi.querySelector('[role="img"][aria-label="1 done"]')).not.toBeNull();
+    expect(macHostLi.querySelector('[role="img"][aria-label="1 waiting"]')).not.toBeNull();
+
+    // Collapse uit-gwserver host: hides its threads, persists per-host, keeps +, omits Online, shows worst-status (failed) + count (3).
     await userEvent.click(serverToggle);
     expect(serverToggle.getAttribute("aria-expanded")).toBe("false");
     expect(useUiStateStore.getState().projectExpandedById[`general-host:${serverEnv}`]).toBe(false);
@@ -4965,7 +4988,7 @@ describe("sidebar folder and General host nesting", () => {
       .element(screen.getByText(serverWorking.title, { exact: true }))
       .not.toBeInTheDocument();
     await expect.element(screen.getByText(macAttention.title, { exact: true })).toBeVisible();
-    expect(serverHostLi.textContent).toContain("Online");
+    expect(serverHostLi.textContent).not.toContain("Online");
     await expect
       .element(screen.getByRole("button", { name: "New chat on uit-gwserver" }))
       .toBeEnabled();
