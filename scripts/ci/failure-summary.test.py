@@ -326,6 +326,20 @@ class FailureSummaryTests(unittest.TestCase):
                     "testResults": [],
                 }
             ).encode("utf-8"),
+            json.dumps(
+                {
+                    "success": False,
+                    "numFailedTests": -1,
+                    "testResults": [],
+                }
+            ).encode("utf-8"),
+            json.dumps(
+                {
+                    "success": False,
+                    "numFailedTestSuites": -1,
+                    "testResults": [],
+                }
+            ).encode("utf-8"),
         ]
         for idx, payload in enumerate(bad_payloads):
             with self.subTest(idx=idx), tempfile.TemporaryDirectory() as tmp:
@@ -477,6 +491,376 @@ class FailureSummaryTests(unittest.TestCase):
                 (tee_both_reports / "failed-steps.tsv").read_text(encoding="utf-8"),
                 "tee-both\tTee both\t7\n",
             )
+
+    def test_partial_vitest_report_declared_2_extracted_1_merges_and_dedupes_log(self) -> None:
+        workspace = Path("/work/t3code")
+
+        # Subtest 1: declared 2 failed tests across 2 suites, JSON has only 1 usable assertion.
+        with self.subTest("missing_second_assertion"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 2,
+                "numFailedTestSuites": 2,
+                "numPassedTests": 10,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/first.test.ts",
+                        "status": "failed",
+                        "assertionResults": [
+                            {
+                                "ancestorTitles": ["suite"],
+                                "title": "test 1",
+                                "fullName": "suite test 1",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: first boom"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  unit  src/first.test.ts > suite > test 1",
+                        " FAIL  unit  src/second.test.ts > suite > test 2",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            parsed = summary.parse_vitest_json(reports / "vitest-web-unit.json", workspace)
+            assert parsed is not None
+            self.assertFalse(parsed["is_complete"])
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **2** test(s) across **2** file(s) (10 passed).", md)
+            self.assertEqual(md.count("apps/web/src/first.test.ts"), 1)
+            self.assertIn(
+                "- `apps/web/src/first.test.ts` — suite test 1 (`AssertionError: first boom`)",
+                md,
+            )
+            self.assertIn("- `apps/web/src/second.test.ts` — suite &gt; test 2", md)
+
+        # Subtest 2: declared 2 failed tests in 1 suite, second assertion in JSON has no name/message.
+        with self.subTest("unusable_second_assertion"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 2,
+                "numFailedTestSuites": 1,
+                "numPassedTests": 5,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/same.test.ts",
+                        "status": "failed",
+                        "assertionResults": [
+                            {
+                                "fullName": "alpha fails",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: alpha"],
+                            },
+                            {"status": "failed"},
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  apps/web/src/same.test.ts > alpha fails",
+                        " FAIL  apps/web/src/same.test.ts > beta fails",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertEqual(md.count("alpha fails"), 1)
+            self.assertIn("- `apps/web/src/same.test.ts` — beta fails", md)
+            self.assertNotIn("unnamed", md)
+
+        # Subtest 3: declared 2 failed tests, JSON has 1, log has only unstructured crash tail.
+        with self.subTest("unstructured_crash_tail"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 2,
+                "numFailedTestSuites": 1,
+                "numPassedTests": 3,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/first.test.ts",
+                        "status": "failed",
+                        "assertionResults": [
+                            {
+                                "fullName": "first fails",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: first"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "FATAL ERROR: Reached heap limit Allocation failed\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("`apps/web/src/first.test.ts` — first fails (`AssertionError: first`)", md)
+            self.assertIn("FATAL ERROR: Reached heap limit Allocation failed", md)
+
+    def test_suite_level_failure_with_no_assertions(self) -> None:
+        workspace = Path("/work/t3code")
+
+        # Complete suite-level import error (0 assertions) must be treated as complete and skip log.
+        with self.subTest("complete_suite_load_error_skips_log"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 0,
+                "numFailedTestSuites": 1,
+                "numPassedTests": 4,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/broken.test.ts",
+                        "status": "failed",
+                        "message": "Error: Cannot find module './missing'",
+                        "assertionResults": [],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                " FAIL  apps/web/src/sentinel.test.ts > log should be skipped\n",
+                encoding="utf-8",
+            )
+
+            parsed = summary.parse_vitest_json(reports / "vitest-web-unit.json", workspace)
+            assert parsed is not None
+            self.assertTrue(parsed["is_complete"])
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **0** test(s) across **1** file(s) (4 passed).", md)
+            self.assertIn(
+                "- `apps/web/src/broken.test.ts` — suite failed to load (`Error: Cannot find module './missing'`)",
+                md,
+            )
+            self.assertNotIn("sentinel.test.ts", md)
+
+        # Partial suite-level report (declared 2 failed suites, only 1 in JSON) merges & dedupes log.
+        with self.subTest("partial_suite_load_errors_merge_log"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 0,
+                "numFailedTestSuites": 2,
+                "numPassedTests": 0,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/broken-1.test.ts",
+                        "status": "failed",
+                        "message": "Error: Cannot find module './a'",
+                        "assertionResults": [],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  apps/web/src/broken-1.test.ts [ apps/web/src/broken-1.test.ts ]",
+                        " FAIL  apps/web/src/broken-2.test.ts [ apps/web/src/broken-2.test.ts ]",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **0** test(s) across **2** file(s) (0 passed).", md)
+            self.assertEqual(md.count("apps/web/src/broken-1.test.ts"), 1)
+            self.assertIn(
+                "- `apps/web/src/broken-1.test.ts` — suite failed to load (`Error: Cannot find module './a'`)",
+                md,
+            )
+            self.assertIn("- `apps/web/src/broken-2.test.ts`", md)
+
+        # Declared 1 failed test and 2 failed suites, JSON only has the failed assertion -> merges suite error.
+        with self.subTest("missing_second_failed_suite_merges_log"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 1,
+                "numFailedTestSuites": 2,
+                "numPassedTests": 3,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/first.test.ts",
+                        "status": "failed",
+                        "assertionResults": [
+                            {
+                                "fullName": "fails once",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: boom"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  apps/web/src/first.test.ts > fails once",
+                        " FAIL  apps/web/src/import-crash.test.ts [ apps/web/src/import-crash.test.ts ]",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertEqual(md.count("apps/web/src/first.test.ts"), 1)
+            self.assertIn("- `apps/web/src/import-crash.test.ts`", md)
+
+    def test_missing_declared_counts_merges_log_and_deduplicates(self) -> None:
+        workspace = Path("/work/t3code")
+        variants = [
+            ("both_missing", {}),
+            ("missing_suite_count", {"numFailedTests": 1}),
+            ("missing_test_count", {"numFailedTestSuites": 1}),
+        ]
+        for label, extra_counts in variants:
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                reports = Path(tmp)
+                report = {
+                    "success": False,
+                    **extra_counts,
+                    "testResults": [
+                        {
+                            "name": "/work/t3code/apps/web/src/a.test.ts",
+                            "status": "failed",
+                            "assertionResults": [
+                                {
+                                    "fullName": "test one",
+                                    "status": "failed",
+                                    "failureMessages": ["AssertionError: one"],
+                                }
+                            ],
+                        }
+                    ],
+                }
+                (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+                (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+                (reports / "web-unit.log").write_text(
+                    "\n".join(
+                        [
+                            " FAIL  apps/web/src/a.test.ts > test one",
+                            " FAIL  apps/web/src/b.test.ts > test two",
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+                parsed = summary.parse_vitest_json(reports / "vitest-web-unit.json", workspace)
+                assert parsed is not None
+                self.assertFalse(parsed["is_complete"])
+
+                md = summary.render_summary("Check", reports, workspace)
+                self.assertEqual(md.count("apps/web/src/a.test.ts"), 1)
+                self.assertIn("- `apps/web/src/a.test.ts` — test one (`AssertionError: one`)", md)
+                self.assertIn("- `apps/web/src/b.test.ts` — test two", md)
+
+        # Missing declared counts with no log still renders extracted report failures.
+        with self.subTest("missing_counts_no_log"), tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/only.test.ts",
+                        "status": "failed",
+                        "assertionResults": [
+                            {
+                                "fullName": "only failure",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: only"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **1** test(s) across **1** file(s).", md)
+            self.assertIn("- `apps/web/src/only.test.ts` — only failure (`AssertionError: only`)", md)
+
+    def test_complete_vitest_report_skips_log(self) -> None:
+        workspace = Path("/work/t3code")
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            report = {
+                "success": False,
+                "numFailedTests": 2,
+                "numFailedTestSuites": 1,
+                "numPassedTests": 12,
+                "testResults": [
+                    {
+                        "name": "/work/t3code/apps/web/src/complete.test.ts",
+                        "status": "failed",
+                        "assertionResults": [
+                            {
+                                "fullName": "first failure",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: one"],
+                            },
+                            {
+                                "fullName": "second failure",
+                                "status": "failed",
+                                "failureMessages": ["AssertionError: two"],
+                            },
+                        ],
+                    }
+                ],
+            }
+            (reports / "vitest-web-unit.json").write_text(json.dumps(report), encoding="utf-8")
+            (reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+            (reports / "web-unit.log").write_text(
+                "\n".join(
+                    [
+                        " FAIL  apps/web/src/complete.test.ts > first failure",
+                        " FAIL  apps/web/src/log-only-sentinel.test.ts > must not appear",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            parsed = summary.parse_vitest_json(reports / "vitest-web-unit.json", workspace)
+            assert parsed is not None
+            self.assertTrue(parsed["is_complete"])
+
+            md = summary.render_summary("Check", reports, workspace)
+            self.assertIn("Failed: **2** test(s) across **1** file(s) (12 passed).", md)
+            self.assertIn("- `apps/web/src/complete.test.ts` — first failure (`AssertionError: one`)", md)
+            self.assertIn("- `apps/web/src/complete.test.ts` — second failure (`AssertionError: two`)", md)
+            self.assertNotIn("log-only-sentinel.test.ts", md)
 
 
 if __name__ == "__main__":
