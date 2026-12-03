@@ -486,7 +486,7 @@ describe("resolveSidebarLeadDotStatus", () => {
     for (const thread of needsYouCases) {
       const dot = resolveSidebarLeadDotStatus(thread);
       expect(dot).toBe("attention");
-      expect(SIDEBAR_LEAD_DOT_CLASS_NAME[dot]).toBe("bg-warning");
+      expect(SIDEBAR_LEAD_DOT_CLASS_NAME.attention).toBe("bg-warning");
     }
 
     for (const kind of ["user_input", "command"] as const) {
@@ -513,40 +513,39 @@ describe("resolveSidebarLeadDotStatus", () => {
     expect(
       resolveSidebarLeadDotStatus({ ...unseenFailed, runtime: { ...baseRuntime, status: "idle" } }),
     ).toBe("failed");
-    // Once opened, a dated failure settles to idle rather than staying red.
+    // Once opened, a dated failure clears the dot.
     expect(
       resolveSidebarLeadDotStatus({ ...unseenFailed, lastVisitedAt: "2026-03-09T10:06:00.000Z" }),
-    ).toBe("idle");
+    ).toBeNull();
   });
 
-  it("maps working and waiting-on-subagents to info blue", () => {
+  it("returns null while working or waiting on subagents", () => {
     for (const status of ["preparing", "queued", "starting", "running", "waiting"] as const) {
-      const dot = resolveSidebarLeadDotStatus({
-        ...base,
-        runtime: { ...baseRuntime, status },
-      });
-      expect(dot).toBe("working");
-      expect(SIDEBAR_LEAD_DOT_CLASS_NAME[dot]).toBe("bg-info");
+      expect(
+        resolveSidebarLeadDotStatus({
+          ...base,
+          runtime: { ...baseRuntime, status },
+        }),
+      ).toBeNull();
     }
 
-    const waitingOnSubagents = resolveSidebarLeadDotStatus({
-      ...base,
-      runtime: { ...baseRuntime, status: "running" },
-      blockedOnThreadWait: true,
-    });
-    expect(waitingOnSubagents).toBe("waiting");
-    expect(SIDEBAR_LEAD_DOT_CLASS_NAME[waitingOnSubagents]).toBe("bg-info");
+    expect(
+      resolveSidebarLeadDotStatus({
+        ...base,
+        runtime: { ...baseRuntime, status: "running" },
+        blockedOnThreadWait: true,
+      }),
+    ).toBeNull();
   });
 
-  it("maps unseen completions to green and clears to muted idle once visited", () => {
+  it("maps unseen completions to info blue and clears once visited", () => {
     for (const runtime of [baseRuntime, { ...baseRuntime, status: "completed" as const }, null]) {
       const unread = { ...base, runtime, lastVisitedAt: "2026-03-09T10:01:00.000Z" };
-      expect(resolveSidebarLeadDotStatus(unread)).toBe("done");
-      expect(SIDEBAR_LEAD_DOT_CLASS_NAME.done).toBe("bg-success");
+      expect(resolveSidebarLeadDotStatus(unread)).toBe("unread");
+      expect(SIDEBAR_LEAD_DOT_CLASS_NAME.unread).toBe("bg-info");
 
       const seen = { ...base, runtime, lastVisitedAt: "2026-03-09T10:06:00.000Z" };
-      expect(resolveSidebarLeadDotStatus(seen)).toBe("idle");
-      expect(SIDEBAR_LEAD_DOT_CLASS_NAME.idle).toBe("bg-sidebar-muted-foreground");
+      expect(resolveSidebarLeadDotStatus(seen)).toBeNull();
     }
 
     for (const status of ["interrupted", "cancelled"] as const) {
@@ -556,7 +555,7 @@ describe("resolveSidebarLeadDotStatus", () => {
           latestRun: { ...makeLatestRun(), status },
           lastVisitedAt: "2026-03-09T10:01:00.000Z",
         }),
-      ).toBe("idle");
+      ).toBeNull();
     }
 
     for (const connectionPhase of ["connecting", "reconnecting", "offline"] as const) {
@@ -566,17 +565,15 @@ describe("resolveSidebarLeadDotStatus", () => {
           runtime: { ...baseRuntime, status: "running" },
           connectionPhase,
         }),
-      ).toBe("idle");
+      ).toBeNull();
     }
   });
 
   it("ignores subagent request rollups while keeping the PM's own requests", () => {
-    expect(resolveSidebarLeadDotStatus({ ...base, pendingSubagentRequest: "approval" })).toBe(
-      "idle",
-    );
-    expect(resolveSidebarLeadDotStatus({ ...base, pendingSubagentRequest: "user_input" })).toBe(
-      "idle",
-    );
+    expect(resolveSidebarLeadDotStatus({ ...base, pendingSubagentRequest: "approval" })).toBeNull();
+    expect(
+      resolveSidebarLeadDotStatus({ ...base, pendingSubagentRequest: "user_input" }),
+    ).toBeNull();
 
     expect(resolveSidebarRowStatus({ ...base, pendingSubagentRequest: "approval" })).toBe(
       "approval",

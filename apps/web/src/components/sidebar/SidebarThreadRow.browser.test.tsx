@@ -3,6 +3,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -359,6 +360,142 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     for (const label of ["2 working", "1 waiting", "1 failed", "3 done", "4 project threads"]) {
       const countEl = summary.querySelector<HTMLElement>(`[role="img"][aria-label="${label}"]`)!;
       expect(countEl.getBoundingClientRect().width).toBeGreaterThan(0);
+    }
+  });
+
+  it("renders unread-only PM dot: none while working or idle, blue for unread reply, yellow for question, red for failure", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const projectId = ProjectId.make("project-dot");
+    const completedRun = {
+      runId: RunId.make("run-pm-dot"),
+      status: "completed" as const,
+      requestedAt: "2026-11-30T18:55:00.000Z",
+      startedAt: "2026-11-30T18:55:00.000Z",
+      completedAt: "2026-11-30T18:58:00.000Z",
+      assistantMessageId: null,
+    };
+
+    const cases = [
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-dot-working"),
+          title: "Working PM",
+          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+          runtime: {
+            status: "running",
+            activeRunId: null,
+            providerInstanceId: CLAUDE_ID,
+            providerName: "Claude",
+            lastError: null,
+            updatedAt: "2026-11-30T19:00:00.000Z",
+          },
+        }),
+        dotStatus: null,
+        dotClass: null,
+        label: "Project lead",
+      },
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-dot-idle"),
+          title: "Idle PM",
+          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:59:00.000Z",
+        }),
+        dotStatus: null,
+        dotClass: null,
+        label: "Project lead",
+      },
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-dot-unread"),
+          title: "Unread PM",
+          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:50:00.000Z",
+        }),
+        dotStatus: "unread",
+        dotClass: "bg-info",
+        label: "Project lead, unread reply",
+      },
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-dot-question"),
+          title: "Question PM",
+          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+          hasPendingUserInput: true,
+        }),
+        dotStatus: "attention",
+        dotClass: "bg-warning",
+        label: "Project lead, needs you",
+      },
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-dot-failed"),
+          title: "Failed PM",
+          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+          runtime: {
+            status: "failed",
+            activeRunId: null,
+            providerInstanceId: CLAUDE_ID,
+            providerName: "Claude",
+            lastError: "Turn failed",
+            updatedAt: "2026-11-30T19:00:00.000Z",
+          },
+          latestRun: { ...completedRun, status: "failed" },
+          lastVisitedAt: "2026-11-30T18:50:00.000Z",
+        }),
+        dotStatus: "failed",
+        dotClass: "bg-error",
+        label: "Project lead, failed",
+      },
+    ] as const;
+
+    await using screen = await render(
+      <ul className="w-80">
+        {cases.map(({ thread }) => (
+          <SidebarThreadRow
+            key={thread.id}
+            {...makeRowProps(thread)}
+            leadDetails={makeLeadDetails()}
+            leadRelated
+          />
+        ))}
+      </ul>,
+    );
+
+    for (const { thread, dotStatus, dotClass, label } of cases) {
+      const row = screen.container.querySelector<HTMLElement>(
+        `[data-thread-item$=":${thread.id}"] [data-sidebar-row]`,
+      )!;
+      expect(row.querySelector(`[role="img"][aria-label="${label}"]`)).not.toBeNull();
+      const dot = row.querySelector<HTMLElement>("[data-lead-status-dot]");
+      if (dotStatus === null) {
+        expect(dot).toBeNull();
+      } else {
+        expect(dot?.getAttribute("data-lead-status-dot")).toBe(dotStatus);
+        expect(dot?.classList.contains(dotClass)).toBe(true);
+      }
     }
   });
 });

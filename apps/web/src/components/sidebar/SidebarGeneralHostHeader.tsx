@@ -1,4 +1,5 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { hasUnseenRunFailure } from "@t3tools/client-runtime/state/thread-settled";
 import type { EnvironmentId } from "@t3tools/contracts";
 import {
   ChevronDownIcon,
@@ -15,8 +16,9 @@ import { useNowMinute } from "../../hooks/useNowMinute";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { useUiStateStore } from "../../uiStateStore";
 import {
+  hasUnseenCompletion,
   resolveSidebarFolderDot,
-  resolveSidebarLeadDotStatus,
+  resolveSidebarRowStatus,
   resolveThreadLastVisitedAt,
 } from "../Sidebar.logic";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
@@ -72,21 +74,37 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
         localLastVisitedAtById[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))],
       ),
     };
-    switch (resolveSidebarLeadDotStatus(withVisited)) {
+    switch (resolveSidebarRowStatus(withVisited)) {
+      case "preparing":
       case "working":
         working += 1;
         break;
-      case "attention":
-      case "waiting":
+      case "approval":
+      case "input":
+      case "request":
+      case "limited":
         waiting += 1;
-        break;
-      case "done":
-        done += 1;
         break;
       case "failed":
         failed += 1;
         break;
-      case "idle":
+      case "waiting":
+        if (withVisited.runtime?.status === "running" && withVisited.blockedOnThreadWait === true) {
+          waiting += 1;
+        } else if (hasUnseenRunFailure(withVisited)) {
+          failed += 1;
+        } else if (hasUnseenCompletion(withVisited)) {
+          done += 1;
+        }
+        break;
+      case "ready":
+        if (hasUnseenRunFailure(withVisited)) {
+          failed += 1;
+        } else if (hasUnseenCompletion(withVisited)) {
+          done += 1;
+        }
+        break;
+      default:
         break;
     }
   }

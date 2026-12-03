@@ -1029,25 +1029,21 @@ export function resolveSidebarRowStatus(
   return hasUnseenRunFailure(thread) ? status : "ready";
 }
 
-export type SidebarLeadDotStatus = "attention" | "failed" | "working" | "waiting" | "done" | "idle";
+export type SidebarLeadDotStatus = "attention" | "failed" | "unread";
 
 export const SIDEBAR_LEAD_DOT_CLASS_NAME: Record<SidebarLeadDotStatus, string> = {
   attention: "bg-warning",
   failed: "bg-error",
-  working: "bg-info",
-  waiting: "bg-info",
-  done: "bg-success",
-  idle: "bg-sidebar-muted-foreground",
+  unread: "bg-info",
 };
 
 /**
- * Own-state status for the PM hub row dot: ignores subagent request rollups and splits
- * running thread-waits from runtime-idle so only requests on the PM itself show amber,
- * and Done clears on visit.
+ * Unread-only dot for the PM hub icon: ignores subagent request rollups and renders a dot
+ * only when the PM itself needs attention, has an unseen failure, or has an unread reply.
  */
 export function resolveSidebarLeadDotStatus(
   thread: ThreadStatusInput & SidebarThreadStatusInput,
-): SidebarLeadDotStatus {
+): SidebarLeadDotStatus | null {
   const status = resolveSidebarRowStatus({ ...thread, pendingSubagentRequest: null });
   switch (status) {
     case "approval":
@@ -1059,20 +1055,19 @@ export function resolveSidebarLeadDotStatus(
       return "failed";
     case "preparing":
     case "working":
-      return "working";
-    case "waiting":
-      if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
-        return "waiting";
-      }
-      if (hasUnseenRunFailure(thread)) return "failed";
-      return hasUnseenCompletion(thread) ? "done" : "idle";
-    case "ready":
-      if (hasUnseenRunFailure(thread)) return "failed";
-      return hasUnseenCompletion(thread) ? "done" : "idle";
     case "connecting":
     case "reconnecting":
     case "offline":
-      return "idle";
+      return null;
+    case "waiting":
+      if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
+        return null;
+      }
+      if (hasUnseenRunFailure(thread)) return "failed";
+      return hasUnseenCompletion(thread) ? "unread" : null;
+    case "ready":
+      if (hasUnseenRunFailure(thread)) return "failed";
+      return hasUnseenCompletion(thread) ? "unread" : null;
   }
 }
 

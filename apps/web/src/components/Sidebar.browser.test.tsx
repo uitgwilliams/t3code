@@ -3982,6 +3982,7 @@ describe("PM sidebar hub", () => {
         },
         expectedStatus: "attention",
         expectedClass: "bg-warning",
+        expectedLabel: "Project lead, needs you",
       },
       {
         name: "approval",
@@ -3992,6 +3993,7 @@ describe("PM sidebar hub", () => {
         },
         expectedStatus: "attention",
         expectedClass: "bg-warning",
+        expectedLabel: "Project lead, needs you",
       },
       {
         name: "failed",
@@ -4003,6 +4005,7 @@ describe("PM sidebar hub", () => {
         },
         expectedStatus: "failed",
         expectedClass: "bg-error",
+        expectedLabel: "Project lead, failed",
       },
       {
         name: "working",
@@ -4010,8 +4013,9 @@ describe("PM sidebar hub", () => {
         overrides: {
           runtime: { ...baseRuntime, status: "running" as const },
         },
-        expectedStatus: "working",
-        expectedClass: "bg-info",
+        expectedStatus: null,
+        expectedClass: null,
+        expectedLabel: "Project lead",
       },
       {
         name: "waiting",
@@ -4020,19 +4024,21 @@ describe("PM sidebar hub", () => {
           runtime: { ...baseRuntime, status: "running" as const },
           blockedOnThreadWait: true,
         },
-        expectedStatus: "waiting",
-        expectedClass: "bg-info",
+        expectedStatus: null,
+        expectedClass: null,
+        expectedLabel: "Project lead",
       },
       {
-        name: "done",
-        title: "Done PM",
+        name: "unread",
+        title: "Unread PM",
         overrides: {
           runtime: baseRuntime,
           latestRun: completedRun,
           lastVisitedAt: "2026-11-30T18:50:00.000Z",
         },
-        expectedStatus: "done",
-        expectedClass: "bg-success",
+        expectedStatus: "unread",
+        expectedClass: "bg-info",
+        expectedLabel: "Project lead, unread reply",
       },
       {
         name: "idle",
@@ -4042,8 +4048,9 @@ describe("PM sidebar hub", () => {
           latestRun: completedRun,
           lastVisitedAt: "2026-11-30T18:59:00.000Z",
         },
-        expectedStatus: "idle",
-        expectedClass: "bg-sidebar-muted-foreground",
+        expectedStatus: null,
+        expectedClass: null,
+        expectedLabel: "Project lead",
       },
       {
         name: "idle-worker-approval",
@@ -4054,8 +4061,9 @@ describe("PM sidebar hub", () => {
           lastVisitedAt: "2026-11-30T18:59:00.000Z",
           pendingSubagentRequest: "approval" as const,
         },
-        expectedStatus: "idle",
-        expectedClass: "bg-sidebar-muted-foreground",
+        expectedStatus: null,
+        expectedClass: null,
+        expectedLabel: "Project lead",
       },
       {
         name: "idle-worker-input",
@@ -4066,8 +4074,9 @@ describe("PM sidebar hub", () => {
           lastVisitedAt: "2026-11-30T18:59:00.000Z",
           pendingSubagentRequest: "user_input" as const,
         },
-        expectedStatus: "idle",
-        expectedClass: "bg-sidebar-muted-foreground",
+        expectedStatus: null,
+        expectedClass: null,
+        expectedLabel: "Project lead",
       },
       {
         name: "idle-own-input",
@@ -4080,6 +4089,7 @@ describe("PM sidebar hub", () => {
         },
         expectedStatus: "attention",
         expectedClass: "bg-warning",
+        expectedLabel: "Project lead, needs you",
       },
     ] as const;
 
@@ -4163,9 +4173,14 @@ describe("PM sidebar hub", () => {
       const key = scopedThreadKey(scopeThreadRef(lead.environmentId, lead.id));
       const row = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${key}"]`);
       expect(row).not.toBeNull();
+      expect(row!.querySelector(`[role="img"][aria-label="${spec.expectedLabel}"]`)).not.toBeNull();
       const dot = row!.querySelector<HTMLElement>("[data-lead-status-dot]");
-      expect(dot?.getAttribute("data-lead-status-dot")).toBe(spec.expectedStatus);
-      expect(dot?.classList.contains(spec.expectedClass)).toBe(true);
+      if (spec.expectedStatus === null) {
+        expect(dot).toBeNull();
+      } else {
+        expect(dot?.getAttribute("data-lead-status-dot")).toBe(spec.expectedStatus);
+        expect(dot?.classList.contains(spec.expectedClass)).toBe(true);
+      }
     }
   });
 

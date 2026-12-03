@@ -2262,27 +2262,36 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     const isCard = variant === "card";
     const leadDisplayTitle = displayProjectLeadTitle(thread.title, props.projectDisplayName);
     const leadDotStatus = resolveSidebarLeadDotStatus({ ...thread, lastVisitedAt });
-    const leadDotClassName = SIDEBAR_LEAD_DOT_CLASS_NAME[leadDotStatus];
+    const leadMarkerLabel =
+      leadDotStatus === "attention"
+        ? gt("Project lead, needs you")
+        : leadDotStatus === "failed"
+          ? gt("Project lead, failed")
+          : leadDotStatus === "unread"
+            ? gt("Project lead, unread reply")
+            : gt("Project lead");
     const leadMarkerIcon = (
       <SharedTooltipTrigger
         render={
           <span
             role="img"
-            aria-label={gt("Project lead")}
+            aria-label={leadMarkerLabel}
             className="relative inline-flex shrink-0 items-center text-sidebar-foreground"
           />
         }
-        label={gt("Project lead")}
+        label={leadMarkerLabel}
       >
         <LeadIcon aria-hidden className="size-3.5 shrink-0" />
-        <span
-          aria-hidden
-          data-lead-status-dot={leadDotStatus}
-          className={cn(
-            "absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-sidebar",
-            leadDotClassName,
-          )}
-        />
+        {leadDotStatus !== null ? (
+          <span
+            aria-hidden
+            data-lead-status-dot={leadDotStatus}
+            className={cn(
+              "absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-sidebar",
+              SIDEBAR_LEAD_DOT_CLASS_NAME[leadDotStatus],
+            )}
+          />
+        ) : null}
       </SharedTooltipTrigger>
     );
     const pmTitleContent = isRenaming ? (
