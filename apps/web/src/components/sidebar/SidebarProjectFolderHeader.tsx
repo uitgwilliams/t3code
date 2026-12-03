@@ -71,6 +71,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   group: SidebarProjectSnapshot;
   collapsed: boolean;
   leadMissing?: boolean;
+  newThreadDisabled?: boolean;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
   allThreads: readonly EnvironmentThreadShell[];
   hiddenThreads: readonly EnvironmentThreadShell[];
@@ -187,6 +188,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
               data-sidebar-action-for={rowId}
               size="icon-xs"
               variant="ghost-muted"
+              disabled={props.newThreadDisabled}
               aria-label={gt("New thread in {project}", { project: group.displayName })}
               onClick={() => props.onNewThread(group)}
             />
