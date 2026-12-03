@@ -1738,6 +1738,7 @@
   "76b5803935a3adcd": "Abrir {label}",
   "2c550c1d3c7bb8ba": "Quita adjuntos del borrador antes de restaurar este mensaje. Los mensajes pueden tener como máximo {max} adjuntos.",
   "6112d1a87300d1d0": "No se pudo restaurar el mensaje sin enviar.",
+  "fd0a764b21fa1e88": "El hilo principal no está disponible. Envía directamente con !direct o desbloquea el hilo.",
   "bf83acfba3fad1f7": "No se pudo enviar el mensaje.",
   "1d128057483bd6a3": "No se pudo subir un adjunto.",
   "5a7ed42a083e47bc": "{term, select, mr {El worktree de la MR tiene cambios locales y no se pudo actualizar al head de la MR. Resuélvelos antes de volver a intentarlo.} cr {El worktree de la solicitud de cambios tiene cambios locales y no se pudo actualizar al head de la solicitud de cambios. Resuélvelos antes de volver a intentarlo.} other {El worktree de la PR tiene cambios locales y no se pudo actualizar al head de la PR. Resuélvelos antes de volver a intentarlo.}}",
@@ -1787,7 +1788,6 @@
   "bdf11d0dcd29fc4c": "No se pudo guardar el mensaje en cola",
   "b02695b75d8b050d": "Tu edición sigue en el cuadro de mensaje.",
   "6ad508d2af838010": "Puede que ya haya empezado. Tu edición sigue en el cuadro de mensaje.",
-  "fd0a764b21fa1e88": "El hilo principal no está disponible. Envía directamente con !direct o desbloquea el hilo.",
   "2d3ad1215c5d8a52": "Esta conexión no puede cambiar hilos.",
   "078f6634ca385458": "El entorno principal no está conectado. Envía directamente con !direct o desbloquea el hilo.",
   "2498db230c4b87b6": "Demasiado contexto",
@@ -3832,6 +3832,15 @@
   "377aa4ea24aa0c3b": "Guarda la tarea para obtener su URL de webhook.",
   "b10990191d5d5b76": "Comprobación de firma configurada en el escritorio o la web.",
   "adae883fd7189da7": "Cargando tareas…",
+  "dd9328604018b6e3": [
+    "Respaldo de ruta de modelo: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "aad195160532b3b8": "Respaldo de ruta de modelo",
   "6ad38baa7c6fc96e": [
     "La última ejecución falló: ",
     {

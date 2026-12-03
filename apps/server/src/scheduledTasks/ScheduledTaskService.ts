@@ -18,6 +18,7 @@ import {
   type ScheduledTaskWebhookDeliveryOutcome,
   type ScheduledTaskWebhookFilter,
   type ScheduledTaskListResult,
+  ScheduledTaskModelRoute,
   type ScheduledTaskMutationResult,
   type ScheduledTaskRunNowInput,
   type ScheduledTaskRunNowResult,
@@ -49,6 +50,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -56,11 +58,18 @@ import * as Metrics from "../observability/Metrics.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  NO_MODEL_ROUTE_RESOLUTION,
+  resolveScheduledTaskModelRoute,
+  type ScheduledTaskModelRouteResolution,
+} from "./modelRouteResolver.ts";
 import { isMissedFixedTimeRun, isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
 import {
   redactHeaders,
@@ -204,6 +213,9 @@ const decodeWorkspaceStrategyJson = Schema.decodeUnknownEffect(
 const decodeModelSelectionJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTask.fields.modelSelection),
 );
+const decodeModelRouteJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(ScheduledTaskModelRoute),
+);
 const HeadersJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const MissingFieldsJson = Schema.fromJsonString(Schema.Array(Schema.String));
 const decodeHeadersJson = Schema.decodeUnknownOption(HeadersJson);
@@ -235,6 +247,11 @@ interface ScheduledTaskRow {
   readonly thread_mode: string;
   readonly workspace_strategy_json: string;
   readonly model_selection_json: string;
+  readonly model_route_json: string | null;
+  readonly last_run_model_route_json: string | null;
+  readonly last_run_resolved_model_selection_json: string | null;
+  readonly last_run_model_route_fallback: number;
+  readonly last_run_model_route_error: string | null;
   readonly runtime_mode: string;
   readonly interaction_mode: string;
   readonly created_by: string;
@@ -415,6 +432,13 @@ const decodeRow = Effect.fnUntraced(
     const webhook = schedule.type === "webhook" ? webhookEndpoint(row, origin) : undefined;
     const workspaceStrategy = yield* decodeWorkspaceStrategyJson(row.workspace_strategy_json);
     const modelSelection = yield* decodeModelSelectionJson(row.model_selection_json);
+    const modelRoute =
+      row.model_route_json === null ? undefined : yield* decodeModelRouteJson(row.model_route_json);
+    const hasLastRunRoute = row.last_run_model_route_json !== null;
+    const resolvedModelSelection =
+      hasLastRunRoute && row.last_run_resolved_model_selection_json !== null
+        ? yield* decodeModelSelectionJson(row.last_run_resolved_model_selection_json)
+        : null;
     return yield* decodeTask({
       id: row.task_id,
       title: row.title,
@@ -426,6 +450,14 @@ const decodeRow = Effect.fnUntraced(
       threadMode: row.thread_mode,
       workspaceStrategy,
       modelSelection,
+      ...(modelRoute === undefined ? {} : { modelRoute }),
+      ...(hasLastRunRoute
+        ? {
+            resolvedModelSelection,
+            modelRouteFallback: row.last_run_model_route_fallback === 1,
+            modelRouteError: row.last_run_model_route_error,
+          }
+        : {}),
       runtimeMode: row.runtime_mode,
       interactionMode: row.interaction_mode,
       createdBy: row.created_by,
@@ -500,6 +532,9 @@ export const layer = Layer.effect(
     const scheduler = yield* Scheduler.Scheduler;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     // A folder that is not a Git repository, Scratch included, cannot hold a worktree.
     // Checked at fire time too: rows saved before this fallback, or whose folder has
     // since stopped being a repository, still carry a worktree strategy. Selected tracked
@@ -564,6 +599,11 @@ export const layer = Layer.effect(
         thread_mode,
         workspace_strategy_json,
         model_selection_json,
+        model_route_json,
+        last_run_model_route_json,
+        last_run_resolved_model_selection_json,
+        last_run_model_route_fallback,
+        last_run_model_route_error,
         runtime_mode,
         interaction_mode,
         created_by,
@@ -606,6 +646,11 @@ export const layer = Layer.effect(
         thread_mode,
         workspace_strategy_json,
         model_selection_json,
+        model_route_json,
+        last_run_model_route_json,
+        last_run_resolved_model_selection_json,
+        last_run_model_route_fallback,
+        last_run_model_route_error,
         runtime_mode,
         interaction_mode,
         created_by,
@@ -686,6 +731,7 @@ export const layer = Layer.effect(
           thread_mode,
           workspace_strategy_json,
           model_selection_json,
+          model_route_json,
           runtime_mode,
           interaction_mode,
           created_by,
@@ -711,6 +757,7 @@ export const layer = Layer.effect(
           ${scheduledTaskThreadMode(task)},
           ${JSON.stringify(task.workspaceStrategy)},
           ${JSON.stringify(task.modelSelection)},
+          ${task.modelRoute == null ? null : JSON.stringify(task.modelRoute)},
           ${task.runtimeMode},
           ${task.interactionMode},
           ${task.createdBy},
@@ -743,6 +790,7 @@ export const layer = Layer.effect(
           thread_mode = excluded.thread_mode,
           workspace_strategy_json = excluded.workspace_strategy_json,
           model_selection_json = excluded.model_selection_json,
+          model_route_json = excluded.model_route_json,
           runtime_mode = excluded.runtime_mode,
           interaction_mode = excluded.interaction_mode,
           updated_at = excluded.updated_at,
@@ -800,7 +848,11 @@ export const layer = Layer.effect(
             last_run_at = ${startedAtIso},
             last_run_webhook_delivery_id = ${webhookDeliveryId ?? null},
             last_run_status = 'running',
-            last_run_error = NULL
+            last_run_error = NULL,
+            last_run_model_route_json = NULL,
+            last_run_resolved_model_selection_json = NULL,
+            last_run_model_route_fallback = 0,
+            last_run_model_route_error = NULL
         WHERE task_id = ${id}
         RETURNING task_id
       `.pipe(
@@ -819,6 +871,7 @@ export const layer = Layer.effect(
       readonly status: "succeeded" | "failed";
       readonly error: string | null;
       readonly startedAtIso: string;
+      readonly routeResolution: ScheduledTaskModelRouteResolution;
     }) =>
       sql`
         UPDATE scheduled_tasks
@@ -826,6 +879,10 @@ export const layer = Layer.effect(
             next_run_at = ${input.nextRunAtIso},
             last_run_status = ${input.status},
             last_run_error = ${input.error},
+            last_run_model_route_json = ${input.routeResolution.modelRoute === null ? null : JSON.stringify(input.routeResolution.modelRoute)},
+            last_run_resolved_model_selection_json = ${input.routeResolution.resolvedModelSelection === null ? null : JSON.stringify(input.routeResolution.resolvedModelSelection)},
+            last_run_model_route_fallback = ${input.routeResolution.modelRouteFallback ? 1 : 0},
+            last_run_model_route_error = ${input.routeResolution.modelRouteError},
             run_count = run_count + 1
         WHERE task_id = ${input.id}
           AND last_run_status = 'running'
@@ -1096,6 +1153,28 @@ export const layer = Layer.effect(
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
         const prompt = webhook?.prompt ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
+        const routeResolution: ScheduledTaskModelRouteResolution =
+          active.modelRoute == null
+            ? NO_MODEL_ROUTE_RESOLUTION
+            : yield* resolveScheduledTaskModelRoute({
+                taskId: active.id,
+                fireKey,
+                projectId: active.projectId,
+                modelRoute: active.modelRoute,
+              }).pipe(
+                Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
+                Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry),
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              );
+        if (routeResolution.modelRouteFallback) {
+          yield* Effect.logWarning("Scheduled task model route failed; falling back to default", {
+            taskId: active.id,
+            fireKey,
+            role: active.modelRoute?.role,
+            class: active.modelRoute?.class,
+            error: routeResolution.modelRouteError,
+          });
+        }
 
         // A bound thread can move to another project (No project to a project) while
         // this fires. Follow it; one move needs at most two retries. Same ids replay safely.
@@ -1114,6 +1193,12 @@ export const layer = Layer.effect(
               text: prompt,
               attachments: [],
               mode: "queue",
+              ...(routeResolution.resolvedModelSelection === null
+                ? {}
+                : {
+                    modelSelection: routeResolution.resolvedModelSelection,
+                    preserveThreadModelSelection: true as const,
+                  }),
               ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
               createdBy: active.createdBy,
               creationSource: active.creationSource,
@@ -1145,7 +1230,8 @@ export const layer = Layer.effect(
                       projectId: active.projectId,
                       title: active.title,
                       titleRenamed: true,
-                      modelSelection: active.modelSelection,
+                      modelSelection:
+                        routeResolution.resolvedModelSelection ?? active.modelSelection,
                       runtimeMode: active.runtimeMode,
                       interactionMode: active.interactionMode,
                       workspaceStrategy,
@@ -1166,8 +1252,8 @@ export const layer = Layer.effect(
                 ),
               )
             : yield* Effect.exit(
-                // The stored selection only seeds fresh threads. A bound run
-                // follows the thread's current provider, so it passes none.
+                // Without a resolved route, a bound run passes no modelSelection
+                // so it follows the thread's current provider.
                 sendBound(ThreadId.make(active.threadId), active.projectId, 2).pipe(
                   Effect.as(ThreadId.make(active.threadId)),
                 ),
@@ -1187,8 +1273,21 @@ export const layer = Layer.effect(
           const [row] = yield* getRows(task.id);
           const current = row === undefined ? null : yield* decodeRow(row, origin);
           const scheduleSource = current ?? task;
+          const {
+            resolvedModelSelection: _prevResolved,
+            modelRouteFallback: _prevFallback,
+            modelRouteError: _prevRouteError,
+            ...baseScheduleSource
+          } = scheduleSource;
           const completed: ScheduledTask = {
-            ...scheduleSource,
+            ...baseScheduleSource,
+            ...(routeResolution.modelRoute === null
+              ? {}
+              : {
+                  resolvedModelSelection: routeResolution.resolvedModelSelection,
+                  modelRouteFallback: routeResolution.modelRouteFallback,
+                  modelRouteError: routeResolution.modelRouteError,
+                }),
             updatedAt: iso(completedAt),
             lastRunAt: startedAtIso,
             // A manual run that starts before a one-time run must not use it up.
@@ -1211,6 +1310,7 @@ export const layer = Layer.effect(
             status: lastRunStatus,
             error: lastRunError,
             startedAtIso,
+            routeResolution,
           });
           let written = false;
           if (webhook === undefined) written = yield* completion;
@@ -1612,6 +1712,8 @@ export const layer = Layer.effect(
         isSameSchedule(existingTask.schedule, schedule);
       if (!scheduleUnchanged)
         yield* requireFutureOnce({ enabled: input.enabled, schedule }, now, id);
+      const modelRoute =
+        input.modelRoute === undefined ? (existingTask?.modelRoute ?? null) : input.modelRoute;
       const task: ScheduledTask = {
         id,
         title: input.title,
@@ -1623,6 +1725,16 @@ export const layer = Layer.effect(
         threadMode,
         workspaceStrategy,
         modelSelection: input.modelSelection,
+        ...(modelRoute === null ? {} : { modelRoute }),
+        ...(existingTask?.resolvedModelSelection === undefined
+          ? {}
+          : { resolvedModelSelection: existingTask.resolvedModelSelection }),
+        ...(existingTask?.modelRouteFallback === undefined
+          ? {}
+          : { modelRouteFallback: existingTask.modelRouteFallback }),
+        ...(existingTask?.modelRouteError === undefined
+          ? {}
+          : { modelRouteError: existingTask.modelRouteError }),
         runtimeMode: input.runtimeMode,
         interactionMode: input.interactionMode,
         createdBy: existingTask?.createdBy ?? input.createdBy ?? "user",

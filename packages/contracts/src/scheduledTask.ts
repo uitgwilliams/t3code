@@ -238,6 +238,12 @@ export function scheduledTaskThreadMode(
   return task.threadMode ?? (task.threadId === null ? "new_thread" : "continue");
 }
 
+export const ScheduledTaskModelRoute = Schema.Struct({
+  role: TrimmedNonEmptyString,
+  class: Schema.optional(TrimmedNonEmptyString),
+});
+export type ScheduledTaskModelRoute = typeof ScheduledTaskModelRoute.Type;
+
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
   title: TrimmedNonEmptyString,
@@ -249,6 +255,10 @@ export const ScheduledTask = Schema.Struct({
   threadMode: Schema.optional(ScheduledTaskThreadMode),
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
   modelSelection: ModelSelection,
+  modelRoute: Schema.optional(Schema.NullOr(ScheduledTaskModelRoute)),
+  resolvedModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  modelRouteFallback: Schema.optional(Schema.Boolean),
+  modelRouteError: Schema.optional(Schema.NullOr(Schema.String)),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   createdBy: OrchestrationV2Actor,
@@ -296,6 +306,8 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   threadMode: Schema.optional(ScheduledTaskThreadMode),
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
   modelSelection: ModelSelection,
+  /** Omitted keeps the stored route; `null` clears it. */
+  modelRoute: Schema.optional(Schema.NullOr(ScheduledTaskModelRoute)),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   createdBy: Schema.optional(OrchestrationV2Actor),

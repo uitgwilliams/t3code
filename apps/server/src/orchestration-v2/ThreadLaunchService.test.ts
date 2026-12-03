@@ -428,6 +428,7 @@ it.effect.each(
         Layer.mergeAll(
           harness.layer,
           NodeCrypto.layer,
+          NodeServices.layer,
           Scheduler.layer,
           Layer.mock(SecretRequests.SecretRequests)({}),
           ManagedPolicy.layerTest(),
@@ -495,6 +496,7 @@ it.effect(
         Layer.mergeAll(
           harness.layer,
           NodeCrypto.layer,
+          NodeServices.layer,
           Scheduler.layer,
           Layer.mock(SecretRequests.SecretRequests)({}),
           ManagedPolicy.layerTest(),
@@ -585,6 +587,7 @@ it.effect("runs a thread-bound automation on the provider the thread uses now", 
       Layer.mergeAll(
         harness.layer,
         NodeCrypto.layer,
+        NodeServices.layer,
         Scheduler.layer,
         Layer.mock(SecretRequests.SecretRequests)({}),
         ManagedPolicy.layerTest(),
@@ -1201,6 +1204,7 @@ function scratchHarness({ scratch = true }: { readonly scratch?: boolean } = {})
       Layer.mergeAll(
         harness.layer,
         NodeCrypto.layer,
+        NodeServices.layer,
         Scheduler.layer,
         Layer.mock(SecretRequests.SecretRequests)({}),
         ManagedPolicy.layerTest(),

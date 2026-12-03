@@ -17,6 +17,7 @@ import {
   idleCompactionPatch,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
+  requiredScopesForServerSettingsPatch,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -553,5 +554,22 @@ describe("server model preferences", () => {
     const input = { favorites: [], providerModelPreferences: {} };
     expect(encodeServerSettings(decodeServerSettings(input))).toMatchObject(input);
     expect(decodeServerSettingsPatch(input)).toEqual(input);
+  });
+});
+
+describe("scheduledTaskModelRouteCommand", () => {
+  it("defaults unset, trims argv entries, and requires providers:manage scope", () => {
+    expect(decodeServerSettings({}).scheduledTaskModelRouteCommand).toBeUndefined();
+    expect(
+      decodeServerSettings({
+        scheduledTaskModelRouteCommand: [" /usr/local/bin/uit-pick-model ", "--foo"],
+      }).scheduledTaskModelRouteCommand,
+    ).toEqual(["/usr/local/bin/uit-pick-model", "--foo"]);
+    expect(() => decodeServerSettings({ scheduledTaskModelRouteCommand: ["  "] })).toThrow();
+    expect(
+      requiredScopesForServerSettingsPatch({
+        scheduledTaskModelRouteCommand: ["/usr/local/bin/uit-pick-model"],
+      }),
+    ).toEqual(["providers:manage"]);
   });
 });

@@ -410,6 +410,7 @@ export function applyServerSettingsPatch(
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
     mcpServers: mcpServersPatch,
+    scheduledTaskModelRouteCommand: scheduledTaskModelRouteCommandPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
@@ -505,8 +506,17 @@ export function applyServerSettingsPatch(
     };
   }
   const next = deepMerge(current, patchForMerge);
+  const { scheduledTaskModelRouteCommand: currentModelRouteCommand, ...nextWithoutModelRoute } =
+    next;
+  const resolvedModelRouteCommand =
+    scheduledTaskModelRouteCommandPatch === undefined
+      ? currentModelRouteCommand
+      : scheduledTaskModelRouteCommandPatch === null ||
+          scheduledTaskModelRouteCommandPatch.length === 0
+        ? undefined
+        : [...scheduledTaskModelRouteCommandPatch];
   const nextWithReplacementsBase = {
-    ...next,
+    ...nextWithoutModelRoute,
     favorites,
     providerModelPreferences: nextModelPreferences,
     ...(worktreeCleanupPatch === undefined
@@ -651,6 +661,9 @@ export function applyServerSettingsPatch(
       ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
       : {}),
     ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
+    ...(resolvedModelRouteCommand !== undefined && resolvedModelRouteCommand.length > 0
+      ? { scheduledTaskModelRouteCommand: resolvedModelRouteCommand }
+      : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
       : {}),
