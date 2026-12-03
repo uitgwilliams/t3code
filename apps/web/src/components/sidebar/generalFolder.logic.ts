@@ -106,7 +106,6 @@ export function consolidateGeneralFolderGroups(
   const generalTitle =
     orderedGeneralGroups.find((group) => group.displayName === GENERAL_PROJECT_TITLE)
       ?.displayName ?? representative.title;
-  const pinnedSource = activeGeneralGroups.length > 0 ? activeGeneralGroups : orderedGeneralGroups;
   const merged: SidebarProjectSnapshot = {
     ...representative,
     title: generalTitle,
@@ -118,7 +117,7 @@ export function consolidateGeneralFolderGroups(
     memberProjects,
     memberProjectRefs,
     remoteEnvironmentLabels,
-    pinned: pinnedSource.some((group) => group.pinned),
+    pinned: memberProjects.some((member) => member.pinnedAt != null),
     archived: activeGeneralGroups.length === 0,
   };
 
@@ -142,9 +141,12 @@ export function resolveGeneralPinTargetMembers(
   group: Pick<SidebarProjectSnapshot, "memberProjects">,
   pinned: boolean,
 ): readonly SidebarProjectGroupMember[] {
-  return group.memberProjects.filter(
-    (member) => member.archivedAt == null && (member.pinnedAt != null) !== pinned,
-  );
+  if (!pinned) {
+    return group.memberProjects.filter((member) => member.pinnedAt != null);
+  }
+  const activeMembers = group.memberProjects.filter((member) => member.archivedAt == null);
+  const pool = activeMembers.length > 0 ? activeMembers : group.memberProjects;
+  return pool.filter((member) => member.pinnedAt == null);
 }
 
 export function generalHostShowAllKey(projectKey: string, environmentId: EnvironmentId): string {

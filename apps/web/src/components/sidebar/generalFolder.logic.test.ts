@@ -143,7 +143,10 @@ describe("generalFolder.logic", () => {
     expect(consolidated).toHaveLength(1);
     const general = consolidated[0]!;
     expect(general.archived).toBe(false);
-    expect(general.pinned).toBe(false);
+    expect(general.pinned).toBe(true);
+    expect(resolveGeneralPinTargetMembers(general, false).map((m) => m.id)).toEqual([
+      archivedGeneral.id,
+    ]);
 
     const emptyHosts = planGeneralHostSections({
       group: general,
@@ -393,7 +396,7 @@ describe("generalFolder.logic", () => {
     expect(hosts?.[1]?.allThreads.map((t) => t.id)).toEqual([mac1.id]);
   });
 
-  it("selects minimal non-archived General pin and unpin targets", () => {
+  it("unpins every pinned General member including archived ones and pins only active unpinned members", () => {
     const serverGeneral = makeProject({
       id: "gen-srv",
       title: "General",
@@ -426,11 +429,47 @@ describe("generalFolder.logic", () => {
     });
     const [general] = consolidateGeneralFolderGroups(snapshots, serverEnv);
 
+    expect(general?.pinned).toBe(true);
     expect(resolveGeneralPinTargetMembers(general!, false).map((m) => m.id)).toEqual([
       serverGeneral.id,
+      archivedGeneral.id,
     ]);
     expect(resolveGeneralPinTargetMembers(general!, true).map((m) => m.id)).toEqual([
       macGeneral.id,
+    ]);
+  });
+
+  it("clears an archived member's pin on a pre-existing merged General group", () => {
+    const activeScratchGeneral = makeProject({
+      id: "gen-srv-scratch",
+      title: "General",
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      isScratch: true,
+    });
+    const archivedScratchGeneral = makeProject({
+      id: "gen-mac-scratch",
+      title: "General",
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      isScratch: true,
+      archivedAt: "2026-11-29T00:00:00.000Z",
+      pinnedAt: "2026-11-28T00:00:00.000Z",
+    });
+
+    const snapshots = buildSidebarProjectSnapshots({
+      projects: [activeScratchGeneral, archivedScratchGeneral],
+      groupScratchProjects: true,
+      scratchProjectLabel: "General",
+      settings: DEFAULT_GROUPING_SETTINGS,
+      primaryEnvironmentId: serverEnv,
+      resolveEnvironmentLabel: (envId) => (envId === serverEnv ? "Server" : "MacBook"),
+    });
+    expect(snapshots).toHaveLength(1);
+    const [general] = consolidateGeneralFolderGroups(snapshots, serverEnv);
+    expect(general?.pinned).toBe(true);
+    expect(resolveGeneralPinTargetMembers(general!, false).map((m) => m.id)).toEqual([
+      archivedScratchGeneral.id,
     ]);
   });
 
@@ -462,6 +501,10 @@ describe("generalFolder.logic", () => {
 
     expect(consolidated).toHaveLength(1);
     expect(consolidated[0]?.archived).toBe(true);
-    expect(resolveGeneralPinTargetMembers(consolidated[0]!, true)).toEqual([]);
+    expect(consolidated[0]?.pinned).toBe(false);
+    expect(resolveGeneralPinTargetMembers(consolidated[0]!, true).map((m) => m.id)).toEqual([
+      archivedServer.id,
+      archivedMac.id,
+    ]);
   });
 });

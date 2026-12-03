@@ -1861,6 +1861,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (target === null) return;
     void handleNewThread(scopeProjectRef(target.environmentId, target.id));
   });
+  const canStartThreadInProjectFolder = (group: SidebarProjectSnapshot) =>
+    !isGeneralFolderGroup(group) ||
+    leaderlessMemberProjects(group.memberProjects, resolvedLeadProjectKeys).some(
+      (member) =>
+        member.archivedAt == null && connectedEnvironmentIds.includes(member.environmentId),
+    );
   const handleProjectFolderContextMenu = useStableCallback(
     (
       group: SidebarProjectSnapshot,
@@ -1869,16 +1875,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     ) => {
       const api = readLocalApi();
       if (!api) return;
-      const canStartThreadInFolder =
-        !isGeneralFolderGroup(group) ||
-        group.memberProjects.some(
-          (member) =>
-            member.archivedAt == null && connectedEnvironmentIds.includes(member.environmentId),
-        );
-      const pinTargetGroup = isGeneralFolderGroup(group)
+      const canStartThreadInFolder = canStartThreadInProjectFolder(group);
+      const isGeneral = isGeneralFolderGroup(group);
+      const groupPinned = isGeneral
+        ? group.memberProjects.some((member) => member.pinnedAt != null)
+        : group.pinned;
+      const pinTargetGroup = isGeneral
         ? {
             ...group,
-            memberProjects: resolveGeneralPinTargetMembers(group, !group.pinned),
+            pinned: groupPinned,
+            memberProjects: resolveGeneralPinTargetMembers(group, !groupPinned),
           }
         : group;
       const showPinAction =
@@ -1895,7 +1901,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               { id: "copy-path", label: gt("Copy path") },
               ...(showPinAction
                 ? [
-                    group.pinned
+                    groupPinned
                       ? { id: "unpin", label: gt("Unpin project"), icon: "pin-off" }
                       : { id: "pin", label: gt("Pin project"), icon: "pin" },
                   ]
@@ -4401,6 +4407,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 `${project.environmentId}:${project.id}`,
                               ),
                             )}
+                            newThreadDisabled={!canStartThreadInProjectFolder(folder.group)}
                             onToggle={toggleProjectFolder}
                             onNewThread={startThreadInProjectFolder}
                             onContextMenu={handleProjectFolderContextMenu}
