@@ -2075,9 +2075,7 @@ describe("PM sidebar redesign", () => {
 
       const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
       await screen.getByRole("button", { name: "Toggle project lead group" }).click();
-      await expect
-        .element(screen.getByRole("button", { name: "Subagents · 1 live" }))
-        .toBeVisible();
+      await expect.element(screen.getByRole("button", { name: "Subagents" })).toBeVisible();
       await expect
         .element(screen.getByRole("button", { name: "Project threads · 3" }))
         .toBeVisible();
@@ -2435,7 +2433,7 @@ describe("PM sidebar hub", () => {
     expect(pmRow.getAttribute("aria-label")).toContain("G3 PM");
 
     // Two sub-groups: Subagents on top, Project threads below with 5-thread cap + Show 1 more.
-    const subagentsBtn = screen.getByRole("button", { name: "Subagents · 1 live" });
+    const subagentsBtn = screen.getByRole("button", { name: "Subagents" });
     const threadsBtn = screen.getByRole("button", { name: "Project threads · 6" });
     await expect.element(subagentsBtn).toBeVisible();
     await expect.element(threadsBtn).toBeVisible();

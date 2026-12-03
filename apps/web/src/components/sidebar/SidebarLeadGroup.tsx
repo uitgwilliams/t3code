@@ -299,9 +299,7 @@ export function SidebarLeadGroup(props: {
                 !subagentsExpanded && "-rotate-90",
               )}
             />
-            {counts.live > 0
-              ? gt("Subagents · {count} live", { count: counts.live })
-              : gt("Subagents")}
+            {gt("Subagents")}
           </button>
         </li>
       ) : null}

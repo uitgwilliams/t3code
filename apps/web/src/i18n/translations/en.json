@@ -12513,7 +12513,6 @@
   "53b6a1bb66a65417": "{count} waiting",
   "3d576c9581954ab1": "{count, plural, one {{count} project thread} other {{count} project threads}}",
   "fc88ece6e84fe54a": "Toggle project lead group",
-  "b7531fb7b430a745": "Subagents · {count} live",
   "b404539547dae339": "Subagents",
   "245c407bd2622689": "Project threads · {count}",
   "93377b092899bdb7": "Lead missing",

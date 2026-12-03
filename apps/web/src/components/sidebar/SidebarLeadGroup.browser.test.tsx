@@ -144,7 +144,7 @@ it("renders Subagents and Project threads sub-groups, toggles both, and caps Pro
 
   await toggle.click();
   await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
-  await expect.element(screen.getByRole("button", { name: "Subagents · 2 live" })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Subagents" })).toBeVisible();
   await expect
     .element(
       screen.getByRole("button", {
@@ -164,7 +164,7 @@ it("renders Subagents and Project threads sub-groups, toggles both, and caps Pro
   await expect.element(screen.getByText("Project thread 6")).not.toBeInTheDocument();
 
   // Collapsing Subagents hides non-route subagents while retaining active route worker.
-  await screen.getByRole("button", { name: "Subagents · 2 live" }).click();
+  await screen.getByRole("button", { name: "Subagents" }).click();
   await expect.element(screen.getByText("Needs input worker")).not.toBeInTheDocument();
   await expect.element(screen.getByText("Open worker")).toBeVisible();
 
