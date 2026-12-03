@@ -277,22 +277,40 @@ function terminalProcessLabel(count: number, resolve: MessageResolver): string {
 
 const SUBAGENT_STACK_LIMIT = 3;
 
-function SidebarSubagentStack(props: { thread: SidebarThreadSummary }) {
+function SidebarSubagentStack(props: {
+  thread: SidebarThreadSummary;
+  compact?: boolean | undefined;
+}) {
   const gt = useGT();
   const agents = props.thread.activeSubagents;
   if (agents.length === 0) return null;
+  const label = gt(
+    "{count, plural, one {{count} subagent working} other {{count} subagents working}}",
+    {
+      count: agents.length,
+    },
+  );
+  if (props.compact) {
+    return (
+      <SharedTooltipTrigger
+        render={
+          <span
+            role="img"
+            aria-label={label}
+            className="inline-flex min-w-0 shrink items-center gap-0.5 truncate text-secondary-label text-xs tabular-nums"
+          />
+        }
+        side="top"
+        label={label}
+      >
+        <BotIcon aria-hidden className="size-3 shrink-0 text-icon-muted" />
+        {agents.length}
+      </SharedTooltipTrigger>
+    );
+  }
   const hidden = agents.length - SUBAGENT_STACK_LIMIT;
   return (
-    <span
-      role="img"
-      aria-label={gt(
-        "{count, plural, one {{count} subagent working} other {{count} subagents working}}",
-        {
-          count: agents.length,
-        },
-      )}
-      className="inline-flex shrink-0 items-center -space-x-1"
-    >
+    <span role="img" aria-label={label} className="inline-flex shrink-0 items-center -space-x-1">
       {agents.slice(0, SUBAGENT_STACK_LIMIT).map((agent) => (
         <EnvironmentSubagentAvatar
           key={agent.id}
@@ -317,6 +335,7 @@ function SidebarProviderStack(props: {
   thread: SidebarThreadSummary;
   providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
   iconClassName?: string | undefined;
+  currentOnly?: boolean | undefined;
 }) {
   const stack = resolveThreadProviderStack(props.thread);
   const currentInstanceId = stack[stack.length - 1]!;
@@ -338,7 +357,7 @@ function SidebarProviderStack(props: {
       iconClassName={props.iconClassName ?? "opacity-60"}
     />
   );
-  if (stack.length === 1) {
+  if (props.currentOnly || stack.length === 1) {
     return <span className="inline-flex shrink-0 items-center">{current}</span>;
   }
   return (
@@ -1433,10 +1452,19 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       : gt("{count, plural, one {{count} linked issue} other {{count} linked issues}}", {
           count: issueCount,
         });
+  const inFolderVariant = variant === "folder" || variant === "folder-multiline";
+  const isOrdinaryFolderRow =
+    inFolderVariant &&
+    !props.leadDetails &&
+    !props.leadRelated &&
+    !props.leadLabel &&
+    !props.nested &&
+    !props.isPinned;
   const issueBadge = firstIssue ? (
     <ThreadLinkBadge
       control={
         <InlineButton
+          className={isOrdinaryFolderRow ? "min-w-0 shrink" : undefined}
           aria-label={issueLabel}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => {
@@ -1547,16 +1575,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       </SharedTooltipTrigger>
     );
   // A worktree's own icon names its branch too, so icon only keeps it for worktree threads.
+  const compactBranchClassName = isOrdinaryFolderRow
+    ? "inline-flex min-w-0 shrink-[100] items-center truncate"
+    : "inline-flex shrink-0 items-center";
   const compactBranch = checkoutThread.worktreePath?.trim() ? (
-    <ThreadWorktreeIndicator thread={checkoutThread} />
+    <span className={compactBranchClassName}>
+      <ThreadWorktreeIndicator thread={checkoutThread} />
+    </span>
   ) : checkoutThread.branch ? (
     <SharedTooltipTrigger
       render={
-        <span
-          role="img"
-          aria-label={checkoutThread.branch}
-          className="inline-flex shrink-0 items-center"
-        />
+        <span role="img" aria-label={checkoutThread.branch} className={compactBranchClassName} />
       }
       side="top"
       label={checkoutThread.branch}
@@ -1572,6 +1601,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <SidebarProviderStack
       thread={thread}
       providerEntryByInstanceId={props.providerEntryByInstanceId}
+      currentOnly={isOrdinaryFolderRow}
     />
   );
   const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
@@ -1584,20 +1614,28 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   );
   const subagentsBadge =
     thread.activeSubagents.length > 0 ? (
-      <SidebarSubagentStack thread={thread} />
+      <SidebarSubagentStack thread={thread} compact={isOrdinaryFolderRow} />
     ) : runningSubagents > 0 ? (
       <SharedTooltipTrigger
         render={
           <span
             role="img"
             aria-label={subagentsLabel}
-            className="inline-flex shrink-0 items-center gap-1 text-secondary-label text-xs"
+            className={cn(
+              "inline-flex items-center text-secondary-label text-xs",
+              isOrdinaryFolderRow
+                ? "min-w-0 shrink gap-0.5 truncate tabular-nums"
+                : "shrink-0 gap-1",
+            )}
           />
         }
         side="top"
         label={subagentsLabel}
       >
-        <BotIcon aria-hidden className="size-3.5 shrink-0 text-icon-muted" />
+        <BotIcon
+          aria-hidden
+          className={cn("shrink-0 text-icon-muted", isOrdinaryFolderRow ? "size-3" : "size-3.5")}
+        />
         {runningSubagents}
       </SharedTooltipTrigger>
     ) : null;
@@ -1668,7 +1706,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         return null;
       case "branch":
         if (!checkoutThread.branch) return null;
-        return token.form === "compact" ? (
+        return token.form === "compact" || isOrdinaryFolderRow ? (
           compactBranch
         ) : (
           <span
@@ -1682,13 +1720,27 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </span>
         );
       case "terminals":
-        return runningTerminalIds.length > 0 ? terminalStatusIcon : null;
+        return runningTerminalIds.length > 0 ? (
+          isOrdinaryFolderRow ? (
+            <span className="inline-flex min-w-0 shrink items-center overflow-hidden">
+              {terminalStatusIcon}
+            </span>
+          ) : (
+            terminalStatusIcon
+          )
+        ) : null;
       case "subagents":
         return subagentsBadge;
       case "pullRequest":
         return prBadge;
       case "issues":
-        return issueBadge;
+        return issueBadge && isOrdinaryFolderRow ? (
+          <span className="inline-flex min-w-0 shrink-[100] items-center truncate">
+            {issueBadge}
+          </span>
+        ) : (
+          issueBadge
+        );
       case "agents":
         return (
           <span aria-hidden className="pointer-events-none inline-flex shrink-0 items-center gap-1">
@@ -1740,7 +1792,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   // Under Fit, a wrapped title takes a second line only when it needs one. Same height reserves it,
   // and so does the top line, where hover controls narrow the title and would make it rewrap.
   const titleGrows = titleWraps && titleLine !== "top" && layout.keepLines.length === 0;
-  const inFolderVariant = variant === "folder" || variant === "folder-multiline";
   // Folder rows sit under their project and draw the title themselves: the title's line keeps its
   // other items, and every other line joins one line under it.
   const withoutFolderItems = (tokens: ReadonlyArray<SidebarRowToken>) =>
@@ -1752,23 +1803,35 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         token.id !== "title" &&
         token.id !== "time",
     );
+  const otherFolderLinesTokens = (["top", "middle", "bottom"] as const)
+    .filter((line) => line !== titleLine)
+    .flatMap((line) => withoutFolderItems(layout[line]));
   const resolvedLines = resolveSidebarRowLines(
     inFolderVariant
-      ? {
-          lines: {
-            top: [],
-            middle: withoutFolderItems(layout[titleLine]),
-            bottom: withoutStraySpacers(
-              (["top", "middle", "bottom"] as const)
-                .filter((line) => line !== titleLine)
-                .flatMap((line) => withoutFolderItems(layout[line])),
-            ),
-          },
-          titleLine: "middle",
-          // The merged line keeps whenever any of the card's lines is kept.
-          keepLines: layout.keepLines.length > 0 ? ["bottom"] : [],
-          hasContent: (token) => nodeFor(token) !== null,
-        }
+      ? isOrdinaryFolderRow
+        ? {
+            lines: {
+              top: [],
+              middle: [...withoutFolderItems(layout[titleLine]), ...otherFolderLinesTokens].filter(
+                (token) => token.id !== "spacer",
+              ),
+              bottom: [],
+            },
+            titleLine: "middle",
+            keepLines: [],
+            hasContent: (token) => nodeFor(token) !== null,
+          }
+        : {
+            lines: {
+              top: [],
+              middle: withoutFolderItems(layout[titleLine]),
+              bottom: withoutStraySpacers(otherFolderLinesTokens),
+            },
+            titleLine: "middle",
+            // The merged line keeps whenever any of the card's lines is kept.
+            keepLines: layout.keepLines.length > 0 ? ["bottom"] : [],
+            hasContent: (token) => nodeFor(token) !== null,
+          }
       : {
           lines: layout,
           titleLine,
@@ -2527,8 +2590,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   }
 
   if (variant !== "card") {
-    const multiline = variant === "folder-multiline";
-    const inFolder = variant === "folder" || multiline;
+    const multiline = variant === "folder-multiline" && !isOrdinaryFolderRow;
+    const inFolder = inFolderVariant;
     const isDimmedRow = props.dimmed === true && !props.isActive && !isSelected;
     return (
       <li
@@ -2560,7 +2623,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 rowSurfaceClassName,
                 multiline
                   ? "flex flex-col justify-center px-2.5 py-1.5"
-                  : "flex h-9 items-center gap-2.5 px-2.5",
+                  : cn("flex h-9 items-center px-2.5", isOrdinaryFolderRow ? "gap-1.5" : "gap-2.5"),
                 // Lines titles up with the folder name, past its chevron.
                 inFolder && !props.leadRelated && "ps-9",
                 isDimmedRow && "opacity-55 hover:opacity-100 focus-visible:opacity-100",
@@ -2596,15 +2659,20 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 ) : null}
               </span>
             )}
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            <div
+              className={cn(
+                "flex min-w-0 flex-1 items-center overflow-hidden",
+                isOrdinaryFolderRow ? "gap-1" : "gap-1.5",
+              )}
+            >
               {draftIndicator}
               {title}
               {!multiline ? props.leadLabel : null}
-              {multiline && !props.leadRelated ? titleLineItems : null}
+              {isOrdinaryFolderRow || (multiline && !props.leadRelated) ? titleLineItems : null}
               {props.isPinned ? pinButton : null}
               {hostPressureIcon}
-              {multiline || !shows("terminals") ? null : terminalStatusIcon}
-              {multiline || !shows("issues") ? null : issueBadge}
+              {multiline || isOrdinaryFolderRow || !shows("terminals") ? null : terminalStatusIcon}
+              {multiline || isOrdinaryFolderRow || !shows("issues") ? null : issueBadge}
             </div>
             {isRegeneratingTitle ? (
               <span role="status" className="sr-only">
