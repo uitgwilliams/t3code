@@ -127,7 +127,10 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   return (
     <li
       data-testid="sidebar-project-folder"
-      className="group/project-folder relative mt-1 list-none first:mt-0"
+      className={cn(
+        "group/project-folder relative list-none",
+        props.showFolderIcon && "mt-1 first:mt-0",
+      )}
     >
       <button
         type="button"
@@ -153,7 +156,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         />
         {props.showFolderIcon ? (
           <FolderIcon aria-hidden className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
-        ) : null}
+        ) : (
+          <span aria-hidden className="size-3.5 shrink-0" />
+        )}
         <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
           {group.displayName}
         </span>

@@ -227,4 +227,119 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).not.toBeNull();
     expect(button.querySelector('[role="img"][aria-label="uit-gwmbp"]')).not.toBeNull();
   });
+
+  it("aligns project folder label left edge with General label without rendering a folder icon and leaves no trailing gap after the last thread", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const general = makeGroup({
+      projectKey: `${LOCAL_ENV}:project-general`,
+      id: ProjectId.make("project-general"),
+      title: "General",
+      displayName: "General",
+      isScratch: true,
+    });
+    const bitlocker = makeGroup({
+      environmentId: REMOTE_ENV,
+      projectKey: `${REMOTE_ENV}:project-bitlocker`,
+      id: ProjectId.make("project-bitlocker"),
+      title: "UIT-Ninja-Bitlocker",
+      displayName: "UIT-Ninja-Bitlocker",
+    });
+    const nextProject = makeGroup({
+      environmentId: REMOTE_ENV,
+      projectKey: `${REMOTE_ENV}:project-next`,
+      id: ProjectId.make("project-next"),
+      title: "Halo Dispatch",
+      displayName: "Halo Dispatch",
+    });
+    const bitlockerThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId: bitlocker.id,
+      id: ThreadId.make("bitlocker-1"),
+      title: "BitLocker Script Updates",
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    });
+
+    await using screen = await render(
+      <ul className="flex w-72 flex-col gap-px">
+        <SidebarProjectFolderHeader
+          group={general}
+          collapsed={false}
+          showFolderIcon
+          hideSubtitle
+          hideCount
+          hosts={[]}
+          allThreads={[]}
+          hiddenThreads={[]}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+        <SidebarProjectFolderHeader
+          group={bitlocker}
+          collapsed={false}
+          hosts={[{ id: REMOTE_ENV, name: "uit-gwserver", kind: "server" }]}
+          allThreads={[bitlockerThread]}
+          hiddenThreads={[]}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+        <li
+          data-testid="folder-last-thread"
+          className="ms-5.5 list-none border-s border-sidebar-border ps-1"
+        >
+          <div className="flex h-9 items-center px-2 text-sm">BitLocker Script Updates</div>
+        </li>
+        <SidebarProjectFolderHeader
+          group={nextProject}
+          collapsed={false}
+          hosts={[{ id: REMOTE_ENV, name: "uit-gwserver", kind: "server" }]}
+          allThreads={[bitlockerThread]}
+          hiddenThreads={[]}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+      </ul>,
+    );
+
+    const folders = [
+      ...screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]'),
+    ];
+    expect(folders).toHaveLength(3);
+
+    const generalLabel = screen.getByText("General", { exact: true }).element();
+    const bitlockerLabel = screen.getByText("UIT-Ninja-Bitlocker", { exact: true }).element();
+    const bitlockerButton = folders[1]!.querySelector<HTMLElement>("[data-sidebar-row]")!;
+    const lastThreadLi = screen.getByTestId("folder-last-thread").element();
+    const nextFolderLi = folders[2]!;
+
+    // Project folder label aligns with General's label column without drawing a folder icon.
+    expect(bitlockerButton.querySelector(".lucide-folder")).toBeNull();
+    expect(
+      Math.abs(
+        bitlockerLabel.getBoundingClientRect().left - generalLabel.getBoundingClientRect().left,
+      ),
+    ).toBeLessThanOrEqual(1);
+    // Label sits inside the tree guide line column, never to its left.
+    expect(bitlockerLabel.getBoundingClientRect().left).toBeGreaterThan(
+      lastThreadLi.getBoundingClientRect().left,
+    );
+
+    // No extra vertical trailing gap between the last thread and the next group beyond list gap-px.
+    const trailingGap =
+      nextFolderLi.getBoundingClientRect().top - lastThreadLi.getBoundingClientRect().bottom;
+    expect(trailingGap).toBeLessThanOrEqual(2);
+    expect(trailingGap).toBeGreaterThanOrEqual(0);
+  });
 });
