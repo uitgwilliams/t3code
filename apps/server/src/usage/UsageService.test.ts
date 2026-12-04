@@ -55,7 +55,7 @@ import * as AntigravityUsage from "../provider/Drivers/AntigravityUsage.ts";
 import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as UsageService from "./UsageService.ts";
-import { DESKTOP_HOST_SCOPE_ENV, physicalSourceIdOf } from "./usageTranscriptReader.ts";
+import * as TranscriptReader from "./usageTranscriptReader.ts";
 import * as MuseSdk from "../../../../packages/provider-muse/src/server/sdk.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import {
@@ -196,6 +196,30 @@ const writeAntigravityStep = async (conversations: string) => {
 const layerCursorUsageAccounts = <E, R>(
   reader: Layer.Layer<CursorAccountReader.CursorAccountReader, E, R>,
 ) => Layer.fresh(CursorUsageAccounts.layer).pipe(Layer.provide(reader));
+
+const makeWithObservedCacheWrites = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const cachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+  const persisted = yield* Queue.unbounded<void>();
+  let attempts = 0;
+  const service = yield* UsageService.make.pipe(
+    Effect.provideService(FileSystem.FileSystem, {
+      ...fs,
+      readLink: (target) => {
+        if (target === cachePath) attempts++;
+        return fs.readLink(target);
+      },
+      rename: (from, to) =>
+        fs
+          .rename(from, to)
+          .pipe(
+            Effect.tap(() => (to === cachePath ? Queue.offer(persisted, undefined) : Effect.void)),
+          ),
+    }),
+  );
+  return { service, nextWrite: Queue.take(persisted), writeAttempts: () => attempts };
+});
 
 const makeWithCursor = (read: CursorAccountReader.CursorAccountReader["Service"]["read"]) =>
   Effect.gen(function* () {
@@ -1654,7 +1678,10 @@ describe("UsageService", () => {
         yield* Effect.promise(() => NodeFSP.mkdir(dir, { recursive: true }));
         assert.strictEqual(
           piFingerprint(yield* service.readSummary(WINDOW))?.physicalSourceId,
-          physicalSourceIdOf(scope, yield* Effect.promise(() => NodeFSP.realpath(dir))),
+          TranscriptReader.physicalSourceIdOf(
+            scope,
+            yield* Effect.promise(() => NodeFSP.realpath(dir)),
+          ),
         );
       }).pipe(
         Effect.scoped,
@@ -1665,7 +1692,7 @@ describe("UsageService", () => {
             settings: withDefaultInstances(settings, "pi"),
             // The native Windows server reads identity from realpath alone.
             platform: "win32",
-            environment: { [DESKTOP_HOST_SCOPE_ENV]: scope },
+            environment: { [TranscriptReader.DESKTOP_HOST_SCOPE_ENV]: scope },
           }),
         ),
       );
@@ -4080,6 +4107,35 @@ describe("UsageService", () => {
       }),
   );
 
+  it.effect("persists a shorter retention window before a restart can restore pruned history", () =>
+    Effect.gen(function* () {
+      const { home, transcript, settings } = yield* setup;
+      yield* TestClock.setTime(Date.parse("2026-08-10T12:00:00Z"));
+      yield* Effect.promise(async () => {
+        await NodeFSP.writeFile(transcript, claudeLine(1, 5));
+        await NodeFSP.utimes(transcript, BEFORE_NARROW_WINDOW, BEFORE_NARROW_WINDOW);
+      });
+      yield* Effect.gen(function* () {
+        const { service, nextWrite, writeAttempts } = yield* makeWithObservedCacheWrites;
+        const config = yield* ServerSettings.ServerSettingsService;
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+        yield* nextWrite;
+        yield* service.awaitPersisted;
+        yield* Effect.promise(() => NodeFSP.rm(transcript));
+
+        yield* config.updateSettings({ usageHistoryRetentionDays: 1 });
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 0);
+        yield* Effect.yieldNow;
+        assert.strictEqual(writeAttempts(), 2);
+        yield* nextWrite;
+
+        yield* config.updateSettings({ usageHistoryRetentionDays: "unlimited" });
+        const restarted = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 0);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-retention-persist", home, settings })));
+    }),
+  );
+
   it.effect("keeps retained history when an obsolete scan finishes after retention widens", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
@@ -5732,6 +5788,114 @@ describe("UsageService", () => {
           Effect.provide(
             layerService({ prefix: "usage-service-retry-backoff-respected", home, settings }),
           ),
+        );
+      }),
+  );
+
+  it.effect("infers deletions only in the readable parts of a transcript tree", () =>
+    Effect.gen(function* () {
+      const { home, transcript, settings } = yield* setup;
+      const folder = NodePath.dirname(transcript);
+      const sibling = NodePath.join(folder + "-open", "session.jsonl");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(NodePath.dirname(sibling));
+        await NodeFSP.writeFile(transcript, claudeLine(1, 5));
+        await NodeFSP.writeFile(sibling, claudeLine(2, 7));
+      });
+      yield* Effect.gen(function* () {
+        const { service, nextWrite, writeAttempts } = yield* makeWithObservedCacheWrites;
+        yield* service.readSummary(WINDOW);
+        yield* nextWrite;
+        yield* service.awaitPersisted;
+        yield* Effect.promise(async () => {
+          await NodeFSP.appendFile(transcript, claudeLine(3, 11));
+          await NodeFSP.appendFile(sibling, claudeLine(4, 13));
+        });
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 36);
+
+        const realFolder = yield* Effect.promise(() => NodeFSP.realpath(folder));
+        const actual = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        using _readdir = vi
+          .spyOn(NodeFSP, "readdir")
+          .mockImplementation((dir, ...args) =>
+            dir === realFolder
+              ? Promise.reject(Object.assign(new Error("Access denied"), { code: "EACCES" }))
+              : actual.readdir(dir, ...args),
+          );
+        const partial = yield* service.readSummary(WINDOW);
+        assert.strictEqual(
+          partial.sources.find((s) => s.fingerprint.provider === "claude")?.status,
+          "partial",
+        );
+        yield* Effect.yieldNow;
+        assert.strictEqual(writeAttempts(), 1);
+
+        yield* Effect.promise(() => NodeFSP.rm(sibling));
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 36);
+        yield* nextWrite;
+        assert.strictEqual(writeAttempts(), 2);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-partial-walk", home, settings })));
+    }),
+  );
+
+  it.effect(
+    "recovers a newer read that finishes after a concurrent scan persists the deletion",
+    () =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+        yield* Effect.gen(function* () {
+          const { service, nextWrite, writeAttempts } = yield* makeWithObservedCacheWrites;
+          yield* service.readSummary(WINDOW);
+          yield* nextWrite;
+          yield* service.awaitPersisted;
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(3, 11)));
+
+          const parsed = Promise.withResolvers<void>();
+          const resume = Promise.withResolvers<void>();
+          const read = TranscriptReader.readTranscriptRecords;
+          using _read = vi
+            .spyOn(TranscriptReader, "readTranscriptRecords")
+            .mockImplementationOnce(async (...args) => {
+              const result = await read(...args);
+              parsed.resolve();
+              await resume.promise;
+              return result;
+            });
+          const slow = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
+          yield* Effect.promise(() => parsed.promise);
+          yield* Effect.promise(() => NodeFSP.rm(transcript));
+          const deletion = yield* service.readSummary({
+            ...WINDOW,
+            sinceDay: UsageDay.make("2026-08-01"),
+          });
+          assert.strictEqual(totalOutputTokens(deletion), 12);
+          yield* nextWrite;
+          yield* service.awaitPersisted;
+
+          vi.mocked(NodeFSP.readdir).mockRejectedValueOnce(new Error("Directory unavailable"));
+          const partial = yield* service.readSummary({
+            ...WINDOW,
+            sinceDay: UsageDay.make("2026-08-01"),
+          });
+          assert.strictEqual(
+            partial.sources.find((source) => source.fingerprint.provider === "claude")?.status,
+            "partial",
+          );
+          resume.resolve();
+          assert.strictEqual(totalOutputTokens(yield* Fiber.join(slow)), 23);
+          yield* Effect.yieldNow;
+          assert.strictEqual(writeAttempts(), 3);
+          yield* nextWrite;
+
+          const restarted = yield* UsageService.make;
+          assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 23);
+        }).pipe(
+          Effect.provide(layerService({ prefix: "usage-overlapping-deletion", home, settings })),
         );
       }),
   );

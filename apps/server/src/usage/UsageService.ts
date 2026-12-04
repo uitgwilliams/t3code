@@ -59,6 +59,7 @@ import {
   readDirectoryVolumeId,
   readPhysicalSourceId,
   readTranscriptRecords,
+  type TranscriptFile,
 } from "./usageTranscriptReader.ts";
 import {
   decodeScanCache,
@@ -580,6 +581,7 @@ export const make = Effect.gen(function* () {
 
   let lastPersistAtMs: number | null = null;
   let persistFailures = 0;
+  let unpersistedPrunes = 0;
   let closed = false;
   const activeScans = new Set<Fiber.Fiber<UsageSummary, UsageReadError>>();
   let activePersist: Fiber.Fiber<void> | undefined;
@@ -593,8 +595,9 @@ export const make = Effect.gen(function* () {
   const nextPersistDelayMs = (now: number): number => {
     if (lastPersistAtMs === null) return 0;
     const elapsedMs = Math.max(0, now - lastPersistAtMs);
+    const urgent = unpersistedPrunes > 0 || hasDeletedUnpersistedFile();
     if (persistFailures > 0) {
-      const backoffMs = hasDeletedUnpersistedFile()
+      const backoffMs = urgent
         ? Math.min(
             SCAN_CACHE_PERSIST_INTERVAL_MS,
             SCAN_CACHE_URGENT_RETRY_BASE_MS * 2 ** Math.min(persistFailures - 1, 10),
@@ -602,7 +605,7 @@ export const make = Effect.gen(function* () {
         : SCAN_CACHE_PERSIST_INTERVAL_MS;
       return Math.max(0, backoffMs - elapsedMs);
     }
-    if (hasDeletedUnpersistedFile()) return 0;
+    if (urgent) return 0;
     return Math.max(0, SCAN_CACHE_PERSIST_INTERVAL_MS - elapsedMs);
   };
 
@@ -611,10 +614,11 @@ export const make = Effect.gen(function* () {
     if (!cacheDirty) return;
     const attemptStartedAtMs = yield* Clock.currentTimeMillis;
     if (!cacheDirty) return;
-    const { persistingFiles, contents } = yield* Effect.sync(() => {
+    const { persistingFiles, prunes, contents } = yield* Effect.sync(() => {
       cacheDirty = false;
       lastPersistAtMs = attemptStartedAtMs;
       return {
+        prunes: unpersistedPrunes,
         persistingFiles: Array.from(
           unpersistedFiles,
           ([filePath, state]) => [filePath, state.entry] as const,
@@ -629,6 +633,7 @@ export const make = Effect.gen(function* () {
       Effect.andThen(
         Effect.sync(() => {
           persistFailures = 0;
+          unpersistedPrunes -= prunes;
           for (const [filePath, entry] of persistingFiles) {
             if (unpersistedFiles.get(filePath)?.entry === entry) {
               unpersistedFiles.delete(filePath);
@@ -706,8 +711,7 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  // Rate-limit whole-cache rewrites when source files still exist; persist promptly if an unpersisted
-  // file disappeared from disk (cache is its only copy), while respecting retry backoff after failures.
+  // Live transcripts can be reread. Deletions and retention changes need a durable snapshot promptly.
   const schedulePersist: Effect.Effect<void> = Effect.uninterruptible(
     Effect.gen(function* () {
       if (closed || !cacheDirty || activePersist !== undefined) return;
@@ -903,8 +907,25 @@ export const make = Effect.gen(function* () {
       | null;
     /** Every transcript path the walk listed, in walk order, whatever its mtime. */
     readonly walked?: readonly string[];
+    readonly unreadDirectories?: readonly string[];
     readonly refreshing?: true;
   }
+
+  const missingFromWalk = (
+    walked: readonly string[],
+    unreadDirectories: readonly string[] = [],
+  ) => {
+    const listed = new Set(walked);
+    return (filePath: string) =>
+      !listed.has(filePath) && !unreadDirectories.some((dir) => isWithinDirectory(filePath, dir));
+  };
+
+  // A later walk can observe deletion while an earlier walk still holds the only read of a file.
+  const pendingReads = new Set<{
+    key: string;
+    files: readonly TranscriptFile[];
+    deleted: Set<string>;
+  }>();
 
   const scanTranscriptDir = Effect.fn("UsageService.scanTranscriptDir")(function* (
     source: TranscriptSource,
@@ -918,18 +939,30 @@ export const make = Effect.gen(function* () {
       volumeId,
       ...(physicalSourceId === undefined ? {} : { physicalSourceId }),
     };
-    const exists = yield* fileSystem
-      .exists(dir)
-      .pipe(Effect.catchCause(() => Effect.succeed(false)));
+    const key = coverageKey(source);
+    const markPendingDeletions = (isMissing: (filePath: string) => boolean) => {
+      for (const pending of pendingReads) {
+        if (pending.key !== key) continue;
+        for (const file of pending.files) {
+          if (isMissing(file.path)) pending.deleted.add(file.path);
+        }
+      }
+    };
+    const exists = yield* fileSystem.exists(dir).pipe(Effect.orElseSucceed(() => true));
     if (!exists) {
+      markPendingDeletions(() => true);
       cover(source, windowStartMs);
       return { ...identity, files: null } satisfies ScannedDir;
     }
     // scanSummary aggregates the saved files, as it does for a deleted directory.
     if (fromMemory) return { ...identity, files: [] } satisfies ScannedDir;
-    const { files, walked, failedPaths } = yield* Effect.promise(() =>
+    const { files, walked, failedPaths, unreadDirectories } = yield* Effect.promise(() =>
       listTranscriptFiles(dir, windowStartMs, fileName === undefined ? undefined : { fileName }),
     );
+    if (pendingReads.size > 0) markPendingDeletions(missingFromWalk(walked, unreadDirectories));
+    const pending = { key, files, deleted: new Set<string>() };
+    yield* Effect.addFinalizer(() => Effect.sync(() => pendingReads.delete(pending)));
+    pendingReads.add(pending);
     const read = yield* Effect.forEach(
       files,
       (file) =>
@@ -955,7 +988,11 @@ export const make = Effect.gen(function* () {
           tailRecords: correctedBatch(update.entry.tailRecords),
         };
         fileCache.set(path, nextEntry);
-        unpersistedFiles.set(path, { entry: nextEntry, deleted: false, walkCheckedAtMs: null });
+        unpersistedFiles.set(path, {
+          entry: nextEntry,
+          deleted: pending.deleted.has(path) || unpersistedFiles.get(path)?.deleted === true,
+          walkCheckedAtMs: null,
+        });
         cacheDirty = true;
       }
       return { path, records, malformedRecords };
@@ -963,6 +1000,7 @@ export const make = Effect.gen(function* () {
     const missingPaths = new Set(read.flatMap((file) => (file.missing ? [file.path] : [])));
     const presentWalked =
       missingPaths.size === 0 ? walked : walked.filter((filePath) => !missingPaths.has(filePath));
+    if (missingPaths.size > 0) markPendingDeletions((filePath) => missingPaths.has(filePath));
     const livePaths = new Set(
       files.map((file) => file.path).filter((filePath) => !missingPaths.has(filePath)),
     );
@@ -985,6 +1023,7 @@ export const make = Effect.gen(function* () {
       ...identity,
       files: parsedFiles,
       walked: presentWalked,
+      unreadDirectories,
       ...(unread > 0
         ? {
             status: "partial",
@@ -1036,7 +1075,12 @@ export const make = Effect.gen(function* () {
 
     // Scan independent sources together, directories sequentially to bound open files; keep order, since the first copy decides a duplicate's bucket.
     const [transcripts, scanDirs] = yield* Effect.all(
-      [Effect.forEach(dirs, (dir) => scanTranscriptDir(dir, windowStartMs, fromMemory)), scans],
+      [
+        Effect.forEach(dirs, (dir) =>
+          Effect.scoped(scanTranscriptDir(dir, windowStartMs, fromMemory)),
+        ),
+        scans,
+      ],
       { concurrency: "unbounded" },
     );
     const scanned: readonly ScannedDir[] = [...transcripts, ...pending, ...scanDirs.flat()];
@@ -1391,6 +1435,7 @@ export const make = Effect.gen(function* () {
           if (settings.usageHistoryRetentionDays === currentSettings.usageHistoryRetentionDays) {
             const pruned = pruneScanCache(fileCache, retentionCutoffMs);
             if (pruned > 0) {
+              unpersistedPrunes += pruned;
               for (const filePath of unpersistedFiles.keys()) {
                 if (!fileCache.has(filePath)) unpersistedFiles.delete(filePath);
               }
@@ -1413,7 +1458,7 @@ export const make = Effect.gen(function* () {
     const walkCheckStates: UnpersistedFile[] = [];
     if (unpersistedFiles.size > 0) {
       const now = yield* Clock.currentTimeMillis;
-      for (const { provider, dir, files, walked, refreshing } of scannedDirs) {
+      for (const { provider, dir, files, walked, refreshing, unreadDirectories } of scannedDirs) {
         if (!transcriptFormats.has(provider)) continue;
         if (files !== null && walked === undefined) {
           if (fromMemory && !refreshing && !hasDeletedUnpersistedFile()) {
@@ -1430,11 +1475,11 @@ export const make = Effect.gen(function* () {
           }
           continue;
         }
-        const walkedPaths = walked === undefined ? undefined : new Set(walked);
+        const isMissing = missingFromWalk(walked ?? [], unreadDirectories);
         const within = withinDir(dir);
         for (const [filePath, state] of unpersistedFiles) {
           if (state.entry.provider !== provider || !within(filePath)) continue;
-          if (walkedPaths === undefined || !walkedPaths.has(filePath)) {
+          if (isMissing(filePath)) {
             state.deleted = true;
           }
         }
