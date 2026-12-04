@@ -460,19 +460,32 @@ function sha256Hex(content) {
   return createHash("sha256").update(content).digest("hex");
 }
 
+const g3Version = "0.1.14-nightly.20261204.1000024";
+const g3Tag = `v${g3Version}`;
+const g3Ref = "a".repeat(40);
+const linuxName = `t3-${g3Version}-linux-x64.tar.gz`;
+const macName = `t3-${g3Version}-darwin-arm64.tar.gz`;
+const linuxBytes = "linux-archive-v1\n";
+const linuxSums = `${sha256Hex(linuxBytes)}  ${linuxName}\n`;
+const combinedSums = `${linuxSums}${sha256Hex("mac")}  ${macName}\n`;
+
+function asset(id, name, content) {
+  return { id, name, content, state: "uploaded", digest: `sha256:${sha256Hex(content)}` };
+}
+
+function draft(...assets) {
+  return { id: 42, tag_name: g3Tag, target_commitish: g3Ref, draft: true, assets };
+}
+
 function runG3PublishDraft({
   release,
-  linuxArchiveBytes = "linux-archive-v1\n",
+  linuxArchiveBytes = linuxBytes,
   publishAfterList = false,
   publishAfterUploadCount = null,
+  publishBeforeDelete = false,
+  failSumsUpload = false,
+  trace = false,
 }) {
-  const version = "0.1.14-nightly.20261204.1000024";
-  const tag = `v${version}`;
-  const ref = "a".repeat(40);
-  const archiveName = `t3-${version}-linux-x64.tar.gz`;
-  const archiveSum = sha256Hex(linuxArchiveBytes);
-  const linuxSumsText = `${archiveSum}  ${archiveName}\n`;
-
   const directory = mkdtempSync(join(tmpdir(), "t3-g3-publish-"));
   try {
     const bin = join(directory, "bin");
@@ -481,8 +494,8 @@ function runG3PublishDraft({
     mkdirSync(bin);
     mkdirSync(assetsDir);
     mkdirSync(runnerTemp);
-    writeFileSync(join(assetsDir, archiveName), linuxArchiveBytes);
-    writeFileSync(join(assetsDir, "SHA256SUMS"), linuxSumsText);
+    writeFileSync(join(assetsDir, linuxName), linuxArchiveBytes);
+    writeFileSync(join(assetsDir, "SHA256SUMS"), `${sha256Hex(linuxArchiveBytes)}  ${linuxName}\n`);
 
     const statePath = join(directory, "state.json");
     writeFileSync(
@@ -490,8 +503,10 @@ function runG3PublishDraft({
       JSON.stringify({
         releases: release ? [release] : [],
         mutations: [],
-        nextAssetId: 500,
+        nextAssetId: Math.max(499, ...(release?.assets ?? []).map((a) => a.id)) + 1,
         uploadCount: 0,
+        publishBeforeDelete,
+        failSumsUpload,
         publishAfterList,
         publishAfterUploadCount,
       }),
@@ -506,7 +521,22 @@ const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
 const save = () => fs.writeFileSync(statePath, JSON.stringify(state));
 const sha = (buf) => "sha256:" + crypto.createHash("sha256").update(buf).digest("hex");
 const args = process.argv.slice(2);
+if (args.some((arg) => arg.includes(process.env.GH_TOKEN))) throw Error("token in argv");
 
+if (args[0] === "api" && args[1] === "-X" && args[2] === "POST" && args[3].endsWith("/releases")) {
+  const fields = {};
+  for (let i = 4; i < args.length; i++) {
+    if (args[i] === "-F" || args[i] === "-f") {
+      const [key, value] = args[++i].split("=");
+      fields[key] = value;
+    }
+  }
+  state.releases.push({ id: 99, tag_name: fields.tag_name, target_commitish: fields.target_commitish, draft: fields.draft === "true", assets: [] });
+  state.mutations.push({ op: "create-release" });
+  save();
+  process.stdout.write("99");
+  process.exit(0);
+}
 if (args[0] === "api") {
   let method = "GET";
   let accept = "";
@@ -541,6 +571,7 @@ if (args[0] === "api") {
   const assetMatch = /\\/releases\\/assets\\/(\\d+)$/.exec(endpoint);
   if (assetMatch && method === "DELETE") {
     const rel = state.releases.find((r) => r.assets.some((a) => String(a.id) === assetMatch[1]));
+    if (state.publishBeforeDelete) rel.draft = false;
     state.mutations.push({ op: "delete-asset", assetId: Number(assetMatch[1]), draftAtCall: rel?.draft });
     if (rel) rel.assets = rel.assets.filter((a) => String(a.id) !== assetMatch[1]);
     save();
@@ -558,23 +589,6 @@ if (args[0] === "api") {
   }
   process.stderr.write("unexpected gh api call: " + args.join(" ") + "\\n");
   process.exit(1);
-}
-
-if (args[0] === "release" && args[1] === "upload") {
-  const tagArg = args[2];
-  const files = args.slice(3).filter((a) => !a.startsWith("-"));
-  const rel = state.releases.find((r) => r.tag_name === tagArg);
-  state.mutations.push({ op: "gh-release-upload", tag: tagArg, files: files.map((f) => path.basename(f)), draftAtCall: rel?.draft });
-  if (rel) {
-    for (const file of files) {
-      const name = path.basename(file);
-      const content = fs.readFileSync(file, "utf8");
-      rel.assets = rel.assets.filter((a) => a.name !== name);
-      rel.assets.push({ id: state.nextAssetId++, name, state: "uploaded", digest: sha(content), content });
-    }
-  }
-  save();
-  process.exit(0);
 }
 
 if (args[0] === "release" && args[1] === "create") {
@@ -607,6 +621,7 @@ const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
 const save = () => fs.writeFileSync(statePath, JSON.stringify(state));
 const sha = (buf) => "sha256:" + crypto.createHash("sha256").update(buf).digest("hex");
 const args = process.argv.slice(2);
+if (args.some((arg) => arg.includes(process.env.GH_TOKEN))) throw Error("token in argv");
 const stdin = fs.readFileSync(0, "utf8");
 if (!stdin.includes("Authorization: Bearer test-token")) {
   process.stderr.write("missing auth header on stdin\\n");
@@ -628,6 +643,8 @@ const relId = Number(match[1]);
 const name = match[2];
 const content = fs.readFileSync(filePath, "utf8");
 const rel = state.releases.find((r) => r.id === relId);
+if (!rel || rel.assets.some((a) => a.name === name)) process.exit(22);
+if (state.failSumsUpload && name === "SHA256SUMS") process.exit(22);
 state.mutations.push({ op: "curl-upload", releaseId: relId, name, draftAtCall: rel?.draft });
 if (rel) {
   rel.assets.push({ id: state.nextAssetId++, name, state: "uploaded", digest: sha(content), content });
@@ -644,16 +661,16 @@ save();
     chmodSync(join(bin, "gh"), 0o755);
     chmodSync(join(bin, "curl"), 0o755);
 
-    const result = spawnSync("bash", ["-c", g3CreateDraftScript], {
+    const result = spawnSync("bash", [trace ? "-xc" : "-c", g3CreateDraftScript], {
       cwd: directory,
       encoding: "utf8",
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         GH_TOKEN: "test-token",
         GH_REPO: "uitgwilliams/t3code",
-        VERSION: version,
-        TAG: tag,
-        REF: ref,
+        VERSION: g3Version,
+        TAG: g3Tag,
+        REF: g3Ref,
         RUNNER_TEMP: runnerTemp,
         MOCK_STATE: statePath,
       },
@@ -663,11 +680,6 @@ save();
       status: result.status,
       stdout: result.stdout,
       stderr: result.stderr,
-      version,
-      tag,
-      ref,
-      archiveName,
-      archiveSum,
       ...finalState,
     };
   } finally {
@@ -683,140 +695,99 @@ test("g3-release isolates contents: write in a tiny publish job without checkout
   assert.ok(!runsProjectCode(g3ReleaseJobs.publish), "publish must not run project code");
 });
 
-test("g3-release publish aborts without mutating when Mac publishes between list check and upload", () => {
-  const version = "0.1.14-nightly.20261204.1000024";
-  const archiveName = `t3-${version}-linux-x64.tar.gz`;
-  const archiveSum = sha256Hex("linux-archive-v1\n");
-  const macLine = `${"b".repeat(64)}  t3-${version}-darwin-arm64.tar.gz`;
-  const combinedSums = `${archiveSum}  ${archiveName}\n${macLine}\n`;
-
-  const result = runG3PublishDraft({
-    publishAfterList: true,
-    release: {
-      id: 42,
-      tag_name: `v${version}`,
-      draft: true,
-      target_commitish: "a".repeat(40),
-      assets: [
-        {
-          id: 101,
-          name: archiveName,
-          state: "uploaded",
-          digest: `sha256:${archiveSum}`,
-          content: "linux-archive-v1\n",
-        },
-        {
-          id: 102,
-          name: "SHA256SUMS",
-          state: "uploaded",
-          digest: `sha256:${sha256Hex(combinedSums)}`,
-          content: combinedSums,
-        },
-      ],
-    },
-  });
-
+test("g3-release leaves a release published after the list request alone", () => {
+  const release = draft(asset(1, linuxName, linuxBytes), asset(2, "SHA256SUMS", combinedSums));
+  const result = runG3PublishDraft({ release, publishAfterList: true });
   assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.releases, [{ ...release, draft: false }]);
   assert.deepEqual(result.mutations, []);
-  const sums = result.releases[0].assets.find((a) => a.name === "SHA256SUMS");
-  assert.equal(sums.content, combinedSums);
 });
 
-test("g3-release publish aborts cleanly if Mac publishes between archive upload and SHA256SUMS upload", () => {
-  const version = "0.1.14-nightly.20261204.1000024";
+test("g3-release stops if Mac publishes after Linux uploads its archive", () => {
+  const result = runG3PublishDraft({ release: draft(), publishAfterUploadCount: 1 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(
+    result.releases[0].assets.map((a) => a.name),
+    [linuxName],
+  );
+  assert.equal(result.releases[0].draft, false);
+});
+
+test("g3-release refuses a different archive even when Mac can publish immediately before DELETE", () => {
+  const release = draft(
+    asset(1, linuxName, linuxBytes),
+    asset(2, macName, "mac"),
+    asset(3, "SHA256SUMS", combinedSums),
+  );
   const result = runG3PublishDraft({
-    publishAfterUploadCount: 1,
-    release: {
-      id: 42,
-      tag_name: `v${version}`,
-      draft: true,
-      target_commitish: "a".repeat(40),
-      assets: [],
-    },
+    release,
+    linuxArchiveBytes: "rebuilt",
+    publishBeforeDelete: true,
   });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.mutations.length, 1);
-  assert.equal(result.mutations[0].op, "curl-upload");
-  assert.equal(result.mutations[0].draftAtCall, true);
-  assert.equal(
-    result.releases[0].assets.some((a) => a.name === "SHA256SUMS"),
-    false,
+  assert.deepEqual(result.releases[0].assets, release.assets);
+  assert.deepEqual(result.mutations, []);
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /release already has a different Linux archive; delete the draft to rebuild/,
   );
 });
 
-test("g3-release publish skips byte-identical assets and preserves Mac entries in SHA256SUMS on a draft", () => {
-  const version = "0.1.14-nightly.20261204.1000024";
-  const archiveName = `t3-${version}-linux-x64.tar.gz`;
-  const archiveSum = sha256Hex("linux-archive-v1\n");
-  const macLine = `${"c".repeat(64)}  t3-${version}-darwin-arm64.tar.gz`;
-  const combinedSums = `${archiveSum}  ${archiveName}\n${macLine}\n`;
-
-  const unchanged = runG3PublishDraft({
-    release: {
-      id: 42,
-      tag_name: `v${version}`,
-      draft: true,
-      target_commitish: "a".repeat(40),
-      assets: [
-        {
-          id: 101,
-          name: archiveName,
-          state: "uploaded",
-          digest: `sha256:${archiveSum}`,
-          content: "linux-archive-v1\n",
-        },
-        {
-          id: 102,
-          name: "SHA256SUMS",
-          state: "uploaded",
-          digest: `sha256:${sha256Hex(combinedSums)}`,
-          content: combinedSums,
-        },
-      ],
-    },
-  });
-  assert.equal(unchanged.status, 0, unchanged.stderr);
-  assert.deepEqual(unchanged.mutations, []);
-
-  const rebuilt = runG3PublishDraft({
-    linuxArchiveBytes: "linux-archive-v2\n",
-    release: {
-      id: 42,
-      tag_name: `v${version}`,
-      draft: true,
-      target_commitish: "a".repeat(40),
-      assets: [
-        {
-          id: 101,
-          name: archiveName,
-          state: "uploaded",
-          digest: `sha256:${archiveSum}`,
-          content: "linux-archive-v1\n",
-        },
-        {
-          id: 102,
-          name: "SHA256SUMS",
-          state: "uploaded",
-          digest: `sha256:${sha256Hex(combinedSums)}`,
-          content: combinedSums,
-        },
-      ],
-    },
-  });
-  assert.equal(rebuilt.status, 0, rebuilt.stderr);
-  assert.ok(rebuilt.mutations.every((m) => m.draftAtCall === true));
-  const mergedSums = rebuilt.releases[0].assets.find((a) => a.name === "SHA256SUMS");
-  assert.equal(
-    mergedSums.content,
-    `${sha256Hex("linux-archive-v2\n")}  ${archiveName}\n${macLine}\n`,
+test("g3-release leaves an existing checksum file to Mac, including on a failed-jobs rerun", () => {
+  const release = draft(
+    asset(1, linuxName, linuxBytes),
+    asset(2, macName, "mac"),
+    asset(3, "SHA256SUMS", `${sha256Hex("mac")}  ${macName}\n`),
   );
+  const first = runG3PublishDraft({ release, failSumsUpload: true });
+  const rerun = runG3PublishDraft({ release: first.releases[0] });
+  assert.deepEqual(rerun.releases, [release]);
+  assert.deepEqual(first.mutations, []);
+  assert.deepEqual(rerun.mutations, []);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(rerun.status, 0, rerun.stderr);
 });
 
-test("g3-release publish creates a new draft when none exists", () => {
-  const result = runG3PublishDraft({ release: null });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.mutations.length, 1);
-  assert.equal(result.mutations[0].op, "gh-release-create");
-  assert.equal(result.releases[0].draft, true);
+test("g3-release cannot install Linux-only checksums after Mac's combined upload failed", () => {
+  const release = draft(asset(1, linuxName, linuxBytes), asset(2, macName, "mac"));
+  const result = runG3PublishDraft({ release });
+  assert.deepEqual(result.releases, [release]);
+  assert.deepEqual(result.mutations, []);
+  assert.equal(result.status, 1);
+});
+
+test("g3-release resumes a partial first upload and keeps the token out of xtrace", () => {
+  const first = runG3PublishDraft({ release: draft(), failSumsUpload: true, trace: true });
+  assert.notEqual(first.status, 0);
+  assert.deepEqual(
+    first.releases[0].assets.map((a) => a.name),
+    [linuxName],
+  );
+  const rerun = runG3PublishDraft({ release: first.releases[0], trace: true });
+  assert.equal(rerun.status, 0, rerun.stderr);
+  assert.deepEqual(
+    rerun.mutations.map((m) => m.name),
+    ["SHA256SUMS"],
+  );
+  assert.equal(rerun.releases[0].assets[1].content, linuxSums);
+  for (const run of [first, rerun]) {
+    assert.doesNotMatch(run.stdout + run.stderr, /test-token/);
+  }
+});
+
+test("g3-release creates a draft with both assets and an identical rerun changes nothing", () => {
+  const first = runG3PublishDraft({ release: null });
+  assert.equal(first.status, 0, first.stderr);
+  const [release] = first.releases;
+  assert.equal(release.draft, true);
+  assert.equal(release.tag_name, g3Tag);
+  assert.equal(release.target_commitish, g3Ref);
+  assert.deepEqual(Object.fromEntries(release.assets.map((a) => [a.name, a.content])), {
+    [linuxName]: linuxBytes,
+    SHA256SUMS: linuxSums,
+  });
+  const rerun = runG3PublishDraft({ release });
+  assert.equal(rerun.status, 0, rerun.stderr);
+  assert.deepEqual(rerun.releases, [release]);
+  assert.deepEqual(rerun.mutations, []);
 });
