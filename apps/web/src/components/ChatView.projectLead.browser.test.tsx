@@ -450,26 +450,56 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
   return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, wrappedDriver) };
 });
 
-const dictation = vi.hoisted(() => ({
-  active: false,
-  submit: null as ((transcript: string) => void) | null,
-}));
+const dictation = vi.hoisted(() => {
+  const listeners = new Set<() => void>();
+  const state = {
+    active: false,
+    phase: "idle" as "idle" | "recording",
+    submit: null as ((transcript: string) => void) | null,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    setPhase: (phase: "idle" | "recording") => {
+      state.phase = phase;
+      for (const listener of listeners) listener();
+    },
+  };
+  return state;
+});
 
 vi.mock("../speech/useEnvironmentSpeechInput", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../speech/useEnvironmentSpeechInput")>();
+  const [actual, React] = await Promise.all([
+    importOriginal<typeof import("../speech/useEnvironmentSpeechInput")>(),
+    import("react"),
+  ]);
   return {
     ...actual,
     useEnvironmentSpeechInput: (...args: Parameters<typeof actual.useEnvironmentSpeechInput>) => {
       const speech = actual.useEnvironmentSpeechInput(...args);
+      const mockPhase = React.useSyncExternalStore(
+        dictation.subscribe,
+        () => dictation.phase,
+        () => dictation.phase,
+      );
+      const withPhase =
+        mockPhase === "recording"
+          ? {
+              ...speech,
+              state: { ...speech.state, phase: "recording" as const },
+            }
+          : speech;
       return dictation.active
         ? {
-            ...speech,
+            ...withPhase,
             blocksSubmission: true,
             submitAfterDictation: (submit: (transcript: string) => void) => {
               dictation.submit = submit;
             },
           }
-        : speech;
+        : withPhase;
     },
   };
 });
@@ -1635,16 +1665,40 @@ it.each(["expanded", "collapsed"] as const)(
       .not.toBeInTheDocument();
     expect(page.getByRole("button", { name: /stop/i }).elements()).toHaveLength(1);
 
+    const runningSendButton =
+      composerState === "expanded"
+        ? page.getByRole("button", { name: "Queue message" })
+        : page.getByRole("button", { name: "Send message" });
+    await expect.element(runningSendButton).toBeVisible();
+    let expectedDraftAfterStop = draftText;
+    let expectedDispatchesBeforeStop = 0;
     if (composerState === "expanded") {
-      await expect.element(page.getByRole("button", { name: "Queue message" })).toBeVisible();
       expect(composerStop.element().closest("[data-chat-composer-footer='true']")).not.toBeNull();
+      // Sending while running still dispatches through the existing PM-routed queue path.
+      await runningSendButton.click();
+      await vi.waitFor(() =>
+        expect(dispatchedCommands()).toContainEqual(
+          expect.objectContaining({
+            type: "message.dispatch",
+            threadId: scenario.lead.id,
+            text: expect.stringMatching(new RegExp(`${draftText}$`)),
+          }),
+        ),
+      );
+      expect(dispatchedCommands().some((command) => command.type === "run.interrupt")).toBe(false);
+      expectedDispatchesBeforeStop = 1;
+      expectedDraftAfterStop = "Keep draft across stop";
+      await act(() =>
+        useComposerDraftStore.getState().setPrompt(workerRef, expectedDraftAfterStop),
+      );
     } else {
-      await expect.element(page.getByRole("button", { name: "Send message" })).toBeVisible();
       expect(
         composerStop.element().closest("[data-chat-composer-collapsed-controls='true']"),
       ).not.toBeNull();
+      await expect.element(runningSendButton).toBeDisabled();
     }
 
+    await expect.element(composerStop).toBeVisible();
     await composerStop.click();
     await vi.waitFor(() =>
       expect(dispatchedCommands()).toContainEqual(
@@ -1655,14 +1709,109 @@ it.each(["expanded", "collapsed"] as const)(
         }),
       ),
     );
-    expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
-    expect(useComposerDraftStore.getState().getComposerDraft(workerRef)?.prompt).toBe(draftText);
+    expect(
+      dispatchedCommands().filter((command) => command.type === "message.dispatch"),
+    ).toHaveLength(expectedDispatchesBeforeStop);
+    expect(useComposerDraftStore.getState().getComposerDraft(workerRef)?.prompt).toBe(
+      expectedDraftAfterStop,
+    );
     if (composerState === "expanded") {
-      await expect.element(page.getByTestId("composer-editor")).toHaveTextContent(draftText);
+      await expect
+        .element(page.getByTestId("composer-editor"))
+        .toHaveTextContent(expectedDraftAfterStop);
     } else {
       await expect
         .element(page.getByRole("button", { name: "Expand composer" }))
-        .toHaveTextContent(draftText);
+        .toHaveTextContent(expectedDraftAfterStop);
     }
+
+    // Once the stop lands, a deliberate Send immediately dispatches the preserved draft.
+    const completed = {
+      ...worker.runs[0]!,
+      status: "completed" as const,
+      completedAt: DateTime.makeUnsafe("2026-03-17T19:12:30.000Z"),
+    };
+    await act(() => emitThreadEvent(worker.id, { type: "run.updated", payload: completed }));
+    await expect.element(page.getByRole("button", { name: /stop/i })).not.toBeInTheDocument();
+    const idleSendButton =
+      composerState === "expanded"
+        ? page.getByRole("button", { name: "Submit message" })
+        : page.getByRole("button", { name: "Send message" });
+    await expect.element(idleSendButton).toBeEnabled();
+    await idleSendButton.click();
+    await vi.waitFor(() =>
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({
+          type: "message.dispatch",
+          threadId: scenario.lead.id,
+          text: expect.stringMatching(new RegExp(`${expectedDraftAfterStop}$`)),
+        }),
+      ),
+    );
   },
 );
+
+it("keeps a pending collapsed stop disabled when dictation opens the footer before interrupt lands", async () => {
+  using scenario = makeProjectLeadScenario(undefined, 1, true);
+  const { worker } = scenario;
+  using _projection = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, () =>
+    Effect.succeed({ runs: worker.runs }),
+  );
+  await refreshPrimaryShell();
+  await page.viewport(390, 844);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worker.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+
+  try {
+    await expect.element(page.getByText("Run by Server PM")).toBeVisible();
+    const editorElement = document.querySelector<HTMLElement>('[data-testid="composer-editor"]');
+    if (editorElement) {
+      await act(() => editorElement.blur());
+    }
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-chat-composer-mobile-collapsed="true"]')).not.toBeNull(),
+    );
+    expect(document.querySelector('[data-chat-composer-footer="true"]')).toBeNull();
+
+    const collapsedStop = page.getByRole("button", { name: "Stop generation" });
+    await expect.element(collapsedStop).toBeVisible();
+    await collapsedStop.click();
+    await vi.waitFor(() =>
+      expect(
+        dispatchedCommands().filter((command) => command.type === "run.interrupt"),
+      ).toHaveLength(1),
+    );
+    await expect
+      .element(page.getByRole("button", { name: "Stopping", exact: true }))
+      .toBeDisabled();
+
+    // Start dictation while the interrupt is still pending: footer mounts and keeps Stop disabled.
+    await act(() => dictation.setPhase("recording"));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-chat-composer-footer="true"]')).not.toBeNull(),
+    );
+    const footerStopping = page.getByRole("button", { name: "Stopping", exact: true });
+    await expect.element(footerStopping).toBeDisabled();
+    expect(page.getByRole("button", { name: "Stop generation" }).query()).toBeNull();
+    expect(page.getByRole("button", { name: /stop/i }).elements()).toHaveLength(1);
+    expect(footerStopping.element().closest('[data-chat-composer-footer="true"]')).not.toBeNull();
+    expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toHaveLength(
+      1,
+    );
+
+    // Ending dictation before the interrupt lands returns to the collapsed row, still pending.
+    await act(() => dictation.setPhase("idle"));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-chat-composer-footer="true"]')).toBeNull(),
+    );
+    await expect
+      .element(page.getByRole("button", { name: "Stopping", exact: true }))
+      .toBeDisabled();
+    expect(page.getByRole("button", { name: "Stop generation" }).query()).toBeNull();
+  } finally {
+    await act(() => dictation.setPhase("idle"));
+  }
+});

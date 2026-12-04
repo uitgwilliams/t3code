@@ -1,6 +1,7 @@
 import {
   memo,
   useEffect,
+  useRef,
   useState,
   type MouseEventHandler,
   type PointerEventHandler,
@@ -47,6 +48,8 @@ interface ComposerPrimaryActionsProps {
   isRunning: boolean;
   canInterrupt: boolean;
   runId?: string | null;
+  stopPhase?: StopPhase | undefined;
+  onRequestStop?: ((options?: StopPhaseRequestOptions) => void) | undefined;
   followUpBehavior?: "queue" | "steer";
   canSteer?: boolean;
   alternateShortcutLabel?: string | null;
@@ -106,24 +109,41 @@ const preventPointerFocus: PointerEventHandler<HTMLElement> = (event) => {
   event.preventDefault();
 };
 
-type StopPhase = "pending" | "timedOut" | "landed" | null;
+export type StopPhase = "pending" | "timedOut" | "landed" | null;
 
-function useStopPhase(input: {
+export interface StopPhaseRequestOptions {
+  readonly guardOnLand?: boolean;
+}
+
+export function useComposerStopPhase(input: {
+  threadKey: string;
   runId: string | null;
   canInterrupt: boolean;
   canOperateThread: boolean;
-}) {
-  const { runId, canInterrupt, canOperateThread } = input;
+}): readonly [StopPhase, (options?: StopPhaseRequestOptions) => void] {
+  const { threadKey, runId, canInterrupt, canOperateThread } = input;
   const [stopPhase, setStopPhase] = useState<StopPhase>(null);
+  const [stopThreadKey, setStopThreadKey] = useState(threadKey);
   const [stopRunId, setStopRunId] = useState(runId);
-  if (runId !== null && stopRunId !== runId) {
+  const [guardOnLand, setGuardOnLand] = useState(false);
+
+  if (stopThreadKey !== threadKey) {
+    setStopThreadKey(threadKey);
     setStopRunId(runId);
     setStopPhase(null);
+    setGuardOnLand(false);
+  } else if (runId !== null && stopRunId !== runId) {
+    setStopRunId(runId);
+    setStopPhase(null);
+    setGuardOnLand(false);
   } else if (canOperateThread) {
     // Losing permission also clears canInterrupt; it does not acknowledge the stop.
-    if ((stopPhase === "pending" || stopPhase === "timedOut") && !canInterrupt)
-      setStopPhase("landed");
-    else if (stopPhase === "landed" && canInterrupt) setStopPhase(null);
+    if ((stopPhase === "pending" || stopPhase === "timedOut") && !canInterrupt) {
+      setStopPhase(guardOnLand ? "landed" : null);
+      setGuardOnLand(false);
+    } else if (stopPhase === "landed" && canInterrupt) {
+      setStopPhase(null);
+    }
   }
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- timers that re-enable an unsettled Stop and end the landed click guard
   useEffect(() => {
@@ -136,7 +156,11 @@ function useStopPhase(input: {
       return () => clearTimeout(timeout);
     }
   }, [stopPhase]);
-  return [stopPhase, setStopPhase] as const;
+  const requestStop = (options?: StopPhaseRequestOptions) => {
+    setGuardOnLand(options?.guardOnLand ?? false);
+    setStopPhase("pending");
+  };
+  return [stopPhase, requestStop] as const;
 }
 
 function StopGenerationButton({
@@ -193,7 +217,10 @@ export function CollapsedComposerStopAction({
   children,
   canOperateThread,
   canInterrupt,
+  hideStop = false,
   runId,
+  stopPhase: controlledStopPhase,
+  onRequestStop,
   hasSendableContent,
   isEditingQueuedMessage,
   onInterrupt,
@@ -201,44 +228,41 @@ export function CollapsedComposerStopAction({
   children: ReactNode;
   canOperateThread: boolean;
   canInterrupt: boolean;
+  hideStop?: boolean;
   runId: string | null;
+  stopPhase?: StopPhase | undefined;
+  onRequestStop?: ((options?: StopPhaseRequestOptions) => void) | undefined;
   hasSendableContent: boolean;
   isEditingQueuedMessage: boolean;
   onInterrupt: () => void;
 }) {
-  const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
-  const showStop = canInterrupt || stopPhase === "pending" || stopPhase === "timedOut";
+  const [internalStopPhase, requestInternalStop] = useComposerStopPhase({
+    threadKey: "",
+    runId,
+    canInterrupt: controlledStopPhase !== undefined ? false : canInterrupt,
+    canOperateThread: controlledStopPhase !== undefined ? false : canOperateThread,
+  });
+  const stopPhase = controlledStopPhase !== undefined ? controlledStopPhase : internalStopPhase;
+  const requestStop = onRequestStop ?? requestInternalStop;
+  const showStop =
+    !hideStop && (canInterrupt || stopPhase === "pending" || stopPhase === "timedOut");
   if (!showStop) {
-    if (stopPhase === "landed") {
-      return (
-        <span
-          data-chat-composer-transition-actions="true"
-          className="flex shrink-0"
-          onClickCapture={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-          }}
-        >
-          {children}
-        </span>
-      );
-    }
     return children;
   }
   const showPrimaryAction = hasSendableContent || isEditingQueuedMessage;
   return (
     <span data-chat-composer-transition-actions="true" className="flex shrink-0 items-center gap-2">
-      {showPrimaryAction ? children : null}
       <span data-chat-composer-collapsed-controls="true" className="flex shrink-0">
         <StopGenerationButton
           stopPhase={stopPhase}
           canOperateThread={canOperateThread}
           insidePendingAction={false}
           preserveComposerFocusOnPointerDown
-          onStopRequested={() => setStopPhase("pending")}
+          onStopRequested={() => requestStop({ guardOnLand: false })}
           onInterrupt={onInterrupt}
         />
       </span>
+      {showPrimaryAction ? children : null}
     </span>
   );
 }
@@ -251,6 +275,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   isRunning,
   canInterrupt,
   runId = null,
+  stopPhase: controlledStopPhase,
+  onRequestStop,
   followUpBehavior = "steer",
   canSteer = true,
   alternateShortcutLabel = null,
@@ -275,7 +301,15 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
 }: ComposerPrimaryActionsProps) {
   const gt = useGT();
   const m = useMessages();
-  const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
+  const [internalStopPhase, requestInternalStop] = useComposerStopPhase({
+    threadKey: "",
+    runId,
+    canInterrupt: controlledStopPhase !== undefined ? false : canInterrupt,
+    canOperateThread: controlledStopPhase !== undefined ? false : canOperateThread,
+  });
+  const stopPhase = controlledStopPhase !== undefined ? controlledStopPhase : internalStopPhase;
+  const requestStop = onRequestStop ?? requestInternalStop;
+  const keyboardSubmitRef = useRef(false);
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
     : undefined;
@@ -293,27 +327,19 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const isSendDisabled = !canOperateThread || sendDisabledReason !== null;
   const stageBackdropVariant = useSidebarStageBackdropVariant(environmentIdentificationMode);
 
-  const renderStopGenerationButton = (insidePendingAction: boolean) => (
+  const renderStopGenerationButton = (insidePendingAction: boolean, guardOnLand: boolean) => (
     <StopGenerationButton
       key="interrupt"
       stopPhase={stopPhase}
       canOperateThread={canOperateThread}
       insidePendingAction={insidePendingAction}
       preserveComposerFocusOnPointerDown={preserveComposerFocusOnPointerDown}
-      onStopRequested={() => setStopPhase("pending")}
+      onStopRequested={() => requestStop({ guardOnLand })}
       onInterrupt={onInterrupt}
     />
   );
 
   const showStop = canInterrupt || stopPhase === "pending" || stopPhase === "timedOut";
-
-  // Keep Stop at the right edge while a turn can be stopped, even when a draft shows Send beside it.
-  const withStopButton = (action: ReactNode) => (
-    <>
-      {action}
-      {showStop ? renderStopGenerationButton(false) : null}
-    </>
-  );
 
   if (pendingAction) {
     return (
@@ -346,9 +372,20 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         <button
           type="submit"
           className={cn(messageActionPillClassName, "h-8 sm:h-7", compact ? "px-3" : "px-4")}
-          {...pointerFocusProps}
+          onPointerDown={(event) => {
+            keyboardSubmitRef.current = false;
+            if (preserveComposerFocusOnPointerDown) preventPointerFocus(event);
+          }}
+          onKeyDown={(event) => {
+            keyboardSubmitRef.current = event.key === "Enter" || event.key === " ";
+          }}
+          onBlur={() => {
+            keyboardSubmitRef.current = false;
+          }}
           onClick={(event) => {
-            if (stopPhase === "landed") event.preventDefault();
+            const keyboardActivated = keyboardSubmitRef.current;
+            keyboardSubmitRef.current = false;
+            if (stopPhase === "landed" && !keyboardActivated) event.preventDefault();
           }}
           disabled={
             !canOperateThread ||
@@ -371,7 +408,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             m,
           )}
         </button>
-        {showStop ? renderStopGenerationButton(true) : null}
+        {showStop ? renderStopGenerationButton(true, true) : null}
       </div>
     );
   }
@@ -380,7 +417,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     return (
       <>
         {children}
-        {renderStopGenerationButton(false)}
+        {renderStopGenerationButton(false, true)}
       </>
     );
   }
@@ -449,9 +486,20 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           ? "bg-transparent text-white enabled:shadow-black/24 enabled:hover:brightness-110 disabled:opacity-64"
           : "bg-message-action text-message-action-foreground enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground",
       )}
-      {...pointerFocusProps}
+      onPointerDown={(event) => {
+        keyboardSubmitRef.current = false;
+        if (preserveComposerFocusOnPointerDown) preventPointerFocus(event);
+      }}
+      onKeyDown={(event) => {
+        keyboardSubmitRef.current = event.key === "Enter" || event.key === " ";
+      }}
+      onBlur={() => {
+        keyboardSubmitRef.current = false;
+      }}
       onClick={(event) => {
-        if (stopPhase === "landed") {
+        const keyboardActivated = keyboardSubmitRef.current;
+        keyboardSubmitRef.current = false;
+        if (stopPhase === "landed" && !keyboardActivated) {
           event.preventDefault();
           return;
         }
@@ -502,16 +550,19 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       <TooltipPopup>{submitTooltip}</TooltipPopup>
     </Tooltip>
   );
+  // Place Stop to the left of Send so Send never shifts under a repeat Stop tap when a run ends.
+  const stopBesideSubmit = showStop ? renderStopGenerationButton(false, false) : null;
   if (compactTokens === null || hideCompactToggle) {
-    return withStopButton(
+    return (
       <>
         {children}
+        {stopBesideSubmit}
         {submit}
-      </>,
+      </>
     );
   }
 
-  return withStopButton(
+  return (
     <div data-chat-composer-compact-send="true" className="flex items-center gap-2">
       <SharedTooltipTrigger
         render={
@@ -549,7 +600,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         <span className="text-muted-foreground">{compactTokens}</span>
       </SharedTooltipTrigger>
       {children}
+      {stopBesideSubmit}
       {submit}
-    </div>,
+    </div>
   );
 });
