@@ -2560,15 +2560,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       !props.leadRelated &&
       projectIconIndex !== -1 &&
       projectIconIndex < titleTokenIndex;
-    const pinnedLeadingSlot =
-      pinnedStatusIcon !== null || reservesLeadingIconSlot ? (
-        <span
-          aria-hidden={pinnedStatusIcon === null || undefined}
-          className="inline-flex size-4 shrink-0 items-center justify-center"
-        >
-          {pinnedStatusIcon}
-        </span>
-      ) : null;
+    const pinnedLeadingSlot = reservesLeadingIconSlot ? (
+      <span
+        aria-hidden={pinnedStatusIcon === null || undefined}
+        className="inline-flex size-4 shrink-0 items-center justify-center"
+      >
+        {pinnedStatusIcon}
+      </span>
+    ) : null;
+    const pinnedTrailingStatusIcon = reservesLeadingIconSlot ? null : pinnedStatusIcon;
     return (
       <li
         data-thread-item={threadKey}
@@ -2611,6 +2611,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 {pinnedLeadingSlot}
                 {draftIndicator}
                 {titleContent}
+                {pinnedTrailingStatusIcon}
                 {hostPressureIcon}
               </div>
               {isRegeneratingTitle ? (

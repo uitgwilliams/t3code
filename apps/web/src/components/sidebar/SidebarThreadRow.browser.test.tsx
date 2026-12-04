@@ -32,7 +32,11 @@ import { useThreadSelectionStore } from "../../threadSelectionStore";
 import type { SidebarThreadSummary } from "../../types";
 import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import { TooltipProvider } from "../ui/tooltip";
-import { DEFAULT_SIDEBAR_ROW_LAYOUT, DEFAULT_THREAD_CARD_LAYOUT } from "./sidebarRowLayout";
+import {
+  DEFAULT_SIDEBAR_ROW_LAYOUT,
+  DEFAULT_THREAD_CARD_LAYOUT,
+  resolveSidebarRowLayout,
+} from "./sidebarRowLayout";
 import { SidebarThreadRow, type SidebarProviderEntry } from "./SidebarThreadRow";
 
 vi.mock("../../hooks/useNowMinute", { spy: true });
@@ -1336,4 +1340,152 @@ describe("SidebarThreadRow pin controls", () => {
       Math.abs(titleLeftById.get(pinnedPm.id)! - titleLeftById.get(unpinnedPm.id)!),
     ).toBeLessThanOrEqual(0.5);
   });
+
+  const HIDDEN_PROJECT_ICON_CARD_LAYOUT = resolveSidebarRowLayout({
+    top: ["title", "spacer", "time"],
+    middle: ["projectName"],
+    bottom: [
+      "environment:wide",
+      "spacer",
+      "terminals",
+      "subagents",
+      "pullRequest",
+      "issues",
+      "agents",
+    ],
+    hidden: ["projectIcon", "branch:wide"],
+  });
+
+  const alignmentMatrix = (["shown", "hidden", "no-project"] as const).flatMap((projectIcon) =>
+    (["idle", "running"] as const).flatMap((status) =>
+      (["ordinary", "pm"] as const).map((rowKind) => ({
+        projectIcon,
+        status,
+        rowKind,
+      })),
+    ),
+  );
+
+  it.each(alignmentMatrix)(
+    "keeps pinned and unpinned title x-offset identical for $rowKind rows when projectIcon=$projectIcon and status=$status",
+    async ({ projectIcon, status, rowKind }) => {
+      using stack = new DisposableStack();
+      const style = document.createElement("style");
+      style.textContent = appCss;
+      document.head.append(style);
+      stack.defer(() => style.remove());
+
+      vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+      stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+      vi.mocked(useOpenPrLink).mockReturnValue(() => false);
+      stack.defer(() => vi.mocked(useOpenPrLink).mockRestore());
+      vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+      stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+      vi.mocked(useEnvironmentScope).mockReturnValue(true);
+      stack.defer(() => vi.mocked(useEnvironmentScope).mockRestore());
+      vi.mocked(readEnvironmentScope).mockReturnValue(true);
+      stack.defer(() => vi.mocked(readEnvironmentScope).mockRestore());
+      vi.mocked(useEnvironmentScopeDenied).mockReturnValue(false);
+      stack.defer(() => vi.mocked(useEnvironmentScopeDenied).mockRestore());
+
+      const projectId = ProjectId.make(`project-align-${projectIcon}-${status}-${rowKind}`);
+      const makeThread = (id: string, title: string, pinnedAt: string | null) =>
+        makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make(id),
+          title,
+          pinnedAt,
+          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+          updatedAt: "2026-11-30T19:00:00.000Z",
+          lastVisitedAt: "2026-11-30T19:05:00.000Z",
+          runtime:
+            status === "running"
+              ? {
+                  status: "running",
+                  activeRunId: null,
+                  providerInstanceId: CLAUDE_ID,
+                  providerName: "Claude",
+                  lastError: null,
+                  updatedAt: "2026-11-30T19:05:00.000Z",
+                }
+              : null,
+        });
+
+      const unpinnedTitle = rowKind === "pm" ? "Unpinned PM" : "Unpinned matrix thread";
+      const pinnedTitle = rowKind === "pm" ? "Pinned PM" : "Pinned matrix thread";
+      const unpinnedVisibleTitle = rowKind === "pm" ? "Unpinned" : unpinnedTitle;
+      const pinnedVisibleTitle = rowKind === "pm" ? "Pinned" : pinnedTitle;
+
+      const unpinnedThread = makeThread("align-unpinned", unpinnedTitle, null);
+      const pinnedThread = makeThread("align-pinned", pinnedTitle, "2026-11-30T19:00:00.000Z");
+
+      const layout =
+        projectIcon === "hidden" ? HIDDEN_PROJECT_ICON_CARD_LAYOUT : DEFAULT_THREAD_CARD_LAYOUT;
+      const buildProps = (thread: SidebarThreadSummary, isPinned: boolean) => {
+        const base = makeRowProps(thread);
+        return {
+          ...base,
+          variant: "card" as const,
+          layout,
+          isPinned,
+          isActive: true,
+          project: projectIcon === "no-project" ? null : base.project,
+          projectDisplayName: projectIcon === "no-project" ? null : base.projectDisplayName,
+          ...(rowKind === "pm" ? { leadDetails: makeLeadDetails(), leadRelated: true } : {}),
+        };
+      };
+
+      await using screen = await render(
+        <TooltipProvider>
+          <SharedTooltipProvider>
+            <ul className="flex w-72 flex-col gap-px">
+              <SidebarThreadRow {...buildProps(unpinnedThread, false)} />
+              <SidebarThreadRow {...buildProps(pinnedThread, true)} />
+            </ul>
+          </SharedTooltipProvider>
+        </TooltipProvider>,
+      );
+
+      const unpinnedRow = screen.container.querySelector<HTMLElement>(
+        `[data-thread-item$=":${unpinnedThread.id}"] [data-sidebar-row]`,
+      )!;
+      const pinnedRow = screen.container.querySelector<HTMLElement>(
+        `[data-thread-item$=":${pinnedThread.id}"] [data-sidebar-row]`,
+      )!;
+      const unpinnedTitleEl = screen.getByText(unpinnedVisibleTitle, { exact: true }).element();
+      const pinnedTitleEl = screen.getByText(pinnedVisibleTitle, { exact: true }).element();
+
+      const unpinnedLeft = unpinnedTitleEl.getBoundingClientRect().left;
+      const pinnedLeft = pinnedTitleEl.getBoundingClientRect().left;
+      expect(Math.abs(pinnedLeft - unpinnedLeft)).toBeLessThanOrEqual(0.5);
+
+      if (rowKind === "ordinary" && status === "running") {
+        const statusBadge = pinnedRow.querySelector<HTMLElement>(
+          '[role="img"][aria-label="Working"]',
+        );
+        expect(statusBadge).not.toBeNull();
+        const badgeRect = statusBadge!.getBoundingClientRect();
+        const titleRect = pinnedTitleEl.getBoundingClientRect();
+        expect(badgeRect.width).toBeGreaterThan(0);
+        if (projectIcon === "shown") {
+          expect(badgeRect.right).toBeLessThanOrEqual(titleRect.left + 0.5);
+        } else {
+          expect(titleRect.right).toBeLessThanOrEqual(badgeRect.left + 0.5);
+        }
+      }
+
+      for (const [row, titleEl, initialLeft] of [
+        [unpinnedRow, unpinnedTitleEl, unpinnedLeft],
+        [pinnedRow, pinnedTitleEl, pinnedLeft],
+      ] as const) {
+        await userEvent.hover(row);
+        expect(row.querySelector('button[aria-label="Pin thread"]')).toBeNull();
+        expect(row.querySelector('button[aria-label="Unpin thread"]')).toBeNull();
+        expect(Math.abs(titleEl.getBoundingClientRect().left - initialLeft)).toBeLessThanOrEqual(
+          0.5,
+        );
+      }
+    },
+  );
 });
