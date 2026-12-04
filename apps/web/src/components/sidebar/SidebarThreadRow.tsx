@@ -2657,37 +2657,60 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     const multiline = variant === "folder-multiline" && !isOrdinaryFolderRow;
     const inFolder = inFolderVariant;
     const isDimmedRow = props.dimmed === true && !props.isActive && !isSelected;
-    const folderLeadingStatusIcon =
-      isOrdinaryFolderRow && topStatus !== null && !pendingSync ? (
-        isWokeStatus ? (
-          <span className="mr-0.5 inline-flex shrink-0 items-center">{leadOrChildStatusIcon}</span>
-        ) : (
-          <SharedTooltipTrigger
-            render={
-              <span
-                role="img"
-                aria-label={topStatus.label}
-                className={cn("mr-0.5 inline-flex shrink-0 items-center", topStatus.className)}
-              />
-            }
-            label={
-              leadOrChildDurationStart !== null ? (
-                <span className="inline-flex items-center gap-1">
-                  {topStatus.label}
-                  <WorkingDuration
-                    environmentId={thread.environmentId}
-                    startedAt={leadOrChildDurationStart}
-                  />
-                </span>
-              ) : (
-                topStatus.label
-              )
-            }
-          >
-            <TopStatusIcon icon={topStatus.icon} className="size-3.5" />
-          </SharedTooltipTrigger>
-        )
-      ) : null;
+    const folderLeadingStatus = isOrdinaryFolderRow && !pendingSync ? topStatus : null;
+    const folderLeadingStatusSlot = isOrdinaryFolderRow ? (
+      <span
+        aria-hidden={folderLeadingStatus === null || undefined}
+        className="mr-0.5 inline-flex size-3.5 shrink-0 items-center justify-center"
+      >
+        {folderLeadingStatus !== null ? (
+          isWokeStatus ? (
+            <SharedTooltipTrigger
+              holdPositionOnExit
+              render={
+                <button
+                  type="button"
+                  aria-label={gt("Dismiss Woke notification")}
+                  onClick={handleAcknowledgeWokeClick}
+                  className={cn(
+                    "inline-flex shrink-0 cursor-pointer items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                    folderLeadingStatus.className,
+                  )}
+                />
+              }
+              label={<T>Dismiss Woke notification</T>}
+            >
+              <TopStatusIcon icon="woke" className="size-3.5" />
+            </SharedTooltipTrigger>
+          ) : (
+            <SharedTooltipTrigger
+              render={
+                <span
+                  role="img"
+                  aria-label={folderLeadingStatus.label}
+                  className={cn("inline-flex shrink-0 items-center", folderLeadingStatus.className)}
+                />
+              }
+              label={
+                leadOrChildDurationStart !== null ? (
+                  <span className="inline-flex items-center gap-1">
+                    {folderLeadingStatus.label}
+                    <WorkingDuration
+                      environmentId={thread.environmentId}
+                      startedAt={leadOrChildDurationStart}
+                    />
+                  </span>
+                ) : (
+                  folderLeadingStatus.label
+                )
+              }
+            >
+              <TopStatusIcon icon={folderLeadingStatus.icon} className="size-3.5" />
+            </SharedTooltipTrigger>
+          )
+        ) : null}
+      </span>
+    ) : null;
     const rightSlotShowsWoke = !isOrdinaryFolderRow && (inFolder ? isWokeStatus : isWoke);
     return (
       <li
@@ -2764,7 +2787,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 isOrdinaryFolderRow ? "gap-1" : "gap-1.5",
               )}
             >
-              {folderLeadingStatusIcon}
+              {folderLeadingStatusSlot}
               {draftIndicator}
               {title}
               {!multiline ? props.leadLabel : null}

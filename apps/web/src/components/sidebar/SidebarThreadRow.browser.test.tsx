@@ -865,6 +865,17 @@ describe("SidebarThreadRow project folder rows", () => {
       stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
 
       const projectId = ProjectId.make("project-bitlocker");
+      const idleThread = makeThreadFixture({
+        environmentId: REMOTE_ENV,
+        projectId,
+        id: ThreadId.make("bitlocker-idle"),
+        title: "BitLocker Baseline Audit",
+        modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+        updatedAt: "2026-11-30T18:45:00.000Z",
+        lastVisitedAt: "2026-11-30T19:00:00.000Z",
+        runtime: null,
+        latestRun: null,
+      });
       const doneThread = makeThreadFixture({
         environmentId: REMOTE_ENV,
         projectId,
@@ -912,10 +923,17 @@ describe("SidebarThreadRow project folder rows", () => {
         },
       });
 
-      await using screen = await render(
+      const renderRows = (done: SidebarThreadSummary) => (
         <ul className={`flex ${widthClass} flex-col gap-px`}>
           <SidebarThreadRow
-            {...makeRowProps(doneThread)}
+            {...makeRowProps(idleThread)}
+            variant="folder"
+            environmentLabel="uit-gwserver"
+            environmentMachine="server"
+            hideHostIcon
+          />
+          <SidebarThreadRow
+            {...makeRowProps(done)}
             variant="folder"
             environmentLabel="uit-gwserver"
             environmentMachine="server"
@@ -928,8 +946,19 @@ describe("SidebarThreadRow project folder rows", () => {
             environmentMachine="server"
             hideHostIcon
           />
-        </ul>,
+        </ul>
       );
+
+      await using screen = await render(renderRows(doneThread));
+
+      const idleRow = screen.container.querySelector<HTMLElement>(
+        `li[data-thread-item$=":${idleThread.id}"] [data-testid="sidebar-row-folder"]`,
+      )!;
+      expect(idleRow.querySelector('[role="img"]')).toBeNull();
+      const idleTitleLeft = screen
+        .getByText(idleThread.title, { exact: true })
+        .element()
+        .getBoundingClientRect().left;
 
       for (const [thread, expectedLabel] of [
         [doneThread, "Done"],
@@ -947,10 +976,11 @@ describe("SidebarThreadRow project folder rows", () => {
         const titleRect = title.getBoundingClientRect();
         const rowRect = row.getBoundingClientRect();
 
-        // Dedicated slot before the title: zero overlap, same horizontal line.
+        // Dedicated slot before the title: zero overlap, same horizontal line, identical title x-offset as idle.
         expect(badgeRect.width).toBeGreaterThan(0);
         expect(titleRect.width).toBeGreaterThan(0);
         expect(badgeRect.right).toBeLessThanOrEqual(titleRect.left);
+        expect(Math.abs(titleRect.left - idleTitleLeft)).toBeLessThanOrEqual(0.5);
         expect(Math.abs(centerY(badge!) - centerY(title))).toBeLessThanOrEqual(4);
         expect(Math.abs(centerY(badge!) - centerY(row))).toBeLessThanOrEqual(4);
         // No trailing vertical gap inside the li below the row.
@@ -959,8 +989,117 @@ describe("SidebarThreadRow project folder rows", () => {
         expect(row.textContent).not.toContain(expectedLabel);
         expect(row.textContent).toContain("m");
       }
+
+      // Opening the unread Done thread clears its badge without shifting its title.
+      await screen.rerender(
+        renderRows({
+          ...doneThread,
+          lastVisitedAt: "2026-11-30T19:01:00.000Z",
+        }),
+      );
+      const readDoneRow = screen.container.querySelector<HTMLElement>(
+        `li[data-thread-item$=":${doneThread.id}"] [data-testid="sidebar-row-folder"]`,
+      )!;
+      expect(readDoneRow.querySelector('[role="img"][aria-label="Done"]')).toBeNull();
+      const readDoneTitleLeft = screen
+        .getByText(doneThread.title, { exact: true })
+        .element()
+        .getBoundingClientRect().left;
+      expect(Math.abs(readDoneTitleLeft - idleTitleLeft)).toBeLessThanOrEqual(0.5);
     },
   );
+
+  it("keeps the dismiss label, tooltip, and title alignment on a woke project folder row", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(useOpenPrLink).mockReturnValue(() => false);
+    stack.defer(() => vi.mocked(useOpenPrLink).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const projectId = ProjectId.make("project-woke-folder");
+    const idleThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("folder-woke-idle"),
+      title: "Idle folder child",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      updatedAt: "2026-11-30T18:50:00.000Z",
+      lastVisitedAt: "2026-11-30T19:00:00.000Z",
+    });
+    const wokeThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("folder-woke-active"),
+      title: "Woke folder child",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      updatedAt: "2026-11-30T19:00:00.000Z",
+      lastVisitedAt: "2026-11-30T18:50:00.000Z",
+    });
+    const wokeAt = "2026-11-30T19:05:00.000Z";
+    const wokeProps = makeRowProps(wokeThread);
+
+    await using screen = await render(
+      <TooltipProvider>
+        <SharedTooltipProvider>
+          <ul className="flex w-72 flex-col gap-px">
+            <SidebarThreadRow
+              {...makeRowProps(idleThread)}
+              variant="folder"
+              environmentLabel="uit-gwserver"
+              environmentMachine="server"
+              hideHostIcon
+            />
+            <SidebarThreadRow
+              {...wokeProps}
+              variant="folder"
+              wokeAt={wokeAt}
+              environmentLabel="uit-gwserver"
+              environmentMachine="server"
+              hideHostIcon
+            />
+          </ul>
+        </SharedTooltipProvider>
+      </TooltipProvider>,
+    );
+
+    const wokeRow = screen.container.querySelector<HTMLElement>(
+      `li[data-thread-item$=":${wokeThread.id}"] [data-testid="sidebar-row-folder"]`,
+    )!;
+    const dismissButton = wokeRow.querySelector<HTMLButtonElement>(
+      'button[aria-label="Dismiss Woke notification"]',
+    );
+    expect(dismissButton).not.toBeNull();
+    expect(wokeRow.querySelector('button[aria-label="Woke"]')).toBeNull();
+
+    const idleTitleLeft = screen
+      .getByText(idleThread.title, { exact: true })
+      .element()
+      .getBoundingClientRect().left;
+    const wokeTitleLeft = screen
+      .getByText(wokeThread.title, { exact: true })
+      .element()
+      .getBoundingClientRect().left;
+    expect(Math.abs(wokeTitleLeft - idleTitleLeft)).toBeLessThanOrEqual(0.5);
+
+    await userEvent.hover(dismissButton!);
+    await expect
+      .element(page.getByText("Dismiss Woke notification", { exact: true }))
+      .toBeVisible();
+
+    await userEvent.click(dismissButton!);
+    expect(wokeProps.onAcknowledgeWoke).toHaveBeenCalledWith(
+      scopeThreadRef(REMOTE_ENV, wokeThread.id),
+      wokeAt,
+    );
+    expect(wokeProps.onThreadClick).not.toHaveBeenCalled();
+  });
 
   it("hides the duplicate inline host icon when hideHostIcon is set, keeps it in the hover tooltip, and keeps it visible otherwise", async () => {
     using stack = new DisposableStack();
