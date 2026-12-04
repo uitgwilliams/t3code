@@ -92,6 +92,14 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          set +m
+          unset GIT_TRACE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF \
+            GIT_TRACE2_CONFIG_PARAMS GIT_TRACE2_ENV_VARS \
+            GIT_TRACE_CURL GIT_TRACE_CURL_NO_DATA GIT_CURL_VERBOSE \
+            GIT_TRACE_PACKET GIT_TRACE_SETUP GIT_TRACE_PERFORMANCE
+          # Explicit 0 overrides system/global [trace2] targets that Git reads before -c flags.
+          export GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0
+
           ws="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is unset}"
           [[ "$ws" != "/" ]]
           mkdir -p "$ws"
@@ -104,7 +112,7 @@ jobs:
           server_url="${server_url%/}"
           repo_url="${server_url}/${GITHUB_REPOSITORY}"
 
-          # Keep credentials out of the filesystem and out of bash xtrace logs.
+          # Keep credentials out of the filesystem, traces, and .git/config; later lazy blob fetches rely on the public origin.
           xtrace_was_on=0
           case "$-" in
             *x*)
@@ -129,10 +137,21 @@ jobs:
           fi
           unset xtrace_was_on
 
-          child_pid=""
-          # Run timed commands in the background + wait so TERM/INT traps fire immediately on cancellation.
-          trap 'if [[ -n "${child_pid:-}" ]]; then kill -TERM "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; exit 130' INT
-          trap 'if [[ -n "${child_pid:-}" ]]; then kill -TERM "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; exit 143' TERM
+          child_pgid=""
+          stop_pgroup() {
+            local pgid="$1"
+            [[ -n "$pgid" ]] || return 0
+            kill -TERM -- "-$pgid" "$pgid" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+              kill -0 -- "-$pgid" 2>/dev/null || kill -0 "$pgid" 2>/dev/null || break
+              sleep 0.1
+            done
+            kill -KILL -- "-$pgid" "$pgid" 2>/dev/null || true
+            wait "$pgid" 2>/dev/null || true
+          }
+          # Run timed commands in their own process group + wait so TERM/INT traps and timeouts tear down helpers too.
+          trap 'trap "" INT TERM; stop_pgroup "${child_pgid:-}"; exit 130' INT
+          trap 'trap "" INT TERM; stop_pgroup "${child_pgid:-}"; exit 143' TERM
 
           case "$GITHUB_REF" in
             refs/heads/*)
@@ -178,6 +197,9 @@ jobs:
               -c "http.lowSpeedTime=${low_speed_time}"
               -c credential.helper=
               -c gc.auto=0
+              -c trace2.eventTarget=
+              -c trace2.normalTarget=
+              -c trace2.perfTarget=
             )
 
             git init --quiet "$ws"
@@ -199,22 +221,28 @@ jobs:
             start_s=$SECONDS
             last_phase="fetch"
             last_rc=0
-            GIT_TERMINAL_PROMPT=0 timeout --kill-after=10 "$fetch_timeout" \
+            GIT_TERMINAL_PROMPT=0 setsid timeout --kill-after=10 "$fetch_timeout" \
               git "${git_opts[@]}" fetch --no-tags --prune --no-recurse-submodules \
               --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" &
-            child_pid=$!
-            wait "$child_pid" || last_rc=$?
-            child_pid=""
+            child_pgid=$!
+            wait "$child_pgid" || last_rc=$?
+            if kill -0 -- "-$child_pgid" 2>/dev/null; then
+              stop_pgroup "$child_pgid"
+            fi
+            child_pgid=""
             fetch_s=$(( SECONDS - start_s ))
 
             if (( last_rc == 0 )); then
               checkout_start=$SECONDS
               last_phase="checkout"
-              GIT_TERMINAL_PROMPT=0 timeout --kill-after=10 "$checkout_timeout" \
+              GIT_TERMINAL_PROMPT=0 setsid timeout --kill-after=10 "$checkout_timeout" \
                 git "${git_opts[@]}" checkout --force "${checkout_args[@]}" &
-              child_pid=$!
-              wait "$child_pid" || last_rc=$?
-              child_pid=""
+              child_pgid=$!
+              wait "$child_pgid" || last_rc=$?
+              if kill -0 -- "-$child_pgid" 2>/dev/null; then
+                stop_pgroup "$child_pgid"
+              fi
+              child_pgid=""
               checkout_s=$(( SECONDS - checkout_start ))
               if (( last_rc == 0 )); then
                 head_sha=$(git rev-parse HEAD)
@@ -230,10 +258,10 @@ jobs:
             elapsed_s=$(( SECONDS - start_s ))
             if (( attempt < 3 )); then
               echo "::warning::Checkout attempt ${attempt} failed during ${last_phase} (exit ${last_rc} after ${elapsed_s}s); retrying"
-              sleep 2 &
-              child_pid=$!
-              wait "$child_pid" || true
-              child_pid=""
+              setsid sleep 2 &
+              child_pgid=$!
+              wait "$child_pgid" || true
+              child_pgid=""
             fi
           done
 
@@ -610,6 +638,14 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          set +m
+          unset GIT_TRACE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF \
+            GIT_TRACE2_CONFIG_PARAMS GIT_TRACE2_ENV_VARS \
+            GIT_TRACE_CURL GIT_TRACE_CURL_NO_DATA GIT_CURL_VERBOSE \
+            GIT_TRACE_PACKET GIT_TRACE_SETUP GIT_TRACE_PERFORMANCE
+          # Explicit 0 overrides system/global [trace2] targets that Git reads before -c flags.
+          export GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0
+
           ws="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is unset}"
           [[ "$ws" != "/" ]]
           mkdir -p "$ws"
@@ -622,7 +658,7 @@ jobs:
           server_url="${server_url%/}"
           repo_url="${server_url}/${GITHUB_REPOSITORY}"
 
-          # Keep credentials out of the filesystem and out of bash xtrace logs.
+          # Keep credentials out of the filesystem, traces, and .git/config; later lazy blob fetches rely on the public origin.
           xtrace_was_on=0
           case "$-" in
             *x*)
@@ -647,10 +683,21 @@ jobs:
           fi
           unset xtrace_was_on
 
-          child_pid=""
-          # Run timed commands in the background + wait so TERM/INT traps fire immediately on cancellation.
-          trap 'if [[ -n "${child_pid:-}" ]]; then kill -TERM "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; exit 130' INT
-          trap 'if [[ -n "${child_pid:-}" ]]; then kill -TERM "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; exit 143' TERM
+          child_pgid=""
+          stop_pgroup() {
+            local pgid="$1"
+            [[ -n "$pgid" ]] || return 0
+            kill -TERM -- "-$pgid" "$pgid" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+              kill -0 -- "-$pgid" 2>/dev/null || kill -0 "$pgid" 2>/dev/null || break
+              sleep 0.1
+            done
+            kill -KILL -- "-$pgid" "$pgid" 2>/dev/null || true
+            wait "$pgid" 2>/dev/null || true
+          }
+          # Run timed commands in their own process group + wait so TERM/INT traps and timeouts tear down helpers too.
+          trap 'trap "" INT TERM; stop_pgroup "${child_pgid:-}"; exit 130' INT
+          trap 'trap "" INT TERM; stop_pgroup "${child_pgid:-}"; exit 143' TERM
 
           case "$GITHUB_REF" in
             refs/heads/*)
@@ -696,6 +743,9 @@ jobs:
               -c "http.lowSpeedTime=${low_speed_time}"
               -c credential.helper=
               -c gc.auto=0
+              -c trace2.eventTarget=
+              -c trace2.normalTarget=
+              -c trace2.perfTarget=
             )
 
             git init --quiet "$ws"
@@ -717,22 +767,28 @@ jobs:
             start_s=$SECONDS
             last_phase="fetch"
             last_rc=0
-            GIT_TERMINAL_PROMPT=0 timeout --kill-after=10 "$fetch_timeout" \
+            GIT_TERMINAL_PROMPT=0 setsid timeout --kill-after=10 "$fetch_timeout" \
               git "${git_opts[@]}" fetch --no-tags --prune --no-recurse-submodules \
               --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" &
-            child_pid=$!
-            wait "$child_pid" || last_rc=$?
-            child_pid=""
+            child_pgid=$!
+            wait "$child_pgid" || last_rc=$?
+            if kill -0 -- "-$child_pgid" 2>/dev/null; then
+              stop_pgroup "$child_pgid"
+            fi
+            child_pgid=""
             fetch_s=$(( SECONDS - start_s ))
 
             if (( last_rc == 0 )); then
               checkout_start=$SECONDS
               last_phase="checkout"
-              GIT_TERMINAL_PROMPT=0 timeout --kill-after=10 "$checkout_timeout" \
+              GIT_TERMINAL_PROMPT=0 setsid timeout --kill-after=10 "$checkout_timeout" \
                 git "${git_opts[@]}" checkout --force "${checkout_args[@]}" &
-              child_pid=$!
-              wait "$child_pid" || last_rc=$?
-              child_pid=""
+              child_pgid=$!
+              wait "$child_pgid" || last_rc=$?
+              if kill -0 -- "-$child_pgid" 2>/dev/null; then
+                stop_pgroup "$child_pgid"
+              fi
+              child_pgid=""
               checkout_s=$(( SECONDS - checkout_start ))
               if (( last_rc == 0 )); then
                 head_sha=$(git rev-parse HEAD)
@@ -748,10 +804,10 @@ jobs:
             elapsed_s=$(( SECONDS - start_s ))
             if (( attempt < 3 )); then
               echo "::warning::Checkout attempt ${attempt} failed during ${last_phase} (exit ${last_rc} after ${elapsed_s}s); retrying"
-              sleep 2 &
-              child_pid=$!
-              wait "$child_pid" || true
-              child_pid=""
+              setsid sleep 2 &
+              child_pgid=$!
+              wait "$child_pgid" || true
+              child_pgid=""
             fi
           done
 
