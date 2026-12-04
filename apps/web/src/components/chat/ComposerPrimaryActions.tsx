@@ -99,7 +99,7 @@ const formatPendingPrimaryActionLabel = (
 };
 
 const STOP_PENDING_MAX_MS = 10_000;
-// The action that takes Stop's place ignores clicks this long, so repeat Stop clicks can't resume.
+// Protect the slot briefly when a different action replaces Stop under the pointer.
 const STOP_LANDED_CLICK_GUARD_MS = 500;
 
 const messageActionPillClassName =
@@ -179,7 +179,7 @@ function StopGenerationButton({
   onInterrupt: () => void;
 }) {
   const gt = useGT();
-  const isStopDisabled = stopPhase === "pending";
+  const isStopDisabled = stopPhase === "pending" || stopPhase === "landed";
   return (
     <SharedTooltipTrigger
       render={
@@ -196,11 +196,11 @@ function StopGenerationButton({
             onStopRequested();
             onInterrupt();
           }}
-          aria-label={stopPhase === "pending" ? gt("Stopping") : gt("Stop generation")}
+          aria-label={isStopDisabled ? gt("Stopping") : gt("Stop generation")}
         />
       }
       label={
-        stopPhase === "pending"
+        isStopDisabled
           ? gt("Stopping…")
           : gt("Interrupt", { $context: "verb, stops the running agent" })
       }
@@ -244,12 +244,16 @@ export function CollapsedComposerStopAction({
   });
   const stopPhase = controlledStopPhase !== undefined ? controlledStopPhase : internalStopPhase;
   const requestStop = onRequestStop ?? requestInternalStop;
+  const showPrimaryAction = hasSendableContent || isEditingQueuedMessage;
   const showStop =
-    !hideStop && (canInterrupt || stopPhase === "pending" || stopPhase === "timedOut");
+    !hideStop &&
+    (canInterrupt ||
+      stopPhase === "pending" ||
+      stopPhase === "timedOut" ||
+      (stopPhase === "landed" && !showPrimaryAction));
   if (!showStop) {
     return children;
   }
-  const showPrimaryAction = hasSendableContent || isEditingQueuedMessage;
   return (
     <span data-chat-composer-transition-actions="true" className="flex shrink-0 items-center gap-2">
       <span data-chat-composer-collapsed-controls="true" className="flex shrink-0">
@@ -258,7 +262,7 @@ export function CollapsedComposerStopAction({
           canOperateThread={canOperateThread}
           insidePendingAction={false}
           preserveComposerFocusOnPointerDown
-          onStopRequested={() => requestStop({ guardOnLand: false })}
+          onStopRequested={() => requestStop({ guardOnLand: !showPrimaryAction })}
           onInterrupt={onInterrupt}
         />
       </span>
@@ -309,7 +313,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   });
   const stopPhase = controlledStopPhase !== undefined ? controlledStopPhase : internalStopPhase;
   const requestStop = onRequestStop ?? requestInternalStop;
-  const keyboardSubmitRef = useRef(false);
+  const activatedButtonRef = useRef<HTMLButtonElement | null>(null);
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
     : undefined;
@@ -373,19 +377,20 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           type="submit"
           className={cn(messageActionPillClassName, "h-8 sm:h-7", compact ? "px-3" : "px-4")}
           onPointerDown={(event) => {
-            keyboardSubmitRef.current = false;
+            activatedButtonRef.current = null;
             if (preserveComposerFocusOnPointerDown) preventPointerFocus(event);
           }}
           onKeyDown={(event) => {
-            keyboardSubmitRef.current = event.key === "Enter" || event.key === " ";
+            activatedButtonRef.current =
+              event.key === "Enter" || event.key === " " ? event.currentTarget : null;
           }}
           onBlur={() => {
-            keyboardSubmitRef.current = false;
+            activatedButtonRef.current = null;
           }}
           onClick={(event) => {
-            const keyboardActivated = keyboardSubmitRef.current;
-            keyboardSubmitRef.current = false;
-            if (stopPhase === "landed" && !keyboardActivated) event.preventDefault();
+            const activatedHere = activatedButtonRef.current === event.currentTarget;
+            activatedButtonRef.current = null;
+            if (stopPhase === "landed" && !activatedHere) event.preventDefault();
           }}
           disabled={
             !canOperateThread ||
@@ -487,19 +492,20 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           : "bg-message-action text-message-action-foreground enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground",
       )}
       onPointerDown={(event) => {
-        keyboardSubmitRef.current = false;
+        activatedButtonRef.current = showResume ? null : event.currentTarget;
         if (preserveComposerFocusOnPointerDown) preventPointerFocus(event);
       }}
       onKeyDown={(event) => {
-        keyboardSubmitRef.current = event.key === "Enter" || event.key === " ";
+        activatedButtonRef.current =
+          event.key === "Enter" || event.key === " " ? event.currentTarget : null;
       }}
       onBlur={() => {
-        keyboardSubmitRef.current = false;
+        activatedButtonRef.current = null;
       }}
       onClick={(event) => {
-        const keyboardActivated = keyboardSubmitRef.current;
-        keyboardSubmitRef.current = false;
-        if (stopPhase === "landed" && !keyboardActivated) {
+        const activatedHere = activatedButtonRef.current === event.currentTarget;
+        activatedButtonRef.current = null;
+        if (stopPhase === "landed" && !activatedHere) {
           event.preventDefault();
           return;
         }

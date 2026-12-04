@@ -48,6 +48,7 @@ import {
   installFakeEnvironment,
   rejectPendingCommand,
   threadWithHistory,
+  threadWithQuestion,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { act, render } from "../../test/render";
@@ -1811,6 +1812,52 @@ it("keeps a pending collapsed stop disabled when dictation opens the footer befo
       .element(page.getByRole("button", { name: "Stopping", exact: true }))
       .toBeDisabled();
     expect(page.getByRole("button", { name: "Stop generation" }).query()).toBeNull();
+  } finally {
+    await act(() => dictation.setPhase("idle"));
+  }
+});
+
+it("can interrupt a locked worker from its narrow pending answer controls", async () => {
+  const question = "Which file should change?";
+  using scenario = makeProjectLeadScenario(undefined, 1, true);
+  const { worker } = scenario;
+  using _projection = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, () =>
+    Effect.succeed({ runs: worker.runs }),
+  );
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  await using _app = await renderWorker(worker.id);
+  await page.viewport(390, 844);
+
+  await expect.element(page.getByText("Run by Server PM")).toBeVisible();
+  const asking = threadWithQuestion(worker.id, question);
+  await act(() =>
+    emitThreadEvent(worker.id, { type: "turn-item.updated", payload: asking.items.at(-1)! }),
+  );
+  await act(() =>
+    emitThreadEvent(worker.id, {
+      type: "runtime-request.updated",
+      payload: asking.runtimeRequests![0]!,
+    }),
+  );
+  await expect.element(page.getByText(question).first()).toBeVisible();
+  const stop = page.getByRole("button", { name: "Stop generation" });
+  await expect.element(stop).toBeInViewport();
+  await stop.click();
+  await vi.waitFor(() =>
+    expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toEqual([
+      expect.objectContaining({ threadId: worker.id, runId: worker.runs[0]!.id }),
+    ]),
+  );
+  const stopping = page.getByRole("button", { name: "Stopping" });
+  await expect.element(stopping).toBeDisabled();
+  try {
+    await act(() => dictation.setPhase("recording"));
+    await expect.element(stopping).toBeDisabled();
+    expect(stopping.elements()).toHaveLength(1);
+    expect(stopping.element().closest("[data-chat-composer-footer]")).not.toBeNull();
   } finally {
     await act(() => dictation.setPhase("idle"));
   }

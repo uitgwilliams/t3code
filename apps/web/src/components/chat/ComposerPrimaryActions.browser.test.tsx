@@ -2,7 +2,7 @@ import "~/index.css";
 
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { commands, userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 
 vi.mock("~/hooks/useSettings", () => ({
@@ -14,7 +14,11 @@ vi.mock("../SidebarStageBackdrop", () => ({
   useSidebarStageBackdropVariant: () => null,
 }));
 
-import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerPrimaryActions";
+import {
+  CollapsedComposerStopAction,
+  ComposerPrimaryActions,
+  useComposerStopPhase,
+} from "./ComposerPrimaryActions";
 
 function setup() {
   return {
@@ -326,4 +330,69 @@ it("keeps Stop reachable in the collapsed composer and lets deliberate Send disp
     .element(screen.getByRole("button", { name: "Send message" }))
     .not.toBeInTheDocument();
   await expect.element(screen.getByRole("button", { name: "Stop generation" })).toBeVisible();
+});
+
+it("sends a draft pasted while an empty composer's interrupt is pending", async () => {
+  const props = setup();
+  await using screen = await render(<ComposerPrimaryActions {...props} />);
+  using _timers = fakeTimers();
+  await screen.getByRole("button", { name: "Stop generation" }).click();
+  await screen.rerender(<ComposerPrimaryActions {...props} hasSendableContent />);
+  await expect.element(screen.getByRole("button", { name: "Stopping" })).toBeDisabled();
+  await screen.rerender(
+    <ComposerPrimaryActions {...props} isRunning={false} canInterrupt={false} hasSendableContent />,
+  );
+  await screen.getByRole("button", { name: "Submit message" }).click();
+  expect(props.onSubmitMessage).toHaveBeenCalledOnce();
+});
+
+it("keeps a second tap at the collapsed Stop position from resuming an empty thread", async () => {
+  const onResume = vi.fn();
+  const view = (canInterrupt: boolean) => (
+    <div style={{ display: "flex", justifyContent: "flex-end", width: "320px" }}>
+      <CollapsedComposerStopAction
+        canOperateThread
+        canInterrupt={canInterrupt}
+        runId="run"
+        hasSendableContent={false}
+        isEditingQueuedMessage={false}
+        onInterrupt={vi.fn()}
+      >
+        <button type="button" onClick={onResume}>
+          Resume thread
+        </button>
+      </CollapsedComposerStopAction>
+    </div>
+  );
+  await using screen = await render(view(true));
+  using _timers = fakeTimers();
+  const stop = screen.getByRole("button", { name: "Stop generation" });
+  await stop.click();
+  await screen.rerender(view(false));
+  await commands.pointerDown();
+  await commands.pointerUp();
+  expect(onResume).not.toHaveBeenCalled();
+  await act(() => vi.advanceTimersByTime(500));
+  await screen.getByRole("button", { name: "Resume thread" }).click();
+  expect(onResume).toHaveBeenCalledOnce();
+});
+
+it("clears a pending Stop when switching threads even if the run id is unchanged", async () => {
+  const props = setup();
+  function ThreadActions({ threadKey }: { threadKey: string }) {
+    const [stopPhase, requestStop] = useComposerStopPhase({
+      threadKey,
+      runId: null,
+      canInterrupt: true,
+      canOperateThread: true,
+    });
+    return <ComposerPrimaryActions {...props} stopPhase={stopPhase} onRequestStop={requestStop} />;
+  }
+
+  await using screen = await render(<ThreadActions threadKey="env:first" />);
+  await screen.getByRole("button", { name: "Stop generation" }).click();
+  await expect.element(screen.getByRole("button", { name: "Stopping" })).toBeDisabled();
+  await screen.rerender(<ThreadActions threadKey="env:second" />);
+  await screen.getByRole("button", { name: "Stop generation" }).click();
+  expect(props.onInterrupt).toHaveBeenCalledTimes(2);
 });
