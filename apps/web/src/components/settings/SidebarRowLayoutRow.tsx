@@ -800,7 +800,6 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
                 variantAction="settle"
                 settlementSupported
                 snoozeSupported
-                pinningSupported
                 isPinned={sample.pinned}
                 dropVerb={null}
                 sweepAction={null}
@@ -838,8 +837,6 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
                 onUnsettle={noop}
                 onSnooze={noop}
                 onUnsnooze={noop}
-                onPin={noop}
-                onUnpin={noop}
                 onAcknowledgeWoke={noop}
               />
             ))}

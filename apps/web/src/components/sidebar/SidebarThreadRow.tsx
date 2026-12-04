@@ -769,7 +769,6 @@ type SidebarThreadRowProps = {
   variantAction: SidebarSweepAction;
   settlementSupported: boolean;
   snoozeSupported: boolean;
-  pinningSupported: boolean;
   isPinned: boolean;
   sortable?: SortableThreadRowBag | undefined;
   dropVerb: SidebarDropVerb | null;
@@ -814,8 +813,6 @@ type SidebarThreadRowProps = {
   onUnsettle: (threadRef: ScopedThreadRef) => void;
   onSnooze: (threadRef: ScopedThreadRef, preset: Pick<SnoozePreset, "snoozedUntil">) => void;
   onUnsnooze: (threadRef: ScopedThreadRef) => void;
-  onPin: (threadRef: ScopedThreadRef) => void;
-  onUnpin: (threadRef: ScopedThreadRef) => void;
   onAcknowledgeWoke: (threadRef: ScopedThreadRef, visitedAt: string) => void;
   onFileDropThreads?: ((threadRef: ScopedThreadRef, files: File[]) => void) | undefined;
   /** A sample row in the layout editor: no live git, pull request or issue lookups, no hover card. */
@@ -931,8 +928,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     onThreadClick,
     onUnsettle,
     onUnsnooze,
-    onPin,
-    onUnpin,
     readOpensPullRequestsInRightPanel,
     renamingTitle,
     thread,
@@ -941,7 +936,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
-  const canOperateThread = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
   const canTriageThread = !useEnvironmentScopeDenied(
     thread.environmentId,
     AuthOrchestrationOperateScope,
@@ -1244,16 +1238,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     event.stopPropagation();
     onUnsnooze(threadRef);
   };
-  const handlePinClick = (event: ReactMouseEvent) => {
-    event.preventDefault();
-    event.stopPropagation();
-    onPin(threadRef);
-  };
-  const handleUnpinClick = (event: ReactMouseEvent) => {
-    event.preventDefault();
-    event.stopPropagation();
-    onUnpin(threadRef);
-  };
   const handleSnoozePreset = (preset: Pick<SnoozePreset, "snoozedUntil">) => {
     onSnooze(threadRef, preset);
   };
@@ -1551,27 +1535,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       <SquarePenIcon aria-hidden className={draftPenClassName} />
     </SharedTooltipTrigger>
   ) : null;
-  const pinButton =
-    props.pinningSupported && canOperateThread && !sortable?.isDragging ? (
-      <SharedTooltipTrigger
-        holdPositionOnExit
-        render={
-          <button
-            type="button"
-            aria-label={props.isPinned ? gt("Unpin thread") : gt("Pin thread")}
-            onClick={props.isPinned ? handleUnpinClick : handlePinClick}
-            className="sr-only inline-flex cursor-pointer items-center rounded-sm text-muted-foreground/65 outline-none transition-colors hover:text-foreground focus-visible:not-sr-only focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring group-any-hover/sidebar-row:not-sr-only group-focus-visible/sidebar-row:not-sr-only"
-          />
-        }
-        label={props.isPinned ? <T>Unpin thread</T> : <T>Pin thread</T>}
-      >
-        {props.isPinned ? (
-          <PinOffIcon aria-hidden className="size-3 shrink-0" />
-        ) : (
-          <PinIcon aria-hidden className="size-3 shrink-0" />
-        )}
-      </SharedTooltipTrigger>
-    ) : null;
 
   const hostPressureIcon = (
     <SidebarThreadHostPressureIcon environmentId={thread.environmentId} threadId={thread.id} />
@@ -2408,7 +2371,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
             {pmTitleContent}
             {draftIndicator}
-            {props.isPinned ? pinButton : null}
             {hostPressureIcon}
           </div>
           {isRegeneratingTitle ? (
@@ -2586,6 +2548,27 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </SharedTooltipTrigger>
         )
       ) : null;
+    const unpinnedTitleLine =
+      (["top", "middle", "bottom"] as const).find((line) =>
+        props.layout[line].some((token) => token.id === "title"),
+      ) ?? "middle";
+    const unpinnedTitleTokens = props.layout[unpinnedTitleLine];
+    const titleTokenIndex = unpinnedTitleTokens.findIndex((token) => token.id === "title");
+    const projectIconIndex = unpinnedTitleTokens.findIndex((token) => token.id === "projectIcon");
+    const reservesLeadingIconSlot =
+      props.project !== null &&
+      !props.leadRelated &&
+      projectIconIndex !== -1 &&
+      projectIconIndex < titleTokenIndex;
+    const pinnedLeadingSlot = reservesLeadingIconSlot ? (
+      <span
+        aria-hidden={pinnedStatusIcon === null || undefined}
+        className="inline-flex size-4 shrink-0 items-center justify-center"
+      >
+        {pinnedStatusIcon}
+      </span>
+    ) : null;
+    const pinnedTrailingStatusIcon = reservesLeadingIconSlot ? null : pinnedStatusIcon;
     return (
       <li
         data-thread-item={threadKey}
@@ -2622,13 +2605,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             />
           }
         >
-          <div className="relative z-10 h-[3.75rem] px-2 py-(--sidebar-content-inset)">
+          <div className="relative z-10 h-[3.75rem] px-(--sidebar-row-content-inset) py-(--sidebar-content-inset)">
             <div className="flex h-5 min-w-0 items-center gap-1.5">
               <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-                {pinnedStatusIcon}
+                {pinnedLeadingSlot}
                 {draftIndicator}
                 {titleContent}
-                {pinButton}
+                {pinnedTrailingStatusIcon}
                 {hostPressureIcon}
               </div>
               {isRegeneratingTitle ? (
@@ -2792,7 +2775,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {title}
               {!multiline ? props.leadLabel : null}
               {isOrdinaryFolderRow || (multiline && !props.leadRelated) ? titleLineItems : null}
-              {props.isPinned ? pinButton : null}
               {hostPressureIcon}
               {multiline || isOrdinaryFolderRow || !shows("terminals") ? null : terminalStatusIcon}
               {multiline || isOrdinaryFolderRow || !shows("issues") ? null : issueBadge}
@@ -3016,7 +2998,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
               {draftIndicator}
               {renderLine("top", topTokens)}
-              {pinButton}
               {hostPressureIcon}
             </div>
             {sortable?.isDragging ? (
