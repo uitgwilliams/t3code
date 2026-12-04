@@ -560,6 +560,8 @@ const layerScheduledTasksTest = ScheduledTaskService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       ManagedPolicy.layerTest(),
+      ServerSettings.layerTest(),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
       Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
       // The orchestrator depends on this layer, so read the shell from its projection.
       Layer.unwrap(

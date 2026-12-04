@@ -1738,6 +1738,7 @@
   "76b5803935a3adcd": "{label} öffnen",
   "2c550c1d3c7bb8ba": "Entferne Anhänge aus dem Entwurf, bevor du diese Nachricht wiederherstellst. Nachrichten können höchstens {max} Anhänge enthalten.",
   "6112d1a87300d1d0": "Die nicht gesendete Nachricht konnte nicht wiederhergestellt werden.",
+  "fd0a764b21fa1e88": "Leit-Thread ist nicht verfügbar. Sende direkt mit !direct oder entsperre den Thread.",
   "bf83acfba3fad1f7": "Die Nachricht konnte nicht gesendet werden.",
   "1d128057483bd6a3": "Ein Anhang konnte nicht hochgeladen werden.",
   "5a7ed42a083e47bc": "{term, select, mr {Der MR-Worktree hat lokale Änderungen und konnte nicht auf den MR-Head aktualisiert werden. Löse sie, bevor du es erneut versuchst.} cr {Der Änderungsanfrage-Worktree hat lokale Änderungen und konnte nicht auf den Änderungsanfrage-Head aktualisiert werden. Löse sie, bevor du es erneut versuchst.} other {Der PR-Worktree hat lokale Änderungen und konnte nicht auf den PR-Head aktualisiert werden. Löse sie, bevor du es erneut versuchst.}}",
@@ -1787,7 +1788,6 @@
   "bdf11d0dcd29fc4c": "Die eingereihte Nachricht konnte nicht gespeichert werden",
   "b02695b75d8b050d": "Deine Bearbeitung ist noch im Eingabefeld.",
   "6ad508d2af838010": "Sie wurde möglicherweise bereits gestartet. Deine Bearbeitung ist noch im Eingabefeld.",
-  "fd0a764b21fa1e88": "Leit-Thread ist nicht verfügbar. Sende direkt mit !direct oder entsperre den Thread.",
   "2d3ad1215c5d8a52": "Diese Verbindung kann keine Threads ändern.",
   "078f6634ca385458": "Die Leit-Umgebung ist nicht verbunden. Sende direkt mit !direct oder entsperre den Thread.",
   "2498db230c4b87b6": "Zu viel Kontext",
@@ -3837,6 +3837,15 @@
   "377aa4ea24aa0c3b": "Speichere die Aufgabe, um ihre Webhook-URL zu erhalten.",
   "b10990191d5d5b76": "Signaturprüfung auf Desktop/Web konfiguriert.",
   "adae883fd7189da7": "Aufgaben werden geladen…",
+  "dd9328604018b6e3": [
+    "Modellrouten-Fallback: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "aad195160532b3b8": "Modellrouten-Fallback",
   "6ad38baa7c6fc96e": [
     "Letzte Ausführung fehlgeschlagen: ",
     {

@@ -324,6 +324,14 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
     lastRunStatus: task.lastRunStatus,
+    ...(task.modelRoute === undefined ? {} : { modelRoute: task.modelRoute }),
+    ...(task.resolvedModelSelection === undefined
+      ? {}
+      : { resolvedModelSelection: task.resolvedModelSelection }),
+    ...(task.modelRouteFallback === undefined
+      ? {}
+      : { modelRouteFallback: task.modelRouteFallback }),
+    ...(task.modelRouteError === undefined ? {} : { modelRouteError: task.modelRouteError }),
     ...(task.webhook?.url == null || !mayRun || task.blockedByPolicy !== undefined
       ? {}
       : { webhookUrl: task.webhook.url }),
@@ -2576,6 +2584,7 @@ const make = Effect.gen(function* () {
             : "new_thread",
         workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
         modelSelection,
+        ...(input.modelRoute === undefined ? {} : { modelRoute: input.modelRoute }),
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
         createdBy: "agent",
@@ -2689,6 +2698,7 @@ const make = Effect.gen(function* () {
                   : "continue",
           workspaceStrategy,
           modelSelection: existing.modelSelection,
+          ...(input.modelRoute === undefined ? {} : { modelRoute: input.modelRoute }),
           runtimeMode: existing.runtimeMode,
           interactionMode: existing.interactionMode,
           createdBy: existing.createdBy,

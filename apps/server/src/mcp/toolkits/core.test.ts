@@ -1244,6 +1244,27 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
       freshSession: true,
     });
     expect(fresh.structuredContent).toMatchObject({ freshSession: true });
+    const routed = yield* call("schedule_task", {
+      scheduledTaskId: "task-auto",
+      modelRoute: { role: "worker", class: "cheap" },
+    });
+    expect(routed.isError).toBe(false);
+    expect(routed.structuredContent).toMatchObject({
+      modelRoute: { role: "worker", class: "cheap" },
+    });
+    const clearedRoute = yield* call("schedule_task", {
+      scheduledTaskId: "task-auto",
+      modelRoute: null,
+    });
+    expect(clearedRoute.isError).toBe(false);
+    expect(clearedRoute.structuredContent).toMatchObject({ modelRoute: null });
+    const badRoute = yield* Effect.flip(
+      call("schedule_task", {
+        scheduledTaskId: "task-auto",
+        modelRoute: { role: "  " },
+      }),
+    );
+    expect(badRoute).toBeInstanceOf(McpSchema.InvalidParams);
     const incomplete = yield* call("schedule_task", { prompt: "Run nightly" });
     expect(declaredFailure(incomplete)).toMatchObject({ code: "invalid_request" });
 

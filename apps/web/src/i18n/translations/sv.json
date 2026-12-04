@@ -9236,8 +9236,8 @@
   "45fa271ea0e1ac8e": "Beta",
   "3a678332fc7142f7": "Gruppera trådar i sidofältet i projektmappar. Fästa trådar ligger överst, och Snoozade och Klara ligger under mapparna.",
   "e4e91d155cb6a9b4": "Enkelt sidofält (gruppera per projekt)",
-  "42fc90db1c6bbfb2": "Visa trådar i mappar på två rader: rubriken och därunder de objekt du placerar på sidofältets trådkort under Utseende.",
-  "ac1e5c94d1ad3c6a": "Mapprader på två rader",
+  "b747f418581cf47d": "Vanliga projektmapptrådar förblir på en rad med infogad metadata. Behålls för kompatibilitet; denna inställning har för närvarande ingen synlig effekt.",
+  "a43f8f01fd8d551b": "Mapprader på två rader (äldre)",
   "9ae293971d93c819": "Dela en tråd med en gäst som följer den live i en webbläsare och skickar meddelanden som du godkänner. Logga in på T3 Connect för att använda gästlänkar.",
   "0aa5406ac4d7f7c7": "Gästlänkar",
   "f0e853acd2006d53": "Länkade miljöer",
@@ -10281,6 +10281,7 @@
       "i": 1
     }
   ],
+  "c678f8928b0f6193": "Reserv",
   "f2a687289f3b3c81": "Leveranser",
   "fdf273ca647a967f": "Ta bort",
   "b07d394fdeed8b92": [

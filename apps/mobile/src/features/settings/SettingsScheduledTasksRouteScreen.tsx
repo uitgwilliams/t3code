@@ -1717,6 +1717,22 @@ function EnvironmentTasks({
                   {task.blockedByPolicy}
                 </Text>
               ) : null}
+              {task.resolvedModelSelection ? (
+                <Text className="text-xs text-foreground-muted" numberOfLines={1}>
+                  {`${task.resolvedModelSelection.instanceId}/${task.resolvedModelSelection.model}`}
+                </Text>
+              ) : null}
+              {task.modelRouteFallback ? (
+                <Text className="text-xs text-foreground-muted" numberOfLines={2}>
+                  {task.modelRouteError ? (
+                    <T>
+                      Model route fallback: <Var>{task.modelRouteError}</Var>
+                    </T>
+                  ) : (
+                    <T>Model route fallback</T>
+                  )}
+                </Text>
+              ) : null}
               {task.lastRunError ? (
                 <Text className="text-sm text-danger-foreground" numberOfLines={2}>
                   <T>

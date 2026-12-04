@@ -9237,8 +9237,8 @@
   "45fa271ea0e1ac8e": "Beta",
   "3a678332fc7142f7": "Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",
   "e4e91d155cb6a9b4": "Boring sidebar (group by project)",
-  "42fc90db1c6bbfb2": "Show folder threads on two lines: the title, then the items you place on the sidebar thread card in Appearance.",
-  "ac1e5c94d1ad3c6a": "Two-line folder rows",
+  "b747f418581cf47d": "Ordinary project folder threads stay on one line with inline metadata. Kept for compatibility; this switch currently has no visible effect.",
+  "a43f8f01fd8d551b": "Two-line folder rows (legacy)",
   "9ae293971d93c819": "Share a thread with a guest who watches it live in a browser and sends messages you approve. Sign in to T3 Connect to use guest links.",
   "0aa5406ac4d7f7c7": "Guest links",
   "f0e853acd2006d53": "Linked environments",
@@ -10282,6 +10282,7 @@
       "i": 1
     }
   ],
+  "c678f8928b0f6193": "Fallback",
   "f2a687289f3b3c81": "Deliveries",
   "fdf273ca647a967f": "Delete",
   "b07d394fdeed8b92": [

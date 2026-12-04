@@ -529,7 +529,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "boring-sidebar-multiline",
-    title: msg("Two-line folder rows"),
+    title: msg("Two-line folder rows (legacy)"),
     to: "/settings/labs",
     // Shown inside the boring sidebar row only while it is on, so search lands on the parent.
     targetId: "boring-sidebar",

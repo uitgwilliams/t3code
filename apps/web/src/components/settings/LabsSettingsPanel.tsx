@@ -93,7 +93,7 @@ function BoringSidebarMultilineRow() {
       devicePreference
       className="px-0 py-2 sm:px-0"
       description={gt(
-        "Show folder threads on two lines: the title, then the items you place on the sidebar thread card in Appearance.",
+        "Ordinary project folder threads stay on one line with inline metadata. Kept for compatibility; this switch currently has no visible effect.",
       )}
       control={
         <Switch
@@ -101,7 +101,7 @@ function BoringSidebarMultilineRow() {
           onCheckedChange={(checked) =>
             updateSettings({ boringSidebarMultilineRows: Boolean(checked) })
           }
-          aria-label={gt("Two-line folder rows")}
+          aria-label={gt("Two-line folder rows (legacy)")}
         />
       }
     />

@@ -477,12 +477,18 @@ describe("pull request detail decoding", () => {
     workflowId = `W_kwDORLtfbc4${String(workflowName)}`,
     event = "pull_request",
     runNumber = 95380,
+    runAttempt = 1,
     ...fields
   }: Record<string, unknown>) =>
     check({
       ...fields,
       checkSuite: {
-        workflowRun: { event, runNumber, workflow: { id: workflowId, name: workflowName } },
+        workflowRun: {
+          event,
+          runNumber,
+          runAttempt,
+          workflow: { id: workflowId, name: workflowName },
+        },
       },
     });
 
@@ -784,6 +790,15 @@ describe("pull request detail decoding", () => {
       expect(detail.checks).toMatchObject([{ name: "build", status: "pending", queued: true }]);
     },
   );
+
+  it("only includes an attempt number for reruns in the check payload", () => {
+    const detail = detailOf([
+      inWorkflow({ name: "lint", workflowName: "CI", status: "IN_PROGRESS" }),
+      inWorkflow({ name: "build", workflowName: "Build", status: "IN_PROGRESS", runAttempt: 2 }),
+    ]);
+    expect(detail.checks.find((check) => check.name === "lint")).not.toHaveProperty("runAttempt");
+    expect(detail.checks.find((check) => check.name === "build")?.runAttempt).toBe(2);
+  });
 
   it("drops a cancelled check whose workflow run was superseded by a newer run on the head", () => {
     const superseded = {

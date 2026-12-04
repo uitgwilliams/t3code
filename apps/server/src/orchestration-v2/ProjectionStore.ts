@@ -6140,6 +6140,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             decodeRows(decodeMessagePayload, threadId)(readRows("messages")),
             decodeRows(decodeTurnItemPayload, threadId)(readRows("turnItems")),
           ]);
+          const routedMessages = yield* getMessagesById(
+            threadId,
+            runs
+              .filter((run) => run.providerInstanceId !== thread.providerInstanceId)
+              .map((run) => run.userMessageId),
+          );
           return {
             thread,
             runs,
@@ -6150,7 +6156,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             providerThreads,
             providerTurns,
             runtimeRequests,
-            messages,
+            messages: [
+              ...messages,
+              ...Array.from(routedMessages.values()).filter(
+                (message) => message.preserveThreadModelSelection === true,
+              ),
+            ],
             turnItems,
           } satisfies ProjectionRuntimeRecoveryState;
         },
