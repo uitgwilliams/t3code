@@ -33,9 +33,9 @@ concurrency:
 
 jobs:
   # The uit-gwltp runner runs max_parallel: 1 throwaway VM at a time (16 vCPU, 10 GiB RAM),
-  # so splitting Lint, Typecheck, Build, Rust, Release Smoke, Test, and Test Web across
-  # separate VMs only repeated VM boot, git checkout, apt, and ~35s cache restores. Keeping
-  # them in `ci` pays setup once while running every check sequentially on the same workspace.
+  # so splitting Lint, Typecheck, Build, Rust, Release Smoke, Test, Test Web, and Test Server
+  # across separate VMs only repeated VM boot, git checkout, apt, and ~35s cache restores.
+  # Keeping them in `ci` pays setup once while running every check sequentially on the same workspace.
   ci:
     permissions:
       contents: read
@@ -43,9 +43,7 @@ jobs:
     name: Check
     if: ${{ !github.event.pull_request.draft }}
     runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 35
-    outputs:
-      test_server: ${{ steps.changes.outputs.test_server }}
+    timeout-minutes: 40
     steps:
       - name: Check VM disk space
         timeout-minutes: 1
@@ -465,7 +463,7 @@ jobs:
 
       - name: Resolve Playwright version
         id: playwright_version
-        if: steps.changes.outputs.test_web != 'false'
+        if: steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false'
         timeout-minutes: 1
         run: |
           version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")
@@ -476,7 +474,7 @@ jobs:
 
       - name: Cache Chromium
         id: chromium_cache
-        if: steps.changes.outputs.test_web != 'false' && steps.playwright_version.outputs.baked != 'true'
+        if: (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') && steps.playwright_version.outputs.baked != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 3
         with:
@@ -484,12 +482,12 @@ jobs:
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
 
       - name: Install Chromium
-        if: steps.changes.outputs.test_web != 'false' && steps.chromium_cache.outputs.cache-hit != 'true'
+        if: (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') && steps.chromium_cache.outputs.cache-hit != 'true'
         timeout-minutes: 5
         run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
 
       - name: Ensure Chromium system dependencies
-        if: steps.changes.outputs.test_web != 'false'
+        if: steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false'
         uses: ./.github/actions/g3-ensure-chromium-deps
         timeout-minutes: 5
         with:
@@ -564,6 +562,16 @@ jobs:
         timeout-minutes: 2
         run: bash scripts/ci/run-step.sh test-release "Test release checks" node --test .github/scripts/check-nightly-release.test.cjs .github/scripts/vercel-deployment-output.test.cjs .github/scripts/mobile-preview-comment.test.cjs .github/scripts/mobile-ios-preview-record.test.cjs .github/scripts/test-delta.test.cjs .github/scripts/workflow-credentials.test.cjs
 
+      # Only dispatched runs on main save this, so pull requests never evict each other's entries.
+      - name: Restore Vitest module cache (check)
+        if: steps.changes.outputs.test != 'false' || steps.changes.outputs.test_web != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 2
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-check-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: vitest-modules-check-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+
       # `changes` lists the affected packages, or nothing when all of them are.
       - name: Test
         if: steps.changes.outputs.test != 'false'
@@ -579,7 +587,7 @@ jobs:
           fi
           # The runner's trace writer can crash on surrogate pairs in test output.
           bash scripts/ci/run-step.sh --safe-output test-packages "Test" \
-            vp run --parallel --concurrency-limit 3 "${filters[@]}" test
+            vp run --parallel --concurrency-limit 4 "${filters[@]}" test
 
       - name: Test Web
         if: steps.changes.outputs.test_web != 'false'
@@ -595,13 +603,63 @@ jobs:
             --reporter=default --reporter=github-actions --reporter=json \
             --outputFile.json="$reports/vitest-web-unit.json"
           bash "$run_step" --safe-output web-browser-1 "Test Web (browser 1/2)" \
-            vp test run --passWithNoTests --project browser --maxWorkers 2 --shard 1/2 \
+            vp test run --passWithNoTests --project browser --maxWorkers 4 --shard 1/2 \
             --reporter=default --reporter=github-actions --reporter=json \
             --outputFile.json="$reports/vitest-web-browser-1.json"
           bash "$run_step" --safe-output web-browser-2 "Test Web (browser 2/2)" \
-            vp test run --passWithNoTests --project browser --maxWorkers 3 --shard 2/2 \
+            vp test run --passWithNoTests --project browser --maxWorkers 4 --shard 2/2 \
             --reporter=default --reporter=github-actions --reporter=json \
             --outputFile.json="$reports/vitest-web-browser-2.json"
+
+      - name: Save Vitest module cache (check)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (steps.changes.outputs.test != 'false' || steps.changes.outputs.test_web != 'false')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 2
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-check-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+
+      - name: Reset Vitest module cache for server
+        if: steps.changes.outputs.test_server != 'false' && (steps.changes.outputs.test != 'false' || steps.changes.outputs.test_web != 'false')
+        timeout-minutes: 1
+        run: rm -rf node_modules/.vitest-cache
+
+      # Only dispatched runs on main save this, so pull requests never evict each other's entries.
+      - name: Restore Vitest module cache (server)
+        if: steps.changes.outputs.test_server != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 2
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-server-all-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: vitest-modules-server-all-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+
+      # Running Vitest directly with `--fileParallelism` keeps workers warm instead of
+      # spawning 576 cold processes.
+      - name: Test Server
+        id: test_server
+        if: steps.changes.outputs.test_server != 'false'
+        working-directory: apps/server
+        timeout-minutes: 20
+        env:
+          T3CODE_TRANSFER_BUDGET_REPORT_PATH: ${{ runner.temp }}/t3code-transfer-budget.md
+          T3CODE_TRANSFER_BUDGET_RESULT_PATH: ${{ runner.temp }}/thread-transfer-result.json
+          T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
+        run: |
+          set -euo pipefail
+          reports="$RUNNER_TEMP/ci-reports"
+          bash "$GITHUB_WORKSPACE/scripts/ci/run-step.sh" --safe-output test-server "Test Server" \
+            vp test run --fileParallelism --maxWorkers 8 \
+            --reporter=default --reporter=github-actions --reporter=json \
+            --outputFile.json="$reports/vitest-test-server.json"
+
+      - name: Save Vitest module cache (server)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.changes.outputs.test_server != 'false'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 2
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-server-all-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
 
       - name: Publish failure summary
         if: failure()
@@ -615,366 +673,15 @@ jobs:
               --summary "$GITHUB_STEP_SUMMARY"
           fi
 
-  # Runs in its own VM gated on `ci` detecting a server-affecting change, instead of
-  # sharding across 4 VMs on a single-runner host. Running Vitest directly with
-  # `--fileParallelism` keeps workers warm instead of spawning 576 cold processes.
-  test_server:
-    permissions:
-      contents: read
-    name: Test Server
-    needs: ci
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.ci.outputs.test_server != 'false' }}
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 25
-    steps:
-      - name: Check VM disk space
-        timeout-minutes: 1
-        run: |
-          set -euo pipefail
-          resolve_path() {
-            local p="$1"
-            while [[ ! -e "$p" && "$p" != "/" ]]; do p="$(dirname "$p")"; done
-            printf '%s\n' "$p"
-          }
-          ws="$(resolve_path "${GITHUB_WORKSPACE:-$PWD}")"
-          tmp_runner="$(resolve_path "${RUNNER_TEMP:-/tmp}")"
-          df -h "$ws" "$tmp_runner" /tmp
-          check_free_mib() {
-            local label="$1" path="$2" min_mib="$3"
-            local avail_kib mount avail_mib
-            read -r avail_kib mount < <(df -Pk "$path" | awk 'NR==2 {print $4, $6}')
-            avail_mib=$((avail_kib / 1024))
-            echo "${label} (${path} on ${mount}): ${avail_mib} MiB free (minimum ${min_mib} MiB)"
-            if (( avail_mib < min_mib )); then
-              msg="Insufficient disk space for ${label} (${path} on ${mount}): ${avail_mib} MiB free < ${min_mib} MiB required"
-              echo "::error::${msg}"
-              {
-                echo "### Disk space check failed"
-                echo ""
-                echo "- ${msg}"
-              } >> "$GITHUB_STEP_SUMMARY"
-              exit 1
-            fi
-          }
-          check_free_mib "workspace" "$ws" 4096
-          check_free_mib "runner temp" "$tmp_runner" 4096
-          check_free_mib "/tmp" "/tmp" 1024
-
-      # Keep --filter=blob:none so uit-gwltp's blobs-only /run/bair-g3-objects alternate
-      # satisfies unchanged blobs (~4 MiB vs ~126 MiB with blob:limit=20m). Force HTTP/1.1
-      # and wrap both fetch and promisor checkout in per-attempt timeouts + retries so TLS
-      # handshake stalls (which bypass curl's lowSpeedTime) and degraded TCP flows recover.
-      - name: Checkout
-        timeout-minutes: 12
-        env:
-          FETCH_DEPTH: "1"
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          set +m
-          overall_timeout=664
-          deadline=$(( SECONDS + overall_timeout ))
-          unset GIT_TRACE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF \
-            GIT_TRACE2_CONFIG_PARAMS GIT_TRACE2_ENV_VARS \
-            GIT_TRACE_CURL GIT_TRACE_CURL_NO_DATA GIT_CURL_VERBOSE \
-            GIT_TRACE_PACKET GIT_TRACE_SETUP GIT_TRACE_PERFORMANCE
-          # Explicit 0 overrides system/global [trace2] targets that Git reads before -c flags.
-          export GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0
-
-          export -n GITHUB_TOKEN
-          ws="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is unset}"
-          [[ "$ws" != "/" ]]
-          child_pgid=""
-          stop_pgroup() {
-            local pgid="$1"
-            [[ -n "$pgid" ]] || return 0
-            kill -TERM -- "-$pgid" "$pgid" 2>/dev/null || true
-            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-              kill -0 -- "-$pgid" 2>/dev/null || kill -0 "$pgid" 2>/dev/null || break
-              (( SECONDS < deadline )) || break
-              sleep 0.1
-            done
-            kill -KILL -- "-$pgid" "$pgid" 2>/dev/null || true
-            wait "$pgid" 2>/dev/null || true
-          }
-          launching=0
-          cancel_rc=0
-          cancel() {
-            cancel_rc=$1
-            # A signal can arrive after the fork but before Bash assigns $! below.
-            if (( launching )); then return; fi
-            trap '' INT TERM
-            stop_pgroup "$child_pgid"
-            exit "$cancel_rc"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-
-          deadline_error() {
-            echo "::error::Checkout reached its ${overall_timeout}s deadline during ${1}" >&2
-            exit 124
-          }
-          run_phase() {
-            local phase=$1 budget=$2 remaining=$(( deadline - SECONDS - 2 ))
-            local rc=0 deadline_limited=0
-            shift 2
-            # Reserve the final two seconds for TERM -> KILL.
-            (( remaining > 0 )) || deadline_error "$phase"
-            if (( budget >= remaining )); then
-              budget=$remaining
-              deadline_limited=1
-            fi
-
-            launching=1
-            GIT_TERMINAL_PROMPT=0 setsid timeout --kill-after=2 "$budget" "$@" <&0 &
-            child_pgid=$!
-            launching=0
-            if (( cancel_rc )); then cancel "$cancel_rc"; fi
-            wait "$child_pgid" || rc=$?
-            if kill -0 -- "-$child_pgid" 2>/dev/null; then
-              stop_pgroup "$child_pgid"
-            fi
-            child_pgid=""
-
-            if (( SECONDS >= deadline || (deadline_limited && (rc == 124 || rc == 137)) )); then
-              deadline_error "$phase"
-            fi
-            return "$rc"
-          }
-
-          run_phase setup "$overall_timeout" bash -euo pipefail -s -- "$ws" <<'SETUP'
-            mkdir -p "$1"
-            git config --global --get-all safe.directory 2>/dev/null | grep -Fxq -- "$1" ||
-              git config --global --add safe.directory "$1"
-          SETUP
-          cd "$ws"
-
-          server_url="${GITHUB_SERVER_URL:-https://github.com}"
-          server_url="${server_url%/}"
-          repo_url="${server_url}/${GITHUB_REPOSITORY}"
-
-          # Encode the header inside the timed Git phase so lazy fetches inherit it.
-          run_git_phase() {
-            local phase=$1 budget=$2 rc=0
-            shift 2
-            export GITHUB_TOKEN
-            run_phase "$phase" "$budget" bash -euo pipefail -s -- "$server_url" "$@" <<'GIT' || rc=$?
-              set +x
-              server_url=$1
-              shift
-              if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-                basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
-                if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
-                  printf '::add-mask::%s\n' "$basic"
-                fi
-                cfg_idx="${GIT_CONFIG_COUNT:-0}"
-                export "GIT_CONFIG_KEY_${cfg_idx}=http.${server_url}/.extraHeader"
-                export "GIT_CONFIG_VALUE_${cfg_idx}=AUTHORIZATION: basic ${basic}"
-                export GIT_CONFIG_COUNT="$(( cfg_idx + 1 ))"
-                unset basic cfg_idx
-              fi
-              unset GITHUB_TOKEN
-              exec git "$@"
-          GIT
-            export -n GITHUB_TOKEN
-            return "$rc"
-          }
-
-          case "$GITHUB_REF" in
-            refs/heads/*)
-              branch="${GITHUB_REF#refs/heads/}"
-              remote_ref="refs/remotes/origin/$branch"
-              checkout_args=(-B "$branch" "$remote_ref")
-              ;;
-            refs/pull/*)
-              remote_ref="refs/remotes/${GITHUB_REF#refs/}"
-              checkout_args=(--detach "$remote_ref")
-              ;;
-            *)
-              remote_ref="refs/remotes/origin/checkout-head"
-              checkout_args=(--detach "$remote_ref")
-              ;;
-          esac
-          refspec="+${GITHUB_SHA}:${remote_ref}"
-
-          echo "Checkout: ref=${GITHUB_REF} sha=${GITHUB_SHA} depth=${FETCH_DEPTH} alternates=${GIT_ALTERNATE_OBJECT_DIRECTORIES:-none}"
-          last_rc=1
-          last_phase="init"
-          for attempt in 1 2 3; do
-            run_phase cleanup "$overall_timeout" bash -eu <<'CLEANUP'
-              chmod -R u+w . 2>/dev/null || true
-              find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          CLEANUP
-
-            if (( attempt < 3 )); then
-              fetch_timeout=30
-              checkout_timeout=60
-              low_speed_limit=524288
-              low_speed_time=20
-            else
-              # Cold 69.7 MiB no-alternate checkout at 254 KiB/s needs ~281s + TTFB/unpack.
-              fetch_timeout=60
-              checkout_timeout=360
-              low_speed_limit=10240
-              low_speed_time=60
-            fi
-
-            git_opts=(
-              -c protocol.version=2
-              -c http.version=HTTP/1.1
-              -c "http.lowSpeedLimit=${low_speed_limit}"
-              -c "http.lowSpeedTime=${low_speed_time}"
-              -c credential.helper=
-              -c gc.auto=0
-              -c trace2.eventTarget=
-              -c trace2.normalTarget=
-              -c trace2.perfTarget=
-            )
-
-            run_phase init "$overall_timeout" bash -eus -- "$repo_url" <<'INIT'
-              git init --quiet .
-              git remote add origin "$1"
-              git config --local gc.auto 0
-              git config --local advice.detachedHead false
-              git config --local http.version HTTP/1.1
-              git config --local http.lowSpeedLimit 10240
-              git config --local http.lowSpeedTime 60
-              git config --local core.sparseCheckout true
-              git config --local core.sparseCheckoutCone false
-              mkdir -p .git/info
-              printf "%s\n" "/*" "!/.repos/" "!/apps/mobile/modules/t3-terminal/Vendor/**/*.a" > .git/info/sparse-checkout
-          INIT
-
-            start_s=$SECONDS
-            last_phase="fetch"
-            last_rc=0
-            run_git_phase fetch "$fetch_timeout" "${git_opts[@]}" fetch --no-tags --prune --no-recurse-submodules \
-              --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" || last_rc=$?
-            fetch_s=$(( SECONDS - start_s ))
-
-            if (( last_rc == 0 )); then
-              checkout_start=$SECONDS
-              last_phase="checkout"
-              run_git_phase checkout "$checkout_timeout" "${git_opts[@]}" checkout --force "${checkout_args[@]}" || last_rc=$?
-              checkout_s=$(( SECONDS - checkout_start ))
-              if (( last_rc == 0 )); then
-                run_phase verify "$overall_timeout" bash -eu <<'VERIFY'
-                  head_sha=$(git rev-parse HEAD)
-                  if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-                    echo "::error::Checked out HEAD ${head_sha} does not match expected ${GITHUB_SHA}"
-                    exit 1
-                  fi
-          VERIFY
-                echo "Checkout succeeded on attempt ${attempt} (fetch=${fetch_s}s checkout=${checkout_s}s head=${GITHUB_SHA})"
-                exit 0
-              fi
-            fi
-
-            elapsed_s=$(( SECONDS - start_s ))
-            if (( attempt < 3 )); then
-              echo "::warning::Checkout attempt ${attempt} failed during ${last_phase} (exit ${last_rc} after ${elapsed_s}s); retrying"
-              run_phase backoff "$overall_timeout" sleep 2
-            fi
-          done
-
-          echo "::error::Checkout failed after 3 attempts (last phase: ${last_phase}, exit ${last_rc})"
-          exit "$last_rc"
-
-      - name: Ensure Linux build dependencies
-        uses: ./.github/actions/g3-ensure-apt
-        timeout-minutes: 5
-        with:
-          packages: libatomic1 build-essential
-
-      - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
-        timeout-minutes: 5
-        with:
-          use-baked-caches: "true"
-
-      - name: Resolve Playwright version
-        id: playwright_version
-        timeout-minutes: 1
-        run: |
-          version=$(node -p "require('./apps/server/node_modules/playwright-core/package.json').version")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if grep -Fxq -- "$version" "$HOME/.cache/bair-g3/playwright" 2>/dev/null; then
-            echo 'baked=true' >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Cache Chromium
-        id: chromium_cache
-        if: steps.playwright_version.outputs.baked != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        timeout-minutes: 3
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
-
-      - name: Install Chromium for server browser integration tests
-        if: steps.chromium_cache.outputs.cache-hit != 'true'
-        timeout-minutes: 5
-        run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
-
-      - name: Ensure Chromium system dependencies
-        uses: ./.github/actions/g3-ensure-chromium-deps
-        timeout-minutes: 5
-        with:
-          cli-path: apps/server/node_modules/playwright-core/cli.js
-
-      # Only dispatched runs on main save this, so pull requests never evict each other's entries.
-      - name: Restore Vitest module cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        timeout-minutes: 2
-        with:
-          path: node_modules/.vitest-cache
-          key: vitest-modules-server-all-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
-          restore-keys: vitest-modules-server-all-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
-
-      - name: Test
-        working-directory: apps/server
-        timeout-minutes: 20
-        env:
-          T3CODE_TRANSFER_BUDGET_REPORT_PATH: ${{ runner.temp }}/t3code-transfer-budget.md
-          T3CODE_TRANSFER_BUDGET_RESULT_PATH: ${{ runner.temp }}/thread-transfer-result.json
-          T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
-        run: |
-          set -euo pipefail
-          reports="$RUNNER_TEMP/ci-reports"
-          bash "$GITHUB_WORKSPACE/scripts/ci/run-step.sh" --safe-output test-server "Test Server" \
-            vp test run --fileParallelism --maxWorkers 4 \
-            --reporter=default --reporter=github-actions --reporter=json \
-            --outputFile.json="$reports/vitest-test-server.json"
-
-      - name: Save Vitest module cache
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        timeout-minutes: 2
-        with:
-          path: node_modules/.vitest-cache
-          key: vitest-modules-server-all-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
-
-      - name: Publish failure summary
-        if: failure()
-        timeout-minutes: 1
-        run: |
-          if test -f scripts/ci/failure-summary.py; then
-            python3 -B scripts/ci/failure-summary.py \
-              --job "Test Server" \
-              --reports-dir "$RUNNER_TEMP/ci-reports" \
-              --workspace "$GITHUB_WORKSPACE" \
-              --summary "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Publish transfer budget report
-        if: always()
+        if: ${{ !cancelled() && steps.changes.outputs.test_server != 'false' && steps.test_server.outcome != 'skipped' }}
         run: |
           if test -f "${{ runner.temp }}/t3code-transfer-budget.md"; then
             tee -a "$GITHUB_STEP_SUMMARY" < "${{ runner.temp }}/t3code-transfer-budget.md"
           fi
 
       - name: Upload thread transfer result
-        if: always()
+        if: ${{ !cancelled() && steps.changes.outputs.test_server != 'false' && steps.test_server.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: thread-transfer-results
@@ -985,5 +692,5 @@ jobs:
           retention-days: 30
 
       - name: Require transfer measurements
-        if: success()
+        if: success() && steps.changes.outputs.test_server != 'false'
         run: test -f "${{ runner.temp }}/thread-transfer-result.json"
