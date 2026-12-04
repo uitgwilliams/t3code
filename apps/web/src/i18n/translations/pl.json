@@ -10282,6 +10282,7 @@
       "i": 1
     }
   ],
+  "c678f8928b0f6193": "Awaryjny",
   "f2a687289f3b3c81": "Dostawy",
   "fdf273ca647a967f": "Usuń",
   "b07d394fdeed8b92": [
@@ -12485,7 +12486,6 @@
   "671a8b8ab44e83e2": "Upuść foldery, aby dodać projekty",
   "96bdb1d619f7e08e": "Offline · widziano przed chwilą",
   "1b3a816d9f18345d": "Offline · widziano {age} temu",
-  "3bb2cd5cac4a5f37": "Online",
   "8024b783daffc6ee": "Nowy czat na {host}",
   "4a00305dda1a153e": "Nowy czat",
   "cdfa51b019311f5d": "{host} jest offline",
@@ -12514,7 +12514,6 @@
   "53b6a1bb66a65417": "{count} oczekuje",
   "3d576c9581954ab1": "{count, plural, one {{count} wątek projektu} few {{count} wątki projektu} many {{count} wątków projektu} other {{count} wątków projektu}}",
   "fc88ece6e84fe54a": "Rozwiń lub zwiń grupę wątku głównego",
-  "b7531fb7b430a745": "Subagenci · {count} aktywnych",
   "b404539547dae339": "Subagenci",
   "245c407bd2622689": "Wątki projektu · {count}",
   "93377b092899bdb7": "Brak wątku głównego",
@@ -12522,7 +12521,6 @@
   "18fc8976ddb6783d": ", niepowodzenie",
   "10ae251c9435642b": ", gotowe",
   "ef436cc0f1cee213": ", pracuje",
-  "b4581ef2c95f7549": "{count, plural, one {{count} wątek · najnowszy {age}} few {{count} wątki · najnowszy {age}} many {{count} wątków · najnowszy {age}} other {{count} wątków · najnowszy {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} wątek} few {{count} wątki} many {{count} wątków} other {{count} wątków}}",
   "2c3bb8ccf6c38078": "Ukryj powiadomienie o aktualizacji dostawcy",
   "3cef7762c22f5fb1": "Ukryj do zmiany stanu dostawcy",
@@ -13392,5 +13390,6 @@
   "27d76249d09eb69f": "Przewodnik przeglądu gotowy",
   "faa3bb26abb39c93": "Przewodnik przeglądu nie powiódł się",
   "b7df38b7d8792d78": "Otwórz przewodnik",
-  "9e91e9a77b664e4e": "Nie udało się rozpocząć przewodnika przeglądu"
+  "9e91e9a77b664e4e": "Nie udało się rozpocząć przewodnika przeglądu",
+  "df7707f5167d73b5": "Wątek główny projektu · {provider}"
 }

@@ -23,11 +23,14 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -257,6 +260,9 @@ const withService = <A, E>(
         Effect.succeed({ relayHookBaseUrl: options.relayHookBaseUrl ?? null }),
       ),
       ManagedPolicy.layerTest(options.policy),
+      ServerSettings.layerTest(),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+      Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({}),
     );
     return yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
@@ -1153,6 +1159,52 @@ it.effect("retrying a running window keeps the prompt it was dispatched with", (
     { workers },
   );
 });
+
+it.effect.each([false, true])(
+  "records one run when a coalesced webhook fails to dispatch (completion failure: %s)",
+  (failCompletion) => {
+    const workers = new Map<string, Effect.Effect<void>>();
+    return withService(
+      ({ service, sql }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(
+            yield* webhookTaskInput({
+              schedule: {
+                type: "webhook",
+                dedupe: { coalesceKey: "{{body}}", coalesceWindowSeconds: 10 },
+              },
+            }),
+          );
+          const accepted = yield* service.triggerWebhook(requestFor(task));
+          if (accepted._tag !== "accepted") {
+            throw new Error(`Expected the webhook to be accepted, got ${accepted._tag}`);
+          }
+          if (failCompletion) {
+            yield* sql`CREATE TRIGGER fail_completion BEFORE UPDATE ON scheduled_tasks
+              WHEN OLD.last_run_status = 'running' AND NEW.last_run_status = 'failed'
+                AND NEW.run_count = OLD.run_count + 1
+              BEGIN SELECT RAISE(FAIL, 'completion unavailable'); END`;
+          }
+          yield* TestClock.adjust("10 seconds");
+          yield* drainPendingDispatch(workers);
+
+          const [stored] = (yield* service.list()).tasks;
+          assert.equal(stored?.lastRunStatus, "failed");
+          assert.equal(stored?.runCount, 1);
+          assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_pending`, 0);
+          const { runs } = yield* service.listRuns({ id: task.id });
+          assert.lengthOf(runs, 1);
+          assert.include(runs[0]!, {
+            fireKey: `${task.id}:webhook:${accepted.deliveryId}`,
+            status: "failed",
+            trigger: "webhook",
+          });
+          assert.equal(runs[0]?.startedAt, stored?.lastRunAt);
+        }),
+      { workers, failLaunches: { remaining: 1 } },
+    );
+  },
+);
 
 it.effect("a coalesced window fails its delivery when the task row cannot be read", () => {
   const workers = new Map<string, Effect.Effect<void>>();

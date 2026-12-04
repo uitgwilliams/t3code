@@ -1,0 +1,848 @@
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
+import {
+  ChevronDownIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
+  CircleDashedIcon,
+  MessageCircleIcon,
+} from "lucide-react";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import { render } from "../../../test/render";
+import appCss from "../../index.css?inline";
+import { useNowMinute } from "../../hooks/useNowMinute";
+import { useOpenPrLink } from "../../lib/openPullRequestLink";
+import { usePrimaryEnvironmentId } from "../../state/environments";
+import { makeThreadFixture } from "../../test-fixtures";
+import { useThreadSelectionStore } from "../../threadSelectionStore";
+import type { SidebarThreadSummary } from "../../types";
+import { SharedTooltipProvider } from "../ui/shared-tooltip";
+import { TooltipProvider } from "../ui/tooltip";
+import { DEFAULT_SIDEBAR_ROW_LAYOUT } from "./sidebarRowLayout";
+import { SidebarThreadRow, type SidebarProviderEntry } from "./SidebarThreadRow";
+
+vi.mock("../../hooks/useNowMinute", { spy: true });
+vi.mock("../../lib/openPullRequestLink", { spy: true });
+vi.mock("../../state/environments", { spy: true });
+
+const NOW_MINUTE = "2026-11-30T19:12";
+const LOCAL_ENV = EnvironmentId.make("env-local");
+const REMOTE_ENV = EnvironmentId.make("env-remote");
+const CLAUDE_ID = ProviderInstanceId.make("claudeAgent");
+const CODEX_ID = ProviderInstanceId.make("codex");
+const ANTIGRAVITY_ID = ProviderInstanceId.make("antigravity");
+
+const PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map([
+  [
+    CLAUDE_ID,
+    {
+      instanceId: CLAUDE_ID,
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      displayName: "Claude",
+      accentColor: undefined,
+      acpRegistryAgentId: undefined,
+      acpRegistryIconUrl: undefined,
+      models: [],
+    },
+  ],
+  [
+    CODEX_ID,
+    {
+      instanceId: CODEX_ID,
+      driverKind: ProviderDriverKind.make("codex"),
+      enabled: true,
+      displayName: "Codex",
+      accentColor: undefined,
+      acpRegistryAgentId: undefined,
+      acpRegistryIconUrl: undefined,
+      models: [],
+    },
+  ],
+  [
+    ANTIGRAVITY_ID,
+    {
+      instanceId: ANTIGRAVITY_ID,
+      driverKind: ProviderDriverKind.make("antigravity"),
+      enabled: true,
+      displayName: "Antigravity",
+      accentColor: undefined,
+      acpRegistryAgentId: undefined,
+      acpRegistryIconUrl: undefined,
+      models: [],
+    },
+  ],
+]);
+
+function makeRowProps(thread: SidebarThreadSummary) {
+  return {
+    thread,
+    variant: "card" as const,
+    layout: DEFAULT_SIDEBAR_ROW_LAYOUT,
+    variantAction: "settle" as const,
+    settlementSupported: true,
+    snoozeSupported: true,
+    pinningSupported: true,
+    isPinned: false,
+    dropVerb: null,
+    sweepAction: null,
+    snoozeWakeLabelText: null,
+    wokeAt: null,
+    isActive: false,
+    isRouteThread: false,
+    readOpensPullRequestsInRightPanel: () => false,
+    jumpLabel: null,
+    environmentLabel: "uit-gwmbp",
+    environmentMachine: "laptop" as const,
+    project: {
+      id: thread.projectId,
+      environmentId: thread.environmentId,
+      title: "t3code",
+      workspaceRoot: "/projects/t3code",
+      repositoryIdentity: null,
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: "2026-11-30T18:00:00.000Z",
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    },
+    projectDisplayName: "t3code",
+    providerEntryByInstanceId: PROVIDER_ENTRIES,
+    timestampFormat: "12-hour" as const,
+    onThreadClick: vi.fn(),
+    onThreadActivate: vi.fn(),
+    onStartRename: vi.fn(),
+    onRenameTitleChange: vi.fn(),
+    onCommitRename: vi.fn(),
+    onCancelRename: vi.fn(),
+    isRenaming: false,
+    renamingTitle: "",
+    onContextMenu: vi.fn(),
+    onSettle: vi.fn(),
+    onActionSweepStart: vi.fn(),
+    onUnsettle: vi.fn(),
+    onSnooze: vi.fn(),
+    onUnsnooze: vi.fn(),
+    onPin: vi.fn(),
+    onUnpin: vi.fn(),
+    onAcknowledgeWoke: vi.fn(),
+  };
+}
+
+function makeLeadSummary() {
+  return (
+    <span
+      data-testid="lead-summary"
+      className="inline-flex shrink-0 items-center gap-2 tabular-nums"
+    >
+      <span role="img" aria-label="2 working" className="inline-flex items-center gap-0.75">
+        <CircleDashedIcon className="size-3 shrink-0 text-info-foreground" aria-hidden />
+        <span>2</span>
+      </span>
+      <span role="img" aria-label="1 waiting" className="inline-flex items-center gap-0.75">
+        <CircleAlertIcon className="size-3 shrink-0 text-warning-foreground" aria-hidden />
+        <span>1</span>
+      </span>
+      <span role="img" aria-label="1 failed" className="inline-flex items-center gap-0.75">
+        <CircleAlertIcon className="size-3 shrink-0 text-error-foreground" aria-hidden />
+        <span>1</span>
+      </span>
+      <span role="img" aria-label="3 done" className="inline-flex items-center gap-0.75">
+        <CircleCheckIcon className="size-3 shrink-0 text-success-foreground" aria-hidden />
+        <span>3</span>
+      </span>
+      <span role="img" aria-label="4 project threads" className="inline-flex items-center gap-0.75">
+        <MessageCircleIcon className="size-3 shrink-0 text-sidebar-muted-foreground" aria-hidden />
+        <span>4</span>
+      </span>
+    </span>
+  );
+}
+
+function makeLeadDetails() {
+  return {
+    expanded: false,
+    onToggle: vi.fn(),
+    toggle: (
+      <button
+        type="button"
+        aria-label="Toggle project lead group"
+        aria-expanded={false}
+        className="-my-1 -ms-1.5 -me-1.5 inline-flex size-7 shrink-0 items-center justify-center"
+      >
+        <ChevronDownIcon aria-hidden className="size-3 -rotate-90" />
+      </button>
+    ),
+    summary: makeLeadSummary(),
+  };
+}
+
+function centerY(element: Element) {
+  const rect = element.getBoundingClientRect();
+  return rect.top + rect.height / 2;
+}
+
+describe("SidebarThreadRow PM lead single-line layout", () => {
+  it("renders a single-line PM row matching single-line thread height with corner provider badge, no duplicate provider icon, all summary counts, no subtitle line, and project in hover tooltip", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const projectId = ProjectId.make("project-t3code");
+    const idlePm = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("pm-idle"),
+      title: "G3 PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    });
+    const workingPm = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("pm-working"),
+      title: "Router PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      updatedAt: "2026-11-30T19:05:00.000Z",
+      runtime: {
+        status: "running",
+        activeRunId: null,
+        providerInstanceId: CLAUDE_ID,
+        providerName: "Claude",
+        lastError: null,
+        updatedAt: "2026-11-30T19:05:00.000Z",
+      },
+    });
+    const normalRow = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("worker-normal"),
+      title: "Fix sidebar rows",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      updatedAt: "2026-11-30T19:06:00.000Z",
+    });
+
+    await using screen = await render(
+      <TooltipProvider>
+        <SharedTooltipProvider>
+          <ul className="w-80">
+            <SidebarThreadRow
+              {...makeRowProps(idlePm)}
+              leadDetails={makeLeadDetails()}
+              leadRelated
+            />
+            <SidebarThreadRow
+              {...makeRowProps(workingPm)}
+              leadDetails={makeLeadDetails()}
+              leadRelated
+            />
+            <SidebarThreadRow
+              {...makeRowProps(normalRow)}
+              variant="folder"
+              nested
+              nestedHub={{ kind: "subagent", depth: 1 }}
+              leadRelated
+            />
+          </ul>
+        </SharedTooltipProvider>
+      </TooltipProvider>,
+    );
+
+    const idleItem = screen.container.querySelector<HTMLElement>(
+      `[data-thread-item$=":${idlePm.id}"]`,
+    )!;
+    const idleRow = idleItem.querySelector<HTMLElement>("[data-sidebar-row]")!;
+    const workingItem = screen.container.querySelector<HTMLElement>(
+      `[data-thread-item$=":${workingPm.id}"]`,
+    )!;
+    const workingRow = workingItem.querySelector<HTMLElement>("[data-sidebar-row]")!;
+    const normalItem = screen.container.querySelector<HTMLElement>(
+      `[data-thread-item$=":${normalRow.id}"]`,
+    )!;
+    const normalRowEl = normalItem.querySelector<HTMLElement>("[data-sidebar-row]")!;
+
+    // Single-line height matches a normal single-line thread row.
+    expect(
+      Math.abs(idleRow.getBoundingClientRect().height - normalRowEl.getBoundingClientRect().height),
+    ).toBeLessThanOrEqual(1);
+    expect(idleRow.getBoundingClientRect().height).toBeLessThanOrEqual(36);
+
+    // No visible repo/project subtitle inside the PM row.
+    expect(idleRow.textContent).not.toContain("t3code");
+
+    const chevron = idleRow.querySelector<HTMLElement>('[aria-label="Toggle project lead group"]')!;
+    const leadMarker = idleRow.querySelector<HTMLElement>(
+      '[role="img"][aria-label="Project lead · Claude"]',
+    )!;
+    const title = [...idleRow.querySelectorAll("span")].find((span) => span.textContent === "G3")!;
+    const providerBadge = leadMarker.querySelector<HTMLElement>(
+      '[data-testid="sidebar-lead-provider-badge"]',
+    )!;
+    const summary = idleRow.querySelector<HTMLElement>('[data-testid="lead-summary"]')!;
+    const hostIcon = idleRow.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
+    const age = idleRow.querySelector<HTMLElement>(".min-w-7.text-right")!;
+
+    expect(title.className).toContain("font-semibold");
+    expect(leadMarker.querySelector("[data-lead-status-dot]")).toBeNull();
+    expect(providerBadge.querySelector("svg")).not.toBeNull();
+    // Provider icon is not shown a second time on the right side of the PM row.
+    expect(idleRow.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+    // Working PM also renders the corner provider badge with no status dot or right-side duplicate.
+    const workingLeadMarker = workingRow.querySelector<HTMLElement>(
+      '[role="img"][aria-label="Project lead · Claude"]',
+    )!;
+    expect(
+      workingLeadMarker.querySelector('[data-testid="sidebar-lead-provider-badge"] svg'),
+    ).not.toBeNull();
+    expect(workingRow.querySelector("[data-lead-status-dot]")).toBeNull();
+    expect(workingRow.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+    // Provider icon is not duplicated next to relative time.
+    expect(age.previousElementSibling).toBeNull();
+
+    // All summary counts are present and visible on the single line.
+    for (const label of ["2 working", "1 waiting", "1 failed", "3 done", "4 project threads"]) {
+      const countEl = summary.querySelector<HTMLElement>(`[role="img"][aria-label="${label}"]`);
+      expect(countEl, `missing summary count ${label}`).not.toBeNull();
+      expect(countEl!.getBoundingClientRect().width).toBeGreaterThan(0);
+    }
+
+    // All elements sit on a single horizontal line in the approved left-to-right order.
+    const rowMidY = centerY(idleRow);
+    for (const element of [chevron, leadMarker, title, summary, hostIcon, age]) {
+      expect(Math.abs(centerY(element) - rowMidY)).toBeLessThanOrEqual(4);
+    }
+    expect(chevron.getBoundingClientRect().right).toBeLessThanOrEqual(
+      leadMarker.getBoundingClientRect().left + 1,
+    );
+    expect(leadMarker.getBoundingClientRect().right).toBeLessThanOrEqual(
+      title.getBoundingClientRect().left + 1,
+    );
+    expect(title.getBoundingClientRect().right).toBeLessThanOrEqual(
+      summary.getBoundingClientRect().left + 1,
+    );
+    expect(summary.getBoundingClientRect().right).toBeLessThanOrEqual(
+      hostIcon.getBoundingClientRect().left + 1,
+    );
+    expect(hostIcon.getBoundingClientRect().right).toBeLessThanOrEqual(
+      age.getBoundingClientRect().left + 1,
+    );
+
+    // Project subtitle moved to the hover tooltip.
+    await userEvent.hover(idleRow);
+    await expect.element(page.getByText("t3code", { exact: true })).toBeVisible();
+  });
+
+  it("truncates long PM titles before dropping summary counts, hides host icon on local PM, and shows jump kbd", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const localPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId: ProjectId.make("project-long"),
+      id: ThreadId.make("pm-local-long"),
+      title: "Very Long Project Manager Name That Must Truncate First PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    });
+
+    await using screen = await render(
+      <ul className="w-64">
+        <SidebarThreadRow
+          {...makeRowProps(localPm)}
+          environmentLabel="uit-gwserver"
+          environmentMachine="server"
+          jumpLabel="1"
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+      </ul>,
+    );
+
+    const row = screen.container.querySelector<HTMLElement>("[data-sidebar-row]")!;
+    // Local PM omits the host icon.
+    expect(row.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
+    // Shortcut kbd renders at the right end.
+    const kbd = row.querySelector<HTMLElement>("[data-jump-hint]")!;
+    expect(kbd).not.toBeNull();
+    expect(kbd.textContent).toBe("1");
+
+    // Long title truncates while all summary counts stay inside the row with non-zero width.
+    const rowRect = row.getBoundingClientRect();
+    const summary = row.querySelector<HTMLElement>('[data-testid="lead-summary"]')!;
+    const summaryRect = summary.getBoundingClientRect();
+    expect(summaryRect.right).toBeLessThanOrEqual(rowRect.right + 1);
+    for (const label of ["2 working", "1 waiting", "1 failed", "3 done", "4 project threads"]) {
+      const countEl = summary.querySelector<HTMLElement>(`[role="img"][aria-label="${label}"]`)!;
+      expect(countEl.getBoundingClientRect().width).toBeGreaterThan(0);
+    }
+  });
+
+  it("replaces the PM status dot with a corner provider badge across providers and states, and falls back when provider metadata is missing", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const projectId = ProjectId.make("project-provider-badge");
+    const completedRun = {
+      runId: RunId.make("run-pm-badge"),
+      status: "completed" as const,
+      requestedAt: "2026-11-30T18:55:00.000Z",
+      startedAt: "2026-11-30T18:55:00.000Z",
+      completedAt: "2026-11-30T18:58:00.000Z",
+      assistantMessageId: null,
+    };
+
+    const cases = [
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-badge-working"),
+          title: "Working PM",
+          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+          runtime: {
+            status: "running",
+            activeRunId: null,
+            providerInstanceId: CLAUDE_ID,
+            providerName: "Claude",
+            lastError: null,
+            updatedAt: "2026-11-30T19:00:00.000Z",
+          },
+        }),
+        providerMap: PROVIDER_ENTRIES,
+        expectBadge: true,
+        label: "Project lead · Claude",
+      },
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-badge-codex-unread"),
+          title: "Unread Codex PM",
+          modelSelection: { instanceId: CODEX_ID, model: "gpt-5.4" },
+          latestRun: completedRun,
+          lastVisitedAt: "2026-11-30T18:50:00.000Z",
+        }),
+        providerMap: PROVIDER_ENTRIES,
+        expectBadge: true,
+        label: "Project lead · Codex",
+      },
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-badge-antigravity-question"),
+          title: "Question Antigravity PM",
+          modelSelection: { instanceId: ANTIGRAVITY_ID, model: "gemini-3-pro" },
+          hasPendingUserInput: true,
+        }),
+        providerMap: PROVIDER_ENTRIES,
+        expectBadge: true,
+        label: "Project lead · Antigravity",
+      },
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-badge-failed"),
+          title: "Failed PM",
+          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+          runtime: {
+            status: "failed",
+            activeRunId: null,
+            providerInstanceId: CLAUDE_ID,
+            providerName: "Claude",
+            lastError: "Turn failed",
+            updatedAt: "2026-11-30T19:00:00.000Z",
+          },
+          latestRun: { ...completedRun, status: "failed" },
+          lastVisitedAt: "2026-11-30T18:50:00.000Z",
+        }),
+        providerMap: PROVIDER_ENTRIES,
+        expectBadge: true,
+        label: "Project lead · Claude",
+      },
+      {
+        thread: makeThreadFixture({
+          environmentId: LOCAL_ENV,
+          projectId,
+          id: ThreadId.make("pm-badge-no-provider"),
+          title: "Unknown Provider PM",
+          modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+        }),
+        providerMap: new Map<string, SidebarProviderEntry>(),
+        expectBadge: false,
+        label: "Project lead",
+      },
+    ] as const;
+
+    await using screen = await render(
+      <ul className="w-80">
+        {cases.map(({ thread, providerMap }) => (
+          <SidebarThreadRow
+            key={thread.id}
+            {...makeRowProps(thread)}
+            providerEntryByInstanceId={providerMap}
+            leadDetails={makeLeadDetails()}
+            leadRelated
+          />
+        ))}
+      </ul>,
+    );
+
+    for (const { thread, expectBadge, label } of cases) {
+      const row = screen.container.querySelector<HTMLElement>(
+        `[data-thread-item$=":${thread.id}"] [data-sidebar-row]`,
+      )!;
+      const leadMarker = row.querySelector<HTMLElement>(`[role="img"][aria-label="${label}"]`);
+      expect(leadMarker).not.toBeNull();
+      expect(row.querySelector("[data-lead-status-dot]")).toBeNull();
+      expect(row.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+      const badge = leadMarker!.querySelector<HTMLElement>(
+        '[data-testid="sidebar-lead-provider-badge"]',
+      );
+      if (expectBadge) {
+        expect(badge).not.toBeNull();
+        expect(badge!.querySelector("svg")).not.toBeNull();
+      } else {
+        expect(badge).toBeNull();
+      }
+    }
+  });
+
+  it("highlights a PM row in amber when the PM itself needs attention and leaves idle or subagent-rollup PM rows unhighlighted", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const projectId = ProjectId.make("project-pm-attention");
+    const approvalPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-own-approval"),
+      title: "Approval PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingApprovals: true,
+    });
+    const inputPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-own-input"),
+      title: "Input PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingUserInput: true,
+    });
+    const requestPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-own-request"),
+      title: "Request PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      pendingGuestMessageCount: 1,
+    });
+    const limitedPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-own-limited"),
+      title: "Limited PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        providerInstanceId: CLAUDE_ID,
+        providerName: "Claude",
+        lastError: "Rate limited",
+        lastErrorClass: "usage_limit",
+        updatedAt: "2026-11-30T19:00:00.000Z",
+      },
+    });
+    const activeInputPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-active-input"),
+      title: "Active Input PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingUserInput: true,
+    });
+    const idlePm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-idle-plain"),
+      title: "Idle PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const subagentRollupPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-subagent-rollup"),
+      title: "Subagent Rollup PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      pendingSubagentRequest: "approval",
+    });
+
+    await using screen = await render(
+      <ul className="w-80">
+        {[approvalPm, inputPm, requestPm, limitedPm, idlePm, subagentRollupPm].map((thread) => (
+          <SidebarThreadRow
+            key={thread.id}
+            {...makeRowProps(thread)}
+            leadDetails={makeLeadDetails()}
+            leadRelated
+          />
+        ))}
+        <SidebarThreadRow
+          {...makeRowProps(activeInputPm)}
+          isActive
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+      </ul>,
+    );
+
+    const rowFor = (threadId: ThreadId) =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-thread-item$=":${threadId}"] [data-sidebar-row]`,
+      )!;
+
+    const idleRow = rowFor(idlePm.id);
+    const idleBg = getComputedStyle(idleRow).backgroundColor;
+    expect(idleRow.getAttribute("data-lead-attention")).toBeNull();
+    expect(idleRow.className).not.toContain("bg-warning-surface");
+    expect(idleRow.className).not.toContain("ring-warning/40");
+
+    for (const thread of [approvalPm, inputPm, requestPm, limitedPm]) {
+      const row = rowFor(thread.id);
+      expect(row.getAttribute("data-lead-attention")).toBe("true");
+      expect(row.className).toContain("bg-warning-surface");
+      expect(row.className).toContain("ring-warning/40");
+      expect(getComputedStyle(row).backgroundColor).not.toBe(idleBg);
+    }
+
+    const rollupRow = rowFor(subagentRollupPm.id);
+    expect(rollupRow.getAttribute("data-lead-attention")).toBeNull();
+    expect(rollupRow.className).not.toContain("bg-warning-surface");
+    expect(rollupRow.className).not.toContain("ring-warning/40");
+    expect(getComputedStyle(rollupRow).backgroundColor).toBe(idleBg);
+
+    const activeRow = rowFor(activeInputPm.id);
+    expect(activeRow.getAttribute("data-lead-attention")).toBe("true");
+    expect(activeRow.className).toContain("bg-sidebar-row-active");
+    expect(activeRow.className).toContain("ring-warning/40");
+  });
+
+  it("renders the computed amber attention ring on active and selected PM rows in both light and dark themes", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const hadDarkClass = document.documentElement.classList.contains("dark");
+    stack.defer(() => {
+      document.documentElement.classList.toggle("dark", hadDarkClass);
+    });
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const projectId = ProjectId.make("project-pm-attention-ring");
+    const inactiveAttentionPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-ring-inactive-attention"),
+      title: "Inactive Attention PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingUserInput: true,
+    });
+    const activeIdlePm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-ring-active-idle"),
+      title: "Active Idle PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const activeAttentionPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-ring-active-attention"),
+      title: "Active Attention PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingUserInput: true,
+    });
+    const selectedAttentionPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-ring-selected-attention"),
+      title: "Selected Attention PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingApprovals: true,
+    });
+
+    useThreadSelectionStore
+      .getState()
+      .toggleThread(
+        scopedThreadKey(scopeThreadRef(selectedAttentionPm.environmentId, selectedAttentionPm.id)),
+      );
+    stack.defer(() => useThreadSelectionStore.getState().clearSelection());
+
+    await using screen = await render(
+      <ul className="w-80">
+        <SidebarThreadRow
+          {...makeRowProps(inactiveAttentionPm)}
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps(activeIdlePm)}
+          isActive
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps(activeAttentionPm)}
+          isActive
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps(selectedAttentionPm)}
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+      </ul>,
+    );
+
+    const rowFor = (threadId: ThreadId) =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-thread-item$=":${threadId}"] [data-sidebar-row]`,
+      )!;
+
+    const inactiveAttentionRow = rowFor(inactiveAttentionPm.id);
+    const activeIdleRow = rowFor(activeIdlePm.id);
+    const activeAttentionRow = rowFor(activeAttentionPm.id);
+    const selectedAttentionRow = rowFor(selectedAttentionPm.id);
+
+    // Light theme: amber ring must override light:ring-sidebar-border/70 on active and selected rows.
+    document.documentElement.classList.remove("dark");
+    const lightExpectedRing = getComputedStyle(inactiveAttentionRow).boxShadow;
+    const lightActiveIdleRing = getComputedStyle(activeIdleRow).boxShadow;
+    expect(lightExpectedRing).not.toBe("none");
+    expect(lightExpectedRing).not.toBe(lightActiveIdleRing);
+    expect(getComputedStyle(activeAttentionRow).boxShadow).toBe(lightExpectedRing);
+    expect(getComputedStyle(selectedAttentionRow).boxShadow).toBe(lightExpectedRing);
+
+    // Dark theme: amber ring still applies to active and selected rows.
+    document.documentElement.classList.add("dark");
+    const darkExpectedRing = getComputedStyle(inactiveAttentionRow).boxShadow;
+    const darkActiveIdleRing = getComputedStyle(activeIdleRow).boxShadow;
+    expect(darkExpectedRing).not.toBe("none");
+    expect(darkExpectedRing).not.toBe(darkActiveIdleRing);
+    expect(getComputedStyle(activeAttentionRow).boxShadow).toBe(darkExpectedRing);
+    expect(getComputedStyle(selectedAttentionRow).boxShadow).toBe(darkExpectedRing);
+  });
+
+  it("does not subscribe ordinary or worker thread rows to usePrimaryEnvironmentId", async () => {
+    using stack = new DisposableStack();
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(useOpenPrLink).mockReturnValue(() => false);
+    stack.defer(() => vi.mocked(useOpenPrLink).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockClear();
+
+    const projectId = ProjectId.make("project-no-sub");
+    const cardThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("ordinary-card"),
+      title: "Ordinary card thread",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const folderThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("ordinary-folder"),
+      title: "Ordinary folder thread",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const workerThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("ordinary-worker"),
+      title: "Worker subagent thread",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+
+    await using screen = await render(
+      <ul className="w-80">
+        <SidebarThreadRow {...makeRowProps(cardThread)} variant="card" />
+        <SidebarThreadRow {...makeRowProps(folderThread)} variant="folder" />
+        <SidebarThreadRow
+          {...makeRowProps(workerThread)}
+          variant="folder"
+          nested
+          nestedHub={{ kind: "subagent", depth: 1 }}
+          leadRelated
+        />
+      </ul>,
+    );
+
+    expect(screen.container.querySelectorAll("[data-sidebar-row]")).toHaveLength(3);
+    expect(usePrimaryEnvironmentId).not.toHaveBeenCalled();
+
+    const pmThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("pm-subscribes"),
+      title: "PM row",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    await using pmScreen = await render(
+      <ul className="w-80">
+        <SidebarThreadRow {...makeRowProps(pmThread)} leadDetails={makeLeadDetails()} leadRelated />
+      </ul>,
+    );
+    expect(pmScreen.container.querySelector('[role="img"][aria-label="uit-gwmbp"]')).not.toBeNull();
+    expect(usePrimaryEnvironmentId).toHaveBeenCalled();
+  });
+});

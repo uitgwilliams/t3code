@@ -1738,6 +1738,7 @@
   "76b5803935a3adcd": "Abrir {label}",
   "2c550c1d3c7bb8ba": "Remova os anexos do rascunho antes de restaurar esta mensagem. As mensagens podem conter no máximo {max} anexos.",
   "6112d1a87300d1d0": "Não foi possível restaurar a mensagem não enviada.",
+  "fd0a764b21fa1e88": "O thread principal está indisponível. Envie diretamente com !direct ou desbloqueie o thread.",
   "bf83acfba3fad1f7": "Não foi possível enviar a mensagem.",
   "1d128057483bd6a3": "Não foi possível enviar um anexo.",
   "5a7ed42a083e47bc": "{term, select, mr {O worktree do MR tem alterações locais e não pôde ser atualizado para o head do MR. Resolva-as antes de tentar novamente.} cr {O worktree da solicitação de alteração tem alterações locais e não pôde ser atualizado para o head da solicitação de alteração. Resolva-as antes de tentar novamente.} other {O worktree do PR tem alterações locais e não pôde ser atualizado para o head do PR. Resolva-as antes de tentar novamente.}}",
@@ -1787,7 +1788,6 @@
   "bdf11d0dcd29fc4c": "Não foi possível salvar a mensagem da fila",
   "b02695b75d8b050d": "Sua edição continua no editor de mensagens.",
   "6ad508d2af838010": "Ela pode já ter começado. Sua edição continua no editor de mensagens.",
-  "fd0a764b21fa1e88": "O thread principal está indisponível. Envie diretamente com !direct ou desbloqueie o thread.",
   "2d3ad1215c5d8a52": "Esta conexão não pode alterar threads.",
   "078f6634ca385458": "O ambiente principal não está conectado. Envie diretamente com !direct ou desbloqueie o thread.",
   "2498db230c4b87b6": "Contexto demais",
@@ -3832,6 +3832,15 @@
   "377aa4ea24aa0c3b": "Salve a tarefa para obter a URL do webhook.",
   "b10990191d5d5b76": "Verificação de assinatura configurada no desktop/web.",
   "adae883fd7189da7": "Carregando tarefas…",
+  "dd9328604018b6e3": [
+    "Rota alternativa de modelo: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "aad195160532b3b8": "Rota alternativa de modelo",
   "6ad38baa7c6fc96e": [
     "A última execução falhou: ",
     {

@@ -896,13 +896,13 @@ function threadCreateInitialMessage(
   command: Extract<OrchestrationV2Command, { readonly type: "thread.create" }>,
 ): Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> | undefined {
   if (command.initialMessage === undefined) return undefined;
-  const { workspaceStrategy, ...message } = command.initialMessage;
+  const { workspaceStrategy, modelSelection, ...message } = command.initialMessage;
   return {
     ...message,
     type: "message.dispatch",
     commandId: command.commandId,
     threadId: command.threadId,
-    modelSelection: command.modelSelection,
+    modelSelection: modelSelection ?? command.modelSelection,
     dispatchMode:
       workspaceStrategy === undefined
         ? { type: "start_immediately" }
@@ -1142,12 +1142,10 @@ function queueTailModelSelection(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
 ): ModelSelection {
   return (
-    queuedRunsInDeliveryOrder(projection).findLast(
-      (run) =>
-        !followsCurrentConversation(
-          projection.messages.find((message) => message.id === run.userMessageId),
-        ),
-    )?.modelSelection ?? projection.thread.modelSelection
+    queuedRunsInDeliveryOrder(projection).findLast((run) => {
+      const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+      return !followsCurrentConversation(message) && message?.preserveThreadModelSelection !== true;
+    })?.modelSelection ?? projection.thread.modelSelection
   );
 }
 
@@ -2952,9 +2950,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.modelSelection,
         queuedRun.modelSelection,
       );
-      // The picker may already have moved ahead of the native conversation.
+      // The picker may already have moved ahead of the native conversation, or a routed
+      // scheduled run may have used another provider without changing the thread's saved pick.
       const switchFromActiveProvider =
-        followsCurrent &&
         activeProviderThread !== undefined &&
         activeProviderThread.providerInstanceId !== queuedRun.providerInstanceId;
       const switchPlan =
@@ -3419,7 +3417,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : "Provider or model selection changed.";
       yield* writeSystemEvents(
         [
-          ...(selectionChanged
+          ...(selectionChanged && queuedMessage.preserveThreadModelSelection !== true
             ? [
                 {
                   type:
@@ -3840,6 +3838,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(message.followsThreadSelection === true
           ? {}
           : { modelSelection: steer?.modelSelection ?? run.modelSelection }),
+        ...(message.preserveThreadModelSelection === true
+          ? { preserveThreadModelSelection: true as const }
+          : {}),
         text: message.text,
         ...(message.context ? { context: message.context } : {}),
         attachments: message.attachments,
@@ -6777,6 +6778,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       | "turnItems"
     >;
     readonly modelSelection: ModelSelection;
+    readonly preserveThreadModelSelection?: true;
     readonly targetRunId: OrchestrationV2Run["id"];
     readonly messageId: OrchestrationV2ConversationMessage["id"];
     readonly text: string;
@@ -6943,6 +6945,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
           ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
           ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
+          ...(input.preserveThreadModelSelection === true
+            ? { preserveThreadModelSelection: true as const }
+            : {}),
           id: input.messageId,
           threadId: input.command.threadId,
           runId: messageInput.runId,
@@ -7048,6 +7053,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         input.delegatedCompletion === undefined && input.notification === undefined;
       if (
         steerCarriesSelection &&
+        input.preserveThreadModelSelection !== true &&
         (instanceChanged ||
           !modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection))
       ) {
@@ -7386,7 +7392,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...currentRootNode, status: "interrupted", completedAt: now },
       });
     }
-    if (selectionChanged) {
+    if (selectionChanged && input.preserveThreadModelSelection !== true) {
       yield* emitEvent({
         type: providerInstanceChanged
           ? "thread.provider-switched"
@@ -7803,7 +7809,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
-        projection.thread.providerInstanceId !== source.providerInstanceId ||
+        (projection.thread.providerInstanceId !== source.providerInstanceId &&
+          (command.preserveThreadModelSelection !== true ||
+            command.modelSelection?.instanceId !== source.providerInstanceId ||
+            !projection.messages.some(
+              (message) =>
+                message.id === source.userMessageId &&
+                message.preserveThreadModelSelection === true,
+            ))) ||
         projection.runs.some(
           (run) =>
             run.id !== source.id &&
@@ -8424,6 +8437,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+        ...(command.preserveThreadModelSelection === true
+          ? { preserveThreadModelSelection: true as const }
+          : {}),
         forceRestart: dispatchMode.type === "restart_active",
       });
       return;
@@ -8751,6 +8767,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
+        ...(command.preserveThreadModelSelection === true
+          ? { preserveThreadModelSelection: true as const }
+          : {}),
         id: command.messageId,
         threadId: command.threadId,
         runId,
@@ -8903,9 +8922,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (transfer) => transfer.id !== pendingMergeBackTransfer?.id,
     );
     const now = yield* DateTime.now;
+    // A per-run model override (such as a scheduled task model route) must not overwrite the thread's saved model.
     if (
-      !modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
-      projection.thread.providerInstanceId !== modelSelection.instanceId
+      command.preserveThreadModelSelection !== true &&
+      (!modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
+        projection.thread.providerInstanceId !== modelSelection.instanceId)
     ) {
       yield* emit(
         events,
@@ -9182,6 +9203,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
+        ...(command.preserveThreadModelSelection === true
+          ? { preserveThreadModelSelection: true as const }
+          : {}),
         id: command.messageId,
         threadId: command.threadId,
         runId,
@@ -10003,6 +10027,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
       ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
       ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+      ...(command.preserveThreadModelSelection === true
+        ? { preserveThreadModelSelection: true as const }
+        : {}),
       id: command.messageId,
       threadId: command.threadId,
       runId,
@@ -13065,6 +13092,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(queuedMessage.idleCompaction === undefined
         ? {}
         : { idleCompaction: queuedMessage.idleCompaction }),
+      ...(queuedMessage.preserveThreadModelSelection === true
+        ? { preserveThreadModelSelection: true as const }
+        : {}),
       forceRestart: false,
     });
   });
@@ -13372,7 +13402,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const editedAttachments =
       command.attachments === undefined ? {} : { attachments: command.attachments };
-    const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
+    const {
+      followsThreadSelection: _followsThreadSelection,
+      preserveThreadModelSelection: _preserveThreadModelSelection,
+      ...pinnedMessage
+    } = queuedMessage;
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,
@@ -16827,8 +16861,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
     switch (command.type) {
       case "thread.create": {
-        yield* dispatchThreadCreate(command, events);
         const initialMessage = threadCreateInitialMessage(command);
+        if (command.initialMessage?.modelSelection !== undefined) {
+          const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+          const { instanceId } = command.initialMessage.modelSelection;
+          if (!resolveProjectProviderInstanceEnabled(settings, command.projectId, instanceId)) {
+            return yield* new OrchestratorCommandRejectedError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: `Provider instance "${instanceId}" is disabled for project ${command.projectId}.`,
+            });
+          }
+        }
+        yield* dispatchThreadCreate(command, events);
         if (initialMessage !== undefined) {
           cancelUnsettledEffects = yield* dispatchMessage(
             withoutGuestAttribution(initialMessage),

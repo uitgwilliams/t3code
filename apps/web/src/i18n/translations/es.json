@@ -10271,6 +10271,7 @@
       "i": 1
     }
   ],
+  "c678f8928b0f6193": "Respaldo",
   "f2a687289f3b3c81": "Entregas",
   "fdf273ca647a967f": "Eliminar",
   "b07d394fdeed8b92": [
@@ -12471,7 +12472,6 @@
   "671a8b8ab44e83e2": "Suelta carpetas para añadir proyectos",
   "96bdb1d619f7e08e": "Sin conexión · visto ahora mismo",
   "1b3a816d9f18345d": "Sin conexión · visto hace {age}",
-  "3bb2cd5cac4a5f37": "En línea",
   "8024b783daffc6ee": "Nuevo chat en {host}",
   "4a00305dda1a153e": "Nuevo chat",
   "cdfa51b019311f5d": "{host} está sin conexión",
@@ -12500,7 +12500,6 @@
   "53b6a1bb66a65417": "{count} esperando",
   "3d576c9581954ab1": "{count, plural, one {{count} hilo del proyecto} other {{count} hilos del proyecto}}",
   "fc88ece6e84fe54a": "Mostrar u ocultar el grupo del hilo principal",
-  "b7531fb7b430a745": "Subagentes · {count} activos",
   "b404539547dae339": "Subagentes",
   "245c407bd2622689": "Hilos del proyecto · {count}",
   "93377b092899bdb7": "Falta el hilo principal",
@@ -12508,7 +12507,6 @@
   "18fc8976ddb6783d": ", con errores",
   "10ae251c9435642b": ", terminado",
   "ef436cc0f1cee213": ", en curso",
-  "b4581ef2c95f7549": "{count, plural, one {{count} hilo · más reciente {age}} other {{count} hilos · más reciente {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} hilo} other {{count} hilos}}",
   "2c3bb8ccf6c38078": "Descartar aviso de actualización del proveedor",
   "3cef7762c22f5fb1": "Descartar hasta que cambie el estado del proveedor",
@@ -13379,5 +13377,6 @@
   "27d76249d09eb69f": "Guía de revisión lista",
   "faa3bb26abb39c93": "Falló la guía de revisión",
   "b7df38b7d8792d78": "Abrir guía",
-  "9e91e9a77b664e4e": "No se pudo iniciar una guía de revisión"
+  "9e91e9a77b664e4e": "No se pudo iniciar una guía de revisión",
+  "df7707f5167d73b5": "Hilo principal · {provider}"
 }

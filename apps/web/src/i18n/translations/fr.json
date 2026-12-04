@@ -10273,6 +10273,7 @@
       "i": 1
     }
   ],
+  "c678f8928b0f6193": "Repli",
   "f2a687289f3b3c81": "Livraisons",
   "fdf273ca647a967f": "Supprimer",
   "b07d394fdeed8b92": [
@@ -12476,7 +12477,6 @@
   "671a8b8ab44e83e2": "Déposez des dossiers pour ajouter des projets",
   "96bdb1d619f7e08e": "Hors ligne · vu à l’instant",
   "1b3a816d9f18345d": "Hors ligne · vu il y a {age}",
-  "3bb2cd5cac4a5f37": "En ligne",
   "8024b783daffc6ee": "Nouvelle discussion sur {host}",
   "4a00305dda1a153e": "Nouvelle discussion",
   "cdfa51b019311f5d": "{host} est hors ligne",
@@ -12505,7 +12505,6 @@
   "53b6a1bb66a65417": "{count} en attente",
   "3d576c9581954ab1": "{count, plural, one {{count} fil du projet} other {{count} fils du projet}}",
   "fc88ece6e84fe54a": "Développer ou réduire le groupe du fil principal",
-  "b7531fb7b430a745": "Sous-agents · {count} actifs",
   "b404539547dae339": "Sous-agents",
   "245c407bd2622689": "Fils du projet · {count}",
   "93377b092899bdb7": "Fil principal introuvable",
@@ -12513,7 +12512,6 @@
   "18fc8976ddb6783d": ", en échec",
   "10ae251c9435642b": ", terminé",
   "ef436cc0f1cee213": ", en cours",
-  "b4581ef2c95f7549": "{count, plural, one {{count} fil · plus récent {age}} other {{count} fils · plus récent {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} fil} other {{count} fils}}",
   "2c3bb8ccf6c38078": "Ignorer l’avis de mise à jour du fournisseur",
   "3cef7762c22f5fb1": "Ignorer jusqu’au prochain changement de statut du fournisseur",
@@ -13384,5 +13382,6 @@
   "27d76249d09eb69f": "Guide de revue prêt",
   "faa3bb26abb39c93": "Échec du guide de revue",
   "b7df38b7d8792d78": "Ouvrir le guide",
-  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue"
+  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue",
+  "df7707f5167d73b5": "Fil principal · {provider}"
 }

@@ -1738,6 +1738,7 @@
   "76b5803935a3adcd": "Öppna {label}",
   "2c550c1d3c7bb8ba": "Ta bort bilagor från utkastet innan du återställer meddelandet. Meddelanden kan innehålla högst {max} bilagor.",
   "6112d1a87300d1d0": "Det ej skickade meddelandet kunde inte återställas.",
+  "fd0a764b21fa1e88": "Huvudtråden är inte tillgänglig. Skicka direkt med !direct eller lås upp tråden.",
   "bf83acfba3fad1f7": "Meddelandet kunde inte skickas.",
   "1d128057483bd6a3": "En bilaga kunde inte laddas upp.",
   "5a7ed42a083e47bc": "{term, select, mr {MR-worktreen har lokala ändringar och kunde inte uppdateras till MR:ens head. Lös dem innan du försöker igen.} cr {Worktreen för ändringsbegäran har lokala ändringar och kunde inte uppdateras till ändringsbegärans head. Lös dem innan du försöker igen.} other {PR-worktreen har lokala ändringar och kunde inte uppdateras till PR:ens head. Lös dem innan du försöker igen.}}",
@@ -1787,7 +1788,6 @@
   "bdf11d0dcd29fc4c": "Kunde inte spara det köade meddelandet",
   "b02695b75d8b050d": "Din redigering finns kvar i inmatningsfältet.",
   "6ad508d2af838010": "Det kan redan ha startat. Din redigering finns kvar i inmatningsfältet.",
-  "fd0a764b21fa1e88": "Huvudtråden är inte tillgänglig. Skicka direkt med !direct eller lås upp tråden.",
   "2d3ad1215c5d8a52": "Den här anslutningen kan inte ändra trådar.",
   "078f6634ca385458": "Huvudtrådens miljö är inte ansluten. Skicka direkt med !direct eller lås upp tråden.",
   "2498db230c4b87b6": "För mycket kontext",
@@ -3838,6 +3838,15 @@
   "377aa4ea24aa0c3b": "Spara uppgiften för att få dess webhook-URL.",
   "b10990191d5d5b76": "Signaturkontroll konfigurerad på skrivbordet/webben.",
   "adae883fd7189da7": "Läser in uppgifter…",
+  "dd9328604018b6e3": [
+    "Reservmodellrutt: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "aad195160532b3b8": "Reservmodellrutt",
   "6ad38baa7c6fc96e": [
     "Senaste körningen misslyckades: ",
     {

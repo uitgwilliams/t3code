@@ -10273,6 +10273,7 @@
       "i": 1
     }
   ],
+  "c678f8928b0f6193": "Alternativo",
   "f2a687289f3b3c81": "Entregas",
   "fdf273ca647a967f": "Excluir",
   "b07d394fdeed8b92": [
@@ -12476,7 +12477,6 @@
   "671a8b8ab44e83e2": "Solte pastas para adicionar projetos",
   "96bdb1d619f7e08e": "Offline · visto agora mesmo",
   "1b3a816d9f18345d": "Offline · visto há {age}",
-  "3bb2cd5cac4a5f37": "Online",
   "8024b783daffc6ee": "Novo chat em {host}",
   "4a00305dda1a153e": "Novo chat",
   "cdfa51b019311f5d": "{host} está offline",
@@ -12505,7 +12505,6 @@
   "53b6a1bb66a65417": "{count} aguardando",
   "3d576c9581954ab1": "{count, plural, one {{count} thread do projeto} other {{count} threads do projeto}}",
   "fc88ece6e84fe54a": "Expandir ou recolher o grupo do thread principal",
-  "b7531fb7b430a745": "Subagentes · {count} ativos",
   "b404539547dae339": "Subagentes",
   "245c407bd2622689": "Threads do projeto · {count}",
   "93377b092899bdb7": "Thread principal ausente",
@@ -12513,7 +12512,6 @@
   "18fc8976ddb6783d": ", falhou",
   "10ae251c9435642b": ", pronto",
   "ef436cc0f1cee213": ", trabalhando",
-  "b4581ef2c95f7549": "{count, plural, one {{count} thread · mais recente {age}} other {{count} threads · mais recente {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} thread} other {{count} threads}}",
   "2c3bb8ccf6c38078": "Dispensar aviso de atualização do provedor",
   "3cef7762c22f5fb1": "Dispensar até o status do provedor mudar",
@@ -13384,5 +13382,6 @@
   "27d76249d09eb69f": "Guia de revisão pronto",
   "faa3bb26abb39c93": "O guia de revisão falhou",
   "b7df38b7d8792d78": "Abrir guia",
-  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão"
+  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão",
+  "df7707f5167d73b5": "Líder do projeto · {provider}"
 }

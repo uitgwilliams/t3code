@@ -1557,3 +1557,105 @@ it("does not continue a settled run whose only open subagent is a remote delegat
     assert.isUndefined(restartContinuationRun(projection, now), status);
   }
 });
+
+it.effect("carries preserveThreadModelSelection when continuing a routed run", () =>
+  Effect.gen(function* () {
+    const base = cutMidTurn();
+    const userMessageId = MessageId.make("message:routed-source");
+    const routedRun = {
+      ...base.runs[0]!,
+      userMessageId,
+      modelSelection: { instanceId, model: "gpt-6-routed" },
+    };
+    const withPreserve = {
+      ...base,
+      runs: [routedRun],
+      messages: [
+        {
+          id: userMessageId,
+          role: "user",
+          text: "Run scheduled task",
+          attachments: [],
+          preserveThreadModelSelection: true,
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const preservedDispatches = yield* continuationDispatches(withPreserve);
+    assert.lengthOf(preservedDispatches, 1);
+    assert.deepEqual(preservedDispatches[0]?.modelSelection, routedRun.modelSelection);
+    assert.strictEqual(preservedDispatches[0]?.preserveThreadModelSelection, true);
+
+    const withoutPreserve = {
+      ...base,
+      runs: [routedRun],
+      messages: [
+        {
+          id: userMessageId,
+          role: "user",
+          text: "Normal user turn",
+          attachments: [],
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const normalDispatches = yield* continuationDispatches(withoutPreserve);
+    assert.lengthOf(normalDispatches, 1);
+    assert.isUndefined(normalDispatches[0]?.preserveThreadModelSelection);
+  }),
+);
+
+it.effect("discovers and dispatches a restart continuation on the routed provider instance", () =>
+  Effect.gen(function* () {
+    const base = makeProjection();
+    const routedInstanceId = ProviderInstanceId.make("codex-routed");
+    const userMessageId = MessageId.make("message:cross-instance-route");
+    const modelSelection = { instanceId: routedInstanceId, model: "gpt-6-routed" };
+    const routedRun = {
+      ...base.runs[0]!,
+      userMessageId,
+      providerInstanceId: routedInstanceId,
+      modelSelection,
+    };
+    const projection: OrchestrationV2ThreadProjection = {
+      ...base,
+      runs: [routedRun],
+      providerThreads: [{ ...base.providerThreads[0]!, providerInstanceId: routedInstanceId }],
+      providerSessions: [{ ...base.providerSessions[0]!, providerInstanceId: routedInstanceId }],
+      messages: [
+        {
+          id: userMessageId,
+          threadId,
+          runId,
+          nodeId: null,
+          role: "user",
+          text: "Run scheduled task",
+          attachments: [],
+          streaming: false,
+          createdBy: "agent",
+          creationSource: "server",
+          createdAt: now,
+          updatedAt: now,
+          preserveThreadModelSelection: true,
+        },
+      ],
+    };
+    const interrupted = {
+      ...projection,
+      runs: [{ ...routedRun, status: "cancelled" as const, completedAt: now }],
+      providerTurns: cutMidTurn().providerTurns,
+    };
+    const dispatches = yield* continuationDispatches(interrupted);
+    assert.deepEqual(
+      {
+        discoveredRunId: restartContinuationRun(projection, now)?.id,
+        dispatches: dispatches.map((command) => ({
+          modelSelection: command.modelSelection,
+          preserveThreadModelSelection: command.preserveThreadModelSelection,
+        })),
+      },
+      {
+        discoveredRunId: runId,
+        dispatches: [{ modelSelection, preserveThreadModelSelection: true }],
+      },
+    );
+  }),
+);

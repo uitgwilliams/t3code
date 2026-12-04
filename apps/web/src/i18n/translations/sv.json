@@ -10281,6 +10281,7 @@
       "i": 1
     }
   ],
+  "c678f8928b0f6193": "Reserv",
   "f2a687289f3b3c81": "Leveranser",
   "fdf273ca647a967f": "Ta bort",
   "b07d394fdeed8b92": [
@@ -12484,7 +12485,6 @@
   "671a8b8ab44e83e2": "Släpp mappar för att lägga till projekt",
   "96bdb1d619f7e08e": "Offline · sedd nyss",
   "1b3a816d9f18345d": "Offline · sedd för {age} sedan",
-  "3bb2cd5cac4a5f37": "Online",
   "8024b783daffc6ee": "Ny chatt på {host}",
   "4a00305dda1a153e": "Ny chatt",
   "cdfa51b019311f5d": "{host} är offline",
@@ -12513,7 +12513,6 @@
   "53b6a1bb66a65417": "{count} väntar",
   "3d576c9581954ab1": "{count, plural, one {{count} projekttråd} other {{count} projekttrådar}}",
   "fc88ece6e84fe54a": "Visa eller dölj huvudtrådens grupp",
-  "b7531fb7b430a745": "Subagenter · {count} aktiva",
   "b404539547dae339": "Subagenter",
   "245c407bd2622689": "Projekttrådar · {count}",
   "93377b092899bdb7": "Huvudtråden saknas",
@@ -12521,7 +12520,6 @@
   "18fc8976ddb6783d": ", misslyckades",
   "10ae251c9435642b": ", klar",
   "ef436cc0f1cee213": ", arbetar",
-  "b4581ef2c95f7549": "{count, plural, one {{count} tråd · nyaste {age}} other {{count} trådar · nyaste {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} tråd} other {{count} trådar}}",
   "2c3bb8ccf6c38078": "Stäng meddelandet om leverantörsuppdatering",
   "3cef7762c22f5fb1": "Stäng tills leverantörsstatusen ändras",
@@ -13391,5 +13389,6 @@
   "27d76249d09eb69f": "Granskningsguiden är klar",
   "faa3bb26abb39c93": "Granskningsguiden misslyckades",
   "b7df38b7d8792d78": "Öppna guiden",
-  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide"
+  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide",
+  "df7707f5167d73b5": "Projektledare · {provider}"
 }

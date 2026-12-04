@@ -10282,6 +10282,7 @@
       "i": 1
     }
   ],
+  "c678f8928b0f6193": "Fallback",
   "f2a687289f3b3c81": "Deliveries",
   "fdf273ca647a967f": "Delete",
   "b07d394fdeed8b92": [
@@ -12485,7 +12486,6 @@
   "671a8b8ab44e83e2": "Drop folders to add projects",
   "96bdb1d619f7e08e": "Offline · seen just now",
   "1b3a816d9f18345d": "Offline · seen {age} ago",
-  "3bb2cd5cac4a5f37": "Online",
   "8024b783daffc6ee": "New chat on {host}",
   "4a00305dda1a153e": "New chat",
   "cdfa51b019311f5d": "{host} is offline",
@@ -12514,7 +12514,6 @@
   "53b6a1bb66a65417": "{count} waiting",
   "3d576c9581954ab1": "{count, plural, one {{count} project thread} other {{count} project threads}}",
   "fc88ece6e84fe54a": "Toggle project lead group",
-  "b7531fb7b430a745": "Subagents · {count} live",
   "b404539547dae339": "Subagents",
   "245c407bd2622689": "Project threads · {count}",
   "93377b092899bdb7": "Lead missing",
@@ -12522,7 +12521,6 @@
   "18fc8976ddb6783d": ", failed",
   "10ae251c9435642b": ", done",
   "ef436cc0f1cee213": ", working",
-  "b4581ef2c95f7549": "{count, plural, one {{count} thread · newest {age}} other {{count} threads · newest {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} thread} other {{count} threads}}",
   "2c3bb8ccf6c38078": "Dismiss provider update notice",
   "3cef7762c22f5fb1": "Dismiss until provider status changes",
@@ -13392,5 +13390,6 @@
   "27d76249d09eb69f": "Review guide ready",
   "faa3bb26abb39c93": "Review guide failed",
   "b7df38b7d8792d78": "Open guide",
-  "9e91e9a77b664e4e": "Could not start a review guide"
+  "9e91e9a77b664e4e": "Could not start a review guide",
+  "df7707f5167d73b5": "Project lead · {provider}"
 }

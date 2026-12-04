@@ -1686,6 +1686,8 @@ export const ServerSettings = Schema.Struct({
   mcpServers: McpServers.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Skill names hidden from every agent on this environment. */
   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Optional argv prefix (no shell) resolving per-schedule model routes at fire time. */
+  scheduledTaskModelRouteCommand: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2083,6 +2085,9 @@ export const ServerSettingsPatch = Schema.Struct({
    */
   mcpServers: Schema.optionalKey(Schema.Record(McpServerName, Schema.NullOr(McpServerConfig))),
   disabledSkills: Schema.optionalKey(DisabledSkills),
+  scheduledTaskModelRouteCommand: Schema.optionalKey(
+    Schema.NullOr(Schema.Array(TrimmedNonEmptyString)),
+  ),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
@@ -2119,7 +2124,9 @@ export function requiredScopesForServerSettingsPatch(
       key === "textGenerators" ||
       key === "secretProviders" ||
       // A server is a command T3 runs for every agent, like a provider binary.
-      key === "mcpServers"
+      key === "mcpServers" ||
+      // The model-route resolver is a host command T3 runs on scheduled-task fires.
+      key === "scheduledTaskModelRouteCommand"
     ) {
       changesProviders = true;
     } else {
