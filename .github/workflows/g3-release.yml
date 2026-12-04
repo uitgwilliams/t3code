@@ -266,34 +266,101 @@ jobs:
           archive="$(basename "${archives[0]}")"
           archive_sum="$(sha256sum "${archives[0]}" | awk '{print $1}')"
           sums_sum="$(sha256sum release-assets/SHA256SUMS | awk '{print $1}')"
-          # A rerun finds what an earlier attempt left. Published releases are never
-          # touched; an existing draft for this commit is updated in place (staying
-          # draft) so its assets stay in sync with the latest cli-linux-x64 artifact.
+          # Resolve any existing release once, then operate strictly by release ID and
+          # re-check draft status before every mutation so a concurrent Mac publish can
+          # never be overwritten and non-Linux SHA256SUMS entries are never dropped.
           releases="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" | \
-            jq -r --arg tag "$TAG" --arg archive "$archive" \
-              '.[] | select(.tag_name == $tag) | [
-                (.id | tostring),
-                (.draft | tostring),
-                (.target_commitish // "none"),
-                ([.assets[] | select(.name == $archive and .state == "uploaded") | .digest] | first // "none"),
-                ([.assets[] | select(.name == "SHA256SUMS" and .state == "uploaded") | .digest] | first // "none")
-              ] | @tsv')"
+            jq -c --arg tag "$TAG" '.[] | select(.tag_name == $tag)')"
           if [[ -n "$releases" ]]; then
             [[ "$releases" != *$'\n'* ]] || { echo "more than one release uses $TAG" >&2; exit 1; }
-            IFS=$'\t' read -r id draft target archive_digest sums_digest <<< "$releases"
-            if [[ "$draft" == false ]]; then
-              echo "$TAG is already published (release $id)."
-              exit 0
+            id="$(jq -r '.id' <<< "$releases")"
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "unexpected release id '$id'" >&2; exit 1; }
+            fetch_draft() {
+              rel="$(gh api "repos/$GH_REPO/releases/$id")"
+              local draft target
+              draft="$(jq -r '.draft' <<< "$rel")"
+              target="$(jq -r '.target_commitish // ""' <<< "$rel")"
+              if [[ "$draft" != true ]]; then
+                echo "$TAG is no longer a draft (release $id, draft $draft); skipping."
+                exit 0
+              fi
+              if [[ "$target" != "$REF" ]]; then
+                echo "draft release $id for $TAG targets '$target', not $REF" >&2
+                exit 1
+              fi
+            }
+            upload_asset() {
+              local name="$1" file="$2" expected_ids="${3:-}" asset_id current_ids
+              fetch_draft
+              if [[ -n "$expected_ids" ]]; then
+                current_ids="$(jq -r --arg n "$name" '[.assets[] | select(.name == $n) | (.id | tostring)] | join(",")' <<< "$rel")"
+                if [[ "$current_ids" != "$expected_ids" ]]; then
+                  echo "$TAG draft $name changed concurrently (release $id); skipping."
+                  exit 0
+                fi
+              fi
+              while IFS= read -r asset_id; do
+                [[ -n "$asset_id" ]] || continue
+                fetch_draft
+                gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset_id"
+              done < <(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' <<< "$rel")
+              fetch_draft
+              printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" | curl --config - -fsS -o /dev/null \
+                -X POST -H "Content-Type: application/octet-stream" --data-binary "@$file" \
+                "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$name"
+              echo "uploaded $name to draft release $id"
+            }
+            fetch_draft
+            archive_asset_count="$(jq -r --arg n "$archive" '[.assets[] | select(.name == $n)] | length' <<< "$rel")"
+            archive_digest="$(jq -r --arg n "$archive" '[.assets[] | select(.name == $n and .state == "uploaded") | .digest] | first // ""' <<< "$rel")"
+            if [[ "$archive_asset_count" == 1 && "$archive_digest" == "sha256:$archive_sum" ]]; then
+              echo "$TAG draft already has matching $archive (release $id)."
+            else
+              upload_asset "$archive" "${archives[0]}"
             fi
-            if [[ "$target" != "$REF" ]]; then
-              echo "draft release $id for $TAG targets '$target', not $REF" >&2
-              exit 1
+            fetch_draft
+            sums_asset_count="$(jq -r '[.assets[] | select(.name == "SHA256SUMS")] | length' <<< "$rel")"
+            sums_asset_ids="$(jq -r '[.assets[] | select(.name == "SHA256SUMS") | (.id | tostring)] | join(",")' <<< "$rel")"
+            sums_asset_id="$(jq -r '[.assets[] | select(.name == "SHA256SUMS" and .state == "uploaded") | .id] | first // ""' <<< "$rel")"
+            sums_digest="$(jq -r '[.assets[] | select(.name == "SHA256SUMS" and .state == "uploaded") | .digest] | first // ""' <<< "$rel")"
+            if [[ "$sums_asset_count" == 1 && "$sums_digest" == "sha256:$sums_sum" ]]; then
+              echo "$TAG draft already has matching SHA256SUMS (release $id)."
+            elif [[ -n "$sums_asset_id" ]]; then
+              existing_sums="$RUNNER_TEMP/existing-SHA256SUMS"
+              merged_sums="$RUNNER_TEMP/merged-SHA256SUMS"
+              gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$sums_asset_id" > "$existing_sums"
+              sums_state="$(awk -v archive="$archive" -v want="$archive_sum  $archive" -v out="$merged_sums" '
+                BEGIN { print want > out; linux_count = 0; linux_exact = 0 }
+                {
+                  line = $0
+                  sub(/\r$/, "", line)
+                  if (line == "") next
+                  file = ""
+                  if (line ~ /^[0-9a-fA-F]+[[:space:]]+/) {
+                    file = line
+                    sub(/^[0-9a-fA-F]+[[:space:]]+\*?/, "", file)
+                  }
+                  if (file == archive) {
+                    linux_count++
+                    if (line == want) linux_exact = 1
+                  } else {
+                    print line > out
+                  }
+                }
+                END {
+                  close(out)
+                  if (linux_count == 1 && linux_exact == 1) print "match"
+                  else print "update"
+                }
+              ' "$existing_sums")"
+              if [[ "$sums_asset_count" == 1 && "$sums_state" == match ]]; then
+                echo "$TAG draft SHA256SUMS already includes matching $archive entry (release $id)."
+              else
+                upload_asset "SHA256SUMS" "$merged_sums" "$sums_asset_ids"
+              fi
+            else
+              upload_asset "SHA256SUMS" "release-assets/SHA256SUMS"
             fi
-            if [[ "$archive_digest" == "sha256:$archive_sum" && "$sums_digest" == "sha256:$sums_sum" ]]; then
-              echo "$TAG draft already has matching assets (release $id)."
-              exit 0
-            fi
-            gh release upload "$TAG" release-assets/* --clobber
             exit 0
           fi
           gh release create "$TAG" release-assets/* --draft \

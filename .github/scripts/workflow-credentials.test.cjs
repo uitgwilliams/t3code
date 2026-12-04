@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const {
   chmodSync,
   mkdirSync,
@@ -447,4 +448,375 @@ test("a release version bump rewrites only the version of each release manifest"
     '{\n  "version": "1.2.3-rc.1"\n}\n',
   );
   assert.throws(() => setReleaseVersion('{\n  "name": "x"\n}\n', "1.2.3"), /exactly one/);
+});
+
+const g3ReleaseJobs = jobs("workflows/g3-release.yml");
+const g3CreateDraftScript = steps(g3ReleaseJobs.publish)
+  .find((step) => step.startsWith("name: Create release draft\n"))
+  .split(/^ {8}run: \|\n/m)[1]
+  .replace(/^ {10}/gm, "");
+
+function sha256Hex(content) {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function runG3PublishDraft({
+  release,
+  linuxArchiveBytes = "linux-archive-v1\n",
+  publishAfterList = false,
+  publishAfterUploadCount = null,
+}) {
+  const version = "0.1.14-nightly.20261204.1000024";
+  const tag = `v${version}`;
+  const ref = "a".repeat(40);
+  const archiveName = `t3-${version}-linux-x64.tar.gz`;
+  const archiveSum = sha256Hex(linuxArchiveBytes);
+  const linuxSumsText = `${archiveSum}  ${archiveName}\n`;
+
+  const directory = mkdtempSync(join(tmpdir(), "t3-g3-publish-"));
+  try {
+    const bin = join(directory, "bin");
+    const assetsDir = join(directory, "release-assets");
+    const runnerTemp = join(directory, "runner-temp");
+    mkdirSync(bin);
+    mkdirSync(assetsDir);
+    mkdirSync(runnerTemp);
+    writeFileSync(join(assetsDir, archiveName), linuxArchiveBytes);
+    writeFileSync(join(assetsDir, "SHA256SUMS"), linuxSumsText);
+
+    const statePath = join(directory, "state.json");
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        releases: release ? [release] : [],
+        mutations: [],
+        nextAssetId: 500,
+        uploadCount: 0,
+        publishAfterList,
+        publishAfterUploadCount,
+      }),
+    );
+
+    const mockGh = `#!/usr/bin/env node
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const path = require("node:path");
+const statePath = process.env.MOCK_STATE;
+const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+const save = () => fs.writeFileSync(statePath, JSON.stringify(state));
+const sha = (buf) => "sha256:" + crypto.createHash("sha256").update(buf).digest("hex");
+const args = process.argv.slice(2);
+
+if (args[0] === "api") {
+  let method = "GET";
+  let accept = "";
+  let endpoint = "";
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === "-X" || args[i] === "--method") { method = args[++i]; continue; }
+    if (args[i] === "-H") { accept = args[++i]; continue; }
+    if (args[i] === "--jq") { i++; continue; }
+    if (args[i] === "--paginate") continue;
+    endpoint = args[i];
+  }
+  if (endpoint.includes("/git/matching-refs/tags/")) {
+    process.stdout.write("");
+    process.exit(0);
+  }
+  if (endpoint.includes("/releases?per_page=")) {
+    const out = JSON.stringify(state.releases);
+    if (state.publishAfterList && state.releases[0]) {
+      state.releases[0].draft = false;
+      save();
+    }
+    process.stdout.write(out);
+    process.exit(0);
+  }
+  const byId = /\\/releases\\/(\\d+)$/.exec(endpoint);
+  if (byId && method === "GET") {
+    const rel = state.releases.find((r) => String(r.id) === byId[1]);
+    if (!rel) process.exit(1);
+    process.stdout.write(JSON.stringify(rel));
+    process.exit(0);
+  }
+  const assetMatch = /\\/releases\\/assets\\/(\\d+)$/.exec(endpoint);
+  if (assetMatch && method === "DELETE") {
+    const rel = state.releases.find((r) => r.assets.some((a) => String(a.id) === assetMatch[1]));
+    state.mutations.push({ op: "delete-asset", assetId: Number(assetMatch[1]), draftAtCall: rel?.draft });
+    if (rel) rel.assets = rel.assets.filter((a) => String(a.id) !== assetMatch[1]);
+    save();
+    process.exit(0);
+  }
+  if (assetMatch && method === "GET" && accept.includes("application/octet-stream")) {
+    for (const rel of state.releases) {
+      const asset = rel.assets.find((a) => String(a.id) === assetMatch[1]);
+      if (asset) {
+        process.stdout.write(asset.content ?? "");
+        process.exit(0);
+      }
+    }
+    process.exit(1);
+  }
+  process.stderr.write("unexpected gh api call: " + args.join(" ") + "\\n");
+  process.exit(1);
+}
+
+if (args[0] === "release" && args[1] === "upload") {
+  const tagArg = args[2];
+  const files = args.slice(3).filter((a) => !a.startsWith("-"));
+  const rel = state.releases.find((r) => r.tag_name === tagArg);
+  state.mutations.push({ op: "gh-release-upload", tag: tagArg, files: files.map((f) => path.basename(f)), draftAtCall: rel?.draft });
+  if (rel) {
+    for (const file of files) {
+      const name = path.basename(file);
+      const content = fs.readFileSync(file, "utf8");
+      rel.assets = rel.assets.filter((a) => a.name !== name);
+      rel.assets.push({ id: state.nextAssetId++, name, state: "uploaded", digest: sha(content), content });
+    }
+  }
+  save();
+  process.exit(0);
+}
+
+if (args[0] === "release" && args[1] === "create") {
+  const tagArg = args[2];
+  const files = [];
+  for (let i = 3; i < args.length; i++) {
+    if (args[i] === "--target" || args[i] === "--title" || args[i] === "--notes") { i++; continue; }
+    if (args[i].startsWith("-")) continue;
+    files.push(args[i]);
+  }
+  const assets = files.map((file) => {
+    const content = fs.readFileSync(file, "utf8");
+    return { id: state.nextAssetId++, name: path.basename(file), state: "uploaded", digest: sha(content), content };
+  });
+  state.releases.push({ id: 99, tag_name: tagArg, draft: true, target_commitish: process.env.REF, assets });
+  state.mutations.push({ op: "gh-release-create", tag: tagArg, draft: true, files: files.map((f) => path.basename(f)) });
+  save();
+  process.exit(0);
+}
+
+process.stderr.write("unexpected gh call: " + args.join(" ") + "\\n");
+process.exit(1);
+`;
+
+    const mockCurl = `#!/usr/bin/env node
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const statePath = process.env.MOCK_STATE;
+const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+const save = () => fs.writeFileSync(statePath, JSON.stringify(state));
+const sha = (buf) => "sha256:" + crypto.createHash("sha256").update(buf).digest("hex");
+const args = process.argv.slice(2);
+const stdin = fs.readFileSync(0, "utf8");
+if (!stdin.includes("Authorization: Bearer test-token")) {
+  process.stderr.write("missing auth header on stdin\\n");
+  process.exit(1);
+}
+let filePath = "";
+let url = "";
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--data-binary") { filePath = args[++i].replace(/^@/, ""); continue; }
+  if (args[i] === "-o" || args[i] === "-X" || args[i] === "-H" || args[i] === "--config") { i++; continue; }
+  if (args[i].startsWith("http")) url = args[i];
+}
+const match = /\\/releases\\/(\\d+)\\/assets\\?name=([^&]+)$/.exec(url);
+if (!match) {
+  process.stderr.write("unexpected curl url: " + url + "\\n");
+  process.exit(1);
+}
+const relId = Number(match[1]);
+const name = match[2];
+const content = fs.readFileSync(filePath, "utf8");
+const rel = state.releases.find((r) => r.id === relId);
+state.mutations.push({ op: "curl-upload", releaseId: relId, name, draftAtCall: rel?.draft });
+if (rel) {
+  rel.assets.push({ id: state.nextAssetId++, name, state: "uploaded", digest: sha(content), content });
+}
+state.uploadCount++;
+if (state.publishAfterUploadCount !== null && state.uploadCount >= state.publishAfterUploadCount && rel) {
+  rel.draft = false;
+}
+save();
+`;
+
+    writeFileSync(join(bin, "gh"), mockGh);
+    writeFileSync(join(bin, "curl"), mockCurl);
+    chmodSync(join(bin, "gh"), 0o755);
+    chmodSync(join(bin, "curl"), 0o755);
+
+    const result = spawnSync("bash", ["-c", g3CreateDraftScript], {
+      cwd: directory,
+      encoding: "utf8",
+      env: {
+        PATH: `${bin}:${process.env.PATH}`,
+        GH_TOKEN: "test-token",
+        GH_REPO: "uitgwilliams/t3code",
+        VERSION: version,
+        TAG: tag,
+        REF: ref,
+        RUNNER_TEMP: runnerTemp,
+        MOCK_STATE: statePath,
+      },
+    });
+    const finalState = JSON.parse(readFileSync(statePath, "utf8"));
+    return {
+      status: result.status,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      version,
+      tag,
+      ref,
+      archiveName,
+      archiveSum,
+      ...finalState,
+    };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("g3-release isolates contents: write in a tiny publish job without checkout or project scripts", () => {
+  assert.match(g3ReleaseJobs.release, /^ {6}contents: read$/m);
+  assert.match(g3ReleaseJobs.publish, /^ {6}contents: write$/m);
+  assert.match(g3ReleaseJobs.publish, /^ {4}needs: release$/m);
+  assert.doesNotMatch(g3ReleaseJobs.publish, /actions\/checkout/);
+  assert.ok(!runsProjectCode(g3ReleaseJobs.publish), "publish must not run project code");
+});
+
+test("g3-release publish aborts without mutating when Mac publishes between list check and upload", () => {
+  const version = "0.1.14-nightly.20261204.1000024";
+  const archiveName = `t3-${version}-linux-x64.tar.gz`;
+  const archiveSum = sha256Hex("linux-archive-v1\n");
+  const macLine = `${"b".repeat(64)}  t3-${version}-darwin-arm64.tar.gz`;
+  const combinedSums = `${archiveSum}  ${archiveName}\n${macLine}\n`;
+
+  const result = runG3PublishDraft({
+    publishAfterList: true,
+    release: {
+      id: 42,
+      tag_name: `v${version}`,
+      draft: true,
+      target_commitish: "a".repeat(40),
+      assets: [
+        {
+          id: 101,
+          name: archiveName,
+          state: "uploaded",
+          digest: `sha256:${archiveSum}`,
+          content: "linux-archive-v1\n",
+        },
+        {
+          id: 102,
+          name: "SHA256SUMS",
+          state: "uploaded",
+          digest: `sha256:${sha256Hex(combinedSums)}`,
+          content: combinedSums,
+        },
+      ],
+    },
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.mutations, []);
+  const sums = result.releases[0].assets.find((a) => a.name === "SHA256SUMS");
+  assert.equal(sums.content, combinedSums);
+});
+
+test("g3-release publish aborts cleanly if Mac publishes between archive upload and SHA256SUMS upload", () => {
+  const version = "0.1.14-nightly.20261204.1000024";
+  const result = runG3PublishDraft({
+    publishAfterUploadCount: 1,
+    release: {
+      id: 42,
+      tag_name: `v${version}`,
+      draft: true,
+      target_commitish: "a".repeat(40),
+      assets: [],
+    },
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.mutations.length, 1);
+  assert.equal(result.mutations[0].op, "curl-upload");
+  assert.equal(result.mutations[0].draftAtCall, true);
+  assert.equal(
+    result.releases[0].assets.some((a) => a.name === "SHA256SUMS"),
+    false,
+  );
+});
+
+test("g3-release publish skips byte-identical assets and preserves Mac entries in SHA256SUMS on a draft", () => {
+  const version = "0.1.14-nightly.20261204.1000024";
+  const archiveName = `t3-${version}-linux-x64.tar.gz`;
+  const archiveSum = sha256Hex("linux-archive-v1\n");
+  const macLine = `${"c".repeat(64)}  t3-${version}-darwin-arm64.tar.gz`;
+  const combinedSums = `${archiveSum}  ${archiveName}\n${macLine}\n`;
+
+  const unchanged = runG3PublishDraft({
+    release: {
+      id: 42,
+      tag_name: `v${version}`,
+      draft: true,
+      target_commitish: "a".repeat(40),
+      assets: [
+        {
+          id: 101,
+          name: archiveName,
+          state: "uploaded",
+          digest: `sha256:${archiveSum}`,
+          content: "linux-archive-v1\n",
+        },
+        {
+          id: 102,
+          name: "SHA256SUMS",
+          state: "uploaded",
+          digest: `sha256:${sha256Hex(combinedSums)}`,
+          content: combinedSums,
+        },
+      ],
+    },
+  });
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.deepEqual(unchanged.mutations, []);
+
+  const rebuilt = runG3PublishDraft({
+    linuxArchiveBytes: "linux-archive-v2\n",
+    release: {
+      id: 42,
+      tag_name: `v${version}`,
+      draft: true,
+      target_commitish: "a".repeat(40),
+      assets: [
+        {
+          id: 101,
+          name: archiveName,
+          state: "uploaded",
+          digest: `sha256:${archiveSum}`,
+          content: "linux-archive-v1\n",
+        },
+        {
+          id: 102,
+          name: "SHA256SUMS",
+          state: "uploaded",
+          digest: `sha256:${sha256Hex(combinedSums)}`,
+          content: combinedSums,
+        },
+      ],
+    },
+  });
+  assert.equal(rebuilt.status, 0, rebuilt.stderr);
+  assert.ok(rebuilt.mutations.every((m) => m.draftAtCall === true));
+  const mergedSums = rebuilt.releases[0].assets.find((a) => a.name === "SHA256SUMS");
+  assert.equal(
+    mergedSums.content,
+    `${sha256Hex("linux-archive-v2\n")}  ${archiveName}\n${macLine}\n`,
+  );
+});
+
+test("g3-release publish creates a new draft when none exists", () => {
+  const result = runG3PublishDraft({ release: null });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.mutations.length, 1);
+  assert.equal(result.mutations[0].op, "gh-release-create");
+  assert.equal(result.releases[0].draft, true);
 });
