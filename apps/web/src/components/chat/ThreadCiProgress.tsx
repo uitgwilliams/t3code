@@ -10,6 +10,7 @@ import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtim
 import type { EnvironmentId, ProjectId, ThreadPullRequestLink } from "@t3tools/contracts";
 import { ChevronDownIcon } from "lucide-react";
 import { useGT, useMessages } from "gt-react";
+import { useState, useSyncExternalStore } from "react";
 
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { isSettledWithoutChecks } from "~/hooks/usePullRequestChecksRefresh";
@@ -22,7 +23,21 @@ import { useEnvironmentQueryRefresh, useEnvironmentQuerySelector } from "~/state
 
 import { pullRequestCheckStatusLabel } from "../pullRequest/pullRequestPresentation";
 import { ComposerBanner } from "./ComposerBanner";
-import { estimateCiJob, estimateThreadCiProgress } from "./threadCiProgress.logic";
+import {
+  advanceCiProgressClock,
+  clampCiProgressPercent,
+  createCiProgressTicker,
+  estimateCiJob,
+  estimateThreadCiProgress,
+  isThreadCiProgressActive,
+  type CiProgressClockAnchor,
+  type CiProgressHighWater,
+} from "./threadCiProgress.logic";
+
+const never = () => () => {};
+const noTick = () => 0;
+
+const ciProgressTick = createCiProgressTicker();
 
 export function ThreadCiProgress({
   environmentId,
@@ -95,13 +110,43 @@ export function ThreadCiProgress({
       intervalMs: PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
     },
   );
-  if (!visible || link === null) return null;
   const observedAt = result?.observedAt ?? 0;
-  const estimate = estimateThreadCiProgress(checks, observedAt, {
-    isDraft,
-    loaded: result !== null,
-    headUpdatedAt,
-  });
+  const active =
+    visible && link !== null && observedAt > 0 && isThreadCiProgressActive(checks, { isDraft });
+  const localNow = useSyncExternalStore(
+    active ? ciProgressTick.subscribe : never,
+    active ? ciProgressTick.getSnapshot : noTick,
+    noTick,
+  );
+  const [storedAnchor, setAnchor] = useState<CiProgressClockAnchor | null>(null);
+  const [storedHighWater, setHighWater] = useState<CiProgressHighWater | null>(null);
+
+  const clock = advanceCiProgressClock(storedAnchor, key, observedAt, active ? localNow : 0);
+  if (clock.anchor !== storedAnchor) setAnchor(clock.anchor);
+
+  const headSha = result?.headSha ?? sharedSummary?.headSha ?? link?.watch?.headSha ?? null;
+  const headKey = headSha === null ? key : `${key}:${headSha}`;
+  const estimate =
+    visible && link !== null
+      ? estimateThreadCiProgress(checks, clock.now, {
+          isDraft,
+          loaded: result !== null,
+          headUpdatedAt,
+        })
+      : null;
+  const pending =
+    estimate !== null && (estimate.state === "running" || estimate.state === "queued");
+  const highWater = clampCiProgressPercent(
+    storedHighWater,
+    headKey,
+    checks,
+    pending ? estimate.percent : null,
+    pending,
+  );
+  if (highWater !== storedHighWater) setHighWater(highWater);
+
+  if (!visible || link === null || estimate === null) return null;
+  const percent = pending ? (highWater?.percent ?? estimate.percent) : estimate.percent;
   const state = {
     waiting: gt("Waiting for checks"),
     none: gt("No checks reported"),
@@ -126,7 +171,7 @@ export function ThreadCiProgress({
             ? gt("{count, plural, one {{count} job queued} other {{count} jobs queued}}", {
                 count: estimate.queuedCount,
               })
-            : estimate.percent === null
+            : percent === null
               ? gt("Estimating…")
               : null;
 
@@ -143,15 +188,15 @@ export function ThreadCiProgress({
             <span className="text-muted-foreground">{state}</span>
           </ComposerBanner.Content>
           <ComposerBanner.Actions className="pr-2 tabular-nums">
-            {estimate.percent === null ? null : (
+            {percent === null ? null : (
               <>
                 <progress
                   className="h-1.5 w-16 overflow-hidden rounded-full border-0 bg-muted accent-info [&::-moz-progress-bar]:bg-info [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:bg-info"
                   aria-label={gt("Estimated CI progress")}
                   max={100}
-                  value={estimate.percent}
+                  value={percent}
                 />
-                <span>{estimate.percent}%</span>
+                <span>{percent}%</span>
               </>
             )}
             {timing === null ? null : <span>{timing}</span>}
@@ -170,7 +215,7 @@ export function ThreadCiProgress({
                 const identity = JSON.stringify([check.name, check.url]);
                 const occurrence = occurrences.get(identity) ?? 0;
                 occurrences.set(identity, occurrence + 1);
-                const timing = estimateCiJob(check, observedAt);
+                const timing = estimateCiJob(check, clock.now);
                 const name = pullRequestCheckDisplayName(check.name);
                 return (
                   <li key={`${identity}:${occurrence}`} className="flex justify-between gap-2">

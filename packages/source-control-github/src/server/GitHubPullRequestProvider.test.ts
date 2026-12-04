@@ -506,6 +506,7 @@ it.effect("marks unstarted same-repository workflow runs as queued", () =>
         status: "pending",
         description: "This workflow run has not finished.",
         queued: true,
+        runAttempt: 2,
         url: "https://github.com/acme/web/actions/runs/202",
       },
     ]);
@@ -527,6 +528,7 @@ it.effect("marks unstarted same-repository workflow runs as queued", () =>
             {
               pullRequestNumbers: [],
               id: 202,
+              runAttempt: 2,
               queued: true,
               name: "CI",
               url: "https://github.com/acme/web/actions/runs/202",

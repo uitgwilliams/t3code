@@ -238,6 +238,7 @@ function withUnfinishedWorkflowRuns(
         status: "pending",
         description: "This workflow run has not finished.",
         ...(run.queued ? { queued: true } : {}),
+        ...(run.runAttempt === undefined ? {} : { runAttempt: run.runAttempt }),
         url: run.url,
       })),
   ];

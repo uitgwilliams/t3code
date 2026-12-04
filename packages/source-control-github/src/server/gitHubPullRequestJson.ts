@@ -139,6 +139,7 @@ interface LatestReviewFields {
 interface WorkflowRunFields {
   readonly event: string;
   readonly runNumber: number;
+  readonly runAttempt: number;
   readonly workflow: { readonly id: string };
 }
 
@@ -231,6 +232,7 @@ const RawWorkflowRunsSchema = Schema.Struct({
   workflow_runs: Schema.Array(
     Schema.Struct({
       id: Schema.Int,
+      run_attempt: Schema.optional(Schema.Int),
       pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
       name: Schema.optional(Schema.NullOr(Schema.String)),
       html_url: Schema.optional(Schema.NullOr(Schema.String)),
@@ -398,6 +400,7 @@ export interface GitHubWorkflowRunApproval {
   readonly name: string;
   readonly url: string | null;
   readonly queued?: boolean;
+  readonly runAttempt?: number;
 }
 
 export interface GitHubPullRequestHead {
@@ -683,6 +686,9 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
           status,
           description: trimmed(check.description),
           url: trimmed(check.detailsUrl) ?? trimmed(check.targetUrl),
+          ...(status === "pending" && run != null && run.runAttempt > 1
+            ? { runAttempt: run.runAttempt }
+            : {}),
           ...(["QUEUED", "WAITING", "PENDING", "REQUESTED"].includes(check.status ?? "")
             ? { queued: true }
             : {}),
@@ -1290,6 +1296,9 @@ export function decodeUnfinishedWorkflowRunsJson(
         name: trimmed(run.name) ?? `Workflow run ${run.id}`,
         url: trimmed(run.html_url),
         queued: run.status !== "in_progress",
+        ...(run.run_attempt !== undefined && run.run_attempt > 1
+          ? { runAttempt: run.run_attempt }
+          : {}),
       })),
   );
 }

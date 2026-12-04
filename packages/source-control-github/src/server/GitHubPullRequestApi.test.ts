@@ -3693,7 +3693,13 @@ layer("GitHubPullRequestApi.layer", (it) => {
           output(
             encodeJson({
               workflow_runs: ["queued", "in_progress", "completed", "action_required", null].map(
-                (status, index) => ({ id: index, name: `${status}`, html_url: null, status }),
+                (status, index) => ({
+                  id: index,
+                  name: `${status}`,
+                  html_url: null,
+                  status,
+                  run_attempt: index === 0 ? 2 : 1,
+                }),
               ),
             }),
           ),
@@ -3712,7 +3718,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         "repos/acme/web/actions/runs?head_sha=abc123&per_page=100",
       );
       expect(runs).toEqual([
-        { pullRequestNumbers: [], id: 0, name: "queued", url: null, queued: true },
+        { pullRequestNumbers: [], id: 0, name: "queued", url: null, queued: true, runAttempt: 2 },
         { pullRequestNumbers: [], id: 1, name: "in_progress", url: null, queued: false },
       ]);
     }),
@@ -4599,6 +4605,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
                                   workflowRun: {
                                     event: "push",
                                     runNumber: 1,
+                                    runAttempt: 1,
                                     workflow: { id: "W_linux", name: "linux" },
                                   },
                                 },
@@ -4611,6 +4618,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
                                   workflowRun: {
                                     event: "push",
                                     runNumber: 1,
+                                    runAttempt: 1,
                                     workflow: { id: "W_windows", name: "windows" },
                                   },
                                 },

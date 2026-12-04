@@ -4,10 +4,184 @@ import {
 } from "@t3tools/client-runtime/pull-request-checks";
 import type { PullRequestCheck } from "@t3tools/contracts";
 
+export const CI_PROGRESS_TICK_INTERVAL_MS = 5_000;
+
 export interface EstimateThreadCiProgressOptions {
   readonly isDraft?: boolean | undefined;
   readonly loaded?: boolean | undefined;
   readonly headUpdatedAt?: string | number | null | undefined;
+}
+
+export interface CiProgressClockAnchor {
+  readonly scopeKey: string;
+  readonly observedAt: number;
+  readonly localAt: number;
+}
+
+export interface CiProgressHighWater {
+  readonly headKey: string;
+  readonly percent: number | null;
+  readonly runs: ReadonlyMap<string, number>;
+}
+
+export interface CiProgressTickerOptions {
+  readonly now?: () => number;
+  readonly isVisible?: () => boolean;
+  readonly onVisibilityChange?: (listener: () => void) => () => void;
+}
+
+function hasEstimatedCiDuration(checks: ReadonlyArray<PullRequestCheck>): boolean {
+  return checks.some(
+    (check) =>
+      check.placeholder !== true &&
+      check.status !== "skipped" &&
+      check.estimatedDurationMs !== undefined,
+  );
+}
+
+export function isThreadCiProgressActive(
+  checks: ReadonlyArray<PullRequestCheck>,
+  options: { readonly isDraft?: boolean | undefined } = {},
+): boolean {
+  return (
+    classifyPullRequestChecks(checks, { isDraft: options.isDraft }) === "pending" &&
+    !checks.some((check) => check.status === "action-required") &&
+    hasEstimatedCiDuration(checks)
+  );
+}
+
+/**
+ * Shared 5s ticker that runs only while at least one visible bar subscribes, pauses while the
+ * document is hidden, and publishes one shared timestamp per tick to every subscriber.
+ */
+export function createCiProgressTicker(options: CiProgressTickerOptions = {}) {
+  const now = options.now ?? (() => Date.now());
+  const isVisible =
+    options.isVisible ??
+    (() => typeof document === "undefined" || document.visibilityState === "visible");
+  const onVisibilityChange =
+    options.onVisibilityChange ??
+    ((listener: () => void) => {
+      if (typeof document === "undefined") return () => {};
+      document.addEventListener("visibilitychange", listener);
+      return () => document.removeEventListener("visibilitychange", listener);
+    });
+  const read = () => Math.floor(now() / 1_000) * 1_000;
+  let value = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopVisibility: (() => void) | undefined;
+  const listeners = new Set<() => void>();
+
+  const clearTimer = () => {
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    timer = undefined;
+  };
+
+  const emit = () => {
+    const next = read();
+    if (next === value) return;
+    value = next;
+    for (const listener of listeners) listener();
+  };
+
+  const schedule = () => {
+    if (timer !== undefined || listeners.size === 0 || !isVisible()) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      emit();
+      schedule();
+    }, CI_PROGRESS_TICK_INTERVAL_MS);
+  };
+
+  const handleVisibilityChange = () => {
+    if (!isVisible()) {
+      clearTimer();
+      return;
+    }
+    emit();
+    schedule();
+  };
+
+  return {
+    subscribe: (listener: () => void) => {
+      if (listeners.size === 0) {
+        value = read();
+        stopVisibility = onVisibilityChange(handleVisibilityChange);
+      }
+      listeners.add(listener);
+      schedule();
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0) {
+          clearTimer();
+          stopVisibility?.();
+          stopVisibility = undefined;
+          value = 0;
+        }
+      };
+    },
+    getSnapshot: () => value,
+  };
+}
+
+/**
+ * Advance a poll's `observedAt` using local clock ticks between 45s checks polls so the bar moves
+ * smoothly without coupling to client/server clock skew.
+ */
+export function advanceCiProgressClock(
+  anchor: CiProgressClockAnchor | null,
+  scopeKey: string,
+  observedAt: number,
+  localNow: number,
+): { readonly anchor: CiProgressClockAnchor | null; readonly now: number } {
+  if (
+    observedAt <= 0 ||
+    !Number.isFinite(observedAt) ||
+    localNow <= 0 ||
+    !Number.isFinite(localNow)
+  ) {
+    return { anchor: null, now: observedAt };
+  }
+  const nextAnchor =
+    anchor !== null && anchor.scopeKey === scopeKey && anchor.observedAt === observedAt
+      ? anchor
+      : { scopeKey, observedAt, localAt: localNow };
+  return {
+    anchor: nextAnchor,
+    now: observedAt + Math.max(0, localNow - nextAnchor.localAt),
+  };
+}
+
+export function clampCiProgressPercent(
+  previous: CiProgressHighWater | null,
+  headKey: string,
+  checks: ReadonlyArray<PullRequestCheck>,
+  percent: number | null,
+  pending: boolean,
+): CiProgressHighWater | null {
+  const head = previous?.headKey === headKey ? previous : null;
+  if (!pending) {
+    return head?.percent == null ? head : { ...head, percent: null };
+  }
+
+  // Keep every observed run on this head. GitHub can omit one while listing another.
+  let updatedRuns: Map<string, number> | undefined;
+  for (const check of checks) {
+    if (check.placeholder || check.status !== "pending") continue;
+    const runId = check.url?.match(/\/actions\/runs\/(\d+)(?:[/?#]|$)/)?.[1];
+    if (runId === undefined) continue;
+    const attempt = check.runAttempt ?? 1;
+    if (attempt > ((updatedRuns ?? head?.runs)?.get(runId) ?? 0)) {
+      updatedRuns ??= new Map(head?.runs);
+      updatedRuns.set(runId, attempt);
+    }
+  }
+  if (head === null || updatedRuns !== undefined) {
+    return { headKey, percent, runs: updatedRuns ?? new Map() };
+  }
+  if (percent === null || (head.percent !== null && percent <= head.percent)) return head;
+  return { ...head, percent };
 }
 
 export function estimateCiJob(check: PullRequestCheck, now: number) {
