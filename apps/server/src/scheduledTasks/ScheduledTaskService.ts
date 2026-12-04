@@ -2561,18 +2561,44 @@ export const layer = Layer.effect(
                 : "The run failed to start.",
             );
             if (!started) {
-              yield* sql
+              const nowIso = iso(yield* localNow);
+              const recorded = yield* sql
                 .withTransaction(
                   Effect.gen(function* () {
-                    const counted =
-                      yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'failed'
-                WHERE delivery_id = ${deliveryId} AND state = 'running' RETURNING delivery_id`;
-                    if (counted.length > 0)
-                      yield* sql`UPDATE scheduled_tasks SET run_count = run_count + 1
-                WHERE task_id = ${task.id} AND created_at = ${task.createdAt}`;
+                    const counted = yield* sql`
+                      UPDATE scheduled_task_webhook_pending SET state = 'failed'
+                      WHERE delivery_id = ${deliveryId} AND state = 'running'
+                      RETURNING delivery_id
+                    `;
+                    if (counted.length === 0) return false;
+                    const [updated] = yield* sql<{
+                      last_run_at: string | null;
+                      last_run_error: string | null;
+                      model_route_json: string | null;
+                    }>`
+                      UPDATE scheduled_tasks SET run_count = run_count + 1
+                      WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
+                        AND last_run_webhook_delivery_id = ${deliveryId}
+                      RETURNING last_run_at, last_run_error, model_route_json
+                    `;
+                    if (updated === undefined) return false;
+                    yield* recordFailedRunRow({
+                      taskId: task.id,
+                      fireKey: `${task.id}:webhook:${deliveryId}`,
+                      trigger: "webhook",
+                      startedAtIso: updated.last_run_at ?? nowIso,
+                      completedAtIso: nowIso,
+                      error: updated.last_run_error ?? errorMessage(cause),
+                      modelRouteJson: updated.model_route_json,
+                      resolvedModelSelectionJson: null,
+                      modelRouteFallback: 0,
+                      modelRouteError: null,
+                    });
+                    return true;
                   }),
                 )
                 .pipe(Effect.mapError(dedupeError));
+              if (recorded) yield* notifyChanged;
               yield* releaseFailedDelivery(deliveryId);
             }
             // Pending windows retry the same command id to finish bookkeeping.

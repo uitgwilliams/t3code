@@ -7809,7 +7809,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
-        projection.thread.providerInstanceId !== source.providerInstanceId ||
+        (projection.thread.providerInstanceId !== source.providerInstanceId &&
+          (command.preserveThreadModelSelection !== true ||
+            command.modelSelection?.instanceId !== source.providerInstanceId ||
+            !projection.messages.some(
+              (message) =>
+                message.id === source.userMessageId &&
+                message.preserveThreadModelSelection === true,
+            ))) ||
         projection.runs.some(
           (run) =>
             run.id !== source.id &&

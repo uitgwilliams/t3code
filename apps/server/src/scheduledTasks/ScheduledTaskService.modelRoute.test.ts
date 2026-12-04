@@ -5,6 +5,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   CommandId,
+  EventId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -40,6 +41,7 @@ import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import { continueRestartedRun } from "../orchestration-v2/RestartContinuation.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
@@ -691,7 +693,7 @@ it.live(
 );
 
 it.live(
-  "first fire of an unbound task keeps the schedule's model on the new thread so later fallbacks inherit it",
+  "keeps the schedule's model on new threads across routed restarts and later fallbacks",
   () =>
     Effect.gen(function* () {
       const makeStubAdapter = (instanceId: ProviderInstanceId, driver: string) =>
@@ -737,6 +739,7 @@ it.live(
 
       const layerDatabase = SqlitePersistence.layerMemory;
       const settingsLayer = ServerSettings.layerTest({
+        continueThreadsAfterServerUpdate: true,
         scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
       });
       const layerThreads = ThreadManagementService.layer.pipe(
@@ -861,6 +864,39 @@ it.live(
           instanceId: codexInstanceId,
           model: "gpt-6-astra",
         });
+
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const source = newThreadRecords.runs[0]!;
+        const recoveryState = yield* projections.getRuntimeRecoveryProjection(firstNew.threadId!);
+        expect(
+          recoveryState.messages.find((message) => message.id === source.userMessageId),
+        ).toMatchObject({ preserveThreadModelSelection: true });
+        const interruptedAt = yield* DateTime.now;
+        yield* projections.apply({
+          id: EventId.make("event:cut-routed-run-short"),
+          type: "run.updated",
+          threadId: source.threadId,
+          runId: source.id,
+          providerInstanceId: source.providerInstanceId,
+          occurredAt: interruptedAt,
+          payload: {
+            ...source,
+            status: "cancelled",
+            startedAt: interruptedAt,
+            completedAt: interruptedAt,
+          },
+        });
+        yield* continueRestartedRun({ threadId: source.threadId, sourceRunId: source.id });
+        const resumed = yield* threads.getThreadRecords(source.threadId, ["runs", "messages"]);
+        const continuation = resumed.runs.find(
+          (run) => run.restartContinuationOfRunId === source.id,
+        );
+        expect(continuation?.modelSelection).toEqual(source.modelSelection);
+        expect(continuation?.providerInstanceId).toBe(codexInstanceId);
+        expect(resumed.thread.modelSelection).toEqual(storedSelection);
+        expect(
+          resumed.messages.find((message) => message.id === continuation?.userMessageId),
+        ).toMatchObject({ preserveThreadModelSelection: true });
 
         // 2. Unbound continue task: first fire binds thread with schedule's selection,
         //    and a subsequent fallback inherits storedSelection (NOT the routed codex pick).
