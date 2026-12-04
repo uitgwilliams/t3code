@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 # Releases run one at a time and every pending one waits its turn (CI can
-# finish out of commit order). Runs that prepare will skip get their own group.
+# finish out of commit order). Runs that the release job skips get their own group.
 concurrency:
   group: >-
     g3-release-${{ (github.repository == 'uitgwilliams/t3code' &&
@@ -32,8 +32,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    name: Resolve version
+  # Runs end-to-end in one VM on the single bair-h1 laptop runner so each phase
+  # does not rejoin the queue behind PR CI or repeat checkout and setup.
+  release:
+    name: Build and draft release
     # workflow_run's branch filter matches a fork PR's head branch named main too,
     # so require a dispatched run, which only writers to this repository can start.
     # There's no direct dispatch: every release follows a passing G3 CI run.
@@ -45,7 +47,9 @@ jobs:
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 5
+    timeout-minutes: 45
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.version.outputs.version }}
       ref: ${{ steps.version.outputs.ref }}
@@ -54,15 +58,26 @@ jobs:
       # foreach` mid-step, which fails on upstream's URL-less .repos gitlinks.
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        timeout-minutes: 5
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-          sparse-checkout: /apps/desktop/package.json
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
+
+      # Keep the job's contents: write token out of .git/config during dependency
+      # and build steps; only Create release draft receives github.token.
+      - name: Drop checkout credentials
+        uses: ./.github/actions/drop-checkout-credentials
+        timeout-minutes: 1
 
       # Upstream dates its nightlies by build day, which can be after the commit day.
       # The triggering CI run's creation date stays fixed across release reruns.
       - name: Resolve version
         id: version
+        timeout-minutes: 2
         env:
           REF: ${{ github.event.workflow_run.head_sha }}
           CI_CREATED_AT: ${{ github.event.workflow_run.created_at }}
@@ -83,178 +98,119 @@ jobs:
           echo "$REF" > "$RUNNER_TEMP/release-ref/ref"
           echo "$version" > "$RUNNER_TEMP/release-ref/version"
 
-      # G3 Mac Release checks the draft against this run's ref and Linux archive.
-      # Resume a failed run with "Re-run failed jobs": a full re-run fails here
-      # because the artifact exists. To rebuild, delete the draft and dispatch G3 CI.
-      - name: Upload release ref
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-ref
-          path: ${{ runner.temp }}/release-ref
-          if-no-files-found: error
-
-  bundle:
-    name: Build JS bundle
-    needs: prepare
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.prepare.outputs.ref }}
-          sparse-checkout: |
-            /*
-            !/.repos/
-            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential
-
-      - name: Setup dependencies
-        uses: ./.github/actions/setup-ci-deps
-        with:
-          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
-
-      - name: Align package versions to release version
-        run: node scripts/update-release-package-versions.ts "${{ needs.prepare.outputs.version }}"
-
-      - name: Build JS bundle
-        run: vp run build:desktop:bundle
-
-      - name: Stage web asset manifest
-        run: |
-          manifest=apps/server/dist/client/.vite/manifest.json
-          if [[ -f "$manifest" ]]; then
-            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
-          fi
-
-      # The artifact root is apps/; consumers download into apps.
-      - name: Upload JS bundle
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: js-bundle
-          path: |
-            apps/server/dist
-            apps/desktop/dist-electron
-          if-no-files-found: error
-          retention-days: 1
-
-  linux_cli:
-    name: Linux x64 CLI archive
-    needs: [prepare, bundle]
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 30
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.prepare.outputs.ref }}
-          sparse-checkout: |
-            /*
-            !/.repos/
-            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
-
       # The Linux archive ships libatomic.so.1 and points t3's RUNPATH at it.
-      - name: Install Linux build dependencies
-        run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential patchelf
+      - name: Ensure Linux build dependencies
+        uses: ./.github/actions/g3-ensure-apt
+        timeout-minutes: 5
+        with:
+          packages: libatomic1 build-essential patchelf
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
+        timeout-minutes: 10
         with:
-          install-args: --filter=t3... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+          use-baked-caches: "true"
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        timeout-minutes: 5
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
 
       - name: Align package versions to release version
-        run: node scripts/update-release-package-versions.ts "$VERSION"
+        timeout-minutes: 2
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash scripts/ci/run-step.sh align-versions "Align package versions to release version" node scripts/update-release-package-versions.ts "$VERSION"
 
-      - name: Download JS bundle
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: js-bundle
-          path: apps
-
-      - name: Restore web asset manifest
-        run: |
-          client=apps/server/dist/client
-          if [[ -f "$client/vite-manifest.release.json" ]]; then
-            mkdir -p "$client/.vite"
-            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
-          fi
-
-      - name: Build resource monitor
-        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-unknown-linux-gnu
-
-      - name: Apply web client branding
-        run: node scripts/apply-web-brand-assets.ts nightly apps/server/dist/client
-
-      - name: Build CLI single-executable
-        run: node apps/server/scripts/cli.ts build-exe --verbose
-
-      - name: Build CLI archive
+      - name: Build JS bundle
+        timeout-minutes: 10
         run: |
           set -euo pipefail
+          bash scripts/ci/run-step.sh build-js-bundle "Build JS bundle" vp run build:desktop:bundle
+          rm -rf apps/web/dist apps/desktop/dist-electron
+
+      - name: Build resource monitor
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          bash scripts/ci/run-step.sh build-resource-monitor "Build resource monitor" \
+            cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-unknown-linux-gnu
           monitor_dir="$RUNNER_TEMP/cli-resource-monitor/linux-x64"
+          rm -rf "$RUNNER_TEMP/cli-resource-monitor"
           mkdir -p "$monitor_dir"
           cp native/resource-monitor/target/x86_64-unknown-linux-gnu/release/t3-resource-monitor "$monitor_dir/"
-          node scripts/build-cli-archive.ts --platform linux --arch x64 --version "$VERSION" \
+          rm -rf native/resource-monitor/target
+
+      - name: Apply web client branding
+        timeout-minutes: 2
+        run: bash scripts/ci/run-step.sh apply-web-branding "Apply web client branding" node scripts/apply-web-brand-assets.ts nightly apps/server/dist/client
+
+      - name: Build CLI single-executable
+        timeout-minutes: 10
+        run: bash scripts/ci/run-step.sh build-cli-exe "Build CLI single-executable" node apps/server/scripts/cli.ts build-exe --verbose
+
+      - name: Build CLI archive
+        timeout-minutes: 10
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf release-cli
+          bash scripts/ci/run-step.sh build-cli-archive "Build CLI archive" \
+            node scripts/build-cli-archive.ts --platform linux --arch x64 --version "$VERSION" \
             --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" --output-dir release-cli
+          rm -rf apps/server/dist-exe apps/server/dist "$RUNNER_TEMP/cli-resource-monitor"
 
       - name: Smoke-test CLI archive
-        run: node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "$VERSION"
+        timeout-minutes: 5
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash scripts/ci/run-step.sh smoke-cli-archive "Smoke-test CLI archive" node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "$VERSION"
+
+      # G3 Mac Release checks the draft against this run's ref and Linux archive.
+      # Uploaded after the build and smoke test succeed so a failed build can be
+      # re-run cleanly; once uploaded, a full re-run fails here because the
+      # artifact already exists. To rebuild, delete the draft and dispatch G3 CI.
+      - name: Upload release ref
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 3
+        with:
+          name: release-ref
+          path: ${{ runner.temp }}/release-ref
+          if-no-files-found: error
 
       - name: Upload CLI archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
         with:
           name: cli-linux-x64
           path: release-cli/*
           if-no-files-found: error
           compression-level: 0
 
-  publish:
-    name: Create release draft
-    needs: [prepare, linux_cli]
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-    steps:
-      - name: Download release assets
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: cli-*
-          path: release-assets
-          merge-multiple: true
-
       # `t3 update` verifies archives against this file. G3 Mac Release adds the
       # darwin-arm64 line.
       - name: Write CLI archive checksums
+        timeout-minutes: 2
         run: |
           set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          cp release-cli/t3-*.tar.gz release-assets/
           cd release-assets
           sha256sum t3-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create release draft
+        timeout-minutes: 10
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          REF: ${{ needs.prepare.outputs.ref }}
+          VERSION: ${{ steps.version.outputs.version }}
+          REF: ${{ steps.version.outputs.ref }}
         run: |
           set -euo pipefail
           if ! command -v gh >/dev/null; then
@@ -290,3 +246,15 @@ jobs:
             --target "$REF" --prerelease --latest=false \
             --title "G3 Code $VERSION" \
             --notes "G3 Code nightly from $REF: upstream T3 Code with this fork's changes."
+
+      - name: Publish failure summary
+        if: failure()
+        timeout-minutes: 1
+        run: |
+          if test -f scripts/ci/failure-summary.py; then
+            python3 -B scripts/ci/failure-summary.py \
+              --job "Build and draft release" \
+              --reports-dir "$RUNNER_TEMP/ci-reports" \
+              --workspace "$GITHUB_WORKSPACE" \
+              --summary "$GITHUB_STEP_SUMMARY"
+          fi
