@@ -4097,6 +4097,8 @@ describe("PM sidebar hub", () => {
       ]),
     );
     stack.defer(() => vi.mocked(deriveProviderEntriesByEnvironment).mockRestore());
+    const registry = AtomRegistry.make();
+    stack.defer(() => registry.dispose());
 
     const baseRuntime = {
       status: "idle" as const,
@@ -4200,9 +4202,11 @@ describe("PM sidebar hub", () => {
     vi.mocked(useQuietThreadShells).mockReturnValue(projectsWithLeads.map((entry) => entry.lead));
 
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <RegistryContext.Provider value={registry}>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </RegistryContext.Provider>,
     );
 
     for (const { lead, spec } of projectsWithLeads) {
