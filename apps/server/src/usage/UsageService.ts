@@ -212,6 +212,7 @@ export const make = Effect.gen(function* () {
   const coveredSince = new Map<string, number>();
   const coverageKey = (source: TranscriptSource) => `${source.provider}\0${source.dir}`;
   let cacheDirty = false;
+  let persistUrgent = false;
   // Tracks the latest unpersisted fileCache entry per path so deleted files flush promptly.
   const unpersistedFiles = new Map<string, CachedFile>();
   const cover = (source: TranscriptSource, windowStartMs: number) => {
@@ -566,6 +567,8 @@ export const make = Effect.gen(function* () {
   const persistCaches = Effect.gen(function* () {
     if (!cacheDirty) return;
     cacheDirty = false;
+    const wasUrgent = persistUrgent;
+    persistUrgent = false;
     const persistingFiles = new Map(unpersistedFiles);
     lastPersistedAtMs = yield* Clock.currentTimeMillis;
     yield* Effect.sync(() =>
@@ -594,6 +597,7 @@ export const make = Effect.gen(function* () {
       Effect.catchCause(() =>
         Effect.sync(() => {
           cacheDirty = true;
+          if (wasUrgent) persistUrgent = true;
         }),
       ),
     );
@@ -621,16 +625,6 @@ export const make = Effect.gen(function* () {
     return fiber === undefined ? Effect.void : Fiber.interrupt(fiber);
   });
 
-  const hasMissingUnpersistedFile = Effect.gen(function* () {
-    for (const filePath of unpersistedFiles.keys()) {
-      const exists = yield* fileSystem
-        .exists(filePath)
-        .pipe(Effect.catchCause(() => Effect.succeed(false)));
-      if (!exists && unpersistedFiles.has(filePath)) return true;
-    }
-    return false;
-  });
-
   // Rate-limit whole-cache rewrites when source files still exist; persist promptly if an unpersisted
   // file disappeared from disk (cache is its only copy) or if the service is already closing.
   const schedulePersist = Effect.gen(function* () {
@@ -648,18 +642,13 @@ export const make = Effect.gen(function* () {
             SCAN_CACHE_PERSIST_INTERVAL_MS,
             lastPersistedAtMs + SCAN_CACHE_PERSIST_INTERVAL_MS - now,
           );
-    if (remainingMs <= 0 || (yield* hasMissingUnpersistedFile)) {
+    if (remainingMs <= 0 || persistUrgent) {
       yield* cancelDelayedPersist;
       if (closed) {
         yield* persistCaches;
         return;
       }
       yield* startPersist(now);
-      return;
-    }
-    if (closed) {
-      yield* cancelDelayedPersist;
-      yield* persistCaches;
       return;
     }
     if (delayedPersist !== undefined) return;
@@ -1334,6 +1323,26 @@ export const make = Effect.gen(function* () {
           Effect.logWarning("failed to read settings before pruning the usage cache", { cause }),
         ),
       );
+
+    // Detect unpersisted files whose source disappeared from disk using the scan's own walk.
+    if (!persistUrgent && unpersistedFiles.size > 0) {
+      for (const { provider, dir, files, walked } of scannedDirs) {
+        if (!transcriptFormats.has(provider) || (files !== null && walked === undefined)) continue;
+        const walkedPaths = walked === undefined ? undefined : new Set(walked);
+        const within = withinDir(dir);
+        for (const [filePath, entry] of unpersistedFiles) {
+          if (
+            entry.provider === provider &&
+            (walkedPaths === undefined || !walkedPaths.has(filePath)) &&
+            within(filePath)
+          ) {
+            persistUrgent = true;
+            break;
+          }
+        }
+        if (persistUrgent) break;
+      }
+    }
 
     const aggregated = aggregator.finish();
     const readAt = yield* DateTime.now;

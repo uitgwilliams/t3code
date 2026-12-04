@@ -4715,12 +4715,22 @@ describe("UsageService", () => {
 
         yield* Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
+          const realTranscriptDir = yield* fs.realPath(NodePath.dirname(transcript));
+          const realTranscript = NodePath.join(realTranscriptDir, NodePath.basename(transcript));
+          const realEphemeral = NodePath.join(realTranscriptDir, NodePath.basename(ephemeral));
           const { stateDir } = yield* ServerConfig.ServerConfig;
           const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
           const persisted = yield* Queue.unbounded<void>();
           let writes = 0;
+          const fileExistsProbes: string[] = [];
           const trackedFs: FileSystem.FileSystem = {
             ...fs,
+            exists: (targetPath) => {
+              if (targetPath === realTranscript || targetPath === realEphemeral) {
+                fileExistsProbes.push(targetPath);
+              }
+              return fs.exists(targetPath);
+            },
             rename: (oldPath, newPath) =>
               fs.rename(oldPath, newPath).pipe(
                 Effect.tap(() =>
@@ -4760,6 +4770,7 @@ describe("UsageService", () => {
           yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(3, 9)));
           assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 21);
           assert.strictEqual(writes, 2);
+          assert.deepStrictEqual(fileExistsProbes, []);
         }).pipe(
           Effect.scoped,
           Effect.provide(
@@ -4848,5 +4859,192 @@ describe("UsageService", () => {
           ),
         );
       }),
+  );
+
+  it.effect(
+    "makes no extra exists or stat calls on unchanged scans inside the throttle window",
+    () =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        const transcriptDir = NodePath.dirname(transcript);
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const persisted = yield* Queue.unbounded<void>();
+          let writes = 0;
+          const existsCalls: string[] = [];
+          const statCalls: string[] = [];
+          const trackedFs: FileSystem.FileSystem = {
+            ...fs,
+            exists: (targetPath) => {
+              existsCalls.push(targetPath);
+              return fs.exists(targetPath);
+            },
+            stat: (targetPath) => {
+              statCalls.push(targetPath);
+              return fs.stat(targetPath);
+            },
+            rename: (oldPath, newPath) =>
+              fs.rename(oldPath, newPath).pipe(
+                Effect.tap(() =>
+                  newPath === scanCachePath
+                    ? Effect.sync(() => {
+                        writes += 1;
+                      }).pipe(Effect.andThen(Queue.offer(persisted, undefined)))
+                    : Effect.void,
+                ),
+              ),
+          };
+
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, trackedFs),
+          );
+
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 1);
+
+          // Add several live transcripts inside the throttle window so they remain unpersisted.
+          const liveFiles: string[] = [];
+          for (let index = 0; index < 8; index += 1) {
+            const filePath = NodePath.join(transcriptDir, `live-${index}.jsonl`);
+            liveFiles.push(filePath);
+            yield* Effect.promise(() => NodeFSP.writeFile(filePath, claudeLine(index + 2, 7)));
+          }
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5 + 8 * 7);
+          assert.strictEqual(writes, 1);
+
+          // An unchanged scan inside the throttle window must not re-probe unpersisted transcripts.
+          existsCalls.length = 0;
+          statCalls.length = 0;
+          const nodeStatBeforeThrottled = vi.mocked(NodeFSP.stat).mock.calls.length;
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5 + 8 * 7);
+          const throttledExists = [...existsCalls];
+          const throttledStats = [...statCalls];
+          const throttledNodeStats =
+            vi.mocked(NodeFSP.stat).mock.calls.length - nodeStatBeforeThrottled;
+          assert.strictEqual(writes, 1);
+
+          // Flush the cache and compare against an unchanged clean scan with zero unpersisted files.
+          yield* TestClock.adjust(Duration.millis(SCAN_CACHE_PERSIST_INTERVAL_MS));
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 2);
+
+          existsCalls.length = 0;
+          statCalls.length = 0;
+          const nodeStatBeforeClean = vi.mocked(NodeFSP.stat).mock.calls.length;
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5 + 8 * 7);
+          const cleanExists = [...existsCalls];
+          const cleanStats = [...statCalls];
+          const cleanNodeStats = vi.mocked(NodeFSP.stat).mock.calls.length - nodeStatBeforeClean;
+          assert.strictEqual(writes, 2);
+
+          const realLiveFiles = new Set(
+            yield* Effect.forEach(liveFiles, (filePath) => fs.realPath(filePath)),
+          );
+          assert.deepStrictEqual(
+            throttledExists.filter((targetPath) => realLiveFiles.has(targetPath)),
+            [],
+          );
+          assert.deepStrictEqual(throttledExists, cleanExists);
+          assert.deepStrictEqual(throttledStats, cleanStats);
+          assert.strictEqual(throttledNodeStats, cleanNodeStats);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({ prefix: "usage-service-unchanged-no-extra-fs", home, settings }),
+          ),
+        );
+      }),
+  );
+
+  it.effect("flushes dirty cache in finalizers without transcript exists or stat probes", () =>
+    Effect.gen(function* () {
+      const { home, transcript, settings } = yield* setup;
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const realTranscript = yield* fs.realPath(transcript);
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+        let realScanCachePath = scanCachePath;
+        const persisted = yield* Queue.unbounded<void>();
+        let writes = 0;
+        let closing = false;
+        const unexpectedExists: string[] = [];
+        const unexpectedStats: string[] = [];
+        const trackedFs: FileSystem.FileSystem = {
+          ...fs,
+          exists: (targetPath) => {
+            if (closing || targetPath === realTranscript) {
+              unexpectedExists.push(targetPath);
+            }
+            return fs.exists(targetPath);
+          },
+          stat: (targetPath) => {
+            if (
+              targetPath === realTranscript ||
+              (closing && targetPath !== scanCachePath && targetPath !== realScanCachePath)
+            ) {
+              unexpectedStats.push(targetPath);
+            }
+            return fs.stat(targetPath);
+          },
+          rename: (oldPath, newPath) =>
+            fs.rename(oldPath, newPath).pipe(
+              Effect.tap(() =>
+                newPath === scanCachePath
+                  ? Effect.sync(() => {
+                      writes += 1;
+                    }).pipe(Effect.andThen(Queue.offer(persisted, undefined)))
+                  : Effect.void,
+              ),
+            ),
+        };
+
+        const serviceScope = yield* Scope.make();
+        let serviceClosed = false;
+        yield* Effect.addFinalizer(() =>
+          serviceClosed ? Effect.void : Scope.close(serviceScope, Exit.void),
+        );
+        const service = yield* UsageService.make.pipe(
+          Scope.provide(serviceScope),
+          Effect.provideService(FileSystem.FileSystem, trackedFs),
+        );
+
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+        yield* Queue.take(persisted);
+        assert.strictEqual(writes, 1);
+        realScanCachePath = yield* fs.realPath(scanCachePath);
+
+        // Dirty scan inside the throttle window must not probe the transcript in its onExit finalizer.
+        yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+        assert.strictEqual(writes, 1);
+
+        // Closing the service scope flushes the dirty cache without calling exists or extra stats.
+        closing = true;
+        serviceClosed = true;
+        yield* Scope.close(serviceScope, Exit.void);
+        yield* Queue.take(persisted);
+        assert.strictEqual(writes, 2);
+        assert.deepStrictEqual(unexpectedExists, []);
+        assert.deepStrictEqual(unexpectedStats, []);
+
+        // Verify the flushed cache persisted the dirty changes even after removing the transcript.
+        yield* Effect.promise(() => NodeFSP.rm(transcript));
+        const restarted = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 12);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerService({ prefix: "usage-service-finalizer-no-probes", home, settings }),
+        ),
+      );
+    }),
   );
 });
