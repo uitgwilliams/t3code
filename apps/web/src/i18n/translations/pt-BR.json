@@ -3668,7 +3668,6 @@
   "7565ea16d7bb9212": "Parar a geração",
   "7161c775bd96511c": "Parando…",
   "219dc4cdefa6b76a": "Interromper",
-  "700b337f1be3f12c": "Parar",
   "5b2152f9b4c82ea6": "Pergunta anterior",
   "fbd5c722b3e55fbe": "Anterior",
   "d5aaded9f81a6501": "Atualizar mensagem na fila",
@@ -12475,6 +12474,7 @@
   "27727bda79d97ffa": "Só pastas podem ser adicionadas como projetos",
   "eb9f51eb8bd8a43c": "Solte arquivos em uma thread para anexá-los.",
   "671a8b8ab44e83e2": "Solte pastas para adicionar projetos",
+  "53b6a1bb66a65417": "{count} aguardando",
   "96bdb1d619f7e08e": "Offline · visto agora mesmo",
   "1b3a816d9f18345d": "Offline · visto há {age}",
   "8024b783daffc6ee": "Novo chat em {host}",
@@ -12502,7 +12502,6 @@
   "4845d80ee1fe19a3": "Até resolver",
   "8ecce321b138f497": "Por 1 hora",
   "ade891d044b9530c": "Até amanhã",
-  "53b6a1bb66a65417": "{count} aguardando",
   "3d576c9581954ab1": "{count, plural, one {{count} thread do projeto} other {{count} threads do projeto}}",
   "fc88ece6e84fe54a": "Expandir ou recolher o grupo do thread principal",
   "b404539547dae339": "Subagentes",
@@ -12546,6 +12545,7 @@
   "c17845b0ee877e07": "Subagente em processo",
   "f22a94a319de47a6": "Subagente em processo (sem thread própria). Some ~5 min após concluir",
   "e9ced65134f2f36c": "Despertar thread agora",
+  "df7707f5167d73b5": "Líder do projeto · {provider}",
   "35855164f2a6e2bf": "Líder do projeto",
   "aee337bc7f0b3efa": "Nível de aninhamento {depth}",
   "a8f30f631e2b010e": "Aguardando sincronização com o ambiente",
@@ -13380,6 +13380,5 @@
   "27d76249d09eb69f": "Guia de revisão pronto",
   "faa3bb26abb39c93": "O guia de revisão falhou",
   "b7df38b7d8792d78": "Abrir guia",
-  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão",
-  "df7707f5167d73b5": "Líder do projeto · {provider}"
+  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão"
 }

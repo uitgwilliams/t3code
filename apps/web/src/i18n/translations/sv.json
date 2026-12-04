@@ -3668,7 +3668,6 @@
   "7565ea16d7bb9212": "Stoppa generering",
   "7161c775bd96511c": "Stoppar…",
   "219dc4cdefa6b76a": "Avbryt",
-  "700b337f1be3f12c": "Stoppa",
   "5b2152f9b4c82ea6": "Föregående fråga",
   "fbd5c722b3e55fbe": "Föregående",
   "d5aaded9f81a6501": "Uppdatera köat meddelande",
@@ -12483,6 +12482,7 @@
   "27727bda79d97ffa": "Endast mappar kan läggas till som projekt",
   "eb9f51eb8bd8a43c": "Släpp filer på en tråd för att bifoga dem.",
   "671a8b8ab44e83e2": "Släpp mappar för att lägga till projekt",
+  "53b6a1bb66a65417": "{count} väntar",
   "96bdb1d619f7e08e": "Offline · sedd nyss",
   "1b3a816d9f18345d": "Offline · sedd för {age} sedan",
   "8024b783daffc6ee": "Ny chatt på {host}",
@@ -12510,7 +12510,6 @@
   "4845d80ee1fe19a3": "Tills det släpper",
   "8ecce321b138f497": "I 1 timme",
   "ade891d044b9530c": "Till i morgon",
-  "53b6a1bb66a65417": "{count} väntar",
   "3d576c9581954ab1": "{count, plural, one {{count} projekttråd} other {{count} projekttrådar}}",
   "fc88ece6e84fe54a": "Visa eller dölj huvudtrådens grupp",
   "b404539547dae339": "Subagenter",
@@ -12554,6 +12553,7 @@
   "c17845b0ee877e07": "In-process-subagent",
   "f22a94a319de47a6": "In-process-subagent (ingen egen tråd). Försvinner ~5 min efter avslut",
   "e9ced65134f2f36c": "Väck tråden nu",
+  "df7707f5167d73b5": "Projektledare · {provider}",
   "35855164f2a6e2bf": "Projektledare",
   "aee337bc7f0b3efa": "Nästlingsnivå {depth}",
   "a8f30f631e2b010e": "Väntar på synkronisering med sin miljö",
@@ -13387,6 +13387,5 @@
   "27d76249d09eb69f": "Granskningsguiden är klar",
   "faa3bb26abb39c93": "Granskningsguiden misslyckades",
   "b7df38b7d8792d78": "Öppna guiden",
-  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide",
-  "df7707f5167d73b5": "Projektledare · {provider}"
+  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide"
 }

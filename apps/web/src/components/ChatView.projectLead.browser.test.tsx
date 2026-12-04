@@ -8,6 +8,7 @@ import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { setProjectLeadUnlocked } from "@t3tools/client-runtime/state/threads";
 import {
   EnvironmentId,
+  ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ThreadId,
@@ -476,9 +477,20 @@ vi.mock("../speech/useEnvironmentSpeechInput", async (importOriginal) => {
 function makeProjectLeadScenario(
   holdCommand?: (command: OrchestrationV2Command) => boolean,
   workerTurns = 1,
+  workerRunning = false,
 ) {
   const lead = { ...threadWithHistory("project-lead-chat", 1), title: "Server PM" };
-  const worker = threadWithHistory("project-lead-worker", workerTurns);
+  const baseWorker = threadWithHistory("project-lead-worker", workerTurns);
+  const worker = workerRunning
+    ? {
+        ...baseWorker,
+        runs: baseWorker.runs.map((run, index) =>
+          index === baseWorker.runs.length - 1
+            ? { ...run, status: "running" as const, completedAt: null }
+            : run,
+        ),
+      }
+    : baseWorker;
   const subagentWorker = threadWithHistory("project-lead-subagent", 1);
   const humanInPmProject = threadWithHistory("human-in-pm-project", 1);
   const schedulesHolder = {
@@ -1542,4 +1554,36 @@ it("keeps a rejected reply recoverable after three other workers need recovery",
   expect(currentDraft()?.replyTo?.contextId).toBe(first);
   expect(currentDraft()?.images.map((image) => image.name)).toEqual(["rejected.png"]);
   await expect.element(recovery).not.toBeInTheDocument();
+});
+
+it("keeps only the composer stop button on a running PM-run worker thread", async () => {
+  using scenario = makeProjectLeadScenario(undefined, 1, true);
+  const { worker } = scenario;
+  using _projection = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, () =>
+    Effect.succeed({ runs: worker.runs }),
+  );
+  await using _app = await renderWorker(worker.id);
+
+  await expect.element(page.getByText("Run by Server PM")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Send here anyway" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
+
+  const composerStop = page.getByRole("button", { name: "Stop generation" });
+  await expect.element(composerStop).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Stop", exact: true }))
+    .not.toBeInTheDocument();
+  expect(page.getByRole("button", { name: /stop/i }).elements()).toHaveLength(1);
+  expect(composerStop.element().closest("[data-chat-composer-footer='true']")).not.toBeNull();
+
+  await composerStop.click();
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "run.interrupt",
+        threadId: worker.id,
+        runId: worker.runs[0]!.id,
+      }),
+    ),
+  );
 });

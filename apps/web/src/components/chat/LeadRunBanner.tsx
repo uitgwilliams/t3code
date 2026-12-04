@@ -7,17 +7,12 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import { LeadIcon } from "../sidebar/SidebarLeadGroup";
 import { Button } from "../ui/button";
 import { ComposerBanner } from "./ComposerBanner";
-import { CollapsedComposerStopAction } from "./ComposerPrimaryActions";
 
 export function LeadRunBanner(props: {
   lead: ScopedThreadRef | null;
   title: string | null;
   onMessageLead?: (() => void) | undefined;
   onUnlock: () => void;
-  onInterrupt: () => void;
-  canInterrupt: boolean;
-  canOperateThread: boolean;
-  runId: string | null;
 }) {
   return (
     <ComposerBanner.Root detached density="comfortable">
@@ -58,17 +53,6 @@ export function LeadRunBanner(props: {
           <Button size="sm" variant="outline" onClick={props.onUnlock}>
             <T>Send here anyway</T>
           </Button>
-          <CollapsedComposerStopAction
-            labeled
-            canInterrupt={props.canInterrupt}
-            canOperateThread={props.canOperateThread}
-            runId={props.runId}
-            hasSendableContent={false}
-            isEditingQueuedMessage={false}
-            onInterrupt={props.onInterrupt}
-          >
-            {null}
-          </CollapsedComposerStopAction>
           {props.onMessageLead ? (
             <Button size="sm" onClick={props.onMessageLead}>
               <T>Message lead</T>

@@ -3668,7 +3668,6 @@
   "7565ea16d7bb9212": "Zatrzymaj generowanie",
   "7161c775bd96511c": "Zatrzymywanie…",
   "219dc4cdefa6b76a": "Przerwij",
-  "700b337f1be3f12c": "Zatrzymaj",
   "5b2152f9b4c82ea6": "Poprzednie pytanie",
   "fbd5c722b3e55fbe": "Poprzednie",
   "d5aaded9f81a6501": "Zaktualizuj wiadomość w kolejce",
@@ -12484,6 +12483,7 @@
   "27727bda79d97ffa": "Tylko foldery można dodawać jako projekty",
   "eb9f51eb8bd8a43c": "Upuść pliki na wątek, aby je załączyć.",
   "671a8b8ab44e83e2": "Upuść foldery, aby dodać projekty",
+  "53b6a1bb66a65417": "{count} oczekuje",
   "96bdb1d619f7e08e": "Offline · widziano przed chwilą",
   "1b3a816d9f18345d": "Offline · widziano {age} temu",
   "8024b783daffc6ee": "Nowy czat na {host}",
@@ -12511,7 +12511,6 @@
   "4845d80ee1fe19a3": "Do ustąpienia problemu",
   "8ecce321b138f497": "Na 1 godzinę",
   "ade891d044b9530c": "Do jutra",
-  "53b6a1bb66a65417": "{count} oczekuje",
   "3d576c9581954ab1": "{count, plural, one {{count} wątek projektu} few {{count} wątki projektu} many {{count} wątków projektu} other {{count} wątków projektu}}",
   "fc88ece6e84fe54a": "Rozwiń lub zwiń grupę wątku głównego",
   "b404539547dae339": "Subagenci",
@@ -12555,6 +12554,7 @@
   "c17845b0ee877e07": "Subagent w procesie",
   "f22a94a319de47a6": "Subagent w procesie (bez własnego wątku). Znika ok. 5 min po zakończeniu",
   "e9ced65134f2f36c": "Obudź wątek teraz",
+  "df7707f5167d73b5": "Wątek główny projektu · {provider}",
   "35855164f2a6e2bf": "Wątek główny projektu",
   "aee337bc7f0b3efa": "Poziom zagnieżdżenia {depth}",
   "a8f30f631e2b010e": "Oczekiwanie na synchronizację ze swoim środowiskiem",
@@ -13388,6 +13388,5 @@
   "27d76249d09eb69f": "Przewodnik przeglądu gotowy",
   "faa3bb26abb39c93": "Przewodnik przeglądu nie powiódł się",
   "b7df38b7d8792d78": "Otwórz przewodnik",
-  "9e91e9a77b664e4e": "Nie udało się rozpocząć przewodnika przeglądu",
-  "df7707f5167d73b5": "Wątek główny projektu · {provider}"
+  "9e91e9a77b664e4e": "Nie udało się rozpocząć przewodnika przeglądu"
 }

@@ -14,7 +14,6 @@ import {
   PlayIcon,
   CornerUpRightIcon,
   ListPlusIcon,
-  SquareIcon,
 } from "lucide-react";
 import { useEnvironmentIdentificationMode } from "~/hooks/useSettings";
 import type { MessageResolver } from "~/i18n/messages";
@@ -198,7 +197,6 @@ export function CollapsedComposerStopAction({
   hasSendableContent,
   isEditingQueuedMessage,
   onInterrupt,
-  labeled = false,
 }: {
   children: ReactNode;
   canOperateThread: boolean;
@@ -207,9 +205,7 @@ export function CollapsedComposerStopAction({
   hasSendableContent: boolean;
   isEditingQueuedMessage: boolean;
   onInterrupt: () => void;
-  labeled?: boolean;
 }) {
-  const gt = useGT();
   const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
   if (
     !(canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") ||
@@ -217,24 +213,6 @@ export function CollapsedComposerStopAction({
     isEditingQueuedMessage
   ) {
     return children;
-  }
-  if (labeled) {
-    const stopping = stopPhase === "pending";
-    return (
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={!canOperateThread || stopping}
-        aria-label={stopping ? gt("Stopping") : gt("Stop generation")}
-        onClick={() => {
-          setStopPhase("pending");
-          onInterrupt();
-        }}
-      >
-        <SquareIcon aria-hidden />
-        {stopping ? gt("Stopping…") : gt("Stop", { $context: "verb, stops the running agent" })}
-      </Button>
-    );
   }
   return (
     <span

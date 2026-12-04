@@ -3668,7 +3668,6 @@
   "7565ea16d7bb9212": "Detener la generación",
   "7161c775bd96511c": "Deteniendo…",
   "219dc4cdefa6b76a": "Interrumpir",
-  "700b337f1be3f12c": "Detener",
   "5b2152f9b4c82ea6": "Pregunta anterior",
   "fbd5c722b3e55fbe": "Anterior",
   "d5aaded9f81a6501": "Actualizar mensaje en cola",
@@ -12470,6 +12469,7 @@
   "27727bda79d97ffa": "Solo se pueden añadir carpetas como proyectos",
   "eb9f51eb8bd8a43c": "Suelta archivos en un hilo para adjuntarlos.",
   "671a8b8ab44e83e2": "Suelta carpetas para añadir proyectos",
+  "53b6a1bb66a65417": "{count} esperando",
   "96bdb1d619f7e08e": "Sin conexión · visto ahora mismo",
   "1b3a816d9f18345d": "Sin conexión · visto hace {age}",
   "8024b783daffc6ee": "Nuevo chat en {host}",
@@ -12497,7 +12497,6 @@
   "4845d80ee1fe19a3": "Hasta que se resuelva",
   "8ecce321b138f497": "Durante 1 hora",
   "ade891d044b9530c": "Hasta mañana",
-  "53b6a1bb66a65417": "{count} esperando",
   "3d576c9581954ab1": "{count, plural, one {{count} hilo del proyecto} other {{count} hilos del proyecto}}",
   "fc88ece6e84fe54a": "Mostrar u ocultar el grupo del hilo principal",
   "b404539547dae339": "Subagentes",
@@ -12541,6 +12540,7 @@
   "c17845b0ee877e07": "Subagente en proceso",
   "f22a94a319de47a6": "Subagente en proceso (sin hilo propio). Desaparece ~5 min después de terminar",
   "e9ced65134f2f36c": "Reactivar hilo ahora",
+  "df7707f5167d73b5": "Hilo principal · {provider}",
   "35855164f2a6e2bf": "Hilo principal",
   "aee337bc7f0b3efa": "Nivel de anidación {depth}",
   "a8f30f631e2b010e": "Esperando para sincronizar con su entorno",
@@ -13375,6 +13375,5 @@
   "27d76249d09eb69f": "Guía de revisión lista",
   "faa3bb26abb39c93": "Falló la guía de revisión",
   "b7df38b7d8792d78": "Abrir guía",
-  "9e91e9a77b664e4e": "No se pudo iniciar una guía de revisión",
-  "df7707f5167d73b5": "Hilo principal · {provider}"
+  "9e91e9a77b664e4e": "No se pudo iniciar una guía de revisión"
 }
