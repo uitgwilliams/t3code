@@ -22,17 +22,23 @@ import appCss from "../../index.css?inline";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useOpenPrLink } from "../../lib/openPullRequestLink";
 import { usePrimaryEnvironmentId } from "../../state/environments";
+import {
+  readEnvironmentScope,
+  useEnvironmentScope,
+  useEnvironmentScopeDenied,
+} from "../../state/session";
 import { makeThreadFixture } from "../../test-fixtures";
 import { useThreadSelectionStore } from "../../threadSelectionStore";
 import type { SidebarThreadSummary } from "../../types";
 import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import { TooltipProvider } from "../ui/tooltip";
-import { DEFAULT_SIDEBAR_ROW_LAYOUT } from "./sidebarRowLayout";
+import { DEFAULT_SIDEBAR_ROW_LAYOUT, DEFAULT_THREAD_CARD_LAYOUT } from "./sidebarRowLayout";
 import { SidebarThreadRow, type SidebarProviderEntry } from "./SidebarThreadRow";
 
 vi.mock("../../hooks/useNowMinute", { spy: true });
 vi.mock("../../lib/openPullRequestLink", { spy: true });
 vi.mock("../../state/environments", { spy: true });
+vi.mock("../../state/session", { spy: true });
 
 const NOW_MINUTE = "2026-11-30T19:12";
 const LOCAL_ENV = EnvironmentId.make("env-local");
@@ -1168,7 +1174,7 @@ describe("SidebarThreadRow project folder rows", () => {
 });
 
 describe("SidebarThreadRow pin controls", () => {
-  it("renders no pin or unpin button on hovered pinned and unpinned rows and keeps title x-offset stable", async () => {
+  it("renders no pin or unpin button on hovered pinned and unpinned rows with operate scope and keeps title x-offset aligned", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -1181,6 +1187,12 @@ describe("SidebarThreadRow pin controls", () => {
     stack.defer(() => vi.mocked(useOpenPrLink).mockRestore());
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
     stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useEnvironmentScope).mockReturnValue(true);
+    stack.defer(() => vi.mocked(useEnvironmentScope).mockRestore());
+    vi.mocked(readEnvironmentScope).mockReturnValue(true);
+    stack.defer(() => vi.mocked(readEnvironmentScope).mockRestore());
+    vi.mocked(useEnvironmentScopeDenied).mockReturnValue(false);
+    stack.defer(() => vi.mocked(useEnvironmentScopeDenied).mockRestore());
 
     const projectId = ProjectId.make("project-no-pin-buttons");
     const makeRowThread = (id: string, title: string, pinnedAt: string | null) =>
@@ -1201,6 +1213,17 @@ describe("SidebarThreadRow pin controls", () => {
       "Pinned card thread",
       "2026-11-30T19:00:00.000Z",
     );
+    const pinnedWorkingCard = {
+      ...makeRowThread("card-pinned-working", "Pinned working card", "2026-11-30T19:00:00.000Z"),
+      runtime: {
+        status: "running" as const,
+        activeRunId: null,
+        providerInstanceId: CLAUDE_ID,
+        providerName: "Claude",
+        lastError: null,
+        updatedAt: "2026-11-30T19:05:00.000Z",
+      },
+    };
     const unpinnedSlim = makeRowThread("slim-unpinned", "Unpinned slim thread", null);
     const pinnedSlim = makeRowThread(
       "slim-pinned",
@@ -1220,8 +1243,26 @@ describe("SidebarThreadRow pin controls", () => {
       <TooltipProvider>
         <SharedTooltipProvider>
           <ul className="flex w-72 flex-col gap-px">
-            <SidebarThreadRow {...makeRowProps(unpinnedCard)} variant="card" isPinned={false} />
-            <SidebarThreadRow {...makeRowProps(pinnedCard)} variant="card" isPinned />
+            <SidebarThreadRow
+              {...makeRowProps(unpinnedCard)}
+              variant="card"
+              layout={DEFAULT_THREAD_CARD_LAYOUT}
+              isActive
+              isPinned={false}
+            />
+            <SidebarThreadRow
+              {...makeRowProps(pinnedCard)}
+              variant="card"
+              layout={DEFAULT_THREAD_CARD_LAYOUT}
+              isActive
+              isPinned
+            />
+            <SidebarThreadRow
+              {...makeRowProps(pinnedWorkingCard)}
+              variant="card"
+              layout={DEFAULT_THREAD_CARD_LAYOUT}
+              isPinned
+            />
             <SidebarThreadRow {...makeRowProps(unpinnedSlim)} variant="slim" isPinned={false} />
             <SidebarThreadRow {...makeRowProps(pinnedSlim)} variant="slim" isPinned />
             <SidebarThreadRow {...makeRowProps(unpinnedFolder)} variant="folder" isPinned={false} />
@@ -1246,6 +1287,7 @@ describe("SidebarThreadRow pin controls", () => {
     const cases = [
       { id: unpinnedCard.id, visibleTitle: unpinnedCard.title },
       { id: pinnedCard.id, visibleTitle: pinnedCard.title },
+      { id: pinnedWorkingCard.id, visibleTitle: pinnedWorkingCard.title },
       { id: unpinnedSlim.id, visibleTitle: unpinnedSlim.title },
       { id: pinnedSlim.id, visibleTitle: pinnedSlim.title },
       { id: unpinnedFolder.id, visibleTitle: unpinnedFolder.title },
@@ -1280,6 +1322,14 @@ describe("SidebarThreadRow pin controls", () => {
       expect(Math.abs(afterLeft - beforeLeft)).toBeLessThanOrEqual(0.5);
       titleLeftById.set(id, afterLeft);
     }
+
+    // Ordinary active threads keep identical title x-offset whether unpinned, pinned idle, or pinned with status.
+    expect(
+      Math.abs(titleLeftById.get(pinnedCard.id)! - titleLeftById.get(unpinnedCard.id)!),
+    ).toBeLessThanOrEqual(0.5);
+    expect(
+      Math.abs(titleLeftById.get(pinnedWorkingCard.id)! - titleLeftById.get(unpinnedCard.id)!),
+    ).toBeLessThanOrEqual(0.5);
 
     // Pinned and unpinned PM rows keep identical title alignment.
     expect(

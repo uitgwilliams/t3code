@@ -2548,6 +2548,27 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </SharedTooltipTrigger>
         )
       ) : null;
+    const unpinnedTitleLine =
+      (["top", "middle", "bottom"] as const).find((line) =>
+        props.layout[line].some((token) => token.id === "title"),
+      ) ?? "middle";
+    const unpinnedTitleTokens = props.layout[unpinnedTitleLine];
+    const titleTokenIndex = unpinnedTitleTokens.findIndex((token) => token.id === "title");
+    const projectIconIndex = unpinnedTitleTokens.findIndex((token) => token.id === "projectIcon");
+    const reservesLeadingIconSlot =
+      props.project !== null &&
+      !props.leadRelated &&
+      projectIconIndex !== -1 &&
+      projectIconIndex < titleTokenIndex;
+    const pinnedLeadingSlot =
+      pinnedStatusIcon !== null || reservesLeadingIconSlot ? (
+        <span
+          aria-hidden={pinnedStatusIcon === null || undefined}
+          className="inline-flex size-4 shrink-0 items-center justify-center"
+        >
+          {pinnedStatusIcon}
+        </span>
+      ) : null;
     return (
       <li
         data-thread-item={threadKey}
@@ -2584,10 +2605,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             />
           }
         >
-          <div className="relative z-10 h-[3.75rem] px-2 py-(--sidebar-content-inset)">
+          <div className="relative z-10 h-[3.75rem] px-(--sidebar-row-content-inset) py-(--sidebar-content-inset)">
             <div className="flex h-5 min-w-0 items-center gap-1.5">
               <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-                {pinnedStatusIcon}
+                {pinnedLeadingSlot}
                 {draftIndicator}
                 {titleContent}
                 {hostPressureIcon}
