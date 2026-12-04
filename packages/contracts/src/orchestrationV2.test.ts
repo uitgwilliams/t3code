@@ -20,7 +20,9 @@ import {
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
   OrchestrationV2RpcSchemas,
+  OrchestrationV2ShellStreamItem,
   OrchestrationV2Subagent,
+  OrchestrationV2ThreadShell,
   OrchestrationV2ThreadShellJson,
   OrchestrationV2SubagentJson,
   OrchestrationV2ThreadHistoryPage,
@@ -514,6 +516,113 @@ describe("thread open stats", () => {
     const opens = { openedAt: 1, score: 1, picks: [{ query: "upl", at: 1 }] };
     expect(decode({ ...shell, opens }).opens).toEqual(opens);
     expect(decode({ ...shell, opens: { openedAt: "2026-10-01", score: 1 } }).opens).toBeNull();
+  });
+
+  it("keeps unsettledFinishedSubagentCount and parentThread backward compatible", () => {
+    const baseShell = {
+      id: "thread-parent",
+      projectId: "project-test",
+      title: "G3 PM",
+      providerInstanceId: "codex",
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { rootThreadId: "thread-parent", parentThreadId: null, relationshipToParent: null },
+      forkedFrom: null,
+      createdBy: "user",
+      creationSource: "web",
+      latestRunId: null,
+      activeRunId: null,
+      status: "idle",
+      pendingRuntimeRequest: null,
+      latestVisibleMessage: null,
+      latestUserMessageAt: null,
+      hasActionableProposedPlan: false,
+      itemCount: 0,
+      visibleItemCount: 0,
+      createdAt: "2026-10-01T00:00:00.000Z",
+      updatedAt: "2026-10-01T00:00:00.000Z",
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      deletedAt: null,
+    };
+    const decodeShellJson = Schema.decodeUnknownSync(OrchestrationV2ThreadShellJson);
+    const decodeItem = Schema.decodeUnknownSync(Schema.toCodecJson(OrchestrationV2ShellStreamItem));
+    const encodeItem = Schema.encodeSync(Schema.toCodecJson(OrchestrationV2ShellStreamItem));
+
+    expect(decodeShellJson(baseShell).unsettledFinishedSubagentCount).toBeUndefined();
+    expect(
+      decodeShellJson({ ...baseShell, unsettledFinishedSubagentCount: 2 })
+        .unsettledFinishedSubagentCount,
+    ).toBe(2);
+
+    const childShell = {
+      ...baseShell,
+      id: "thread-child",
+      title: "Worker",
+      lineage: {
+        rootThreadId: "thread-parent",
+        parentThreadId: "thread-parent",
+        relationshipToParent: "subagent",
+      },
+    };
+    const updatedItem = decodeItem({
+      kind: "thread.updated",
+      sequence: 7,
+      location: "active",
+      thread: childShell,
+      parentThread: { ...baseShell, unsettledFinishedSubagentCount: 1 },
+    });
+    const removedItem = decodeItem({
+      kind: "thread.removed",
+      sequence: 8,
+      location: "active",
+      threadId: "thread-child",
+      parentThread: baseShell,
+    });
+    expect(updatedItem.kind === "thread.updated" ? updatedItem.parentThread?.id : null).toBe(
+      "thread-parent",
+    );
+    expect(
+      updatedItem.kind === "thread.updated"
+        ? updatedItem.parentThread?.unsettledFinishedSubagentCount
+        : null,
+    ).toBe(1);
+    expect(removedItem.kind === "thread.removed" ? removedItem.parentThread?.id : null).toBe(
+      "thread-parent",
+    );
+
+    // An older client schema without the new optional fields decodes both frames without error.
+    const LegacyShell = OrchestrationV2ThreadShell.mapFields(
+      ({ unsettledFinishedSubagentCount: _omitted, ...rest }) => rest,
+    );
+    const LegacyStreamItem = Schema.toCodecJson(
+      Schema.Union([
+        Schema.Struct({
+          kind: Schema.Literal("thread.updated"),
+          sequence: Schema.Int,
+          location: Schema.Literals(["active", "archive"]),
+          thread: LegacyShell,
+        }),
+        Schema.Struct({
+          kind: Schema.Literal("thread.removed"),
+          sequence: Schema.Int,
+          location: Schema.Literals(["active", "archive"]),
+          threadId: ThreadId,
+        }),
+      ]),
+    );
+    const decodeLegacy = Schema.decodeUnknownSync(LegacyStreamItem);
+    const decodedLegacyUpdated = decodeLegacy(encodeItem(updatedItem));
+    const decodedLegacyRemoved = decodeLegacy(encodeItem(removedItem));
+    expect(decodedLegacyUpdated.kind).toBe("thread.updated");
+    expect("parentThread" in decodedLegacyUpdated).toBe(false);
+    expect(decodedLegacyRemoved.kind).toBe("thread.removed");
+    expect("parentThread" in decodedLegacyRemoved).toBe(false);
   });
 });
 

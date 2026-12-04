@@ -3668,13 +3668,26 @@ describe("PM sidebar hub", () => {
       const merged = get(families.snapshotAtom(input.environmentId));
       return (merged?.threads ?? []).flatMap((raw) => {
         const shell = shellsById.get(raw.id);
-        return shell ? [shell] : [];
+        if (!shell) return [];
+        if (raw.unsettledFinishedSubagentCount === shell.unsettledFinishedSubagentCount) {
+          return [shell];
+        }
+        const { unsettledFinishedSubagentCount: _previous, ...rest } = shell;
+        return [
+          {
+            ...rest,
+            ...(raw.unsettledFinishedSubagentCount === undefined
+              ? {}
+              : { unsettledFinishedSubagentCount: raw.unsettledFinishedSubagentCount }),
+            source: raw,
+          },
+        ];
       });
     });
     return { families, shellStateAtom, rawSnapshotAtom, mergedShellsAtom, makeShellState };
   }
 
-  it("triggers no family read while collapsed and hides unverified finished counts while showing reliable shell counts", async () => {
+  it("triggers no family read while collapsed and keeps done counts visible across reconnect", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     const { projectExpandedById } = useUiStateStore.getState();
@@ -3769,7 +3782,7 @@ describe("PM sidebar hub", () => {
     const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
     await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
     await expect.element(screen.getByRole("img", { name: "1 working" })).toBeVisible();
-    await expect.element(screen.getByRole("img", { name: "1 done" })).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
     expect(familyRpcCalls).toBe(0);
 
     // A reconnect (new shell generation) must still not trigger any family read for a collapsed PM.
@@ -3781,7 +3794,156 @@ describe("PM sidebar hub", () => {
     });
     expect(familyRpcCalls).toBe(0);
     await expect.element(screen.getByRole("img", { name: "1 working" })).toBeVisible();
-    await expect.element(screen.getByRole("img", { name: "1 done" })).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
+  });
+
+  it("shows server unsettledFinishedSubagentCount while collapsed, avoids double-counting on expand, and hides once settled", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const pmProject = { ...project("collapsed-pm-server-count"), title: "Server Count Repo" };
+    const pmBase = threadShell(pmProject.id, 468);
+    const pmWithTwoDone: EnvironmentThreadShell = {
+      ...pmBase,
+      title: "G3 PM",
+      unsettledFinishedSubagentCount: 2,
+      source: { ...pmBase.source, unsettledFinishedSubagentCount: 2 },
+    };
+    const pmSettled: EnvironmentThreadShell = {
+      ...pmBase,
+      title: "G3 PM",
+      source: { ...pmBase.source },
+    };
+    const childLineage = {
+      rootThreadId: pmBase.id,
+      parentThreadId: pmBase.id,
+      relationshipToParent: "subagent" as const,
+    };
+    const workerABase = threadShell(pmProject.id, 469);
+    const workerA: EnvironmentThreadShell = {
+      ...workerABase,
+      title: "Omitted done worker A",
+      createdBy: "agent",
+      lineage: childLineage,
+      runtime: null,
+      source: { ...workerABase.source, lineage: childLineage, creationSource: "mcp" },
+    };
+    const workerBBase = threadShell(pmProject.id, 4700);
+    const workerB: EnvironmentThreadShell = {
+      ...workerBBase,
+      title: "Omitted done worker B",
+      createdBy: "agent",
+      lineage: childLineage,
+      runtime: null,
+      source: { ...workerBBase.source, lineage: childLineage, creationSource: "mcp" },
+    };
+
+    const pmKey = scopedThreadKey(scopeThreadRef(pmBase.environmentId, pmBase.id));
+    useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, false);
+
+    let familyRpcCalls = 0;
+    const harness = setupRealThreadFamilyHarness({
+      environmentId: pmBase.environmentId,
+      shellThreads: [pmWithTwoDone],
+      allThreads: [pmWithTwoDone, workerA, workerB],
+      onGetThreadFamily: () =>
+        Effect.sync(() => {
+          familyRpcCalls += 1;
+          return {
+            snapshotSequence: 3,
+            threads: [pmWithTwoDone.source, workerA.source, workerB.source],
+          };
+        }),
+    });
+
+    vi.mocked(useProjects).mockReturnValue([{ ...pmProject, leadThreadId: pmBase.id }]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          pmBase.environmentId,
+          {
+            scratchWorkspaceRoot: null,
+            shellThreadFamilies: true,
+          } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
+    vi.mocked(environmentSnapshotAtom).mockReturnValue(harness.rawSnapshotAtom);
+    stack.defer(() => vi.mocked(environmentSnapshotAtom).mockRestore());
+    vi.mocked(useQuietThreadShells).mockImplementation(() =>
+      useAtomValue(harness.mergedShellsAtom),
+    );
+    stack.defer(() => vi.mocked(useQuietThreadShells).mockRestore());
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "mount")
+        .mockImplementation((reg, envId, threadId) => harness.families.mount(reg, envId, threadId)),
+    );
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "familyAtom")
+        .mockImplementation((envId, threadId) => harness.families.familyAtom(envId, threadId)),
+    );
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "refresh")
+        .mockImplementation((reg, envId, threadId) =>
+          harness.families.refresh(reg, envId, threadId),
+        ),
+    );
+
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
+    expect(familyRpcCalls).toBe(0);
+
+    // Reconnect keeps the collapsed count visible without issuing any family read.
+    await act(() => {
+      appAtomRegistry.set(
+        harness.shellStateAtom,
+        AsyncResult.success(harness.makeShellState(2, [pmWithTwoDone])),
+      );
+    });
+    await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
+    expect(familyRpcCalls).toBe(0);
+
+    // Expanding loads both omitted workers without double-counting (stays "2 done").
+    await toggle.click();
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect.poll(() => familyRpcCalls).toBe(1);
+    await expect.element(screen.getByText("Omitted done worker A", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Omitted done worker B", { exact: true })).toBeVisible();
+    await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
+
+    // Collapsing keeps "2 done" visible without issuing another read, and settling hides it.
+    await toggle.click();
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
+    expect(familyRpcCalls).toBe(1);
+
+    await act(() => {
+      appAtomRegistry.set(
+        harness.shellStateAtom,
+        AsyncResult.success(harness.makeShellState(3, [pmSettled])),
+      );
+    });
+    await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
+    expect(familyRpcCalls).toBe(1);
   });
 
   it("merges omitted workers via real threadFamilies on expand and retries on expand after a failed read", async () => {

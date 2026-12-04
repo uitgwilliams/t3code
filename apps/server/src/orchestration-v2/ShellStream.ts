@@ -141,6 +141,39 @@ export function resumeIdentityRoots(input: {
   return input.resolvedRepositoryIdentityRoots.filter((root) => withoutIdentity.has(root));
 }
 
+function carriesParentThread(
+  item: ShellDelta,
+): item is Extract<ShellDelta, { readonly kind: "thread.updated" | "thread.removed" }> {
+  return item.kind === "thread.updated" || item.kind === "thread.removed";
+}
+
+function deltaUpdatesThread(item: ShellDelta, threadId: ThreadId): boolean {
+  if (item.kind === "thread.updated") {
+    return item.thread.id === threadId || item.parentThread?.id === threadId;
+  }
+  if (item.kind === "thread.removed") {
+    return item.threadId === threadId || item.parentThread?.id === threadId;
+  }
+  return false;
+}
+
+// Keep a coalesced parent count update unless a newer buffered item already supersedes that parent.
+function mergeCoalescedShellDelta(
+  previous: ShellDelta,
+  next: ShellDelta,
+  pending: Iterable<ShellDelta>,
+): ShellDelta {
+  if (!carriesParentThread(previous) || !carriesParentThread(next)) return next;
+  if (next.parentThread !== undefined || previous.parentThread === undefined) return next;
+  const parentId = previous.parentThread.id;
+  for (const other of pending) {
+    if (other.sequence > previous.sequence && deltaUpdatesThread(other, parentId)) {
+      return next;
+    }
+  }
+  return { ...next, parentThread: previous.parentThread };
+}
+
 /** Snapshots, synchronization, and enrichment markers must bypass full-state coalescing. */
 export const bufferShellLiveStream = <E, R>(
   source: Stream.Stream<ShellDelta, E, R>,
@@ -161,6 +194,7 @@ export const bufferShellLiveStream = <E, R>(
       }
     },
     limits,
+    mergeCoalescedShellDelta,
   );
 
 function buildActiveShellSnapshot(input: {
@@ -530,6 +564,10 @@ export type ShellApplicationEvent =
       readonly sequence: number;
       readonly event: Pick<OrchestrationV2StoredEvent["event"], "threadId">;
       readonly acknowledgesCommand?: true;
+      /** Set when this event can change a direct parent's unsettledFinishedSubagentCount. */
+      readonly mayChangeParentSubagentCount?: true;
+      /** Retained from thread.* payloads so archived/deleted subagents still name their parent. */
+      readonly subagentParentThreadId?: ThreadId;
     };
 
 /** Optimistic client updates wait for these receipts, even when the command changed nothing. */
@@ -548,6 +586,93 @@ const ACKNOWLEDGED_THREAD_EVENTS: ReadonlySet<string> = new Set<
   "thread.model-selection-updated",
   "thread.provider-switched",
 ]);
+
+const PARENT_COUNT_THREAD_EVENTS: ReadonlySet<string> = new Set<
+  OrchestrationV2StoredEvent["event"]["type"]
+>([
+  "thread.settled",
+  "thread.unsettled",
+  "thread.archived",
+  "thread.unarchived",
+  "thread.deleted",
+  "thread.pinned",
+  "thread.unpinned",
+  "thread.snoozed",
+  "thread.unsnoozed",
+  "thread.pull-request-synced",
+]);
+
+const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "completed",
+  "interrupted",
+  "failed",
+  "cancelled",
+  "rolled_back",
+]);
+
+export function countedSubagentParentThreadId(
+  thread: Pick<OrchestrationV2ThreadShell, "lineage" | "creationSource" | "delegatedFrom">,
+): ThreadId | null {
+  return thread.lineage?.relationshipToParent === "subagent" &&
+    thread.lineage.parentThreadId !== null &&
+    thread.creationSource !== "provider" &&
+    thread.delegatedFrom == null
+    ? thread.lineage.parentThreadId
+    : null;
+}
+
+export interface ParentSubagentCountTracker {
+  readonly seedFromSnapshot: (threads: ReadonlyArray<OrchestrationV2ThreadShell>) => void;
+  readonly observeThreadShell: (shell: OrchestrationV2ThreadShell) => void;
+  readonly observeThreadRemoved: (threadId: ThreadId) => void;
+  readonly shouldAttachParent: (parentShell: OrchestrationV2ThreadShell) => boolean;
+}
+
+/** Tracks each parent's last sent unsettledFinishedSubagentCount so unchanged parents stay off the wire. */
+export function createParentSubagentCountTracker(): ParentSubagentCountTracker {
+  let hasFullBaseline = false;
+  const counts = new Map<ThreadId, number>();
+  const countOf = (shell: OrchestrationV2ThreadShell) => shell.unsettledFinishedSubagentCount ?? 0;
+  return {
+    seedFromSnapshot(threads) {
+      hasFullBaseline = true;
+      counts.clear();
+      for (const thread of threads) {
+        const count = countOf(thread);
+        if (count > 0) counts.set(thread.id, count);
+      }
+    },
+    observeThreadShell(shell) {
+      const count = countOf(shell);
+      if (count > 0 || !hasFullBaseline) {
+        counts.set(shell.id, count);
+      } else {
+        counts.delete(shell.id);
+      }
+    },
+    observeThreadRemoved(threadId) {
+      counts.delete(threadId);
+    },
+    shouldAttachParent(parentShell) {
+      const next = countOf(parentShell);
+      const known = counts.get(parentShell.id);
+      if (known === undefined) {
+        if (hasFullBaseline) {
+          if (next === 0) return false;
+          counts.set(parentShell.id, next);
+          return true;
+        }
+        // Resumed streams have no snapshot baseline; deliver once so a drop to 0 reaches the client.
+        counts.set(parentShell.id, next);
+        return true;
+      }
+      if (known === next) return false;
+      if (next === 0 && hasFullBaseline) counts.delete(parentShell.id);
+      else counts.set(parentShell.id, next);
+      return true;
+    },
+  };
+}
 
 /** Focused subagents receive these updates through their thread subscription. */
 export function shouldPublishShellApplicationEvent(
@@ -580,18 +705,56 @@ export function shouldPublishShellApplicationEvent(
 
 /** Shell updates refetch an aggregate; drop transcript bodies before retaining an event. */
 export function toShellApplicationEvent(stored: ApplicationStoredEvent): ShellApplicationEvent {
-  return "aggregateKind" in stored
-    ? {
-        aggregateKind: stored.aggregateKind,
-        aggregateId: stored.aggregateId,
-        type: stored.type,
-        sequence: stored.sequence,
-      }
-    : {
-        sequence: stored.sequence,
-        event: { threadId: stored.event.threadId },
-        ...(ACKNOWLEDGED_THREAD_EVENTS.has(stored.event.type) && { acknowledgesCommand: true }),
-      };
+  if ("aggregateKind" in stored) {
+    return {
+      aggregateKind: stored.aggregateKind,
+      aggregateId: stored.aggregateId,
+      type: stored.type,
+      sequence: stored.sequence,
+    };
+  }
+  const { event } = stored;
+  let mayChangeParentSubagentCount = false;
+  let subagentParentThreadId: ThreadId | undefined;
+  if (PARENT_COUNT_THREAD_EVENTS.has(event.type)) {
+    const payload = event.payload as Pick<
+      OrchestrationV2ThreadShell,
+      "lineage" | "creationSource" | "delegatedFrom"
+    >;
+    const parentId =
+      payload !== null &&
+      typeof payload === "object" &&
+      "lineage" in payload &&
+      payload.lineage !== undefined
+        ? countedSubagentParentThreadId(payload)
+        : null;
+    if (parentId !== null) {
+      mayChangeParentSubagentCount = true;
+      subagentParentThreadId = parentId;
+    }
+  } else if (
+    event.type === "run.created" ||
+    (event.type === "run.updated" &&
+      event.payload !== undefined &&
+      TERMINAL_RUN_STATUSES.has(event.payload.status)) ||
+    event.type === "run.background-work-cancelled" ||
+    event.type === "runtime-request.updated" ||
+    event.type === "provider-thread.updated" ||
+    event.type === "subagent.updated" ||
+    event.type === "thread.pull-request-link-updated" ||
+    (event.type === "turn-item.updated" &&
+      event.payload !== undefined &&
+      turnItemCanChangeUserWait(event.payload))
+  ) {
+    mayChangeParentSubagentCount = true;
+  }
+  return {
+    sequence: stored.sequence,
+    event: { threadId: event.threadId },
+    ...(ACKNOWLEDGED_THREAD_EVENTS.has(event.type) && { acknowledgesCommand: true }),
+    ...(mayChangeParentSubagentCount && { mayChangeParentSubagentCount: true }),
+    ...(subagentParentThreadId !== undefined && { subagentParentThreadId }),
+  };
 }
 
 export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(
@@ -604,12 +767,22 @@ export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(
         ? `project:${stored.aggregateId}`
         : `thread:${stored.event.threadId}`;
     const previous = latestByAggregate.get(key);
-    latestByAggregate.set(
-      key,
-      previous && "acknowledgesCommand" in previous
-        ? { ...stored, acknowledgesCommand: true }
-        : stored,
-    );
+    if (previous === undefined || "aggregateKind" in stored || "aggregateKind" in previous) {
+      latestByAggregate.set(key, stored);
+      continue;
+    }
+    const subagentParentThreadId = stored.subagentParentThreadId ?? previous.subagentParentThreadId;
+    latestByAggregate.set(key, {
+      ...stored,
+      ...(("acknowledgesCommand" in previous || "acknowledgesCommand" in stored) && {
+        acknowledgesCommand: true,
+      }),
+      ...(("mayChangeParentSubagentCount" in previous ||
+        "mayChangeParentSubagentCount" in stored) && {
+        mayChangeParentSubagentCount: true,
+      }),
+      ...(subagentParentThreadId !== undefined && { subagentParentThreadId }),
+    });
   }
   return Array.from(latestByAggregate.values()).sort(
     (left, right) => left.sequence - right.sequence,
@@ -794,9 +967,17 @@ export function skipUnchangedThreadShells<A extends OrchestrationV2ShellStreamIt
         Effect.map(Clock.currentTimeMillis, (now) => {
           if (item.kind === "thread.removed") {
             lastSent.delete(item.threadId);
+            if (item.parentThread !== undefined) {
+              lastSent.set(item.parentThread.id, { thread: item.parentThread, sentAt: now });
+            }
             return true;
           }
           if (item.kind !== "thread.updated") return true;
+          if (item.parentThread !== undefined) {
+            lastSent.set(item.parentThread.id, { thread: item.parentThread, sentAt: now });
+            lastSent.set(item.thread.id, { thread: item.thread, sentAt: now });
+            return true;
+          }
           const previous = lastSent.get(item.thread.id);
           if (
             previous !== undefined &&
@@ -820,10 +1001,15 @@ export function skipUnchangedThreadShells<A extends OrchestrationV2ShellStreamIt
 export function shellStreamItemFromThreadShell(input: {
   readonly stored: Extract<ShellApplicationEvent, { readonly event: unknown }>;
   readonly shell: OrchestrationV2ThreadShell | null;
+  readonly parentThread?: OrchestrationV2ThreadShell | null;
 }): Extract<
   OrchestrationV2ShellStreamItem,
   { readonly kind: "thread.updated" | "thread.removed" }
 > & { readonly acknowledgesCommand?: true } {
+  const parentThread =
+    input.parentThread != null && input.parentThread.archivedAt === null
+      ? { parentThread: input.parentThread }
+      : {};
   if (input.shell !== null) {
     if (input.shell.archivedAt !== null) {
       return {
@@ -831,6 +1017,7 @@ export function shellStreamItemFromThreadShell(input: {
         sequence: input.stored.sequence,
         location: "active",
         threadId: input.shell.id,
+        ...parentThread,
       };
     }
     return {
@@ -838,6 +1025,7 @@ export function shellStreamItemFromThreadShell(input: {
       sequence: input.stored.sequence,
       location: "active",
       thread: input.shell,
+      ...parentThread,
       ...("acknowledgesCommand" in input.stored && { acknowledgesCommand: true }),
     };
   }
@@ -847,5 +1035,6 @@ export function shellStreamItemFromThreadShell(input: {
     sequence: input.stored.sequence,
     location: "active",
     threadId: input.stored.event.threadId,
+    ...parentThread,
   };
 }

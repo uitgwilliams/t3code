@@ -188,3 +188,82 @@ it("renders the missing project lead warning", async () => {
   await using screen = await render(<LeadMissingBadge />);
   await expect.element(screen.getByText("Lead missing")).toBeVisible();
 });
+
+it("keeps collapsed PM done count visible from server unsettledFinishedSubagentCount until settled", async () => {
+  const baseLead = makeThreadFixture({
+    id: ThreadId.make("test-lead-server-count"),
+    title: "G3 PM",
+    unsettledFinishedSubagentCount: 2,
+  });
+  const leadRowKey = projectLeadThreadKey(baseLead);
+  const project = {
+    id: baseLead.projectId,
+    environmentId: baseLead.environmentId,
+    title: "t3code",
+    workspaceRoot: "/tmp/t3code",
+    defaultModelSelection: baseLead.modelSelection,
+    scripts: [],
+    createdAt: NOW,
+    updatedAt: NOW,
+    leadThreadId: baseLead.id,
+  };
+
+  function Group() {
+    const [count, setCount] = useState<number | undefined>(2);
+    const { unsettledFinishedSubagentCount: _prev, ...rest } = baseLead;
+    const lead = count === undefined ? rest : { ...rest, unsettledFinishedSubagentCount: count };
+    const group = planSidebarLeadGroups({
+      configuredProjects: [project],
+      threads: [lead],
+      renderedThreads: [lead],
+      now: NOW,
+      folderMode: true,
+    }).byLead.get(leadRowKey)!;
+    return (
+      <>
+        <button type="button" onClick={() => setCount(undefined)}>
+          Settle all
+        </button>
+        <ul>
+          <SidebarLeadGroup
+            lead={lead}
+            leadRowKey={leadRowKey}
+            shellOmitsIdleSubagents
+            display={{
+              expanded: false,
+              subagentsExpanded: true,
+              projectThreadsExpanded: true,
+              showAllProjectThreads: false,
+              ...visibleLeadHub(group, {
+                currentThreadKey: null,
+                expanded: false,
+                subagentsExpanded: true,
+                projectThreadsExpanded: true,
+                showAllProjectThreads: false,
+                now: NOW,
+              }),
+            }}
+            onToggle={() => {}}
+            onToggleSubagents={() => {}}
+            onToggleProjectThreads={() => {}}
+            onToggleShowAllProjectThreads={() => {}}
+            renderLead={({ toggle, summary }) => (
+              <li>
+                {toggle}
+                <span>{lead.title}</span>
+                {summary}
+              </li>
+            )}
+            renderSubagent={() => null}
+            renderProjectThread={() => null}
+          />
+        </ul>
+      </>
+    );
+  }
+
+  await using screen = await render(<Group />);
+  await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
+  await screen.getByRole("button", { name: "Settle all" }).click();
+  await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
+});

@@ -161,6 +161,7 @@ describe("runMigrations", () => {
           [3, "ProjectScheduleHolderThread"],
           [4, "MessageAttachmentReferences"],
           [5, "ScheduledTaskModelRoute"],
+          [6, "UnsettledSubagentParentIndex"],
         ]);
         assert.deepStrictEqual((yield* history).slice(120), [
           [121, "AgentFeedbackErrorCode"],
@@ -210,6 +211,7 @@ describe("runMigrations", () => {
         [3, "ProjectScheduleHolderThread"],
         [4, "MessageAttachmentReferences"],
         [5, "ScheduledTaskModelRoute"],
+        [6, "UnsettledSubagentParentIndex"],
       ]);
       assert.isFalse(yield* rebasedG3.hasPendingMigrations());
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
@@ -256,6 +258,7 @@ describe("runMigrations", () => {
         [3, "ProjectScheduleHolderThread"],
         [4, "MessageAttachmentReferences"],
         [5, "ScheduledTaskModelRoute"],
+        [6, "UnsettledSubagentParentIndex"],
       ]);
 
       assert.deepStrictEqual(

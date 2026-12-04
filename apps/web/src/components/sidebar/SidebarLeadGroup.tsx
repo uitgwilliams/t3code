@@ -1,12 +1,7 @@
 import type { ReactNode } from "react";
 import { Fragment, useEffect } from "react";
 import { useAtomValue } from "@effect/atom-react";
-import type {
-  EnvironmentId,
-  OrchestrationV2ShellSnapshot,
-  OrchestrationV2ThreadFamily,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, OrchestrationV2ShellSnapshot, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import {
@@ -68,10 +63,6 @@ export function LoadOmittedProjectLead(props: {
   return null;
 }
 
-const IDLE_FAMILY_ATOM = Atom.make<AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>>(
-  AsyncResult.initial(false),
-).pipe(Atom.withLabel("sidebar-lead-family:idle"));
-
 const olderSettledCutBySnapshotAtom = new WeakMap<
   Atom.Atom<OrchestrationV2ShellSnapshot | null>,
   Atom.Atom<number>
@@ -123,13 +114,6 @@ export function SidebarLeadGroup(props: {
   const olderSettledCut = useAtomValue(
     olderSettledCutAtom(environmentSnapshotAtom(lead.environmentId)),
   );
-  const shellOmitsIdleSubagents = props.shellOmitsIdleSubagents === true || olderSettledCut > 0;
-  // Never subscribe to familyAtom while collapsed: reading it triggers an RPC per PM.
-  const familyResult = useAtomValue(
-    expanded && shellOmitsIdleSubagents
-      ? threadFamilies.familyAtom(lead.environmentId, lead.id)
-      : IDLE_FAMILY_ATOM,
-  );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mounts the PM family only while expanded and retries failed or stale reads
   useEffect(() => {
     if (!expanded) return;
@@ -146,13 +130,6 @@ export function SidebarLeadGroup(props: {
     }
     return release;
   }, [expanded, lead.environmentId, lead.id, olderSettledCut]);
-
-  const familyLoaded =
-    expanded &&
-    !familyResult.waiting &&
-    AsyncResult.isSuccess(familyResult) &&
-    familyResult.value.snapshotSequence >= olderSettledCut;
-  const showFinishedCount = !shellOmitsIdleSubagents || familyLoaded;
 
   const countItems = [
     counts.working > 0
@@ -173,7 +150,7 @@ export function SidebarLeadGroup(props: {
           iconClassName: "text-muted-foreground",
         }
       : null,
-    showFinishedCount && counts.finished > 0
+    counts.finished > 0
       ? {
           key: "finished",
           count: counts.finished,

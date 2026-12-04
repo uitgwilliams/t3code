@@ -56,6 +56,19 @@ function upsertById<T extends { readonly id: unknown }>(
   return items.map((candidate, candidateIndex) => (candidateIndex === index ? item : candidate));
 }
 
+function updateExistingThreadById(
+  threads: OrchestrationV2ShellSnapshot["threads"],
+  updated: OrchestrationV2ThreadShell | undefined,
+): OrchestrationV2ShellSnapshot["threads"] {
+  if (updated === undefined) return threads;
+  const index = threads.findIndex((candidate) => candidate.id === updated.id);
+  if (index === -1) return threads;
+  if (sameThreadShell(threads[index]!, updated)) return threads;
+  return threads.map((candidate, candidateIndex) =>
+    candidateIndex === index ? updated : candidate,
+  );
+}
+
 function retainRepositoryIdentity(
   previous: OrchestrationProjectShell | undefined,
   next: OrchestrationProjectShell,
@@ -160,28 +173,39 @@ export function applyShellStreamEvent(
         event.location === "active"
           ? snapshot.threads.find((thread) => thread.id === event.thread.id)
           : undefined;
-      if (existing !== undefined && sameThreadShell(existing, event.thread)) {
-        return { ...snapshot, snapshotSequence: event.sequence };
-      }
       const withoutThread = (threads: OrchestrationV2ShellSnapshot["threads"]) =>
         threads.filter((thread) => thread.id !== event.thread.id);
+      const nextThreadsBase =
+        event.location === "active"
+          ? existing !== undefined && sameThreadShell(existing, event.thread)
+            ? snapshot.threads
+            : upsertById(snapshot.threads, event.thread)
+          : withoutThread(snapshot.threads);
+      const nextThreads = updateExistingThreadById(nextThreadsBase, event.parentThread);
+      const nextArchived = withoutThread(snapshot.archivedThreads);
+      if (
+        nextThreads === snapshot.threads &&
+        nextArchived.length === snapshot.archivedThreads.length
+      ) {
+        return { ...snapshot, snapshotSequence: event.sequence };
+      }
       return {
         ...snapshot,
-        threads:
-          event.location === "active"
-            ? upsertById(snapshot.threads, event.thread)
-            : withoutThread(snapshot.threads),
+        threads: nextThreads,
         // The archive has its own bounded query/subscription. Older servers may
         // still send archive-located deltas here; remove them from the normal
         // shell instead of growing its persisted cache again.
-        archivedThreads: withoutThread(snapshot.archivedThreads),
+        archivedThreads: nextArchived,
         snapshotSequence: event.sequence,
       };
     }
     case "thread.removed":
       return {
         ...snapshot,
-        threads: snapshot.threads.filter((thread) => thread.id !== event.threadId),
+        threads: updateExistingThreadById(
+          snapshot.threads.filter((thread) => thread.id !== event.threadId),
+          event.parentThread,
+        ),
         archivedThreads: snapshot.archivedThreads.filter((thread) => thread.id !== event.threadId),
         snapshotSequence: event.sequence,
       };
@@ -229,6 +253,13 @@ export function applyShellStreamEvents(
   const projects = batchRows(snapshot.projects);
   const threads = batchRows(snapshot.threads);
   const archivedThreads = batchRows(snapshot.archivedThreads);
+  const updateExistingParent = (parent: OrchestrationV2ThreadShell | undefined) => {
+    if (parent === undefined) return;
+    const previousParent = threads.get(parent.id);
+    if (previousParent !== undefined && !sameThreadShell(previousParent, parent)) {
+      threads.set(parent);
+    }
+  };
   let sequence = snapshot.snapshotSequence;
   for (const event of events) {
     if (event.sequence <= sequence) continue;
@@ -243,17 +274,20 @@ export function applyShellStreamEvents(
         const id = event.thread.id;
         if (event.location === "active") {
           const previous = threads.get(id);
-          if (previous !== undefined && sameThreadShell(previous, event.thread)) break;
-          threads.set(event.thread);
+          if (previous === undefined || !sameThreadShell(previous, event.thread)) {
+            threads.set(event.thread);
+          }
         } else {
           threads.remove(id);
         }
+        updateExistingParent(event.parentThread);
         // Legacy archive deltas remove rows from the shell; the archive is queried separately.
         archivedThreads.remove(id);
         break;
       }
       case "thread.removed":
         threads.remove(event.threadId);
+        updateExistingParent(event.parentThread);
         archivedThreads.remove(event.threadId);
         break;
       default:

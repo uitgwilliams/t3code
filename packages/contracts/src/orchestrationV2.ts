@@ -2602,6 +2602,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   ),
   /** Pending, running or waiting subagents; absent from older servers. */
   activeSubagents: Schema.optional(Schema.Array(OrchestrationV2ShellActiveSubagent)),
+  /** Direct same-host non-provider subagent children that finished and are not settled; omitted when 0. */
+  unsettledFinishedSubagentCount: Schema.optional(NonNegativeInt),
   goal: Schema.optional(Schema.NullOr(OrchestrationV2ProviderGoal)),
   itemCount: NonNegativeInt,
   visibleItemCount: NonNegativeInt,
@@ -2765,12 +2767,16 @@ export const OrchestrationV2ShellStreamItem = Schema.Union([
     sequence: NonNegativeInt,
     location: Schema.Literals(["active", "archive"]),
     thread: OrchestrationV2ThreadShell,
+    /** Direct parent shell carried when this child's change updates its unsettled finished subagent count. */
+    parentThread: Schema.optional(OrchestrationV2ThreadShell),
   }),
   Schema.Struct({
     kind: Schema.Literal("thread.removed"),
     sequence: NonNegativeInt,
     location: Schema.Literals(["active", "archive"]),
     threadId: ThreadId,
+    /** Direct parent shell carried when removing this child updates its unsettled finished subagent count. */
+    parentThread: Schema.optional(OrchestrationV2ThreadShell),
   }),
 ]);
 export type OrchestrationV2ShellStreamItem = typeof OrchestrationV2ShellStreamItem.Type;

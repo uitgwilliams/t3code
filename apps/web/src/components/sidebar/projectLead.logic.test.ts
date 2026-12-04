@@ -406,6 +406,137 @@ describe("project lead hub groups", () => {
     expect(stale.staleProjects.has(`${project.environmentId}:${project.id}`)).toBe(true);
     expect(stale.warnings.has(projectLeadThreadKey(unmanaged))).toBe(true);
   });
+
+  it("combines server unsettledFinishedSubagentCount with in-memory workers without double-counting", () => {
+    const project = makeProject();
+    const sameHostFinishedA = makeThreadFixture({
+      id: ThreadId.make("same-host-done-a"),
+      createdBy: "agent",
+      lineage: { rootThreadId: lead.id, parentThreadId: lead.id, relationshipToParent: "subagent" },
+      runtime: null,
+    });
+    const sameHostFinishedB = makeThreadFixture({
+      id: ThreadId.make("same-host-done-b"),
+      createdBy: "agent",
+      lineage: { rootThreadId: lead.id, parentThreadId: lead.id, relationshipToParent: "subagent" },
+      runtime: null,
+    });
+    const crossHostFinished = makeThreadFixture({
+      id: ThreadId.make("cross-host-done"),
+      delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
+      runtime: null,
+    });
+
+    const planWith = (
+      leadShell: typeof lead,
+      members: ReadonlyArray<typeof lead>,
+      expanded: boolean,
+    ) => {
+      const group = planSidebarLeadGroups({
+        configuredProjects: [project],
+        threads: [leadShell, ...members],
+        renderedThreads: [leadShell],
+        now,
+        folderMode: true,
+      }).byLead.get(projectLeadThreadKey(leadShell))!;
+      return visibleLeadHub(group, {
+        currentThreadKey: null,
+        expanded,
+        subagentsExpanded: true,
+        projectThreadsExpanded: true,
+        showAllProjectThreads: false,
+        now,
+      }).counts;
+    };
+
+    // Collapsed with omitted same-host workers: server count drives finished count.
+    expect(planWith({ ...lead, unsettledFinishedSubagentCount: 2 }, [], false).finished).toBe(2);
+
+    // Partial overlap (1 same-host worker in memory + 1 omitted, server says 2): no double-counting.
+    expect(
+      planWith({ ...lead, unsettledFinishedSubagentCount: 2 }, [sameHostFinishedA], false).finished,
+    ).toBe(2);
+
+    // Full overlap (expanded, both same-host workers loaded, server says 2): still 2.
+    expect(
+      planWith(
+        { ...lead, unsettledFinishedSubagentCount: 2 },
+        [sameHostFinishedA, sameHostFinishedB],
+        true,
+      ).finished,
+    ).toBe(2);
+
+    // Cross-host delegated workers and recent in-process subagents add cleanly on top of server count.
+    expect(
+      planWith(
+        { ...lead, unsettledFinishedSubagentCount: 2 },
+        [sameHostFinishedA, crossHostFinished, inProcessSubagent],
+        true,
+      ).finished,
+    ).toBe(4);
+
+    // Older server or 0 same-host count (field omitted): falls back to in-memory workers only.
+    expect(planWith(lead, [crossHostFinished], false).finished).toBe(1);
+    expect(planWith(lead, [], false).finished).toBe(0);
+  });
+
+  it("does not count a settled worker or expired in-process subagent retained only for navigation", () => {
+    const project = makeProject();
+    const settledSameHost = {
+      ...localSubagentWorker,
+      id: ThreadId.make("nav-settled-same-host"),
+      settledOverride: "settled" as const,
+      settledAt: now,
+    };
+    const settledCrossHost = {
+      ...worker,
+      id: ThreadId.make("nav-settled-cross-host"),
+      settledOverride: "settled" as const,
+      settledAt: now,
+    };
+    const expiredInProcess = {
+      ...inProcessSubagent,
+      id: ThreadId.make("nav-expired-in-process"),
+      updatedAt: "2026-11-30T17:00:00.000Z",
+      latestRun: {
+        runId: RunId.make("expired-in-process-run"),
+        status: "completed" as const,
+        requestedAt: "2026-11-30T16:59:00.000Z",
+        startedAt: "2026-11-30T16:59:00.000Z",
+        completedAt: "2026-11-30T17:00:00.000Z",
+        assistantMessageId: null,
+      },
+    };
+    const planned = planSidebarLeadGroups({
+      configuredProjects: [project],
+      threads: [lead, settledSameHost, settledCrossHost, expiredInProcess],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    });
+    const group = planned.byLead.get(projectLeadThreadKey(lead))!;
+
+    for (const viewed of [settledSameHost, settledCrossHost, expiredInProcess]) {
+      const visible = visibleLeadHub(group, {
+        currentThreadKey: projectLeadThreadKey(viewed),
+        expanded: false,
+        subagentsExpanded: true,
+        projectThreadsExpanded: true,
+        showAllProjectThreads: false,
+        now,
+      });
+      expect(visible.visibleSubagents.map((node) => node.thread.id)).toEqual([viewed.id]);
+      expect(visible.counts.finished).toBe(0);
+    }
+
+    expect(
+      countLeadHubStates(
+        group.subagents.filter((node) => node.thread.settledOverride === "settled"),
+        0,
+        0,
+      ).finished,
+    ).toBe(0);
+  });
 });
 
 it.each([
