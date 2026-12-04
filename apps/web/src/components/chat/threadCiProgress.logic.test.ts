@@ -355,7 +355,7 @@ describe("estimateThreadCiProgress", () => {
       null,
       false,
     );
-    expect(afterPass).toBeNull();
+    expect(afterPass?.percent).toBeNull();
     const rerunAfterPass = clampCiProgressPercent(
       afterPass,
       head1,
@@ -371,8 +371,7 @@ describe("estimateThreadCiProgress", () => {
     );
     expect(rerunAfterPass?.percent).toBe(2);
 
-    // Direct active-to-active same-SHA reruns reset on a new workflow run ID or higher attempt,
-    // without keying on the full job URL or startedAt.
+    // A new job can start on the same attempt while another job disappears from the rollup.
     const nearDone = clampCiProgressPercent(null, head1, [job1], 99, true);
     const sameRunNewJob = clampCiProgressPercent(
       nearDone,
@@ -404,70 +403,6 @@ describe("estimateThreadCiProgress", () => {
     );
     expect(newRunId?.percent).toBe(2);
 
-    const higherAttempt = clampCiProgressPercent(
-      nearDone,
-      head1,
-      [
-        {
-          ...job1,
-          url: "https://github.com/owner/repo/actions/runs/42/attempts/2",
-          queued: true,
-          startedAt: undefined,
-        },
-      ],
-      10,
-      true,
-    );
-    expect(higherAttempt?.percent).toBe(10);
-
-    // Turning an attempt-2 queued workflow row into a job URL without /attempts/2 keeps attempt 2.
-    const higherAttemptJob = clampCiProgressPercent(
-      higherAttempt,
-      head1,
-      [
-        {
-          ...job1,
-          url: "https://github.com/owner/repo/actions/runs/42/job/106",
-          startedAt: "2026-11-27T19:08:00Z",
-        },
-      ],
-      5,
-      true,
-    );
-    expect(higherAttemptJob?.percent).toBe(10);
-
-    // Seeing attempt 2 again does not falsely reset, while attempt 3 does reset.
-    const stillAttempt2 = clampCiProgressPercent(
-      higherAttemptJob,
-      head1,
-      [
-        {
-          ...job1,
-          url: "https://github.com/owner/repo/actions/runs/42/attempts/2/job/107",
-          startedAt: "2026-11-27T19:08:30Z",
-        },
-      ],
-      5,
-      true,
-    );
-    expect(stillAttempt2?.percent).toBe(10);
-
-    const attempt3 = clampCiProgressPercent(
-      stillAttempt2,
-      head1,
-      [
-        {
-          ...job1,
-          url: "https://github.com/owner/repo/actions/runs/42/attempts/3",
-          queued: true,
-          startedAt: undefined,
-        },
-      ],
-      0,
-      true,
-    );
-    expect(attempt3?.percent).toBe(0);
-
     // Transient poll without duration estimates keeps the floor while the same run is pending.
     const noEstimatesSameRun = clampCiProgressPercent(
       nearDone,
@@ -492,6 +427,28 @@ describe("estimateThreadCiProgress", () => {
     expect(newHead?.percent).toBe(10);
   });
 
+  it("resets a missed-completion rerun on the same head and run ID", () => {
+    const url = "https://github.com/owner/repo/actions/runs/47201099469";
+    const first = { ...running, url: `${url}/job/101` };
+    const floor = clampCiProgressPercent(null, "head", [first], 99, true);
+
+    const rerun = { ...running, url: `${url}/job/102`, runAttempt: 2 };
+    const reset = clampCiProgressPercent(floor, "head", [rerun], 2, true);
+    expect(reset?.percent).toBe(2);
+
+    const nextJob = { ...rerun, name: "Build", url: `${url}/job/103` };
+    expect(clampCiProgressPercent(reset, "head", [nextJob], 0, true)?.percent).toBe(2);
+  });
+
+  it("remembers a run omitted from the poll that reset the floor", () => {
+    const run42 = { ...running, url: "https://github.com/owner/repo/actions/runs/42/job/101" };
+    const run43 = { ...running, url: "https://github.com/owner/repo/actions/runs/43/job/102" };
+    const first = clampCiProgressPercent(null, "head", [run42], 99, true);
+    const second = clampCiProgressPercent(first, "head", [run43], 50, true);
+    expect(second?.percent).toBe(50);
+    expect(clampCiProgressPercent(second, "head", [run42, run43], 30, true)?.percent).toBe(50);
+  });
+
   it("holds high-water progress when a queued workflow row turns into its first job of the same name", () => {
     const head1 = "pr:owner/repo#7:sha-1";
     const poll1Checks: ReadonlyArray<PullRequestCheck> = [
@@ -506,7 +463,6 @@ describe("estimateThreadCiProgress", () => {
         queued: true,
         description: null,
         url: "https://github.com/owner/repo/actions/runs/42",
-        estimatedDurationMs: 600_000,
       },
     ];
     const poll1Estimate = estimateThreadCiProgress(poll1Checks, now);
@@ -584,7 +540,6 @@ describe("estimateThreadCiProgress", () => {
         queued: true,
         description: null,
         url: "https://github.com/owner/repo/actions/runs/99",
-        estimatedDurationMs: 600_000,
       },
     ];
     const newRunEstimate = estimateThreadCiProgress(queuedNewRunChecks, now);
@@ -606,8 +561,8 @@ describe("estimateThreadCiProgress", () => {
         status: "pending",
         queued: true,
         description: null,
-        url: "https://github.com/owner/repo/actions/runs/42/attempts/2",
-        estimatedDurationMs: 600_000,
+        url: "https://github.com/owner/repo/actions/runs/42",
+        runAttempt: 2,
       },
     ];
     const higherAttemptEstimate = estimateThreadCiProgress(queuedHigherAttemptChecks, now);
@@ -620,6 +575,14 @@ describe("estimateThreadCiProgress", () => {
       true,
     );
     expect(afterHigherAttempt?.percent).toBe(66);
+    const rerunJob = {
+      ...running,
+      url: "https://github.com/owner/repo/actions/runs/42/job/106",
+      runAttempt: 2,
+    };
+    expect(clampCiProgressPercent(afterHigherAttempt, head1, [rerunJob], 5, true)?.percent).toBe(
+      66,
+    );
   });
 
   it("computes one shared timestamp per tick across subscribers and pauses while hidden", () => {

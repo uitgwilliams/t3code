@@ -153,53 +153,6 @@ export function advanceCiProgressClock(
   };
 }
 
-const ACTIONS_WORKFLOW_RUN_URL_PATTERN =
-  /\/actions\/runs\/([^/?#]+)(?:\/attempts\/(\d+))?(?:[/?#]|$)/;
-
-function parseCiProgressRunIdentity(
-  url: string | null,
-): { readonly runId: string; readonly attempt: number } | null {
-  if (url === null) return null;
-  const match = ACTIONS_WORKFLOW_RUN_URL_PATTERN.exec(url);
-  if (match === null || match[1] === undefined) return null;
-  const attempt = match[2] === undefined ? 1 : Math.max(1, Number.parseInt(match[2], 10));
-  return { runId: match[1], attempt };
-}
-
-function extractPendingCiProgressRuns(
-  checks: ReadonlyArray<PullRequestCheck>,
-): ReadonlyMap<string, number> {
-  const runs = new Map<string, number>();
-  for (const check of checks) {
-    if (check.placeholder === true || check.status !== "pending") continue;
-    const identity = parseCiProgressRunIdentity(check.url);
-    if (identity === null) continue;
-    const current = runs.get(identity.runId);
-    if (current === undefined || identity.attempt > current) {
-      runs.set(identity.runId, identity.attempt);
-    }
-  }
-  return runs;
-}
-
-function hasNewOrHigherAttemptRun(
-  previousRuns: ReadonlyMap<string, number>,
-  nextRuns: ReadonlyMap<string, number>,
-): boolean {
-  for (const [runId, attempt] of nextRuns) {
-    const previousAttempt = previousRuns.get(runId);
-    if (previousAttempt === undefined || attempt > previousAttempt) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Keep the displayed percent monotonic within a single pending CI pass so newly queued jobs,
- * queued-to-job transitions, or transient polls without duration estimates do not pull the bar
- * backward; reset when the PR, head SHA, or workflow run/attempt changes or when the pass ends.
- */
 export function clampCiProgressPercent(
   previous: CiProgressHighWater | null,
   headKey: string,
@@ -207,34 +160,28 @@ export function clampCiProgressPercent(
   percent: number | null,
   pending: boolean,
 ): CiProgressHighWater | null {
-  if (!pending) return null;
-  const nextRuns = extractPendingCiProgressRuns(checks);
-  if (
-    previous === null ||
-    previous.headKey !== headKey ||
-    hasNewOrHigherAttemptRun(previous.runs, nextRuns)
-  ) {
-    const runs =
-      previous !== null && previous.headKey === headKey
-        ? new Map(
-            Array.from(nextRuns, ([runId, attempt]) => [
-              runId,
-              Math.max(previous.runs.get(runId) ?? 0, attempt),
-            ]),
-          )
-        : nextRuns;
-    return { headKey, percent, runs };
+  const head = previous?.headKey === headKey ? previous : null;
+  if (!pending) {
+    return head?.percent == null ? head : { ...head, percent: null };
   }
-  const nextPercent =
-    percent === null
-      ? previous.percent
-      : previous.percent === null
-        ? percent
-        : Math.max(previous.percent, percent);
-  if (nextPercent === previous.percent) {
-    return previous;
+
+  // Keep every observed run on this head. GitHub can omit one while listing another.
+  let updatedRuns: Map<string, number> | undefined;
+  for (const check of checks) {
+    if (check.placeholder || check.status !== "pending") continue;
+    const runId = check.url?.match(/\/actions\/runs\/(\d+)(?:[/?#]|$)/)?.[1];
+    if (runId === undefined) continue;
+    const attempt = check.runAttempt ?? 1;
+    if (attempt > ((updatedRuns ?? head?.runs)?.get(runId) ?? 0)) {
+      updatedRuns ??= new Map(head?.runs);
+      updatedRuns.set(runId, attempt);
+    }
   }
-  return { headKey, percent: nextPercent, runs: previous.runs };
+  if (head === null || updatedRuns !== undefined) {
+    return { headKey, percent, runs: updatedRuns ?? new Map() };
+  }
+  if (percent === null || (head.percent !== null && percent <= head.percent)) return head;
+  return { ...head, percent };
 }
 
 export function estimateCiJob(check: PullRequestCheck, now: number) {

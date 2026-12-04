@@ -120,6 +120,8 @@ export const PullRequestCheck = Schema.Struct({
   queued: Schema.optional(Schema.Boolean),
   startedAt: Schema.optional(IsoDateTime),
   estimatedDurationMs: Schema.optional(PositiveInt),
+  /** GitHub Actions workflow attempt, omitted for the initial attempt. */
+  runAttempt: Schema.optional(PositiveInt),
   /**
    * Not a check: it stands for ones the host could not list, such as workflow runs awaiting
    * approval when that read fails, so nothing waits on it or counts it as passing.
