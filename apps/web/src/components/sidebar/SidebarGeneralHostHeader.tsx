@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { hasUnseenRunFailure } from "@t3tools/client-runtime/state/thread-settled";
 import type { EnvironmentId } from "@t3tools/contracts";
@@ -14,6 +15,7 @@ import { memo } from "react";
 import { cn } from "~/lib/utils";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
+import { environmentPresentations } from "../../state/presentation";
 import { useUiStateStore } from "../../uiStateStore";
 import {
   hasUnseenCompletion,
@@ -184,8 +186,21 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
         )
       : null;
 
-  const offlineStatusLabel = (() => {
-    if (host.online) return null;
+  const connectionPhase = useAtomValue(
+    environmentPresentations.connectionPhaseAtom(host.environmentId),
+  );
+  const connectionState = host.online
+    ? "online"
+    : connectionPhase === "connecting"
+      ? "connecting"
+      : connectionPhase === "reconnecting"
+        ? "reconnecting"
+        : "offline";
+
+  const connectionStatusLabel = (() => {
+    if (connectionState === "online") return null;
+    if (connectionState === "connecting") return gt("Connecting");
+    if (connectionState === "reconnecting") return gt("Reconnecting");
     if (host.lastSeenAt === null) {
       return gt("Offline");
     }
@@ -203,7 +218,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
     <li
       data-testid="sidebar-general-host-header"
       data-environment-id={host.environmentId}
-      data-offline={host.online ? undefined : "true"}
+      data-offline={connectionState === "offline" ? "true" : undefined}
       className="ms-5.5 list-none border-s border-sidebar-border ps-1 pt-1 first:pt-0"
     >
       <div className="flex h-7 items-center gap-1 text-xs">
@@ -235,11 +250,11 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
           >
             {host.label}
           </span>
-          {host.online ? (
+          {connectionStatusLabel === null ? (
             <span className="min-w-0 flex-1" />
           ) : (
             <span className="min-w-0 flex-1 truncate text-2xs font-normal text-sidebar-muted-foreground">
-              {offlineStatusLabel}
+              {connectionStatusLabel}
             </span>
           )}
           {statusSummary}
@@ -272,7 +287,15 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
                   onClick={() => props.onNewThread(host.project)}
                 />
               }
-              label={host.online ? gt("New chat") : gt("{host} is offline", { host: host.label })}
+              label={
+                connectionState === "online"
+                  ? gt("New chat")
+                  : connectionState === "connecting"
+                    ? gt("Connecting")
+                    : connectionState === "reconnecting"
+                      ? gt("Reconnecting")
+                      : gt("{host} is offline", { host: host.label })
+              }
             >
               <PlusIcon aria-hidden />
             </SharedTooltipTrigger>

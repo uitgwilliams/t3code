@@ -19,6 +19,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import appCss from "../../index.css?inline";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { useOpenPrLink } from "../../lib/openPullRequestLink";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { makeThreadFixture } from "../../test-fixtures";
 import type { SidebarThreadSummary } from "../../types";
@@ -28,6 +29,7 @@ import { DEFAULT_SIDEBAR_ROW_LAYOUT } from "./sidebarRowLayout";
 import { SidebarThreadRow, type SidebarProviderEntry } from "./SidebarThreadRow";
 
 vi.mock("../../hooks/useNowMinute", { spy: true });
+vi.mock("../../lib/openPullRequestLink", { spy: true });
 vi.mock("../../state/environments", { spy: true });
 
 const NOW_MINUTE = "2026-11-30T19:12";
@@ -534,5 +536,198 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
         expect(badge).toBeNull();
       }
     }
+  });
+
+  it("highlights a PM row in amber when the PM itself needs attention and leaves idle or subagent-rollup PM rows unhighlighted", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const projectId = ProjectId.make("project-pm-attention");
+    const approvalPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-own-approval"),
+      title: "Approval PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingApprovals: true,
+    });
+    const inputPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-own-input"),
+      title: "Input PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingUserInput: true,
+    });
+    const requestPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-own-request"),
+      title: "Request PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      pendingGuestMessageCount: 1,
+    });
+    const limitedPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-own-limited"),
+      title: "Limited PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        providerInstanceId: CLAUDE_ID,
+        providerName: "Claude",
+        lastError: "Rate limited",
+        lastErrorClass: "usage_limit",
+        updatedAt: "2026-11-30T19:00:00.000Z",
+      },
+    });
+    const activeInputPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-active-input"),
+      title: "Active Input PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingUserInput: true,
+    });
+    const idlePm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-idle-plain"),
+      title: "Idle PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const subagentRollupPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-subagent-rollup"),
+      title: "Subagent Rollup PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      pendingSubagentRequest: "approval",
+    });
+
+    await using screen = await render(
+      <ul className="w-80">
+        {[approvalPm, inputPm, requestPm, limitedPm, idlePm, subagentRollupPm].map((thread) => (
+          <SidebarThreadRow
+            key={thread.id}
+            {...makeRowProps(thread)}
+            leadDetails={makeLeadDetails()}
+            leadRelated
+          />
+        ))}
+        <SidebarThreadRow
+          {...makeRowProps(activeInputPm)}
+          isActive
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+      </ul>,
+    );
+
+    const rowFor = (threadId: ThreadId) =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-thread-item$=":${threadId}"] [data-sidebar-row]`,
+      )!;
+
+    const idleRow = rowFor(idlePm.id);
+    const idleBg = getComputedStyle(idleRow).backgroundColor;
+    expect(idleRow.getAttribute("data-lead-attention")).toBeNull();
+    expect(idleRow.className).not.toContain("bg-warning-surface");
+    expect(idleRow.className).not.toContain("ring-warning/40");
+
+    for (const thread of [approvalPm, inputPm, requestPm, limitedPm]) {
+      const row = rowFor(thread.id);
+      expect(row.getAttribute("data-lead-attention")).toBe("true");
+      expect(row.className).toContain("bg-warning-surface");
+      expect(row.className).toContain("ring-warning/40");
+      expect(getComputedStyle(row).backgroundColor).not.toBe(idleBg);
+    }
+
+    const rollupRow = rowFor(subagentRollupPm.id);
+    expect(rollupRow.getAttribute("data-lead-attention")).toBeNull();
+    expect(rollupRow.className).not.toContain("bg-warning-surface");
+    expect(rollupRow.className).not.toContain("ring-warning/40");
+    expect(getComputedStyle(rollupRow).backgroundColor).toBe(idleBg);
+
+    const activeRow = rowFor(activeInputPm.id);
+    expect(activeRow.getAttribute("data-lead-attention")).toBe("true");
+    expect(activeRow.className).toContain("bg-sidebar-row-active");
+    expect(activeRow.className).toContain("ring-warning/40");
+  });
+
+  it("does not subscribe ordinary or worker thread rows to usePrimaryEnvironmentId", async () => {
+    using stack = new DisposableStack();
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(useOpenPrLink).mockReturnValue(() => false);
+    stack.defer(() => vi.mocked(useOpenPrLink).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockClear();
+
+    const projectId = ProjectId.make("project-no-sub");
+    const cardThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("ordinary-card"),
+      title: "Ordinary card thread",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const folderThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("ordinary-folder"),
+      title: "Ordinary folder thread",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const workerThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("ordinary-worker"),
+      title: "Worker subagent thread",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+
+    await using screen = await render(
+      <ul className="w-80">
+        <SidebarThreadRow {...makeRowProps(cardThread)} variant="card" />
+        <SidebarThreadRow {...makeRowProps(folderThread)} variant="folder" />
+        <SidebarThreadRow
+          {...makeRowProps(workerThread)}
+          variant="folder"
+          nested
+          nestedHub={{ kind: "subagent", depth: 1 }}
+          leadRelated
+        />
+      </ul>,
+    );
+
+    expect(screen.container.querySelectorAll("[data-sidebar-row]")).toHaveLength(3);
+    expect(usePrimaryEnvironmentId).not.toHaveBeenCalled();
+
+    const pmThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("pm-subscribes"),
+      title: "PM row",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    await using pmScreen = await render(
+      <ul className="w-80">
+        <SidebarThreadRow {...makeRowProps(pmThread)} leadDetails={makeLeadDetails()} leadRelated />
+      </ul>,
+    );
+    expect(pmScreen.container.querySelector('[role="img"][aria-label="uit-gwmbp"]')).not.toBeNull();
+    expect(usePrimaryEnvironmentId).toHaveBeenCalled();
   });
 });

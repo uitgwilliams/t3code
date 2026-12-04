@@ -11,6 +11,7 @@ import {
   deriveProviderEntriesByEnvironment,
   deriveProviderInstanceEntries,
 } from "../providerInstances";
+import { environmentPresentations } from "../state/presentation";
 import { environmentSnapshotAtom } from "../state/shell";
 import appCss from "../index.css?inline";
 import {
@@ -2838,6 +2839,114 @@ describe("PM sidebar hub", () => {
       `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(generalProject.environmentId, activeGeneralThread.id))}"]`,
     )!;
     expect(generalRow.getAttribute("data-dimmed")).toBe("true");
+  });
+
+  it("shows Connecting and Reconnecting on General host headers instead of Offline until disconnected", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const connectingEnv = EnvironmentId.make("env-connecting");
+    const reconnectingEnv = EnvironmentId.make("env-reconnecting");
+    const offlineEnv = EnvironmentId.make("env-offline");
+
+    const connectingGeneral: Project = {
+      ...project("general-connecting"),
+      environmentId: connectingEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      title: "General",
+    };
+    const reconnectingGeneral: Project = {
+      ...project("general-reconnecting"),
+      environmentId: reconnectingEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      title: "General",
+    };
+    const offlineGeneral: Project = {
+      ...project("general-offline"),
+      environmentId: offlineEnv,
+      workspaceRoot: "/srv/general",
+      title: "General",
+    };
+    const offlineThread = {
+      ...makeThreadFixture({
+        id: ThreadId.make("offline-general-thread"),
+        environmentId: offlineEnv,
+        projectId: offlineGeneral.id,
+        title: "Offline chat",
+        updatedAt: "2026-11-30T17:00:00.000Z",
+      }),
+    };
+
+    const phaseAtoms = new Map<
+      EnvironmentId,
+      ReturnType<typeof environmentPresentations.connectionPhaseAtom>
+    >([
+      [connectingEnv, Atom.make("connecting")],
+      [reconnectingEnv, Atom.make("reconnecting")],
+      [offlineEnv, Atom.make("offline")],
+    ]);
+    const undefinedPhaseAtom: ReturnType<typeof environmentPresentations.connectionPhaseAtom> =
+      Atom.make(undefined);
+    const phaseSpy = vi
+      .spyOn(environmentPresentations, "connectionPhaseAtom")
+      .mockImplementation((environmentId) => phaseAtoms.get(environmentId) ?? undefinedPhaseAtom);
+    stack.defer(() => phaseSpy.mockRestore());
+
+    vi.mocked(useNowMinute).mockReturnValue("2026-11-30T19:00");
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([]);
+    stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: connectingEnv, label: "AlphaBox" },
+      { environmentId: reconnectingEnv, label: "BetaBox" },
+      { environmentId: offlineEnv, label: "GammaBox" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useEnvironmentMachines).mockReturnValue(
+      new Map([
+        [connectingEnv, "server" as const],
+        [reconnectingEnv, "server" as const],
+        [offlineEnv, "server" as const],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([
+      connectingGeneral,
+      reconnectingGeneral,
+      offlineGeneral,
+    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([offlineThread]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const headerFor = (envId: EnvironmentId) =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-testid="sidebar-general-host-header"][data-environment-id="${envId}"]`,
+      )!;
+
+    const connectingHeader = headerFor(connectingEnv);
+    expect(connectingHeader.textContent).toContain("Connecting");
+    expect(connectingHeader.textContent).not.toContain("Offline");
+    expect(connectingHeader.getAttribute("data-offline")).toBeNull();
+
+    const reconnectingHeader = headerFor(reconnectingEnv);
+    expect(reconnectingHeader.textContent).toContain("Reconnecting");
+    expect(reconnectingHeader.textContent).not.toContain("Offline");
+    expect(reconnectingHeader.getAttribute("data-offline")).toBeNull();
+
+    const offlineHeader = headerFor(offlineEnv);
+    expect(offlineHeader.textContent).toContain("Offline · seen 2h ago");
+    expect(offlineHeader.getAttribute("data-offline")).toBe("true");
   });
 
   it("keeps exactly one General block when an archived General project has an active chat", async () => {

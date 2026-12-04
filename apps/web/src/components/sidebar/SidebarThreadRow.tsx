@@ -618,6 +618,8 @@ type SortableThreadRowBag = Pick<
 >;
 
 export const draftSurfaceClassName = "bg-warning/4 hover:bg-warning/8";
+const leadAttentionSurfaceClassName =
+  "bg-warning-surface ring-1 ring-inset ring-warning/40 hover:bg-warning/16 dark:hover:bg-warning/24";
 export const draftPenClassName = "size-3 shrink-0 text-warning-foreground";
 
 /** A card's height in rem, from the lines it shows; summed in px at the 16px default. */
@@ -879,6 +881,36 @@ const NO_INTENT_PREFETCH = {
   onPointerDown: undefined,
 } as const;
 
+function SidebarLeadHostIcon(props: {
+  environmentId: EnvironmentId;
+  environmentLabel: string | null;
+  environmentMachine: EnvironmentMachineKind;
+}) {
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  if (props.environmentLabel === null || props.environmentId === primaryEnvironmentId) {
+    return null;
+  }
+  return (
+    <SharedTooltipTrigger
+      render={
+        <span
+          role="img"
+          aria-label={props.environmentLabel}
+          className="inline-flex shrink-0 items-center"
+        />
+      }
+      side="top"
+      label={props.environmentLabel}
+    >
+      <EnvironmentMachineIcon
+        aria-hidden
+        kind={props.environmentMachine}
+        className="size-3.5 shrink-0 text-sidebar-muted-foreground"
+      />
+    </SharedTooltipTrigger>
+  );
+}
+
 export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
   const gt = useGT();
   const messages = useMessages();
@@ -908,7 +940,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const canOperateThread = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
   const canTriageThread = !useEnvironmentScopeDenied(
     thread.environmentId,
@@ -2259,6 +2290,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   if (props.leadDetails !== undefined) {
     const isCard = variant === "card";
     const leadDisplayTitle = displayProjectLeadTitle(thread.title, props.projectDisplayName);
+    // Ignore rolled-up subagent requests so only the PM's own attention states highlight the PM row.
+    const leadOwnStatus = resolveSidebarRowStatus({
+      ...thread,
+      lastVisitedAt,
+      pendingSubagentRequest: null,
+    });
+    const leadNeedsAttention =
+      leadOwnStatus === "approval" ||
+      leadOwnStatus === "input" ||
+      leadOwnStatus === "request" ||
+      leadOwnStatus === "limited";
     const leadMarkerLabel =
       providerEntry !== null
         ? gt("Project lead · {provider}", { provider: providerEntry.displayName })
@@ -2314,26 +2356,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         ) : null}
       </span>
     );
-    const leadHostIcon =
-      props.environmentLabel !== null && thread.environmentId !== primaryEnvironmentId ? (
-        <SharedTooltipTrigger
-          render={
-            <span
-              role="img"
-              aria-label={props.environmentLabel}
-              className="inline-flex shrink-0 items-center"
-            />
-          }
-          side="top"
-          label={props.environmentLabel}
-        >
-          <EnvironmentMachineIcon
-            aria-hidden
-            kind={props.environmentMachine}
-            className="size-3.5 shrink-0 text-sidebar-muted-foreground"
-          />
-        </SharedTooltipTrigger>
-      ) : null;
     return (
       <li
         data-thread-item={threadKey}
@@ -2354,11 +2376,21 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               tabIndex={0}
               data-sidebar-row={props.navigationKey ?? threadKey}
               data-sidebar-parent={props.navigationParent}
+              data-lead-attention={leadNeedsAttention ? "true" : undefined}
               aria-label={accessibility.label}
               aria-current={accessibility.current}
               data-testid={isCard ? "sidebar-row-card" : "sidebar-row-folder"}
               aria-busy={isRegeneratingTitle || undefined}
-              className={cn(rowSurfaceClassName, "flex h-8 items-center gap-1.5 px-2")}
+              className={cn(
+                rowSurfaceClassName,
+                "flex h-8 items-center gap-1.5 px-2",
+                leadNeedsAttention &&
+                  !isFileDragOver &&
+                  !props.sortable?.isDragging &&
+                  (props.isActive || isSelected || props.sweepAction !== null
+                    ? "ring-1 ring-inset ring-warning/40"
+                    : cn(leadAttentionSurfaceClassName, "text-sidebar-foreground")),
+              )}
               onClick={handleClick}
               onPointerEnter={intentPrefetch.onPointerEnter}
               onPointerLeave={intentPrefetch.onPointerLeave}
@@ -2388,7 +2420,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {props.leadDetails.summary}
             </span>
           ) : null}
-          {leadHostIcon}
+          <SidebarLeadHostIcon
+            environmentId={thread.environmentId}
+            environmentLabel={props.environmentLabel}
+            environmentMachine={props.environmentMachine}
+          />
           {renderTopLevelRightSlot(isCard, false)}
         </ThreadHoverCardTrigger>
       </li>
