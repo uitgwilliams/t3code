@@ -1738,6 +1738,7 @@
   "76b5803935a3adcd": "Ouvrir {label}",
   "2c550c1d3c7bb8ba": "Retirez des pièces jointes du brouillon avant de restaurer ce message. Un message peut contenir au maximum {max} pièces jointes.",
   "6112d1a87300d1d0": "Le message non envoyé n’a pas pu être restauré.",
+  "fd0a764b21fa1e88": "Le fil principal est indisponible. Envoyez directement avec !direct ou déverrouillez le fil.",
   "bf83acfba3fad1f7": "Le message n’a pas pu être envoyé.",
   "1d128057483bd6a3": "Une pièce jointe n’a pas pu être envoyée.",
   "5a7ed42a083e47bc": "{term, select, mr {Le worktree de la MR a des modifications locales et n’a pas pu se mettre à jour sur la tête de la MR. Résolvez-les avant de réessayer.} cr {Le worktree de la demande de modification a des modifications locales et n’a pas pu se mettre à jour sur la tête de la demande de modification. Résolvez-les avant de réessayer.} other {Le worktree de la PR a des modifications locales et n’a pas pu se mettre à jour sur la tête de la PR. Résolvez-les avant de réessayer.}}",
@@ -1787,7 +1788,6 @@
   "bdf11d0dcd29fc4c": "Impossible d’enregistrer le message en file d’attente",
   "b02695b75d8b050d": "Votre modification est toujours dans la zone de saisie.",
   "6ad508d2af838010": "Il a peut-être déjà démarré. Votre modification est toujours dans la zone de saisie.",
-  "fd0a764b21fa1e88": "Le fil principal est indisponible. Envoyez directement avec !direct ou déverrouillez le fil.",
   "2d3ad1215c5d8a52": "Cette connexion ne peut pas modifier les fils.",
   "078f6634ca385458": "L’environnement principal n’est pas connecté. Envoyez directement avec !direct ou déverrouillez le fil.",
   "2498db230c4b87b6": "Trop de contexte",
@@ -3832,6 +3832,15 @@
   "377aa4ea24aa0c3b": "Enregistrez la tâche pour obtenir son URL de webhook.",
   "b10990191d5d5b76": "Vérification de signature configurée sur bureau/web.",
   "adae883fd7189da7": "Chargement des tâches…",
+  "dd9328604018b6e3": [
+    "Repli de route de modèle : ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "aad195160532b3b8": "Repli de route de modèle",
   "6ad38baa7c6fc96e": [
     "La dernière exécution a échoué : ",
     {

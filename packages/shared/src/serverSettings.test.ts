@@ -1095,3 +1095,24 @@ describe("resolveSpeechPostProcessingModelSelection", () => {
     ).toBeNull();
   });
 });
+
+describe("scheduledTaskModelRouteCommand patch", () => {
+  it("replaces argv prefix whole and clears on null or empty array", () => {
+    const set = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      scheduledTaskModelRouteCommand: ["/usr/local/bin/router", "--mode", "fast"],
+    });
+    expect(set.scheduledTaskModelRouteCommand).toEqual(["/usr/local/bin/router", "--mode", "fast"]);
+    const replaced = applyServerSettingsPatch(set, {
+      scheduledTaskModelRouteCommand: ["/bin/other"],
+    });
+    expect(replaced.scheduledTaskModelRouteCommand).toEqual(["/bin/other"]);
+    const clearedNull = applyServerSettingsPatch(replaced, {
+      scheduledTaskModelRouteCommand: null,
+    });
+    expect(Object.hasOwn(clearedNull, "scheduledTaskModelRouteCommand")).toBe(false);
+    const clearedEmpty = applyServerSettingsPatch(replaced, {
+      scheduledTaskModelRouteCommand: [],
+    });
+    expect(Object.hasOwn(clearedEmpty, "scheduledTaskModelRouteCommand")).toBe(false);
+  });
+});

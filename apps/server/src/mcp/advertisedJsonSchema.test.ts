@@ -136,7 +136,7 @@ it("flattens schedule_task webhook filter items even when branches share an enum
             type: "array",
             items: {
               type: "string",
-              description: "Non-empty, without commas or surrounding whitespace.",
+              description: "Non-empty, no commas or outer spaces.",
             },
             minItems: 1,
           },
@@ -145,7 +145,7 @@ it("flattens schedule_task webhook filter items even when branches share an enum
     },
     required: ["op", "path"],
     description:
-      "Path: `headers.x-event` or `body.action`. String compare. Objects pass only 'exists'. A `[]` segment matches any array item. `notEquals` passes only if no item equals. `value`: string, string[] for 'in', omit for 'exists'.",
+      "Path e.g. headers.x-event/body.action ([] matches any item). String compare; objects only 'exists'; notEquals needs no match. value: string, string[] ('in'), omit ('exists').",
   });
   expect(filters?.items).not.toHaveProperty("anyOf");
 });

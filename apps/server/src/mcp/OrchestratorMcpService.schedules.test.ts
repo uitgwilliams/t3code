@@ -1,7 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -32,12 +32,29 @@ const dependencies = Layer.mergeAll(
     namedProjectsRoot: "/projects",
     isScratchProject: () => Effect.succeed(false),
   }),
-  Layer.mock(Projects.ProjectService)({}),
-  Layer.mock(Providers.ProviderRegistry)({}),
+  Layer.mock(Projects.ProjectService)({
+    getById: (id) =>
+      Effect.succeedSome({
+        id,
+        title: "Test project",
+        workspaceRoot: "/projects/test",
+        defaultModelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+      } as never),
+  }),
+  Layer.mock(Providers.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
   Layer.mock(ProviderAdapters.ProviderAdapterRegistryV2)({}),
-  Layer.mock(Threads.ThreadManagementService)({}),
-  Layer.mock(Launch.ThreadLaunchService)({}),
-  Layer.mock(Git.GitVcsDriver)({}),
+  Layer.mock(Threads.ThreadManagementService)({
+    getThreadShell: () => Effect.succeed(null),
+  }),
+  Layer.mock(Launch.ThreadLaunchService)({
+    launch: () => Effect.succeed({ threadId: ThreadId.make("thread:launched") } as never),
+    isNonGitProject: () => Effect.succeed(false),
+  }),
+  Layer.mock(Git.GitVcsDriver)({
+    resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+    resolveDefaultBranchName: () => Effect.succeed("main"),
+    resolveCommit: () => Effect.succeed({ sha: "deadbeef" } as never),
+  }),
   Layer.mock(Secrets.SecretRequests)({}),
   Layer.mock(RemoteDelegation.RemoteDelegation)({}),
   Layer.mock(Scheduler.Scheduler)({ register: () => Effect.void }),
@@ -88,4 +105,46 @@ it.effect("an MCP edit cannot recreate a concurrently deleted schedule", () =>
     expect((yield* schedules.list()).tasks).toEqual([]);
     expect(result._tag).toBe("Failure");
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "MCP schedule_task sets, preserves, clears modelRoute and list_scheduled_tasks exposes last run route state",
+  () =>
+    Effect.gen(function* () {
+      const schedules = yield* Schedules.ScheduledTaskService;
+      const mcp = yield* Mcp.OrchestratorMcpService.pipe(Effect.provide(Mcp.layer));
+      const projectId = ProjectId.make("project");
+
+      const created = yield* mcp.scheduleTask(client, {
+        projectId,
+        prompt: "Check alerts",
+        schedule: { type: "interval", everyMs: 60_000 },
+        modelRoute: { role: "worker", class: "cheap" },
+      });
+      expect(created.modelRoute).toEqual({ role: "worker", class: "cheap" });
+
+      // Omitted modelRoute on update preserves the stored route.
+      const renamed = yield* mcp.updateScheduledTask(client, {
+        scheduledTaskId: created.scheduledTaskId,
+        title: "Check alerts v2",
+      });
+      expect(renamed.modelRoute).toEqual({ role: "worker", class: "cheap" });
+
+      // Running with unset command records fallback state and exposes it via list_scheduled_tasks.
+      yield* schedules.runNow({ id: created.scheduledTaskId });
+      const listedAfterRun = yield* mcp.listScheduledTasks(client, {
+        scheduledTaskId: created.scheduledTaskId,
+      });
+      expect(listedAfterRun.tasks[0]?.modelRoute).toEqual({ role: "worker", class: "cheap" });
+      expect(listedAfterRun.tasks[0]?.resolvedModelSelection).toBeNull();
+      expect(listedAfterRun.tasks[0]?.modelRouteFallback).toBe(true);
+      expect(listedAfterRun.tasks[0]?.modelRouteError).toBe("resolver not configured");
+
+      // Passing modelRoute: null clears the route.
+      const cleared = yield* mcp.updateScheduledTask(client, {
+        scheduledTaskId: created.scheduledTaskId,
+        modelRoute: null,
+      });
+      expect(cleared.modelRoute).toBeUndefined();
+    }).pipe(Effect.provide(layer)),
 );

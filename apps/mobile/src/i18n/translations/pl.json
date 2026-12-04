@@ -1738,6 +1738,7 @@
   "76b5803935a3adcd": "Otwórz {label}",
   "2c550c1d3c7bb8ba": "Usuń załączniki ze szkicu przed przywróceniem tej wiadomości. Wiadomości mogą zawierać co najwyżej {max} załączników.",
   "6112d1a87300d1d0": "Nie udało się przywrócić niewysłanej wiadomości.",
+  "fd0a764b21fa1e88": "Wątek główny jest niedostępny. Wyślij bezpośrednio za pomocą !direct lub odblokuj wątek.",
   "bf83acfba3fad1f7": "Nie udało się wysłać wiadomości.",
   "1d128057483bd6a3": "Załącznika nie udało się wysłać.",
   "5a7ed42a083e47bc": "{term, select, mr {Worktree MR ma lokalne zmiany i nie udało się zaktualizować do head MR. Rozwiąż je przed ponowną próbą.} cr {Worktree zgłoszenia zmiany ma lokalne zmiany i nie udało się zaktualizować do head zgłoszenia zmiany. Rozwiąż je przed ponowną próbą.} other {Worktree PR ma lokalne zmiany i nie udało się zaktualizować do head PR. Rozwiąż je przed ponowną próbą.}}",
@@ -1787,7 +1788,6 @@
   "bdf11d0dcd29fc4c": "Nie udało się zapisać wiadomości w kolejce",
   "b02695b75d8b050d": "Twoja edycja jest nadal w kompozytorze.",
   "6ad508d2af838010": "Mogła już się rozpocząć. Twoja edycja jest nadal w kompozytorze.",
-  "fd0a764b21fa1e88": "Wątek główny jest niedostępny. Wyślij bezpośrednio za pomocą !direct lub odblokuj wątek.",
   "2d3ad1215c5d8a52": "To połączenie nie może zmieniać wątków.",
   "078f6634ca385458": "Środowisko wątku głównego nie jest połączone. Wyślij bezpośrednio za pomocą !direct lub odblokuj wątek.",
   "2498db230c4b87b6": "Za dużo kontekstu",
@@ -3839,6 +3839,15 @@
   "377aa4ea24aa0c3b": "Zapisz zadanie, aby otrzymać jego adres URL webhooka.",
   "b10990191d5d5b76": "Sprawdzanie podpisu skonfigurowane na desktopie/webie.",
   "adae883fd7189da7": "Wczytywanie zadań…",
+  "dd9328604018b6e3": [
+    "Awaryjna trasa modelu: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "aad195160532b3b8": "Awaryjna trasa modelu",
   "6ad38baa7c6fc96e": [
     "Ostatnie uruchomienie nie powiodło się: ",
     {

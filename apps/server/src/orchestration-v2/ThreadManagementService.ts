@@ -169,6 +169,8 @@ export interface ThreadManagementSendInput {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
+  /** Apply `modelSelection` to this run only without updating the thread's saved model. */
+  readonly preserveThreadModelSelection?: true;
   readonly mode: ThreadManagementSendMode;
   /** Start a new provider session; the orchestrator queues it instead of steering. */
   readonly freshContext?: boolean;
@@ -798,6 +800,27 @@ const make = Effect.gen(function* () {
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
     switch (command.type) {
+      case "thread.create":
+        return command.initialMessage === undefined
+          ? Effect.void
+          : Effect.gen(function* () {
+              yield* assertProviderInstanceEnabled({
+                projectId: command.projectId,
+                commandId: command.commandId,
+                instanceId: command.modelSelection.instanceId,
+              });
+              if (
+                command.initialMessage?.modelSelection !== undefined &&
+                command.initialMessage.modelSelection.instanceId !==
+                  command.modelSelection.instanceId
+              ) {
+                yield* assertProviderInstanceEnabled({
+                  projectId: command.projectId,
+                  commandId: command.commandId,
+                  instanceId: command.initialMessage.modelSelection.instanceId,
+                });
+              }
+            });
       case "thread.metadata.update":
         return command.continuation === undefined
           ? Effect.void
@@ -988,6 +1011,9 @@ const make = Effect.gen(function* () {
       text: input.text,
       attachments: input.attachments,
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+      ...(input.preserveThreadModelSelection
+        ? { preserveThreadModelSelection: true as const }
+        : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
       dispatchMode,

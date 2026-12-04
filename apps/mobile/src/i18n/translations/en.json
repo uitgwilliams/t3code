@@ -1738,6 +1738,7 @@
   "76b5803935a3adcd": "Open {label}",
   "2c550c1d3c7bb8ba": "Remove attachments from the draft before restoring this message. Messages can contain at most {max} attachments.",
   "6112d1a87300d1d0": "The unsent message could not be restored.",
+  "fd0a764b21fa1e88": "Lead thread is unavailable. Send directly with !direct or unlock the thread.",
   "bf83acfba3fad1f7": "The message could not be sent.",
   "1d128057483bd6a3": "An attachment could not upload.",
   "5a7ed42a083e47bc": "{term, select, mr {The MR worktree has local changes and could not update to the MR head. Resolve them before trying again.} cr {The change request worktree has local changes and could not update to the change request head. Resolve them before trying again.} other {The PR worktree has local changes and could not update to the PR head. Resolve them before trying again.}}",
@@ -1787,7 +1788,6 @@
   "bdf11d0dcd29fc4c": "Could not save the queued message",
   "b02695b75d8b050d": "Your edit is still in the composer.",
   "6ad508d2af838010": "It may have already started. Your edit is still in the composer.",
-  "fd0a764b21fa1e88": "Lead thread is unavailable. Send directly with !direct or unlock the thread.",
   "2d3ad1215c5d8a52": "This connection cannot change threads.",
   "078f6634ca385458": "Lead environment is not connected. Send directly with !direct or unlock the thread.",
   "2498db230c4b87b6": "Too much context",
@@ -3839,6 +3839,15 @@
   "377aa4ea24aa0c3b": "Save the task to get its webhook URL.",
   "b10990191d5d5b76": "Signature check configured on desktop/web.",
   "adae883fd7189da7": "Loading tasks…",
+  "dd9328604018b6e3": [
+    "Model route fallback: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "aad195160532b3b8": "Model route fallback",
   "6ad38baa7c6fc96e": [
     "Last run failed: ",
     {
