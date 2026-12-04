@@ -4169,6 +4169,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       nestedHub?: SidebarNestedHubOptions,
                       dimmed = false,
                       inShelf = true,
+                      hideHostIcon = false,
                     ) => {
                       const threadKey = scopedThreadKey(
                         scopeThreadRef(thread.environmentId, thread.id),
@@ -4262,6 +4263,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           environmentMachine={
                             environmentMachineById.get(thread.environmentId) ?? "server"
                           }
+                          hideHostIcon={hideHostIcon}
                           project={
                             projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null
                           }
@@ -4318,6 +4320,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       section: SidebarSection,
                       folderRow?: string,
                       inShelf = true,
+                      hideHostIcon = false,
                     ) => {
                       const key = projectLeadThreadKey(thread);
                       const group = byLead.get(key);
@@ -4338,6 +4341,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           undefined,
                           false,
                           inShelf,
+                          hideHostIcon,
                         );
                       }
                       const { lead } = group;
@@ -4411,6 +4415,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       for (const folder of projectFolders ?? []) {
                         if (isGeneralFolderGroup(folder.group) !== general) continue;
                         const folderRow = sidebarFolderRowId(folder.group.projectKey);
+                        const folderEnvironmentIds =
+                          folder.generalHosts === null
+                            ? [
+                                ...new Set(
+                                  leaderlessMemberProjects(
+                                    folder.group.memberProjects,
+                                    resolvedLeadProjectKeys,
+                                  ).map((project) => project.environmentId),
+                                ),
+                              ]
+                            : [];
                         const hosts =
                           folder.generalHosts !== null
                             ? folder.collapsed
@@ -4420,19 +4435,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   kind: host.machineKind,
                                 }))
                               : []
-                            : [
-                                ...new Set(
-                                  leaderlessMemberProjects(
-                                    folder.group.memberProjects,
-                                    resolvedLeadProjectKeys,
-                                  ).map((project) => project.environmentId),
-                                ),
-                              ].flatMap((id) => {
+                            : folderEnvironmentIds.flatMap((id) => {
                                 const name = environmentLabelById.get(id);
                                 return name
                                   ? [{ id, name, kind: environmentMachineById.get(id) ?? "server" }]
                                   : [];
                               });
+                        const singleShownHeaderHostId =
+                          folder.generalHosts === null &&
+                          folderEnvironmentIds.length === 1 &&
+                          hosts.length === 1 &&
+                          hosts[0]!.id !== primaryEnvironmentId
+                            ? hosts[0]!.id
+                            : null;
                         items.push(
                           <SidebarProjectFolderHeader
                             key={`project-folder:${folder.group.projectKey}`}
@@ -4567,7 +4582,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             : settledThreadKeys.has(key)
                               ? "settled"
                               : "active";
-                          items.push(renderLeadAwareRow(thread, section, folderRow));
+                          items.push(
+                            renderLeadAwareRow(
+                              thread,
+                              section,
+                              folderRow,
+                              true,
+                              singleShownHeaderHostId !== null &&
+                                thread.environmentId === singleShownHeaderHostId,
+                            ),
+                          );
                         }
                         if (showMore || folder.canShowLess) {
                           items.push(

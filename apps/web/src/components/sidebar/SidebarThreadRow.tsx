@@ -787,6 +787,7 @@ type SidebarThreadRowProps = {
   jumpLabel: string | null;
   environmentLabel: string | null;
   environmentMachine: EnvironmentMachineKind;
+  hideHostIcon?: boolean | undefined;
   project: EnvironmentProject | null;
   projectDisplayName: string | null;
   providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
@@ -1590,7 +1591,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       <ProjectFavicon project={props.project} className="size-4 shrink-0" />
     ) : null;
   const compactEnvironment =
-    props.environmentLabel === null ? null : (
+    props.environmentLabel === null || props.hideHostIcon ? null : (
       <SharedTooltipTrigger
         render={
           <span
@@ -2656,6 +2657,38 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     const multiline = variant === "folder-multiline" && !isOrdinaryFolderRow;
     const inFolder = inFolderVariant;
     const isDimmedRow = props.dimmed === true && !props.isActive && !isSelected;
+    const folderLeadingStatusIcon =
+      isOrdinaryFolderRow && topStatus !== null && !pendingSync ? (
+        isWokeStatus ? (
+          <span className="mr-0.5 inline-flex shrink-0 items-center">{leadOrChildStatusIcon}</span>
+        ) : (
+          <SharedTooltipTrigger
+            render={
+              <span
+                role="img"
+                aria-label={topStatus.label}
+                className={cn("mr-0.5 inline-flex shrink-0 items-center", topStatus.className)}
+              />
+            }
+            label={
+              leadOrChildDurationStart !== null ? (
+                <span className="inline-flex items-center gap-1">
+                  {topStatus.label}
+                  <WorkingDuration
+                    environmentId={thread.environmentId}
+                    startedAt={leadOrChildDurationStart}
+                  />
+                </span>
+              ) : (
+                topStatus.label
+              )
+            }
+          >
+            <TopStatusIcon icon={topStatus.icon} className="size-3.5" />
+          </SharedTooltipTrigger>
+        )
+      ) : null;
+    const rightSlotShowsWoke = !isOrdinaryFolderRow && (inFolder ? isWokeStatus : isWoke);
     return (
       <li
         data-thread-item={threadKey}
@@ -2731,6 +2764,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 isOrdinaryFolderRow ? "gap-1" : "gap-1.5",
               )}
             >
+              {folderLeadingStatusIcon}
               {draftIndicator}
               {title}
               {!multiline ? props.leadLabel : null}
@@ -2761,11 +2795,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 <span
                   className={cn(
                     "inline-flex justify-end tabular-nums text-secondary-label transition-opacity",
-                    !isWoke && "group-any-hover/sidebar-row:opacity-0",
+                    !rightSlotShowsWoke && "group-any-hover/sidebar-row:opacity-0",
                     compactEnvironment &&
                       (pendingSync ||
                         (variantAction === "unsnooze" && props.snoozeWakeLabelText !== null) ||
-                        (inFolder && topStatus)) &&
+                        (inFolder && !isOrdinaryFolderRow && topStatus)) &&
                       "mr-[3.125rem]",
                   )}
                 >
@@ -2779,7 +2813,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       <AlarmClockIcon aria-hidden className="size-3" />
                       {props.snoozeWakeLabelText}
                     </span>
-                  ) : (inFolder ? isWokeStatus : isWoke) ? (
+                  ) : rightSlotShowsWoke ? (
                     <SharedTooltipTrigger
                       holdPositionOnExit
                       render={
@@ -2801,7 +2835,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       }
                       label={props.leadRelated ? wokeLabel : <T>Dismiss Woke notification</T>}
                     />
-                  ) : inFolder && topStatus ? (
+                  ) : inFolder && !isOrdinaryFolderRow && topStatus ? (
                     // Folder rows have no status line, so the status takes the time slot.
                     <span
                       className={cn(
@@ -2833,7 +2867,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       onPointerDown={handleActionPointerDown}
                       className={cn(
                         "pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
-                        isWoke && "group-any-hover/sidebar-row:static",
+                        rightSlotShowsWoke && "group-any-hover/sidebar-row:static",
                       )}
                     >
                       <AlarmClockOffIcon className="mb-px size-3" />
@@ -2850,7 +2884,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         onPointerDown={handleActionPointerDown}
                         className={cn(
                           "pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
-                          isWoke && "group-any-hover/sidebar-row:static",
+                          rightSlotShowsWoke && "group-any-hover/sidebar-row:static",
                         )}
                       />
                     }
@@ -2873,7 +2907,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         onPointerDown={handleActionPointerDown}
                         className={cn(
                           "pointer-events-none absolute inset-y-0 right-0 -mr-2 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-2 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
-                          isWoke && "group-any-hover/sidebar-row:static",
+                          rightSlotShowsWoke && "group-any-hover/sidebar-row:static",
                         )}
                       />
                     }

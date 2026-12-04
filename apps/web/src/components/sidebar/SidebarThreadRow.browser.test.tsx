@@ -846,3 +846,187 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     expect(usePrimaryEnvironmentId).toHaveBeenCalled();
   });
 });
+
+describe("SidebarThreadRow project folder rows", () => {
+  it.each(["w-48", "w-64", "w-80"] as const)(
+    "places the status badge in its own slot before the title with no overlap at %s width",
+    async (widthClass) => {
+      using stack = new DisposableStack();
+      const style = document.createElement("style");
+      style.textContent = appCss;
+      document.head.append(style);
+      stack.defer(() => style.remove());
+
+      vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+      stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+      vi.mocked(useOpenPrLink).mockReturnValue(() => false);
+      stack.defer(() => vi.mocked(useOpenPrLink).mockRestore());
+      vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+      stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+      const projectId = ProjectId.make("project-bitlocker");
+      const doneThread = makeThreadFixture({
+        environmentId: REMOTE_ENV,
+        projectId,
+        id: ThreadId.make("bitlocker-done"),
+        title: "BitLocker Script Updates",
+        modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+        updatedAt: "2026-11-30T19:00:00.000Z",
+        lastVisitedAt: "2026-11-30T18:50:00.000Z",
+        runtime: null,
+        latestRun: {
+          runId: RunId.make("run-bitlocker-done"),
+          status: "completed",
+          requestedAt: "2026-11-30T18:55:00.000Z",
+          startedAt: "2026-11-30T18:55:00.000Z",
+          completedAt: "2026-11-30T18:58:00.000Z",
+          assistantMessageId: null,
+        },
+        pullRequests: [
+          {
+            host: "github.com",
+            repository: "uitgwilliams/UIT-Ninja-Bitlocker",
+            number: 34,
+            url: "https://github.com/uitgwilliams/UIT-Ninja-Bitlocker/pull/34",
+            source: "manual",
+            linkedAt: "2026-11-30T18:58:00.000Z",
+            snapshot: null,
+            stack: null,
+          },
+        ],
+      });
+      const workingThread = makeThreadFixture({
+        environmentId: REMOTE_ENV,
+        projectId,
+        id: ThreadId.make("bitlocker-working"),
+        title: "BitLocker Policy Rollout",
+        modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+        updatedAt: "2026-11-30T19:05:00.000Z",
+        runtime: {
+          status: "running",
+          activeRunId: null,
+          providerInstanceId: CLAUDE_ID,
+          providerName: "Claude",
+          lastError: null,
+          updatedAt: "2026-11-30T19:05:00.000Z",
+        },
+      });
+
+      await using screen = await render(
+        <ul className={`flex ${widthClass} flex-col gap-px`}>
+          <SidebarThreadRow
+            {...makeRowProps(doneThread)}
+            variant="folder"
+            environmentLabel="uit-gwserver"
+            environmentMachine="server"
+            hideHostIcon
+          />
+          <SidebarThreadRow
+            {...makeRowProps(workingThread)}
+            variant="folder"
+            environmentLabel="uit-gwserver"
+            environmentMachine="server"
+            hideHostIcon
+          />
+        </ul>,
+      );
+
+      for (const [thread, expectedLabel] of [
+        [doneThread, "Done"],
+        [workingThread, "Working"],
+      ] as const) {
+        const li = screen.container.querySelector<HTMLElement>(
+          `li[data-thread-item$=":${thread.id}"]`,
+        )!;
+        const row = li.querySelector<HTMLElement>('[data-testid="sidebar-row-folder"]')!;
+        const badge = row.querySelector<HTMLElement>(`[role="img"][aria-label="${expectedLabel}"]`);
+        const title = screen.getByText(thread.title, { exact: true }).element();
+
+        expect(badge).not.toBeNull();
+        const badgeRect = badge!.getBoundingClientRect();
+        const titleRect = title.getBoundingClientRect();
+        const rowRect = row.getBoundingClientRect();
+
+        // Dedicated slot before the title: zero overlap, same horizontal line.
+        expect(badgeRect.width).toBeGreaterThan(0);
+        expect(titleRect.width).toBeGreaterThan(0);
+        expect(badgeRect.right).toBeLessThanOrEqual(titleRect.left);
+        expect(Math.abs(centerY(badge!) - centerY(title))).toBeLessThanOrEqual(4);
+        expect(Math.abs(centerY(badge!) - centerY(row))).toBeLessThanOrEqual(4);
+        // No trailing vertical gap inside the li below the row.
+        expect(li.getBoundingClientRect().bottom - rowRect.bottom).toBeLessThanOrEqual(1);
+        // Right slot shows relative time rather than duplicating status text.
+        expect(row.textContent).not.toContain(expectedLabel);
+        expect(row.textContent).toContain("m");
+      }
+    },
+  );
+
+  it("hides the duplicate inline host icon when hideHostIcon is set, keeps it in the hover tooltip, and keeps it visible otherwise", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(useOpenPrLink).mockReturnValue(() => false);
+    stack.defer(() => vi.mocked(useOpenPrLink).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const projectId = ProjectId.make("project-host-dedupe");
+    const hiddenHostThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("folder-hide-host"),
+      title: "Single-host folder child",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    });
+    const visibleHostThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("folder-show-host"),
+      title: "Multi-host folder child",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    });
+
+    await using screen = await render(
+      <TooltipProvider>
+        <SharedTooltipProvider>
+          <ul className="w-72">
+            <SidebarThreadRow
+              {...makeRowProps(hiddenHostThread)}
+              variant="folder"
+              environmentLabel="uit-gwserver"
+              environmentMachine="server"
+              hideHostIcon
+            />
+            <SidebarThreadRow
+              {...makeRowProps(visibleHostThread)}
+              variant="folder"
+              environmentLabel="uit-gwserver"
+              environmentMachine="server"
+            />
+          </ul>
+        </SharedTooltipProvider>
+      </TooltipProvider>,
+    );
+
+    const hiddenRow = screen.container.querySelector<HTMLElement>(
+      `[data-thread-item$=":${hiddenHostThread.id}"] [data-sidebar-row]`,
+    )!;
+    const visibleRow = screen.container.querySelector<HTMLElement>(
+      `[data-thread-item$=":${visibleHostThread.id}"] [data-sidebar-row]`,
+    )!;
+
+    expect(hiddenRow.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
+    expect(visibleRow.querySelector('[role="img"][aria-label="uit-gwserver"]')).not.toBeNull();
+
+    await userEvent.hover(hiddenRow);
+    await expect.element(page.getByText("uit-gwserver", { exact: true })).toBeVisible();
+  });
+});
