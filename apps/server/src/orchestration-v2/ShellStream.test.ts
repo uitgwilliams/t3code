@@ -21,6 +21,7 @@ import {
   bufferShellLiveStream,
   coalesceShellApplicationEvents,
   composeShellStreamWithEnrichment,
+  createParentSubagentCountTracker,
   dedupeShellEnrichment,
   omitIdleSubagentShells,
   omitOlderSettledShells,
@@ -217,6 +218,17 @@ describe("omitIdleSubagentShells", () => {
         omitted.subagentThreadIds,
       ),
     ).toBe(false);
+  });
+
+  it("preserves parent unsettledFinishedSubagentCount while omitting idle direct subagents", () => {
+    const threads = [
+      row("root", null, { unsettledFinishedSubagentCount: 2 }),
+      row("idle-a", "root"),
+      row("idle-b", "root"),
+    ];
+    const trimmed = omitIdleSubagentShells(threads);
+    expect(trimmed.map((thread) => thread.id)).toEqual(["root"]);
+    expect(trimmed[0]?.unsettledFinishedSubagentCount).toBe(2);
   });
 });
 
@@ -742,4 +754,138 @@ describe("skipUnchangedThreadShells", () => {
         expect(sent).toEqual([1, 3]);
       }),
   );
+
+  it.effect("never drops a thread.updated delta carrying an updated parentThread", () =>
+    Effect.gen(function* () {
+      const child = shell("child", {
+        lineage: {
+          parentThreadId: ThreadId.make("parent"),
+          relationshipToParent: "subagent",
+          rootThreadId: ThreadId.make("parent"),
+        },
+      });
+      const parentCount1 = shell("parent", { unsettledFinishedSubagentCount: 1 });
+      const sent = yield* run([
+        updated(1, child),
+        {
+          kind: "thread.updated",
+          sequence: 2,
+          location: "active",
+          thread: child,
+          parentThread: parentCount1,
+        },
+      ]);
+      expect(sent).toEqual([1, 2]);
+    }),
+  );
+});
+
+describe("parent subagent count deltas", () => {
+  const threadEvent = (
+    sequence: number,
+    threadId: string,
+    type: string,
+    payload: Record<string, unknown>,
+  ) =>
+    toShellApplicationEvent({
+      sequence,
+      event: { threadId: ThreadId.make(threadId), type, payload },
+    } as unknown as ApplicationStoredEvent);
+
+  const subagentPayload = (parentId: string, creationSource: "mcp" | "provider" = "mcp") => ({
+    creationSource,
+    lineage: {
+      parentThreadId: ThreadId.make(parentId),
+      relationshipToParent: "subagent",
+      rootThreadId: ThreadId.make(parentId),
+    },
+  });
+
+  it("marks only count-changing subagent events and preserves flags across coalescing", () => {
+    const settled = threadEvent(1, "child", "thread.settled", subagentPayload("parent"));
+    const renamed = threadEvent(2, "child", "thread.metadata-updated", subagentPayload("parent"));
+    const providerSettled = threadEvent(
+      3,
+      "native",
+      "thread.settled",
+      subagentPayload("parent", "provider"),
+    );
+    const rootSettled = threadEvent(4, "root", "thread.settled", {
+      creationSource: "web",
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "root" },
+    });
+    const runRunning = threadEvent(5, "child", "run.updated", { status: "running" });
+    const runCompleted = threadEvent(6, "child", "run.updated", { status: "completed" });
+
+    expect("mayChangeParentSubagentCount" in settled && settled.mayChangeParentSubagentCount).toBe(
+      true,
+    );
+    expect("subagentParentThreadId" in settled ? settled.subagentParentThreadId : undefined).toBe(
+      "parent",
+    );
+    expect("mayChangeParentSubagentCount" in renamed).toBe(false);
+    expect("mayChangeParentSubagentCount" in providerSettled).toBe(false);
+    expect("mayChangeParentSubagentCount" in rootSettled).toBe(false);
+    expect("mayChangeParentSubagentCount" in runRunning).toBe(false);
+    expect(
+      "mayChangeParentSubagentCount" in runCompleted && runCompleted.mayChangeParentSubagentCount,
+    ).toBe(true);
+
+    // Coalescing a count-changing transition with a later title update preserves the parent flag.
+    const coalesced = coalesceShellApplicationEvents([settled, renamed]);
+    expect(coalesced).toHaveLength(1);
+    const merged = coalesced[0]!;
+    expect("event" in merged && merged.mayChangeParentSubagentCount).toBe(true);
+    expect("event" in merged ? merged.subagentParentThreadId : undefined).toBe("parent");
+  });
+
+  it("tracks parent counts so unchanged parents are not re-attached", () => {
+    const tracker = createParentSubagentCountTracker();
+    const parent = (count?: number) =>
+      shellFixture({
+        id: ThreadId.make("parent"),
+        ...(count === undefined ? {} : { unsettledFinishedSubagentCount: count }),
+      });
+
+    tracker.seedFromSnapshot([parent()]);
+    expect(tracker.shouldAttachParent(parent())).toBe(false);
+    expect(tracker.shouldAttachParent(parent(1))).toBe(true);
+    expect(tracker.shouldAttachParent(parent(1))).toBe(false);
+    expect(tracker.shouldAttachParent(parent())).toBe(true);
+    expect(tracker.shouldAttachParent(parent())).toBe(false);
+
+    // Resumed stream without a snapshot baseline attaches once so a 1 -> 0 drop reaches the client.
+    const resumed = createParentSubagentCountTracker();
+    expect(resumed.shouldAttachParent(parent())).toBe(true);
+    expect(resumed.shouldAttachParent(parent())).toBe(false);
+    expect(resumed.shouldAttachParent(parent(1))).toBe(true);
+  });
+
+  it("attaches active parentThread on thread.updated and thread.removed and skips archived parents", () => {
+    const stored = threadEvent(10, "child", "thread.deleted", subagentPayload("parent"));
+    if ("aggregateKind" in stored) throw new Error("expected thread event");
+    const activeParent = shellFixture({
+      id: ThreadId.make("parent"),
+      unsettledFinishedSubagentCount: 1,
+    });
+    const archivedParent = shellFixture({
+      id: ThreadId.make("parent"),
+      archivedAt: DateTime.makeUnsafe(0),
+    });
+
+    const removed = shellStreamItemFromThreadShell({
+      stored,
+      shell: null,
+      parentThread: activeParent,
+    });
+    expect(removed.kind).toBe("thread.removed");
+    expect(removed.parentThread).toBe(activeParent);
+
+    const removedArchivedParent = shellStreamItemFromThreadShell({
+      stored,
+      shell: null,
+      parentThread: archivedParent,
+    });
+    expect("parentThread" in removedArchivedParent).toBe(false);
+  });
 });

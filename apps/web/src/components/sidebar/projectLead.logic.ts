@@ -294,16 +294,28 @@ function flattenSubagentNodes(nodes: readonly LeadSubagentNode[], out: LeadThrea
   }
 }
 
+function isCountedSameHostFinishedSubagent(node: LeadSubagentNode): boolean {
+  return (
+    node.kind === "worker" &&
+    node.thread.delegatedFrom == null &&
+    node.thread.lineage.relationshipToParent === "subagent" &&
+    node.thread.settledOverride !== "settled"
+  );
+}
+
 export function countLeadHubStates(
   subagents: readonly LeadSubagentNode[],
   projectThreadCount: number,
+  serverUnsettledFinishedSubagentCount?: number,
 ): LeadHubCounts {
   let working = 0;
   let waiting = 0;
-  let finished = 0;
+  let sameHostUnsettledFinished = 0;
+  let otherFinished = 0;
   for (const node of subagents) {
     if (node.finished) {
-      finished += 1;
+      if (isCountedSameHostFinishedSubagent(node)) sameHostUnsettledFinished += 1;
+      else otherFinished += 1;
       continue;
     }
     switch (resolveSidebarThreadStatus(node.thread)) {
@@ -318,10 +330,17 @@ export function countLeadHubStates(
         waiting += 1;
         break;
       default:
-        finished += 1;
+        if (isCountedSameHostFinishedSubagent(node)) sameHostUnsettledFinished += 1;
+        else otherFinished += 1;
         break;
     }
   }
+  const serverCount =
+    serverUnsettledFinishedSubagentCount !== undefined &&
+    Number.isFinite(serverUnsettledFinishedSubagentCount)
+      ? Math.max(0, Math.floor(serverUnsettledFinishedSubagentCount))
+      : 0;
+  const finished = Math.max(sameHostUnsettledFinished, serverCount) + otherFinished;
   return {
     working,
     waiting,
@@ -332,7 +351,9 @@ export function countLeadHubStates(
 }
 
 export function visibleLeadHub(
-  group: Pick<LeadGroupPlan, "subagents" | "projectThreads">,
+  group: Pick<LeadGroupPlan, "subagents" | "projectThreads"> & {
+    readonly lead?: Pick<LeadThread, "unsettledFinishedSubagentCount">;
+  },
   input: {
     readonly currentThreadKey: string | null;
     readonly expanded: boolean;
@@ -358,7 +379,11 @@ export function visibleLeadHub(
     ...item,
     subagents: filterSubagentTree(item.subagents, input.currentThreadKey, nowMs, retentionMs),
   }));
-  const counts = countLeadHubStates(retainedSubagents, retainedProjectThreads.length);
+  const counts = countLeadHubStates(
+    retainedSubagents,
+    retainedProjectThreads.length,
+    group.lead?.unsettledFinishedSubagentCount,
+  );
   const hasSubagents = retainedSubagents.length > 0;
   const hasProjectThreads = retainedProjectThreads.length > 0;
 

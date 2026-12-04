@@ -12611,4 +12611,288 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
     }),
   );
+
+  it.effect(
+    "counts unsettled finished direct subagent children on parent shells across lifecycle transitions",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = DateTime.makeUnsafe("2026-10-08T12:00:00.000Z");
+        const projectId = ProjectId.make("project:unsettled-finished-subagents");
+        const parentId = ThreadId.make("thread:ufsc:parent");
+        const childAId = ThreadId.make("thread:ufsc:child-a");
+        const childBId = ThreadId.make("thread:ufsc:child-b");
+        const providerChildId = ThreadId.make("thread:ufsc:provider-child");
+        const grandchildId = ThreadId.make("thread:ufsc:grandchild");
+
+        let seq = 0;
+        const nextEventId = (label: string) => EventId.make(`event:ufsc:${++seq}:${label}`);
+        const baseThread = (
+          id: ThreadId,
+          overrides: {
+            readonly parentThreadId?: ThreadId | null;
+            readonly rootThreadId?: ThreadId;
+            readonly creationSource?: "web" | "mcp" | "provider";
+            readonly settledOverride?: "settled" | "active" | null;
+            readonly settledAt?: DateTime.Utc | null;
+            readonly archivedAt?: DateTime.Utc | null;
+            readonly deletedAt?: DateTime.Utc | null;
+          } = {},
+        ) => ({
+          createdBy: overrides.parentThreadId ? ("agent" as const) : ("user" as const),
+          creationSource:
+            overrides.creationSource ??
+            (overrides.parentThreadId ? ("mcp" as const) : ("web" as const)),
+          id,
+          projectId,
+          title: id,
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            parentThreadId: overrides.parentThreadId ?? null,
+            relationshipToParent: overrides.parentThreadId ? ("subagent" as const) : null,
+            rootThreadId: overrides.rootThreadId ?? parentId,
+          },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: overrides.archivedAt ?? null,
+          settledOverride: overrides.settledOverride ?? null,
+          settledAt: overrides.settledAt ?? null,
+          lastVisitedAt: null,
+          deletedAt: overrides.deletedAt ?? null,
+        });
+
+        const createThread = (id: ThreadId, overrides?: Parameters<typeof baseThread>[1]) =>
+          store.apply({
+            id: nextEventId(`create-${id}`),
+            type: "thread.created",
+            threadId: id,
+            occurredAt: now,
+            payload: baseThread(id, overrides),
+          });
+
+        const upsertRun = (
+          threadId: ThreadId,
+          runId: RunId,
+          ordinal: number,
+          status: "running" | "completed" | "failed",
+          create: boolean,
+        ) =>
+          store.apply({
+            id: nextEventId(`run-${threadId}-${ordinal}-${status}`),
+            type: create ? "run.created" : "run.updated",
+            threadId,
+            runId,
+            nodeId: NodeId.make(`node:${runId}`),
+            driver,
+            providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:${runId}`),
+              rootNodeId: NodeId.make(`node:${runId}`),
+              activeAttemptId: null,
+              status,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: status === "running" ? null : now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+
+        const readParentShells = Effect.gen(function* () {
+          const single = yield* store.getThreadShell(parentId);
+          const listed = (yield* store.getShellSnapshot()).threads.find(
+            (row) => row.id === parentId,
+          );
+          return [single, listed] as const;
+        });
+
+        yield* createThread(parentId);
+        yield* createThread(childAId, { parentThreadId: parentId });
+        yield* createThread(childBId, { parentThreadId: parentId });
+        yield* createThread(providerChildId, {
+          parentThreadId: parentId,
+          creationSource: "provider",
+        });
+        yield* createThread(grandchildId, { parentThreadId: childAId });
+
+        // Fresh subagents with no runs yet do not count; field is omitted at 0.
+        for (const shell of yield* readParentShells) {
+          assert.isDefined(shell);
+          assert.notProperty(shell, "unsettledFinishedSubagentCount");
+        }
+
+        // A running subagent is not finished.
+        const runA1 = RunId.make("run:ufsc:a1");
+        yield* upsertRun(childAId, runA1, 1, "running", true);
+        for (const shell of yield* readParentShells) {
+          assert.notProperty(shell, "unsettledFinishedSubagentCount");
+        }
+
+        // Finishing childA raises the count to 1; provider-native and grandchild finishes are excluded.
+        yield* upsertRun(childAId, runA1, 1, "completed", false);
+        yield* upsertRun(providerChildId, RunId.make("run:ufsc:p1"), 1, "completed", true);
+        yield* upsertRun(grandchildId, RunId.make("run:ufsc:g1"), 1, "completed", true);
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 1);
+        }
+
+        // Finishing childB (failed terminal run) raises the count to 2.
+        const runB1 = RunId.make("run:ufsc:b1");
+        yield* upsertRun(childBId, runB1, 1, "failed", true);
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 2);
+        }
+
+        // A pending runtime request makes childB live again until resolved.
+        const requestId = RuntimeRequestId.make("req:ufsc:b1");
+        yield* store.apply({
+          id: nextEventId("req-pending"),
+          type: "runtime-request.updated",
+          threadId: childBId,
+          runId: runB1,
+          nodeId: NodeId.make(`node:${runB1}`),
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: requestId,
+            nodeId: NodeId.make(`node:${runB1}`),
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: now,
+            resolvedAt: null,
+          },
+        });
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 1);
+        }
+        yield* store.apply({
+          id: nextEventId("req-resolved"),
+          type: "runtime-request.updated",
+          threadId: childBId,
+          runId: runB1,
+          nodeId: NodeId.make(`node:${runB1}`),
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: requestId,
+            nodeId: NodeId.make(`node:${runB1}`),
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status: "resolved",
+            responseCapability: { type: "message" },
+            createdAt: now,
+            resolvedAt: now,
+          },
+        });
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 2);
+        }
+
+        // Settling childA drops the count; unsettling raises it back.
+        yield* store.apply({
+          id: nextEventId("settle-a"),
+          type: "thread.settled",
+          threadId: childAId,
+          occurredAt: now,
+          payload: baseThread(childAId, {
+            parentThreadId: parentId,
+            settledOverride: "settled",
+            settledAt: now,
+          }),
+        });
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 1);
+        }
+        yield* store.apply({
+          id: nextEventId("unsettle-a"),
+          type: "thread.unsettled",
+          threadId: childAId,
+          occurredAt: now,
+          payload: baseThread(childAId, {
+            parentThreadId: parentId,
+            settledOverride: "active",
+            settledAt: null,
+          }),
+        });
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 2);
+        }
+
+        // Starting a new run on childA drops the count while live, then rises on finish.
+        const runA2 = RunId.make("run:ufsc:a2");
+        yield* upsertRun(childAId, runA2, 2, "running", true);
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 1);
+        }
+        yield* upsertRun(childAId, runA2, 2, "completed", false);
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 2);
+        }
+
+        // Verify getThreadShell uses root_thread_idx in a single batched query (no per-thread scan).
+        const { statements, tracer } = traceSqlStatements();
+        assert.equal(
+          (yield* store.getThreadShell(parentId).pipe(Effect.withTracer(tracer)))
+            ?.unsettledFinishedSubagentCount,
+          2,
+        );
+        const countQueries = statements.filter((statement) =>
+          statement.includes("GROUP BY parent_thread_id"),
+        );
+        assert.lengthOf(countQueries, 1);
+        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${countQueries[0]!}`,
+        )).map((row) => row.detail);
+        assert.isTrue(
+          plan.some((detail) =>
+            detail.includes("orchestration_v2_projection_threads_root_thread_idx"),
+          ),
+          `Expected root_thread_idx in plan: ${plan.join(" | ")}`,
+        );
+
+        // Archiving childA drops the count to 1; deleting childB drops it to 0 and omits the key.
+        yield* store.apply({
+          id: nextEventId("archive-a"),
+          type: "thread.archived",
+          threadId: childAId,
+          occurredAt: now,
+          payload: baseThread(childAId, { parentThreadId: parentId, archivedAt: now }),
+        });
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 1);
+        }
+        yield* store.apply({
+          id: nextEventId("delete-b"),
+          type: "thread.deleted",
+          threadId: childBId,
+          occurredAt: now,
+          payload: baseThread(childBId, { parentThreadId: parentId, deletedAt: now }),
+        });
+        for (const shell of yield* readParentShells) {
+          assert.isDefined(shell);
+          assert.notProperty(shell, "unsettledFinishedSubagentCount");
+        }
+      }),
+  );
 });
