@@ -12,10 +12,8 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
-import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
 
@@ -82,7 +80,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   },
 );
 
-it.effect("applies 64 MiB cache_size and runs bounded optimize on open, cadence, and close", () => {
+it.effect("applies 64 MiB cache_size and drops planner statistics a database already has", () => {
   const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sqlite-stats-"));
   const dbPath = NodePath.join(tempDir, "state.sqlite");
   const persistence = () =>
@@ -92,59 +90,69 @@ it.effect("applies 64 MiB cache_size and runs bounded optimize on open, cadence,
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`PRAGMA journal_mode = WAL;`;
-      yield* sql`CREATE TABLE opt_probe(id TEXT PRIMARY KEY, val TEXT)`;
-      yield* sql`CREATE INDEX opt_probe_val_idx ON opt_probe(val)`;
-      for (let i = 0; i < 20; i++) {
-        yield* sql`INSERT INTO opt_probe VALUES (${`id-${i}`}, ${`val-${i}`})`;
-      }
+      yield* sql`CREATE TABLE walk_probe(node_id TEXT PRIMARY KEY, parent_node_id TEXT)`;
+      yield* sql`INSERT INTO walk_probe VALUES ('node-1', NULL), ('node-2', 'node-1')`;
+      // Stats from a nearly empty table, as an older build collected on a new install.
+      yield* sql`ANALYZE walk_probe`;
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
 
-    const optimized = yield* Queue.unbounded<void>();
+    let optimizeSpans = 0;
     const tracer = Tracer.make({
       span(options) {
-        const span = new Tracer.NativeSpan(options);
-        if (options.name !== "Sqlite.optimize") return span;
-        const end = span.end.bind(span);
-        span.end = (endTime, exit) => {
-          end(endTime, exit);
-          Queue.offerUnsafe(optimized, undefined);
-        };
-        return span;
+        if (options.name === "Sqlite.optimize") optimizeSpans += 1;
+        return new Tracer.NativeSpan(options);
       },
     });
 
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       assert.deepEqual(yield* sql`PRAGMA cache_size`, [{ cache_size: -65536 }]);
-
-      yield* Queue.take(optimized);
-      const initialStats = yield* sql<{ readonly idx: string; readonly stat: string }>`
-        SELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'opt_probe' AND idx = 'opt_probe_val_idx'
+      const stats = yield* sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count FROM sqlite_stat1
       `;
-      assert.deepEqual(initialStats, [{ idx: "opt_probe_val_idx", stat: "20 1" }]);
+      assert.equal(stats[0]?.count, 0);
+
+      const explainWalk = sql<{ readonly detail: string }>`
+        EXPLAIN QUERY PLAN
+        WITH RECURSIVE retained(node_id) AS (
+          SELECT 'node-2'
+          UNION
+          SELECT parent.parent_node_id FROM walk_probe AS parent
+          INNER JOIN retained ON parent.node_id = retained.node_id
+        )
+        SELECT node_id FROM retained
+      `;
+      // Warm a read-only WAL reader worker before growth; stale stats would leave it scanning.
+      const readerBefore = yield* NodeSqliteClient.readOnly(explainWalk);
+      assert.include(
+        readerBefore.map((row) => row.detail),
+        "SEARCH parent USING INDEX sqlite_autoindex_walk_probe_1 (node_id=?)",
+      );
 
       yield* sql.withTransaction(
         Effect.forEach(
-          Array.from({ length: 250 }, (_, i) => i + 20),
-          (i) => sql`INSERT INTO opt_probe VALUES (${`id-${i}`}, ${`val-${i}`})`,
+          Array.from({ length: 200 }, (_, i) => i + 3),
+          (i) => sql`INSERT INTO walk_probe VALUES (${`node-${i}`}, ${`node-${i - 1}`})`,
         ),
       );
-      yield* sql`SELECT id FROM opt_probe WHERE val = 'val-100'`;
 
-      yield* TestClock.adjust("4 hours");
-      yield* Queue.take(optimized);
-      const refreshedStats = yield* sql<{ readonly idx: string; readonly stat: string }>`
-        SELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'opt_probe' AND idx = 'opt_probe_val_idx'
-      `;
-      assert.deepEqual(refreshedStats, [{ idx: "opt_probe_val_idx", stat: "270 1" }]);
+      const writerPlan = yield* explainWalk;
+      assert.include(
+        writerPlan.map((row) => row.detail),
+        "SEARCH parent USING INDEX sqlite_autoindex_walk_probe_1 (node_id=?)",
+      );
+      const readerAfter = yield* NodeSqliteClient.readOnly(explainWalk);
+      assert.include(
+        readerAfter.map((row) => row.detail),
+        "SEARCH parent USING INDEX sqlite_autoindex_walk_probe_1 (node_id=?)",
+      );
     }).pipe(
       Effect.provide(persistence()),
       Effect.withTracer(tracer),
       Effect.withTracerEnabled(true),
     );
 
-    // Closing the persistence scope runs a final PRAGMA optimize.
-    yield* Queue.take(optimized);
+    assert.equal(optimizeSpans, 0);
   }).pipe(
     Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),
   );

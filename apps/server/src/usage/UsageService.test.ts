@@ -4704,4 +4704,149 @@ describe("UsageService", () => {
         );
       }),
   );
+
+  it.effect(
+    "persists promptly when an unpersisted transcript disappears while still throttling live files",
+    () =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        const ephemeral = NodePath.join(NodePath.dirname(transcript), "ephemeral.jsonl");
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const persisted = yield* Queue.unbounded<void>();
+          let writes = 0;
+          const trackedFs: FileSystem.FileSystem = {
+            ...fs,
+            rename: (oldPath, newPath) =>
+              fs.rename(oldPath, newPath).pipe(
+                Effect.tap(() =>
+                  newPath === scanCachePath
+                    ? Effect.sync(() => {
+                        writes += 1;
+                      }).pipe(Effect.andThen(Queue.offer(persisted, undefined)))
+                    : Effect.void,
+                ),
+              ),
+          };
+
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, trackedFs),
+          );
+
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 1);
+
+          // Live file inside the throttle window defers persistence.
+          yield* Effect.promise(() => NodeFSP.writeFile(ephemeral, claudeLine(2, 7)));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+          assert.strictEqual(writes, 1);
+
+          // Once that unpersisted transcript disappears, the cache is its only copy and persists promptly.
+          yield* Effect.promise(() => NodeFSP.rm(ephemeral));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 2);
+
+          // Simulate a crash before shutdown: a fresh service recovers the deleted transcript from disk.
+          const restarted = yield* UsageService.make;
+          assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 12);
+
+          // Already-persisted deleted transcripts do not defeat throttling for still-present files.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(3, 9)));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 21);
+          assert.strictEqual(writes, 2);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({ prefix: "usage-service-persist-cache-only", home, settings }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "stops in-flight scans on shutdown so no delayed persist timer is armed after the finalizer",
+    () =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        const projectsDir = NodePath.join(home, "claude", "projects");
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const realProjectsDir = yield* fs.realPath(projectsDir);
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const persisted = yield* Queue.unbounded<void>();
+          const scanPaused = yield* Deferred.make<void>();
+          const releaseScan = yield* Deferred.make<void>();
+          let pauseNextDirCheck = false;
+          let writes = 0;
+          const trackedFs: FileSystem.FileSystem = {
+            ...fs,
+            exists: (targetPath) => {
+              if (pauseNextDirCheck && targetPath === realProjectsDir) {
+                pauseNextDirCheck = false;
+                return Deferred.succeed(scanPaused, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseScan)),
+                  Effect.andThen(fs.exists(targetPath)),
+                );
+              }
+              return fs.exists(targetPath);
+            },
+            rename: (oldPath, newPath) =>
+              fs.rename(oldPath, newPath).pipe(
+                Effect.tap(() =>
+                  newPath === scanCachePath
+                    ? Effect.sync(() => {
+                        writes += 1;
+                      }).pipe(Effect.andThen(Queue.offer(persisted, undefined)))
+                    : Effect.void,
+                ),
+              ),
+          };
+
+          const serviceScope = yield* Scope.make();
+          let serviceClosed = false;
+          yield* Effect.addFinalizer(() =>
+            serviceClosed ? Effect.void : Scope.close(serviceScope, Exit.void),
+          );
+          const service = yield* UsageService.make.pipe(
+            Scope.provide(serviceScope),
+            Effect.provideService(FileSystem.FileSystem, trackedFs),
+          );
+
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 1);
+
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+          pauseNextDirCheck = true;
+          const inflight = yield* Effect.forkChild(service.readSummary(WINDOW));
+          yield* Deferred.await(scanPaused);
+
+          serviceClosed = true;
+          yield* Scope.close(serviceScope, Exit.void);
+          yield* Deferred.succeed(releaseScan, undefined);
+
+          const exit = yield* Fiber.await(inflight);
+          assert.isTrue(Exit.isFailure(exit));
+
+          // Advancing past the throttle window must not fire any timer armed after shutdown.
+          yield* TestClock.adjust(Duration.millis(SCAN_CACHE_PERSIST_INTERVAL_MS));
+          yield* Effect.yieldNow;
+          assert.strictEqual(writes, 1);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({ prefix: "usage-service-shutdown-inflight", home, settings }),
+          ),
+        );
+      }),
+  );
 });

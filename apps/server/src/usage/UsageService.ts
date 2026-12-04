@@ -212,6 +212,8 @@ export const make = Effect.gen(function* () {
   const coveredSince = new Map<string, number>();
   const coverageKey = (source: TranscriptSource) => `${source.provider}\0${source.dir}`;
   let cacheDirty = false;
+  // Tracks the latest unpersisted fileCache entry per path so deleted files flush promptly.
+  const unpersistedFiles = new Map<string, CachedFile>();
   const cover = (source: TranscriptSource, windowStartMs: number) => {
     if ((coveredSince.get(coverageKey(source)) ?? Infinity) <= windowStartMs) return;
     coveredSince.set(coverageKey(source), windowStartMs);
@@ -559,10 +561,12 @@ export const make = Effect.gen(function* () {
   }).pipe(Effect.ignore);
 
   let lastPersistedAtMs: number | null = null;
+  let closed = false;
   // Clear dirty before encoding to retain concurrent changes; restore it on failure for retry.
   const persistCaches = Effect.gen(function* () {
     if (!cacheDirty) return;
     cacheDirty = false;
+    const persistingFiles = new Map(unpersistedFiles);
     lastPersistedAtMs = yield* Clock.currentTimeMillis;
     yield* Effect.sync(() =>
       writeScanCache(fileCache, {
@@ -571,6 +575,15 @@ export const make = Effect.gen(function* () {
       }),
     ).pipe(
       Effect.flatMap((contents) => writeCacheFile(scanCachePath, contents)),
+      Effect.andThen(
+        Effect.sync(() => {
+          for (const [filePath, entry] of persistingFiles) {
+            if (unpersistedFiles.get(filePath) === entry) {
+              unpersistedFiles.delete(filePath);
+            }
+          }
+        }),
+      ),
       Effect.andThen(
         Effect.suspend(() => {
           if (supersededFilesRemoved) return Effect.void;
@@ -587,6 +600,7 @@ export const make = Effect.gen(function* () {
   }).pipe(persistLock.withPermit, Effect.withSpan("UsageService.persistCaches"));
 
   const pendingPersists = new Set<Fiber.Fiber<void>>();
+  const activeScans = new Set<Fiber.Fiber<UsageSummary, UsageReadError>>();
   const forkPersist = Effect.forkDetach(persistCaches).pipe(
     Effect.map((fiber) => {
       pendingPersists.add(fiber);
@@ -607,9 +621,25 @@ export const make = Effect.gen(function* () {
     return fiber === undefined ? Effect.void : Fiber.interrupt(fiber);
   });
 
-  // Rate-limit whole-cache rewrites; dirty scans inside the window coalesce into one trailing flush.
+  const hasMissingUnpersistedFile = Effect.gen(function* () {
+    for (const filePath of unpersistedFiles.keys()) {
+      const exists = yield* fileSystem
+        .exists(filePath)
+        .pipe(Effect.catchCause(() => Effect.succeed(false)));
+      if (!exists && unpersistedFiles.has(filePath)) return true;
+    }
+    return false;
+  });
+
+  // Rate-limit whole-cache rewrites when source files still exist; persist promptly if an unpersisted
+  // file disappeared from disk (cache is its only copy) or if the service is already closing.
   const schedulePersist = Effect.gen(function* () {
     if (!cacheDirty) return;
+    if (closed) {
+      yield* cancelDelayedPersist;
+      yield* persistCaches;
+      return;
+    }
     const now = yield* Clock.currentTimeMillis;
     const remainingMs =
       lastPersistedAtMs === null
@@ -618,9 +648,18 @@ export const make = Effect.gen(function* () {
             SCAN_CACHE_PERSIST_INTERVAL_MS,
             lastPersistedAtMs + SCAN_CACHE_PERSIST_INTERVAL_MS - now,
           );
-    if (remainingMs <= 0) {
+    if (remainingMs <= 0 || (yield* hasMissingUnpersistedFile)) {
       yield* cancelDelayedPersist;
+      if (closed) {
+        yield* persistCaches;
+        return;
+      }
       yield* startPersist(now);
+      return;
+    }
+    if (closed) {
+      yield* cancelDelayedPersist;
+      yield* persistCaches;
       return;
     }
     if (delayedPersist !== undefined) return;
@@ -629,6 +668,7 @@ export const make = Effect.gen(function* () {
       Effect.andThen(
         Effect.gen(function* () {
           if (delayedPersist === fiber) delayedPersist = undefined;
+          if (closed) return;
           yield* startPersist(yield* Clock.currentTimeMillis);
         }),
       ),
@@ -642,10 +682,20 @@ export const make = Effect.gen(function* () {
 
   const awaitPersisted = Effect.gen(function* () {
     yield* cancelDelayedPersist;
-    yield* Effect.suspend(() => Fiber.awaitAll([...pendingPersists]));
+    while (pendingPersists.size > 0) {
+      yield* Fiber.awaitAll([...pendingPersists]);
+    }
     if (cacheDirty) yield* persistCaches;
   });
-  yield* Effect.addFinalizer(() => awaitPersisted);
+  yield* Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      closed = true;
+      while (activeScans.size > 0) {
+        yield* Fiber.interruptAll([...activeScans]);
+      }
+      yield* awaitPersisted;
+    }),
+  );
 
   /**
    * Reads run concurrently, and the caller stores updates in walk order rather
@@ -835,11 +885,13 @@ export const make = Effect.gen(function* () {
         current === undefined ||
         isLaterRead(update.entry, current)
       ) {
-        fileCache.set(path, {
+        const nextEntry: CachedFile = {
           ...update.entry,
           records: correctedBatch(update.entry.records),
           tailRecords: correctedBatch(update.entry.tailRecords),
-        });
+        };
+        fileCache.set(path, nextEntry);
+        unpersistedFiles.set(path, nextEntry);
         cacheDirty = true;
       }
       return { path, records, malformedRecords };
@@ -849,7 +901,10 @@ export const make = Effect.gen(function* () {
       if (file.failed || !file.path.endsWith(".jsonl.zst")) continue;
       const originalPath = file.path.slice(0, -4);
       // A successfully read archive replaces the original's saved records and diagnostics.
-      if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) cacheDirty = true;
+      if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) {
+        unpersistedFiles.delete(originalPath);
+        cacheDirty = true;
+      }
     }
     const unread = failedPaths + read.filter((file) => file.failed).length;
     if (unread === 0) cover(source, windowStartMs);
@@ -1156,7 +1211,9 @@ export const make = Effect.gen(function* () {
         const tailRecords = correctedBatch(entry.tailRecords);
         if (records === entry.records && tailRecords === entry.tailRecords) continue;
         // Update the current entry by identity; a slow resolver cannot restore an older file.
-        fileCache.set(filePath, { ...entry, records, tailRecords });
+        const updated: CachedFile = { ...entry, records, tailRecords };
+        fileCache.set(filePath, updated);
+        unpersistedFiles.set(filePath, updated);
         cacheDirty = true;
       }
     }
@@ -1260,6 +1317,9 @@ export const make = Effect.gen(function* () {
           if (settings.usageHistoryRetentionDays === currentSettings.usageHistoryRetentionDays) {
             const pruned = pruneScanCache(fileCache, retentionCutoffMs);
             if (pruned > 0) {
+              for (const filePath of unpersistedFiles.keys()) {
+                if (!fileCache.has(filePath)) unpersistedFiles.delete(filePath);
+              }
               cacheDirty = true;
               // Pruned files are no longer saved, so nothing before the cutoff stays covered.
               for (const [key, since] of coveredSince) {
@@ -1346,7 +1406,7 @@ export const make = Effect.gen(function* () {
         inflightScans.set(key, created);
         // Detach so caller departure cannot cancel shared scans; finished scans warm the cache.
         // Register writes before releasing waiters, but start writing after delivering their summary.
-        yield* readWindow(input, settings, provisional).pipe(
+        const fiber = yield* readWindow(input, settings, provisional).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => inflightScans.delete(key)).pipe(
               Effect.andThen(Exit.isSuccess(exit) ? schedulePersist : Effect.void),
@@ -1355,6 +1415,8 @@ export const make = Effect.gen(function* () {
           ),
           Effect.forkDetach,
         );
+        activeScans.add(fiber);
+        fiber.addObserver(() => activeScans.delete(fiber));
         return created;
       }),
     );
