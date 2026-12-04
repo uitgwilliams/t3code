@@ -387,12 +387,19 @@ jobs:
           set -euo pipefail
           # Run each suite in its own process to release the module graph between shards.
           run_step="$GITHUB_WORKSPACE/scripts/ci/run-step.sh"
+          reports="$RUNNER_TEMP/ci-reports"
           bash "$run_step" --safe-output web-unit "Test Web (unit)" \
-            vp test run --passWithNoTests --project unit
+            vp test run --passWithNoTests --project unit \
+            --reporter=default --reporter=github-actions --reporter=json \
+            --outputFile.json="$reports/vitest-web-unit.json"
           bash "$run_step" --safe-output web-browser-1 "Test Web (browser 1/2)" \
-            vp test run --passWithNoTests --project browser --maxWorkers 2 --shard 1/2
+            vp test run --passWithNoTests --project browser --maxWorkers 2 --shard 1/2 \
+            --reporter=default --reporter=github-actions --reporter=json \
+            --outputFile.json="$reports/vitest-web-browser-1.json"
           bash "$run_step" --safe-output web-browser-2 "Test Web (browser 2/2)" \
-            vp test run --passWithNoTests --project browser --maxWorkers 3 --shard 2/2
+            vp test run --passWithNoTests --project browser --maxWorkers 3 --shard 2/2 \
+            --reporter=default --reporter=github-actions --reporter=json \
+            --outputFile.json="$reports/vitest-web-browser-2.json"
 
       - name: Publish failure summary
         if: failure()
@@ -527,8 +534,11 @@ jobs:
           T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
         run: |
           set -euo pipefail
+          reports="$RUNNER_TEMP/ci-reports"
           bash "$GITHUB_WORKSPACE/scripts/ci/run-step.sh" --safe-output test-server "Test Server" \
-            vp test run --fileParallelism --maxWorkers 4
+            vp test run --fileParallelism --maxWorkers 4 \
+            --reporter=default --reporter=github-actions --reporter=json \
+            --outputFile.json="$reports/vitest-test-server.json"
 
       - name: Save Vitest module cache
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
