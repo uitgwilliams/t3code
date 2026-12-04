@@ -485,12 +485,14 @@ jobs:
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
 
       - name: Install Chromium
+        id: chromium_install
         if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') && steps.chromium_cache.outputs.cache-hit != 'true' }}
         timeout-minutes: 5
         run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
 
       # Server tests launch Chromium through their own playwright-core, which can pin a different revision.
       - name: Install Chromium for server tests
+        id: server_chromium
         if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && steps.changes.outputs.test_server != 'false' }}
         timeout-minutes: 5
         run: |
@@ -501,6 +503,7 @@ jobs:
           fi
 
       - name: Ensure Chromium system dependencies
+        id: chromium_deps
         if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') }}
         uses: ./.github/actions/g3-ensure-chromium-deps
         timeout-minutes: 5
@@ -617,11 +620,11 @@ jobs:
             --reporter=default --reporter=github-actions --reporter=json \
             --outputFile.json="$reports/vitest-web-unit.json"
           bash "$run_step" --safe-output web-browser-1 "Test Web (browser 1/2)" \
-            vp test run --passWithNoTests --project browser --maxWorkers 4 --shard 1/2 \
+            vp test run --passWithNoTests --project browser --maxWorkers 3 --shard 1/2 \
             --reporter=default --reporter=github-actions --reporter=json \
             --outputFile.json="$reports/vitest-web-browser-1.json"
           bash "$run_step" --safe-output web-browser-2 "Test Web (browser 2/2)" \
-            vp test run --passWithNoTests --project browser --maxWorkers 4 --shard 2/2 \
+            vp test run --passWithNoTests --project browser --maxWorkers 3 --shard 2/2 \
             --reporter=default --reporter=github-actions --reporter=json \
             --outputFile.json="$reports/vitest-web-browser-2.json"
 
@@ -652,7 +655,7 @@ jobs:
       # spawning 576 cold processes.
       - name: Test Server
         id: test_server
-        if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && steps.changes.outputs.test_server != 'false' }}
+        if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && steps.changes.outputs.test_server != 'false' && steps.playwright_version.outcome == 'success' && steps.chromium_cache.outcome != 'failure' && steps.chromium_install.outcome != 'failure' && steps.server_chromium.outcome == 'success' && steps.chromium_deps.outcome == 'success' }}
         working-directory: apps/server
         timeout-minutes: 20
         env:
@@ -706,5 +709,5 @@ jobs:
           retention-days: 30
 
       - name: Require transfer measurements
-        if: success() && steps.changes.outputs.test_server != 'false'
+        if: ${{ !cancelled() && steps.test_server.outcome == 'success' }}
         run: test -f "${{ runner.temp }}/thread-transfer-result.json"
