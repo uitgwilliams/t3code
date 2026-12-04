@@ -81,23 +81,136 @@ jobs:
           check_free_mib "/tmp" "/tmp" 1024
 
       # Depth 2 brings the base commit ci-changes diffs against for pull requests.
-      # Explicit blob:limit=20m overrides sparse-checkout's implicit blob:none so `git fetch`
-      # transfers a normal packfile (with checkout's retry loop) and `git checkout` does zero
-      # promisor fetches, while still skipping the two 24 MiB iOS Vendor/*.a archives.
+      # Keep --filter=blob:none so uit-gwltp's blobs-only /run/bair-g3-objects alternate
+      # satisfies unchanged blobs (~4 MiB vs ~126 MiB with blob:limit=20m). Force HTTP/1.1
+      # and wrap both fetch and promisor checkout in per-attempt timeouts + retries so TLS
+      # handshake stalls (which bypass curl's lowSpeedTime) and degraded TCP flows recover.
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        timeout-minutes: 3
+        timeout-minutes: 8
         env:
-          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
-          GIT_HTTP_LOW_SPEED_TIME: "30"
-        with:
-          fetch-depth: 2
-          filter: blob:limit=20m
-          sparse-checkout: |
-            /*
-            !/.repos/
-            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
+          FETCH_DEPTH: "2"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ws="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is unset}"
+          [[ "$ws" != "/" ]]
+          mkdir -p "$ws"
+          cd "$ws"
+
+          git config --global --get-all safe.directory 2>/dev/null | grep -Fxq -- "$ws" ||
+            git config --global --add safe.directory "$ws"
+
+          server_url="${GITHUB_SERVER_URL:-https://github.com}"
+          server_url="${server_url%/}"
+          repo_url="${server_url}/${GITHUB_REPOSITORY}"
+          auth_cfg=$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/git-auth.XXXXXX")
+          chmod 600 "$auth_cfg"
+          trap 'rm -f -- "${auth_cfg:-}"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          git config --file "$auth_cfg" --add safe.directory "$ws"
+          if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+            basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+            printf '[http "%s/"]\n\textraHeader = AUTHORIZATION: basic %s\n' "$server_url" "$basic" >> "$auth_cfg"
+            unset basic
+          fi
+          unset GITHUB_TOKEN
+
+          case "$GITHUB_REF" in
+            refs/heads/*)
+              branch="${GITHUB_REF#refs/heads/}"
+              remote_ref="refs/remotes/origin/$branch"
+              checkout_args=(-B "$branch" "$remote_ref")
+              ;;
+            refs/pull/*)
+              remote_ref="refs/remotes/${GITHUB_REF#refs/}"
+              checkout_args=(--detach "$remote_ref")
+              ;;
+            *)
+              remote_ref="refs/remotes/origin/checkout-head"
+              checkout_args=(--detach "$remote_ref")
+              ;;
+          esac
+          refspec="+${GITHUB_SHA}:${remote_ref}"
+
+          echo "Checkout: ref=${GITHUB_REF} sha=${GITHUB_SHA} depth=${FETCH_DEPTH} alternates=${GIT_ALTERNATE_OBJECT_DIRECTORIES:-none}"
+          last_rc=1
+          last_phase="init"
+          for attempt in 1 2 3; do
+            chmod -R u+w "$ws" 2>/dev/null || true
+            find "$ws" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+
+            if (( attempt < 3 )); then
+              fetch_timeout=30
+              checkout_timeout=60
+              low_speed_limit=524288
+              low_speed_time=20
+            else
+              fetch_timeout=45
+              checkout_timeout=150
+              low_speed_limit=10240
+              low_speed_time=45
+            fi
+
+            git_opts=(
+              -c protocol.version=2
+              -c http.version=HTTP/1.1
+              -c "http.lowSpeedLimit=${low_speed_limit}"
+              -c "http.lowSpeedTime=${low_speed_time}"
+              -c credential.helper=
+              -c gc.auto=0
+            )
+
+            git init --quiet "$ws"
+            git remote add origin "$repo_url"
+            git config --local gc.auto 0
+            git config --local advice.detachedHead false
+            git config --local core.sparseCheckout true
+            git config --local core.sparseCheckoutCone false
+            mkdir -p .git/info
+            cat > .git/info/sparse-checkout <<'SPARSE'
+          /*
+          !/.repos/
+          !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          SPARSE
+
+            start_s=$SECONDS
+            last_phase="fetch"
+            last_rc=0
+            GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$auth_cfg" \
+              timeout --kill-after=10 "$fetch_timeout" \
+              git "${git_opts[@]}" fetch --no-tags --prune --no-recurse-submodules \
+              --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" || last_rc=$?
+            fetch_s=$(( SECONDS - start_s ))
+
+            if (( last_rc == 0 )); then
+              checkout_start=$SECONDS
+              last_phase="checkout"
+              GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$auth_cfg" \
+                timeout --kill-after=10 "$checkout_timeout" \
+                git "${git_opts[@]}" checkout --force "${checkout_args[@]}" || last_rc=$?
+              checkout_s=$(( SECONDS - checkout_start ))
+              if (( last_rc == 0 )); then
+                head_sha=$(git rev-parse HEAD)
+                if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+                  echo "::error::Checked out HEAD ${head_sha} does not match expected ${GITHUB_SHA}"
+                  exit 1
+                fi
+                echo "Checkout succeeded on attempt ${attempt} (fetch=${fetch_s}s checkout=${checkout_s}s head=${head_sha})"
+                exit 0
+              fi
+            fi
+
+            elapsed_s=$(( SECONDS - start_s ))
+            if (( attempt < 3 )); then
+              echo "::warning::Checkout attempt ${attempt} failed during ${last_phase} (exit ${last_rc} after ${elapsed_s}s); retrying"
+              sleep 2
+            fi
+          done
+
+          echo "::error::Checkout failed after 3 attempts (last phase: ${last_phase}, exit ${last_rc})"
+          exit "$last_rc"
 
       - name: Detect affected jobs
         id: changes
@@ -458,21 +571,136 @@ jobs:
           check_free_mib "runner temp" "$tmp_runner" 4096
           check_free_mib "/tmp" "/tmp" 1024
 
-      # Explicit blob:limit=20m avoids sparse-checkout's implicit blob:none promisor fetch
-      # during `git checkout` while still skipping the two 24 MiB iOS Vendor/*.a archives.
+      # Keep --filter=blob:none so uit-gwltp's blobs-only /run/bair-g3-objects alternate
+      # satisfies unchanged blobs (~4 MiB vs ~126 MiB with blob:limit=20m). Force HTTP/1.1
+      # and wrap both fetch and promisor checkout in per-attempt timeouts + retries so TLS
+      # handshake stalls (which bypass curl's lowSpeedTime) and degraded TCP flows recover.
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        timeout-minutes: 3
+        timeout-minutes: 8
         env:
-          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
-          GIT_HTTP_LOW_SPEED_TIME: "30"
-        with:
-          filter: blob:limit=20m
-          sparse-checkout: |
-            /*
-            !/.repos/
-            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
+          FETCH_DEPTH: "1"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ws="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is unset}"
+          [[ "$ws" != "/" ]]
+          mkdir -p "$ws"
+          cd "$ws"
+
+          git config --global --get-all safe.directory 2>/dev/null | grep -Fxq -- "$ws" ||
+            git config --global --add safe.directory "$ws"
+
+          server_url="${GITHUB_SERVER_URL:-https://github.com}"
+          server_url="${server_url%/}"
+          repo_url="${server_url}/${GITHUB_REPOSITORY}"
+          auth_cfg=$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/git-auth.XXXXXX")
+          chmod 600 "$auth_cfg"
+          trap 'rm -f -- "${auth_cfg:-}"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          git config --file "$auth_cfg" --add safe.directory "$ws"
+          if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+            basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+            printf '[http "%s/"]\n\textraHeader = AUTHORIZATION: basic %s\n' "$server_url" "$basic" >> "$auth_cfg"
+            unset basic
+          fi
+          unset GITHUB_TOKEN
+
+          case "$GITHUB_REF" in
+            refs/heads/*)
+              branch="${GITHUB_REF#refs/heads/}"
+              remote_ref="refs/remotes/origin/$branch"
+              checkout_args=(-B "$branch" "$remote_ref")
+              ;;
+            refs/pull/*)
+              remote_ref="refs/remotes/${GITHUB_REF#refs/}"
+              checkout_args=(--detach "$remote_ref")
+              ;;
+            *)
+              remote_ref="refs/remotes/origin/checkout-head"
+              checkout_args=(--detach "$remote_ref")
+              ;;
+          esac
+          refspec="+${GITHUB_SHA}:${remote_ref}"
+
+          echo "Checkout: ref=${GITHUB_REF} sha=${GITHUB_SHA} depth=${FETCH_DEPTH} alternates=${GIT_ALTERNATE_OBJECT_DIRECTORIES:-none}"
+          last_rc=1
+          last_phase="init"
+          for attempt in 1 2 3; do
+            chmod -R u+w "$ws" 2>/dev/null || true
+            find "$ws" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+
+            if (( attempt < 3 )); then
+              fetch_timeout=30
+              checkout_timeout=60
+              low_speed_limit=524288
+              low_speed_time=20
+            else
+              fetch_timeout=45
+              checkout_timeout=150
+              low_speed_limit=10240
+              low_speed_time=45
+            fi
+
+            git_opts=(
+              -c protocol.version=2
+              -c http.version=HTTP/1.1
+              -c "http.lowSpeedLimit=${low_speed_limit}"
+              -c "http.lowSpeedTime=${low_speed_time}"
+              -c credential.helper=
+              -c gc.auto=0
+            )
+
+            git init --quiet "$ws"
+            git remote add origin "$repo_url"
+            git config --local gc.auto 0
+            git config --local advice.detachedHead false
+            git config --local core.sparseCheckout true
+            git config --local core.sparseCheckoutCone false
+            mkdir -p .git/info
+            cat > .git/info/sparse-checkout <<'SPARSE'
+          /*
+          !/.repos/
+          !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          SPARSE
+
+            start_s=$SECONDS
+            last_phase="fetch"
+            last_rc=0
+            GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$auth_cfg" \
+              timeout --kill-after=10 "$fetch_timeout" \
+              git "${git_opts[@]}" fetch --no-tags --prune --no-recurse-submodules \
+              --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" || last_rc=$?
+            fetch_s=$(( SECONDS - start_s ))
+
+            if (( last_rc == 0 )); then
+              checkout_start=$SECONDS
+              last_phase="checkout"
+              GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$auth_cfg" \
+                timeout --kill-after=10 "$checkout_timeout" \
+                git "${git_opts[@]}" checkout --force "${checkout_args[@]}" || last_rc=$?
+              checkout_s=$(( SECONDS - checkout_start ))
+              if (( last_rc == 0 )); then
+                head_sha=$(git rev-parse HEAD)
+                if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+                  echo "::error::Checked out HEAD ${head_sha} does not match expected ${GITHUB_SHA}"
+                  exit 1
+                fi
+                echo "Checkout succeeded on attempt ${attempt} (fetch=${fetch_s}s checkout=${checkout_s}s head=${head_sha})"
+                exit 0
+              fi
+            fi
+
+            elapsed_s=$(( SECONDS - start_s ))
+            if (( attempt < 3 )); then
+              echo "::warning::Checkout attempt ${attempt} failed during ${last_phase} (exit ${last_rc} after ${elapsed_s}s); retrying"
+              sleep 2
+            fi
+          done
+
+          echo "::error::Checkout failed after 3 attempts (last phase: ${last_phase}, exit ${last_rc})"
+          exit "$last_rc"
 
       - name: Ensure Linux build dependencies
         uses: ./.github/actions/g3-ensure-apt
