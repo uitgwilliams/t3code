@@ -581,7 +581,8 @@ export const make = Effect.gen(function* () {
 
   let lastPersistAtMs: number | null = null;
   let persistFailures = 0;
-  let unpersistedPrunes = 0;
+  let cacheRetentionDays = Infinity;
+  let persistedRetentionDays: number | undefined;
   let closed = false;
   const activeScans = new Set<Fiber.Fiber<UsageSummary, UsageReadError>>();
   let activePersist: Fiber.Fiber<void> | undefined;
@@ -595,7 +596,9 @@ export const make = Effect.gen(function* () {
   const nextPersistDelayMs = (now: number): number => {
     if (lastPersistAtMs === null) return 0;
     const elapsedMs = Math.max(0, now - lastPersistAtMs);
-    const urgent = unpersistedPrunes > 0 || hasDeletedUnpersistedFile();
+    const urgent =
+      (persistedRetentionDays !== undefined && cacheRetentionDays < persistedRetentionDays) ||
+      hasDeletedUnpersistedFile();
     if (persistFailures > 0) {
       const backoffMs = urgent
         ? Math.min(
@@ -614,11 +617,11 @@ export const make = Effect.gen(function* () {
     if (!cacheDirty) return;
     const attemptStartedAtMs = yield* Clock.currentTimeMillis;
     if (!cacheDirty) return;
-    const { persistingFiles, prunes, contents } = yield* Effect.sync(() => {
+    const { persistingFiles, retentionDays, contents } = yield* Effect.sync(() => {
       cacheDirty = false;
       lastPersistAtMs = attemptStartedAtMs;
       return {
-        prunes: unpersistedPrunes,
+        retentionDays: cacheRetentionDays,
         persistingFiles: Array.from(
           unpersistedFiles,
           ([filePath, state]) => [filePath, state.entry] as const,
@@ -633,7 +636,7 @@ export const make = Effect.gen(function* () {
       Effect.andThen(
         Effect.sync(() => {
           persistFailures = 0;
-          unpersistedPrunes -= prunes;
+          persistedRetentionDays = retentionDays;
           for (const [filePath, entry] of persistingFiles) {
             if (unpersistedFiles.get(filePath)?.entry === entry) {
               unpersistedFiles.delete(filePath);
@@ -1136,10 +1139,11 @@ export const make = Effect.gen(function* () {
     const windowStartMs =
       (hourlyWindow?.sinceTimeMs ?? DateTime.toEpochMillis(windowStart.value)) - MTIME_SLACK_MS;
 
-    const retentionCutoffMs =
+    const retentionDays =
       settings.usageHistoryRetentionDays === "unlimited"
-        ? 0
-        : Math.max(0, startedAtMs - settings.usageHistoryRetentionDays * 24 * 60 * 60 * 1000);
+        ? Infinity
+        : settings.usageHistoryRetentionDays;
+    const retentionCutoffMs = Math.max(0, startedAtMs - retentionDays * 24 * 60 * 60 * 1000);
 
     const inWindow = usageTimestampFilter({ ...input, ...hourlyWindow });
     const windowEndMs =
@@ -1433,9 +1437,9 @@ export const make = Effect.gen(function* () {
       .withSettingsSnapshot((currentSettings) =>
         Effect.sync(() => {
           if (settings.usageHistoryRetentionDays === currentSettings.usageHistoryRetentionDays) {
+            cacheRetentionDays = retentionDays;
             const pruned = pruneScanCache(fileCache, retentionCutoffMs);
             if (pruned > 0) {
-              unpersistedPrunes += pruned;
               for (const filePath of unpersistedFiles.keys()) {
                 if (!fileCache.has(filePath)) unpersistedFiles.delete(filePath);
               }

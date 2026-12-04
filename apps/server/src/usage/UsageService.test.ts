@@ -4107,6 +4107,41 @@ describe("UsageService", () => {
       }),
   );
 
+  it.effect("keeps time-based retention expiry on the regular persist interval", () =>
+    Effect.gen(function* () {
+      const { home, transcript, settings } = yield* setup;
+      yield* TestClock.setTime(Date.parse("2026-08-02T10:00:00Z"));
+      yield* Effect.promise(async () => {
+        await NodeFSP.writeFile(transcript, claudeLine(1, 5));
+        await NodeFSP.utimes(transcript, BEFORE_NARROW_WINDOW, BEFORE_NARROW_WINDOW);
+      });
+      yield* Effect.gen(function* () {
+        const { service, nextWrite, writeAttempts } = yield* makeWithObservedCacheWrites;
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+        yield* nextWrite;
+        yield* service.awaitPersisted;
+        yield* Effect.promise(() => NodeFSP.rm(transcript));
+
+        yield* TestClock.adjust(Duration.millis(1));
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 0);
+        yield* TestClock.adjust(Duration.millis(SCAN_CACHE_PERSIST_INTERVAL_MS - 2));
+        assert.strictEqual(writeAttempts(), 1);
+
+        yield* TestClock.adjust(Duration.millis(1));
+        yield* nextWrite;
+        assert.strictEqual(writeAttempts(), 2);
+      }).pipe(
+        Effect.provide(
+          layerService({
+            prefix: "usage-retention-expiry",
+            home,
+            settings: { ...settings, usageHistoryRetentionDays: 1 },
+          }),
+        ),
+      );
+    }),
+  );
+
   it.effect("persists a shorter retention window before a restart can restore pruned history", () =>
     Effect.gen(function* () {
       const { home, transcript, settings } = yield* setup;
