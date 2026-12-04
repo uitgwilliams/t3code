@@ -313,6 +313,8 @@ export function countLeadHubStates(
   let sameHostUnsettledFinished = 0;
   let otherFinished = 0;
   for (const node of subagents) {
+    // Settled rows retained for active route navigation or nested children never count as done.
+    if (node.thread.settledOverride === "settled") continue;
     if (node.finished) {
       if (isCountedSameHostFinishedSubagent(node)) sameHostUnsettledFinished += 1;
       else otherFinished += 1;
@@ -380,7 +382,7 @@ export function visibleLeadHub(
     subagents: filterSubagentTree(item.subagents, input.currentThreadKey, nowMs, retentionMs),
   }));
   const counts = countLeadHubStates(
-    retainedSubagents,
+    retainedSubagents.filter((node) => shouldRetainSubagent(node.thread, nowMs, retentionMs)),
     retainedProjectThreads.length,
     group.lead?.unsettledFinishedSubagentCount,
   );

@@ -8765,21 +8765,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         `CASE WHEN json_valid(${alias}.payload_json) THEN ${read}(${alias}.payload_json, '${path}') END`,
       );
 
-    // Predicates on orchestration_v2_projection_threads alone so candidate scans stay index-backed.
+    // Matches the TEXT affinity of t.thread_id so SQLite seeks the parent-led expression index.
+    const indexedSubagentParentThreadId = (alias: string) =>
+      sql.literal(
+        `CAST(CASE WHEN json_valid(${alias}.payload_json) THEN json_extract(${alias}.payload_json, '$.lineage.parentThreadId') END AS TEXT)`,
+      );
+
+    // Predicates match orchestration_v2_projection_threads_unsettled_subagent_parent_idx so
+    // scalar and batched shell reads seek by direct parentThreadId.
     const isEligibleUnsettledSubagentChild = (alias: string, nowIso: string) => {
       const c = sql.literal(alias);
       return sql`
         ${c}.deleted_at IS NULL
         AND ${c}.archived_at IS NULL
         AND ${indexedThreadField(alias, "$.lineage.relationshipToParent")} = 'subagent'
+        AND ${indexedThreadField(alias, "$.lineage.parentThreadId")} IS NOT NULL
         AND ${indexedThreadField(alias, "$.settledOverride")} IS NOT 'settled'
         AND ${indexedThreadField(alias, "$.pinnedAt")} IS NULL
+        AND ${indexedThreadField(alias, "$.creationSource")} IS NOT 'provider'
+        AND ${indexedThreadField(alias, "$.delegatedFrom", "json_type")} IS NOT 'object'
         AND (
           ${indexedThreadField(alias, "$.snoozedUntil")} IS NULL
           OR ${indexedThreadField(alias, "$.snoozedUntil")} <= ${nowIso}
         )
-        AND json_extract(${c}.payload_json, '$.creationSource') IS NOT 'provider'
-        AND json_type(${c}.payload_json, '$.delegatedFrom') IS NOT 'object'
       `;
     };
 
@@ -9054,9 +9062,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   : sql`(
                       SELECT COUNT(*)
                       FROM orchestration_v2_projection_threads c
+                        INDEXED BY orchestration_v2_projection_threads_unsettled_subagent_parent_idx
                       WHERE ${isEligibleUnsettledSubagentChild("c", unsettledFinishedSubagentNowIso)}
-                        AND ${indexedThreadField("c", "$.lineage.rootThreadId")} = ${indexedThreadField("t", "$.lineage.rootThreadId")}
-                        AND ${indexedThreadField("c", "$.lineage.parentThreadId")} = t.thread_id
+                        AND ${indexedSubagentParentThreadId("c")} = t.thread_id
                         AND ${isFinishedUnsettledSubagentChild("c")}
                     )`
               } AS unsettled_finished_subagent_count
@@ -9246,29 +9254,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       ORDER BY thread_id, COALESCE(started_at, ''), subagent_id
     `;
 
-    // Multi-thread snapshots find unsettled direct subagent candidates on the threads table alone
-    // (root_thread_idx for small reads, active_shell_idx for full snapshots) and skip run/message
-    // checks entirely when none exist.
+    // Multi-thread snapshots find unsettled direct subagent candidates through the parent-led
+    // partial index and skip run/message checks entirely when none exist.
     const selectShellUnsettledSubagentCandidateIds = (
       parentThreadIds: ReadonlyArray<ThreadId>,
       nowIso: string,
     ) => {
       const parentIdList = encodeIdList(parentThreadIds);
-      const filterByRoot = parentThreadIds.length <= 32;
       return sql<{ readonly thread_id: string }>`
         SELECT c.thread_id
         FROM orchestration_v2_projection_threads c
+          INDEXED BY orchestration_v2_projection_threads_unsettled_subagent_parent_idx
         WHERE ${isEligibleUnsettledSubagentChild("c", nowIso)}
-          ${
-            filterByRoot
-              ? sql`AND ${indexedThreadField("c", "$.lineage.rootThreadId")} IN (
-                  SELECT ${indexedThreadField("p", "$.lineage.rootThreadId")}
-                  FROM orchestration_v2_projection_threads p
-                  WHERE p.thread_id IN (SELECT value FROM json_each(${parentIdList}))
-                )`
-              : sql``
-          }
-          AND ${indexedThreadField("c", "$.lineage.parentThreadId")} IN (
+          AND ${indexedSubagentParentThreadId("c")} IN (
             SELECT value FROM json_each(${parentIdList})
           )
       `;

@@ -240,11 +240,16 @@ const retainLiveStream = Effect.fn("LiveStreamBudget.retainLiveStream")(function
   return Stream.fromQueue(queue);
 });
 
+function* pendingValues<A>(pending: ReadonlyMap<string, RetainedLiveItem<A>>): Iterable<A> {
+  for (const entry of pending.values()) yield entry.value;
+}
+
 /** Coalesce queued full states; delivered states stay charged until the next pull ACKs them. */
 export const bufferLatestLiveStream = <A extends { readonly sequence: number }, E, R>(
   source: Stream.Stream<A, E, R>,
   key: (value: A) => string,
   limits?: LiveStreamLimits,
+  merge?: (previous: A, next: A, pending: Iterable<A>) => A,
 ) =>
   Stream.unwrap(
     Effect.gen(function* () {
@@ -278,8 +283,10 @@ export const bufferLatestLiveStream = <A extends { readonly sequence: number }, 
               const identity = key(value);
               const previous = pending.get(identity);
               if (previous && previous.value.sequence >= value.sequence) return;
+              const nextValue =
+                previous && merge ? merge(previous.value, value, pendingValues(pending)) : value;
               const wasEmpty = pending.size === 0;
-              const [item] = yield* budget.replace(previous ? [previous] : [], [value]);
+              const [item] = yield* budget.replace(previous ? [previous] : [], [nextValue]);
               pending.set(identity, item!);
               // Only the empty-to-nonempty transition needs a wakeup; replacements
               // must not leave another token after this batch has drained.

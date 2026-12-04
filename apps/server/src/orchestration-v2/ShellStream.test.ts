@@ -888,4 +888,159 @@ describe("parent subagent count deltas", () => {
     });
     expect("parentThread" in removedArchivedParent).toBe(false);
   });
+
+  it.effect(
+    "preserves parentThread when bufferShellLiveStream coalesces a settle and rename while awaiting ACK, without replaying stale parent shells",
+    () =>
+      Effect.gen(function* () {
+        const leadId = ThreadId.make("lead");
+        const workerAId = ThreadId.make("worker-a");
+        const workerBId = ThreadId.make("worker-b");
+        const workerAInitial = shellFixture({ id: workerAId, title: "Worker A" });
+        const workerASettled = shellFixture({
+          id: workerAId,
+          title: "Worker A",
+          settledOverride: "settled",
+        });
+        const workerARenamed = shellFixture({
+          id: workerAId,
+          title: "Worker A renamed",
+          settledOverride: "settled",
+        });
+        const leadCount0 = shellFixture({ id: leadId, title: "Lead PM" });
+        const leadCount1 = shellFixture({
+          id: leadId,
+          title: "Lead PM updated",
+          unsettledFinishedSubagentCount: 1,
+        });
+        const workerBSettled = shellFixture({
+          id: workerBId,
+          title: "Worker B",
+          settledOverride: "settled",
+        });
+
+        const drainBuffered = (
+          updates: ReadonlyArray<
+            Extract<OrchestrationV2ShellStreamItem, { readonly sequence: number }>
+          >,
+        ) =>
+          Effect.gen(function* () {
+            const input = yield* Queue.unbounded<
+              Extract<OrchestrationV2ShellStreamItem, { readonly sequence: number }>,
+              Cause.Done
+            >();
+            const drained = yield* Deferred.make<void>();
+            const initial = {
+              kind: "thread.updated" as const,
+              sequence: 1,
+              location: "active" as const,
+              thread: workerAInitial,
+            };
+            const pull = yield* Stream.toPull(
+              bufferShellLiveStream(
+                Stream.fromQueue(input).pipe(Stream.ensuring(Deferred.succeed(drained, undefined))),
+                { maxItems: 10, maxSerializedBytes: 64_000 },
+              ),
+            );
+            yield* Queue.offer(input, initial);
+            expect(yield* pull).toEqual([initial]);
+            yield* Queue.offerAll(input, updates);
+            yield* Queue.end(input);
+            yield* Deferred.await(drained);
+            return yield* pull;
+          });
+
+        // Settle then rename while awaiting ACK keeps the parent count drop.
+        expect(
+          yield* drainBuffered([
+            {
+              kind: "thread.updated",
+              sequence: 2,
+              location: "active",
+              thread: workerASettled,
+              parentThread: leadCount0,
+            },
+            {
+              kind: "thread.updated",
+              sequence: 3,
+              location: "active",
+              thread: workerARenamed,
+            },
+          ]),
+        ).toEqual([
+          {
+            kind: "thread.updated",
+            sequence: 3,
+            location: "active",
+            thread: workerARenamed,
+            parentThread: leadCount0,
+          },
+        ]);
+
+        // Settle then remove (archive/delete) while awaiting ACK keeps the parent count drop.
+        expect(
+          yield* drainBuffered([
+            {
+              kind: "thread.updated",
+              sequence: 2,
+              location: "active",
+              thread: workerBSettled,
+              parentThread: leadCount0,
+            },
+            {
+              kind: "thread.removed",
+              sequence: 3,
+              location: "active",
+              threadId: workerBId,
+            },
+          ]),
+        ).toEqual([
+          {
+            kind: "thread.removed",
+            sequence: 3,
+            location: "active",
+            threadId: workerBId,
+            parentThread: leadCount0,
+          },
+        ]);
+
+        // A newer direct parent delta in the buffer prevents a later worker rename from replaying an older parentThread.
+        expect(
+          yield* drainBuffered([
+            {
+              kind: "thread.updated",
+              sequence: 2,
+              location: "active",
+              thread: workerASettled,
+              parentThread: leadCount0,
+            },
+            {
+              kind: "thread.updated",
+              sequence: 3,
+              location: "active",
+              thread: leadCount1,
+            },
+            {
+              kind: "thread.updated",
+              sequence: 4,
+              location: "active",
+              thread: workerARenamed,
+            },
+          ]),
+        ).toEqual([
+          {
+            kind: "thread.updated",
+            sequence: 3,
+            location: "active",
+            thread: leadCount1,
+          },
+          {
+            kind: "thread.updated",
+            sequence: 4,
+            location: "active",
+            thread: workerARenamed,
+          },
+        ]);
+      }),
+  );
 });

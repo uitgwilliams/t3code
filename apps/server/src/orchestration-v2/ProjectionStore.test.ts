@@ -12851,7 +12851,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         }
 
         // Verify getThreadShell folds the count into selectShellThreadRows (one messages query total)
-        // and seeks direct subagents through root_thread_idx.
+        // and seeks direct subagents by parentThreadId (not root_thread_idx).
         const { statements, tracer } = traceSqlStatements();
         assert.equal(
           (yield* store.getThreadShell(parentId).pipe(Effect.withTracer(tracer)))
@@ -12868,12 +12868,48 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         )).map((row) => row.detail);
         assert.isTrue(
           plan.some((detail) =>
+            /SEARCH c USING (?:COVERING )?INDEX orchestration_v2_projection_threads_unsettled_subagent_parent_idx \(<expr>=\?/.test(
+              detail,
+            ),
+          ),
+          `Expected parent-led subagent index seek in plan: ${plan.join(" | ")}`,
+        );
+        assert.isFalse(
+          plan.some((detail) =>
             detail.includes("orchestration_v2_projection_threads_root_thread_idx"),
           ),
-          `Expected root_thread_idx in plan: ${plan.join(" | ")}`,
+          `Expected scalar count subquery not to scan by root_thread_idx: ${plan.join(" | ")}`,
         );
 
-        // Verify batched getShellSnapshot seeks candidates via root_thread_idx without touching messages.
+        // Verify a leaf worker scalar read seeks by parent (no sibling scan) and reports no count.
+        const leafTrace = traceSqlStatements();
+        assert.notProperty(
+          yield* store.getThreadShell(childBId).pipe(Effect.withTracer(leafTrace.tracer)),
+          "unsettledFinishedSubagentCount",
+        );
+        const leafQueries = leafTrace.statements.filter((statement) =>
+          statement.includes("AS unsettled_finished_subagent_count"),
+        );
+        assert.lengthOf(leafQueries, 1);
+        const leafPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${leafQueries[0]!}`,
+        )).map((row) => row.detail);
+        assert.isTrue(
+          leafPlan.some((detail) =>
+            /SEARCH c USING (?:COVERING )?INDEX orchestration_v2_projection_threads_unsettled_subagent_parent_idx \(<expr>=\?/.test(
+              detail,
+            ),
+          ),
+          `Expected parent-led subagent index seek for leaf read: ${leafPlan.join(" | ")}`,
+        );
+        assert.isFalse(
+          leafPlan.some((detail) =>
+            detail.includes("orchestration_v2_projection_threads_root_thread_idx"),
+          ),
+          `Expected leaf scalar read not to scan by root_thread_idx: ${leafPlan.join(" | ")}`,
+        );
+
+        // Verify batched getShellSnapshot seeks candidates via the parent-led index without touching messages.
         const snapshotTrace = traceSqlStatements();
         assert.equal(
           (yield* store
@@ -12892,9 +12928,11 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         )).map((row) => row.detail);
         assert.isTrue(
           candidatePlan.some((detail) =>
-            detail.includes("orchestration_v2_projection_threads_root_thread_idx"),
+            /SEARCH c USING (?:COVERING )?INDEX orchestration_v2_projection_threads_unsettled_subagent_parent_idx \(<expr>=\?/.test(
+              detail,
+            ),
           ),
-          `Expected root_thread_idx in candidate plan: ${candidatePlan.join(" | ")}`,
+          `Expected parent-led subagent index seek in candidate plan: ${candidatePlan.join(" | ")}`,
         );
 
         // A waiting link_request hides the child until a later user-authored message moves past it.

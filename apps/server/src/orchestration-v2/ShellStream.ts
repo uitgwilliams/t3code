@@ -141,6 +141,39 @@ export function resumeIdentityRoots(input: {
   return input.resolvedRepositoryIdentityRoots.filter((root) => withoutIdentity.has(root));
 }
 
+function carriesParentThread(
+  item: ShellDelta,
+): item is Extract<ShellDelta, { readonly kind: "thread.updated" | "thread.removed" }> {
+  return item.kind === "thread.updated" || item.kind === "thread.removed";
+}
+
+function deltaUpdatesThread(item: ShellDelta, threadId: ThreadId): boolean {
+  if (item.kind === "thread.updated") {
+    return item.thread.id === threadId || item.parentThread?.id === threadId;
+  }
+  if (item.kind === "thread.removed") {
+    return item.threadId === threadId || item.parentThread?.id === threadId;
+  }
+  return false;
+}
+
+// Keep a coalesced parent count update unless a newer buffered item already supersedes that parent.
+function mergeCoalescedShellDelta(
+  previous: ShellDelta,
+  next: ShellDelta,
+  pending: Iterable<ShellDelta>,
+): ShellDelta {
+  if (!carriesParentThread(previous) || !carriesParentThread(next)) return next;
+  if (next.parentThread !== undefined || previous.parentThread === undefined) return next;
+  const parentId = previous.parentThread.id;
+  for (const other of pending) {
+    if (other.sequence > previous.sequence && deltaUpdatesThread(other, parentId)) {
+      return next;
+    }
+  }
+  return { ...next, parentThread: previous.parentThread };
+}
+
 /** Snapshots, synchronization, and enrichment markers must bypass full-state coalescing. */
 export const bufferShellLiveStream = <E, R>(
   source: Stream.Stream<ShellDelta, E, R>,
@@ -161,6 +194,7 @@ export const bufferShellLiveStream = <E, R>(
       }
     },
     limits,
+    mergeCoalescedShellDelta,
   );
 
 function buildActiveShellSnapshot(input: {
