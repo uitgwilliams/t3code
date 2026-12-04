@@ -18,6 +18,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -67,6 +68,7 @@ import {
   makeScanCacheWriter,
   pruneScanCache,
   SCAN_CACHE_FILE_NAME,
+  SCAN_CACHE_PERSIST_INTERVAL_MS,
   type CachedFile,
   type ScanCache,
 } from "./usageScanCache.ts";
@@ -556,43 +558,93 @@ export const make = Effect.gen(function* () {
     }
   }).pipe(Effect.ignore);
 
+  let lastPersistedAtMs: number | null = null;
   // Clear dirty before encoding to retain concurrent changes; restore it on failure for retry.
   const persistCaches = Effect.gen(function* () {
-    if (cacheDirty) {
-      cacheDirty = false;
-      yield* Effect.sync(() =>
-        writeScanCache(fileCache, {
-          sources: Object.fromEntries(sourceCache),
-          coveredSince: Object.fromEntries(coveredSince),
+    if (!cacheDirty) return;
+    cacheDirty = false;
+    lastPersistedAtMs = yield* Clock.currentTimeMillis;
+    yield* Effect.sync(() =>
+      writeScanCache(fileCache, {
+        sources: Object.fromEntries(sourceCache),
+        coveredSince: Object.fromEntries(coveredSince),
+      }),
+    ).pipe(
+      Effect.flatMap((contents) => writeCacheFile(scanCachePath, contents)),
+      Effect.andThen(
+        Effect.suspend(() => {
+          if (supersededFilesRemoved) return Effect.void;
+          supersededFilesRemoved = true;
+          return removeSupersededCacheFiles;
         }),
-      ).pipe(
-        Effect.flatMap((contents) => writeCacheFile(scanCachePath, contents)),
-        Effect.andThen(
-          Effect.suspend(() => {
-            if (supersededFilesRemoved) return Effect.void;
-            supersededFilesRemoved = true;
-            return removeSupersededCacheFiles;
-          }),
-        ),
-        Effect.catchCause(() =>
-          Effect.sync(() => {
-            cacheDirty = true;
-          }),
-        ),
-      );
-    }
+      ),
+      Effect.catchCause(() =>
+        Effect.sync(() => {
+          cacheDirty = true;
+        }),
+      ),
+    );
   }).pipe(persistLock.withPermit, Effect.withSpan("UsageService.persistCaches"));
 
   const pendingPersists = new Set<Fiber.Fiber<void>>();
-  const schedulePersist = Effect.forkDetach(persistCaches).pipe(
+  const forkPersist = Effect.forkDetach(persistCaches).pipe(
     Effect.map((fiber) => {
       pendingPersists.add(fiber);
       fiber.addObserver(() => pendingPersists.delete(fiber));
     }),
   );
-  const awaitPersisted = Effect.suspend(() => Fiber.awaitAll([...pendingPersists])).pipe(
-    Effect.asVoid,
-  );
+  const startPersist = (now: number) =>
+    Effect.suspend(() => {
+      if (!cacheDirty) return Effect.void;
+      lastPersistedAtMs = now;
+      return forkPersist;
+    });
+
+  let delayedPersist: Fiber.Fiber<void> | undefined;
+  const cancelDelayedPersist = Effect.suspend(() => {
+    const fiber = delayedPersist;
+    delayedPersist = undefined;
+    return fiber === undefined ? Effect.void : Fiber.interrupt(fiber);
+  });
+
+  // Rate-limit whole-cache rewrites; dirty scans inside the window coalesce into one trailing flush.
+  const schedulePersist = Effect.gen(function* () {
+    if (!cacheDirty) return;
+    const now = yield* Clock.currentTimeMillis;
+    const remainingMs =
+      lastPersistedAtMs === null
+        ? 0
+        : Math.min(
+            SCAN_CACHE_PERSIST_INTERVAL_MS,
+            lastPersistedAtMs + SCAN_CACHE_PERSIST_INTERVAL_MS - now,
+          );
+    if (remainingMs <= 0) {
+      yield* cancelDelayedPersist;
+      yield* startPersist(now);
+      return;
+    }
+    if (delayedPersist !== undefined) return;
+    let fiber: Fiber.Fiber<void> | undefined;
+    fiber = yield* Effect.sleep(Duration.millis(remainingMs)).pipe(
+      Effect.andThen(
+        Effect.gen(function* () {
+          if (delayedPersist === fiber) delayedPersist = undefined;
+          yield* startPersist(yield* Clock.currentTimeMillis);
+        }),
+      ),
+      Effect.forkDetach,
+    );
+    delayedPersist = fiber;
+    fiber.addObserver(() => {
+      if (delayedPersist === fiber) delayedPersist = undefined;
+    });
+  });
+
+  const awaitPersisted = Effect.gen(function* () {
+    yield* cancelDelayedPersist;
+    yield* Effect.suspend(() => Fiber.awaitAll([...pendingPersists]));
+    if (cacheDirty) yield* persistCaches;
+  });
   yield* Effect.addFinalizer(() => awaitPersisted);
 
   /**

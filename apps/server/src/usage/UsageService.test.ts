@@ -35,8 +35,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Scheduler from "effect/Scheduler";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -56,7 +58,11 @@ import * as UsageService from "./UsageService.ts";
 import { DESKTOP_HOST_SCOPE_ENV, physicalSourceIdOf } from "./usageTranscriptReader.ts";
 import * as MuseSdk from "../../../../packages/provider-muse/src/server/sdk.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
-import { makeScanCacheWriter, SCAN_CACHE_FILE_NAME } from "./usageScanCache.ts";
+import {
+  makeScanCacheWriter,
+  SCAN_CACHE_FILE_NAME,
+  SCAN_CACHE_PERSIST_INTERVAL_MS,
+} from "./usageScanCache.ts";
 
 vi.mock("node:fs/promises", { spy: true });
 vi.mock("../../../../packages/provider-muse/src/server/sdk.ts", async (importOriginal) => {
@@ -4609,5 +4615,93 @@ describe("UsageService", () => {
         `interruption left the next matching request pending at scheduler check ${orphanedAt}`,
       );
     }),
+  );
+
+  it.effect(
+    "skips unchanged cache writes, rate-limits dirty writes, and flushes dirty state on shutdown",
+    () =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const persisted = yield* Queue.unbounded<void>();
+          let writes = 0;
+          const trackedFs: FileSystem.FileSystem = {
+            ...fs,
+            rename: (oldPath, newPath) =>
+              fs.rename(oldPath, newPath).pipe(
+                Effect.tap(() =>
+                  newPath === scanCachePath
+                    ? Effect.sync(() => {
+                        writes += 1;
+                      }).pipe(Effect.andThen(Queue.offer(persisted, undefined)))
+                    : Effect.void,
+                ),
+              ),
+          };
+
+          const serviceScope = yield* Scope.make();
+          let serviceClosed = false;
+          yield* Effect.addFinalizer(() =>
+            serviceClosed ? Effect.void : Scope.close(serviceScope, Exit.void),
+          );
+          const service = yield* UsageService.make.pipe(
+            Scope.provide(serviceScope),
+            Effect.provideService(FileSystem.FileSystem, trackedFs),
+          );
+
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 1);
+
+          // Unchanged scans never rewrite the cache, even after the rate-limit window elapses.
+          yield* service.readSummary(WINDOW);
+          yield* TestClock.adjust(Duration.millis(SCAN_CACHE_PERSIST_INTERVAL_MS));
+          yield* service.readSummary(WINDOW);
+          yield* service.awaitPersisted;
+          assert.strictEqual(writes, 1);
+
+          // First dirty scan after the interval writes immediately.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 2);
+
+          // Additional dirty scans within the interval coalesce into a single trailing write.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(3, 9)));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 21);
+          yield* TestClock.adjust(Duration.millis(SCAN_CACHE_PERSIST_INTERVAL_MS - 1));
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(4, 11)));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 32);
+          assert.strictEqual(writes, 2);
+
+          yield* TestClock.adjust(Duration.millis(1));
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 3);
+
+          // Dirty changes inside the rate-limit window flush atomically on shutdown.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(5, 13)));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 45);
+          assert.strictEqual(writes, 3);
+
+          serviceClosed = true;
+          yield* Scope.close(serviceScope, Exit.void);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 4);
+
+          yield* Effect.promise(() => NodeFSP.rm(transcript));
+          const restarted = yield* UsageService.make;
+          assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 45);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({ prefix: "usage-service-persist-throttle", home, settings }),
+          ),
+        );
+      }),
   );
 });

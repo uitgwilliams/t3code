@@ -1,3 +1,4 @@
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
@@ -11,9 +12,13 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { hasPendingMigrations, runMigrations } from "./Migrations.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
+import { forkParked, withoutParentSpan } from "../serverActivation.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 
 const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
+// Negative values set SQLite's page cache in KiB (64 MiB per connection).
+const CACHE_SIZE_KIB = -65536;
+const OPTIMIZE_INTERVAL = Duration.hours(4);
 
 export class ServerOwnsDatabaseError extends Schema.TaggedError<ServerOwnsDatabaseError>()(
   "ServerOwnsDatabaseError",
@@ -64,7 +69,10 @@ const runMigrationsAsOwner = Effect.fn("SqlitePersistence.runMigrationsAsOwner")
   yield* runMigrations();
 }, Effect.scoped);
 
-const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
+const makeLayerSetup = <E, R>(
+  migrate: Effect.Effect<unknown, E, R>,
+  options?: { readonly optimize?: boolean },
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -85,15 +93,29 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
       // Keep statement journals and sort spills off the disk.
       // Large statements and open savepoints can increase peak memory use.
       yield* sql`PRAGMA temp_store = MEMORY;`;
+      yield* sql.unsafe(`PRAGMA cache_size = ${CACHE_SIZE_KIB};`);
       // PASSIVE checkpoints retain peak WAL size until the last connection closes.
       yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
       yield* migrate;
-      // Collecting stats scans every page, and stale small-table stats cause scans after growth; use indexes by default.
-      // Connections cache stats; reload after deleting them.
-      const statTables = yield* sql`SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'`;
-      if (statTables.length > 0) {
-        yield* sql`DELETE FROM sqlite_stat1;`;
-        yield* sql`ANALYZE sqlite_schema;`;
+      if (options?.optimize !== false) {
+        const runOptimize = (pragma: "PRAGMA optimize = 0x10002;" | "PRAGMA optimize;") =>
+          sql.unsafe(pragma).pipe(
+            Effect.catch((cause) => Effect.logWarning("SQLite optimize failed", { pragma, cause })),
+            Effect.withSpan("Sqlite.optimize"),
+          );
+        // Register before forkParked so teardown interrupts the periodic loop before the final optimize.
+        yield* Effect.addFinalizer(() => withoutParentSpan(runOptimize("PRAGMA optimize;")));
+        // 0x10002 checks all tables under SQLite's bounded analysis_limit (400); forked so startup never blocks.
+        yield* forkParked(
+          runOptimize("PRAGMA optimize = 0x10002;").pipe(
+            Effect.andThen(
+              Effect.sleep(OPTIMIZE_INTERVAL).pipe(
+                Effect.andThen(runOptimize("PRAGMA optimize;")),
+                Effect.forever,
+              ),
+            ),
+          ),
+        );
       }
     }).pipe(Effect.withSpan("Sqlite.setup")),
   );
@@ -154,5 +176,5 @@ export const layerConfig = makeLayerConfig(layerFromPath);
 
 /** For CLI commands: pending migrations run only while no server owns the T3 home. */
 export const layerCliConfig = makeLayerConfig(
-  makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner())),
+  makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner(), { optimize: false })),
 );
