@@ -2388,7 +2388,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   !isFileDragOver &&
                   !props.sortable?.isDragging &&
                   (props.isActive || isSelected || props.sweepAction !== null
-                    ? "ring-1 ring-inset ring-warning/40"
+                    ? "ring-1 ring-inset ring-warning/40 light:ring-warning/40"
                     : cn(leadAttentionSurfaceClassName, "text-sidebar-foreground")),
               )}
               onClick={handleClick}

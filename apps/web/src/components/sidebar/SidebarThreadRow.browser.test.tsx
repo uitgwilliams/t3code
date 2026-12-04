@@ -1,3 +1,4 @@
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
   ProjectId,
@@ -22,6 +23,7 @@ import { useNowMinute } from "../../hooks/useNowMinute";
 import { useOpenPrLink } from "../../lib/openPullRequestLink";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { makeThreadFixture } from "../../test-fixtures";
+import { useThreadSelectionStore } from "../../threadSelectionStore";
 import type { SidebarThreadSummary } from "../../types";
 import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import { TooltipProvider } from "../ui/tooltip";
@@ -663,6 +665,119 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     expect(activeRow.getAttribute("data-lead-attention")).toBe("true");
     expect(activeRow.className).toContain("bg-sidebar-row-active");
     expect(activeRow.className).toContain("ring-warning/40");
+  });
+
+  it("renders the computed amber attention ring on active and selected PM rows in both light and dark themes", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const hadDarkClass = document.documentElement.classList.contains("dark");
+    stack.defer(() => {
+      document.documentElement.classList.toggle("dark", hadDarkClass);
+    });
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const projectId = ProjectId.make("project-pm-attention-ring");
+    const inactiveAttentionPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-ring-inactive-attention"),
+      title: "Inactive Attention PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingUserInput: true,
+    });
+    const activeIdlePm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-ring-active-idle"),
+      title: "Active Idle PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const activeAttentionPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-ring-active-attention"),
+      title: "Active Attention PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingUserInput: true,
+    });
+    const selectedAttentionPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("pm-ring-selected-attention"),
+      title: "Selected Attention PM",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      hasPendingApprovals: true,
+    });
+
+    useThreadSelectionStore
+      .getState()
+      .toggleThread(
+        scopedThreadKey(scopeThreadRef(selectedAttentionPm.environmentId, selectedAttentionPm.id)),
+      );
+    stack.defer(() => useThreadSelectionStore.getState().clearSelection());
+
+    await using screen = await render(
+      <ul className="w-80">
+        <SidebarThreadRow
+          {...makeRowProps(inactiveAttentionPm)}
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps(activeIdlePm)}
+          isActive
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps(activeAttentionPm)}
+          isActive
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps(selectedAttentionPm)}
+          leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+      </ul>,
+    );
+
+    const rowFor = (threadId: ThreadId) =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-thread-item$=":${threadId}"] [data-sidebar-row]`,
+      )!;
+
+    const inactiveAttentionRow = rowFor(inactiveAttentionPm.id);
+    const activeIdleRow = rowFor(activeIdlePm.id);
+    const activeAttentionRow = rowFor(activeAttentionPm.id);
+    const selectedAttentionRow = rowFor(selectedAttentionPm.id);
+
+    // Light theme: amber ring must override light:ring-sidebar-border/70 on active and selected rows.
+    document.documentElement.classList.remove("dark");
+    const lightExpectedRing = getComputedStyle(inactiveAttentionRow).boxShadow;
+    const lightActiveIdleRing = getComputedStyle(activeIdleRow).boxShadow;
+    expect(lightExpectedRing).not.toBe("none");
+    expect(lightExpectedRing).not.toBe(lightActiveIdleRing);
+    expect(getComputedStyle(activeAttentionRow).boxShadow).toBe(lightExpectedRing);
+    expect(getComputedStyle(selectedAttentionRow).boxShadow).toBe(lightExpectedRing);
+
+    // Dark theme: amber ring still applies to active and selected rows.
+    document.documentElement.classList.add("dark");
+    const darkExpectedRing = getComputedStyle(inactiveAttentionRow).boxShadow;
+    const darkActiveIdleRing = getComputedStyle(activeIdleRow).boxShadow;
+    expect(darkExpectedRing).not.toBe("none");
+    expect(darkExpectedRing).not.toBe(darkActiveIdleRing);
+    expect(getComputedStyle(activeAttentionRow).boxShadow).toBe(darkExpectedRing);
+    expect(getComputedStyle(selectedAttentionRow).boxShadow).toBe(darkExpectedRing);
   });
 
   it("does not subscribe ordinary or worker thread rows to usePrimaryEnvironmentId", async () => {
