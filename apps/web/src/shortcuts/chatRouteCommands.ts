@@ -53,6 +53,7 @@ const CHAT_ROUTE_ID = "/_chat";
  * the scope is registered once instead of re-registering on every store change.
  */
 export function installChatRouteCommands(router: AnyRouter): () => void {
+  const readDefaultHost = () => readDefaultEnvironmentId(getClientSettings().defaultEnvironmentId);
   const handleNewThread = createNewThreadHandler(router);
   const scratch = createScratchProjectActions({
     environments: () =>
@@ -60,7 +61,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         ([environmentId, presentation]) => ({ ...presentation, environmentId }),
       ),
     primaryEnvironmentId: () => appAtomRegistry.get(primaryEnvironmentIdAtom),
-    defaultEnvironmentId: () => readDefaultEnvironmentId(),
+    defaultEnvironmentId: readDefaultHost,
     registry: appAtomRegistry,
     handleNewThread,
   });
@@ -98,7 +99,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
     );
     const target = resolveGeneralNewThreadTarget({
       candidates: projects,
-      defaultEnvironmentId: readDefaultEnvironmentId(),
+      defaultEnvironmentId: readDefaultHost(),
       primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
       connectedEnvironmentIds,
     });
@@ -138,7 +139,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
         resolveEnvironmentLabel: () => null,
       }),
-      readDefaultEnvironmentId(),
+      readDefaultHost(),
     );
   const canOperatePreview = (environmentId: EnvironmentId) =>
     readEnvironmentScope(environmentId, AuthPreviewOperateScope);
@@ -160,7 +161,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
           candidate.id === rawTarget.projectId,
       );
       if (activeProject && isGeneralProject(activeProject)) {
-        const defaultEnvId = readDefaultEnvironmentId();
+        const defaultEnvId = readDefaultHost();
         const connectedEnvironmentIds = new Set(
           appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom),
         );

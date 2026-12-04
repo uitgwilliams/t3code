@@ -104,7 +104,7 @@ describe("new thread commands", () => {
       ...DEFAULT_CLIENT_SETTINGS,
       defaultEnvironmentId: serverEnv,
     });
-    using _defaultEnv = vi
+    using defaultEnv = vi
       .spyOn(environmentsState, "readDefaultEnvironmentId")
       .mockReturnValue(serverEnv);
     const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
@@ -130,6 +130,7 @@ describe("new thread commands", () => {
 
     register.mock.calls[0]![0]["chat.newLocal"]!(event);
 
+    expect(defaultEnv).toHaveBeenCalledWith(serverEnv);
     expect(startLocal).toHaveBeenCalledOnce();
     const resolved = threadActions.resolveThreadActionProjectRef(startLocal.mock.calls[0]![0]);
     expect(resolved).toEqual({ environmentId: serverEnv, projectId: serverGeneral.id });

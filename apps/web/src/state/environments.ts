@@ -10,7 +10,6 @@ import * as Option from "effect/Option";
 import { useState } from "react";
 
 import { environmentCatalog } from "../connection/catalog";
-import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   environmentPresentations,
@@ -81,10 +80,6 @@ export function useLocalEnvironmentId(): EnvironmentId | null {
   return useAtomValue(localEnvironmentIdAtom);
 }
 
-export function readLocalEnvironmentId(): EnvironmentId | null {
-  return appAtomRegistry.get(localEnvironmentIdAtom);
-}
-
 export function resolveDefaultEnvironmentId(input: {
   readonly configuredEnvironmentId: EnvironmentId | null;
   readonly localEnvironmentId: EnvironmentId | null;
@@ -109,21 +104,10 @@ export function resolveDefaultEnvironmentId(input: {
   return connectedEnvironmentIds[0] ?? null;
 }
 
-export function useDefaultEnvironmentId(): EnvironmentId | null {
-  const configuredEnvironmentId = useClientSettings((settings) => settings.defaultEnvironmentId);
-  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
-  const connectedEnvironmentIds = useAtomValue(environmentSummaries.connectedEnvironmentIdsAtom);
-  const identities = useAtomValue(environmentSummaries.identitiesAtom);
-  return resolveDefaultEnvironmentId({
-    configuredEnvironmentId,
-    localEnvironmentId,
-    connectedEnvironmentIds,
-    knownEnvironmentIds: identities.map((identity) => identity.environmentId),
-  });
-}
-
-export function readDefaultEnvironmentId(): EnvironmentId | null {
-  const configuredEnvironmentId = getClientSettings().defaultEnvironmentId;
+/** Takes the setting from callers so `state/environments` never creates a cycle with `hooks/useSettings`. */
+export function readDefaultEnvironmentId(
+  configuredEnvironmentId: EnvironmentId | null,
+): EnvironmentId | null {
   const localEnvironmentId = appAtomRegistry.get(localEnvironmentIdAtom);
   const connectedEnvironmentIds = appAtomRegistry.get(
     environmentSummaries.connectedEnvironmentIdsAtom,
