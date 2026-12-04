@@ -1329,6 +1329,7 @@ type ShellThreadRow = {
   readonly latest_user_message_at: string | null;
   readonly latest_user_authored_message_at: string | null;
   readonly has_actionable_proposed_plan: number;
+  readonly unsettled_finished_subagent_count: number;
 };
 
 type ShellRunRow = {
@@ -8755,6 +8756,115 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       )`;
     };
 
+    const indexedThreadField = (
+      alias: string,
+      path: string,
+      read: "json_extract" | "json_type" = "json_extract",
+    ) =>
+      sql.literal(
+        `CASE WHEN json_valid(${alias}.payload_json) THEN ${read}(${alias}.payload_json, '${path}') END`,
+      );
+
+    // Predicates on orchestration_v2_projection_threads alone so candidate scans stay index-backed.
+    const isEligibleUnsettledSubagentChild = (alias: string, nowIso: string) => {
+      const c = sql.literal(alias);
+      return sql`
+        ${c}.deleted_at IS NULL
+        AND ${c}.archived_at IS NULL
+        AND ${indexedThreadField(alias, "$.lineage.relationshipToParent")} = 'subagent'
+        AND ${indexedThreadField(alias, "$.settledOverride")} IS NOT 'settled'
+        AND ${indexedThreadField(alias, "$.pinnedAt")} IS NULL
+        AND (
+          ${indexedThreadField(alias, "$.snoozedUntil")} IS NULL
+          OR ${indexedThreadField(alias, "$.snoozedUntil")} <= ${nowIso}
+        )
+        AND json_extract(${c}.payload_json, '$.creationSource') IS NOT 'provider'
+        AND json_type(${c}.payload_json, '$.delegatedFrom') IS NOT 'object'
+      `;
+    };
+
+    const isFinishedUnsettledSubagentChild = (alias: string) => {
+      const c = sql.literal(alias);
+      return sql`
+        EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs done_run
+            INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+          WHERE done_run.thread_id = ${c}.thread_id
+            AND done_run.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+            AND NOT ${isSilentShellRun("done_run")}
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs live_run
+            INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+          WHERE live_run.thread_id = ${c}.thread_id
+            AND live_run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+            AND NOT ${isSilentShellRun("live_run")}
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runtime_requests req
+          WHERE req.thread_id = ${c}.thread_id AND req.status = 'pending'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_turn_items link
+            INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
+          WHERE link.thread_id = ${c}.thread_id
+            AND link.type = 'link_request' AND link.status = 'waiting'
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs later
+              WHERE later.thread_id = ${c}.thread_id AND later.status = 'completed'
+                AND later.requested_at > COALESCE(
+                  json_extract(link.payload_json, '$.startedAt'), link.updated_at
+                )
+                AND NOT ${isSilentShellRun("later")}
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_messages message
+              WHERE message.thread_id = ${c}.thread_id AND message.role = 'user'
+                AND json_extract(message.payload_json, '$.createdBy') = 'user'
+                AND NOT ${isIdleCompactionMessage("message")}
+                AND message.updated_at > COALESCE(
+                  json_extract(link.payload_json, '$.startedAt'), link.updated_at
+                )
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_turn_items item
+            INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx
+          WHERE item.thread_id = ${c}.thread_id
+            AND item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+            AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_threads pt
+          WHERE pt.thread_id = ${c}.thread_id
+            AND CASE WHEN json_valid(pt.payload_json)
+              THEN json_array_length(pt.payload_json, '$.pendingBackgroundTasks') > 0
+              ELSE 0 END
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM orchestration_v2_projection_subagents child_task
+            INDEXED BY orchestration_v2_projection_subagents_settled_idx
+          CROSS JOIN orchestration_v2_projection_runs child_run ON child_run.run_id = child_task.run_id
+          WHERE child_task.thread_id = ${c}.thread_id
+            AND child_task.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+            AND child_run.status <> 'rolled_back'
+            AND child_task.completion_delivery_state IN ('claimed', 'pending')
+            AND child_task.origin = 'app_owned'
+            AND json_extract(child_run.payload_json, '$.delegatedCompletion.disposition') = 'open'
+            AND json_extract(child_run.payload_json, '$.delegatedCompletion.delivery.messageId') IS NOT NULL
+        )
+        AND NOT (
+          CASE WHEN ${indexedThreadField(alias, "$.pullRequests[0]", "json_type")} IS NOT NULL
+            THEN EXISTS (
+              SELECT 1 FROM json_each(${c}.payload_json, '$.pullRequests') link
+              WHERE json_type(link.value, '$.watch') IS NOT NULL
+            )
+            ELSE 0 END
+        )
+      `;
+    };
+
     const selectShellThreadRows = (
       threadId?: ThreadId,
       {
@@ -8766,10 +8876,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         threadIds,
         listedOnly = false,
         includeDeleted = false,
+        unsettledFinishedSubagentNowIso,
       }: ShellSnapshotOptions & {
         readonly listedOnly?: boolean;
         // A retained fork still shows the history of a deleted source run.
         readonly includeDeleted?: boolean;
+        // Single-thread reads fold the count into this statement to avoid a second messages query.
+        readonly unsettledFinishedSubagentNowIso?: string;
       } = {},
     ) =>
       sql<ShellThreadRow>`
@@ -8934,7 +9047,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 WHERE plan.thread_id = t.thread_id
                   AND plan.kind = 'proposed_plan'
                   AND plan.status = 'active'
-              ) AS has_actionable_proposed_plan
+              ) AS has_actionable_proposed_plan,
+              ${
+                unsettledFinishedSubagentNowIso === undefined
+                  ? sql`0`
+                  : sql`(
+                      SELECT COUNT(*)
+                      FROM orchestration_v2_projection_threads c
+                      WHERE ${isEligibleUnsettledSubagentChild("c", unsettledFinishedSubagentNowIso)}
+                        AND ${indexedThreadField("c", "$.lineage.rootThreadId")} = ${indexedThreadField("t", "$.lineage.rootThreadId")}
+                        AND ${indexedThreadField("c", "$.lineage.parentThreadId")} = t.thread_id
+                        AND ${isFinishedUnsettledSubagentChild("c")}
+                    )`
+              } AS unsettled_finished_subagent_count
             FROM orchestration_v2_projection_threads t
             LEFT JOIN orchestration_v2_projection_runs active ON active.run_id = (
               SELECT r.run_id
@@ -9121,30 +9246,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       ORDER BY thread_id, COALESCE(started_at, ''), subagent_id
     `;
 
-    const indexedThreadField = (
-      alias: string,
-      path: string,
-      read: "json_extract" | "json_type" = "json_extract",
-    ) =>
-      sql.literal(
-        `CASE WHEN json_valid(${alias}.payload_json) THEN ${read}(${alias}.payload_json, '${path}') END`,
-      );
-
-    // One batched query across requested parents: small reads seek via root_thread_idx; full
-    // snapshots scan active_shell_idx once and only inspect unsettled non-provider subagents.
-    const selectShellUnsettledFinishedSubagentCounts = (
+    // Multi-thread snapshots find unsettled direct subagent candidates on the threads table alone
+    // (root_thread_idx for small reads, active_shell_idx for full snapshots) and skip run/message
+    // checks entirely when none exist.
+    const selectShellUnsettledSubagentCandidateIds = (
       parentThreadIds: ReadonlyArray<ThreadId>,
       nowIso: string,
     ) => {
       const parentIdList = encodeIdList(parentThreadIds);
       const filterByRoot = parentThreadIds.length <= 32;
-      return sql<{ readonly parent_thread_id: string; readonly count: number }>`
-        SELECT
-          ${indexedThreadField("c", "$.lineage.parentThreadId")} AS parent_thread_id,
-          COUNT(*) AS count
+      return sql<{ readonly thread_id: string }>`
+        SELECT c.thread_id
         FROM orchestration_v2_projection_threads c
-        WHERE c.deleted_at IS NULL
-          AND c.archived_at IS NULL
+        WHERE ${isEligibleUnsettledSubagentChild("c", nowIso)}
           ${
             filterByRoot
               ? sql`AND ${indexedThreadField("c", "$.lineage.rootThreadId")} IN (
@@ -9154,101 +9268,41 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 )`
               : sql``
           }
-          AND ${indexedThreadField("c", "$.lineage.relationshipToParent")} = 'subagent'
           AND ${indexedThreadField("c", "$.lineage.parentThreadId")} IN (
             SELECT value FROM json_each(${parentIdList})
           )
-          AND ${indexedThreadField("c", "$.settledOverride")} IS NOT 'settled'
-          AND ${indexedThreadField("c", "$.pinnedAt")} IS NULL
-          AND (
-            ${indexedThreadField("c", "$.snoozedUntil")} IS NULL
-            OR ${indexedThreadField("c", "$.snoozedUntil")} <= ${nowIso}
-          )
-          AND json_extract(c.payload_json, '$.creationSource') IS NOT 'provider'
-          AND json_type(c.payload_json, '$.delegatedFrom') IS NOT 'object'
-          AND EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_runs done_run
-              INDEXED BY orchestration_v2_projection_runs_thread_status_idx
-            WHERE done_run.thread_id = c.thread_id
-              AND done_run.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
-              AND NOT ${isSilentShellRun("done_run")}
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_runs live_run
-              INDEXED BY orchestration_v2_projection_runs_thread_status_idx
-            WHERE live_run.thread_id = c.thread_id
-              AND live_run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-              AND NOT ${isSilentShellRun("live_run")}
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_runtime_requests req
-            WHERE req.thread_id = c.thread_id AND req.status = 'pending'
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_turn_items link
-              INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
-            WHERE link.thread_id = c.thread_id
-              AND link.type = 'link_request' AND link.status = 'waiting'
-              AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_runs later
-                WHERE later.thread_id = c.thread_id AND later.status = 'completed'
-                  AND later.requested_at > COALESCE(
-                    json_extract(link.payload_json, '$.startedAt'), link.updated_at
-                  )
-                  AND NOT ${isSilentShellRun("later")}
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_messages message
-                WHERE message.thread_id = c.thread_id AND message.role = 'user'
-                  AND json_extract(message.payload_json, '$.createdBy') = 'user'
-                  AND NOT ${isIdleCompactionMessage("message")}
-                  AND message.updated_at > COALESCE(
-                    json_extract(link.payload_json, '$.startedAt'), link.updated_at
-                  )
-              )
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_turn_items item
-              INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx
-            WHERE item.thread_id = c.thread_id
-              AND item.type IN ('command_execution', 'dynamic_tool', 'subagent')
-              AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_provider_threads pt
-            WHERE pt.thread_id = c.thread_id
-              AND CASE WHEN json_valid(pt.payload_json)
-                THEN json_array_length(pt.payload_json, '$.pendingBackgroundTasks') > 0
-                ELSE 0 END
-          )
-          AND NOT EXISTS (
-            SELECT 1
-            FROM orchestration_v2_projection_subagents task
-              INDEXED BY orchestration_v2_projection_subagents_settled_idx
-            CROSS JOIN orchestration_v2_projection_runs r ON r.run_id = task.run_id
-            WHERE task.thread_id = c.thread_id
-              AND task.status IN ('completed', 'interrupted', 'failed', 'cancelled')
-              AND r.status <> 'rolled_back'
-              AND task.completion_delivery_state IN ('claimed', 'pending')
-              AND task.origin = 'app_owned'
-              AND json_extract(r.payload_json, '$.delegatedCompletion.disposition') = 'open'
-              AND json_extract(r.payload_json, '$.delegatedCompletion.delivery.messageId') IS NOT NULL
-          )
-          AND NOT (
-            CASE WHEN ${indexedThreadField("c", "$.pullRequests[0]", "json_type")} IS NOT NULL
-              THEN EXISTS (
-                SELECT 1 FROM json_each(c.payload_json, '$.pullRequests') link
-                WHERE json_type(link.value, '$.watch') IS NOT NULL
-              )
-              ELSE 0 END
-          )
-        GROUP BY parent_thread_id
       `;
     };
 
-    const unsettledFinishedSubagentCountMap = (
-      rows: ReadonlyArray<{ readonly parent_thread_id: string; readonly count: number }>,
-    ) => new Map(rows.map((row) => [ThreadId.make(row.parent_thread_id), row.count] as const));
+    const selectShellUnsettledFinishedSubagentParentIds = (
+      candidateThreadIds: ReadonlyArray<ThreadId>,
+    ) => sql<{ readonly parent_thread_id: string }>`
+      SELECT
+        ${indexedThreadField("c", "$.lineage.parentThreadId")} AS parent_thread_id
+      FROM orchestration_v2_projection_threads c
+      WHERE c.thread_id IN (SELECT value FROM json_each(${encodeIdList(candidateThreadIds)}))
+        AND ${isFinishedUnsettledSubagentChild("c")}
+    `;
+
+    const readShellUnsettledFinishedSubagentCounts = Effect.fn(
+      "ProjectionStore.readShellUnsettledFinishedSubagentCounts",
+    )(function* (parentThreadIds: ReadonlyArray<ThreadId>, nowIso: string) {
+      const counts = new Map<ThreadId, number>();
+      if (parentThreadIds.length === 0) return counts;
+      const candidateRows = yield* selectShellUnsettledSubagentCandidateIds(
+        parentThreadIds,
+        nowIso,
+      );
+      if (candidateRows.length === 0) return counts;
+      const parentRows = yield* selectShellUnsettledFinishedSubagentParentIds(
+        candidateRows.map((row) => ThreadId.make(row.thread_id)),
+      );
+      for (const row of parentRows) {
+        const parentThreadId = ThreadId.make(row.parent_thread_id);
+        counts.set(parentThreadId, (counts.get(parentThreadId) ?? 0) + 1);
+      }
+      return counts;
+    });
 
     const activeSubagentsByThreadId = Effect.fn("ProjectionStore.activeSubagentsByThreadId")(
       function* (rows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>) {
@@ -9726,7 +9780,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ThreadId,
           ReadonlyArray<OrchestrationV2ShellActiveSubagent>
         >;
-        readonly unsettledFinishedSubagentCountsByThreadId: ReadonlyMap<ThreadId, number>;
+        readonly unsettledFinishedSubagentCountsByThreadId?: ReadonlyMap<ThreadId, number>;
       }) {
         const {
           row,
@@ -9889,7 +9943,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           pendingBackgroundTasks,
           activeSubagents: activeSubagentsByThreadId.get(thread.id) ?? [],
           unsettledFinishedSubagentCount:
-            unsettledFinishedSubagentCountsByThreadId.get(thread.id) ?? 0,
+            unsettledFinishedSubagentCountsByThreadId?.get(thread.id) ??
+            row.unsettled_finished_subagent_count,
           providerInstanceHistory: providerInstanceHistoryForShell({
             threadId: thread.id,
             providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
@@ -9961,7 +10016,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         providerThreadRows,
         pendingTurnItemRows,
         activeSubagentRows,
-        unsettledFinishedSubagentCountRows,
+        unsettledFinishedSubagentCountsByThreadId,
       ] = yield* Effect.all([
         readForThreadIds(selectShellRunRows, forkSourceIds),
         readForThreadIds(selectShellRunItemCounts, forkSourceIds),
@@ -9984,10 +10039,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ),
         ),
         readForThreadIds(selectShellActiveSubagentRows, [...targetThreadIds]),
-        readForThreadIds(
-          (ids) => selectShellUnsettledFinishedSubagentCounts(ids, nowIso),
-          [...targetThreadIds],
-        ),
+        readShellUnsettledFinishedSubagentCounts([...targetThreadIds], nowIso),
       ]);
       return {
         targetThreadIds,
@@ -9999,7 +10051,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         providerThreadRows,
         pendingTurnItemRows,
         activeSubagentRows,
-        unsettledFinishedSubagentCountRows,
+        unsettledFinishedSubagentCountsByThreadId,
       };
     });
 
@@ -10013,12 +10065,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       providerThreadRows,
       pendingTurnItemRows,
       activeSubagentRows,
-      unsettledFinishedSubagentCountRows,
+      unsettledFinishedSubagentCountsByThreadId,
     }: Effect.Success<ReturnType<typeof readShellSnapshotRows>>) {
       const activeSubagentsMap = yield* activeSubagentsByThreadId(activeSubagentRows);
-      const unsettledFinishedSubagentCountsByThreadId = unsettledFinishedSubagentCountMap(
-        unsettledFinishedSubagentCountRows,
-      );
       const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
         runRows,
         itemCountRows,
@@ -10143,7 +10192,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             providerThreadsByThreadId,
             pendingTurnItemsByThreadId,
             activeSubagentsByThreadId: new Map(),
-            unsettledFinishedSubagentCountsByThreadId: new Map(),
           }).pipe(
             Effect.map((state): AgentAwarenessThread => ({
               id: state.thread.id,
@@ -10493,6 +10541,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       sql
         .withTransaction(
           Effect.gen(function* () {
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
             const rowsByThreadId = new Map<ThreadId, ShellThreadRow>();
             const pending: Array<ThreadId> = [threadId];
             while (pending.length > 0) {
@@ -10502,6 +10551,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               }
               const rows = yield* selectShellThreadRows(nextId, {
                 includeDeleted: nextId !== threadId,
+                ...(nextId === threadId ? { unsettledFinishedSubagentNowIso: nowIso } : {}),
               });
               const row = rows[0];
               if (row === undefined) {
@@ -10518,7 +10568,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
             const threadIds = [...rowsByThreadId.keys()];
             const forkSourceIds = shellForkSourceIds([...rowsByThreadId.values()]);
-            const nowIso = DateTime.formatIso(yield* DateTime.now);
             const [
               runRows,
               itemCountRows,
@@ -10526,7 +10575,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               providerThreadRows,
               pendingTurnItemRows,
               activeSubagentRows,
-              unsettledFinishedSubagentCountRows,
             ] = yield* Effect.all([
               forkSourceIds.length === 0
                 ? Effect.succeed([] as ReadonlyArray<ShellRunRow>)
@@ -10545,7 +10593,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ),
               ),
               selectShellActiveSubagentRows([threadId]),
-              selectShellUnsettledFinishedSubagentCounts([threadId], nowIso),
             ]);
             const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
               runRows,
@@ -10555,9 +10602,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
               yield* pendingBackgroundDataByThreadId({ providerThreadRows, pendingTurnItemRows });
             const activeSubagentsMap = yield* activeSubagentsByThreadId(activeSubagentRows);
-            const unsettledFinishedSubagentCountsByThreadId = unsettledFinishedSubagentCountMap(
-              unsettledFinishedSubagentCountRows,
-            );
 
             const states = yield* Effect.forEach([...rowsByThreadId.values()], (row) =>
               shellThreadStateFromRow({
@@ -10568,7 +10612,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 providerThreadsByThreadId,
                 pendingTurnItemsByThreadId,
                 activeSubagentsByThreadId: activeSubagentsMap,
-                unsettledFinishedSubagentCountsByThreadId,
               }),
             );
             const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));

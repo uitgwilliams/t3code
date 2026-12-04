@@ -12850,19 +12850,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           assert.equal(shell?.unsettledFinishedSubagentCount, 2);
         }
 
-        // Verify getThreadShell uses root_thread_idx in a single batched query (no per-thread scan).
+        // Verify getThreadShell folds the count into selectShellThreadRows (one messages query total)
+        // and seeks direct subagents through root_thread_idx.
         const { statements, tracer } = traceSqlStatements();
         assert.equal(
           (yield* store.getThreadShell(parentId).pipe(Effect.withTracer(tracer)))
             ?.unsettledFinishedSubagentCount,
           2,
         );
-        const countQueries = statements.filter((statement) =>
-          statement.includes("GROUP BY parent_thread_id"),
+        const messageQueries = statements.filter((statement) =>
+          statement.includes("FROM orchestration_v2_projection_messages"),
         );
-        assert.lengthOf(countQueries, 1);
+        assert.lengthOf(messageQueries, 1);
+        assert.include(messageQueries[0]!, "AS unsettled_finished_subagent_count");
         const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${countQueries[0]!}`,
+          `EXPLAIN QUERY PLAN ${messageQueries[0]!}`,
         )).map((row) => row.detail);
         assert.isTrue(
           plan.some((detail) =>
@@ -12870,6 +12872,136 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ),
           `Expected root_thread_idx in plan: ${plan.join(" | ")}`,
         );
+
+        // Verify batched getShellSnapshot seeks candidates via root_thread_idx without touching messages.
+        const snapshotTrace = traceSqlStatements();
+        assert.equal(
+          (yield* store
+            .getShellSnapshot({ threadIds: [parentId] })
+            .pipe(Effect.withTracer(snapshotTrace.tracer))).threads[0]
+            ?.unsettledFinishedSubagentCount,
+          2,
+        );
+        const candidateQueries = snapshotTrace.statements.filter((statement) =>
+          statement.includes("SELECT c.thread_id"),
+        );
+        assert.lengthOf(candidateQueries, 1);
+        assert.notInclude(candidateQueries[0]!, "orchestration_v2_projection_messages");
+        const candidatePlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${candidateQueries[0]!}`,
+        )).map((row) => row.detail);
+        assert.isTrue(
+          candidatePlan.some((detail) =>
+            detail.includes("orchestration_v2_projection_threads_root_thread_idx"),
+          ),
+          `Expected root_thread_idx in candidate plan: ${candidatePlan.join(" | ")}`,
+        );
+
+        // A waiting link_request hides the child until a later user-authored message moves past it.
+        const linkAt = DateTime.makeUnsafe("2026-10-08T12:01:00.000Z");
+        const afterLinkAt = DateTime.makeUnsafe("2026-10-08T12:02:00.000Z");
+        yield* store.apply({
+          id: nextEventId("link-waiting-b"),
+          type: "turn-item.updated",
+          threadId: childBId,
+          runId: runB1,
+          nodeId: NodeId.make(`node:${runB1}`),
+          driver,
+          providerInstanceId,
+          occurredAt: linkAt,
+          payload: {
+            id: TurnItemId.make("item:ufsc:link-b"),
+            threadId: childBId,
+            runId: runB1,
+            nodeId: NodeId.make(`node:${runB1}`),
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "waiting",
+            title: "Link machine",
+            startedAt: linkAt,
+            completedAt: null,
+            updatedAt: linkAt,
+            type: "link_request",
+            reason: "Link a peer environment",
+            linkStatus: "pending",
+          },
+        });
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 1);
+        }
+
+        // An agent-created message or a user message before the link does not clear the waiting card.
+        yield* store.apply({
+          id: nextEventId("msg-agent-after-link"),
+          type: "message.updated",
+          threadId: childBId,
+          occurredAt: afterLinkAt,
+          payload: {
+            id: MessageId.make("msg:ufsc:agent-after-link"),
+            threadId: childBId,
+            runId: null,
+            nodeId: null,
+            role: "user",
+            text: "System follow-up",
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "mcp",
+            createdAt: afterLinkAt,
+            updatedAt: afterLinkAt,
+          },
+        });
+        yield* store.apply({
+          id: nextEventId("msg-user-before-link"),
+          type: "message.updated",
+          threadId: childBId,
+          occurredAt: now,
+          payload: {
+            id: MessageId.make("msg:ufsc:user-before-link"),
+            threadId: childBId,
+            runId: null,
+            nodeId: null,
+            role: "user",
+            text: "Earlier prompt",
+            attachments: [],
+            streaming: false,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 1);
+        }
+
+        // A later user-authored message moves past the link card, restoring the count to 2.
+        yield* store.apply({
+          id: nextEventId("msg-user-after-link"),
+          type: "message.updated",
+          threadId: childBId,
+          occurredAt: afterLinkAt,
+          payload: {
+            id: MessageId.make("msg:ufsc:user-after-link"),
+            threadId: childBId,
+            runId: null,
+            nodeId: null,
+            role: "user",
+            text: "Continue without linking",
+            attachments: [],
+            streaming: false,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: afterLinkAt,
+            updatedAt: afterLinkAt,
+          },
+        });
+        for (const shell of yield* readParentShells) {
+          assert.equal(shell?.unsettledFinishedSubagentCount, 2);
+        }
 
         // Archiving childA drops the count to 1; deleting childB drops it to 0 and omits the key.
         yield* store.apply({
@@ -12893,6 +13025,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           assert.isDefined(shell);
           assert.notProperty(shell, "unsettledFinishedSubagentCount");
         }
+
+        // With no eligible unsettled subagents remaining, getShellSnapshot skips the count/messages query.
+        const emptySnapshotTrace = traceSqlStatements();
+        assert.notProperty(
+          (yield* store
+            .getShellSnapshot({ threadIds: [parentId] })
+            .pipe(Effect.withTracer(emptySnapshotTrace.tracer))).threads[0],
+          "unsettledFinishedSubagentCount",
+        );
+        assert.lengthOf(
+          emptySnapshotTrace.statements.filter((statement) =>
+            statement.includes("FROM orchestration_v2_projection_messages"),
+          ),
+          1,
+        );
       }),
   );
 });
