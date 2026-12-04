@@ -11,6 +11,7 @@ import {
   deriveProviderEntriesByEnvironment,
   deriveProviderInstanceEntries,
 } from "../providerInstances";
+import { environmentPresentations } from "../state/presentation";
 import { environmentSnapshotAtom } from "../state/shell";
 import appCss from "../index.css?inline";
 import {
@@ -52,6 +53,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ServerProvider,
   ThreadId,
   type ScopedThreadRef,
@@ -1534,8 +1536,17 @@ it.each([
     vi.mocked(useEnvironmentIdentities).mockReturnValue([
       { environmentId: active.environmentId, label: "server" },
     ]);
+    const previousPrimaryEnv = vi.mocked(usePrimaryEnvironmentId).getMockImplementation();
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(EnvironmentId.make("this-device"));
     using _restoreEnv = {
-      [Symbol.dispose]: () => vi.mocked(useEnvironmentIdentities).mockRestore(),
+      [Symbol.dispose]: () => {
+        vi.mocked(useEnvironmentIdentities).mockRestore();
+        if (previousPrimaryEnv) {
+          vi.mocked(usePrimaryEnvironmentId).mockImplementation(previousPrimaryEnv);
+        } else {
+          vi.mocked(usePrimaryEnvironmentId).mockRestore();
+        }
+      },
     };
     const previousServerConfigs = vi.mocked(useServerConfigs).getMockImplementation();
     using _restoreServerConfigs = {
@@ -1624,7 +1635,7 @@ it.each([
 describe("PM sidebar redesign", () => {
   const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
 
-  it("removes resolved PM projects from Projects and renders leaderless projects with two lines and no folder icons", async () => {
+  it("removes resolved PM projects from Projects and renders leaderless projects on one line without folder icons", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -1653,6 +1664,15 @@ describe("PM sidebar redesign", () => {
       { environmentId: pmProject.environmentId, label: "uit-gwserver" },
     ]);
     stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    const previousPrimaryEnv = vi.mocked(usePrimaryEnvironmentId).getMockImplementation();
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(EnvironmentId.make("this-device"));
+    stack.defer(() => {
+      if (previousPrimaryEnv) {
+        vi.mocked(usePrimaryEnvironmentId).mockImplementation(previousPrimaryEnv);
+      } else {
+        vi.mocked(usePrimaryEnvironmentId).mockRestore();
+      }
+    });
     vi.mocked(useProjects).mockReturnValue([
       { ...pmProject, leadThreadId: pm.id },
       leaderlessProject,
@@ -1675,16 +1695,22 @@ describe("PM sidebar redesign", () => {
     const list = screen.container.querySelector("ul")!;
     expect(list.querySelector(".lucide-folder")).toBeNull();
     expect(list.querySelector('[data-testid="project-favicon"]')).toBeNull();
-    expect(folders[0]?.textContent).toMatch(/2 threads · newest/);
+    expect(folders[0]?.textContent).not.toMatch(/threads?\s*·\s*newest/);
 
     const folderButton = folders[0]!.querySelector("button")!;
+    expect(folderButton.getBoundingClientRect().height).toBeLessThanOrEqual(36);
     const countSpan = [...folderButton.querySelectorAll("span")].find(
       (span) => span.textContent === "2",
     )!;
     const hostIcon = folderButton.querySelector('[role="img"][aria-label="uit-gwserver"]')!;
-    expect(
-      Math.abs(countSpan.getBoundingClientRect().right - hostIcon.getBoundingClientRect().right),
-    ).toBeLessThanOrEqual(2);
+    const ageSpan = folderButton.querySelector<HTMLElement>(".min-w-7.text-right")!;
+    expect(ageSpan.textContent?.trim()).not.toBe("");
+    const buttonMidY =
+      folderButton.getBoundingClientRect().top + folderButton.getBoundingClientRect().height / 2;
+    for (const el of [countSpan, hostIcon, ageSpan]) {
+      const rect = el.getBoundingClientRect();
+      expect(Math.abs(rect.top + rect.height / 2 - buttonMidY)).toBeLessThanOrEqual(4);
+    }
   });
 
   it("navigates on PM click, toggles only via chevron and ArrowRight/ArrowLeft, and persists expansion", async () => {
@@ -1892,6 +1918,15 @@ describe("PM sidebar redesign", () => {
       { environmentId: envId, label: "uit-gwserver" },
     ]);
     stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    const previousPrimaryEnv = vi.mocked(usePrimaryEnvironmentId).getMockImplementation();
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(EnvironmentId.make("this-device"));
+    stack.defer(() => {
+      if (previousPrimaryEnv) {
+        vi.mocked(usePrimaryEnvironmentId).mockImplementation(previousPrimaryEnv);
+      } else {
+        vi.mocked(usePrimaryEnvironmentId).mockRestore();
+      }
+    });
     vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: pm.id }]);
     vi.mocked(useQuietThreadShells).mockReturnValue([pinnedThread, pm, w1, w2, w3]);
 
@@ -1913,25 +1948,24 @@ describe("PM sidebar redesign", () => {
     expect(pmNameEl.className).toContain("font-semibold");
     const pmRowEl = pmNameEl.closest<HTMLElement>("[data-sidebar-row]")!;
     expect(pmRowEl.getAttribute("aria-label")).toContain("G3 PM");
-    const pmProjectEl = [...pmRowEl.querySelectorAll("span")].find(
-      (span) => span.textContent === "t3code",
-    )!;
+    expect(pmRowEl.textContent).not.toContain("t3code");
     const w1Key = scopedThreadKey(scopeThreadRef(w1.environmentId, w1.id));
     const w1RowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w1Key}"]`)!;
 
     await expect
       .element(screen.getByTestId(`sidebar-draft-indicator-${pm.id}`))
       .toBeInTheDocument();
-    const pmNameLeft = pmNameEl.getBoundingClientRect().left;
-    expect(Math.abs(pmProjectEl.getBoundingClientRect().left - pmNameLeft)).toBeLessThanOrEqual(2);
 
-    // Check right-edge alignment (age on Line 1 of PM/workers, host icon on Line 2 of PM).
+    // Check single-line PM layout and right-edge alignment with workers.
     const pmHostEl = pmRowEl.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwserver"]')!;
     const pmAgeEl = pmRowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
     const w1AgeEl = w1RowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
     expect(
-      Math.abs(pmHostEl.getBoundingClientRect().right - pmAgeEl.getBoundingClientRect().right),
-    ).toBeLessThanOrEqual(2);
+      Math.abs(pmRowEl.getBoundingClientRect().height - w1RowEl.getBoundingClientRect().height),
+    ).toBeLessThanOrEqual(1);
+    expect(pmHostEl.getBoundingClientRect().right).toBeLessThanOrEqual(
+      pmAgeEl.getBoundingClientRect().left + 1,
+    );
     expect(
       Math.abs(w1AgeEl.getBoundingClientRect().right - pmAgeEl.getBoundingClientRect().right),
     ).toBeLessThanOrEqual(2);
@@ -1945,12 +1979,24 @@ describe("PM sidebar redesign", () => {
     const prLink = screen.getByRole("link", { name: /PR #4242/ });
     await expect.element(prLink).toBeInTheDocument();
     expect(pinnedRowEl.contains(prLink.element())).toBe(true);
+    const pmLeadMarker = pmRowEl.querySelector<HTMLElement>(
+      '[role="img"][aria-label^="Project lead · "]',
+    );
+    expect(pmLeadMarker).not.toBeNull();
+    expect(pmRowEl.querySelector("[data-lead-status-dot]")).toBeNull();
+    expect(pmRowEl.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+    const pmProviderBadge = pmLeadMarker!.querySelector<HTMLElement>(
+      '[data-testid="sidebar-lead-provider-badge"]',
+    );
+    expect(pmProviderBadge?.querySelector("svg")).not.toBeNull();
+    expect(pmLeadMarker!.getBoundingClientRect().right).toBeLessThanOrEqual(
+      pmNameEl.getBoundingClientRect().left + 1,
+    );
     const w2Key = scopedThreadKey(scopeThreadRef(w2.environmentId, w2.id));
     const w3Key = scopedThreadKey(scopeThreadRef(w3.environmentId, w3.id));
     const w3RowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w3Key}"]`)!;
     for (const [label, rowEl] of [
       ["pinned", pinnedRowEl],
-      ["pm", pmRowEl],
       ["w1", w1RowEl],
       ["w2", screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w2Key}"]`)!],
       ["w3", w3RowEl],
@@ -2036,9 +2082,7 @@ describe("PM sidebar redesign", () => {
 
       const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
       await screen.getByRole("button", { name: "Toggle project lead group" }).click();
-      await expect
-        .element(screen.getByRole("button", { name: "Subagents · 1 live" }))
-        .toBeVisible();
+      await expect.element(screen.getByRole("button", { name: "Subagents" })).toBeVisible();
       await expect
         .element(screen.getByRole("button", { name: "Project threads · 3" }))
         .toBeVisible();
@@ -2396,7 +2440,7 @@ describe("PM sidebar hub", () => {
     expect(pmRow.getAttribute("aria-label")).toContain("G3 PM");
 
     // Two sub-groups: Subagents on top, Project threads below with 5-thread cap + Show 1 more.
-    const subagentsBtn = screen.getByRole("button", { name: "Subagents · 1 live" });
+    const subagentsBtn = screen.getByRole("button", { name: "Subagents" });
     const threadsBtn = screen.getByRole("button", { name: "Project threads · 6" });
     await expect.element(subagentsBtn).toBeVisible();
     await expect.element(threadsBtn).toBeVisible();
@@ -2533,7 +2577,11 @@ describe("PM sidebar hub", () => {
     ];
     expect(hostHeaders).toHaveLength(2);
     expect(hostHeaders[0]?.textContent).toContain("Server");
-    expect(hostHeaders[0]?.textContent).toContain("Online");
+    expect(hostHeaders[0]?.textContent).not.toContain("Online");
+    expect(hostHeaders[0]?.querySelector(".bg-success")).toBeNull();
+    expect(
+      hostHeaders[0]?.querySelector('[data-testid="sidebar-general-host-summary"]'),
+    ).toBeNull();
     expect(hostHeaders[0]?.getAttribute("data-offline")).toBeNull();
     expect(hostHeaders[1]?.textContent).toContain("MacBook");
     expect(hostHeaders[1]?.textContent).toContain("Offline · seen 2h ago");
@@ -2791,6 +2839,114 @@ describe("PM sidebar hub", () => {
       `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(generalProject.environmentId, activeGeneralThread.id))}"]`,
     )!;
     expect(generalRow.getAttribute("data-dimmed")).toBe("true");
+  });
+
+  it("shows Connecting and Reconnecting on General host headers instead of Offline until disconnected", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const connectingEnv = EnvironmentId.make("env-connecting");
+    const reconnectingEnv = EnvironmentId.make("env-reconnecting");
+    const offlineEnv = EnvironmentId.make("env-offline");
+
+    const connectingGeneral: Project = {
+      ...project("general-connecting"),
+      environmentId: connectingEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      title: "General",
+    };
+    const reconnectingGeneral: Project = {
+      ...project("general-reconnecting"),
+      environmentId: reconnectingEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      title: "General",
+    };
+    const offlineGeneral: Project = {
+      ...project("general-offline"),
+      environmentId: offlineEnv,
+      workspaceRoot: "/srv/general",
+      title: "General",
+    };
+    const offlineThread = {
+      ...makeThreadFixture({
+        id: ThreadId.make("offline-general-thread"),
+        environmentId: offlineEnv,
+        projectId: offlineGeneral.id,
+        title: "Offline chat",
+        updatedAt: "2026-11-30T17:00:00.000Z",
+      }),
+    };
+
+    const phaseAtoms = new Map<
+      EnvironmentId,
+      ReturnType<typeof environmentPresentations.connectionPhaseAtom>
+    >([
+      [connectingEnv, Atom.make("connecting")],
+      [reconnectingEnv, Atom.make("reconnecting")],
+      [offlineEnv, Atom.make("offline")],
+    ]);
+    const undefinedPhaseAtom: ReturnType<typeof environmentPresentations.connectionPhaseAtom> =
+      Atom.make(undefined);
+    const phaseSpy = vi
+      .spyOn(environmentPresentations, "connectionPhaseAtom")
+      .mockImplementation((environmentId) => phaseAtoms.get(environmentId) ?? undefinedPhaseAtom);
+    stack.defer(() => phaseSpy.mockRestore());
+
+    vi.mocked(useNowMinute).mockReturnValue("2026-11-30T19:00");
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([]);
+    stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: connectingEnv, label: "AlphaBox" },
+      { environmentId: reconnectingEnv, label: "BetaBox" },
+      { environmentId: offlineEnv, label: "GammaBox" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useEnvironmentMachines).mockReturnValue(
+      new Map([
+        [connectingEnv, "server" as const],
+        [reconnectingEnv, "server" as const],
+        [offlineEnv, "server" as const],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([
+      connectingGeneral,
+      reconnectingGeneral,
+      offlineGeneral,
+    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([offlineThread]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const headerFor = (envId: EnvironmentId) =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-testid="sidebar-general-host-header"][data-environment-id="${envId}"]`,
+      )!;
+
+    const connectingHeader = headerFor(connectingEnv);
+    expect(connectingHeader.textContent).toContain("Connecting");
+    expect(connectingHeader.textContent).not.toContain("Offline");
+    expect(connectingHeader.getAttribute("data-offline")).toBeNull();
+
+    const reconnectingHeader = headerFor(reconnectingEnv);
+    expect(reconnectingHeader.textContent).toContain("Reconnecting");
+    expect(reconnectingHeader.textContent).not.toContain("Offline");
+    expect(reconnectingHeader.getAttribute("data-offline")).toBeNull();
+
+    const offlineHeader = headerFor(offlineEnv);
+    expect(offlineHeader.textContent).toContain("Offline · seen 2h ago");
+    expect(offlineHeader.getAttribute("data-offline")).toBe("true");
   });
 
   it("keeps exactly one General block when an archived General project has an active chat", async () => {
@@ -3286,11 +3442,10 @@ describe("PM sidebar hub", () => {
 
     const generalFolder = folders[0]!;
     const generalToggle = generalFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-    expect(generalToggle.children).toHaveLength(1);
     expect(generalFolder.textContent?.trim()).toBe("General");
     expect(generalFolder.textContent).not.toMatch(/\bthreads?\b/i);
     expect(generalFolder.textContent).not.toMatch(/\d/);
-    expect(generalToggle.firstElementChild?.lastElementChild?.textContent).toBe("");
+    expect(generalToggle.lastElementChild?.textContent).toBe("");
 
     const chevronIcon = generalToggle.querySelector("svg.lucide-chevron-down");
     const folderIcon = generalToggle.querySelector("svg.lucide-folder");
@@ -3308,20 +3463,23 @@ describe("PM sidebar hub", () => {
     // Collapsing General keeps the single-line header with its folder icon, inline host icons, and no count.
     await screen.getByRole("button", { name: /^General/ }).click();
     expect(generalToggle.getAttribute("aria-expanded")).toBe("false");
-    expect(generalToggle.children).toHaveLength(1);
     expect(generalFolder.textContent).not.toMatch(/\bthreads?\b/i);
     expect(generalFolder.textContent).not.toMatch(/\d/);
-    expect(generalToggle.firstElementChild?.lastElementChild?.textContent).toBe("");
+    expect(generalToggle.lastElementChild?.textContent).toBe("");
     expect(generalToggle.querySelector("svg.lucide-folder")).not.toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="Server"]')).not.toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).not.toBeNull();
 
-    // Non-General project folders keep their Line 1 count, two-line subtitle, and omit the folder icon.
+    // Non-General project folders render on one line with count and newest age, omit the folder icon and local host icon.
     const websiteFolder = folders[1]!;
     const websiteToggle = websiteFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-    expect(websiteToggle.children).toHaveLength(2);
-    expect(websiteToggle.firstElementChild?.lastElementChild?.textContent).toBe("2");
-    expect(websiteToggle.children[1]?.textContent).toMatch(/2 threads · newest/);
+    expect(websiteToggle.textContent).toContain("Website");
+    expect(websiteToggle.textContent).not.toMatch(/threads?\s*·\s*newest/);
+    expect(
+      [...websiteToggle.querySelectorAll("span")].some((span) => span.textContent === "2"),
+    ).toBe(true);
+    expect(websiteToggle.lastElementChild?.textContent?.trim()).not.toBe("");
+    expect(websiteToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
     expect(websiteFolder.querySelector("svg.lucide-folder")).toBeNull();
   });
 
@@ -3904,16 +4062,48 @@ describe("PM sidebar hub", () => {
     await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
   });
 
-  it("renders PM hub status dots from each PM's own state", async () => {
+  it("renders PM hub corner provider icons without status dots across PM states", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
 
+    const claudeId = ProviderInstanceId.make("claudeAgent");
+    const codexId = ProviderInstanceId.make("codex");
+    const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
+    const makeProvider = (instanceId: ProviderInstanceId, driver: string) =>
+      decodeServerProvider({
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-11-30T18:00:00.000Z",
+        models: [],
+      });
+    const entries = deriveProviderInstanceEntries([
+      makeProvider(claudeId, "claudeAgent"),
+      makeProvider(codexId, "codex"),
+    ]);
+    const envId = project("pm-provider-env").environmentId;
+    vi.mocked(deriveProviderEntriesByEnvironment).mockReturnValue(
+      new Map([
+        [
+          envId as string,
+          new Map(entries.map((entry) => [entry.instanceId as string, entry] as const)),
+        ],
+      ]),
+    );
+    stack.defer(() => vi.mocked(deriveProviderEntriesByEnvironment).mockRestore());
+    const registry = AtomRegistry.make();
+    stack.defer(() => registry.dispose());
+
     const baseRuntime = {
       status: "idle" as const,
       activeRunId: null,
-      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerInstanceId: claudeId,
       providerName: "Claude",
       lastError: null,
       updatedAt: "2026-11-30T19:00:00.000Z",
@@ -3932,114 +4122,73 @@ describe("PM sidebar hub", () => {
         name: "input",
         title: "Input PM",
         overrides: {
+          modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
           hasPendingUserInput: true,
           runtime: { ...baseRuntime, status: "running" as const },
         },
-        expectedStatus: "attention",
-        expectedClass: "bg-warning",
+        expectedLabel: "Project lead · Claude",
       },
       {
         name: "approval",
         title: "Approval PM",
         overrides: {
+          modelSelection: { instanceId: codexId, model: "gpt-5.4" },
           hasPendingApprovals: true,
-          runtime: { ...baseRuntime, status: "running" as const },
+          runtime: {
+            ...baseRuntime,
+            providerInstanceId: codexId,
+            providerName: "Codex",
+            status: "running" as const,
+          },
         },
-        expectedStatus: "attention",
-        expectedClass: "bg-warning",
+        expectedLabel: "Project lead · Codex",
       },
       {
         name: "failed",
         title: "Failed PM",
         overrides: {
+          modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
           runtime: { ...baseRuntime, status: "failed" as const, lastError: "Turn failed" },
           latestRun: { ...completedRun, status: "failed" as const },
           lastVisitedAt: "2026-11-30T18:50:00.000Z",
         },
-        expectedStatus: "failed",
-        expectedClass: "bg-error",
+        expectedLabel: "Project lead · Claude",
       },
       {
         name: "working",
         title: "Working PM",
         overrides: {
+          modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
           runtime: { ...baseRuntime, status: "running" as const },
         },
-        expectedStatus: "working",
-        expectedClass: "bg-info",
+        expectedLabel: "Project lead · Claude",
       },
       {
-        name: "waiting",
-        title: "Waiting PM",
+        name: "unread",
+        title: "Unread PM",
         overrides: {
-          runtime: { ...baseRuntime, status: "running" as const },
-          blockedOnThreadWait: true,
-        },
-        expectedStatus: "waiting",
-        expectedClass: "bg-info",
-      },
-      {
-        name: "done",
-        title: "Done PM",
-        overrides: {
+          modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
           runtime: baseRuntime,
           latestRun: completedRun,
           lastVisitedAt: "2026-11-30T18:50:00.000Z",
         },
-        expectedStatus: "done",
-        expectedClass: "bg-success",
+        expectedLabel: "Project lead · Claude",
       },
       {
         name: "idle",
         title: "Idle PM",
         overrides: {
+          modelSelection: { instanceId: claudeId, model: "claude-opus-4-6" },
           runtime: baseRuntime,
           latestRun: completedRun,
           lastVisitedAt: "2026-11-30T18:59:00.000Z",
         },
-        expectedStatus: "idle",
-        expectedClass: "bg-sidebar-muted-foreground",
-      },
-      {
-        name: "idle-worker-approval",
-        title: "Idle PM (worker approval)",
-        overrides: {
-          runtime: baseRuntime,
-          latestRun: completedRun,
-          lastVisitedAt: "2026-11-30T18:59:00.000Z",
-          pendingSubagentRequest: "approval" as const,
-        },
-        expectedStatus: "idle",
-        expectedClass: "bg-sidebar-muted-foreground",
-      },
-      {
-        name: "idle-worker-input",
-        title: "Idle PM (worker input)",
-        overrides: {
-          runtime: baseRuntime,
-          latestRun: completedRun,
-          lastVisitedAt: "2026-11-30T18:59:00.000Z",
-          pendingSubagentRequest: "user_input" as const,
-        },
-        expectedStatus: "idle",
-        expectedClass: "bg-sidebar-muted-foreground",
-      },
-      {
-        name: "idle-own-input",
-        title: "Idle PM (own input)",
-        overrides: {
-          runtime: baseRuntime,
-          latestRun: completedRun,
-          lastVisitedAt: "2026-11-30T18:59:00.000Z",
-          hasPendingUserInput: true,
-        },
-        expectedStatus: "attention",
-        expectedClass: "bg-warning",
+        expectedLabel: "Project lead · Claude",
       },
     ] as const;
 
     const projectsWithLeads = specs.map((spec, index) => {
-      const proj = project(`pm-dot-${spec.name}`);
+      const proj = project(`pm-provider-${spec.name}`);
       const lead = {
         ...threadShell(proj.id, 900 + index),
         title: spec.title,
@@ -4049,83 +4198,37 @@ describe("PM sidebar hub", () => {
       return { proj: { ...proj, leadThreadId: lead.id }, lead, spec };
     });
 
-    const leadBySpec = (name: (typeof specs)[number]["name"]) =>
-      projectsWithLeads.find((entry) => entry.spec.name === name)!.lead;
-
-    const idlePm = leadBySpec("idle");
-    const activeSubagent = {
-      ...threadShell(idlePm.projectId, 950),
-      title: "Background worker",
-      delegatedFrom: {
-        environmentId: idlePm.environmentId,
-        threadId: idlePm.id,
-        title: idlePm.title,
-      },
-      runtime: { ...baseRuntime, status: "running" as const },
-    };
-
-    const workerApprovalPm = leadBySpec("idle-worker-approval");
-    const approvalWorker = {
-      ...threadShell(workerApprovalPm.projectId, 951),
-      title: "Approval worker",
-      delegatedFrom: {
-        environmentId: workerApprovalPm.environmentId,
-        threadId: workerApprovalPm.id,
-        title: workerApprovalPm.title,
-      },
-      lineage: {
-        rootThreadId: workerApprovalPm.id,
-        parentThreadId: workerApprovalPm.id,
-        relationshipToParent: "subagent" as const,
-      },
-      hasPendingApprovals: true,
-      runtime: { ...baseRuntime, status: "running" as const },
-    };
-
-    const workerInputPm = leadBySpec("idle-worker-input");
-    const inputWorker = {
-      ...threadShell(workerInputPm.projectId, 952),
-      title: "Input worker",
-      delegatedFrom: {
-        environmentId: workerInputPm.environmentId,
-        threadId: workerInputPm.id,
-        title: workerInputPm.title,
-      },
-      lineage: {
-        rootThreadId: workerInputPm.id,
-        parentThreadId: workerInputPm.id,
-        relationshipToParent: "subagent" as const,
-      },
-      hasPendingUserInput: true,
-      runtime: { ...baseRuntime, status: "running" as const },
-    };
-
     vi.mocked(useProjects).mockReturnValue(projectsWithLeads.map((entry) => entry.proj));
-    vi.mocked(useQuietThreadShells).mockReturnValue([
-      ...projectsWithLeads.map((entry) => entry.lead),
-      activeSubagent,
-      approvalWorker,
-      inputWorker,
-    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue(projectsWithLeads.map((entry) => entry.lead));
 
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <RegistryContext.Provider value={registry}>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </RegistryContext.Provider>,
     );
 
     for (const { lead, spec } of projectsWithLeads) {
       const key = scopedThreadKey(scopeThreadRef(lead.environmentId, lead.id));
       const row = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${key}"]`);
       expect(row).not.toBeNull();
-      const dot = row!.querySelector<HTMLElement>("[data-lead-status-dot]");
-      expect(dot?.getAttribute("data-lead-status-dot")).toBe(spec.expectedStatus);
-      expect(dot?.classList.contains(spec.expectedClass)).toBe(true);
+      const leadMarker = row!.querySelector<HTMLElement>(
+        `[role="img"][aria-label="${spec.expectedLabel}"]`,
+      );
+      expect(leadMarker).not.toBeNull();
+      expect(row!.querySelector("[data-lead-status-dot]")).toBeNull();
+      expect(row!.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+      const badge = leadMarker!.querySelector<HTMLElement>(
+        '[data-testid="sidebar-lead-provider-badge"]',
+      );
+      expect(badge).not.toBeNull();
+      expect(badge!.querySelector("svg")).not.toBeNull();
     }
   });
 
   it.each([true, false])(
-    "keeps ordinary folder rows single-line with inline metadata and one current provider icon while PM rows stay multiline (multilineRows=%s)",
+    "keeps ordinary folder rows and PM rows single-line with one current provider icon (multilineRows=%s)",
     async (multilineRows) => {
       using stack = new DisposableStack();
       const style = document.createElement("style");
@@ -4305,12 +4408,20 @@ describe("PM sidebar hub", () => {
 
       const pmTitleEl = screen.getByText("G3", { exact: true }).element();
       const pmRowEl = pmTitleEl.closest<HTMLElement>("[data-sidebar-row]")!;
-      const pmProjectEl = [...pmRowEl.querySelectorAll("span")].find(
-        (span) => span.textContent === "t3code",
-      )!;
-      expect(pmRowEl.getBoundingClientRect().height).toBeGreaterThan(folderRowRect.height + 8);
-      expect(pmProjectEl.getBoundingClientRect().top).toBeGreaterThanOrEqual(
-        pmTitleEl.getBoundingClientRect().bottom - 2,
+      expect(pmRowEl.textContent).not.toContain("t3code");
+      expect(pmRowEl.getBoundingClientRect().height).toBeLessThanOrEqual(folderRowRect.height);
+      const pmLeadMarker = pmRowEl.querySelector<HTMLElement>(
+        '[role="img"][aria-label="Project lead · Claude"]',
+      );
+      expect(pmLeadMarker).not.toBeNull();
+      expect(pmRowEl.querySelector("[data-lead-status-dot]")).toBeNull();
+      expect(pmRowEl.querySelector('[data-testid="sidebar-lead-provider-icon"]')).toBeNull();
+      const pmProviderBadge = pmLeadMarker!.querySelector<HTMLElement>(
+        '[data-testid="sidebar-lead-provider-badge"]',
+      );
+      expect(pmProviderBadge?.querySelectorAll("svg")).toHaveLength(1);
+      expect(pmLeadMarker!.getBoundingClientRect().right).toBeLessThanOrEqual(
+        pmTitleEl.getBoundingClientRect().left + 1,
       );
     },
   );
@@ -4677,5 +4788,301 @@ describe("PM sidebar hub", () => {
     expect(iconRect.right).toBeLessThanOrEqual(containerRect.right + 1);
     expect(iconRect.top).toBeGreaterThanOrEqual(rowRect.top);
     expect(iconRect.bottom).toBeLessThanOrEqual(rowRect.bottom);
+  });
+});
+
+describe("sidebar folder and General host nesting", () => {
+  it("indents project folder threads under their folder header with a vertical guide line matching PM nested rows", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const pmProject = { ...project("pm-indent-repo"), title: "t3code" };
+    const folderProject = { ...project("bitlocker-repo"), title: "UIT-Ninja-Bitlocker" };
+    const pm = { ...threadShell(pmProject.id, 601), title: "G3 PM" };
+    const pmWorker = {
+      ...threadShell(pmProject.id, 602),
+      title: "Nested worker",
+      delegatedFrom: { environmentId: pm.environmentId, threadId: pm.id, title: pm.title },
+    };
+    const folderThread = {
+      ...threadShell(folderProject.id, 603),
+      title: "Bitlocker audit",
+    };
+
+    const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
+    useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, true);
+
+    vi.mocked(useProjects).mockReturnValue([{ ...pmProject, leadThreadId: pm.id }, folderProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([pm, pmWorker, folderThread]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-72 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    const folderHeaderEl = screen.container.querySelector<HTMLElement>(
+      '[data-testid="sidebar-project-folder"] > button[data-sidebar-row]',
+    )!;
+    const folderThreadKey = scopedThreadKey(
+      scopeThreadRef(folderThread.environmentId, folderThread.id),
+    );
+    const folderThreadItemEl = screen.container.querySelector<HTMLElement>(
+      `li[data-thread-item="${folderThreadKey}"]`,
+    )!;
+    const folderThreadRowEl = folderThreadItemEl.querySelector<HTMLElement>("[data-sidebar-row]")!;
+
+    const pmWorkerKey = scopedThreadKey(scopeThreadRef(pmWorker.environmentId, pmWorker.id));
+    const pmWorkerRowEl = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${pmWorkerKey}"]`,
+    )!;
+
+    expect(folderThreadItemEl.className).toContain("border-s");
+    expect(folderThreadItemEl.className).toContain("border-sidebar-border");
+    expect(Number.parseFloat(getComputedStyle(folderThreadItemEl).borderLeftWidth)).toBeGreaterThan(
+      0,
+    );
+    expect(folderThreadRowEl.getBoundingClientRect().left).toBeGreaterThan(
+      folderHeaderEl.getBoundingClientRect().left + 16,
+    );
+    expect(
+      Math.abs(
+        folderThreadRowEl.getBoundingClientRect().left - pmWorkerRowEl.getBoundingClientRect().left,
+      ),
+    ).toBeLessThanOrEqual(2);
+  });
+
+  it("nests General host threads under each host header, persists per-host collapse, and shows worst-status dot and count while collapsed", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const serverEnv = EnvironmentId.make("env-general-nest-server");
+    const macEnv = EnvironmentId.make("env-general-nest-mac");
+    const serverGeneral: Project = {
+      ...project("general-nest-server"),
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      repositoryIdentity: null,
+      title: "General",
+    };
+    const macGeneral: Project = {
+      ...project("general-nest-mac"),
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      repositoryIdentity: null,
+      title: "General",
+    };
+
+    const serverWorking = makeThreadFixture({
+      id: ThreadId.make("gen-nest-srv-working"),
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Server working chat",
+      updatedAt: "2026-11-30T19:00:00.000Z",
+      runtime: {
+        status: "running",
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: "2026-11-30T19:00:00.000Z",
+      },
+    });
+    const serverFailed = makeThreadFixture({
+      id: ThreadId.make("gen-nest-srv-failed"),
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Server failed chat",
+      updatedAt: "2026-11-30T18:55:00.000Z",
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: "boom",
+        updatedAt: "2026-11-30T18:55:00.000Z",
+      },
+    });
+    const serverDone = makeThreadFixture({
+      id: ThreadId.make("gen-nest-srv-done"),
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Server done chat",
+      latestRun: {
+        runId: RunId.make("run-gen-nest-srv-done"),
+        status: "completed",
+        requestedAt: "2026-11-30T18:51:00.000Z",
+        startedAt: "2026-11-30T18:51:00.000Z",
+        completedAt: "2026-11-30T18:52:00.000Z",
+        assistantMessageId: null,
+      },
+      lastVisitedAt: "2026-11-30T18:50:00.000Z",
+      updatedAt: "2026-11-30T18:52:00.000Z",
+    });
+    const macAttention = makeThreadFixture({
+      id: ThreadId.make("gen-nest-mac-attention"),
+      environmentId: macEnv,
+      projectId: macGeneral.id,
+      title: "Mac needs input chat",
+      hasPendingUserInput: true,
+      updatedAt: "2026-11-30T18:45:00.000Z",
+    });
+    const macIdle = makeThreadFixture({
+      id: ThreadId.make("gen-nest-mac-idle"),
+      environmentId: macEnv,
+      projectId: macGeneral.id,
+      title: "Mac idle chat",
+      updatedAt: "2026-11-30T18:40:00.000Z",
+    });
+
+    const previousPrimaryEnv = vi.mocked(usePrimaryEnvironmentId).getMockImplementation();
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(serverEnv);
+    stack.defer(() => {
+      if (previousPrimaryEnv) {
+        vi.mocked(usePrimaryEnvironmentId).mockImplementation(previousPrimaryEnv);
+      } else {
+        vi.mocked(usePrimaryEnvironmentId).mockRestore();
+      }
+    });
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([serverEnv, macEnv]);
+    stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: serverEnv, label: "uit-gwserver" },
+      { environmentId: macEnv, label: "uit-gwmbp" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useEnvironmentMachines).mockReturnValue(
+      new Map([
+        [serverEnv, "server" as const],
+        [macEnv, "laptop" as const],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
+    vi.mocked(useProjects).mockReturnValue([serverGeneral, macGeneral]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      serverWorking,
+      serverFailed,
+      serverDone,
+      macAttention,
+      macIdle,
+    ]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-72 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    const generalToggle = screen.container.querySelector<HTMLButtonElement>(
+      '[data-testid="sidebar-project-folder"] > button[data-sidebar-row]',
+    )!;
+    const hostHeaders = [
+      ...screen.container.querySelectorAll<HTMLElement>(
+        '[data-testid="sidebar-general-host-header"]',
+      ),
+    ];
+    expect(hostHeaders).toHaveLength(2);
+    const serverHostLi = hostHeaders[0]!;
+    const macHostLi = hostHeaders[1]!;
+    const serverToggle = serverHostLi.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    const macToggle = macHostLi.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(serverToggle).not.toBeNull();
+    expect(macToggle).not.toBeNull();
+    expect(serverToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(serverToggle.getAttribute("data-sidebar-parent")).toBe(
+      generalToggle.getAttribute("data-sidebar-row"),
+    );
+
+    // Host header nests under General; host threads nest one level deeper (depth 2) under their host header.
+    const serverThreadKey = scopedThreadKey(scopeThreadRef(serverEnv, serverWorking.id));
+    const serverThreadRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${serverThreadKey}"]`,
+    )!;
+    expect(serverThreadRow.getAttribute("data-nesting-depth")).toBe("2");
+    expect(serverThreadRow.getAttribute("data-sidebar-parent")).toBe(
+      serverToggle.getAttribute("data-sidebar-row"),
+    );
+    expect(serverToggle.getBoundingClientRect().left).toBeGreaterThan(
+      generalToggle.getBoundingClientRect().left + 16,
+    );
+    expect(serverThreadRow.getBoundingClientRect().left).toBeGreaterThan(
+      serverToggle.getBoundingClientRect().left + 8,
+    );
+
+    // Connected host headers omit "Online" and show status summary counts matching PM rows.
+    expect(serverHostLi.textContent).not.toContain("Online");
+    expect(macHostLi.textContent).not.toContain("Online");
+    expect(serverHostLi.querySelector(".bg-success")).toBeNull();
+    expect(serverHostLi.querySelector('[role="img"][aria-label="1 working"]')).not.toBeNull();
+    expect(serverHostLi.querySelector('[role="img"][aria-label="1 failed"]')).not.toBeNull();
+    expect(serverHostLi.querySelector('[role="img"][aria-label="1 done"]')).not.toBeNull();
+    expect(macHostLi.querySelector('[role="img"][aria-label="1 waiting"]')).not.toBeNull();
+
+    // Collapse uit-gwserver host: hides its threads, persists per-host, keeps +, omits Online, shows worst-status (failed) + count (3).
+    await userEvent.click(serverToggle);
+    expect(serverToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(useUiStateStore.getState().projectExpandedById[`general-host:${serverEnv}`]).toBe(false);
+    await expect
+      .element(screen.getByText(serverWorking.title, { exact: true }))
+      .not.toBeInTheDocument();
+    await expect.element(screen.getByText(macAttention.title, { exact: true })).toBeVisible();
+    expect(serverHostLi.textContent).not.toContain("Online");
+    await expect
+      .element(screen.getByRole("button", { name: "New chat on uit-gwserver" }))
+      .toBeEnabled();
+    expect(serverHostLi.querySelector('[data-host-status-dot="failed"]')).not.toBeNull();
+    expect(
+      serverHostLi.querySelector('[data-testid="sidebar-general-host-count"]')?.textContent,
+    ).toBe("3");
+
+    // Collapse uit-gwmbp host: shows worst-status attention dot + count (2).
+    await userEvent.click(macToggle);
+    expect(macToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(useUiStateStore.getState().projectExpandedById[`general-host:${macEnv}`]).toBe(false);
+    await expect
+      .element(screen.getByText(macAttention.title, { exact: true }))
+      .not.toBeInTheDocument();
+    expect(macHostLi.querySelector('[data-host-status-dot="attention"]')).not.toBeNull();
+    expect(macHostLi.querySelector('[data-testid="sidebar-general-host-count"]')?.textContent).toBe(
+      "2",
+    );
+
+    // Re-expand uit-gwserver: restores its threads and clears collapsed count/dot.
+    await userEvent.click(serverToggle);
+    expect(serverToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(useUiStateStore.getState().projectExpandedById[`general-host:${serverEnv}`]).toBe(true);
+    await expect.element(screen.getByText(serverWorking.title, { exact: true })).toBeVisible();
+    expect(serverHostLi.querySelector('[data-testid="sidebar-general-host-count"]')).toBeNull();
+
+    // Collapsing the General folder shows worst-status attention dot on the folder header.
+    await userEvent.click(generalToggle);
+    expect(generalToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(generalToggle.textContent).toContain(", needs you");
   });
 });

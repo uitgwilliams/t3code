@@ -12479,7 +12479,6 @@
   "671a8b8ab44e83e2": "Ordner ablegen, um Projekte hinzuzufügen",
   "96bdb1d619f7e08e": "Offline · gerade eben gesehen",
   "1b3a816d9f18345d": "Offline · vor {age} gesehen",
-  "3bb2cd5cac4a5f37": "Online",
   "8024b783daffc6ee": "Neuer Chat auf {host}",
   "4a00305dda1a153e": "Neuer Chat",
   "cdfa51b019311f5d": "{host} ist offline",
@@ -12508,7 +12507,6 @@
   "53b6a1bb66a65417": "{count} warten",
   "3d576c9581954ab1": "{count, plural, one {{count} Projekt-Thread} other {{count} Projekt-Threads}}",
   "fc88ece6e84fe54a": "Gruppe des Leit-Threads ein- oder ausklappen",
-  "b7531fb7b430a745": "Subagenten · {count} aktiv",
   "b404539547dae339": "Subagenten",
   "245c407bd2622689": "Projekt-Threads · {count}",
   "93377b092899bdb7": "Leit-Thread fehlt",
@@ -12516,7 +12514,6 @@
   "18fc8976ddb6783d": ", fehlgeschlagen",
   "10ae251c9435642b": ", fertig",
   "ef436cc0f1cee213": ", arbeitet",
-  "b4581ef2c95f7549": "{count, plural, one {{count} Thread · neuester {age}} other {{count} Threads · neuester {age}}}",
   "070e8d2523890f69": "{count, plural, one {{count} Thread} other {{count} Threads}}",
   "2c3bb8ccf6c38078": "Hinweis zum Anbieter-Update schließen",
   "3cef7762c22f5fb1": "Ausblenden, bis sich der Anbieterstatus ändert",
@@ -13385,5 +13382,6 @@
   "27d76249d09eb69f": "Review-Leitfaden bereit",
   "faa3bb26abb39c93": "Review-Leitfaden fehlgeschlagen",
   "b7df38b7d8792d78": "Leitfaden öffnen",
-  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden"
+  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden",
+  "df7707f5167d73b5": "Projektleitung · {provider}"
 }
