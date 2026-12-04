@@ -587,7 +587,7 @@ jobs:
           fi
           # The runner's trace writer can crash on surrogate pairs in test output.
           bash scripts/ci/run-step.sh --safe-output test-packages "Test" \
-            vp run --parallel --concurrency-limit 4 "${filters[@]}" test
+            vp run --parallel --concurrency-limit 3 "${filters[@]}" test
 
       - name: Test Web
         if: steps.changes.outputs.test_web != 'false'
