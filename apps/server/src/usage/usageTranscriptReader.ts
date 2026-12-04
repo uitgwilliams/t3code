@@ -121,6 +121,7 @@ export async function listTranscriptFiles(
   const candidates = await walk(root);
 
   const found: Array<TranscriptFile | undefined> = Array.from({ length: candidates.length });
+  const missing = new Set<number>();
   const queue = candidates.entries();
   const statQueued = async (): Promise<void> => {
     for (const [index, path] of queue) {
@@ -130,7 +131,9 @@ export async function listTranscriptFiles(
           found[index] = { path, size: stats.size, mtimeMs: stats.mtimeMs };
         }
       } catch (error) {
-        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+          missing.add(index);
+        } else {
           failedPaths += 1;
         }
       }
@@ -139,7 +142,9 @@ export async function listTranscriptFiles(
   await Promise.all(
     Array.from({ length: Math.min(STAT_CONCURRENCY, candidates.length) }, statQueued),
   );
-  return { files: found.filter((file) => file !== undefined), walked: candidates, failedPaths };
+  const walked =
+    missing.size === 0 ? candidates : candidates.filter((_, index) => !missing.has(index));
+  return { files: found.filter((file) => file !== undefined), walked, failedPaths };
 }
 
 export async function readDirectoryVolumeId(path: string): Promise<string> {
