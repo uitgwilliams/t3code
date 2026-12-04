@@ -20,6 +20,7 @@ import {
   resolveLockedWorkspaceLabel,
   sanitizeNewRefName,
   shouldIncludeBranchPickerItem,
+  shouldShowEnvironmentIndicator,
   isBranchHoldCurrent,
   offersWorkspaceModes,
   toBranchActionErrorMessage,
@@ -473,5 +474,35 @@ describe("resolveConfirmedSelectedRef", () => {
     expect(resolveConfirmedSelectedRef(listed, refs === null ? null : { refs }).worktreePath).toBe(
       expected,
     );
+  });
+});
+
+describe("shouldShowEnvironmentIndicator", () => {
+  it("shows a single host chip when alwaysShow is set and respects isDefault otherwise", () => {
+    expect(
+      shouldShowEnvironmentIndicator({
+        activeEnvironment: { isPrimary: true, isDefault: true },
+        canPickEnvironment: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowEnvironmentIndicator({
+        activeEnvironment: { isPrimary: true, isDefault: true },
+        canPickEnvironment: false,
+        alwaysShow: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowEnvironmentIndicator({
+        activeEnvironment: { isPrimary: true, isDefault: false },
+        canPickEnvironment: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowEnvironmentIndicator({
+        activeEnvironment: { isPrimary: false, isDefault: true },
+        canPickEnvironment: false,
+      }),
+    ).toBe(false);
   });
 });

@@ -1,4 +1,9 @@
-import { AuthPreviewOperateScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthPreviewOperateScope,
+  type EnvironmentId,
+  type ScopedProjectRef,
+} from "@t3tools/contracts";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { AnyRouter } from "@tanstack/react-router";
 import { msg } from "gt-react";
 
@@ -8,6 +13,11 @@ import { isPreviewAvailableFor } from "../browser/previewRuntime";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { dispatchPreviewAction, type PreviewAction } from "../components/preview/previewActionBus";
+import {
+  consolidateGeneralFolderGroups,
+  isGeneralProject,
+  resolveGeneralNewThreadTarget,
+} from "../components/sidebar/generalFolder.logic";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { isBrowserSurfaceFocused } from "../lib/previewFocus";
 import { shouldCreateNewThreadInCurrentProject } from "../components/Sidebar.logic";
@@ -18,14 +28,15 @@ import {
 } from "../hooks/useHandleNewThread";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
-import { startNewThreadFromContext } from "../lib/chatThreadActions";
+import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
 import { readProjects, readThreadShell } from "../state/entities";
+import { readDefaultEnvironmentId } from "../state/environments";
 import { defaultProjectFallbackReadyAtom } from "../state/projects";
-import { environmentPresentations } from "../state/presentation";
+import { environmentPresentations, environmentSummaries } from "../state/presentation";
 import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { readEnvironmentScope } from "../state/session";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
@@ -49,6 +60,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         ([environmentId, presentation]) => ({ ...presentation, environmentId }),
       ),
     primaryEnvironmentId: () => appAtomRegistry.get(primaryEnvironmentIdAtom),
+    defaultEnvironmentId: () => readDefaultEnvironmentId(),
     registry: appAtomRegistry,
     handleNewThread,
   });
@@ -73,6 +85,25 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
       ? selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, threadRef) === "preview"
       : false;
   };
+  const resolveGeneralTargetProjectRef = (projectRef: ScopedProjectRef): ScopedProjectRef => {
+    const projects = readProjects();
+    const project = projects.find(
+      (candidate) =>
+        candidate.environmentId === projectRef.environmentId &&
+        candidate.id === projectRef.projectId,
+    );
+    if (!project || !isGeneralProject(project)) return projectRef;
+    const connectedEnvironmentIds = new Set(
+      appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom),
+    );
+    const target = resolveGeneralNewThreadTarget({
+      candidates: projects,
+      defaultEnvironmentId: readDefaultEnvironmentId(),
+      primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
+      connectedEnvironmentIds,
+    });
+    return target ? scopeProjectRef(target.environmentId, target.id) : projectRef;
+  };
   const readThreadContext = () => {
     const lastUsedProjectKey = readLastUsedProjectKey();
     const target = readRouteTarget();
@@ -94,17 +125,21 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         selectProjectGroupingSettings(getClientSettings()),
       ),
       handleNewThread,
+      resolveProjectRef: resolveGeneralTargetProjectRef,
     };
   };
   // Grouped like the sidebar, so the shortcut and the New thread button agree.
   const readProjectGroups = () =>
-    buildSidebarProjectSnapshots({
-      projects: readProjects(),
-      groupScratchProjects: true,
-      settings: selectProjectGroupingSettings(getClientSettings()),
-      primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
-      resolveEnvironmentLabel: () => null,
-    });
+    consolidateGeneralFolderGroups(
+      buildSidebarProjectSnapshots({
+        projects: readProjects(),
+        groupScratchProjects: true,
+        settings: selectProjectGroupingSettings(getClientSettings()),
+        primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
+        resolveEnvironmentLabel: () => null,
+      }),
+      readDefaultEnvironmentId(),
+    );
   const canOperatePreview = (environmentId: EnvironmentId) =>
     readEnvironmentScope(environmentId, AuthPreviewOperateScope);
 
@@ -115,8 +150,41 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
 
   const startNewLocal: CommandHandler = (event) => {
     claim(event);
+    const context = readThreadContext();
+    const rawTarget = resolveThreadActionProjectRef({ ...context, resolveProjectRef: undefined });
+    if (rawTarget !== null) {
+      const projects = readProjects();
+      const activeProject = projects.find(
+        (candidate) =>
+          candidate.environmentId === rawTarget.environmentId &&
+          candidate.id === rawTarget.projectId,
+      );
+      if (activeProject && isGeneralProject(activeProject)) {
+        const defaultEnvId = readDefaultEnvironmentId();
+        const connectedEnvironmentIds = new Set(
+          appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom),
+        );
+        const existingOnDefault =
+          defaultEnvId !== null && connectedEnvironmentIds.has(defaultEnvId)
+            ? projects.find(
+                (candidate) =>
+                  candidate.environmentId === defaultEnvId &&
+                  candidate.archivedAt == null &&
+                  isGeneralProject(candidate),
+              )
+            : undefined;
+        if (
+          existingOnDefault === undefined &&
+          defaultEnvId !== null &&
+          scratch.scratchWorkspaceRootFor(defaultEnvId) !== null
+        ) {
+          void scratch.startScratchThread(defaultEnvId);
+          return;
+        }
+      }
+    }
     // With no current or open project, such as when every project is archived, pick one.
-    void startNewThreadFromContext(readThreadContext()).then((started) => {
+    void startNewThreadFromContext(context).then((started) => {
       if (!started) openCommandPalette({ open: "new-thread-in" });
     });
   };

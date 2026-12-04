@@ -100,7 +100,14 @@ import {
   useEnvironmentScope,
   useEnvironmentScopeDenied,
 } from "../../state/session";
-import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useClientSettings } from "../../hooks/useSettings";
+import {
+  resolveDefaultEnvironmentId,
+  useConnectedEnvironmentIds,
+  useEnvironmentIdentities,
+  useLocalEnvironmentId,
+  usePrimaryEnvironmentId,
+} from "../../state/environments";
 import { formatRelativeTime, parseTimestampDate } from "../../timestampFormat";
 import type { SidebarThreadSummary } from "../../types";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -879,21 +886,18 @@ const NO_INTENT_PREFETCH = {
   onPointerDown: undefined,
 } as const;
 
-function SidebarLeadHostIcon(props: {
-  environmentId: EnvironmentId;
-  environmentLabel: string | null;
+function SidebarRowHostIconGlyph(props: {
+  environmentLabel: string;
   environmentMachine: EnvironmentMachineKind;
+  className?: string | undefined;
 }) {
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
-  if (props.environmentLabel === null || props.environmentId === primaryEnvironmentId) {
-    return null;
-  }
   return (
     <SharedTooltipTrigger
       render={
         <span
           role="img"
           aria-label={props.environmentLabel}
+          data-testid="sidebar-row-host-icon"
           className="inline-flex shrink-0 items-center"
         />
       }
@@ -903,9 +907,38 @@ function SidebarLeadHostIcon(props: {
       <EnvironmentMachineIcon
         aria-hidden
         kind={props.environmentMachine}
-        className="size-3.5 shrink-0 text-sidebar-muted-foreground"
+        className={cn("size-3.5 shrink-0 text-sidebar-muted-foreground", props.className)}
       />
     </SharedTooltipTrigger>
+  );
+}
+
+function SidebarRowDefaultAwareHostIcon(props: {
+  environmentId: EnvironmentId;
+  environmentLabel: string;
+  environmentMachine: EnvironmentMachineKind;
+  className?: string | undefined;
+}) {
+  const configuredEnvironmentId = useClientSettings((settings) => settings.defaultEnvironmentId);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const localEnvironmentId = useLocalEnvironmentId();
+  const connectedEnvironmentIds = useConnectedEnvironmentIds();
+  const identities = useEnvironmentIdentities();
+  const defaultEnvironmentId = resolveDefaultEnvironmentId({
+    configuredEnvironmentId,
+    localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
+    connectedEnvironmentIds,
+    knownEnvironmentIds: identities.map((identity) => identity.environmentId),
+  });
+  if (defaultEnvironmentId !== null && props.environmentId === defaultEnvironmentId) {
+    return null;
+  }
+  return (
+    <SidebarRowHostIconGlyph
+      environmentLabel={props.environmentLabel}
+      environmentMachine={props.environmentMachine}
+      className={props.className}
+    />
   );
 }
 
@@ -1540,34 +1573,29 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <SidebarThreadHostPressureIcon environmentId={thread.environmentId} threadId={thread.id} />
   );
 
-  const environmentIcon = (
-    <EnvironmentMachineIcon
-      aria-hidden
-      kind={props.environmentMachine}
-      className="size-3.5 shrink-0 text-icon-muted"
-    />
-  );
   // Components are created here rather than in itemNode, where the compiler cannot cache them:
   // a fresh element would re-render each one whenever the row does.
   const projectFavicon =
     props.project && !props.leadRelated && !props.isPinned ? (
       <ProjectFavicon project={props.project} className="size-4 shrink-0" />
     ) : null;
-  const compactEnvironment =
-    props.environmentLabel === null || props.hideHostIcon ? null : (
-      <SharedTooltipTrigger
-        render={
-          <span
-            role="img"
-            aria-label={props.environmentLabel}
-            className="absolute right-9 top-1/2 inline-flex -translate-y-1/2 items-center"
-          />
-        }
-        side="top"
-        label={props.environmentLabel}
-      >
-        {environmentIcon}
-      </SharedTooltipTrigger>
+  const showsEnvironmentItem =
+    props.leadDetails !== undefined || !layout.hidden.some((token) => token.id === "environment");
+  // When Sidebar passes a boolean hideHostIcon, rows skip environment subscriptions entirely.
+  const inlineHostIcon =
+    !showsEnvironmentItem ||
+    props.environmentLabel === null ||
+    props.hideHostIcon === true ? null : props.hideHostIcon === false || props.preview ? (
+      <SidebarRowHostIconGlyph
+        environmentLabel={props.environmentLabel}
+        environmentMachine={props.environmentMachine}
+      />
+    ) : (
+      <SidebarRowDefaultAwareHostIcon
+        environmentId={thread.environmentId}
+        environmentLabel={props.environmentLabel}
+        environmentMachine={props.environmentMachine}
+      />
     );
   // A worktree's own icon names its branch too, so icon only keeps it for worktree threads.
   const compactBranchClassName = isOrdinaryFolderRow
@@ -1754,6 +1782,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       case "title":
         return (
           <>
+            {!isRenaming ? inlineHostIcon : null}
             {title}
             {props.leadLabel}
             {isRegeneratingTitle ? (
@@ -2073,29 +2102,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     </span>
   );
 
-  const line2HostIcon =
-    props.environmentLabel === null ? null : (
-      <span className="flex w-7 shrink-0 items-center justify-end">
-        <SharedTooltipTrigger
-          render={
-            <span
-              role="img"
-              aria-label={props.environmentLabel}
-              className="inline-flex shrink-0 items-center"
-            />
-          }
-          side="top"
-          label={props.environmentLabel}
-        >
-          <EnvironmentMachineIcon
-            aria-hidden
-            kind={props.environmentMachine}
-            className="size-3.5 shrink-0 text-sidebar-muted-foreground"
-          />
-        </SharedTooltipTrigger>
-      </span>
-    );
-
   const renderTopLevelRightSlot = (fullCardControls: boolean, includeProvider = true) => {
     if (sortable?.isDragging) return dragDestination;
     const hasHoverControls =
@@ -2369,6 +2375,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           {props.leadDetails.toggle}
           {leadMarkerIcon}
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            {!isRenaming ? inlineHostIcon : null}
             {pmTitleContent}
             {draftIndicator}
             {hostPressureIcon}
@@ -2383,11 +2390,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {props.leadDetails.summary}
             </span>
           ) : null}
-          <SidebarLeadHostIcon
-            environmentId={thread.environmentId}
-            environmentLabel={props.environmentLabel}
-            environmentMachine={props.environmentMachine}
-          />
           {renderTopLevelRightSlot(isCard, false)}
         </ThreadHoverCardTrigger>
       </li>
@@ -2610,6 +2612,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
                 {pinnedLeadingSlot}
                 {draftIndicator}
+                {!isRenaming ? inlineHostIcon : null}
                 {titleContent}
                 {pinnedTrailingStatusIcon}
                 {hostPressureIcon}
@@ -2628,7 +2631,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 ) : null}
                 {shows("pullRequest") ? prBadge : null}
               </div>
-              {line2HostIcon}
             </div>
           </div>
         </ThreadHoverCardTrigger>
@@ -2772,6 +2774,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             >
               {folderLeadingStatusSlot}
               {draftIndicator}
+              {!isRenaming ? inlineHostIcon : null}
               {title}
               {!multiline ? props.leadLabel : null}
               {isOrdinaryFolderRow || (multiline && !props.leadRelated) ? titleLineItems : null}
@@ -2791,21 +2794,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 className={cn(
                   "relative ml-auto flex h-6 shrink-0 items-center",
                   "min-w-8 justify-end",
-                  compactEnvironment && "min-w-[3.125rem]",
                   props.sweepAction !== null && "hidden",
                   jumpHintLabel && JUMP_HINT_SLOT_CLASS_NAME,
                 )}
               >
-                {compactEnvironment}
                 <span
                   className={cn(
                     "inline-flex justify-end tabular-nums text-secondary-label transition-opacity",
                     !rightSlotShowsWoke && "group-any-hover/sidebar-row:opacity-0",
-                    compactEnvironment &&
-                      (pendingSync ||
-                        (variantAction === "unsnooze" && props.snoozeWakeLabelText !== null) ||
-                        (inFolder && !isOrdinaryFolderRow && topStatus)) &&
-                      "mr-[3.125rem]",
                   )}
                 >
                   {pendingSync ? (
@@ -3008,19 +3004,16 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   "group/sidebar-status-slot relative ml-auto flex h-5 shrink-0 items-stretch justify-end text-xs",
                   // Room for the time or status only when the slot shows one.
                   statusInSlot && "min-w-8",
-                  compactEnvironment && "min-w-[3.125rem]",
                   props.sweepAction !== null && "hidden",
                   jumpHintLabel && JUMP_HINT_SLOT_CLASS_NAME,
                 )}
               >
-                {compactEnvironment}
                 <span
                   className={cn(
                     isWokeStatus && statusInSlot && !pendingSync
                       ? "pointer-events-auto"
                       : "pointer-events-none group-has-[:focus-visible]/sidebar-status-slot:absolute group-has-[:focus-visible]/sidebar-status-slot:right-0 group-has-[:focus-visible]/sidebar-status-slot:opacity-0 group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0",
                     "flex items-center self-center justify-self-end tabular-nums text-secondary-label",
-                    compactEnvironment && statusInSlot && statusNode !== null && "mr-[3.125rem]",
                     snoozeMenuOpen && "pointer-events-none absolute right-0 opacity-0",
                   )}
                 >
@@ -3036,10 +3029,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       // Mouse clicks leave Settle focused; focus-within would pin controls over
                       // the status label after the pointer leaves. Use focus-visible instead.
                       "pointer-events-none absolute inset-y-0 right-0 flex items-stretch opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:static has-[:focus-visible]:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:static group-any-hover/sidebar-row:opacity-100",
-                      compactEnvironment &&
-                        "has-[:focus-visible]:mr-[3.125rem] group-any-hover/sidebar-row:mr-[3.125rem]",
                       snoozeMenuOpen && "pointer-events-auto static opacity-100",
-                      compactEnvironment && snoozeMenuOpen && "mr-[3.125rem]",
                     )}
                   >
                     {hasUnsentDraft ? (

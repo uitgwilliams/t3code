@@ -2,7 +2,7 @@ import { LeadMissingBadge } from "./SidebarLeadGroup";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
-import type { ContextMenuSource, EnvironmentMachineKind } from "@t3tools/contracts";
+import type { ContextMenuSource, EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
 import { ChevronDownIcon, FolderIcon, SquarePenIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { memo } from "react";
@@ -10,8 +10,15 @@ import { memo } from "react";
 import { cn } from "~/lib/utils";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { useClientSettings } from "../../hooks/useSettings";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
-import { usePrimaryEnvironmentId } from "../../state/environments";
+import {
+  resolveDefaultEnvironmentId,
+  useConnectedEnvironmentIds,
+  useEnvironmentIdentities,
+  useLocalEnvironmentId,
+  usePrimaryEnvironmentId,
+} from "../../state/environments";
 import { useUiStateStore } from "../../uiStateStore";
 import { resolveSidebarFolderDot, resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
@@ -55,6 +62,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   showFolderIcon?: boolean;
   hideSubtitle?: boolean;
   hideCount?: boolean;
+  defaultEnvironmentId?: EnvironmentId | null;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
   allThreads: readonly EnvironmentThreadShell[];
   hiddenThreads: readonly EnvironmentThreadShell[];
@@ -68,7 +76,22 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
 }) {
   const gt = useGT();
   const m = useMessages();
+  const configuredDefaultEnvironmentId = useClientSettings(
+    (settings) => settings.defaultEnvironmentId,
+  );
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const localEnvironmentId = useLocalEnvironmentId();
+  const connectedEnvironmentIds = useConnectedEnvironmentIds();
+  const identities = useEnvironmentIdentities();
+  const effectiveDefaultEnvironmentId =
+    props.defaultEnvironmentId !== undefined
+      ? props.defaultEnvironmentId
+      : resolveDefaultEnvironmentId({
+          configuredEnvironmentId: configuredDefaultEnvironmentId,
+          localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
+          connectedEnvironmentIds,
+          knownEnvironmentIds: identities.map((identity) => identity.environmentId),
+        });
   const { group, collapsed, allThreads, hiddenThreads } = props;
   const rowId = sidebarFolderRowId(group.projectKey);
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
@@ -101,11 +124,11 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
       }
     }
   }
-  const visibleHosts = props.hideSubtitle
-    ? (props.hosts ?? [])
-    : (props.hosts ?? []).filter((host) => host.id !== primaryEnvironmentId);
+  const visibleHosts = (props.hosts ?? []).filter(
+    (host) => host.id !== effectiveDefaultEnvironmentId,
+  );
   const hostIcons = visibleHosts.length ? (
-    <span className="flex shrink-0 items-center justify-end gap-1">
+    <span className="flex shrink-0 items-center gap-1">
       {visibleHosts.map(({ id, name, kind }) => (
         <SharedTooltipTrigger
           key={id}
@@ -159,8 +182,11 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         ) : (
           <span aria-hidden className="size-3.5 shrink-0" />
         )}
-        <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
-          {group.displayName}
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          {hostIcons}
+          <span className="min-w-0 truncate text-sm font-medium text-sidebar-foreground/90">
+            {group.displayName}
+          </span>
         </span>
         {props.leadMissing ? <LeadMissingBadge /> : null}
         {dot ? (
@@ -180,7 +206,6 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             {totalCount}
           </SharedTooltipTrigger>
         ) : null}
-        {hostIcons}
         <span className="min-w-7 shrink-0 text-right text-xs tabular-nums text-sidebar-muted-foreground group-hover/project-folder:invisible group-has-[[data-sidebar-action-for]:focus]/project-folder:invisible pointer-coarse:invisible">
           {newestTimestamp !== null ? (
             <ProjectFolderNewestAge timestamp={newestTimestamp} />

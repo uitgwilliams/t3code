@@ -10,13 +10,14 @@ import * as Option from "effect/Option";
 import { useState } from "react";
 
 import { environmentCatalog } from "../connection/catalog";
+import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   environmentPresentations,
   environmentSummaries,
   useEnvironmentPresentation,
 } from "./presentation";
-import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
+import { localEnvironmentIdAtom, primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import { relayEnvironmentDiscovery } from "./relay";
 import { usePreparedConnection } from "./session";
 
@@ -74,6 +75,66 @@ export function usePrimaryEnvironmentId(): EnvironmentId | null {
 
 export function readPrimaryEnvironmentId(): EnvironmentId | null {
   return appAtomRegistry.get(primaryEnvironmentIdAtom);
+}
+
+export function useLocalEnvironmentId(): EnvironmentId | null {
+  return useAtomValue(localEnvironmentIdAtom);
+}
+
+export function readLocalEnvironmentId(): EnvironmentId | null {
+  return appAtomRegistry.get(localEnvironmentIdAtom);
+}
+
+export function resolveDefaultEnvironmentId(input: {
+  readonly configuredEnvironmentId: EnvironmentId | null;
+  readonly localEnvironmentId: EnvironmentId | null;
+  readonly connectedEnvironmentIds: readonly EnvironmentId[];
+  readonly knownEnvironmentIds?: readonly EnvironmentId[];
+}): EnvironmentId | null {
+  const {
+    configuredEnvironmentId,
+    localEnvironmentId,
+    connectedEnvironmentIds,
+    knownEnvironmentIds,
+  } = input;
+  if (
+    configuredEnvironmentId !== null &&
+    (knownEnvironmentIds === undefined ||
+      knownEnvironmentIds.length === 0 ||
+      knownEnvironmentIds.includes(configuredEnvironmentId))
+  ) {
+    return configuredEnvironmentId;
+  }
+  if (localEnvironmentId !== null) return localEnvironmentId;
+  return connectedEnvironmentIds[0] ?? null;
+}
+
+export function useDefaultEnvironmentId(): EnvironmentId | null {
+  const configuredEnvironmentId = useClientSettings((settings) => settings.defaultEnvironmentId);
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const connectedEnvironmentIds = useAtomValue(environmentSummaries.connectedEnvironmentIdsAtom);
+  const identities = useAtomValue(environmentSummaries.identitiesAtom);
+  return resolveDefaultEnvironmentId({
+    configuredEnvironmentId,
+    localEnvironmentId,
+    connectedEnvironmentIds,
+    knownEnvironmentIds: identities.map((identity) => identity.environmentId),
+  });
+}
+
+export function readDefaultEnvironmentId(): EnvironmentId | null {
+  const configuredEnvironmentId = getClientSettings().defaultEnvironmentId;
+  const localEnvironmentId = appAtomRegistry.get(localEnvironmentIdAtom);
+  const connectedEnvironmentIds = appAtomRegistry.get(
+    environmentSummaries.connectedEnvironmentIdsAtom,
+  );
+  const identities = appAtomRegistry.get(environmentSummaries.identitiesAtom);
+  return resolveDefaultEnvironmentId({
+    configuredEnvironmentId,
+    localEnvironmentId,
+    connectedEnvironmentIds,
+    knownEnvironmentIds: identities.map((identity) => identity.environmentId),
+  });
 }
 
 /** The environment's state now, for handlers that should not re-render on every change. */

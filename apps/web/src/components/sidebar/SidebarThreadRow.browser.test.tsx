@@ -1,5 +1,6 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
+  DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
   ProjectId,
   ProviderDriverKind,
@@ -20,6 +21,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import appCss from "../../index.css?inline";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import { useOpenPrLink } from "../../lib/openPullRequestLink";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import {
@@ -328,24 +330,25 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       expect(countEl!.getBoundingClientRect().width).toBeGreaterThan(0);
     }
 
-    // All elements sit on a single horizontal line in the approved left-to-right order.
+    // All elements sit on a single horizontal line in the approved left-to-right order,
+    // with the off-default host icon inline right before the title.
     const rowMidY = centerY(idleRow);
-    for (const element of [chevron, leadMarker, title, summary, hostIcon, age]) {
+    for (const element of [chevron, leadMarker, hostIcon, title, summary, age]) {
       expect(Math.abs(centerY(element) - rowMidY)).toBeLessThanOrEqual(4);
     }
     expect(chevron.getBoundingClientRect().right).toBeLessThanOrEqual(
       leadMarker.getBoundingClientRect().left + 1,
     );
     expect(leadMarker.getBoundingClientRect().right).toBeLessThanOrEqual(
+      hostIcon.getBoundingClientRect().left + 1,
+    );
+    expect(hostIcon.getBoundingClientRect().right).toBeLessThanOrEqual(
       title.getBoundingClientRect().left + 1,
     );
     expect(title.getBoundingClientRect().right).toBeLessThanOrEqual(
       summary.getBoundingClientRect().left + 1,
     );
     expect(summary.getBoundingClientRect().right).toBeLessThanOrEqual(
-      hostIcon.getBoundingClientRect().left + 1,
-    );
-    expect(hostIcon.getBoundingClientRect().right).toBeLessThanOrEqual(
       age.getBoundingClientRect().left + 1,
     );
 
@@ -787,7 +790,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     expect(getComputedStyle(selectedAttentionRow).boxShadow).toBe(darkExpectedRing);
   });
 
-  it("does not subscribe ordinary or worker thread rows to usePrimaryEnvironmentId", async () => {
+  it("skips usePrimaryEnvironmentId subscriptions when Sidebar resolves hideHostIcon explicitly", async () => {
     using stack = new DisposableStack();
     vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
     stack.defer(() => vi.mocked(useNowMinute).mockRestore());
@@ -819,37 +822,47 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       title: "Worker subagent thread",
       modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
     });
+    const pmThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("pm-no-sub"),
+      title: "PM row",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
 
     await using screen = await render(
       <ul className="w-80">
-        <SidebarThreadRow {...makeRowProps(cardThread)} variant="card" />
-        <SidebarThreadRow {...makeRowProps(folderThread)} variant="folder" />
+        <SidebarThreadRow {...makeRowProps(cardThread)} variant="card" hideHostIcon={false} />
+        <SidebarThreadRow {...makeRowProps(folderThread)} variant="folder" hideHostIcon={false} />
         <SidebarThreadRow
           {...makeRowProps(workerThread)}
           variant="folder"
           nested
           nestedHub={{ kind: "subagent", depth: 1 }}
           leadRelated
+          hideHostIcon={false}
+        />
+        <SidebarThreadRow
+          {...makeRowProps(pmThread)}
+          leadDetails={makeLeadDetails()}
+          leadRelated
+          hideHostIcon={false}
         />
       </ul>,
     );
 
-    expect(screen.container.querySelectorAll("[data-sidebar-row]")).toHaveLength(3);
+    expect(screen.container.querySelectorAll("[data-sidebar-row]")).toHaveLength(4);
     expect(usePrimaryEnvironmentId).not.toHaveBeenCalled();
 
-    const pmThread = makeThreadFixture({
-      environmentId: REMOTE_ENV,
-      projectId,
-      id: ThreadId.make("pm-subscribes"),
-      title: "PM row",
-      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
-    });
-    await using pmScreen = await render(
+    // Standalone rows without hideHostIcon fall back to reading the default environment.
+    await using standaloneScreen = await render(
       <ul className="w-80">
         <SidebarThreadRow {...makeRowProps(pmThread)} leadDetails={makeLeadDetails()} leadRelated />
       </ul>,
     );
-    expect(pmScreen.container.querySelector('[role="img"][aria-label="uit-gwmbp"]')).not.toBeNull();
+    expect(
+      standaloneScreen.container.querySelector('[role="img"][aria-label="uit-gwmbp"]'),
+    ).not.toBeNull();
     expect(usePrimaryEnvironmentId).toHaveBeenCalled();
   });
 });
@@ -1325,6 +1338,7 @@ describe("SidebarThreadRow pin controls", () => {
       const afterLeft = titleEl.getBoundingClientRect().left;
       expect(Math.abs(afterLeft - beforeLeft)).toBeLessThanOrEqual(0.5);
       titleLeftById.set(id, afterLeft);
+      await userEvent.unhover(row);
     }
 
     // Ordinary active threads keep identical title x-offset whether unpinned, pinned idle, or pinned with status.
@@ -1488,4 +1502,180 @@ describe("SidebarThreadRow pin controls", () => {
       }
     },
   );
+});
+
+describe("SidebarThreadRow host icon placement and default host", () => {
+  it.each([
+    { name: "card", variant: "card" as const, isPinned: false },
+    { name: "pinned card", variant: "card" as const, isPinned: true },
+    { name: "folder", variant: "folder" as const, isPinned: false },
+    { name: "slim", variant: "slim" as const, isPinned: false },
+  ])(
+    "omits host icon on default host and places off-default host icon inline before the title for $name rows while keeping host in hover tooltip",
+    async ({ variant, isPinned }) => {
+      using stack = new DisposableStack();
+      const style = document.createElement("style");
+      style.textContent = appCss;
+      document.head.append(style);
+      stack.defer(() => style.remove());
+
+      const previousSettings = getClientSettings();
+      stack.defer(() => __setClientSettingsForTests(previousSettings));
+      __setClientSettingsForTests({
+        ...DEFAULT_CLIENT_SETTINGS,
+        defaultEnvironmentId: null,
+      });
+
+      vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+      stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+      vi.mocked(useOpenPrLink).mockReturnValue(() => false);
+      stack.defer(() => vi.mocked(useOpenPrLink).mockRestore());
+      vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+      stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+      const projectId = ProjectId.make("project-host-icons");
+      const defaultThread = makeThreadFixture({
+        environmentId: LOCAL_ENV,
+        projectId,
+        id: ThreadId.make(`default-${variant}-${isPinned ? "pin" : "unpin"}`),
+        title: "Default host thread",
+        pinnedAt: isPinned ? "2026-11-30T19:00:00.000Z" : null,
+        updatedAt: "2026-11-30T19:00:00.000Z",
+        modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      });
+      const remoteThread = makeThreadFixture({
+        environmentId: REMOTE_ENV,
+        projectId,
+        id: ThreadId.make(`remote-${variant}-${isPinned ? "pin" : "unpin"}`),
+        title: "Remote host thread",
+        pinnedAt: isPinned ? "2026-11-30T19:00:00.000Z" : null,
+        updatedAt: "2026-11-30T19:00:00.000Z",
+        modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+      });
+
+      await using screen = await render(
+        <TooltipProvider>
+          <SharedTooltipProvider>
+            <ul className="flex w-72 flex-col gap-px">
+              <SidebarThreadRow
+                {...makeRowProps(defaultThread)}
+                variant={variant}
+                layout={DEFAULT_THREAD_CARD_LAYOUT}
+                isPinned={isPinned}
+                environmentLabel="uit-gwserver"
+                environmentMachine="server"
+              />
+              <SidebarThreadRow
+                {...makeRowProps(remoteThread)}
+                variant={variant}
+                layout={DEFAULT_THREAD_CARD_LAYOUT}
+                isPinned={isPinned}
+                environmentLabel="uit-gwmbp"
+                environmentMachine="laptop"
+              />
+            </ul>
+          </SharedTooltipProvider>
+        </TooltipProvider>,
+      );
+
+      const defaultRow = screen.container.querySelector<HTMLElement>(
+        `[data-thread-item$=":${defaultThread.id}"] [data-sidebar-row]`,
+      )!;
+      const remoteRow = screen.container.querySelector<HTMLElement>(
+        `[data-thread-item$=":${remoteThread.id}"] [data-sidebar-row]`,
+      )!;
+      expect(defaultRow.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
+
+      const remoteHostIcon = remoteRow.querySelector<HTMLElement>(
+        '[role="img"][aria-label="uit-gwmbp"]',
+      )!;
+      expect(remoteHostIcon).not.toBeNull();
+      const remoteTitle = screen.getByText("Remote host thread", { exact: true }).element();
+      expect(remoteHostIcon.getBoundingClientRect().right).toBeLessThanOrEqual(
+        remoteTitle.getBoundingClientRect().left + 1,
+      );
+      expect(Math.abs(centerY(remoteHostIcon) - centerY(remoteTitle))).toBeLessThanOrEqual(4);
+
+      await userEvent.hover(defaultRow);
+      await expect.element(page.getByText("uit-gwserver", { exact: true })).toBeVisible();
+    },
+  );
+
+  it("respects the configured defaultEnvironmentId setting when hiding host icons", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      defaultEnvironmentId: REMOTE_ENV,
+    });
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(useOpenPrLink).mockReturnValue(() => false);
+    stack.defer(() => vi.mocked(useOpenPrLink).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const projectId = ProjectId.make("project-custom-default");
+    const serverThread = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId,
+      id: ThreadId.make("server-thread"),
+      title: "Server thread",
+      updatedAt: "2026-11-30T19:00:00.000Z",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const macThread = makeThreadFixture({
+      environmentId: REMOTE_ENV,
+      projectId,
+      id: ThreadId.make("mac-thread"),
+      title: "MacBook thread",
+      updatedAt: "2026-11-30T19:00:00.000Z",
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+
+    await using screen = await render(
+      <TooltipProvider>
+        <SharedTooltipProvider>
+          <ul className="flex w-72 flex-col gap-px">
+            <SidebarThreadRow
+              {...makeRowProps(serverThread)}
+              variant="folder"
+              environmentLabel="uit-gwserver"
+              environmentMachine="server"
+            />
+            <SidebarThreadRow
+              {...makeRowProps(macThread)}
+              variant="folder"
+              environmentLabel="uit-gwmbp"
+              environmentMachine="laptop"
+            />
+          </ul>
+        </SharedTooltipProvider>
+      </TooltipProvider>,
+    );
+
+    const serverRow = screen.container.querySelector<HTMLElement>(
+      `[data-thread-item$=":${serverThread.id}"] [data-sidebar-row]`,
+    )!;
+    const macRow = screen.container.querySelector<HTMLElement>(
+      `[data-thread-item$=":${macThread.id}"] [data-sidebar-row]`,
+    )!;
+    // Configured default host (MacBook) shows no icon; Server now shows its icon before the title.
+    expect(macRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
+    const serverHostIcon = serverRow.querySelector<HTMLElement>(
+      '[role="img"][aria-label="uit-gwserver"]',
+    )!;
+    expect(serverHostIcon).not.toBeNull();
+    const serverTitle = screen.getByText("Server thread", { exact: true }).element();
+    expect(serverHostIcon.getBoundingClientRect().right).toBeLessThanOrEqual(
+      serverTitle.getBoundingClientRect().left + 1,
+    );
+  });
 });

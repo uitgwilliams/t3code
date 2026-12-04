@@ -7,10 +7,48 @@ import type {
   SidebarProjectGroupMember,
   SidebarProjectSnapshot,
 } from "../../sidebarProjectGrouping";
+import type { Project } from "../../types";
 import { leaderlessMemberProjects } from "../Sidebar.logic";
 
 const GENERAL_HOST_PREVIEW_COUNT = 3;
 const GENERAL_PROJECT_TITLE = "General";
+
+export function isGeneralProject(project: Pick<Project, "title" | "isScratch">): boolean {
+  return project.isScratch === true || project.title === GENERAL_PROJECT_TITLE;
+}
+
+export function resolveGeneralNewThreadTarget<
+  T extends Pick<Project, "environmentId" | "id" | "title" | "isScratch" | "archivedAt">,
+>(input: {
+  readonly candidates: readonly T[];
+  readonly defaultEnvironmentId: EnvironmentId | null;
+  readonly primaryEnvironmentId?: EnvironmentId | null;
+  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly ledProjectKeys?: ReadonlySet<string>;
+}): T | null {
+  const activeConnected = input.candidates.filter(
+    (project) =>
+      project.archivedAt == null &&
+      isGeneralProject(project) &&
+      input.connectedEnvironmentIds.has(project.environmentId) &&
+      (input.ledProjectKeys === undefined ||
+        !input.ledProjectKeys.has(`${project.environmentId}:${project.id}`)),
+  );
+  if (activeConnected.length === 0) return null;
+  if (input.defaultEnvironmentId !== null) {
+    const onDefault = activeConnected.find(
+      (project) => project.environmentId === input.defaultEnvironmentId,
+    );
+    if (onDefault !== undefined) return onDefault;
+  }
+  if (input.primaryEnvironmentId != null) {
+    const onPrimary = activeConnected.find(
+      (project) => project.environmentId === input.primaryEnvironmentId,
+    );
+    if (onPrimary !== undefined) return onPrimary;
+  }
+  return activeConnected[0] ?? null;
+}
 
 export interface GeneralHostSection {
   readonly environmentId: EnvironmentId;
@@ -162,6 +200,7 @@ export function planGeneralHostSections(input: {
   readonly environmentMachineById: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
   readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
   readonly primaryEnvironmentId: EnvironmentId | null;
+  readonly defaultEnvironmentId?: EnvironmentId | null;
   readonly collapsed: boolean;
   readonly showAllHostKeys: ReadonlySet<string>;
   readonly routeRowThreadKey: string | null;
@@ -178,7 +217,7 @@ export function planGeneralHostSections(input: {
       membersByEnv.set(project.environmentId, project);
     }
   }
-  if (membersByEnv.size === 0) return null;
+  if (membersByEnv.size === 0) return [];
 
   const threadsByEnv = new Map<EnvironmentId, EnvironmentThreadShell[]>();
   for (const thread of input.folderThreads) {
@@ -209,7 +248,7 @@ export function planGeneralHostSections(input: {
   const entries: GeneralHostSection[] = [];
   for (const [environmentId, project] of membersByEnv) {
     const allThreads = threadsByEnv.get(environmentId) ?? [];
-    if (project.archivedAt != null && allThreads.length === 0) continue;
+    if (allThreads.length === 0) continue;
 
     const label =
       input.environmentLabelById.get(environmentId) ?? project.environmentLabel ?? environmentId;
@@ -251,10 +290,14 @@ export function planGeneralHostSections(input: {
       canShowLess,
     });
   }
-  if (entries.length === 0) return null;
+  if (entries.length === 0) return [];
 
+  const preferredEnvironmentId =
+    input.defaultEnvironmentId !== undefined
+      ? input.defaultEnvironmentId
+      : input.primaryEnvironmentId;
   const hostOrderRank = (host: GeneralHostSection) => {
-    if (host.environmentId === input.primaryEnvironmentId) return 0;
+    if (host.environmentId === preferredEnvironmentId) return 0;
     if (host.machineKind === "server") return 1;
     if (host.machineKind === "laptop") return 2;
     return 3;

@@ -17,11 +17,14 @@ import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { m } from "~/i18n/messages";
 import {
   type EnvironmentPresentation,
+  resolveDefaultEnvironmentId,
   useEnvironments,
+  useLocalEnvironmentId,
   usePrimaryEnvironmentId,
 } from "~/state/environments";
 import { projectEnvironment } from "~/state/projects";
 import { type NewThreadHandler, useNewThreadHandler } from "./useHandleNewThread";
+import { useClientSettings } from "./useSettings";
 
 function reportScratchFailure(title: string, error: unknown) {
   toastManager.add(
@@ -40,6 +43,7 @@ type ScratchEnvironment = Pick<EnvironmentPresentation, "connection" | "serverCo
 export function createScratchProjectActions(input: {
   readonly environments: () => Iterable<ScratchEnvironment>;
   readonly primaryEnvironmentId: () => EnvironmentId | null;
+  readonly defaultEnvironmentId?: () => EnvironmentId | null;
   readonly registry: AtomRegistry.AtomRegistry;
   readonly handleNewThread: NewThreadHandler;
 }) {
@@ -51,8 +55,10 @@ export function createScratchProjectActions(input: {
     return availableScratchWorkspaceRoot(environment?.connection.phase, environment?.serverConfig);
   };
 
-  // The primary (local) environment wins; `fallback` only applies when it offers no scratch root.
+  // The default host wins (falling back to primary, then the current host) so General starts there.
   const scratchEnvironmentId = (fallback: EnvironmentId | null): EnvironmentId | null => {
+    const preferred = input.defaultEnvironmentId?.() ?? null;
+    if (preferred !== null && scratchWorkspaceRootFor(preferred) !== null) return preferred;
     const primary = input.primaryEnvironmentId();
     if (primary !== null && scratchWorkspaceRootFor(primary) !== null) return primary;
     if (fallback !== null && scratchWorkspaceRootFor(fallback) !== null) return fallback;
@@ -97,11 +103,24 @@ export function createScratchProjectActions(input: {
 export function useScratchProject() {
   const { environments } = useEnvironments();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const localEnvironmentId = useLocalEnvironmentId();
+  const configuredDefaultEnvironmentId = useClientSettings(
+    (settings) => settings.defaultEnvironmentId,
+  );
+  const defaultEnvironmentId = resolveDefaultEnvironmentId({
+    configuredEnvironmentId: configuredDefaultEnvironmentId,
+    localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
+    connectedEnvironmentIds: environments
+      .filter((environment) => environment.connection.phase === "connected")
+      .map((environment) => environment.environmentId),
+    knownEnvironmentIds: environments.map((environment) => environment.environmentId),
+  });
   const registry = useContext(RegistryContext);
   const handleNewThread = useNewThreadHandler();
   return createScratchProjectActions({
     environments: () => environments,
     primaryEnvironmentId: () => primaryEnvironmentId,
+    defaultEnvironmentId: () => defaultEnvironmentId,
     registry,
     handleNewThread,
   });

@@ -35,6 +35,9 @@ export interface ChatThreadActionContext {
   readonly activeThread: ThreadContextLike | undefined;
   readonly defaultProjectRef: ScopedProjectRef | null;
   readonly handleNewThread: NewThreadHandler;
+  readonly resolveProjectRef?:
+    | ((projectRef: ScopedProjectRef) => ScopedProjectRef | null)
+    | undefined;
 }
 
 export function resolveNewDraftStartFromOrigin(input: {
@@ -89,16 +92,16 @@ export function draftModelSelectionApplies(
 export function resolveThreadActionProjectRef(
   context: ChatThreadActionContext,
 ): ScopedProjectRef | null {
-  if (context.activeThread) {
-    return scopeProjectRef(context.activeThread.environmentId, context.activeThread.projectId);
-  }
-  if (context.activeDraftThread) {
-    return scopeProjectRef(
-      context.activeDraftThread.environmentId,
-      context.activeDraftThread.projectId,
-    );
-  }
-  return context.defaultProjectRef;
+  const projectRef = context.activeThread
+    ? scopeProjectRef(context.activeThread.environmentId, context.activeThread.projectId)
+    : context.activeDraftThread
+      ? scopeProjectRef(
+          context.activeDraftThread.environmentId,
+          context.activeDraftThread.projectId,
+        )
+      : context.defaultProjectRef;
+  if (projectRef === null) return null;
+  return context.resolveProjectRef ? context.resolveProjectRef(projectRef) : projectRef;
 }
 
 export async function startNewThreadFromContext(

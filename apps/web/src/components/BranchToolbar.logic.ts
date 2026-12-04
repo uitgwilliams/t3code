@@ -33,6 +33,8 @@ export interface EnvironmentOption {
   projectId: ProjectId | null;
   label: string;
   isPrimary: boolean;
+  isDefault?: boolean;
+  online?: boolean;
   machine: EnvironmentMachineKind;
 }
 
@@ -74,11 +76,14 @@ export function resolveEnvironmentOptionLabel(
 }
 
 export function shouldShowEnvironmentIndicator(input: {
-  activeEnvironment: Pick<EnvironmentOption, "isPrimary"> | null;
+  activeEnvironment: Pick<EnvironmentOption, "isPrimary" | "isDefault"> | null;
   canPickEnvironment: boolean;
+  alwaysShow?: boolean;
 }): boolean {
   if (input.canPickEnvironment) return true;
-  return input.activeEnvironment !== null && !input.activeEnvironment.isPrimary;
+  if (input.alwaysShow && input.activeEnvironment !== null) return true;
+  const isDefaultHost = input.activeEnvironment?.isDefault ?? input.activeEnvironment?.isPrimary;
+  return input.activeEnvironment !== null && !isDefaultHost;
 }
 
 /** Whether a new thread here may choose between Current checkout and New worktree. */

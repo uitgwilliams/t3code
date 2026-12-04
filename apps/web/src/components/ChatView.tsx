@@ -174,6 +174,7 @@ import { useShallow } from "zustand/react/shallow";
 import {
   isAtomCommandInterrupted,
   mapAtomCommandResult,
+  runAtomCommand,
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
@@ -305,11 +306,15 @@ import {
 import { chatGitStatusAtom, NO_CHAT_GIT_STATUS_ATOM, vcsEnvironment } from "../state/vcs";
 import {
   type EnvironmentPresentation,
+  resolveDefaultEnvironmentId,
   useEnvironment,
   useEnvironmentProviders,
   useEnvironments,
+  useLocalEnvironmentId,
   usePrimaryEnvironment,
 } from "../state/environments";
+import { projectEnvironment } from "../state/projects";
+import { isGeneralProject, resolveGeneralNewThreadTarget } from "./sidebar/generalFolder.logic";
 import {
   resolveThreadDetailRef,
   useEnvironmentSupportsServerBrowser,
@@ -550,9 +555,20 @@ export default function ChatView(props: ChatViewProps) {
   const { environments } = useEnvironments();
   const providersByEnvironment = useEnvironmentProviders();
   const primaryEnvironment = usePrimaryEnvironment();
+  const localEnvironmentId = useLocalEnvironmentId();
+  const configuredDefaultEnvironmentId = useClientSettings((s) => s.defaultEnvironmentId);
   const environmentById = new Map(
     environments.map((environment) => [environment.environmentId, environment]),
   );
+  const connectedEnvironmentIds = environments
+    .filter((environment) => environment.connection.phase === "connected")
+    .map((environment) => environment.environmentId);
+  const defaultEnvironmentId = resolveDefaultEnvironmentId({
+    configuredEnvironmentId: configuredDefaultEnvironmentId,
+    localEnvironmentId: primaryEnvironment?.environmentId ?? localEnvironmentId,
+    connectedEnvironmentIds,
+    knownEnvironmentIds: environments.map((environment) => environment.environmentId),
+  });
   const baseComposerDraftTarget: ScopedThreadRef | DraftId =
     routeKind === "server" ? routeThreadRef : props.draftId;
   const draftThread = useComposerDraftStore((store) =>
@@ -1302,6 +1318,72 @@ export default function ChatView(props: ChatViewProps) {
       ? draftFallback.selection
       : activeProjectSettings.settings.defaultModelSelection;
   const handleNewThreadInActiveProject = () => {
+    if (activeProject !== null && isGeneralProject(activeProject)) {
+      const connectedSet = new Set(connectedEnvironmentIds);
+      const defaultCandidate =
+        defaultEnvironmentId === null
+          ? null
+          : resolveGeneralNewThreadTarget({
+              candidates: projects.filter(
+                (candidate) => candidate.environmentId === defaultEnvironmentId,
+              ),
+              defaultEnvironmentId,
+              connectedEnvironmentIds: connectedSet,
+            });
+      if (defaultCandidate !== null) {
+        startNewThreadForProject(
+          scopeProjectRef(defaultCandidate.environmentId, defaultCandidate.id),
+          handleNewThread,
+        );
+        return;
+      }
+      if (
+        defaultEnvironmentId !== null &&
+        connectedSet.has(defaultEnvironmentId) &&
+        environmentById.get(defaultEnvironmentId)?.serverConfig?.scratchWorkspaceRoot != null
+      ) {
+        void runAtomCommand(
+          appAtomRegistry,
+          projectEnvironment.openScratch,
+          { environmentId: defaultEnvironmentId, input: {} },
+          {
+            label: projectEnvironment.openScratch.label,
+            reportFailure: false,
+            reportDefect: true,
+          },
+        ).then((result) => {
+          if (result._tag === "Success") {
+            startNewThreadForProject(
+              scopeProjectRef(result.value.environmentId, result.value.id),
+              handleNewThread,
+            );
+            return;
+          }
+          if (!isAtomCommandInterrupted(result)) {
+            toastManager.add({
+              type: "error",
+              title: gt("Could not start without a project"),
+              description:
+                thrownErrorMessage(squashAtomCommandFailure(result), m) ?? gt("An error occurred."),
+            });
+          }
+        });
+        return;
+      }
+      const fallbackTarget = resolveGeneralNewThreadTarget({
+        candidates: projects,
+        defaultEnvironmentId,
+        primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
+        connectedEnvironmentIds: connectedSet,
+      });
+      if (fallbackTarget !== null) {
+        startNewThreadForProject(
+          scopeProjectRef(fallbackTarget.environmentId, fallbackTarget.id),
+          handleNewThread,
+        );
+        return;
+      }
+    }
     startNewThreadForProject(activeProjectRef, handleNewThread);
   };
   const handleNewThreadInActiveProjectStable = useStableCallback(handleNewThreadInActiveProject);
@@ -1376,12 +1458,14 @@ export default function ChatView(props: ChatViewProps) {
       activeProject,
       environmentById.get(activeProject.environmentId)?.serverConfig?.scratchWorkspaceRoot ?? null,
     );
+  const activeProjectIsGeneral =
+    activeProjectIsScratch || (activeProject !== null && isGeneralProject(activeProject));
   const logicalProjectEnvironments = useLogicalProjectEnvironments(
     activeProject,
-    activeProjectIsScratch && draftId !== null,
+    activeProjectIsGeneral && draftId !== null,
   );
   const hasMultipleEnvironments = logicalProjectEnvironments.length > 1;
-  const canAutoBalanceEnvironments = hasMultipleEnvironments && !activeProjectIsScratch;
+  const canAutoBalanceEnvironments = hasMultipleEnvironments && !activeProjectIsGeneral;
   const activeEnvironmentOption =
     logicalProjectEnvironments.find(
       (environment) => environment.environmentId === activeThread?.environmentId,
@@ -1389,6 +1473,7 @@ export default function ChatView(props: ChatViewProps) {
   const showComposerEnvironmentIndicator = shouldShowEnvironmentIndicator({
     activeEnvironment: activeEnvironmentOption,
     canPickEnvironment: hasMultipleEnvironments,
+    alwaysShow: !isServerThread && activeProjectIsGeneral,
   });
 
   const pullRequestLinking = usePullRequestLinking(environmentId);
@@ -2055,7 +2140,7 @@ export default function ChatView(props: ChatViewProps) {
     selectedProvider,
     composerHasAttachments,
     activeProjectKey,
-    activeProjectIsScratch,
+    activeProjectIsScratch: activeProjectIsGeneral,
     projectGroupingSettings,
     sendInFlightRef,
   });
@@ -3061,11 +3146,13 @@ export default function ChatView(props: ChatViewProps) {
       "composer.cycleHost": ({ event }) => {
         if (!canChangeEnvironment) return false;
         if (event.repeat) return;
-        const currentId = readPendingEnvironmentChange()?.environmentId ?? environmentId;
-        const index = logicalProjectEnvironments.findIndex(
-          (env) => env.environmentId === currentId,
+        const selectableEnvironments = logicalProjectEnvironments.filter(
+          (env) => env.online !== false,
         );
-        const next = logicalProjectEnvironments[(index + 1) % logicalProjectEnvironments.length];
+        if (selectableEnvironments.length < 2) return;
+        const currentId = readPendingEnvironmentChange()?.environmentId ?? environmentId;
+        const index = selectableEnvironments.findIndex((env) => env.environmentId === currentId);
+        const next = selectableEnvironments[(index + 1) % selectableEnvironments.length];
         if (next) onEnvironmentChangeStable(next.environmentId);
       },
       "thread.steerQueuedMessage": ({ event }) => steerNextQueuedMessage(event.repeat),

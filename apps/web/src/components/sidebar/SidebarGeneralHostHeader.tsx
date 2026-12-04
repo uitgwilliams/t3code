@@ -2,19 +2,12 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { hasUnseenRunFailure } from "@t3tools/client-runtime/state/thread-settled";
 import type { EnvironmentId } from "@t3tools/contracts";
-import {
-  ChevronDownIcon,
-  CircleAlertIcon,
-  CircleCheckIcon,
-  CircleDashedIcon,
-  PlusIcon,
-} from "lucide-react";
+import { ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, CircleDashedIcon } from "lucide-react";
 import { msg, useGT, useMessages } from "gt-react";
 import { memo } from "react";
 
 import { cn } from "~/lib/utils";
 import { useNowMinute } from "../../hooks/useNowMinute";
-import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { environmentPresentations } from "../../state/presentation";
 import { useUiStateStore } from "../../uiStateStore";
 import {
@@ -24,7 +17,6 @@ import {
   resolveThreadLastVisitedAt,
 } from "../Sidebar.logic";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
-import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { type GeneralHostSection } from "./generalFolder.logic";
 import {
@@ -38,7 +30,9 @@ export {
   type GeneralHostSection,
   generalHostShowAllKey,
   isGeneralFolderGroup,
+  isGeneralProject,
   planGeneralHostSections,
+  resolveGeneralNewThreadTarget,
   resolveGeneralPinTargetMembers,
 } from "./generalFolder.logic";
 
@@ -56,7 +50,6 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
   host: GeneralHostSection;
   collapsed: boolean;
   onToggle: () => void;
-  onNewThread: (project: SidebarProjectGroupMember) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -275,32 +268,6 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
             </span>
           ) : null}
         </button>
-        {host.project.archivedAt == null ? (
-          <span className="shrink-0 pe-2">
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  size="icon-xs"
-                  variant="secondary"
-                  disabled={!host.online}
-                  aria-label={gt("New chat on {host}", { host: host.label })}
-                  onClick={() => props.onNewThread(host.project)}
-                />
-              }
-              label={
-                connectionState === "online"
-                  ? gt("New chat")
-                  : connectionState === "connecting"
-                    ? gt("Connecting")
-                    : connectionState === "reconnecting"
-                      ? gt("Reconnecting")
-                      : gt("{host} is offline", { host: host.label })
-              }
-            >
-              <PlusIcon aria-hidden />
-            </SharedTooltipTrigger>
-          </span>
-        ) : null}
       </div>
     </li>
   );

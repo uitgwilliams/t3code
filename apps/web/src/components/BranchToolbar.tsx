@@ -46,6 +46,7 @@ import {
   type BranchToolbarBranchSelectorHandle,
 } from "./BranchToolbarBranchSelector";
 import { BranchToolbarEnvironmentSelector } from "./BranchToolbarEnvironmentSelector";
+import { isGeneralProject } from "./sidebar/generalFolder.logic";
 import { openAddProjectToMachine } from "./AddProjectToMachineDialog";
 import { type AddProjectTarget, useAddProjectTargets } from "../hooks/useAddProjectTargets";
 import { BranchToolbarEnvModeSelector } from "./BranchToolbarEnvModeSelector";
@@ -361,11 +362,17 @@ const RunContextSelector = memo(function RunContextSelector({
               </MenuGroupLabel>
               <MenuRadioGroup
                 value={autoEnvironmentLabel ? "auto" : environmentId}
-                onValueChange={(value) =>
-                  value === "auto"
-                    ? onAutoEnvironment?.()
-                    : onEnvironmentChange?.(value as EnvironmentId)
-                }
+                onValueChange={(value) => {
+                  if (value === "auto") {
+                    onAutoEnvironment?.();
+                    return;
+                  }
+                  const nextId = value as EnvironmentId;
+                  const nextEnv = availableEnvironments.find((env) => env.environmentId === nextId);
+                  if (nextEnv?.online !== false) {
+                    onEnvironmentChange?.(nextId);
+                  }
+                }}
               >
                 {onAutoEnvironment && (
                   <MenuRadioItem
@@ -384,21 +391,36 @@ const RunContextSelector = memo(function RunContextSelector({
                     </span>
                   </MenuRadioItem>
                 )}
-                {availableEnvironments.map((env) => (
-                  <MenuRadioItem
-                    key={env.environmentId}
-                    disabled={
-                      envLocked || (!onEnvironmentChange && env.environmentId !== environmentId)
-                    }
-                    value={env.environmentId}
-                    closeOnClick
-                  >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <EnvironmentMachineIcon kind={env.machine} className="size-3" />
-                      <span className="min-w-0 truncate">{env.label}</span>
-                    </span>
-                  </MenuRadioItem>
-                ))}
+                {availableEnvironments.map((env) => {
+                  const isOffline = env.online === false;
+                  return (
+                    <MenuRadioItem
+                      key={env.environmentId}
+                      disabled={
+                        envLocked ||
+                        isOffline ||
+                        (!onEnvironmentChange && env.environmentId !== environmentId)
+                      }
+                      value={env.environmentId}
+                      closeOnClick
+                    >
+                      <span
+                        className={cn(
+                          "flex w-full min-w-0 items-center gap-1.5",
+                          isOffline && "text-muted-foreground",
+                        )}
+                      >
+                        <EnvironmentMachineIcon kind={env.machine} className="size-3 shrink-0" />
+                        <span className="min-w-0 truncate">{env.label}</span>
+                        {isOffline ? (
+                          <span className="ms-auto shrink-0 text-xs text-muted-foreground">
+                            <T>Offline</T>
+                          </span>
+                        ) : null}
+                      </span>
+                    </MenuRadioItem>
+                  );
+                })}
               </MenuRadioGroup>
               {addTargets.length > 0 ? (
                 <MenuSub>
@@ -731,6 +753,7 @@ export const BranchToolbar = memo(function BranchToolbar({
   const showEnvironmentIndicator = shouldShowEnvironmentIndicator({
     activeEnvironment: activeEnvironmentOption,
     canPickEnvironment: hasMultipleEnvironments,
+    alwaysShow: !isServerThread && activeProject !== null && isGeneralProject(activeProject),
   });
   const [attachStrip, labelsOverflow] = useLabelsOverflow();
   const plainProjectBaseBranch = useWorktreeBaseBranch(activeProject ?? null);
