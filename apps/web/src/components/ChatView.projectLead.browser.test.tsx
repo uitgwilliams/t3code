@@ -547,6 +547,7 @@ function makeProjectLeadScenario(
     [Symbol.dispose]: () => {
       primaryShell.replacementLead = null;
       setProjectLeadUnlocked(scopedThreadKey(workerRef), false);
+      useRightPanelStore.getState().close(workerRef);
       threadPatches.clear();
       environment[Symbol.dispose]();
     },
@@ -1587,3 +1588,81 @@ it("keeps only the composer stop button on a running PM-run worker thread", asyn
     ),
   );
 });
+
+it.each(["expanded", "collapsed"] as const)(
+  "keeps composer stop reachable and preserves a non-empty draft on a running PM-run worker (%s)",
+  async (composerState) => {
+    using scenario = makeProjectLeadScenario(undefined, 1, true);
+    const { worker, workerRef } = scenario;
+    const draftText = "Follow-up draft for PM";
+    useComposerDraftStore.getState().setPrompt(workerRef, draftText);
+    using _projection = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, () =>
+      Effect.succeed({ runs: worker.runs }),
+    );
+    await refreshPrimaryShell();
+    await page.viewport(
+      composerState === "collapsed" ? 390 : 1400,
+      composerState === "collapsed" ? 844 : 900,
+    );
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worker.id}`] }),
+    );
+    await router.load();
+    await using _app = await render(<AppRoot router={router} />, { router: false });
+
+    await expect.element(page.getByText("Run by Server PM")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Send here anyway" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Message lead" })).toBeVisible();
+
+    if (composerState === "collapsed") {
+      const editorElement = document.querySelector<HTMLElement>('[data-testid="composer-editor"]');
+      if (editorElement) {
+        await act(() => editorElement.blur());
+      }
+    }
+
+    const expectedCollapsed = composerState === "collapsed" ? "true" : "false";
+    await vi.waitFor(() =>
+      expect(
+        document.querySelector(`[data-chat-composer-mobile-collapsed="${expectedCollapsed}"]`),
+      ).not.toBeNull(),
+    );
+
+    const composerStop = page.getByRole("button", { name: "Stop generation" });
+    await expect.element(composerStop).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Stop", exact: true }))
+      .not.toBeInTheDocument();
+    expect(page.getByRole("button", { name: /stop/i }).elements()).toHaveLength(1);
+
+    if (composerState === "expanded") {
+      await expect.element(page.getByRole("button", { name: "Queue message" })).toBeVisible();
+      expect(composerStop.element().closest("[data-chat-composer-footer='true']")).not.toBeNull();
+    } else {
+      await expect.element(page.getByRole("button", { name: "Send message" })).toBeVisible();
+      expect(
+        composerStop.element().closest("[data-chat-composer-collapsed-controls='true']"),
+      ).not.toBeNull();
+    }
+
+    await composerStop.click();
+    await vi.waitFor(() =>
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({
+          type: "run.interrupt",
+          threadId: worker.id,
+          runId: worker.runs[0]!.id,
+        }),
+      ),
+    );
+    expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
+    expect(useComposerDraftStore.getState().getComposerDraft(workerRef)?.prompt).toBe(draftText);
+    if (composerState === "expanded") {
+      await expect.element(page.getByTestId("composer-editor")).toHaveTextContent(draftText);
+    } else {
+      await expect
+        .element(page.getByRole("button", { name: "Expand composer" }))
+        .toHaveTextContent(draftText);
+    }
+  },
+);

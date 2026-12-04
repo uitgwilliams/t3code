@@ -188,7 +188,7 @@ function StopGenerationButton({
   );
 }
 
-/** The collapsed mobile composer's Stop, shown in place of `children` while a turn can be stopped. */
+/** The collapsed mobile composer's Stop, shown in place of or beside `children` while a turn can be stopped. */
 export function CollapsedComposerStopAction({
   children,
   canOperateThread,
@@ -207,27 +207,38 @@ export function CollapsedComposerStopAction({
   onInterrupt: () => void;
 }) {
   const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
-  if (
-    !(canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") ||
-    hasSendableContent ||
-    isEditingQueuedMessage
-  ) {
+  const showStop = canInterrupt || stopPhase === "pending" || stopPhase === "timedOut";
+  if (!showStop) {
+    if (stopPhase === "landed") {
+      return (
+        <span
+          data-chat-composer-transition-actions="true"
+          className="flex shrink-0"
+          onClickCapture={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+          }}
+        >
+          {children}
+        </span>
+      );
+    }
     return children;
   }
+  const showPrimaryAction = hasSendableContent || isEditingQueuedMessage;
   return (
-    <span
-      data-chat-composer-transition-actions="true"
-      data-chat-composer-collapsed-controls="true"
-      className="flex shrink-0"
-    >
-      <StopGenerationButton
-        stopPhase={stopPhase}
-        canOperateThread={canOperateThread}
-        insidePendingAction={false}
-        preserveComposerFocusOnPointerDown
-        onStopRequested={() => setStopPhase("pending")}
-        onInterrupt={onInterrupt}
-      />
+    <span data-chat-composer-transition-actions="true" className="flex shrink-0 items-center gap-2">
+      {showPrimaryAction ? children : null}
+      <span data-chat-composer-collapsed-controls="true" className="flex shrink-0">
+        <StopGenerationButton
+          stopPhase={stopPhase}
+          canOperateThread={canOperateThread}
+          insidePendingAction={false}
+          preserveComposerFocusOnPointerDown
+          onStopRequested={() => setStopPhase("pending")}
+          onInterrupt={onInterrupt}
+        />
+      </span>
     </span>
   );
 }
@@ -294,13 +305,13 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     />
   );
 
-  // Keep the clicked target at the right edge even if typing changes the primary action.
+  const showStop = canInterrupt || stopPhase === "pending" || stopPhase === "timedOut";
+
+  // Keep Stop at the right edge while a turn can be stopped, even when a draft shows Send beside it.
   const withStopButton = (action: ReactNode) => (
     <>
       {action}
-      {stopPhase === "pending" || stopPhase === "timedOut"
-        ? renderStopGenerationButton(false)
-        : null}
+      {showStop ? renderStopGenerationButton(false) : null}
     </>
   );
 
@@ -360,19 +371,12 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             m,
           )}
         </button>
-        {canInterrupt || stopPhase === "pending" || stopPhase === "timedOut"
-          ? renderStopGenerationButton(true)
-          : null}
+        {showStop ? renderStopGenerationButton(true) : null}
       </div>
     );
   }
 
-  if (
-    (canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") &&
-    !hasSendableContent &&
-    !isEditingQueuedMessage &&
-    !isSendHeld
-  ) {
+  if (showStop && !hasSendableContent && !isEditingQueuedMessage && !isSendHeld) {
     return (
       <>
         {children}

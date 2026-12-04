@@ -3956,7 +3956,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 <CollapsedComposerStopAction
                   key={`${environmentId}:${activeThreadId ?? "new"}`}
                   canOperateThread={canOperateThread}
-                  canInterrupt={canInterrupt}
+                  canInterrupt={canInterrupt && speechInput.state.phase === "idle"}
                   runId={activeThread?.runtime?.activeRunId ?? null}
                   hasSendableContent={hasMessageToSend}
                   isEditingQueuedMessage={isEditingQueuedMessage}
