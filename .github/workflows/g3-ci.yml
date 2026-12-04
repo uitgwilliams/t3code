@@ -86,7 +86,7 @@ jobs:
       # and wrap both fetch and promisor checkout in per-attempt timeouts + retries so TLS
       # handshake stalls (which bypass curl's lowSpeedTime) and degraded TCP flows recover.
       - name: Checkout
-        timeout-minutes: 8
+        timeout-minutes: 12
         env:
           FETCH_DEPTH: "2"
           GITHUB_TOKEN: ${{ github.token }}
@@ -103,19 +103,36 @@ jobs:
           server_url="${GITHUB_SERVER_URL:-https://github.com}"
           server_url="${server_url%/}"
           repo_url="${server_url}/${GITHUB_REPOSITORY}"
-          auth_cfg=$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/git-auth.XXXXXX")
-          chmod 600 "$auth_cfg"
-          trap 'rm -f -- "${auth_cfg:-}"' EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
 
-          git config --file "$auth_cfg" --add safe.directory "$ws"
+          # Keep credentials out of the filesystem and out of bash xtrace logs.
+          xtrace_was_on=0
+          case "$-" in
+            *x*)
+              xtrace_was_on=1
+              set +x
+              ;;
+          esac
           if [[ -n "${GITHUB_TOKEN:-}" ]]; then
             basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
-            printf '[http "%s/"]\n\textraHeader = AUTHORIZATION: basic %s\n' "$server_url" "$basic" >> "$auth_cfg"
-            unset basic
+            if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+              printf '::add-mask::%s\n' "$basic"
+            fi
+            cfg_idx="${GIT_CONFIG_COUNT:-0}"
+            export "GIT_CONFIG_KEY_${cfg_idx}=http.${server_url}/.extraHeader"
+            export "GIT_CONFIG_VALUE_${cfg_idx}=AUTHORIZATION: basic ${basic}"
+            export GIT_CONFIG_COUNT="$(( cfg_idx + 1 ))"
+            unset basic cfg_idx
           fi
           unset GITHUB_TOKEN
+          if (( xtrace_was_on == 1 )); then
+            set -x
+          fi
+          unset xtrace_was_on
+
+          child_pid=""
+          # Run timed commands in the background + wait so TERM/INT traps fire immediately on cancellation.
+          trap 'if [[ -n "${child_pid:-}" ]]; then kill -TERM "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; exit 130' INT
+          trap 'if [[ -n "${child_pid:-}" ]]; then kill -TERM "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; exit 143' TERM
 
           case "$GITHUB_REF" in
             refs/heads/*)
@@ -147,10 +164,11 @@ jobs:
               low_speed_limit=524288
               low_speed_time=20
             else
-              fetch_timeout=45
-              checkout_timeout=150
+              # Cold 69.7 MiB no-alternate checkout at 254 KiB/s needs ~281s + TTFB/unpack.
+              fetch_timeout=60
+              checkout_timeout=360
               low_speed_limit=10240
-              low_speed_time=45
+              low_speed_time=60
             fi
 
             git_opts=(
@@ -166,6 +184,9 @@ jobs:
             git remote add origin "$repo_url"
             git config --local gc.auto 0
             git config --local advice.detachedHead false
+            git config --local http.version HTTP/1.1
+            git config --local http.lowSpeedLimit 10240
+            git config --local http.lowSpeedTime 60
             git config --local core.sparseCheckout true
             git config --local core.sparseCheckoutCone false
             mkdir -p .git/info
@@ -178,18 +199,22 @@ jobs:
             start_s=$SECONDS
             last_phase="fetch"
             last_rc=0
-            GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$auth_cfg" \
-              timeout --kill-after=10 "$fetch_timeout" \
+            GIT_TERMINAL_PROMPT=0 timeout --kill-after=10 "$fetch_timeout" \
               git "${git_opts[@]}" fetch --no-tags --prune --no-recurse-submodules \
-              --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" || last_rc=$?
+              --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" &
+            child_pid=$!
+            wait "$child_pid" || last_rc=$?
+            child_pid=""
             fetch_s=$(( SECONDS - start_s ))
 
             if (( last_rc == 0 )); then
               checkout_start=$SECONDS
               last_phase="checkout"
-              GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$auth_cfg" \
-                timeout --kill-after=10 "$checkout_timeout" \
-                git "${git_opts[@]}" checkout --force "${checkout_args[@]}" || last_rc=$?
+              GIT_TERMINAL_PROMPT=0 timeout --kill-after=10 "$checkout_timeout" \
+                git "${git_opts[@]}" checkout --force "${checkout_args[@]}" &
+              child_pid=$!
+              wait "$child_pid" || last_rc=$?
+              child_pid=""
               checkout_s=$(( SECONDS - checkout_start ))
               if (( last_rc == 0 )); then
                 head_sha=$(git rev-parse HEAD)
@@ -205,7 +230,10 @@ jobs:
             elapsed_s=$(( SECONDS - start_s ))
             if (( attempt < 3 )); then
               echo "::warning::Checkout attempt ${attempt} failed during ${last_phase} (exit ${last_rc} after ${elapsed_s}s); retrying"
-              sleep 2
+              sleep 2 &
+              child_pid=$!
+              wait "$child_pid" || true
+              child_pid=""
             fi
           done
 
@@ -576,7 +604,7 @@ jobs:
       # and wrap both fetch and promisor checkout in per-attempt timeouts + retries so TLS
       # handshake stalls (which bypass curl's lowSpeedTime) and degraded TCP flows recover.
       - name: Checkout
-        timeout-minutes: 8
+        timeout-minutes: 12
         env:
           FETCH_DEPTH: "1"
           GITHUB_TOKEN: ${{ github.token }}
@@ -593,19 +621,36 @@ jobs:
           server_url="${GITHUB_SERVER_URL:-https://github.com}"
           server_url="${server_url%/}"
           repo_url="${server_url}/${GITHUB_REPOSITORY}"
-          auth_cfg=$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/git-auth.XXXXXX")
-          chmod 600 "$auth_cfg"
-          trap 'rm -f -- "${auth_cfg:-}"' EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
 
-          git config --file "$auth_cfg" --add safe.directory "$ws"
+          # Keep credentials out of the filesystem and out of bash xtrace logs.
+          xtrace_was_on=0
+          case "$-" in
+            *x*)
+              xtrace_was_on=1
+              set +x
+              ;;
+          esac
           if [[ -n "${GITHUB_TOKEN:-}" ]]; then
             basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
-            printf '[http "%s/"]\n\textraHeader = AUTHORIZATION: basic %s\n' "$server_url" "$basic" >> "$auth_cfg"
-            unset basic
+            if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+              printf '::add-mask::%s\n' "$basic"
+            fi
+            cfg_idx="${GIT_CONFIG_COUNT:-0}"
+            export "GIT_CONFIG_KEY_${cfg_idx}=http.${server_url}/.extraHeader"
+            export "GIT_CONFIG_VALUE_${cfg_idx}=AUTHORIZATION: basic ${basic}"
+            export GIT_CONFIG_COUNT="$(( cfg_idx + 1 ))"
+            unset basic cfg_idx
           fi
           unset GITHUB_TOKEN
+          if (( xtrace_was_on == 1 )); then
+            set -x
+          fi
+          unset xtrace_was_on
+
+          child_pid=""
+          # Run timed commands in the background + wait so TERM/INT traps fire immediately on cancellation.
+          trap 'if [[ -n "${child_pid:-}" ]]; then kill -TERM "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; exit 130' INT
+          trap 'if [[ -n "${child_pid:-}" ]]; then kill -TERM "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; exit 143' TERM
 
           case "$GITHUB_REF" in
             refs/heads/*)
@@ -637,10 +682,11 @@ jobs:
               low_speed_limit=524288
               low_speed_time=20
             else
-              fetch_timeout=45
-              checkout_timeout=150
+              # Cold 69.7 MiB no-alternate checkout at 254 KiB/s needs ~281s + TTFB/unpack.
+              fetch_timeout=60
+              checkout_timeout=360
               low_speed_limit=10240
-              low_speed_time=45
+              low_speed_time=60
             fi
 
             git_opts=(
@@ -656,6 +702,9 @@ jobs:
             git remote add origin "$repo_url"
             git config --local gc.auto 0
             git config --local advice.detachedHead false
+            git config --local http.version HTTP/1.1
+            git config --local http.lowSpeedLimit 10240
+            git config --local http.lowSpeedTime 60
             git config --local core.sparseCheckout true
             git config --local core.sparseCheckoutCone false
             mkdir -p .git/info
@@ -668,18 +717,22 @@ jobs:
             start_s=$SECONDS
             last_phase="fetch"
             last_rc=0
-            GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$auth_cfg" \
-              timeout --kill-after=10 "$fetch_timeout" \
+            GIT_TERMINAL_PROMPT=0 timeout --kill-after=10 "$fetch_timeout" \
               git "${git_opts[@]}" fetch --no-tags --prune --no-recurse-submodules \
-              --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" || last_rc=$?
+              --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" &
+            child_pid=$!
+            wait "$child_pid" || last_rc=$?
+            child_pid=""
             fetch_s=$(( SECONDS - start_s ))
 
             if (( last_rc == 0 )); then
               checkout_start=$SECONDS
               last_phase="checkout"
-              GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$auth_cfg" \
-                timeout --kill-after=10 "$checkout_timeout" \
-                git "${git_opts[@]}" checkout --force "${checkout_args[@]}" || last_rc=$?
+              GIT_TERMINAL_PROMPT=0 timeout --kill-after=10 "$checkout_timeout" \
+                git "${git_opts[@]}" checkout --force "${checkout_args[@]}" &
+              child_pid=$!
+              wait "$child_pid" || last_rc=$?
+              child_pid=""
               checkout_s=$(( SECONDS - checkout_start ))
               if (( last_rc == 0 )); then
                 head_sha=$(git rev-parse HEAD)
@@ -695,7 +748,10 @@ jobs:
             elapsed_s=$(( SECONDS - start_s ))
             if (( attempt < 3 )); then
               echo "::warning::Checkout attempt ${attempt} failed during ${last_phase} (exit ${last_rc} after ${elapsed_s}s); retrying"
-              sleep 2
+              sleep 2 &
+              child_pid=$!
+              wait "$child_pid" || true
+              child_pid=""
             fi
           done
 
