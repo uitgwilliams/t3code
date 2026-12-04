@@ -305,6 +305,7 @@ jobs:
         timeout-minutes: 2
 
       - name: Reject repository-owned PR assets
+        id: pr_assets
         timeout-minutes: 1
         run: |
           files="$(git ls-files .github/pr-assets)"
@@ -314,12 +315,14 @@ jobs:
           fi
 
       - name: Ensure Linux build dependencies
+        id: linux_deps
         uses: ./.github/actions/g3-ensure-apt
         timeout-minutes: 5
         with:
           packages: ${{ (steps.changes.outputs.build != 'false' || steps.changes.outputs.test != 'false') && 'libatomic1 build-essential pkg-config libsecret-1-dev' || 'libatomic1 build-essential' }}
 
       - name: Setup Vite+
+        id: setup_deps
         uses: ./.github/actions/setup-ci-deps
         timeout-minutes: 5
         with:
@@ -463,7 +466,7 @@ jobs:
 
       - name: Resolve Playwright version
         id: playwright_version
-        if: steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false'
+        if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') }}
         timeout-minutes: 1
         run: |
           version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")
@@ -474,7 +477,7 @@ jobs:
 
       - name: Cache Chromium
         id: chromium_cache
-        if: (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') && steps.playwright_version.outputs.baked != 'true'
+        if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') && steps.playwright_version.outputs.baked != 'true' }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 3
         with:
@@ -482,12 +485,23 @@ jobs:
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
 
       - name: Install Chromium
-        if: (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') && steps.chromium_cache.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') && steps.chromium_cache.outputs.cache-hit != 'true' }}
         timeout-minutes: 5
         run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
 
+      # Server tests launch Chromium through their own playwright-core, which can pin a different revision.
+      - name: Install Chromium for server tests
+        if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && steps.changes.outputs.test_server != 'false' }}
+        timeout-minutes: 5
+        run: |
+          web=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")
+          server=$(node -p "require('./apps/server/node_modules/playwright-core/package.json').version")
+          if [ "$web" != "$server" ]; then
+            node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
+          fi
+
       - name: Ensure Chromium system dependencies
-        if: steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false'
+        if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') }}
         uses: ./.github/actions/g3-ensure-chromium-deps
         timeout-minutes: 5
         with:
@@ -620,13 +634,13 @@ jobs:
           key: vitest-modules-check-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
 
       - name: Reset Vitest module cache for server
-        if: steps.changes.outputs.test_server != 'false' && (steps.changes.outputs.test != 'false' || steps.changes.outputs.test_web != 'false')
+        if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && steps.changes.outputs.test_server != 'false' && (steps.changes.outputs.test != 'false' || steps.changes.outputs.test_web != 'false') }}
         timeout-minutes: 1
         run: rm -rf node_modules/.vitest-cache
 
       # Only dispatched runs on main save this, so pull requests never evict each other's entries.
       - name: Restore Vitest module cache (server)
-        if: steps.changes.outputs.test_server != 'false'
+        if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && steps.changes.outputs.test_server != 'false' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 2
         with:
@@ -638,7 +652,7 @@ jobs:
       # spawning 576 cold processes.
       - name: Test Server
         id: test_server
-        if: steps.changes.outputs.test_server != 'false'
+        if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && steps.changes.outputs.test_server != 'false' }}
         working-directory: apps/server
         timeout-minutes: 20
         env:
