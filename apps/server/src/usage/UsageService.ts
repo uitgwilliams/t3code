@@ -1325,9 +1325,22 @@ export const make = Effect.gen(function* () {
       );
 
     // Detect unpersisted files whose source disappeared from disk using the scan's own walk.
+    let skippedUnpersistedDir = false;
     if (!persistUrgent && unpersistedFiles.size > 0) {
-      for (const { provider, dir, files, walked } of scannedDirs) {
-        if (!transcriptFormats.has(provider) || (files !== null && walked === undefined)) continue;
+      for (const { provider, dir, files, walked, refreshing } of scannedDirs) {
+        if (!transcriptFormats.has(provider)) continue;
+        if (files !== null && walked === undefined) {
+          if (fromMemory && !refreshing && !skippedUnpersistedDir) {
+            const within = withinDir(dir);
+            for (const [filePath, entry] of unpersistedFiles) {
+              if (entry.provider === provider && within(filePath)) {
+                skippedUnpersistedDir = true;
+                break;
+              }
+            }
+          }
+          continue;
+        }
         const walkedPaths = walked === undefined ? undefined : new Set(walked);
         const within = withinDir(dir);
         for (const [filePath, entry] of unpersistedFiles) {
@@ -1361,7 +1374,7 @@ export const make = Effect.gen(function* () {
       ...(input.modelFilter === undefined ? {} : { modelFilter: input.modelFilter }),
       accessRequests: yield* accessRequests(settings).pipe(Effect.provideContext(readerContext)),
     } satisfies UsageSummary;
-    return { summary, fromMemory };
+    return { summary, fromMemory, needsWalkCheck: !persistUrgent && skippedUnpersistedDir };
   });
 
   const readWindow = Effect.fn("UsageService.readWindow")(function* (
@@ -1369,11 +1382,19 @@ export const make = Effect.gen(function* () {
     settings: ServerSettingsValue,
     provisional: boolean,
   ) {
-    const { summary, fromMemory } = yield* scanSummary(input, settings, provisional);
+    const { summary, fromMemory, needsWalkCheck } = yield* scanSummary(
+      input,
+      settings,
+      provisional,
+    );
     // With nothing marked refreshing the client would keep a saved answer as final.
-    return fromMemory && !summary.sources.some((source) => source.refreshing === true)
-      ? (yield* scanSummary(input, settings, false)).summary
-      : summary;
+    if (fromMemory && !summary.sources.some((source) => source.refreshing === true)) {
+      return {
+        summary: (yield* scanSummary(input, settings, false)).summary,
+        needsWalkCheck: false,
+      };
+    }
+    return { summary, needsWalkCheck };
   });
 
   const inflightScans = new Map<string, Deferred.Deferred<UsageSummary, UsageReadError>>();
@@ -1396,16 +1417,13 @@ export const make = Effect.gen(function* () {
       input.modelFilter ?? null,
     ]);
 
-  const readSummary = Effect.fn("UsageService.readSummary")(function* (
-    requested: UsageSummaryInput,
-  ) {
-    const { modelFilter: requestedFilter, ...unfiltered } = requested;
-    const modelFilter = canonicalModelFilter(requestedFilter);
-    const input = modelFilter === undefined ? unfiltered : { ...unfiltered, modelFilter };
-    const settings = yield* readSettings;
-    const provisional = input.provisional === true && input.awaitRefresh !== true;
+  const startScan = (
+    input: UsageSummaryInput,
+    settings: ServerSettingsValue,
+    provisional: boolean,
+  ): Effect.Effect<Deferred.Deferred<UsageSummary, UsageReadError>> => {
     const key = scanKey(input, settings, provisional);
-    const deferred = yield* Effect.uninterruptible(
+    return Effect.uninterruptible(
       Effect.gen(function* () {
         const existing = inflightScans.get(key);
         if (existing !== undefined) return existing;
@@ -1416,6 +1434,15 @@ export const make = Effect.gen(function* () {
         // Detach so caller departure cannot cancel shared scans; finished scans warm the cache.
         // Register writes before releasing waiters, but start writing after delivering their summary.
         const fiber = yield* readWindow(input, settings, provisional).pipe(
+          Effect.flatMap(({ summary, needsWalkCheck }) =>
+            needsWalkCheck
+              ? Effect.uninterruptible(
+                  Effect.suspend(() =>
+                    closed ? Effect.void : startScan(input, settings, false).pipe(Effect.asVoid),
+                  ),
+                ).pipe(Effect.as(summary))
+              : Effect.succeed(summary),
+          ),
           Effect.onExit((exit) =>
             Effect.sync(() => inflightScans.delete(key)).pipe(
               Effect.andThen(Exit.isSuccess(exit) ? schedulePersist : Effect.void),
@@ -1429,6 +1456,17 @@ export const make = Effect.gen(function* () {
         return created;
       }),
     );
+  };
+
+  const readSummary = Effect.fn("UsageService.readSummary")(function* (
+    requested: UsageSummaryInput,
+  ) {
+    const { modelFilter: requestedFilter, ...unfiltered } = requested;
+    const modelFilter = canonicalModelFilter(requestedFilter);
+    const input = modelFilter === undefined ? unfiltered : { ...unfiltered, modelFilter };
+    const settings = yield* readSettings;
+    const provisional = input.provisional === true && input.awaitRefresh !== true;
+    const deferred = yield* startScan(input, settings, provisional);
     return yield* Deferred.await(deferred);
   });
 

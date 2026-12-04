@@ -4781,6 +4781,95 @@ describe("UsageService", () => {
   );
 
   it.effect(
+    "persists promptly after a provisional read when an unpersisted transcript disappears while keeping live files throttled",
+    () =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        const ephemeral = NodePath.join(NodePath.dirname(transcript), "ephemeral.jsonl");
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const realTranscriptDir = yield* fs.realPath(NodePath.dirname(transcript));
+          const realTranscript = NodePath.join(realTranscriptDir, NodePath.basename(transcript));
+          const realEphemeral = NodePath.join(realTranscriptDir, NodePath.basename(ephemeral));
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const persisted = yield* Queue.unbounded<void>();
+          let writes = 0;
+          const fileExistsProbes: string[] = [];
+          const trackedFs: FileSystem.FileSystem = {
+            ...fs,
+            exists: (targetPath) => {
+              if (targetPath === realTranscript || targetPath === realEphemeral) {
+                fileExistsProbes.push(targetPath);
+              }
+              return fs.exists(targetPath);
+            },
+            rename: (oldPath, newPath) =>
+              fs.rename(oldPath, newPath).pipe(
+                Effect.tap(() =>
+                  newPath === scanCachePath
+                    ? Effect.sync(() => {
+                        writes += 1;
+                      }).pipe(Effect.andThen(Queue.offer(persisted, undefined)))
+                    : Effect.void,
+                ),
+              ),
+          };
+
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, trackedFs),
+          );
+
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 1);
+
+          // Live transcript cached inside the throttle window remains unpersisted.
+          yield* Effect.promise(() => NodeFSP.writeFile(ephemeral, claudeLine(2, 7)));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+          assert.strictEqual(writes, 1);
+
+          // Delete the transcript while keeping its parent directory intact, then issue a provisional read.
+          yield* Effect.promise(() => NodeFSP.rm(ephemeral));
+          const provisional = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(totalOutputTokens(provisional), 12);
+          assert.isTrue(provisional.sources.some((source) => source.refreshing === true));
+
+          // Walk-based detection scheduled by the provisional read must persist promptly without waiting
+          // for the throttle interval or another caller-initiated exact scan.
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 2);
+
+          // Simulate a crash before shutdown: a fresh service recovers the deleted transcript from disk.
+          const restarted = yield* UsageService.make;
+          assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 12);
+
+          // A provisional read when unpersisted transcripts still exist on disk keeps throttling intact.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(3, 9)));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 21);
+          assert.strictEqual(writes, 2);
+          const provisionalLive = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(totalOutputTokens(provisionalLive), 21);
+          assert.isTrue(provisionalLive.sources.some((source) => source.refreshing === true));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 21);
+          assert.strictEqual(writes, 2);
+          assert.deepStrictEqual(fileExistsProbes, []);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-persist-provisional-deleted",
+              home,
+              settings,
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
     "stops in-flight scans on shutdown so no delayed persist timer is armed after the finalizer",
     () =>
       Effect.gen(function* () {
