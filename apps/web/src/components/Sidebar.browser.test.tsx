@@ -29,6 +29,7 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import type { RpcSession, WsRpcProtocolClient } from "@t3tools/client-runtime/rpc";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   EMPTY_SHELL_STATE,
   type EnvironmentShellState,
@@ -70,6 +71,7 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
+import { projectEnvironment } from "../state/projects";
 import { useProjects, useServerConfigs, useQuietThreadShells } from "../state/entities";
 import {
   readEnvironment,
@@ -99,6 +101,7 @@ vi.mock(import("../state/olderSettledShelf"), async (original) => {
   const actual = await original();
   return { ...actual, useOlderSettledShelf: vi.fn(actual.useOlderSettledShelf) };
 });
+vi.mock("@t3tools/client-runtime/state/runtime", { spy: true });
 vi.mock("../state/entities", { spy: true });
 vi.mock("../state/shell", { spy: true });
 vi.mock("../state/environments", { spy: true });
@@ -5480,6 +5483,109 @@ describe("sidebar folder and General host nesting", () => {
     const serverTitle = screen.getByText("Server app task", { exact: true }).element();
     expect(serverIcon!.getBoundingClientRect().right).toBeLessThanOrEqual(
       serverTitle.getBoundingClientRect().left + 1,
+    );
+  });
+
+  it("enables General compose and creates a scratch project on the reachable fallback host when the default host is offline", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
+
+    const serverEnv = EnvironmentId.make("env-server-offline");
+    const macEnv = EnvironmentId.make("env-mac-fallback");
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: true,
+      defaultEnvironmentId: serverEnv,
+    });
+
+    const serverGeneral: Project = {
+      ...project("general-server-offline"),
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      title: "General",
+      isScratch: true,
+    };
+    const serverThread = makeThreadFixture({
+      id: ThreadId.make("offline-default-general-chat"),
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Offline default general chat",
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    });
+    const createdMacProjectId = ProjectId.make("general-mac-created");
+
+    const handleNewThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: serverThread,
+      defaultProjectRef: scopeProjectRef(serverEnv, serverGeneral.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread,
+      routeDraftId: null,
+      routeThreadRef: scopeThreadRef(serverEnv, serverThread.id),
+    });
+    stack.defer(() => vi.mocked(useHandleNewThread).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(macEnv);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([macEnv]);
+    stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: serverEnv, label: "Server" },
+      { environmentId: macEnv, label: "MacBook" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useEnvironmentMachines).mockReturnValue(
+      new Map([
+        [serverEnv, "server" as const],
+        [macEnv, "laptop" as const],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          macEnv,
+          {
+            scratchWorkspaceRoot: "/Users/gwilliams/general",
+            environment: { capabilities: {} },
+          } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
+    const openScratchSpy = vi.mocked(runAtomCommand).mockResolvedValue({
+      _tag: "Success",
+      value: { environmentId: macEnv, id: createdMacProjectId },
+    } as never);
+    stack.defer(() => openScratchSpy.mockRestore());
+    vi.mocked(useProjects).mockReturnValue([serverGeneral]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([serverThread]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const generalCompose = screen.getByRole("button", { name: "New thread in No project" });
+    await expect.element(generalCompose).toBeEnabled();
+    await generalCompose.click({ force: true });
+
+    await vi.waitFor(() =>
+      expect(openScratchSpy).toHaveBeenCalledWith(
+        appAtomRegistry,
+        projectEnvironment.openScratch,
+        { environmentId: macEnv, input: {} },
+        expect.anything(),
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(macEnv, createdMacProjectId)),
     );
   });
 });

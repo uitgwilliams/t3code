@@ -32,7 +32,7 @@ export {
   isGeneralFolderGroup,
   isGeneralProject,
   planGeneralHostSections,
-  resolveGeneralNewThreadTarget,
+  planGeneralNewThread,
   resolveGeneralPinTargetMembers,
 } from "./generalFolder.logic";
 

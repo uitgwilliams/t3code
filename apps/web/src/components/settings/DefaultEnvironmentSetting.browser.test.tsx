@@ -25,15 +25,16 @@ const macEnv = EnvironmentId.make("env-mac");
 function makeEnvironment(
   environmentId: EnvironmentId,
   label: string,
-  phase: "connected" | "disconnected",
+  phase: "connected" | "disconnected" | "offline" | "available" | "unsupported",
   machine: "server" | "laptop",
+  enabled = true,
 ): EnvironmentPresentation {
   return {
     environmentId,
     label,
     displayUrl: null,
     relayManaged: false,
-    entry: { target: { _tag: "SavedConnectionTarget", label } } as never,
+    entry: { enabled, target: { _tag: "SavedConnectionTarget", label } } as never,
     connection: { phase } as never,
     serverConfig: { environment: { platform: { machine } } } as never,
   } as unknown as EnvironmentPresentation;
@@ -72,5 +73,38 @@ describe("DefaultEnvironmentSetting", () => {
 
     await userEvent.click(serverOption.element());
     expect(updateSpy).toHaveBeenCalledWith({ defaultEnvironmentId: serverEnv });
+  });
+
+  it("shows a disabled saved default host with Off status instead of falling back to Automatic", async () => {
+    using stack = new DisposableStack();
+    const previous = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previous));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, defaultEnvironmentId: serverEnv });
+
+    vi.mocked(useClientSettingsHydrated).mockReturnValue(true);
+    stack.defer(() => vi.mocked(useClientSettingsHydrated).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(macEnv);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useLocalEnvironmentId).mockReturnValue(macEnv);
+    stack.defer(() => vi.mocked(useLocalEnvironmentId).mockRestore());
+
+    const environments = [
+      makeEnvironment(macEnv, "uit-gwmbp", "connected", "laptop", true),
+      makeEnvironment(serverEnv, "uit-gwserver", "available", "server", false),
+    ];
+
+    await using screen = await render(<DefaultEnvironmentSetting environments={environments} />);
+
+    const trigger = screen.getByRole("combobox", { name: "Default host" });
+    await expect.element(trigger).toBeVisible();
+    expect(trigger.element().textContent).toContain("uit-gwserver");
+    expect(trigger.element().textContent).toContain("Off");
+    expect(trigger.element().textContent).not.toContain("Automatic");
+
+    await userEvent.click(trigger.element());
+    const serverOption = page.getByRole("option", { name: /uit-gwserver/ });
+    await expect.element(serverOption).toBeVisible();
+    expect(serverOption.element().textContent).toContain("Off");
+    expect(serverOption.element().textContent).not.toContain("Offline");
   });
 });

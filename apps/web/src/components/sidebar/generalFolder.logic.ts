@@ -50,6 +50,90 @@ export function resolveGeneralNewThreadTarget<
   return activeConnected[0] ?? null;
 }
 
+export type GeneralNewThreadPlan<T> =
+  | { readonly kind: "project"; readonly project: T }
+  | { readonly kind: "open-scratch"; readonly environmentId: EnvironmentId };
+
+/**
+ * Picks where a new General thread should open: prefer the default host (creating scratch there
+ * before falling back), then an existing reachable General project, then a reachable fallback host
+ * that can create scratch.
+ */
+export function planGeneralNewThread<
+  T extends Pick<Project, "environmentId" | "id" | "title" | "isScratch" | "archivedAt">,
+>(input: {
+  readonly candidates: readonly T[];
+  readonly defaultEnvironmentId: EnvironmentId | null;
+  readonly primaryEnvironmentId?: EnvironmentId | null;
+  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly ledProjectKeys?: ReadonlySet<string>;
+  readonly canCreateScratchOn?: (environmentId: EnvironmentId) => boolean;
+}): GeneralNewThreadPlan<T> | null {
+  const hasActiveGeneralOn = (environmentId: EnvironmentId) =>
+    input.candidates.some(
+      (project) =>
+        project.environmentId === environmentId &&
+        project.archivedAt == null &&
+        isGeneralProject(project),
+    );
+  const canOpenScratchOn = (environmentId: EnvironmentId) =>
+    input.connectedEnvironmentIds.has(environmentId) &&
+    !hasActiveGeneralOn(environmentId) &&
+    input.canCreateScratchOn?.(environmentId) === true;
+
+  if (
+    input.defaultEnvironmentId !== null &&
+    input.connectedEnvironmentIds.has(input.defaultEnvironmentId)
+  ) {
+    const onDefault = resolveGeneralNewThreadTarget({
+      candidates: input.candidates.filter(
+        (candidate) => candidate.environmentId === input.defaultEnvironmentId,
+      ),
+      defaultEnvironmentId: input.defaultEnvironmentId,
+      connectedEnvironmentIds: input.connectedEnvironmentIds,
+      ...(input.ledProjectKeys ? { ledProjectKeys: input.ledProjectKeys } : {}),
+    });
+    if (onDefault !== null) {
+      return { kind: "project", project: onDefault };
+    }
+    if (canOpenScratchOn(input.defaultEnvironmentId)) {
+      return { kind: "open-scratch", environmentId: input.defaultEnvironmentId };
+    }
+  }
+
+  const existingFallback = resolveGeneralNewThreadTarget({
+    candidates: input.candidates,
+    defaultEnvironmentId: input.defaultEnvironmentId,
+    ...(input.primaryEnvironmentId !== undefined
+      ? { primaryEnvironmentId: input.primaryEnvironmentId }
+      : {}),
+    connectedEnvironmentIds: input.connectedEnvironmentIds,
+    ...(input.ledProjectKeys ? { ledProjectKeys: input.ledProjectKeys } : {}),
+  });
+  if (existingFallback !== null) {
+    return { kind: "project", project: existingFallback };
+  }
+
+  if (input.canCreateScratchOn) {
+    const fallbackHosts: EnvironmentId[] = [];
+    if (input.primaryEnvironmentId != null) {
+      fallbackHosts.push(input.primaryEnvironmentId);
+    }
+    for (const environmentId of input.connectedEnvironmentIds) {
+      if (!fallbackHosts.includes(environmentId)) {
+        fallbackHosts.push(environmentId);
+      }
+    }
+    for (const environmentId of fallbackHosts) {
+      if (canOpenScratchOn(environmentId)) {
+        return { kind: "open-scratch", environmentId };
+      }
+    }
+  }
+
+  return null;
+}
+
 export interface GeneralHostSection {
   readonly environmentId: EnvironmentId;
   readonly project: SidebarProjectGroupMember;

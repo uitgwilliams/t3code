@@ -1,5 +1,5 @@
 import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { useGT } from "gt-react";
 
 import {
   updateClientSettings,
@@ -32,36 +32,58 @@ export function DefaultEnvironmentSetting({
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const localEnvironmentId = useLocalEnvironmentId();
 
-  if (environments.length < 2 && configuredEnvironmentId === null) {
+  const visibleEnvironments = environments.filter(
+    (environment) =>
+      environment.connection.phase !== "unsupported" ||
+      environment.environmentId === configuredEnvironmentId,
+  );
+
+  if (visibleEnvironments.length < 2 && configuredEnvironmentId === null) {
     return null;
   }
 
-  const connectedEnvironmentIds = environments
+  const statusLabelFor = (environment: EnvironmentPresentation): string | null => {
+    if (environment.connection.phase === "unsupported") {
+      return gt("Client not supported");
+    }
+    if (environment.entry.enabled === false) {
+      return gt("Off", { $context: "environment switched off" });
+    }
+    if (environment.connection.phase !== "connected") {
+      return gt("Offline");
+    }
+    return null;
+  };
+
+  const connectedEnvironmentIds = visibleEnvironments
     .filter((environment) => environment.connection.phase === "connected")
     .map((environment) => environment.environmentId);
   const fallbackEnvironmentId = resolveDefaultEnvironmentId({
     configuredEnvironmentId: null,
     localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
     connectedEnvironmentIds,
-    knownEnvironmentIds: environments.map((environment) => environment.environmentId),
+    knownEnvironmentIds: visibleEnvironments.map((environment) => environment.environmentId),
   });
   const fallbackEnvironment =
     fallbackEnvironmentId === null
       ? null
-      : (environments.find((environment) => environment.environmentId === fallbackEnvironmentId) ??
-        null);
+      : (visibleEnvironments.find(
+          (environment) => environment.environmentId === fallbackEnvironmentId,
+        ) ?? null);
   const autoLabel = fallbackEnvironment
     ? gt("Automatic ({host})", { host: fallbackEnvironment.label })
     : gt("Automatic", { $context: "default host setting" });
 
   const configuredPresent =
     configuredEnvironmentId !== null &&
-    environments.some((environment) => environment.environmentId === configuredEnvironmentId);
+    visibleEnvironments.some(
+      (environment) => environment.environmentId === configuredEnvironmentId,
+    );
   const selectedValue = configuredPresent ? environmentValue(configuredEnvironmentId) : AUTO_VALUE;
 
   const items = [
     { value: AUTO_VALUE, label: autoLabel },
-    ...environments.map((environment) => ({
+    ...visibleEnvironments.map((environment) => ({
       value: environmentValue(environment.environmentId),
       label: environment.label,
     })),
@@ -93,30 +115,52 @@ export function DefaultEnvironmentSetting({
             }}
           >
             <SelectTrigger size="sm" className="w-full sm:w-56" aria-label={title}>
-              <SelectValue />
+              <SelectValue>
+                {(value: string) => {
+                  if (value === AUTO_VALUE) return autoLabel;
+                  const environment = visibleEnvironments.find(
+                    (candidate) => environmentValue(candidate.environmentId) === value,
+                  );
+                  if (!environment) return autoLabel;
+                  const statusLabel = statusLabelFor(environment);
+                  return (
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="min-w-0 truncate">{environment.label}</span>
+                      {statusLabel ? (
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {statusLabel}
+                        </span>
+                      ) : null}
+                    </span>
+                  );
+                }}
+              </SelectValue>
             </SelectTrigger>
             <SelectPopup align="end" alignItemWithTrigger={false}>
               <SelectItem value={AUTO_VALUE}>{autoLabel}</SelectItem>
-              {environments.map((environment) => (
-                <SelectItem
-                  key={environment.environmentId}
-                  value={environmentValue(environment.environmentId)}
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <EnvironmentMachineIcon
-                      aria-hidden
-                      kind={resolveEnvironmentMachineKind(environment.serverConfig)}
-                      className="size-3.5 shrink-0"
-                    />
-                    <span className="min-w-0 truncate">{environment.label}</span>
-                    {environment.connection.phase !== "connected" ? (
-                      <span className="shrink-0 text-xs text-muted-foreground">
-                        <T>Offline</T>
-                      </span>
-                    ) : null}
-                  </span>
-                </SelectItem>
-              ))}
+              {visibleEnvironments.map((environment) => {
+                const statusLabel = statusLabelFor(environment);
+                return (
+                  <SelectItem
+                    key={environment.environmentId}
+                    value={environmentValue(environment.environmentId)}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <EnvironmentMachineIcon
+                        aria-hidden
+                        kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+                        className="size-3.5 shrink-0"
+                      />
+                      <span className="min-w-0 truncate">{environment.label}</span>
+                      {statusLabel ? (
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {statusLabel}
+                        </span>
+                      ) : null}
+                    </span>
+                  </SelectItem>
+                );
+              })}
             </SelectPopup>
           </Select>
         }

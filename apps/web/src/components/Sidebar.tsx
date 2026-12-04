@@ -312,7 +312,7 @@ import {
   isGeneralFolderGroup,
   isGeneralProject,
   planGeneralHostSections,
-  resolveGeneralNewThreadTarget,
+  planGeneralNewThread,
   resolveGeneralPinTargetMembers,
   SidebarGeneralHostHeader,
   sidebarGeneralHostRowId,
@@ -1892,70 +1892,60 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : null,
     keepEmptyFolders: scopedProjectGroups.length > 0,
   });
+  const planGeneralComposeTarget = (
+    candidates: ReadonlyArray<
+      Pick<Project, "id" | "environmentId" | "title" | "isScratch" | "archivedAt">
+    >,
+  ) => {
+    const connectedSet = new Set(connectedEnvironmentIds);
+    return planGeneralNewThread({
+      candidates,
+      defaultEnvironmentId,
+      primaryEnvironmentId,
+      connectedEnvironmentIds: connectedSet,
+      ledProjectKeys: resolvedLeadProjectKeys,
+      canCreateScratchOn: (environmentId) =>
+        connectedSet.has(environmentId) &&
+        serverConfigs.get(environmentId)?.scratchWorkspaceRoot != null,
+    });
+  };
   const startGeneralThreadOnDefaultHost = useStableCallback(
     (
       candidates: ReadonlyArray<
         Pick<Project, "id" | "environmentId" | "title" | "isScratch" | "archivedAt">
       >,
     ): boolean => {
-      const connectedSet = new Set(connectedEnvironmentIds);
-      const defaultCandidate =
-        defaultEnvironmentId === null
-          ? null
-          : resolveGeneralNewThreadTarget({
-              candidates: candidates.filter(
-                (candidate) => candidate.environmentId === defaultEnvironmentId,
-              ),
-              defaultEnvironmentId,
-              connectedEnvironmentIds: connectedSet,
-              ledProjectKeys: resolvedLeadProjectKeys,
-            });
-      if (defaultCandidate !== null) {
-        void handleNewThread(scopeProjectRef(defaultCandidate.environmentId, defaultCandidate.id));
+      const plan = planGeneralComposeTarget(candidates);
+      if (plan === null) return false;
+      if (plan.kind === "project") {
+        void handleNewThread(scopeProjectRef(plan.project.environmentId, plan.project.id));
         return true;
       }
-      if (
-        defaultEnvironmentId !== null &&
-        connectedSet.has(defaultEnvironmentId) &&
-        serverConfigs.get(defaultEnvironmentId)?.scratchWorkspaceRoot != null
-      ) {
-        void runAtomCommand(
-          appAtomRegistry,
-          projectEnvironment.openScratch,
-          { environmentId: defaultEnvironmentId, input: {} },
-          {
-            label: projectEnvironment.openScratch.label,
-            reportFailure: false,
-            reportDefect: true,
-          },
-        ).then((result) => {
-          if (result._tag === "Success") {
-            void handleNewThread(scopeProjectRef(result.value.environmentId, result.value.id));
-            return;
-          }
-          if (!isAtomCommandInterrupted(result)) {
-            toastManager.add(
-              stackedThreadToast({
-                type: "error",
-                title: gt("Could not start without a project"),
-                description:
-                  thrownErrorMessage(squashAtomCommandFailure(result), m) ??
-                  gt("An error occurred."),
-              }),
-            );
-          }
-        });
-        return true;
-      }
-      const target = resolveGeneralNewThreadTarget({
-        candidates,
-        defaultEnvironmentId,
-        primaryEnvironmentId,
-        connectedEnvironmentIds: connectedSet,
-        ledProjectKeys: resolvedLeadProjectKeys,
+      void runAtomCommand(
+        appAtomRegistry,
+        projectEnvironment.openScratch,
+        { environmentId: plan.environmentId, input: {} },
+        {
+          label: projectEnvironment.openScratch.label,
+          reportFailure: false,
+          reportDefect: true,
+        },
+      ).then((result) => {
+        if (result._tag === "Success") {
+          void handleNewThread(scopeProjectRef(result.value.environmentId, result.value.id));
+          return;
+        }
+        if (!isAtomCommandInterrupted(result)) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: gt("Could not start without a project"),
+              description:
+                thrownErrorMessage(squashAtomCommandFailure(result), m) ?? gt("An error occurred."),
+            }),
+          );
+        }
       });
-      if (target === null) return false;
-      void handleNewThread(scopeProjectRef(target.environmentId, target.id));
       return true;
     },
   );
@@ -1978,23 +1968,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   });
   const canStartThreadInProjectFolder = (group: SidebarProjectSnapshot) => {
     if (!isGeneralFolderGroup(group)) return true;
-    const connectedSet = new Set(connectedEnvironmentIds);
-    if (
-      resolveGeneralNewThreadTarget({
-        candidates: group.memberProjects,
-        defaultEnvironmentId,
-        primaryEnvironmentId,
-        connectedEnvironmentIds: connectedSet,
-        ledProjectKeys: resolvedLeadProjectKeys,
-      }) !== null
-    ) {
-      return true;
-    }
-    return (
-      defaultEnvironmentId !== null &&
-      connectedSet.has(defaultEnvironmentId) &&
-      serverConfigs.get(defaultEnvironmentId)?.scratchWorkspaceRoot != null
-    );
+    return planGeneralComposeTarget(group.memberProjects) !== null;
   };
   const handleProjectFolderContextMenu = useStableCallback(
     (

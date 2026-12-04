@@ -314,7 +314,7 @@ import {
   usePrimaryEnvironment,
 } from "../state/environments";
 import { projectEnvironment } from "../state/projects";
-import { isGeneralProject, resolveGeneralNewThreadTarget } from "./sidebar/generalFolder.logic";
+import { isGeneralProject, planGeneralNewThread } from "./sidebar/generalFolder.logic";
 import {
   resolveThreadDetailRef,
   useEnvironmentSupportsServerBrowser,
@@ -372,6 +372,7 @@ import {
   offersWorkspaceModes,
   resolveEffectiveEnvMode,
   resolveLocalCheckoutBranchMismatch,
+  resolveNextCycleEnvironmentId,
   shouldShowComposerContextStrip,
   shouldShowEnvironmentIndicator,
 } from "./BranchToolbar.logic";
@@ -1320,32 +1321,27 @@ export default function ChatView(props: ChatViewProps) {
   const handleNewThreadInActiveProject = () => {
     if (activeProject !== null && isGeneralProject(activeProject)) {
       const connectedSet = new Set(connectedEnvironmentIds);
-      const defaultCandidate =
-        defaultEnvironmentId === null
-          ? null
-          : resolveGeneralNewThreadTarget({
-              candidates: projects.filter(
-                (candidate) => candidate.environmentId === defaultEnvironmentId,
-              ),
-              defaultEnvironmentId,
-              connectedEnvironmentIds: connectedSet,
-            });
-      if (defaultCandidate !== null) {
+      const plan = planGeneralNewThread({
+        candidates: projects,
+        defaultEnvironmentId,
+        primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
+        connectedEnvironmentIds: connectedSet,
+        canCreateScratchOn: (envId) =>
+          connectedSet.has(envId) &&
+          environmentById.get(envId)?.serverConfig?.scratchWorkspaceRoot != null,
+      });
+      if (plan?.kind === "project") {
         startNewThreadForProject(
-          scopeProjectRef(defaultCandidate.environmentId, defaultCandidate.id),
+          scopeProjectRef(plan.project.environmentId, plan.project.id),
           handleNewThread,
         );
         return;
       }
-      if (
-        defaultEnvironmentId !== null &&
-        connectedSet.has(defaultEnvironmentId) &&
-        environmentById.get(defaultEnvironmentId)?.serverConfig?.scratchWorkspaceRoot != null
-      ) {
+      if (plan?.kind === "open-scratch") {
         void runAtomCommand(
           appAtomRegistry,
           projectEnvironment.openScratch,
-          { environmentId: defaultEnvironmentId, input: {} },
+          { environmentId: plan.environmentId, input: {} },
           {
             label: projectEnvironment.openScratch.label,
             reportFailure: false,
@@ -1368,19 +1364,6 @@ export default function ChatView(props: ChatViewProps) {
             });
           }
         });
-        return;
-      }
-      const fallbackTarget = resolveGeneralNewThreadTarget({
-        candidates: projects,
-        defaultEnvironmentId,
-        primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
-        connectedEnvironmentIds: connectedSet,
-      });
-      if (fallbackTarget !== null) {
-        startNewThreadForProject(
-          scopeProjectRef(fallbackTarget.environmentId, fallbackTarget.id),
-          handleNewThread,
-        );
         return;
       }
     }
@@ -3146,14 +3129,12 @@ export default function ChatView(props: ChatViewProps) {
       "composer.cycleHost": ({ event }) => {
         if (!canChangeEnvironment) return false;
         if (event.repeat) return;
-        const selectableEnvironments = logicalProjectEnvironments.filter(
-          (env) => env.online !== false,
-        );
-        if (selectableEnvironments.length < 2) return;
         const currentId = readPendingEnvironmentChange()?.environmentId ?? environmentId;
-        const index = selectableEnvironments.findIndex((env) => env.environmentId === currentId);
-        const next = selectableEnvironments[(index + 1) % selectableEnvironments.length];
-        if (next) onEnvironmentChangeStable(next.environmentId);
+        const nextEnvironmentId = resolveNextCycleEnvironmentId(
+          logicalProjectEnvironments,
+          currentId,
+        );
+        if (nextEnvironmentId !== null) onEnvironmentChangeStable(nextEnvironmentId);
       },
       "thread.steerQueuedMessage": ({ event }) => steerNextQueuedMessage(event.repeat),
       "thread.editQueuedMessage": ({ event }) =>

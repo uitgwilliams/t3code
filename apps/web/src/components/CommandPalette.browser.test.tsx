@@ -1,5 +1,6 @@
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -8,9 +9,18 @@ import { openCommandPalette } from "../commandPaletteBus";
 import { dispatchCommandPalette, useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
 import { removeLocalStorageItem } from "../hooks/useLocalStorage";
+import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
+import {
+  type EnvironmentPresentation,
+  useEnvironments,
+  useLocalEnvironmentId,
+  usePrimaryEnvironmentId,
+} from "../state/environments";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project, Thread } from "../types";
 import { CommandPalette } from "./CommandPalette";
+
+vi.mock("../state/environments", { spy: true });
 
 const entities = vi.hoisted(() => ({
   projects: [] as ReadonlyArray<Project>,
@@ -383,5 +393,105 @@ describe("CommandPalette open intents", () => {
 
     await userEvent.keyboard("{Escape}");
     await expect.element(palette).not.toBeInTheDocument();
+  });
+
+  it("routes New thread in General to the configured online default host instead of the viewed host", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+
+    const serverEnv = EnvironmentId.make("env-server");
+    const macEnv = EnvironmentId.make("env-mac");
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      defaultEnvironmentId: serverEnv,
+    });
+
+    const serverGeneral: Project = {
+      ...makeProject("General"),
+      id: ProjectId.make("general-server"),
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      isScratch: true,
+    };
+    const macGeneral: Project = {
+      ...makeProject("General"),
+      id: ProjectId.make("general-mac"),
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      isScratch: true,
+    };
+    const macThread = makeThreadFixture({
+      id: ThreadId.make("mac-general-thread"),
+      environmentId: macEnv,
+      projectId: macGeneral.id,
+      title: "Mac General chat",
+    });
+
+    const mockEnvironments: EnvironmentPresentation[] = [
+      {
+        environmentId: macEnv,
+        label: "MacBook",
+        displayUrl: null,
+        relayManaged: false,
+        entry: {
+          enabled: true,
+          target: { _tag: "PrimaryConnectionTarget", label: "MacBook" },
+        } as never,
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig: {
+          scratchWorkspaceRoot: "/Users/gwilliams/general",
+          environment: { platform: { os: "darwin", machine: "laptop" }, capabilities: {} },
+          settings: {},
+        } as never,
+        refusedRouteIds: [],
+      },
+      {
+        environmentId: serverEnv,
+        label: "Server",
+        displayUrl: null,
+        relayManaged: false,
+        entry: {
+          enabled: true,
+          target: { _tag: "SavedConnectionTarget", label: "Server" },
+        } as never,
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig: {
+          scratchWorkspaceRoot: "/home/gwilliams/general",
+          environment: { platform: { os: "linux", machine: "server" }, capabilities: {} },
+          settings: {},
+        } as never,
+        refusedRouteIds: [],
+      },
+    ];
+    vi.mocked(useEnvironments).mockReturnValue({
+      isReady: true,
+      networkStatus: "online",
+      environments: mockEnvironments,
+      presentationById: new Map(mockEnvironments.map((env) => [env.environmentId, env])),
+    });
+    stack.defer(() => vi.mocked(useEnvironments).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(macEnv);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useLocalEnvironmentId).mockReturnValue(macEnv);
+    stack.defer(() => vi.mocked(useLocalEnvironmentId).mockRestore());
+
+    setup({
+      projects: [macGeneral, serverGeneral],
+      threads: [macThread],
+      activeThread: macThread,
+    });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+    openCommandPalette({});
+    const newGeneralOption = page.getByRole("option", { name: /^New thread in General/ });
+    await expect.element(newGeneralOption).toBeVisible();
+    await userEvent.click(newGeneralOption.element());
+
+    await vi.waitFor(() =>
+      expect(entities.handleNewThread).toHaveBeenCalledWith(
+        scopeProjectRef(serverEnv, serverGeneral.id),
+      ),
+    );
   });
 });

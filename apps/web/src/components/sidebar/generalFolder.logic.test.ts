@@ -8,6 +8,7 @@ import {
   consolidateGeneralFolderGroups,
   isGeneralFolderGroup,
   planGeneralHostSections,
+  planGeneralNewThread,
   resolveGeneralNewThreadTarget,
   resolveGeneralPinTargetMembers,
 } from "./generalFolder.logic";
@@ -560,5 +561,78 @@ describe("generalFolder.logic", () => {
       archivedServer.id,
       archivedMac.id,
     ]);
+  });
+
+  it("plans General compose on the default host or creates scratch on a reachable fallback host", () => {
+    const serverGeneral = makeProject({
+      id: "gen-srv",
+      title: "General",
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      isScratch: true,
+    });
+    const macGeneral = makeProject({
+      id: "gen-mac",
+      title: "General",
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      isScratch: true,
+    });
+
+    // Default host online without General yet creates scratch on default before falling back.
+    expect(
+      planGeneralNewThread({
+        candidates: [macGeneral],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+        canCreateScratchOn: (envId) => envId === serverEnv || envId === macEnv,
+      }),
+    ).toEqual({ kind: "open-scratch", environmentId: serverEnv });
+
+    // Default host offline and reachable fallback host has no scratch project yet: open scratch on fallback.
+    expect(
+      planGeneralNewThread({
+        candidates: [serverGeneral],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([macEnv]),
+        canCreateScratchOn: (envId) => envId === macEnv,
+      }),
+    ).toEqual({ kind: "open-scratch", environmentId: macEnv });
+
+    // Default host offline and fallback host has an existing active General project: reuse it.
+    expect(
+      planGeneralNewThread({
+        candidates: [serverGeneral, macGeneral],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([macEnv]),
+        canCreateScratchOn: (envId) => envId === macEnv,
+      }),
+    ).toEqual({ kind: "project", project: macGeneral });
+
+    // Do not call open-scratch on a host whose active General project is PM-led.
+    expect(
+      planGeneralNewThread({
+        candidates: [macGeneral],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([macEnv]),
+        ledProjectKeys: new Set([`${macEnv}:${macGeneral.id}`]),
+        canCreateScratchOn: (envId) => envId === macEnv,
+      }),
+    ).toBeNull();
+
+    // No reachable host can open or create scratch.
+    expect(
+      planGeneralNewThread({
+        candidates: [serverGeneral],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([macEnv]),
+        canCreateScratchOn: () => false,
+      }),
+    ).toBeNull();
   });
 });

@@ -1,9 +1,4 @@
-import {
-  AuthPreviewOperateScope,
-  type EnvironmentId,
-  type ScopedProjectRef,
-} from "@t3tools/contracts";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { AuthPreviewOperateScope, type EnvironmentId } from "@t3tools/contracts";
 import type { AnyRouter } from "@tanstack/react-router";
 import { msg } from "gt-react";
 
@@ -13,11 +8,7 @@ import { isPreviewAvailableFor } from "../browser/previewRuntime";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { dispatchPreviewAction, type PreviewAction } from "../components/preview/previewActionBus";
-import {
-  consolidateGeneralFolderGroups,
-  isGeneralProject,
-  resolveGeneralNewThreadTarget,
-} from "../components/sidebar/generalFolder.logic";
+import { consolidateGeneralFolderGroups } from "../components/sidebar/generalFolder.logic";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { isBrowserSurfaceFocused } from "../lib/previewFocus";
 import { shouldCreateNewThreadInCurrentProject } from "../components/Sidebar.logic";
@@ -28,7 +19,7 @@ import {
 } from "../hooks/useHandleNewThread";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
-import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
+import { startNewThreadFromContext } from "../lib/chatThreadActions";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -86,25 +77,6 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
       ? selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, threadRef) === "preview"
       : false;
   };
-  const resolveGeneralTargetProjectRef = (projectRef: ScopedProjectRef): ScopedProjectRef => {
-    const projects = readProjects();
-    const project = projects.find(
-      (candidate) =>
-        candidate.environmentId === projectRef.environmentId &&
-        candidate.id === projectRef.projectId,
-    );
-    if (!project || !isGeneralProject(project)) return projectRef;
-    const connectedEnvironmentIds = new Set(
-      appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom),
-    );
-    const target = resolveGeneralNewThreadTarget({
-      candidates: projects,
-      defaultEnvironmentId: readDefaultHost(),
-      primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
-      connectedEnvironmentIds,
-    });
-    return target ? scopeProjectRef(target.environmentId, target.id) : projectRef;
-  };
   const readThreadContext = () => {
     const lastUsedProjectKey = readLastUsedProjectKey();
     const target = readRouteTarget();
@@ -115,18 +87,29 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         ? drafts.getDraftThread(target.threadRef)
         : drafts.getDraftSession(target.draftId)
       : null;
+    const projects = readProjects();
     return {
       activeDraftThread,
       activeThread: activeThread ?? undefined,
       defaultProjectRef: resolveDefaultProjectRef(
-        readProjects(),
+        projects,
         useUiStateStore.getState().projectOrder,
         lastUsedProjectKey,
         appAtomRegistry.get(defaultProjectFallbackReadyAtom(lastUsedProjectKey)),
         selectProjectGroupingSettings(getClientSettings()),
       ),
       handleNewThread,
-      resolveProjectRef: resolveGeneralTargetProjectRef,
+      generalRouting: {
+        projects,
+        defaultEnvironmentId: readDefaultHost(),
+        primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
+        connectedEnvironmentIds: new Set(
+          appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom),
+        ),
+        canCreateScratchOn: (environmentId: EnvironmentId) =>
+          scratch.scratchWorkspaceRootFor(environmentId) !== null,
+        startScratchThread: scratch.startScratchThread,
+      },
     };
   };
   // Grouped like the sidebar, so the shortcut and the New thread button agree.
@@ -151,41 +134,8 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
 
   const startNewLocal: CommandHandler = (event) => {
     claim(event);
-    const context = readThreadContext();
-    const rawTarget = resolveThreadActionProjectRef({ ...context, resolveProjectRef: undefined });
-    if (rawTarget !== null) {
-      const projects = readProjects();
-      const activeProject = projects.find(
-        (candidate) =>
-          candidate.environmentId === rawTarget.environmentId &&
-          candidate.id === rawTarget.projectId,
-      );
-      if (activeProject && isGeneralProject(activeProject)) {
-        const defaultEnvId = readDefaultHost();
-        const connectedEnvironmentIds = new Set(
-          appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom),
-        );
-        const existingOnDefault =
-          defaultEnvId !== null && connectedEnvironmentIds.has(defaultEnvId)
-            ? projects.find(
-                (candidate) =>
-                  candidate.environmentId === defaultEnvId &&
-                  candidate.archivedAt == null &&
-                  isGeneralProject(candidate),
-              )
-            : undefined;
-        if (
-          existingOnDefault === undefined &&
-          defaultEnvId !== null &&
-          scratch.scratchWorkspaceRootFor(defaultEnvId) !== null
-        ) {
-          void scratch.startScratchThread(defaultEnvId);
-          return;
-        }
-      }
-    }
     // With no current or open project, such as when every project is archived, pick one.
-    void startNewThreadFromContext(context).then((started) => {
+    void startNewThreadFromContext(readThreadContext()).then((started) => {
       if (!started) openCommandPalette({ open: "new-thread-in" });
     });
   };

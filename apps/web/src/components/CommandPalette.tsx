@@ -142,8 +142,10 @@ import { useNewProject } from "../hooks/useNewProject";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { reportProjectFailure, useProjectPin } from "../hooks/useProjectGroupUpdate";
 import {
+  resolveDefaultEnvironmentId,
   useEnvironmentProviders,
   useEnvironments,
+  useLocalEnvironmentId,
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
@@ -239,6 +241,7 @@ import {
   type SearchOverlayMode,
 } from "./CommandPalette.logic";
 import { resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
+import { isGeneralProject, planGeneralNewThread } from "./sidebar/generalFolder.logic";
 import { CommandPaletteContent, type PendingInputSelection } from "./CommandPaletteContent";
 import {
   selectCommandPaletteClientSettings,
@@ -516,6 +519,19 @@ function OpenCommandPaletteDialog(props: {
   const { environments } = useEnvironments();
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const localEnvironmentId = useLocalEnvironmentId();
+  const connectedEnvironmentIds = environments
+    .filter((environment) => environment.connection.phase === "connected")
+    .map((environment) => environment.environmentId);
+  const defaultEnvironmentId = resolveDefaultEnvironmentId({
+    configuredEnvironmentId: clientSettings.defaultEnvironmentId,
+    localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
+    connectedEnvironmentIds,
+    knownEnvironmentIds: environments.map((environment) => environment.environmentId),
+  });
+  const connectedEnvironmentIdSet = new Set(connectedEnvironmentIds);
+  const canCreateScratchOn = (environmentId: EnvironmentId) =>
+    scratchWorkspaceRootFor ? scratchWorkspaceRootFor(environmentId) !== null : false;
   const settingsSearchItems = useCommandPaletteSettingsItems(deferredQuery.trim().length > 0);
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
     useHandleNewThread();
@@ -990,6 +1006,23 @@ function OpenCommandPaletteDialog(props: {
         locationByEnvironmentId: projectEnvironmentLocationById,
         pin: projectPin,
         runProject: async (project) => {
+          if (isGeneralProject(project)) {
+            const plan = planGeneralNewThread({
+              candidates: projects,
+              defaultEnvironmentId,
+              primaryEnvironmentId,
+              connectedEnvironmentIds: connectedEnvironmentIdSet,
+              canCreateScratchOn,
+            });
+            if (plan?.kind === "open-scratch") {
+              await startScratchThread(plan.environmentId);
+              return;
+            }
+            if (plan?.kind === "project") {
+              await handleNewThread(scopeProjectRef(plan.project.environmentId, plan.project.id));
+              return;
+            }
+          }
           const group = projectGroupByTargetKey.get(`${project.environmentId}:${project.id}`);
           const contextualProjectIsEligible =
             contextualProjectRef !== null &&
@@ -1460,6 +1493,14 @@ function OpenCommandPaletteDialog(props: {
             activeThread: activeThread ?? undefined,
             defaultProjectRef,
             handleNewThread,
+            generalRouting: {
+              projects,
+              defaultEnvironmentId,
+              primaryEnvironmentId,
+              connectedEnvironmentIds: connectedEnvironmentIdSet,
+              canCreateScratchOn,
+              startScratchThread,
+            },
           });
         },
       });

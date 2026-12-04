@@ -1,6 +1,15 @@
-import { ProviderInstanceId, type ModelSelection } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
-import { resolveNewThreadModelSelectionOverride } from "./chatThreadActions";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  type ModelSelection,
+} from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import {
+  resolveNewThreadModelSelectionOverride,
+  startNewThreadFromContext,
+} from "./chatThreadActions";
 
 const PROJECT_DEFAULT_SELECTION: ModelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
@@ -32,5 +41,62 @@ describe("chatThreadActions", () => {
         destinationDraftId: "draft-b",
       }),
     ).toEqual(PROJECT_DEFAULT_SELECTION);
+  });
+
+  it("routes General context to the online default host or opens scratch when missing", async () => {
+    const serverEnv = EnvironmentId.make("env-server");
+    const macEnv = EnvironmentId.make("env-mac");
+    const macGeneral = {
+      environmentId: macEnv,
+      id: ProjectId.make("gen-mac"),
+      title: "General",
+      isScratch: true as const,
+      archivedAt: null,
+    };
+    const serverGeneral = {
+      environmentId: serverEnv,
+      id: ProjectId.make("gen-srv"),
+      title: "General",
+      isScratch: true as const,
+      archivedAt: null,
+    };
+
+    const handleNewThread = vi.fn(async () => undefined);
+    const startScratchThread = vi.fn(async () => undefined);
+
+    await startNewThreadFromContext({
+      activeDraftThread: null,
+      activeThread: { environmentId: macEnv, projectId: macGeneral.id },
+      defaultProjectRef: null,
+      handleNewThread,
+      generalRouting: {
+        projects: [macGeneral, serverGeneral],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+        canCreateScratchOn: () => true,
+        startScratchThread,
+      },
+    });
+    expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(serverEnv, serverGeneral.id));
+    expect(startScratchThread).not.toHaveBeenCalled();
+
+    handleNewThread.mockClear();
+    await startNewThreadFromContext({
+      activeDraftThread: null,
+      activeThread: { environmentId: macEnv, projectId: macGeneral.id },
+      defaultProjectRef: null,
+      handleNewThread,
+      generalRouting: {
+        projects: [macGeneral],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+        canCreateScratchOn: (envId) => envId === serverEnv,
+        startScratchThread,
+      },
+    });
+    expect(startScratchThread).toHaveBeenCalledWith(serverEnv);
+    expect(handleNewThread).not.toHaveBeenCalled();
   });
 });
