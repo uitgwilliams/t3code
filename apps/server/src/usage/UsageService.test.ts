@@ -5136,4 +5136,381 @@ describe("UsageService", () => {
       );
     }),
   );
+
+  it.effect(
+    "resolves callers when shutdown interrupts a scan before onExit installs and rejects post-close reads",
+    () =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          let postCloseExists = 0;
+          let writes = 0;
+          let closedForTracking = false;
+          const trackedFs: FileSystem.FileSystem = {
+            ...fs,
+            exists: (targetPath) => {
+              if (closedForTracking) postCloseExists += 1;
+              return fs.exists(targetPath);
+            },
+            rename: (oldPath, newPath) =>
+              fs.rename(oldPath, newPath).pipe(
+                Effect.tap(() =>
+                  newPath === scanCachePath
+                    ? Effect.sync(() => {
+                        writes += 1;
+                      })
+                    : Effect.void,
+                ),
+              ),
+          };
+
+          const serviceScope = yield* Scope.make();
+          let serviceClosed = false;
+          yield* Effect.addFinalizer(() =>
+            serviceClosed ? Effect.void : Scope.close(serviceScope, Exit.void),
+          );
+          const service = yield* UsageService.make.pipe(
+            Scope.provide(serviceScope),
+            Effect.provideService(FileSystem.FileSystem, trackedFs),
+          );
+
+          // Hold the detached scan fiber in a manual scheduler queue before it executes onExit.
+          const tasks: Array<() => void> = [];
+          const dispatcher: Scheduler.SchedulerDispatcher = {
+            scheduleTask: (task) => tasks.push(task),
+            flush: () => {
+              let task: (() => void) | undefined;
+              while ((task = tasks.shift()) !== undefined) task();
+            },
+          };
+          const scheduler: Scheduler.Scheduler = {
+            executionMode: "async",
+            makeDispatcher: () => dispatcher,
+            shouldYield: () => false,
+          };
+
+          const inflight = yield* service
+            .readSummary(WINDOW)
+            .pipe(
+              Effect.exit,
+              Effect.provideService(Scheduler.Scheduler, scheduler),
+              Effect.forkChild,
+            );
+          // Let inflight reach startScan and park awaiting the scan while leaving the detached scan
+          // fiber unstarted in `tasks` (before its onExit handler is ever installed).
+          yield* Effect.yieldNow;
+          assert.isAbove(tasks.length, 0);
+          assert.isUndefined(inflight.pollUnsafe());
+
+          // Shutdown interrupts the detached scan before it executes a single step.
+          serviceClosed = true;
+          closedForTracking = true;
+          const closing = yield* Effect.forkChild(Scope.close(serviceScope, Exit.void));
+          yield* Effect.yieldNow;
+          dispatcher.flush();
+          yield* Fiber.join(closing);
+          yield* Effect.yieldNow;
+
+          const inflightExit = inflight.pollUnsafe();
+          if (inflightExit === undefined) {
+            inflight.interruptUnsafe();
+          }
+          assert.isDefined(inflightExit, "caller hung waiting on a scan interrupted before onExit");
+          assert.isTrue(Exit.isSuccess(inflightExit) && Exit.isFailure(inflightExit.value));
+
+          // A request with a new key after shutdown must fail immediately without scanning or writing.
+          const postCloseExit = yield* Effect.exit(
+            service.readSummary({ ...WINDOW, untilDay: UsageDay.make("2026-08-16") }),
+          );
+          assert.isTrue(Exit.isFailure(postCloseExit));
+          assert.strictEqual(postCloseExists, 0);
+          assert.strictEqual(writes, 0);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({ prefix: "usage-service-shutdown-pre-onexit", home, settings }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "persists promptly when an unpersisted transcript disappears between stat and open",
+    () =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        const ephemeral = NodePath.join(NodePath.dirname(transcript), "ephemeral.jsonl");
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const persisted = yield* Queue.unbounded<void>();
+          let persistAttempts = 0;
+          let writes = 0;
+          const trackedFs: FileSystem.FileSystem = {
+            ...fs,
+            readLink: (targetPath) => {
+              if (targetPath === scanCachePath) persistAttempts += 1;
+              return fs.readLink(targetPath);
+            },
+            rename: (oldPath, newPath) =>
+              fs.rename(oldPath, newPath).pipe(
+                Effect.tap(() =>
+                  newPath === scanCachePath
+                    ? Effect.sync(() => {
+                        writes += 1;
+                      }).pipe(Effect.andThen(Queue.offer(persisted, undefined)))
+                    : Effect.void,
+                ),
+              ),
+          };
+
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, trackedFs),
+          );
+
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 1);
+
+          // Cache ephemeral inside the throttle window so it remains unpersisted.
+          yield* Effect.promise(() => NodeFSP.writeFile(ephemeral, claudeLine(2, 7)));
+          const realEphemeral = yield* fs.realPath(ephemeral);
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+          assert.strictEqual(writes, 1);
+
+          // Grow ephemeral so the next scan passes stat and attempts open, then unlink it right before open.
+          yield* Effect.promise(() => NodeFSP.appendFile(ephemeral, claudeLine(3, 1)));
+          const actualFsp = yield* Effect.promise(() =>
+            vi.importActual<typeof NodeFSP>("node:fs/promises"),
+          );
+          const openMock = vi.mocked(NodeFSP.open);
+          let unlinked = false;
+          openMock.mockImplementation(async (targetPath, ...args) => {
+            if (!unlinked && targetPath === realEphemeral) {
+              unlinked = true;
+              await actualFsp.rm(realEphemeral);
+            }
+            return actualFsp.open(targetPath, ...args);
+          });
+
+          const summary = yield* service
+            .readSummary(WINDOW)
+            .pipe(Effect.ensuring(Effect.sync(() => openMock.mockImplementation(actualFsp.open))));
+          assert.isTrue(unlinked);
+          assert.strictEqual(totalOutputTokens(summary), 12);
+
+          // Urgent persist must flush the cache-only usage without waiting for the 15-minute timer.
+          yield* Effect.yieldNow;
+          assert.strictEqual(persistAttempts, 2);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 2);
+
+          const restarted = yield* UsageService.make;
+          assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 12);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({ prefix: "usage-service-deleted-between-stat-open", home, settings }),
+          ),
+        );
+      }),
+  );
+
+  it.effect("retries a failed urgent cache write automatically without another read", () =>
+    Effect.gen(function* () {
+      const { home, transcript, settings } = yield* setup;
+      const ephemeral = NodePath.join(NodePath.dirname(transcript), "ephemeral.jsonl");
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+        const persisted = yield* Queue.unbounded<void>();
+        const failedAttemptCleaned = yield* Deferred.make<void>();
+        let persistAttempts = 0;
+        let writes = 0;
+        let failNextRename = false;
+        let failedTempDir: string | undefined;
+        const trackedFs: FileSystem.FileSystem = {
+          ...fs,
+          readLink: (targetPath) => {
+            if (targetPath === scanCachePath) persistAttempts += 1;
+            return fs.readLink(targetPath);
+          },
+          rename: (oldPath, newPath) => {
+            if (failNextRename && newPath === scanCachePath) {
+              failNextRename = false;
+              failedTempDir = NodePath.dirname(oldPath);
+              return fs.rename(NodePath.join(failedTempDir, "missing.tmp"), newPath);
+            }
+            return fs.rename(oldPath, newPath).pipe(
+              Effect.tap(() =>
+                newPath === scanCachePath
+                  ? Effect.sync(() => {
+                      writes += 1;
+                    }).pipe(Effect.andThen(Queue.offer(persisted, undefined)))
+                  : Effect.void,
+              ),
+            );
+          },
+          remove: (targetPath, options) =>
+            fs.remove(targetPath, options).pipe(
+              Effect.tap(() =>
+                failedTempDir !== undefined && targetPath === failedTempDir
+                  ? Effect.sync(() => {
+                      failedTempDir = undefined;
+                    }).pipe(Effect.andThen(Deferred.succeed(failedAttemptCleaned, undefined)))
+                  : Effect.void,
+              ),
+            ),
+        };
+
+        const service = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, trackedFs),
+        );
+
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+        yield* Queue.take(persisted);
+        assert.strictEqual(writes, 1);
+
+        // Cache ephemeral inside the throttle window so it stays unpersisted, then delete it.
+        yield* Effect.promise(() => NodeFSP.writeFile(ephemeral, claudeLine(2, 7)));
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+        assert.strictEqual(writes, 1);
+
+        yield* Effect.promise(() => NodeFSP.rm(ephemeral));
+        failNextRename = true;
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+
+        // Wait for the failed urgent write's atomic temp dir cleanup to finish so catchCause has armed retry.
+        yield* Deferred.await(failedAttemptCleaned);
+        yield* Effect.yieldNow;
+        assert.strictEqual(writes, 1);
+        assert.strictEqual(persistAttempts, 2);
+
+        // With no further reads, advancing the clock must trigger an automatic retry that saves all 12 tokens.
+        yield* TestClock.adjust(Duration.minutes(30));
+        yield* Effect.yieldNow;
+        assert.strictEqual(persistAttempts, 3);
+        yield* Queue.take(persisted);
+        assert.strictEqual(writes, 2);
+
+        const restarted = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 12);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerService({ prefix: "usage-service-failed-urgent-retry", home, settings }),
+        ),
+      );
+    }),
+  );
+
+  it.effect(
+    "does not spawn repeated background scans across identical provisional reads for unchanged live transcripts",
+    () =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        const projectsDir = NodePath.join(home, "claude", "projects");
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const baseSettings = yield* ServerSettings.ServerSettingsService;
+          const realProjectsDir = yield* fs.realPath(projectsDir);
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const persisted = yield* Queue.unbounded<void>();
+          const scanCompleted = yield* Queue.unbounded<void>();
+          let writes = 0;
+          let realPathCalls = 0;
+          const trackedFs: FileSystem.FileSystem = {
+            ...fs,
+            realPath: (targetPath) => {
+              if (targetPath === projectsDir || targetPath === realProjectsDir) {
+                realPathCalls += 1;
+              }
+              return fs.realPath(targetPath);
+            },
+            rename: (oldPath, newPath) =>
+              fs.rename(oldPath, newPath).pipe(
+                Effect.tap(() =>
+                  newPath === scanCachePath
+                    ? Effect.sync(() => {
+                        writes += 1;
+                      }).pipe(Effect.andThen(Queue.offer(persisted, undefined)))
+                    : Effect.void,
+                ),
+              ),
+          };
+          const trackedSettings: ServerSettings.ServerSettingsService["Service"] = {
+            ...baseSettings,
+            withSettingsSnapshot: (fn) =>
+              baseSettings
+                .withSettingsSnapshot(fn)
+                .pipe(Effect.tap(() => Queue.offer(scanCompleted, undefined))),
+          };
+
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, trackedFs),
+            Effect.provideService(ServerSettings.ServerSettingsService, trackedSettings),
+          );
+
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+          yield* Queue.take(scanCompleted);
+          yield* Queue.take(persisted);
+          assert.strictEqual(writes, 1);
+
+          // Grow transcript inside the throttle window so an unchanged live transcript awaits persistence.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+          yield* Queue.take(scanCompleted);
+          assert.strictEqual(writes, 1);
+
+          const readdirMock = vi.mocked(NodeFSP.readdir);
+          const countWalks = () =>
+            readdirMock.mock.calls.filter(([dir]) => dir === realProjectsDir).length;
+          const walksBefore = countWalks();
+
+          // First provisional read may run one background walk check.
+          const firstProvisional = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(totalOutputTokens(firstProvisional), 12);
+          yield* Queue.take(scanCompleted); // provisional read
+          yield* Queue.take(scanCompleted); // background walk check
+          yield* Effect.yieldNow;
+          assert.strictEqual(countWalks() - walksBefore, 1);
+
+          // Second and third identical provisional reads must not launch additional full background scans.
+          realPathCalls = 0;
+          const secondProvisional = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(totalOutputTokens(secondProvisional), 12);
+          yield* Queue.take(scanCompleted);
+          yield* Effect.yieldNow;
+          assert.strictEqual(realPathCalls, 1);
+          assert.strictEqual(countWalks() - walksBefore, 1);
+
+          realPathCalls = 0;
+          const thirdProvisional = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(totalOutputTokens(thirdProvisional), 12);
+          yield* Queue.take(scanCompleted);
+          yield* Effect.yieldNow;
+          assert.strictEqual(realPathCalls, 1);
+          assert.strictEqual(countWalks() - walksBefore, 1);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({ prefix: "usage-service-provisional-walk-dedupe", home, settings }),
+          ),
+        );
+      }),
+  );
 });
