@@ -3669,7 +3669,6 @@
   "7565ea16d7bb9212": "Generierung stoppen",
   "7161c775bd96511c": "Wird gestoppt…",
   "219dc4cdefa6b76a": "Unterbrechen",
-  "700b337f1be3f12c": "Stoppen",
   "5b2152f9b4c82ea6": "Vorherige Frage",
   "fbd5c722b3e55fbe": "Zurück",
   "d5aaded9f81a6501": "Nachricht in der Warteschlange aktualisieren",
@@ -12477,6 +12476,7 @@
   "27727bda79d97ffa": "Nur Ordner können als Projekte hinzugefügt werden",
   "eb9f51eb8bd8a43c": "Lege Dateien auf einem Thread ab, um sie anzuhängen.",
   "671a8b8ab44e83e2": "Ordner ablegen, um Projekte hinzuzufügen",
+  "53b6a1bb66a65417": "{count} warten",
   "96bdb1d619f7e08e": "Offline · gerade eben gesehen",
   "1b3a816d9f18345d": "Offline · vor {age} gesehen",
   "8024b783daffc6ee": "Neuer Chat auf {host}",
@@ -12504,7 +12504,6 @@
   "4845d80ee1fe19a3": "Bis es behoben ist",
   "8ecce321b138f497": "Für 1 Stunde",
   "ade891d044b9530c": "Bis morgen",
-  "53b6a1bb66a65417": "{count} warten",
   "3d576c9581954ab1": "{count, plural, one {{count} Projekt-Thread} other {{count} Projekt-Threads}}",
   "fc88ece6e84fe54a": "Gruppe des Leit-Threads ein- oder ausklappen",
   "b404539547dae339": "Subagenten",
@@ -12548,6 +12547,7 @@
   "c17845b0ee877e07": "In-Process-Subagent",
   "f22a94a319de47a6": "In-Process-Subagent (kein eigener Thread). Verschwindet ca. 5 Min. nach Abschluss",
   "e9ced65134f2f36c": "Thread jetzt aufwecken",
+  "df7707f5167d73b5": "Projektleitung · {provider}",
   "35855164f2a6e2bf": "Projektleitung",
   "aee337bc7f0b3efa": "Verschachtelungsebene {depth}",
   "a8f30f631e2b010e": "Wartet auf die Synchronisierung mit seiner Umgebung",
@@ -13380,6 +13380,5 @@
   "27d76249d09eb69f": "Review-Leitfaden bereit",
   "faa3bb26abb39c93": "Review-Leitfaden fehlgeschlagen",
   "b7df38b7d8792d78": "Leitfaden öffnen",
-  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden",
-  "df7707f5167d73b5": "Projektleitung · {provider}"
+  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden"
 }

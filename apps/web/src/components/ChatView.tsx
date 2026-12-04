@@ -3994,10 +3994,6 @@ export default function ChatView(props: ChatViewProps) {
                                 title={workerLeadTitle}
                                 onMessageLead={workerLead ? messageProjectLeadStable : undefined}
                                 onUnlock={unlockProjectLeadStable}
-                                onInterrupt={onInterruptStable}
-                                canInterrupt={canInterruptRunningThread}
-                                canOperateThread={canOperateThread}
-                                runId={activeLatestRun?.runId ?? null}
                               />
                             ) : null}
                             {composerMounted ? (

@@ -3668,7 +3668,6 @@
   "7565ea16d7bb9212": "Stop generation",
   "7161c775bd96511c": "Stopping…",
   "219dc4cdefa6b76a": "Interrupt",
-  "700b337f1be3f12c": "Stop",
   "5b2152f9b4c82ea6": "Previous question",
   "fbd5c722b3e55fbe": "Previous",
   "d5aaded9f81a6501": "Update queued message",
@@ -12484,6 +12483,7 @@
   "27727bda79d97ffa": "Only folders can be added as projects",
   "eb9f51eb8bd8a43c": "Drop files on a thread to attach them.",
   "671a8b8ab44e83e2": "Drop folders to add projects",
+  "53b6a1bb66a65417": "{count} waiting",
   "96bdb1d619f7e08e": "Offline · seen just now",
   "1b3a816d9f18345d": "Offline · seen {age} ago",
   "8024b783daffc6ee": "New chat on {host}",
@@ -12511,7 +12511,6 @@
   "4845d80ee1fe19a3": "Until it clears",
   "8ecce321b138f497": "For 1 hour",
   "ade891d044b9530c": "Until tomorrow",
-  "53b6a1bb66a65417": "{count} waiting",
   "3d576c9581954ab1": "{count, plural, one {{count} project thread} other {{count} project threads}}",
   "fc88ece6e84fe54a": "Toggle project lead group",
   "b404539547dae339": "Subagents",
@@ -12555,6 +12554,7 @@
   "c17845b0ee877e07": "In-process subagent",
   "f22a94a319de47a6": "In-process subagent (no thread). Drops ~5 min after finishing",
   "e9ced65134f2f36c": "Wake thread now",
+  "df7707f5167d73b5": "Project lead · {provider}",
   "35855164f2a6e2bf": "Project lead",
   "aee337bc7f0b3efa": "Nesting level {depth}",
   "a8f30f631e2b010e": "Waiting to sync with its environment",
@@ -13388,6 +13388,5 @@
   "27d76249d09eb69f": "Review guide ready",
   "faa3bb26abb39c93": "Review guide failed",
   "b7df38b7d8792d78": "Open guide",
-  "9e91e9a77b664e4e": "Could not start a review guide",
-  "df7707f5167d73b5": "Project lead · {provider}"
+  "9e91e9a77b664e4e": "Could not start a review guide"
 }

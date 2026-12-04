@@ -3668,7 +3668,6 @@
   "7565ea16d7bb9212": "Arrêter la génération",
   "7161c775bd96511c": "Arrêt…",
   "219dc4cdefa6b76a": "Interrompre",
-  "700b337f1be3f12c": "Arrêter",
   "5b2152f9b4c82ea6": "Question précédente",
   "fbd5c722b3e55fbe": "Précédente",
   "d5aaded9f81a6501": "Mettre à jour le message en file d’attente",
@@ -12475,6 +12474,7 @@
   "27727bda79d97ffa": "Seuls des dossiers peuvent être ajoutés comme projets",
   "eb9f51eb8bd8a43c": "Déposez des fichiers sur un fil pour les joindre.",
   "671a8b8ab44e83e2": "Déposez des dossiers pour ajouter des projets",
+  "53b6a1bb66a65417": "{count} en attente",
   "96bdb1d619f7e08e": "Hors ligne · vu à l’instant",
   "1b3a816d9f18345d": "Hors ligne · vu il y a {age}",
   "8024b783daffc6ee": "Nouvelle discussion sur {host}",
@@ -12502,7 +12502,6 @@
   "4845d80ee1fe19a3": "Jusqu’à résolution",
   "8ecce321b138f497": "Pendant 1 heure",
   "ade891d044b9530c": "Jusqu’à demain",
-  "53b6a1bb66a65417": "{count} en attente",
   "3d576c9581954ab1": "{count, plural, one {{count} fil du projet} other {{count} fils du projet}}",
   "fc88ece6e84fe54a": "Développer ou réduire le groupe du fil principal",
   "b404539547dae339": "Sous-agents",
@@ -12546,6 +12545,7 @@
   "c17845b0ee877e07": "Sous-agent intégré",
   "f22a94a319de47a6": "Sous-agent intégré (sans fil propre). Disparaît ~5 min après la fin",
   "e9ced65134f2f36c": "Réveiller le fil maintenant",
+  "df7707f5167d73b5": "Fil principal · {provider}",
   "35855164f2a6e2bf": "Fil principal",
   "aee337bc7f0b3efa": "Niveau d’imbrication {depth}",
   "a8f30f631e2b010e": "En attente de synchronisation avec son environnement",
@@ -13380,6 +13380,5 @@
   "27d76249d09eb69f": "Guide de revue prêt",
   "faa3bb26abb39c93": "Échec du guide de revue",
   "b7df38b7d8792d78": "Ouvrir le guide",
-  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue",
-  "df7707f5167d73b5": "Fil principal · {provider}"
+  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue"
 }

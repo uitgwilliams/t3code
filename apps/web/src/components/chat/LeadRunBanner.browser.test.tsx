@@ -5,36 +5,27 @@ import { expect, it, vi } from "vite-plus/test";
 import { render } from "../../../test/render";
 import { LeadDirectNotice, LeadRunBanner } from "./LeadRunBanner";
 
-it("shows the project lead marker beside the link to the lead", async () => {
+it("shows the project lead marker beside the link to the lead without a stop button", async () => {
   await using screen = await render(
     <LeadRunBanner
       lead={scopeThreadRef(EnvironmentId.make("test"), ThreadId.make("lead"))}
       title="Router PM"
       onMessageLead={vi.fn()}
       onUnlock={vi.fn()}
-      onInterrupt={vi.fn()}
-      canInterrupt={false}
-      canOperateThread
-      runId={null}
     />,
   );
 
   await expect.element(screen.getByRole("link", { name: "Router PM" })).toBeVisible();
   expect(screen.container.querySelector("svg.lucide-network")).toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Send here anyway" })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Message lead" })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /stop/i })).not.toBeInTheDocument();
 });
 
-it("shows an unavailable state without a lead link or message lead button", async () => {
+it("shows an unavailable state without a lead link, message lead button, or stop button", async () => {
   const onUnlock = vi.fn();
   await using screen = await render(
-    <LeadRunBanner
-      lead={null}
-      title="Deleted PM"
-      onUnlock={onUnlock}
-      onInterrupt={vi.fn()}
-      canInterrupt={false}
-      canOperateThread
-      runId={null}
-    />,
+    <LeadRunBanner lead={null} title="Deleted PM" onUnlock={onUnlock} />,
   );
 
   await expect.element(screen.getByText("Run by Deleted PM")).toBeVisible();
@@ -43,6 +34,7 @@ it("shows an unavailable state without a lead link or message lead button", asyn
   await expect
     .element(screen.getByRole("button", { name: "Message lead" }))
     .not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: /stop/i })).not.toBeInTheDocument();
 
   await screen.getByRole("button", { name: "Send here anyway" }).click();
   expect(onUnlock).toHaveBeenCalledOnce();
