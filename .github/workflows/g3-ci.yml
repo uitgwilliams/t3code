@@ -92,7 +92,9 @@ jobs:
           set -euo pipefail
           set +m
           overall_timeout=664
-          deadline=$(( SECONDS + overall_timeout ))
+          checkout_started=$SECONDS
+          deadline=$(( checkout_started + overall_timeout ))
+          trap 'printf "checkout-summary elapsed_s=%d rc=%d\n" "$(( SECONDS - checkout_started ))" "$?"' EXIT
           unset GIT_TRACE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF \
             GIT_TRACE2_CONFIG_PARAMS GIT_TRACE2_ENV_VARS \
             GIT_TRACE_CURL GIT_TRACE_CURL_NO_DATA GIT_CURL_VERBOSE \
@@ -124,21 +126,31 @@ jobs:
             if (( launching )); then return; fi
             trap '' INT TERM
             stop_pgroup "$child_pgid"
+            if [[ -n ${phase_started:-} ]]; then
+              log_phase "$phase" "$attempt" "$cancel_rc"
+            fi
             exit "$cancel_rc"
           }
           trap 'cancel 130' INT
           trap 'cancel 143' TERM
 
+          log_phase() {
+            local elapsed=$(( SECONDS - phase_started ))
+            phase_started=
+            printf 'checkout-phase name=%s attempt=%d elapsed_s=%d rc=%d\n' "$1" "$2" "$elapsed" "$3"
+          }
           deadline_error() {
+            log_phase "$1" "$2" 124
             echo "::error::Checkout reached its ${overall_timeout}s deadline during ${1}" >&2
             exit 124
           }
           run_phase() {
-            local phase=$1 budget=$2 remaining=$(( deadline - SECONDS - 2 ))
-            local rc=0 deadline_limited=0
-            shift 2
+            # Bash exposes these locals to the signal handler while the phase is active.
+            local phase=$1 attempt=$2 budget=$3 phase_started=$SECONDS
+            local rc=0 deadline_limited=0 remaining=$(( deadline - phase_started - 2 ))
+            shift 3
             # Reserve the final two seconds for TERM -> KILL.
-            (( remaining > 0 )) || deadline_error "$phase"
+            (( remaining > 0 )) || deadline_error "$phase" "$attempt"
             if (( budget >= remaining )); then
               budget=$remaining
               deadline_limited=1
@@ -156,12 +168,13 @@ jobs:
             child_pgid=""
 
             if (( SECONDS >= deadline || (deadline_limited && (rc == 124 || rc == 137)) )); then
-              deadline_error "$phase"
+              deadline_error "$phase" "$attempt"
             fi
+            log_phase "$phase" "$attempt" "$rc"
             return "$rc"
           }
 
-          run_phase setup "$overall_timeout" bash -euo pipefail -s -- "$ws" <<'SETUP'
+          run_phase setup 1 "$overall_timeout" bash -euo pipefail -s -- "$ws" <<'SETUP'
             mkdir -p "$1"
             git config --global --get-all safe.directory 2>/dev/null | grep -Fxq -- "$1" ||
               git config --global --add safe.directory "$1"
@@ -174,10 +187,10 @@ jobs:
 
           # Encode the header inside the timed Git phase so lazy fetches inherit it.
           run_git_phase() {
-            local phase=$1 budget=$2 rc=0
-            shift 2
+            local phase=$1 attempt=$2 budget=$3 rc=0
+            shift 3
             export GITHUB_TOKEN
-            run_phase "$phase" "$budget" bash -euo pipefail -s -- "$server_url" "$@" <<'GIT' || rc=$?
+            run_phase "$phase" "$attempt" "$budget" bash -euo pipefail -s -- "$server_url" "$@" <<'GIT' || rc=$?
               set +x
               server_url=$1
               shift
@@ -220,7 +233,7 @@ jobs:
           last_rc=1
           last_phase="init"
           for attempt in 1 2 3; do
-            run_phase cleanup "$overall_timeout" bash -eu <<'CLEANUP'
+            run_phase cleanup "$attempt" "$overall_timeout" bash -eu <<'CLEANUP'
               chmod -R u+w . 2>/dev/null || true
               find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           CLEANUP
@@ -250,7 +263,7 @@ jobs:
               -c trace2.perfTarget=
             )
 
-            run_phase init "$overall_timeout" bash -eus -- "$repo_url" <<'INIT'
+            run_phase init "$attempt" "$overall_timeout" bash -eus -- "$repo_url" <<'INIT'
               git init --quiet .
               git remote add origin "$1"
               git config --local gc.auto 0
@@ -264,35 +277,30 @@ jobs:
               printf "%s\n" "/*" "!/.repos/" "!/apps/mobile/modules/t3-terminal/Vendor/**/*.a" > .git/info/sparse-checkout
           INIT
 
-            start_s=$SECONDS
             last_phase="fetch"
             last_rc=0
-            run_git_phase fetch "$fetch_timeout" "${git_opts[@]}" fetch --no-tags --prune --no-recurse-submodules \
+            run_git_phase fetch "$attempt" "$fetch_timeout" "${git_opts[@]}" fetch --no-tags --prune --no-recurse-submodules \
               --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" || last_rc=$?
-            fetch_s=$(( SECONDS - start_s ))
 
             if (( last_rc == 0 )); then
-              checkout_start=$SECONDS
               last_phase="checkout"
-              run_git_phase checkout "$checkout_timeout" "${git_opts[@]}" checkout --force "${checkout_args[@]}" || last_rc=$?
-              checkout_s=$(( SECONDS - checkout_start ))
+              run_git_phase checkout "$attempt" "$checkout_timeout" "${git_opts[@]}" checkout --force "${checkout_args[@]}" || last_rc=$?
               if (( last_rc == 0 )); then
-                run_phase verify "$overall_timeout" bash -eu <<'VERIFY'
+                run_phase verify "$attempt" "$overall_timeout" bash -eu <<'VERIFY'
                   head_sha=$(git rev-parse HEAD)
                   if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
                     echo "::error::Checked out HEAD ${head_sha} does not match expected ${GITHUB_SHA}"
                     exit 1
                   fi
           VERIFY
-                echo "Checkout succeeded on attempt ${attempt} (fetch=${fetch_s}s checkout=${checkout_s}s head=${GITHUB_SHA})"
+                echo "Checkout succeeded on attempt ${attempt} (head=${GITHUB_SHA})"
                 exit 0
               fi
             fi
 
-            elapsed_s=$(( SECONDS - start_s ))
             if (( attempt < 3 )); then
-              echo "::warning::Checkout attempt ${attempt} failed during ${last_phase} (exit ${last_rc} after ${elapsed_s}s); retrying"
-              run_phase backoff "$overall_timeout" sleep 2
+              echo "::warning::Checkout attempt ${attempt} failed during ${last_phase} (exit ${last_rc}); retrying"
+              run_phase backoff "$attempt" "$overall_timeout" sleep 2
             fi
           done
 
