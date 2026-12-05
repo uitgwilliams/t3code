@@ -573,3 +573,19 @@ describe("scheduledTaskModelRouteCommand", () => {
     ).toEqual(["providers:manage"]);
   });
 });
+
+describe("ClientSettings defaultEnvironmentId", () => {
+  it("defaults to null and accepts an EnvironmentId or null in full settings and patches", () => {
+    expect(decodeClientSettings({}).defaultEnvironmentId).toBeNull();
+    expect(decodeClientSettings({ defaultEnvironmentId: "env-server" }).defaultEnvironmentId).toBe(
+      "env-server",
+    );
+    expect(decodeClientSettingsPatch({})).not.toHaveProperty("defaultEnvironmentId");
+    expect(decodeClientSettingsPatch({ defaultEnvironmentId: "env-server" })).toEqual({
+      defaultEnvironmentId: "env-server",
+    });
+    expect(decodeClientSettingsPatch({ defaultEnvironmentId: null })).toEqual({
+      defaultEnvironmentId: null,
+    });
+  });
+});

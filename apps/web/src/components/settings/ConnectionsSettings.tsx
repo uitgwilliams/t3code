@@ -56,6 +56,7 @@ import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { usePeerLinkHosts } from "~/state/peerLinks";
 import { LoadBalancingSettings } from "./LoadBalancingSettings";
+import { DefaultEnvironmentSetting } from "./DefaultEnvironmentSetting";
 import { PullRequestRoutingSettings } from "./PullRequestRoutingSettings";
 import { Input } from "../ui/input";
 import {
@@ -118,7 +119,7 @@ import {
   usePrimaryEnvironment,
 } from "~/state/environments";
 import { requestConfirmDialog } from "~/confirmDialog";
-import { useUpdateEnvironmentSettings } from "~/hooks/useSettings";
+import { useClientSettings, useUpdateEnvironmentSettings } from "~/hooks/useSettings";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { environmentUpdateStatesAtom, serverEnvironment } from "~/state/server";
@@ -134,6 +135,7 @@ import {
   sortDesktopClientSessions,
   toDesktopPairingLinkRecord,
   toDesktopClientSessionRecord,
+  selectDefaultHostEnvironments,
   selectPairingEndpoint,
   isServerNetworkAccessible,
   isTailscaleHttpsEndpoint,
@@ -333,6 +335,14 @@ function ConnectionsSettingsContent({
         },
       ];
     },
+  );
+  const configuredDefaultEnvironmentId = useClientSettings(
+    (settings) => settings.defaultEnvironmentId,
+  );
+  const defaultHostEnvironments = selectDefaultHostEnvironments(
+    primaryEnvironment,
+    savedEnvironments,
+    configuredDefaultEnvironmentId,
   );
   const loadBalancingEnvironments = [
     ...(primaryEnvironment ? [primaryEnvironment] : []),
@@ -1946,6 +1956,7 @@ function ConnectionsSettingsContent({
             />
           ))
         : null}
+      <DefaultEnvironmentSetting environments={defaultHostEnvironments} />
       <LoadBalancingSettings environments={loadBalancingEnvironments} />
       <PullRequestRoutingSettings environments={loadBalancingEnvironments} />
     </SettingsPageContainer>

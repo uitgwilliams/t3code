@@ -18,23 +18,10 @@ interface ThreadContextLike {
   projectId: ProjectId;
 }
 
-interface NewThreadHandler {
-  (
-    projectRef: ScopedProjectRef,
-    options?: {
-      branch?: string | null;
-      worktreePath?: string | null;
-      envMode?: DraftThreadEnvMode;
-      startFromOrigin?: boolean;
-    },
-  ): Promise<unknown>;
-}
-
-export interface ChatThreadActionContext {
+export interface ThreadActionProjectContext {
   readonly activeDraftThread: ThreadContextLike | null;
-  readonly activeThread: ThreadContextLike | undefined;
+  readonly activeThread: ThreadContextLike | null | undefined;
   readonly defaultProjectRef: ScopedProjectRef | null;
-  readonly handleNewThread: NewThreadHandler;
 }
 
 export function resolveNewDraftStartFromOrigin(input: {
@@ -87,28 +74,14 @@ export function draftModelSelectionApplies(
 }
 
 export function resolveThreadActionProjectRef(
-  context: ChatThreadActionContext,
+  context: ThreadActionProjectContext,
 ): ScopedProjectRef | null {
-  if (context.activeThread) {
-    return scopeProjectRef(context.activeThread.environmentId, context.activeThread.projectId);
-  }
-  if (context.activeDraftThread) {
-    return scopeProjectRef(
-      context.activeDraftThread.environmentId,
-      context.activeDraftThread.projectId,
-    );
-  }
-  return context.defaultProjectRef;
-}
-
-export async function startNewThreadFromContext(
-  context: ChatThreadActionContext,
-): Promise<boolean> {
-  const projectRef = resolveThreadActionProjectRef(context);
-  if (!projectRef) {
-    return false;
-  }
-
-  await context.handleNewThread(projectRef);
-  return true;
+  return context.activeThread
+    ? scopeProjectRef(context.activeThread.environmentId, context.activeThread.projectId)
+    : context.activeDraftThread
+      ? scopeProjectRef(
+          context.activeDraftThread.environmentId,
+          context.activeDraftThread.projectId,
+        )
+      : context.defaultProjectRef;
 }

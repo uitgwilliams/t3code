@@ -137,7 +137,6 @@ import {
   projectGroupsSpanEnvironments,
   resolveSidebarProjectScopeKeys,
   getSidebarProjectSettingsKey,
-  type SidebarProjectGroupMember,
   type SidebarProjectSnapshot,
 } from "../sidebarProjectGrouping";
 import { resolveProjectExpanded, useUiStateStore } from "../uiStateStore";
@@ -156,15 +155,23 @@ import { useProjectPin } from "../hooks/useProjectGroupUpdate";
 import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerSettleAndAdvance } from "../settleAndAdvance";
-import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
+import { resolveThreadActionProjectRef } from "../lib/chatThreadActions";
+import {
+  startGeneralNewThread,
+  startNewThreadFromContext,
+  startNewThreadInProject,
+  useCanStartGeneralNewThread,
+} from "../lib/generalNewThread";
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useNowMinute } from "../hooks/useNowMinute";
 import {
+  resolveDefaultEnvironmentId,
   useEnvironmentIdentities,
   useConnectedEnvironmentIds,
   useEnvironmentMachines,
+  useLocalEnvironmentId,
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
@@ -523,6 +530,7 @@ function useSidebarThreads(input: {
   readonly environmentLabelById: ReadonlyMap<EnvironmentId, string>;
   readonly environmentMachineById: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
   readonly primaryEnvironmentId: EnvironmentId | null;
+  readonly defaultEnvironmentId: EnvironmentId | null;
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly threads: readonly EnvironmentThreadShell[];
   readonly projects: SidebarThreadPartitionInput["projects"];
@@ -543,6 +551,7 @@ function useSidebarThreads(input: {
     environmentLabelById,
     environmentMachineById,
     primaryEnvironmentId,
+    defaultEnvironmentId,
     optimisticDrop,
     threads,
     delegatedUnderParent,
@@ -581,7 +590,7 @@ function useSidebarThreads(input: {
   const effectiveFolderGroups =
     folderGroups === null
       ? null
-      : consolidateGeneralFolderGroups(folderGroups, primaryEnvironmentId);
+      : consolidateGeneralFolderGroups(folderGroups, defaultEnvironmentId);
   // Shared with the old per-project sidebar, so folders keep their open state.
   const collapsedFolderKeys = useUiStateStore(
     useShallow(
@@ -687,6 +696,7 @@ function useSidebarThreads(input: {
         environmentMachineById,
         connectedEnvironmentIds: connectedEnvironmentIdSet,
         primaryEnvironmentId,
+        defaultEnvironmentId,
         collapsed,
         showAllHostKeys: showAllGeneralHostKeys,
         routeRowThreadKey,
@@ -1404,6 +1414,7 @@ function useSidebarLookups() {
   ];
   return {
     projects,
+    environments,
     serverConfigs,
     projectGroups,
     environmentLabelById,
@@ -1477,6 +1488,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const messages = useMessages();
   const {
     projects,
+    environments,
     serverConfigs,
     projectGroups,
     environmentLabelById,
@@ -1562,6 +1574,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const { handleNewThread } = newThreadContext;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const localEnvironmentId = useLocalEnvironmentId();
+  const configuredDefaultEnvironmentId = useClientSettings((s) => s.defaultEnvironmentId);
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
   const toggleThreadSelection = useThreadSelectionStore((s) => s.toggleThread);
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
@@ -1803,6 +1817,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       openProjectSettings(projectGroup);
     },
   );
+  const defaultEnvironmentId = resolveDefaultEnvironmentId({
+    configuredEnvironmentId: configuredDefaultEnvironmentId,
+    localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
+    connectedEnvironmentIds,
+    knownEnvironmentIds: environments.map((environment) => environment.environmentId),
+  });
   const {
     workingShelfEnabled,
     pinnedThreads,
@@ -1860,6 +1880,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     environmentLabelById,
     environmentMachineById,
     primaryEnvironmentId,
+    defaultEnvironmentId,
     optimisticDrop,
     threads: listedThreads,
     projects,
@@ -1874,38 +1895,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : null,
     keepEmptyFolders: scopedProjectGroups.length > 0,
   });
-  const startThreadInHostProject = useStableCallback((member: SidebarProjectGroupMember) => {
-    if (isMobile) setOpenMobile(false);
-    void handleNewThread(scopeProjectRef(member.environmentId, member.id));
-  });
+  const canStartGeneralThread = useCanStartGeneralNewThread(boringSidebarEnabled);
   const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
     if (isMobile) setOpenMobile(false);
-    const candidateGroup = isGeneralFolderGroup(group)
-      ? {
-          ...group,
-          memberProjects: group.memberProjects.filter(
-            (member) =>
-              member.archivedAt == null && connectedEnvironmentIds.includes(member.environmentId),
-          ),
-        }
-      : group;
+    if (isGeneralFolderGroup(group)) {
+      void startGeneralNewThread(handleNewThread);
+      return;
+    }
     const target = resolveLeaderlessFolderNewThreadTarget({
-      group: candidateGroup,
+      group,
       ledProjectKeys: resolvedLeadProjectKeys,
-      preferredProjectRef: resolveThreadActionProjectRef({
-        ...newThreadContext,
-        activeThread: newThreadContext.activeThread ?? undefined,
-      }),
+      preferredProjectRef: resolveThreadActionProjectRef(newThreadContext),
     });
     if (target === null) return;
     void handleNewThread(scopeProjectRef(target.environmentId, target.id));
   });
-  const canStartThreadInProjectFolder = (group: SidebarProjectSnapshot) =>
-    !isGeneralFolderGroup(group) ||
-    leaderlessMemberProjects(group.memberProjects, resolvedLeadProjectKeys).some(
-      (member) =>
-        member.archivedAt == null && connectedEnvironmentIds.includes(member.environmentId),
-    );
+  const canStartThreadInProjectFolder = (group: SidebarProjectSnapshot) => {
+    return !isGeneralFolderGroup(group) || canStartGeneralThread;
+  };
   const handleProjectFolderContextMenu = useStableCallback(
     (
       group: SidebarProjectSnapshot,
@@ -3697,17 +3704,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       scopedProjectGroups,
       viewed: newThreadContext.activeThread ?? newThreadContext.activeDraftThread,
     });
-    if (scopedProjectRef) {
-      void handleNewThread(scopedProjectRef);
-      return;
-    }
     // With no current or open project, such as when every project is archived, pick one.
-    void startNewThreadFromContext({
-      activeDraftThread: newThreadContext.activeDraftThread,
-      activeThread: newThreadContext.activeThread ?? undefined,
-      defaultProjectRef: newThreadContext.defaultProjectRef,
-      handleNewThread,
-    }).then((started) => {
+    const start = scopedProjectRef
+      ? startNewThreadInProject(scopedProjectRef, handleNewThread)
+      : startNewThreadFromContext(newThreadContext);
+    void start.then((started) => {
       if (!started) openCommandPalette({ open: "new-thread-in" });
     });
   };
@@ -3924,7 +3925,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             {project && showProjectEnvironments ? (
                               <ProjectEnvironmentBadge
                                 group={project}
-                                primaryEnvironmentId={primaryEnvironmentId}
+                                primaryEnvironmentId={defaultEnvironmentId}
                                 machineByEnvironmentId={environmentMachineById}
                               />
                             ) : null}
@@ -4261,7 +4262,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           environmentMachine={
                             environmentMachineById.get(thread.environmentId) ?? "server"
                           }
-                          hideHostIcon={hideHostIcon}
+                          hideHostIcon={
+                            hideHostIcon ||
+                            (defaultEnvironmentId !== null &&
+                              thread.environmentId === defaultEnvironmentId)
+                          }
                           project={
                             projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null
                           }
@@ -4441,7 +4446,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           folder.generalHosts === null &&
                           folderEnvironmentIds.length === 1 &&
                           hosts.length === 1 &&
-                          hosts[0]!.id !== primaryEnvironmentId
+                          hosts[0]!.id !== defaultEnvironmentId
                             ? hosts[0]!.id
                             : null;
                         items.push(
@@ -4452,6 +4457,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             allThreads={folder.allThreads}
                             hiddenThreads={folder.hiddenThreads}
                             hosts={hosts}
+                            defaultEnvironmentId={defaultEnvironmentId}
                             showFolderIcon={general}
                             hideSubtitle={general}
                             hideCount={general}
@@ -4505,7 +4511,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   host={host}
                                   collapsed={host.collapsed}
                                   onToggle={() => toggleGeneralHost(host.environmentId)}
-                                  onNewThread={startThreadInHostProject}
                                 />,
                               );
                               for (const thread of host.threads) {

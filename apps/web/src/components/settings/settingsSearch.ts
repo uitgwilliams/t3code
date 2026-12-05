@@ -1523,6 +1523,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("add pair backend host code ssh config agent tunnel saved t3 connect")],
   },
   {
+    id: "default-host",
+    title: msg("Default host"),
+    to: "/settings/connections",
+    searchTerms: [msg("default host environment machine general sidebar primary")],
+  },
+  {
     id: "load-balancing",
     title: msg("Load balancing"),
     to: "/settings/connections",

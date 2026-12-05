@@ -819,6 +819,7 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
                     ? "laptop"
                     : (machines.get(environmentId) ?? "server")
                 }
+                hideHostIcon={!(showsEnvironments && sample.remote)}
                 project={sample.project}
                 projectDisplayName={sample.project.title}
                 providerEntryByInstanceId={entries}

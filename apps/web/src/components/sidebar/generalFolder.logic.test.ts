@@ -8,6 +8,8 @@ import {
   consolidateGeneralFolderGroups,
   isGeneralFolderGroup,
   planGeneralHostSections,
+  planGeneralNewThread,
+  resolveGeneralNewThreadTarget,
   resolveGeneralPinTargetMembers,
 } from "./generalFolder.logic";
 
@@ -167,7 +169,7 @@ describe("generalFolder.logic", () => {
       showAllHostKeys: new Set(),
       routeRowThreadKey: null,
     });
-    expect(emptyHosts?.map((host) => host.environmentId)).toEqual([serverEnv]);
+    expect(emptyHosts).toEqual([]);
 
     const archivedActiveThread = makeThreadFixture({
       id: ThreadId.make("mac-archived-active"),
@@ -195,8 +197,8 @@ describe("generalFolder.logic", () => {
       showAllHostKeys: new Set(),
       routeRowThreadKey: null,
     });
-    expect(hostsWithArchivedChat?.map((host) => host.environmentId)).toEqual([serverEnv, macEnv]);
-    expect(hostsWithArchivedChat?.[1]?.threads).toEqual([archivedActiveThread]);
+    expect(hostsWithArchivedChat?.map((host) => host.environmentId)).toEqual([macEnv]);
+    expect(hostsWithArchivedChat?.[0]?.threads).toEqual([archivedActiveThread]);
   });
 
   it("plans a host section with offline state for a single General host", () => {
@@ -249,7 +251,7 @@ describe("generalFolder.logic", () => {
     });
   });
 
-  it("plans host sections for consolidated General even when both hosts have zero active threads", () => {
+  it("hides host sections when hosts have zero active General threads and shows only hosts with threads", () => {
     const serverGeneral = makeProject({
       id: "gen-srv",
       title: "General",
@@ -285,7 +287,7 @@ describe("generalFolder.logic", () => {
       settledAt: "2026-11-30T17:00:00.000Z",
     };
 
-    const hosts = planGeneralHostSections({
+    const emptyHosts = planGeneralHostSections({
       group: general!,
       resolvedLeadProjectKeys: new Set(),
       folderThreads: [],
@@ -304,24 +306,77 @@ describe("generalFolder.logic", () => {
       showAllHostKeys: new Set(),
       routeRowThreadKey: null,
     });
+    expect(emptyHosts).toEqual([]);
 
-    expect(hosts).not.toBeNull();
-    expect(hosts).toHaveLength(2);
-    expect(hosts![0]).toMatchObject({
-      environmentId: serverEnv,
-      label: "Server",
-      online: true,
-      allThreads: [],
-      threads: [],
+    const activeMacThread = makeThreadFixture({
+      id: ThreadId.make("mac-active"),
+      environmentId: macEnv,
+      projectId: macGeneral.id,
+      title: "Mac chat",
+      updatedAt: "2026-11-30T18:00:00.000Z",
     });
-    expect(hosts![1]).toMatchObject({
+    const hosts = planGeneralHostSections({
+      group: general!,
+      resolvedLeadProjectKeys: new Set(),
+      folderThreads: [activeMacThread],
+      allEnvironmentThreads: [settledMacThread, activeMacThread],
+      environmentLabelById: new Map([
+        [serverEnv, "Server"],
+        [macEnv, "MacBook"],
+      ]),
+      environmentMachineById: new Map([
+        [serverEnv, "server"],
+        [macEnv, "laptop"],
+      ]),
+      connectedEnvironmentIds: new Set([serverEnv]),
+      primaryEnvironmentId: serverEnv,
+      collapsed: false,
+      showAllHostKeys: new Set(),
+      routeRowThreadKey: null,
+    });
+
+    expect(hosts).toHaveLength(1);
+    expect(hosts![0]).toMatchObject({
       environmentId: macEnv,
       label: "MacBook",
       online: false,
-      lastSeenAt: "2026-11-30T17:00:00.000Z",
-      allThreads: [],
-      threads: [],
+      lastSeenAt: "2026-11-30T18:00:00.000Z",
+      allThreads: [activeMacThread],
+      threads: [activeMacThread],
     });
+  });
+
+  it("picks the default host for new General threads and falls back to another connected host when offline", () => {
+    const serverGeneral = makeProject({
+      id: "gen-srv",
+      title: "General",
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+    });
+    const macGeneral = makeProject({
+      id: "gen-mac",
+      title: "General",
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+    });
+
+    expect(
+      resolveGeneralNewThreadTarget({
+        candidates: [macGeneral, serverGeneral],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([macEnv, serverEnv]),
+      })?.id,
+    ).toBe(serverGeneral.id);
+
+    expect(
+      resolveGeneralNewThreadTarget({
+        candidates: [macGeneral, serverGeneral],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([macEnv]),
+      })?.id,
+    ).toBe(macGeneral.id);
   });
 
   it("buckets interleaved General threads by host in a single pass while preserving per-host order", () => {
@@ -506,5 +561,102 @@ describe("generalFolder.logic", () => {
       archivedServer.id,
       archivedMac.id,
     ]);
+  });
+
+  it("plans General compose on the default host or creates scratch on a reachable fallback host", () => {
+    const serverGeneral = makeProject({
+      id: "gen-srv",
+      title: "General",
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      isScratch: true,
+    });
+    const macGeneral = makeProject({
+      id: "gen-mac",
+      title: "General",
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      isScratch: true,
+    });
+
+    // Default host online without General yet creates scratch on default before falling back.
+    expect(
+      planGeneralNewThread({
+        candidates: [macGeneral],
+        threads: [],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+        canCreateScratchOn: (envId) => envId === serverEnv || envId === macEnv,
+      }),
+    ).toEqual({ kind: "open-scratch", environmentId: serverEnv });
+
+    // Default host offline and reachable fallback host has no scratch project yet: open scratch on fallback.
+    expect(
+      planGeneralNewThread({
+        candidates: [serverGeneral],
+        threads: [],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([macEnv]),
+        canCreateScratchOn: (envId) => envId === macEnv,
+      }),
+    ).toEqual({ kind: "open-scratch", environmentId: macEnv });
+
+    // Default host offline and fallback host has an existing active General project: reuse it.
+    expect(
+      planGeneralNewThread({
+        candidates: [serverGeneral, macGeneral],
+        threads: [],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([macEnv]),
+        canCreateScratchOn: (envId) => envId === macEnv,
+      }),
+    ).toEqual({ kind: "project", project: macGeneral });
+
+    // Default host online with an active PM lead skips the PM-led host and picks the non-lead host.
+    const serverLeadId = ThreadId.make("lead-srv");
+    const ledServerGeneral = { ...serverGeneral, leadThreadId: serverLeadId };
+    const activeLeadThread = makeThreadFixture({
+      id: serverLeadId,
+      environmentId: serverEnv,
+      projectId: ledServerGeneral.id,
+      title: "Server General PM",
+    });
+    expect(
+      planGeneralNewThread({
+        candidates: [ledServerGeneral, macGeneral],
+        threads: [activeLeadThread],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+        canCreateScratchOn: () => true,
+      }),
+    ).toEqual({ kind: "project", project: macGeneral });
+
+    // Do not call open-scratch on a host whose active General project is PM-led.
+    expect(
+      planGeneralNewThread({
+        candidates: [ledServerGeneral],
+        threads: [activeLeadThread],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: serverEnv,
+        connectedEnvironmentIds: new Set([serverEnv]),
+        canCreateScratchOn: () => true,
+      }),
+    ).toBeNull();
+
+    // No reachable host can open or create scratch.
+    expect(
+      planGeneralNewThread({
+        candidates: [serverGeneral],
+        threads: [],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([macEnv]),
+        canCreateScratchOn: () => false,
+      }),
+    ).toBeNull();
   });
 });

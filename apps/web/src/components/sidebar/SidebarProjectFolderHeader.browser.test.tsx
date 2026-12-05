@@ -1,9 +1,10 @@
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../../test/render";
 import appCss from "../../index.css?inline";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { makeThreadFixture } from "../../test-fixtures";
@@ -166,14 +167,85 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     );
 
     const button = screen.container.querySelector<HTMLElement>("[data-sidebar-row]")!;
+    const name = screen.getByText("mac-app", { exact: true }).element();
+    const count = screen.getByText("1", { exact: true }).element();
     expect(button.getBoundingClientRect().height).toBeLessThanOrEqual(36);
     expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
     const remoteHost = button.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
     expect(remoteHost).not.toBeNull();
     expect(Math.abs(centerY(remoteHost) - centerY(button))).toBeLessThanOrEqual(4);
+    // Host icon sits inline right before the project name, not among counts/time on the right.
+    expect(remoteHost.getBoundingClientRect().right).toBeLessThanOrEqual(
+      name.getBoundingClientRect().left + 1,
+    );
+    expect(name.getBoundingClientRect().right).toBeLessThanOrEqual(
+      count.getBoundingClientRect().left + 1,
+    );
   });
 
-  it("keeps General folder icon and existing collapsed-host behavior without count or age", async () => {
+  it("hides the configured default host icon and shows non-default host icons before the folder name", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      defaultEnvironmentId: REMOTE_ENV,
+    });
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const group = makeGroup({
+      environmentId: LOCAL_ENV,
+      title: "server-app",
+      displayName: "server-app",
+    });
+    const t1 = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      projectId: group.id,
+      id: ThreadId.make("srv-1"),
+      title: "Server thread",
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    });
+
+    await using screen = await render(
+      <ul className="w-72">
+        <SidebarProjectFolderHeader
+          group={group}
+          collapsed={false}
+          hosts={[
+            { id: LOCAL_ENV, name: "uit-gwserver", kind: "server" },
+            { id: REMOTE_ENV, name: "uit-gwmbp", kind: "laptop" },
+          ]}
+          allThreads={[t1]}
+          hiddenThreads={[]}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+      </ul>,
+    );
+
+    const button = screen.container.querySelector<HTMLElement>("[data-sidebar-row]")!;
+    const name = screen.getByText("server-app", { exact: true }).element();
+    expect(button.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
+    const serverHost = button.querySelector<HTMLElement>(
+      '[role="img"][aria-label="uit-gwserver"]',
+    )!;
+    expect(serverHost).not.toBeNull();
+    expect(serverHost.getBoundingClientRect().right).toBeLessThanOrEqual(
+      name.getBoundingClientRect().left + 1,
+    );
+  });
+
+  it("keeps General folder icon and hides default host while showing non-default collapsed hosts before General", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -220,15 +292,20 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     );
 
     const button = screen.container.querySelector<HTMLElement>("[data-sidebar-row]")!;
+    const generalName = screen.getByText("General", { exact: true }).element();
     expect(button.querySelector(".lucide-folder")).not.toBeNull();
     expect(button.textContent).toContain("General");
     expect(button.textContent).not.toContain("12m");
     expect(button.textContent).not.toContain("1");
-    expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).not.toBeNull();
-    expect(button.querySelector('[role="img"][aria-label="uit-gwmbp"]')).not.toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
+    const remoteHost = button.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
+    expect(remoteHost).not.toBeNull();
+    expect(remoteHost.getBoundingClientRect().right).toBeLessThanOrEqual(
+      generalName.getBoundingClientRect().left + 1,
+    );
   });
 
-  it("aligns project folder label left edge with General label without rendering a folder icon and leaves no trailing gap after the last thread", async () => {
+  it("aligns default-host project folder label left edge with General label without rendering a folder icon and leaves no trailing gap after the last thread", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -248,21 +325,21 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
       isScratch: true,
     });
     const bitlocker = makeGroup({
-      environmentId: REMOTE_ENV,
-      projectKey: `${REMOTE_ENV}:project-bitlocker`,
+      environmentId: LOCAL_ENV,
+      projectKey: `${LOCAL_ENV}:project-bitlocker`,
       id: ProjectId.make("project-bitlocker"),
       title: "UIT-Ninja-Bitlocker",
       displayName: "UIT-Ninja-Bitlocker",
     });
     const nextProject = makeGroup({
-      environmentId: REMOTE_ENV,
-      projectKey: `${REMOTE_ENV}:project-next`,
+      environmentId: LOCAL_ENV,
+      projectKey: `${LOCAL_ENV}:project-next`,
       id: ProjectId.make("project-next"),
       title: "Halo Dispatch",
       displayName: "Halo Dispatch",
     });
     const bitlockerThread = makeThreadFixture({
-      environmentId: REMOTE_ENV,
+      environmentId: LOCAL_ENV,
       projectId: bitlocker.id,
       id: ThreadId.make("bitlocker-1"),
       title: "BitLocker Script Updates",
@@ -287,7 +364,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
         <SidebarProjectFolderHeader
           group={bitlocker}
           collapsed={false}
-          hosts={[{ id: REMOTE_ENV, name: "uit-gwserver", kind: "server" }]}
+          hosts={[{ id: LOCAL_ENV, name: "uit-gwserver", kind: "server" }]}
           allThreads={[bitlockerThread]}
           hiddenThreads={[]}
           onToggle={vi.fn()}
@@ -303,7 +380,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
         <SidebarProjectFolderHeader
           group={nextProject}
           collapsed={false}
-          hosts={[{ id: REMOTE_ENV, name: "uit-gwserver", kind: "server" }]}
+          hosts={[{ id: LOCAL_ENV, name: "uit-gwserver", kind: "server" }]}
           allThreads={[bitlockerThread]}
           hiddenThreads={[]}
           onToggle={vi.fn()}

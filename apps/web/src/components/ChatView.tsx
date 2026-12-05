@@ -310,6 +310,8 @@ import {
   useEnvironments,
   usePrimaryEnvironment,
 } from "../state/environments";
+import { startNewThreadInProject } from "../lib/generalNewThread";
+import { isGeneralProject } from "./sidebar/generalFolder.logic";
 import {
   resolveThreadDetailRef,
   useEnvironmentSupportsServerBrowser,
@@ -367,6 +369,7 @@ import {
   offersWorkspaceModes,
   resolveEffectiveEnvMode,
   resolveLocalCheckoutBranchMismatch,
+  resolveNextCycleEnvironmentId,
   shouldShowComposerContextStrip,
   shouldShowEnvironmentIndicator,
 } from "./BranchToolbar.logic";
@@ -411,7 +414,6 @@ import {
   resolveComposerProviderSelection,
   resolveThreadMetadataUpdateForNextTurn,
   resolveSendEnvMode,
-  startNewThreadForProject,
   codexArtifactTemplatePromptToAppend,
   shouldRefocusComposerOnWindowFocus,
   hasCompactableConversation,
@@ -1302,7 +1304,7 @@ export default function ChatView(props: ChatViewProps) {
       ? draftFallback.selection
       : activeProjectSettings.settings.defaultModelSelection;
   const handleNewThreadInActiveProject = () => {
-    startNewThreadForProject(activeProjectRef, handleNewThread);
+    void startNewThreadInProject(activeProjectRef, handleNewThread);
   };
   const handleNewThreadInActiveProjectStable = useStableCallback(handleNewThreadInActiveProject);
   const projectGroupingSettings = selectProjectGroupingSettings(settings);
@@ -1376,12 +1378,14 @@ export default function ChatView(props: ChatViewProps) {
       activeProject,
       environmentById.get(activeProject.environmentId)?.serverConfig?.scratchWorkspaceRoot ?? null,
     );
+  const activeProjectIsGeneral =
+    activeProjectIsScratch || (activeProject !== null && isGeneralProject(activeProject));
   const logicalProjectEnvironments = useLogicalProjectEnvironments(
     activeProject,
-    activeProjectIsScratch && draftId !== null,
+    activeProjectIsGeneral && draftId !== null,
   );
   const hasMultipleEnvironments = logicalProjectEnvironments.length > 1;
-  const canAutoBalanceEnvironments = hasMultipleEnvironments && !activeProjectIsScratch;
+  const canAutoBalanceEnvironments = hasMultipleEnvironments && !activeProjectIsGeneral;
   const activeEnvironmentOption =
     logicalProjectEnvironments.find(
       (environment) => environment.environmentId === activeThread?.environmentId,
@@ -1389,6 +1393,7 @@ export default function ChatView(props: ChatViewProps) {
   const showComposerEnvironmentIndicator = shouldShowEnvironmentIndicator({
     activeEnvironment: activeEnvironmentOption,
     canPickEnvironment: hasMultipleEnvironments,
+    alwaysShow: !isServerThread && activeProjectIsGeneral,
   });
 
   const pullRequestLinking = usePullRequestLinking(environmentId);
@@ -2055,7 +2060,7 @@ export default function ChatView(props: ChatViewProps) {
     selectedProvider,
     composerHasAttachments,
     activeProjectKey,
-    activeProjectIsScratch,
+    activeProjectIsScratch: activeProjectIsGeneral,
     projectGroupingSettings,
     sendInFlightRef,
   });
@@ -3062,11 +3067,11 @@ export default function ChatView(props: ChatViewProps) {
         if (!canChangeEnvironment) return false;
         if (event.repeat) return;
         const currentId = readPendingEnvironmentChange()?.environmentId ?? environmentId;
-        const index = logicalProjectEnvironments.findIndex(
-          (env) => env.environmentId === currentId,
+        const nextEnvironmentId = resolveNextCycleEnvironmentId(
+          logicalProjectEnvironments,
+          currentId,
         );
-        const next = logicalProjectEnvironments[(index + 1) % logicalProjectEnvironments.length];
-        if (next) onEnvironmentChangeStable(next.environmentId);
+        if (nextEnvironmentId !== null) onEnvironmentChangeStable(nextEnvironmentId);
       },
       "thread.steerQueuedMessage": ({ event }) => steerNextQueuedMessage(event.repeat),
       "thread.editQueuedMessage": ({ event }) =>
