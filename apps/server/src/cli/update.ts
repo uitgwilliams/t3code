@@ -5,8 +5,6 @@ import {
   cliReleaseIndexPageUrl,
   cliReleaseChannelOf,
   newestCliReleaseVersion,
-  releaseAssetUrl,
-  updateFeedFileName,
   type CliReleaseChannel,
 } from "@t3tools/shared/cliRelease";
 import * as Console from "effect/Console";
@@ -52,7 +50,11 @@ import {
 } from "../cloud/serviceProtocol.ts";
 import { runStagedServicePreflight } from "../cloud/servicePreflight.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
-import { managedUpdateMirror, managedUpdateRefusal } from "../policy/managedUpdates.ts";
+import {
+  managedUpdateMirror,
+  managedUpdateRefusal,
+  resolveMirrorVersion,
+} from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
@@ -167,47 +169,6 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
     });
   }
   return yield* new CliUpdateError({ reason: `No published ${channel} release was found.` });
-});
-
-/** The version an update mirror's feed file for this platform offers on `channel`. */
-export const resolveMirrorVersion = Effect.fn("cli.update.resolve_mirror")(function* (
-  mirror: { readonly organization: string; readonly feedUrl: string },
-  channel: CliReleaseChannel,
-) {
-  if (channel === "preview") {
-    return yield* new CliUpdateError({
-      reason: `${mirror.organization}'s update mirror has no preview builds.`,
-    });
-  }
-  const httpClient = yield* HttpClient.HttpClient;
-  const fileName = updateFeedFileName(
-    channel === "nightly" ? "nightly" : "latest",
-    yield* HostProcess.Platform,
-    yield* HostProcess.Architecture,
-  );
-  const url = releaseAssetUrl(mirror.feedUrl, fileName);
-  // Not the URL, whose query can hold the mirror's access token.
-  const unreadable = new CliUpdateError({
-    reason: `Could not read ${fileName} from ${mirror.organization}'s update mirror.`,
-  });
-  const body = yield* httpClient.get(url).pipe(
-    Effect.flatMap(HttpClientResponse.filterStatusOk),
-    Effect.flatMap((response) => response.text),
-    Effect.mapError(() => unreadable),
-    Effect.timeoutOrElse({
-      duration: RELEASE_INDEX_TIMEOUT,
-      orElse: () => Effect.fail(unreadable),
-    }),
-  );
-  const version = /^version:\s*["']?([^"'\s]+)/m.exec(body)?.[1];
-  if (
-    version === undefined ||
-    !isExactServiceVersion(version) ||
-    cliReleaseChannelOf(version) !== channel
-  ) {
-    return yield* unreadable;
-  }
-  return version;
 });
 
 /**
@@ -469,7 +430,9 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
       ? Effect.succeed(input.requestedVersion)
       : mirror === undefined
         ? resolveNewestVersion(channel, githubToken, retryCommand)
-        : resolveMirrorVersion(mirror, channel)
+        : resolveMirrorVersion(mirror, channel).pipe(
+            Effect.mapError((error) => new CliUpdateError({ reason: error.reason })),
+          )
   ).pipe(Effect.ensuring(Effect.sync(progress.finish)));
   const targetChannel = cliReleaseChannelOf(targetVersion);
 

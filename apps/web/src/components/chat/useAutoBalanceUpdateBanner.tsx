@@ -1,6 +1,9 @@
 import { T, useGT, useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
-import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
+import {
+  resolveServerUpdateOffer,
+  type ServerUpdateState,
+} from "@t3tools/client-runtime/state/server";
 import { useState } from "react";
 
 import { environmentIdsKey } from "~/state/environmentAtomList";
@@ -45,13 +48,29 @@ export function useAutoBalanceUpdateBanner(
   );
   const machines = states.flatMap(({ environment, state }) => {
     const mismatch = resolveServerConfigVersionMismatch(environment.serverConfig, m);
+    const offer =
+      mismatch && environment.serverConfig
+        ? resolveServerUpdateOffer(environment.serverConfig, mismatch.clientVersion, state)
+        : null;
+    if (
+      state.status !== "running" &&
+      (offer?.status === "waiting-for-mirror" ||
+        (state.status === "failed" && state.mirrorMissingVersion !== undefined))
+    )
+      return [];
     const dismissKey = mismatch
       ? buildVersionMismatchDismissalKey(environment.environmentId, mismatch)
       : null;
+    const targetVersion =
+      state.status === "idle"
+        ? offer?.status === "available"
+          ? offer.targetVersion
+          : null
+        : state.targetVersion;
+    if (targetVersion === null) return [];
     if (
       state.status === "idle"
-        ? !mismatch ||
-          (dismissKey !== null && dismissedNotices.has(dismissKey)) ||
+        ? (dismissKey !== null && dismissedNotices.has(dismissKey)) ||
           isVersionMismatchDismissed(dismissKey)
         : dismissedNotices.has(state) || isServerUpdateFailureDismissed(state)
     )
@@ -65,7 +84,7 @@ export function useAutoBalanceUpdateBanner(
         selfUpdate,
         installation: environment.serverConfig?.environment.capabilities.serverInstallation,
         desktopAppUpdate,
-        targetVersion: state.status === "idle" ? mismatch!.clientVersion : state.targetVersion,
+        targetVersion,
         connected: environment.connection.phase === "connected",
         remoteUpdate: selfUpdate !== null && (selfUpdate !== "desktop-managed" || desktopAppUpdate),
         state,

@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import { AcpRegistryUrlAuthAction } from "./acpRegistry.ts";
 import {
   type EnvironmentMachineKind,
+  EnvironmentUpdateMirror,
   ExecutionEnvironmentDescriptor,
   ServerSelfUpdateMethod,
 } from "./environment.ts";
@@ -740,6 +741,8 @@ export const ServerFeatureFlags = Schema.Struct({
 });
 export type ServerFeatureFlags = typeof ServerFeatureFlags.Type;
 
+export const UPDATE_MIRROR_CHECK_INTERVAL_MS = 5 * 60_000;
+
 export const ServerConfig = Schema.Struct({
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
@@ -758,6 +761,7 @@ export const ServerConfig = Schema.Struct({
   settings: ServerSettings,
   /** Present when an administrator's policy file manages this environment. */
   managedPolicy: Schema.optionalKey(ManagedPolicySummary),
+  updateMirror: Schema.optionalKey(EnvironmentUpdateMirror),
   shellResumeCompletionMarker: Schema.optionalKey(Schema.Boolean),
   /**
    * The shell can leave idle subagent children out of snapshots (`omitIdleSubagents`), and
@@ -1134,6 +1138,7 @@ export class ServerSelfUpdateError extends Schema.TaggedError<ServerSelfUpdateEr
   "ServerSelfUpdateError",
   {
     reason: TrimmedNonEmptyString,
+    mirrorMissingVersion: Schema.optionalKey(EnvironmentUpdateMirror),
     /** Set when the host's desktop app refused only because its build and saved tracks differ. */
     trackMismatch: Schema.optionalKey(
       Schema.Struct({

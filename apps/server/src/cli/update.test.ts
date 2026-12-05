@@ -26,14 +26,10 @@ import {
   readPosixLauncherTarget,
   resolveLauncherPath,
 } from "../cloud/pinnedRuntime.ts";
+import { resolveMirrorVersion } from "../policy/managedUpdates.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import {
-  repointLauncher,
-  resolveMirrorVersion,
-  resolveNewestVersion,
-  runUpdate,
-} from "./update.ts";
+import { repointLauncher, resolveNewestVersion, runUpdate } from "./update.ts";
 
 // lsof listing one process, so prune sees a process list in which no runtime is running.
 const unrelatedLsof = ProcessRunner.ProcessRunner.of({
@@ -153,7 +149,9 @@ it.effect("reads the newest version from the update feed file a mirror publishes
     ) =>
       resolveMirrorVersion(mirror, channel).pipe(
         Effect.map((version): string => version),
-        Effect.catchTags({ CliUpdateError: (error) => Effect.succeed(`error: ${error.reason}`) }),
+        Effect.catchTags({
+          UpdateMirrorReadError: (error) => Effect.succeed(`error: ${error.reason}`),
+        }),
         Effect.provideService(HostProcess.Platform, platform),
         Effect.provideService(HostProcess.Architecture, arch),
         Effect.provideService(

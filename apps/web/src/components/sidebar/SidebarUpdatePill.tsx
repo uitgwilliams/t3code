@@ -1,11 +1,20 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import { type DesktopBridge, type DesktopUpdateState } from "@t3tools/contracts";
-import { TriangleAlertIcon } from "lucide-react";
+import { ClockIcon, TriangleAlertIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { type ComponentProps, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import {
+  resolveServerUpdateOffer,
+  serverUpdateMirrorVersionLabel,
+  serverUpdateMirrorWaitingLabel,
+} from "@t3tools/client-runtime/state/server";
+import { APP_VERSION } from "../../branding";
+import { resolveServerSelfUpdateCapability, resolveVersionMismatch } from "../../versionSkew";
+import { useServerUpdate } from "../ServerUpdateAction";
+import { Button } from "../ui/button";
 import { isElectron } from "../../env";
 import { m } from "../../i18n/messages";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
@@ -241,6 +250,43 @@ function SidebarUpdateControl() {
     state && action !== "none" ? getDesktopUpdateDownloadedVersion(state) : null;
   const everything = useUpdateEverything(localUpdateVersion);
   const checkProviderUpdates = useCheckProviderUpdates();
+  const updateServer = useServerUpdate();
+  const waitingForMirror = everything.machines.flatMap((machine) => {
+    const config = machine.serverConfig;
+    if (
+      !config ||
+      !machine.connected ||
+      machine.hostedByThisApp ||
+      machine.updateState.status === "running" ||
+      managedUpdatesDenial(config.managedPolicy, messages) !== undefined
+    )
+      return [];
+    const rejected =
+      machine.updateState.status === "failed" &&
+      machine.updateState.mirrorMissingVersion !== undefined
+        ? machine.updateState
+        : null;
+    const requestedVersion = localUpdateVersion ?? APP_VERSION;
+    if (
+      rejected === null &&
+      (config.updateMirror === undefined ||
+        resolveVersionMismatch(config.environment.serverVersion, requestedVersion) === null)
+    )
+      return [];
+    const offer = resolveServerUpdateOffer(config, requestedVersion, machine.updateState);
+    if (offer.status !== "waiting-for-mirror") return [];
+    const selfUpdate = resolveServerSelfUpdateCapability(config);
+    const retryTarget =
+      rejected && machine.canMaintain && selfUpdate === "boot-service"
+        ? {
+            environmentId: machine.environmentId,
+            serverLabel: machine.label,
+            selfUpdate,
+            targetVersion: rejected.targetVersion,
+          }
+        : null;
+    return [{ machine, mirror: offer.mirror, retryTarget }];
+  });
   const runsEverything = everything.hasUpdates && !isDownloading;
   const run = useUpdateEverythingRun();
   const isRunningEverything = run !== null;
@@ -410,7 +456,8 @@ function SidebarUpdateControl() {
     );
   };
 
-  if (!isElectron && !runsEverything && !isRunningEverything) return null;
+  if (!isElectron && !runsEverything && !isRunningEverything && waitingForMirror.length === 0)
+    return null;
 
   const statusIcon = (
     <DesktopUpdateStatusIcon
@@ -466,6 +513,55 @@ function SidebarUpdateControl() {
             : {})}
         />
         {confirmDialog}
+      </SidebarMenuItem>
+    );
+  }
+
+  if (waitingForMirror.length > 0 && !runsEverything && !showUpdateDetails && !showCheckIcon) {
+    return (
+      <SidebarMenuItem className="@container/sidebar-update ml-auto flex min-w-8 flex-1">
+        <Popover>
+          <PopoverTrigger
+            render={
+              <button
+                type="button"
+                className="ml-auto flex h-8 w-8 items-center justify-center gap-2 rounded-full bg-sidebar-control-surface px-2 text-xs text-sidebar-foreground hover:bg-sidebar-row-hover @min-[8rem]/sidebar-update:w-full"
+                aria-label={gt("Waiting for mirror")}
+              >
+                <span className="hidden min-w-0 flex-1 truncate @min-[8rem]/sidebar-update:block">
+                  <T>Waiting for mirror</T>
+                </span>
+                <ClockIcon className="size-4 shrink-0" aria-hidden="true" />
+              </button>
+            }
+          />
+          <PopoverPopup side="top" align="end" padding="compact" width="sm">
+            <div className="space-y-2 text-xs">
+              {waitingForMirror.map(({ machine, mirror, retryTarget }) => (
+                <div key={machine.environmentId} className="min-w-0">
+                  <div className="truncate font-medium">{machine.label}</div>
+                  <div>{serverUpdateMirrorWaitingLabel(mirror.organization, messages)}</div>
+                  <div className="break-words text-muted-foreground">
+                    {serverUpdateMirrorVersionLabel(mirror.newestVersion, messages)}
+                  </div>
+                  <div className="break-words text-muted-foreground">
+                    {gt("This app is on {version}", { version: APP_VERSION })}
+                  </div>
+                  {retryTarget ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      className="mt-1"
+                      onClick={() => void updateServer(retryTarget)}
+                    >
+                      {gt("Retry update")}
+                    </Button>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          </PopoverPopup>
+        </Popover>
       </SidebarMenuItem>
     );
   }

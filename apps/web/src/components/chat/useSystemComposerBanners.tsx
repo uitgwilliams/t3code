@@ -26,6 +26,7 @@ import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import { ENVIRONMENT_RECONNECT_WARNING_GRACE_MS } from "../ChatView.logic";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
+import { resolveServerUpdateOffer } from "@t3tools/client-runtime/state/server";
 import { ServerUpdateAction, serverUpdateStageLabel } from "../ServerUpdateAction";
 import { useAutoBalanceUpdateBanner } from "./useAutoBalanceUpdateBanner";
 import { ComposerServerUpdateIcon } from "./ComposerServerUpdateStatus";
@@ -156,6 +157,10 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
   const serverUpdateState = useAtomValue(
     serverEnvironment.updateStateAtom(serverUpdateEnvironmentId),
   );
+  const updateOffer =
+    versionMismatch && serverConfig
+      ? resolveServerUpdateOffer(serverConfig, versionMismatch.clientVersion, serverUpdateState)
+      : null;
   const [dismissedServerUpdateState, setDismissedServerUpdateState] = useState<
     typeof serverUpdateState | null
   >(null);
@@ -243,6 +248,10 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       !automaticEnvironment &&
       serverUpdateEnvironmentId &&
       serverUpdateState.status !== "idle" &&
+      !(
+        serverUpdateState.status === "failed" &&
+        serverUpdateState.mirrorMissingVersion !== undefined
+      ) &&
       !serverUpdateFailureDismissed
     ) {
       const updateFailed = serverUpdateState.status === "failed";
@@ -267,7 +276,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
             : serverUpdateStageLabel(serverUpdateState.stage, messages),
         actions: !updateFailed ? (
           disconnectAction
-        ) : !versionMismatch ||
+        ) : updateOffer?.status !== "available" ||
           (versionMismatchSelfUpdate === "desktop-managed" &&
             !versionMismatchDesktopAppUpdate) ? undefined : (
           <ServerUpdateAction
@@ -276,7 +285,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
             selfUpdate={versionMismatchSelfUpdate}
             installation={versionMismatchInstallation}
             desktopAppUpdate={versionMismatchDesktopAppUpdate}
-            targetVersion={versionMismatch.clientVersion}
+            targetVersion={updateOffer.targetVersion}
             label={gt("Retry", { $context: "verb, retries the server update" })}
             variant="ghost"
           />

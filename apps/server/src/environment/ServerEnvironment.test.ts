@@ -11,6 +11,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
+import * as Stream from "effect/Stream";
+import { FetchHttpClient } from "effect/http";
 
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -23,10 +25,15 @@ import {
   RELAY_URL_SECRET,
 } from "../cloud/config.ts";
 import * as ServerConfig from "../config.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 
+const layerUnmanagedEnvironment = ServerEnvironment.layer.pipe(
+  Layer.provide(ManagedPolicy.layerTest()),
+);
+
 const layerServerEnvironment = (baseDir: string) =>
-  ServerEnvironment.layer.pipe(
+  layerUnmanagedEnvironment.pipe(
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
   );
@@ -79,6 +86,52 @@ const makeServerConfig = Effect.fn(function* (baseDir: string) {
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmentLive", (it) => {
+  it.effect("serves the public descriptor while the mirror feed is in flight", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped();
+      const config = yield* makeServerConfig(baseDir);
+      yield* fs.makeDirectory(config.stateDir, { recursive: true });
+      const started = Promise.withResolvers<void>();
+      const respond = Promise.withResolvers<Response>();
+      const layer = ServerEnvironment.layer.pipe(
+        Layer.provide(layerEmptySecretStore),
+        Layer.provide(ServerConfig.layer(config)),
+        Layer.provide(
+          ManagedPolicy.layerTest({
+            schemaVersion: 1,
+            organization: "Example Corp",
+            limits: { updates: { mode: "auto", feedUrl: "https://updates.example.test/" } },
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const environment = yield* ServerEnvironment.ServerEnvironment;
+        yield* Effect.promise(() => started.promise);
+        expect(yield* environment.getDescriptor).not.toHaveProperty("updateMirror");
+        expect(yield* environment.getUpdateMirror!).toEqual({ organization: "Example Corp" });
+
+        respond.resolve(new Response("version: 1.2.0"));
+        const mirror = yield* environment.updateMirrorChanges!.pipe(
+          Stream.filter((mirror) => mirror.newestVersion !== undefined),
+          Stream.runHead,
+        );
+        expect(Option.getOrThrow(mirror)).toEqual({
+          organization: "Example Corp",
+          newestVersion: "1.2.0",
+        });
+        expect(yield* environment.getDescriptor).not.toHaveProperty("updateMirror");
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Environment, {}),
+        Effect.provideService(FetchHttpClient.Fetch, () => {
+          started.resolve();
+          return respond.promise;
+        }),
+      );
+    }),
+  );
+
   it.effect("publishes proven install ownership only for manually updated servers", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -102,7 +155,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
           return yield* environment.getDescriptor;
         }).pipe(
           Effect.provide(
-            ServerEnvironment.layer.pipe(
+            layerUnmanagedEnvironment.pipe(
               Layer.provide(layerEmptySecretStore),
               Layer.provide(ServerConfig.layer({ ...config, mode })),
             ),
@@ -143,7 +196,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
           return yield* environment.getDescriptor;
         }).pipe(
           Effect.provide(
-            ServerEnvironment.layer.pipe(
+            layerUnmanagedEnvironment.pipe(
               Layer.provide(layerEmptySecretStore),
               Layer.provide(
                 ServerConfig.layer({
@@ -337,7 +390,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         prefix: "t3-server-environment-publish-test-",
       });
       const layerTest = Layer.mergeAll(
-        ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer)),
+        layerUnmanagedEnvironment.pipe(Layer.provide(ServerSecretStore.layer)),
         ServerSecretStore.layer,
       ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)));
 
@@ -409,7 +462,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         return yield* probe;
       }).pipe(
         Effect.provide(
-          ServerEnvironment.layer.pipe(
+          layerUnmanagedEnvironment.pipe(
             Layer.provide(layerStallableSecretStore),
             Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
           ),

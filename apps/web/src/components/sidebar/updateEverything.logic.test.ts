@@ -103,6 +103,53 @@ describe("collectServerUpdateTargets", () => {
     ]);
   });
 
+  it("offers only a newer version available on the host's mirror", () => {
+    const mirrored = (id: string, newestVersion?: string) => {
+      const base = machine(id, "0.0.40", "boot-service");
+      const updateMirror = {
+        organization: "Example Corp",
+        ...(newestVersion === undefined ? {} : { newestVersion }),
+      };
+      return {
+        ...base,
+        serverConfig: {
+          ...base.serverConfig!,
+          updateMirror,
+        },
+      };
+    };
+    const rejected = {
+      organization: "Example Corp",
+      newestVersion: "0.0.40",
+      newestVersionAtRequest: "0.0.45",
+    };
+    const missingArchive = {
+      status: "failed",
+      stage: "downloading",
+      fromVersion: "0.0.40",
+      targetVersion: "0.0.45",
+      message: "Mirror archive missing",
+      mirrorMissingVersion: rejected,
+    } as const;
+    const { targets, skipped } = collectServerUpdateTargets(
+      [
+        mirrored("behind", "0.0.40"),
+        mirrored("partial", "0.0.45"),
+        mirrored("ahead", "0.0.55"),
+        mirrored("unknown"),
+        { ...mirrored("race", "0.0.45"), updateState: missingArchive },
+        { ...mirrored("caught-up", "0.0.50"), updateState: missingArchive },
+      ],
+      "0.0.50",
+    );
+    expect(targets.map(({ serverLabel, targetVersion }) => [serverLabel, targetVersion])).toEqual([
+      ["partial", "0.0.45"],
+      ["ahead", "0.0.50"],
+      ["caught-up", "0.0.50"],
+    ]);
+    expect(skipped.map(({ label }) => label)).toEqual(["behind", "unknown", "race"]);
+  });
+
   it("says why a disconnected server was skipped when its connection says", () => {
     const replaced =
       "This address now runs a different G3 Code install (b7a4, not 0359). Remove this connection and add it again.";

@@ -1,9 +1,12 @@
 import {
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
+  UPDATE_MIRROR_CHECK_INTERVAL_MS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  type EnvironmentUpdateMirror,
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
+import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -14,6 +17,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Schedule from "effect/Schedule";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import { FetchHttpClient } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -23,6 +30,8 @@ import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { managedUpdateMirror, readUpdateMirror } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
@@ -49,6 +58,8 @@ export class ServerEnvironment extends Context.Service<
   {
     readonly getEnvironmentId: Effect.Effect<EnvironmentId>;
     readonly getDescriptor: Effect.Effect<ExecutionEnvironmentDescriptor>;
+    readonly getUpdateMirror?: Effect.Effect<EnvironmentUpdateMirror>;
+    readonly updateMirrorChanges?: Stream.Stream<EnvironmentUpdateMirror>;
   }
 >()("t3/environment/ServerEnvironment") {}
 
@@ -209,6 +220,28 @@ export const make = Effect.gen(function* () {
     serverConfig.desktopAppUpdate === true &&
     serverConfig.desktopTelemetryControlFd !== undefined;
 
+  const policy = yield* ManagedPolicy.ManagedPolicy;
+  const mirror =
+    serverSelfUpdate === "desktop-managed" ? undefined : managedUpdateMirror(policy.document);
+  const updateMirror =
+    mirror === undefined
+      ? undefined
+      : yield* SubscriptionRef.make<EnvironmentUpdateMirror>({ organization: mirror.organization });
+  if (mirror !== undefined && updateMirror !== undefined) {
+    yield* readUpdateMirror(mirror, cliReleaseChannelOf(packageJson.version)).pipe(
+      Effect.tap((next) =>
+        SubscriptionRef.get(updateMirror).pipe(
+          Effect.flatMap((current) =>
+            current.newestVersion === next.newestVersion
+              ? Effect.void
+              : SubscriptionRef.set(updateMirror, next),
+          ),
+        ),
+      ),
+      Effect.repeat(Schedule.spaced(UPDATE_MIRROR_CHECK_INTERVAL_MS)),
+      Effect.forkScoped,
+    );
+  }
   const databaseMigration = databaseMigrationHead(serverConfig.dbPath);
   const descriptor: ExecutionEnvironmentDescriptor = {
     environmentId,
@@ -348,6 +381,12 @@ export const make = Effect.gen(function* () {
 
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
+    ...(updateMirror === undefined
+      ? {}
+      : {
+          getUpdateMirror: SubscriptionRef.get(updateMirror),
+          updateMirrorChanges: SubscriptionRef.changes(updateMirror),
+        }),
     getDescriptor: agentActivityPublishing.pipe(
       Effect.map((agentActivityPublishing) => ({
         ...descriptor,
@@ -361,5 +400,5 @@ export const layerIdentity = Layer.effect(ServerEnvironmentIdentity, makeIdentit
 
 export const layer = Layer.effect(ServerEnvironment, make).pipe(
   Layer.provideMerge(layerIdentity),
-  Layer.provide(ProcessRunner.layer),
+  Layer.provide(Layer.merge(ProcessRunner.layer, FetchHttpClient.layer)),
 );

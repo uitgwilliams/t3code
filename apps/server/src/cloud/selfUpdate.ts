@@ -32,7 +32,11 @@ import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as DesktopUpdateMarker from "../desktopUpdate/DesktopUpdateMarker.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
-import { managedUpdateMirror, managedUpdateRefusal } from "../policy/managedUpdates.ts";
+import {
+  managedUpdateMirror,
+  managedUpdateRefusal,
+  readUpdateMirror,
+} from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import {
   ensurePinnedRuntimeInstalled,
@@ -234,27 +238,37 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
             launcherProtocol,
           }),
       }).pipe(
-        Effect.mapError((error) => {
-          if (error._tag === "PinnedRuntimePreflightBlockedError") {
-            return failWith(error.reason, error);
-          }
-          if (mirror !== undefined && isUnpublishedRelease(error)) {
-            return failWith(
-              `${mirror.organization}'s update mirror has no t3@${targetVersion} for this machine.`,
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            if (error._tag === "PinnedRuntimePreflightBlockedError") {
+              return yield* failWith(error.reason, error);
+            }
+            if (mirror !== undefined && isUnpublishedRelease(error)) {
+              const mirrorStatus = yield* readUpdateMirror(
+                mirror,
+                cliReleaseChannelOf(packageJson.version),
+              ).pipe(
+                Effect.provideService(HttpClient.HttpClient, httpClient),
+                Effect.provideService(HostProcess.Platform, platform),
+                Effect.provideService(HostProcess.Architecture, arch),
+              );
+              return yield* new ServerSelfUpdateError({
+                reason: `${mirror.organization}'s update mirror has no t3@${targetVersion} for this machine.`,
+                mirrorMissingVersion: mirrorStatus,
+              });
+            }
+            const downloadFailure = [
+              error.httpStatus === undefined ? undefined : `HTTP ${error.httpStatus}`,
+              error.downloadHost === undefined ? undefined : `from ${error.downloadHost}`,
+            ]
+              .filter((part) => part !== undefined)
+              .join(" ");
+            return yield* failWith(
+              `Could not prepare t3@${targetVersion} while ${error.step}${downloadFailure ? ` (${downloadFailure})` : ""}.`,
               error,
             );
-          }
-          const downloadFailure = [
-            error.httpStatus === undefined ? undefined : `HTTP ${error.httpStatus}`,
-            error.downloadHost === undefined ? undefined : `from ${error.downloadHost}`,
-          ]
-            .filter((part) => part !== undefined)
-            .join(" ");
-          return failWith(
-            `Could not prepare t3@${targetVersion} while ${error.step}${downloadFailure ? ` (${downloadFailure})` : ""}.`,
-            error,
-          );
-        }),
+          }),
+        ),
       );
 
       if (input.stageOnly === true) {

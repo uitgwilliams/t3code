@@ -247,6 +247,38 @@ it.effect("resends late editors without rolling back updates already sent", () =
   }),
 );
 
+it.effect("refreshes mirror metadata in live server config when the feed changes", () =>
+  Effect.gen(function* () {
+    const mirror = { organization: "Example Corp", newestVersion: "1.1.0" };
+    const environment: ServerConfig["environment"] = {
+      environmentId: EnvironmentId.make("mirror-host"),
+      label: "Mirror host",
+      platform: { os: "linux", arch: "x64" },
+      serverVersion: "1.1.0",
+      capabilities: { repositoryIdentity: false },
+    };
+    const updatedMirror = { ...mirror, newestVersion: "1.2.0" };
+    const events = yield* withLateConfigDiscovery(
+      snapshotConfig({ environment, updateMirror: mirror }),
+      Stream.empty,
+      {
+        resolveAvailableEditors: () => Effect.succeed([]),
+        resolveFileManagerRevealKind: () => Effect.undefined,
+      },
+      { resolveTargets: () => Effect.succeed([]) },
+      { resolve: () => Effect.succeed([]) },
+      Stream.make(mirror, updatedMirror, updatedMirror),
+    ).pipe(Stream.runCollect);
+    assert.deepEqual(Array.from(events), [
+      {
+        version: 1,
+        type: "snapshot",
+        config: snapshotConfig({ environment, updateMirror: updatedMirror }),
+      },
+    ]);
+  }),
+);
+
 it.effect("resends a reveal kind and remote targets that outlast the snapshot timeout", () =>
   Effect.gen(function* () {
     const targets = [{ kind: "mdns" as const, host: "test.local" }];
@@ -1495,6 +1527,18 @@ it.live.each([
     }).pipe(Effect.scoped),
 );
 
+const configTestEnvironmentId = EnvironmentId.make("config-test");
+const layerConfigTestServerEnvironment = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+  getEnvironmentId: Effect.succeed(configTestEnvironmentId),
+  getDescriptor: Effect.succeed({
+    environmentId: configTestEnvironmentId,
+    label: "Config test",
+    platform: { os: "linux", arch: "x64" },
+    serverVersion: "0.0.0",
+    capabilities: { repositoryIdentity: false },
+  } satisfies ServerConfig["environment"]),
+});
+
 it.effect.each([
   "pending",
   "cached",
@@ -1580,15 +1624,7 @@ it.effect.each([
           namedProjectsRoot: process.cwd(),
         }),
         Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-        Layer.mock(ServerEnvironment.ServerEnvironment)({
-          getDescriptor: Effect.succeed({
-            environmentId: EnvironmentId.make("config-test"),
-            label: "Config test",
-            platform: { os: "linux", arch: "x64" },
-            serverVersion: "0.0.0",
-            capabilities: { repositoryIdentity: false },
-          }),
-        }),
+        layerConfigTestServerEnvironment,
         Layer.mock(EnvironmentAuth.EnvironmentAuth)({
           getDescriptor: () =>
             Effect.succeed({
@@ -1961,15 +1997,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
         namedProjectsRoot: process.cwd(),
       }),
       Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-      Layer.mock(ServerEnvironment.ServerEnvironment)({
-        getDescriptor: Effect.succeed({
-          environmentId: EnvironmentId.make("config-test"),
-          label: "Config test",
-          platform: { os: "linux", arch: "x64" },
-          serverVersion: "0.0.0",
-          capabilities: { repositoryIdentity: false },
-        }),
-      }),
+      layerConfigTestServerEnvironment,
       Layer.mock(EnvironmentAuth.EnvironmentAuth)({
         getDescriptor: () =>
           Effect.succeed({

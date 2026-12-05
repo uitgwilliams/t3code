@@ -13,6 +13,7 @@ import {
   type ServerLifecycleStreamEvent,
   type ServerLifecycleWelcomePayload,
   type ServerSelfUpdateOutcome,
+  UPDATE_MIRROR_CHECK_INTERVAL_MS,
   WS_METHODS,
   CALM_HOST_PRESSURE,
 } from "@t3tools/contracts";
@@ -64,6 +65,7 @@ import {
   nudgeReconnectDuringUpdateRestart,
   resolveServerConfigValue,
   resolveServerWelcomeState,
+  resolveServerUpdateOffer,
   resolveServerUpdateProgressResult,
   serverUpdateStateForProgressEvent,
   serverUpdateStateAtom,
@@ -1587,30 +1589,39 @@ describe("launcher update resume", () => {
     readonly accepting: Stream.Stream<ServerLifecycleStreamEvent>;
     readonly resumed: Stream.Stream<ServerLifecycleStreamEvent>;
     readonly reconnectAfterBaseline?: boolean;
+    readonly config?: ServerConfig;
+    readonly rejection?: ServerSelfUpdateError;
   }) {
+    const config = host.config ?? UPDATE_CONFIG;
     const started = yield* Deferred.make<void>();
     const resumeSubscribed = yield* Deferred.make<void>();
     let acknowledged = false;
     const client = {
       [WS_METHODS.subscribeServerConfig]: () => Stream.never,
       [WS_METHODS.serverUpdateServerWithProgress]: () =>
-        Stream.fromEffect(
-          Deferred.succeed(started, undefined).pipe(
-            Effect.andThen(
-              Effect.sync(() => {
-                acknowledged = true;
-                return {
-                  type: "complete" as const,
-                  result: {
-                    targetVersion: "0.0.31",
-                    method: "boot-service" as const,
-                    updateId: "update-1",
-                  },
-                };
-              }),
+        host.rejection !== undefined
+          ? Stream.fromEffect(
+              Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Effect.fail(host.rejection)),
+              ),
+            )
+          : Stream.fromEffect(
+              Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    acknowledged = true;
+                    return {
+                      type: "complete" as const,
+                      result: {
+                        targetVersion: "0.0.31",
+                        method: "boot-service" as const,
+                        updateId: "update-1",
+                      },
+                    };
+                  }),
+                ),
+              ),
             ),
-          ),
-        ),
       [WS_METHODS.subscribeServerLifecycle]: () => {
         const events = acknowledged
           ? Deferred.succeed(resumeSubscribed, undefined).pipe(Effect.as(host.resumed))
@@ -1626,7 +1637,7 @@ describe("launcher update resume", () => {
     } as unknown as WsRpcProtocolClient;
     const updateSession = (): RpcSession => ({
       ...session(client),
-      initialConfig: Effect.succeed(UPDATE_CONFIG),
+      initialConfig: Effect.succeed(config),
     });
     const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
       target: TARGET,
@@ -1672,7 +1683,7 @@ describe("launcher update resume", () => {
         Layer.succeed(Scheduler.Scheduler, yield* Scheduler.Scheduler),
       ),
     );
-    const initialConfigValueAtom = Atom.make(UPDATE_CONFIG);
+    const initialConfigValueAtom = Atom.make(config);
     const atoms = createServerEnvironmentAtoms(runtime, {
       initialConfigValueAtom: () => initialConfigValueAtom,
     });
@@ -1695,6 +1706,12 @@ describe("launcher update resume", () => {
       started: Deferred.await(started),
       resumeSubscribed: Deferred.await(resumeSubscribed),
       state: () => registry.get(updateStateAtom),
+      visibleState: () => registry.get(atoms.updateStateAtom(TARGET.environmentId)),
+      updateStateChanges: AtomRegistry.toStream(
+        registry,
+        atoms.updateStateAtom(TARGET.environmentId),
+      ),
+      setConfig: (config: ServerConfig) => registry.set(initialConfigValueAtom, config),
     };
   });
 
@@ -1705,6 +1722,55 @@ describe("launcher update resume", () => {
     targetVersion: "0.0.31",
     message: "The service launcher resumed without committing the requested server version.",
   };
+
+  it.effect.each(["same version", "newer version"] as const)(
+    "restores a rejected mirror offer with $0",
+    (pollResult) =>
+      Effect.gen(function* () {
+        const mirror = { organization: "Example Corp", newestVersion: "0.0.31" };
+        const config = { ...UPDATE_CONFIG, updateMirror: mirror };
+        const update = yield* launchUpdate({
+          config,
+          accepting: Stream.make(ACCEPTING),
+          resumed: Stream.never,
+          rejection: new ServerSelfUpdateError({
+            reason: "Mirror archive missing",
+            mirrorMissingVersion: mirror,
+          }),
+        });
+        const states = yield* Stream.toQueue(
+          update.updateStateChanges.pipe(Stream.dropWhile((state) => state.status !== "failed")),
+          { capacity: "unbounded" },
+        );
+        const waiting = yield* Stream.fromQueue(states).pipe(
+          Stream.filter((state) => state.status === "failed"),
+          Stream.runHead,
+        );
+        expect(resolveServerUpdateOffer(config, "0.0.31", Option.getOrThrow(waiting)).status).toBe(
+          "waiting-for-mirror",
+        );
+
+        const latestConfig =
+          pollResult === "same version"
+            ? config
+            : { ...config, updateMirror: { ...mirror, newestVersion: "0.0.32" } };
+        if (pollResult === "same version") {
+          yield* TestClock.adjust(UPDATE_MIRROR_CHECK_INTERVAL_MS - 1);
+          expect(update.visibleState().status).toBe("failed");
+          yield* TestClock.adjust(1);
+        } else {
+          yield* Effect.sync(() => update.setConfig(latestConfig));
+        }
+        const ready = yield* Stream.fromQueue(states).pipe(
+          Stream.filter((state) => state.status === "idle"),
+          Stream.runHead,
+        );
+        expect(resolveServerUpdateOffer(latestConfig, "0.0.31", Option.getOrThrow(ready))).toEqual({
+          status: "available",
+          targetVersion: "0.0.31",
+        });
+      }),
+  );
 
   it.effect("fails promptly when a server the launcher did not start comes back", () =>
     Effect.gen(function* () {

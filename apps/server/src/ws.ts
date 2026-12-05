@@ -369,6 +369,7 @@ export const withLateConfigDiscovery = <E, R>(
   launcher: EditorDiscovery,
   remoteOpenTargets: RemoteOpenTargets.RemoteOpenTargets["Service"],
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
+  updateMirrorChanges: ServerEnvironment.ServerEnvironment["Service"]["updateMirrorChanges"] = Stream.empty,
 ) => {
   const lateEditorConfig = Stream.fromEffect(launcher.resolveAvailableEditors()).pipe(
     Stream.filter(
@@ -401,10 +402,14 @@ export const withLateConfigDiscovery = <E, R>(
     Stream.map((endpoints) => ({ type: "directEndpointsResolved" as const, endpoints })),
   );
 
-  return Stream.merge(
-    liveUpdates,
-    Stream.merge(lateEditorConfig, Stream.merge(lateRemoteOpenTargets, lateDirectEndpoints)),
-  ).pipe(
+  const discoveries = Stream.merge(
+    lateEditorConfig,
+    Stream.merge(lateRemoteOpenTargets, lateDirectEndpoints),
+  );
+  const mirrorUpdates = updateMirrorChanges.pipe(
+    Stream.map((updateMirror) => ({ type: "updateMirrorResolved" as const, updateMirror })),
+  );
+  return Stream.merge(liveUpdates, Stream.merge(discoveries, mirrorUpdates)).pipe(
     Stream.mapAccum(
       (): ClientServerConfig => config,
       (current, event): readonly [ClientServerConfig, ReadonlyArray<ServerConfigStreamEvent>] => {
@@ -428,6 +433,19 @@ export const withLateConfigDiscovery = <E, R>(
               return [current, []];
             }
             const next = { ...current, directEndpoints: event.endpoints };
+            return [next, [{ version: 1, type: "snapshot", config: next }]];
+          }
+          case "updateMirrorResolved": {
+            if (
+              current.updateMirror?.newestVersion === event.updateMirror.newestVersion &&
+              current.updateMirror?.organization === event.updateMirror.organization
+            ) {
+              return [current, []];
+            }
+            const next = {
+              ...current,
+              updateMirror: event.updateMirror,
+            };
             return [next, [{ version: 1, type: "snapshot", config: next }]];
           }
           case "keybindingsUpdated":
@@ -2002,6 +2020,7 @@ export const layerWsRpc = (
           settingsClient,
         );
         const environment = yield* serverEnvironment.getDescriptor;
+        const updateMirror = yield* serverEnvironment.getUpdateMirror ?? Effect.undefined;
         const auth = yield* serverAuth.getDescriptor();
         const scratchWorkspaceRoot = yield* managedFolders.scratchRoot;
         const lastEventLoopStall = yield* eventLoopMonitor.latestNoticeableStall;
@@ -2062,6 +2081,7 @@ export const layerWsRpc = (
           ...(serverSettings.managedPolicy === undefined
             ? {}
             : { managedPolicy: serverSettings.managedPolicy }),
+          ...(updateMirror === undefined ? {} : { updateMirror }),
           shellResumeCompletionMarker: true,
           shellThreadFamilies: true,
           threadLinkMetadata: true,
@@ -3905,6 +3925,7 @@ export const layerWsRpc = (
                   resolveTargets: () => Fiber.join(remoteTargets),
                 },
                 { resolve: () => Fiber.join(directResult) },
+                serverEnvironment.updateMirrorChanges,
               );
               return Stream.concat(
                 rpcInitialItems([

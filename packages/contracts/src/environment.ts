@@ -237,6 +237,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 
+export const EnvironmentUpdateMirror = Schema.Struct({
+  organization: TrimmedNonEmptyString,
+  newestVersion: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type EnvironmentUpdateMirror = typeof EnvironmentUpdateMirror.Type;
+
 export const ExecutionEnvironmentDescriptor = Schema.Struct({
   environmentId: EnvironmentId,
   label: TrimmedNonEmptyString,

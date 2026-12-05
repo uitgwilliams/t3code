@@ -1,5 +1,12 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
+import {
+  resolveServerUpdateOffer,
+  serverUpdateFailureText,
+  serverUpdateMirrorVersionLabel,
+  serverUpdateMirrorWaitingLabel,
+  serverUpdateMissingMirror,
+} from "@t3tools/client-runtime/state/server";
+import Constants from "expo-constants";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtom, useAtomValue } from "@effect/atom-react";
@@ -73,7 +80,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const outdated =
     useAtomValue(environmentPresentations.presentationAtom(environmentId))?.entry
       .serverUpdateRequired === true;
-  const updateServer = useAtomCommand(serverEnvironment.updateServer);
+  const updateServer = useAtomCommand(serverEnvironment.updateServer, { reportFailure: false });
   const updateProvider = useAtomCommand(serverEnvironment.updateProvider);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders);
   const [connectionExpanded, setConnectionExpanded] = useState(false);
@@ -101,6 +108,24 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const disabled = !allowed || busy;
   const version = config?.environment.serverVersion;
   const checkedRelease = release?.fromVersion === version ? release : null;
+  const mirror = config?.updateMirror;
+  const mirrorOffer =
+    config &&
+    (mirror !== undefined ||
+      (updateState.status === "failed" && updateState.mirrorMissingVersion !== undefined))
+      ? resolveServerUpdateOffer(
+          config,
+          mirror?.newestVersion ?? config.environment.serverVersion,
+          updateState,
+        )
+      : null;
+  const availableVersion =
+    mirrorOffer === null
+      ? checkedRelease?.targetVersion
+      : mirrorOffer.status === "available"
+        ? mirrorOffer.targetVersion
+        : null;
+  const appVersion = Constants.expoConfig?.version;
   const capabilities = config?.environment.capabilities;
   const managedPolicy = config?.managedPolicy;
   const supportUrl = managedPolicy?.supportUrl;
@@ -126,8 +151,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
     }
   }
 
-  function requestServerUpdate() {
-    const targetVersion = checkedRelease?.targetVersion;
+  function requestServerUpdate(targetVersion: string | null | undefined) {
     if (disabled || !targetVersion || !capabilities || !supportsEnvironmentUpdate(capabilities))
       return;
     Dialog.alert(
@@ -163,7 +187,11 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                 environmentId,
                 input: { targetVersion },
               });
-              if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
+              if (AsyncResult.isFailure(result)) {
+                const error = squashAtomCommandFailure(result);
+                if (serverUpdateMissingMirror(error) !== undefined) return;
+                throw error;
+              }
               setNotice(gt("Updated to {version}.", { version: result.value.targetVersion }));
             }),
         },
@@ -277,21 +305,42 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                           ? gt("Restarting and reconnecting…")
                           : gt("Downloading update…")}
                       </Text>
+                    ) : mirrorOffer?.status === "waiting-for-mirror" && !updatesDenial ? (
+                      <>
+                        <Text className="text-sm text-foreground-muted">
+                          {serverUpdateMirrorWaitingLabel(
+                            mirrorOffer.mirror.organization,
+                            messages,
+                          )}
+                        </Text>
+                        <Text className="text-sm text-foreground-muted">
+                          {serverUpdateMirrorVersionLabel(
+                            mirrorOffer.mirror.newestVersion,
+                            messages,
+                          )}
+                        </Text>
+                        {appVersion ? (
+                          <Text className="text-sm text-foreground-muted">
+                            {gt("This app is on {version}", { version: appVersion })}
+                          </Text>
+                        ) : null}
+                      </>
                     ) : updateState.status === "failed" ? (
                       <Text selectable className="text-sm text-danger-foreground">
                         {serverUpdateFailureText(updateState, messages)}
                       </Text>
                     ) : null}
-                    {checkedRelease && !updatesDenial ? (
+                    {(availableVersion || (mirrorOffer === null && checkedRelease)) &&
+                    !updatesDenial ? (
                       <Text className="text-sm text-foreground-muted">
-                        {checkedRelease.targetVersion
+                        {availableVersion
                           ? gt("Version {version} is available.", {
-                              version: checkedRelease.targetVersion,
+                              version: availableVersion,
                             })
                           : gt("You are up to date.")}
                       </Text>
                     ) : null}
-                    {checkedRelease?.targetVersion &&
+                    {availableVersion &&
                     !updatesDenial &&
                     !supportsEnvironmentUpdate(config.environment.capabilities) ? (
                       <Text className="text-sm text-foreground-muted">
@@ -312,7 +361,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       onPress={() => void tryOpenExternalUrl(supportUrl)}
                     />
                   ) : null}
-                  {updatesDenial ? null : (
+                  {updatesDenial || mirrorOffer !== null ? null : (
                     <SettingsActionRow
                       icon="arrow.clockwise"
                       label={gt("Check for updates")}
@@ -329,15 +378,27 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       }}
                     />
                   )}
-                  {checkedRelease?.targetVersion &&
+                  {mirrorOffer?.status === "waiting-for-mirror" &&
+                  updateState.status === "failed" &&
+                  updateState.mirrorMissingVersion !== undefined &&
+                  !updatesDenial &&
+                  supportsEnvironmentUpdate(config.environment.capabilities) ? (
+                    <SettingsActionRow
+                      icon="arrow.clockwise"
+                      label={gt("Retry update")}
+                      disabled={disabled}
+                      onPress={() => requestServerUpdate(updateState.targetVersion)}
+                    />
+                  ) : null}
+                  {availableVersion &&
                   !updatesDenial &&
                   supportsEnvironmentUpdate(config.environment.capabilities) ? (
                     <SettingsActionRow
                       icon="arrow.up.circle"
-                      label={gt("Update to {version}", { version: checkedRelease.targetVersion })}
+                      label={gt("Update to {version}", { version: availableVersion })}
                       disabled={disabled}
                       loading={pending === "server" || running}
-                      onPress={requestServerUpdate}
+                      onPress={() => requestServerUpdate(availableVersion)}
                     />
                   ) : null}
                 </SettingsSection>
