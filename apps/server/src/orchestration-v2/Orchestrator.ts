@@ -15736,6 +15736,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 providerThreadId: providerThread.id,
                 providerTurnId: turn.id,
                 linkedTaskRunIds,
+                backgroundOnly: true,
               },
             } satisfies PendingOrchestrationEffectV2,
           ]);

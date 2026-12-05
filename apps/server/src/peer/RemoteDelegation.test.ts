@@ -8,6 +8,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestratorMcpThreadReadInput,
   ProjectId,
@@ -871,6 +872,9 @@ const makeLaptop = (
 /** The box's own real orchestration (its own in-memory SQLite), with no provider process. */
 const makeBoxState = Effect.gen(function* () {
   const interrupts = yield* Ref.make<ReadonlyArray<ProviderTurnId>>([]);
+  const onInterrupt = yield* Ref.make<(turnId: ProviderTurnId) => Effect.Effect<void>>(
+    () => Effect.void,
+  );
   const boxAdapter = {
     ...adapter,
     openSession: (input) =>
@@ -898,7 +902,10 @@ const makeBoxState = Effect.gen(function* () {
           startTurn: () => Effect.void,
           steerTurn: () => Effect.void,
           interruptTurn: ({ providerTurnId }) =>
-            Ref.update(interrupts, (current) => [...current, providerTurnId]),
+            Ref.update(interrupts, (current) => [...current, providerTurnId]).pipe(
+              Effect.andThen(Ref.get(onInterrupt)),
+              Effect.flatMap((handle) => handle(providerTurnId)),
+            ),
           respondToRuntimeRequest: () => Effect.void,
           readThreadSnapshot: () => Effect.die("unused"),
           rollbackThread: () => Effect.die("unused"),
@@ -936,6 +943,7 @@ const makeBoxState = Effect.gen(function* () {
     sink: Context.get(state, EventSink.EventSinkV2),
     worker: Context.get(state, EffectWorker.OrchestrationEffectWorkerV2),
     interrupts,
+    onInterrupt,
     sessions: Context.get(state, ProviderSessionManager.ProviderSessionManagerV2),
   };
 });
@@ -3117,7 +3125,10 @@ const linkedWatchScenarios = [
   "cancel pending background work after the session ends",
   "interrupt pending background work on a separate provider thread",
   "preserve pending background work on a shared provider thread",
+  "interrupt a running task with another task's background work on the same provider thread",
   "cancel a watch from a link card wake",
+  "cancel a subagent notification wake with its owning task",
+  "recover a re-dispatched monitor wake's owner from its watch",
   "stop an idle child",
   "deliver a merge wake",
 ] as const;
@@ -3221,7 +3232,11 @@ it.effect.each(linkedWatchScenarios)(
           return task;
         });
         const first = yield* followUp(11);
-        const descendant = scenario === "cancel one task" ? yield* delegate(first.runId) : null;
+        const descendant =
+          scenario === "cancel one task" ||
+          scenario === "cancel a subagent notification wake with its owning task"
+            ? yield* delegate(first.runId)
+            : null;
         const firstRun = (yield* child).runs.find((run) => run.id === first.runId)!;
         const card = {
           type: "link_request.record" as const,
@@ -3338,7 +3353,7 @@ it.effect.each(linkedWatchScenarios)(
           });
           const cancelled = yield* a.call("task_cancel", { taskId: first.taskId });
           expect(cancelled.isError, JSON.stringify(cancelled.content)).toBe(false);
-          if (liveSession) yield* box_.worker.drain();
+          yield* box_.worker.drain();
           expect(yield* Ref.get(box_.interrupts)).toEqual(
             liveSession && !sharedThread ? [providerTurnId] : [],
           );
@@ -3348,6 +3363,112 @@ it.effect.each(linkedWatchScenarios)(
           expect(pending.sort()).toEqual(
             liveSession && sharedThread ? ["first", "sibling"] : ["sibling"],
           );
+        } else if (
+          scenario ===
+          "interrupt a running task with another task's background work on the same provider thread"
+        ) {
+          const second = yield* followUp(12);
+          const { runs, attempts, providerThreads } = yield* child;
+          const run = runs.find((row) => row.id === second.runId)!;
+          const attempt = attempts.find((row) => row.id === run.activeAttemptId)!;
+          const providerThread = providerThreads.find((row) => row.id === run.providerThreadId)!;
+          expect(providerThread.id).toBe(firstRun.providerThreadId);
+          yield* box_.sessions.open({
+            threadId: remoteId,
+            providerSessionId: providerThread.providerSessionId!,
+            modelSelection,
+            runtimePolicy: {
+              cwd: process.cwd(),
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            },
+          });
+          const now = yield* DateTime.now;
+          const backgroundTask = {
+            kind: "command",
+            taskId: "first",
+            runId: first.runId,
+            awaited: true,
+          } as const;
+          const turn = {
+            id: ProviderTurnId.make("turn:box:second"),
+            providerThreadId: providerThread.id,
+            nodeId: run.rootNodeId!,
+            runAttemptId: attempt.id,
+            nativeTurnRef: null,
+            ordinal: 2,
+            status: "running",
+            startedAt: now,
+            completedAt: null,
+          } satisfies OrchestrationV2ProviderTurn;
+          const event = {
+            threadId: remoteId,
+            runId: run.id,
+            occurredAt: now,
+          };
+          yield* box_.sink.write({
+            events: [
+              {
+                ...event,
+                id: EventId.make("event:box:shared-background-roster"),
+                type: "provider-thread.updated",
+                payload: { ...providerThread, pendingBackgroundTasks: [backgroundTask] },
+              },
+              {
+                ...event,
+                id: EventId.make("event:box:second-run-started"),
+                type: "run.updated",
+                payload: { ...run, status: "running", startedAt: now },
+              },
+              {
+                ...event,
+                id: EventId.make("event:box:second-attempt-started"),
+                type: "run-attempt.updated",
+                payload: { ...attempt, status: "running", startedAt: now },
+              },
+              {
+                ...event,
+                id: EventId.make("event:box:second-turn-started"),
+                type: "provider-turn.updated",
+                payload: turn,
+              },
+            ],
+          });
+          // Report termination from the fake provider as soon as it receives the interrupt.
+          yield* Ref.set(box_.onInterrupt, (turnId) =>
+            turnId === turn.id
+              ? box_.sink
+                  .write({
+                    events: [
+                      {
+                        ...event,
+                        id: EventId.make("event:box:second-turn-ended"),
+                        type: "provider-turn.updated",
+                        payload: { ...turn, status: "interrupted", completedAt: now },
+                      },
+                      {
+                        ...event,
+                        id: EventId.make("event:box:second-attempt-ended"),
+                        type: "run-attempt.updated",
+                        payload: { ...attempt, status: "interrupted", completedAt: now },
+                      },
+                    ],
+                  })
+                  .pipe(Effect.asVoid, Effect.orDie)
+              : Effect.void,
+          );
+
+          const cancelled = yield* a.call("task_cancel", { taskId: second.taskId });
+          expect(cancelled.isError, JSON.stringify(cancelled.content)).toBe(false);
+          yield* box_.worker.drain();
+
+          expect(yield* Ref.get(box_.interrupts)).toEqual([turn.id]);
+          const after = yield* child;
+          expect(after.runs.find((row) => row.id === second.runId)?.status).toBe("interrupted");
+          expect(
+            after.providerThreads.find((row) => row.id === providerThread.id)
+              ?.pendingBackgroundTasks,
+          ).toEqual([backgroundTask]);
         } else if (scenario === "cancel a watch from a link card wake") {
           yield* box_.orchestrator.dispatch({
             ...card,
@@ -3373,6 +3494,58 @@ it.effect.each(linkedWatchScenarios)(
           expect(
             (yield* child).thread.pullRequests?.find((link) => link.number === 13)?.watch,
           ).toBeUndefined();
+        } else if (
+          scenario === "cancel a subagent notification wake with its owning task" ||
+          scenario === "recover a re-dispatched monitor wake's owner from its watch"
+        ) {
+          const sibling = yield* followUp(12);
+          yield* finish(sibling.runId, "Watching PR #12.");
+          const watch = (yield* child).thread.pullRequests?.find(
+            (link) => link.number === 11,
+          )?.watch;
+          expect(watch?.delegatedTaskId).toBe(firstRun.delegatedTaskId);
+          expect(firstRun.delegatedTaskId).toBeDefined();
+          const messageId = MessageId.make("message:box:notification-wake");
+          yield* box_.orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("command:box:notification-wake"),
+            threadId: remoteId,
+            messageId,
+            text: "The check passed.",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            notification: {
+              source:
+                descendant !== null
+                  ? { kind: "subagent", childThreadId: descendant.childThreadId! }
+                  : {
+                      kind: "monitor",
+                      pullRequest: {
+                        ...prKey(11),
+                        watchStartedAt: watch!.startedAt,
+                        headSha: watch!.headSha ?? null,
+                      },
+                    },
+              summary: "Check passed",
+              outcome: "completed",
+            },
+          });
+          const wakeRun = (yield* child).runs.find((row) => row.userMessageId === messageId);
+          expect(wakeRun).toMatchObject({
+            delegatedTaskId: firstRun.delegatedTaskId,
+            status: "starting",
+          });
+
+          const cancelled = yield* a.call("task_cancel", { taskId: first.taskId });
+          expect(cancelled.isError, JSON.stringify(cancelled.content)).toBe(false);
+          const after = yield* child;
+          expect(after.runs.find((row) => row.id === wakeRun!.id)?.status).toBe("interrupted");
+          expect(after.runs.find((row) => row.id === sibling.runId)?.status).toBe("completed");
+          expect(
+            after.thread.pullRequests?.find((link) => link.number === 12)?.watch,
+          ).toBeDefined();
         } else if (descendant !== null) {
           const sibling = yield* followUp(12);
           const siblingDescendant = yield* delegate(sibling.runId);

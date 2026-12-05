@@ -123,14 +123,14 @@ export const layerExecutor: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectionMaintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
     const settings = yield* ServerSettings.ServerSettingsService;
-    const canInterruptLinkedTask = Effect.fn("EffectWorker.canInterruptLinkedTask")(function* (
+    const canInterruptBackground = Effect.fn("EffectWorker.canInterruptBackground")(function* (
       threadId: EffectOutbox.OrchestrationEffectV2["threadId"],
       request: Extract<
         EffectOutbox.OrchestrationEffectRequestV2,
         { type: "provider-turn.interrupt" }
       >,
     ) {
-      if (request.linkedTaskRunIds === undefined) return true;
+      if (request.backgroundOnly !== true || request.linkedTaskRunIds === undefined) return true;
       const scope = new Set(request.linkedTaskRunIds);
       const { providerThreads, runs, turnItems } = yield* threads.getThreadRecords(
         threadId,
@@ -403,7 +403,7 @@ export const layerExecutor: Layer.Layer<
                         }),
                 ),
               );
-            return canInterruptLinkedTask(effect.threadId, request).pipe(
+            return canInterruptBackground(effect.threadId, request).pipe(
               Effect.flatMap((canInterrupt) => (canInterrupt ? interrupt : Effect.void)),
               Effect.mapError(
                 (cause) =>
