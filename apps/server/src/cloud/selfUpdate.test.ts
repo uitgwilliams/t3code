@@ -42,6 +42,9 @@ const releaseHttpClient = (order: string[], urls: string[], beforeDownload?: Eff
   HttpClient.make((request) =>
     Effect.gen(function* () {
       urls.push(request.url);
+      if (request.url.endsWith(".yml")) {
+        return HttpClientResponse.fromWeb(request, new Response("version: 1.1.0"));
+      }
       if (request.url.endsWith("/SHA256SUMS")) {
         const digest = yield* Effect.promise(() => crypto.subtle.digest("SHA-256", archiveBytes));
         const hex = Array.from(new Uint8Array(digest), (byte) =>
@@ -302,14 +305,17 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       ).toBe("Example Corp manages T3 Code updates. Only stable releases can be installed.");
       expect(order).toEqual([]);
       // The mirror lists only 1.1.0's archive.
-      expect((yield* selfUpdate.update({ targetVersion: "1.2.0" }).pipe(Effect.flip)).reason).toBe(
-        "Example Corp's update mirror has no t3@1.2.0 for this machine.",
-      );
+      expect(yield* selfUpdate.update({ targetVersion: "1.2.0" }).pipe(Effect.flip)).toMatchObject({
+        reason: "Example Corp's update mirror has no t3@1.2.0 for this machine.",
+        mirrorMissingVersion: { organization: "Example Corp", newestVersion: "1.1.0" },
+      });
       expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
       // The release comes from the policy's mirror, not GitHub.
       expect(urls.length).toBeGreaterThan(0);
       for (const url of urls)
-        expect(url).toMatch(/^https:\/\/updates\.example\.com\/t3code\/v1\.[12]\.0\//);
+        expect(url).toMatch(
+          /^https:\/\/updates\.example\.com\/t3code\/(?:v1\.[12]\.0\/|latest[^/]*\.yml$|nightly[^/]*\.yml$)/,
+        );
     }),
   );
 

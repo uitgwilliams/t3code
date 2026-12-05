@@ -123,6 +123,7 @@ import { useClientSettings, useUpdateEnvironmentSettings } from "~/hooks/useSett
 import { useAtomCommand } from "../../state/use-atom-command";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { environmentUpdateStatesAtom, serverEnvironment } from "~/state/server";
+import { resolveServerUpdateOffer } from "@t3tools/client-runtime/state/server";
 import {
   ServerUpdateAction,
   ServerUpdateProgress,
@@ -306,16 +307,18 @@ function ConnectionsSettingsContent({
   );
   const savedServerUpdateStates = savedEnvironments.map((environment, index) => ({
     environment,
-    updateStatus: savedUpdateStates[index]!.status,
+    updateState: savedUpdateStates[index]!,
   }));
   const savedServerUpdateTargets = savedServerUpdateStates.flatMap(
-    ({ environment, updateStatus }): ServerUpdateTarget[] => {
-      const mismatch = resolveServerConfigVersionMismatch(environment.serverConfig, m);
+    ({ environment, updateState }): ServerUpdateTarget[] => {
+      const config = environment.serverConfig;
+      const mismatch = resolveServerConfigVersionMismatch(config, m);
       const selfUpdate = resolveServerSelfUpdateCapability(environment.serverConfig);
       const desktopAppUpdate = supportsDesktopAppUpdate(environment.serverConfig);
       if (
+        !config ||
         !mismatch ||
-        updateStatus === "running" ||
+        updateState.status === "running" ||
         !environment.entry.enabled ||
         environment.connection.phase !== "connected" ||
         isDesktopLocalConnectionTarget(environment.entry.target) ||
@@ -324,6 +327,12 @@ function ConnectionsSettingsContent({
       ) {
         return [];
       }
+      const offer = resolveServerUpdateOffer(
+        config.environment,
+        mismatch.clientVersion,
+        updateState,
+      );
+      if (offer.status === "waiting-for-mirror") return [];
       return [
         {
           environmentId: environment.environmentId,
@@ -331,7 +340,7 @@ function ConnectionsSettingsContent({
           selfUpdate,
           installation: environment.serverConfig?.environment.capabilities.serverInstallation,
           desktopAppUpdate,
-          targetVersion: mismatch.clientVersion,
+          targetVersion: offer.targetVersion,
         },
       ];
     },

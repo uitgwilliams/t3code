@@ -89,6 +89,7 @@ export function useUpdateEverything(
   const view = describeUpdateEverything(
     {
       localVersion: localUpdateVersion,
+      requestedVersion: channelSwitch?.version ?? targetVersion,
       localMachines: machines.filter((machine) => machine.hostedByThisApp),
       servers: moving,
       skipped,
@@ -222,11 +223,14 @@ export function useUpdateEverything(
               const serverOutcome = await updateServer(server, { quiet: true });
               settleUpdateRunMachine(
                 server.environmentId,
-                serverOutcome.status === "failed"
+                serverOutcome.status === "failed" || serverOutcome.status === "waiting-for-mirror"
                   ? serverOutcome.message
                   : (providerFailures.get(server.environmentId) ?? null),
                 {
-                  serverUpdated: serverOutcome.status !== "failed",
+                  serverUpdated:
+                    serverOutcome.status !== "failed" &&
+                    serverOutcome.status !== "waiting-for-mirror",
+                  waitingForMirror: serverOutcome.status === "waiting-for-mirror",
                   providerFailure: providerFailures.get(server.environmentId) ?? null,
                 },
               );

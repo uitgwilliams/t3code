@@ -2,7 +2,12 @@ import {
   managedNightlyDeniedMessage,
   managedUpdatesDenial,
 } from "@t3tools/client-runtime/contract-labels";
-import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
+import {
+  resolveServerUpdateOffer,
+  serverUpdateMirrorVersionLabel,
+  serverUpdateMirrorWaitingLabel,
+  type ServerUpdateState,
+} from "@t3tools/client-runtime/state/server";
 import {
   type DesktopUpdateChannel,
   type EnvironmentId,
@@ -136,13 +141,20 @@ export function collectServerUpdateTargets(
       skip(resolve(msg("on the {channel} channel", { channel: serverChannel })));
       continue;
     }
+    const offer = resolveServerUpdateOffer(config.environment, targetVersion, machine.updateState);
+    if (offer.status === "waiting-for-mirror") {
+      skip(
+        `${serverUpdateMirrorWaitingLabel(offer.mirror.organization, resolve)} · ${serverUpdateMirrorVersionLabel(offer.mirror.newestVersion, resolve)}`,
+      );
+      continue;
+    }
     const target: ServerUpdateTarget = {
       environmentId: machine.environmentId,
       serverLabel: machine.label,
       selfUpdate,
       installation: config.environment.capabilities.serverInstallation,
       desktopAppUpdate,
-      targetVersion,
+      targetVersion: offer.targetVersion,
     };
     targets.push(target);
   }
@@ -496,7 +508,8 @@ export type UpdateRunMachineStatus =
   | "downloading"
   | "restarting"
   | "done"
-  | "failed";
+  | "failed"
+  | "mirror-waiting";
 
 export interface UpdateRunMachine {
   readonly environmentId: EnvironmentId;
@@ -505,7 +518,7 @@ export interface UpdateRunMachine {
   readonly server: ServerUpdateTarget | null;
   readonly handedOffVersion: string | null;
   readonly startedAt: number;
-  readonly result: "done" | "failed" | null;
+  readonly result: "done" | "failed" | "mirror-waiting" | null;
   readonly failure: string | null;
   readonly providerFailure: string | null;
 }
@@ -564,7 +577,9 @@ export function isServerUpdateHandedOff(state: ServerUpdateState): boolean {
 export function closeFinishedUpdateRun(run: UpdateEverythingRun): UpdateEverythingRun | null {
   return run.phase === "servers" &&
     run.localVersion === null &&
-    run.machines.every((machine) => machine.result === "done")
+    run.machines.every(
+      (machine) => machine.result === "done" || machine.result === "mirror-waiting",
+    )
     ? null
     : run;
 }
@@ -598,7 +613,8 @@ export interface UpdateCapsuleView {
   readonly action: "later" | "retry" | "dismiss" | null;
 }
 
-const isActive = (status: UpdateRunMachineStatus) => status !== "done" && status !== "failed";
+export const isUpdateRunMachineActive = (status: UpdateRunMachineStatus) =>
+  status !== "done" && status !== "failed" && status !== "mirror-waiting";
 
 export function describeUpdateCapsule(
   run: UpdateEverythingRun,
@@ -618,7 +634,9 @@ export function describeUpdateCapsule(
   if (run.phase === "installing") {
     return { tone: "default", label: resolve(msg("Restarting…")), action: null };
   }
-  const active = machines.filter(({ status }) => isActive(status) && status !== "waiting");
+  const active = machines.filter(
+    ({ status }) => isUpdateRunMachineActive(status) && status !== "waiting",
+  );
   const slowest = active.toSorted((a, b) => a.machine.startedAt - b.machine.startedAt)[0];
   if (slowest && now - slowest.machine.startedAt >= UPDATE_SLOW_AFTER_MS) {
     return {
@@ -632,7 +650,7 @@ export function describeUpdateCapsule(
     };
   }
   const done = machines.filter(({ status }) => status === "done").length;
-  if (machines.some(({ status }) => isActive(status))) {
+  if (machines.some(({ status }) => isUpdateRunMachineActive(status))) {
     return {
       tone: "default",
       label: resolve(msg("{done} of {total} updated", { done, total: machines.length })),
@@ -685,6 +703,7 @@ export const RUN_STATUS_LABELS: Record<UpdateRunMachineStatus, string> = {
   restarting: msg("restarting"),
   done: msg("done"),
   failed: msg("failed"),
+  "mirror-waiting": msg("Waiting for mirror"),
 };
 
 export interface UpdateEverythingResult {
@@ -767,6 +786,7 @@ export function getUpdateEverythingToastView(
 
 export interface UpdateEverythingPlan {
   readonly localVersion: string | null;
+  readonly requestedVersion?: string;
   /** Machines whose servers this app hosts; this app's update restarts them. */
   readonly localMachines: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
@@ -787,6 +807,7 @@ export interface UpdateEverythingRow {
   readonly environmentId: EnvironmentId | null;
   readonly label: string;
   readonly app: "this-app" | "server" | "desktop-app" | null;
+  readonly targetVersion?: string;
   readonly skipped: string | null;
   readonly providers: ReadonlyArray<string>;
 }
@@ -926,6 +947,10 @@ export function describeUpdateEverything(
       resolve,
     ) ?? resolve(msg("Update {items}", { items: "" }));
 
+  const version =
+    plan.localVersion ??
+    plan.servers.find((server) => server.selfUpdate !== "desktop-managed")?.targetVersion ??
+    null;
   const rows = new Map<EnvironmentId | null, UpdateEverythingRow>();
   const update = (
     environmentId: EnvironmentId | null,
@@ -952,6 +977,10 @@ export function describeUpdateEverything(
   for (const server of plan.servers) {
     update(server.environmentId, server.serverLabel, {
       app: server.selfUpdate === "desktop-managed" ? "desktop-app" : "server",
+      ...(server.selfUpdate !== "desktop-managed" &&
+      server.targetVersion !== (plan.requestedVersion ?? version)
+        ? { targetVersion: server.targetVersion }
+        : {}),
     });
   }
   for (const machine of plan.providerMachines) {
@@ -963,10 +992,7 @@ export function describeUpdateEverything(
 
   return {
     summary,
-    version:
-      plan.localVersion ??
-      plan.servers.find((server) => server.selfUpdate !== "desktop-managed")?.targetVersion ??
-      null,
+    version,
     providerCount,
     rows: Array.from(rows.values()),
   };

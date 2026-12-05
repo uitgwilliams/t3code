@@ -194,7 +194,11 @@ function UpdateEverythingDialogContent({
                   <MiddleTruncate value={row.label} aria-hidden />
                 </span>
                 <span role="cell">
-                  {row.app !== null ? m(APP_LABELS[row.app]) : null}
+                  {row.targetVersion !== undefined
+                    ? gt("Update to {version}", { version: row.targetVersion })
+                    : row.app !== null
+                      ? m(APP_LABELS[row.app])
+                      : null}
                   {row.app === null && row.skipped !== null ? (
                     <span className="text-muted-foreground">
                       <T>Skipped</T>
