@@ -1,0 +1,619 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Mirror-Aware Update Offer</title>
+    <style>
+      :root,
+      .light {
+        --background: #fafafa;
+        --foreground: #18181b;
+        --card: #fff;
+        --popover: #fff;
+        --primary: oklch(0.488 0.217 264);
+        --primary-fg: #fff;
+        --muted: #f4f4f5;
+        --muted-fg: #71717a;
+        --border: #e4e4e7;
+        --input: #d4d4d8;
+        --sidebar: #f8f8f9;
+        --control: #efeff1;
+        --destructive: #dc2626;
+        --destructive-surface: color-mix(in srgb, #ef4444 7%, transparent);
+        --info: #3b82f6;
+        --info-surface: color-mix(in srgb, #3b82f6 6%, transparent);
+        --success: #10b981;
+        --composer: #fff;
+      }
+      .dark {
+        --background: #000;
+        --foreground: #f5f5f5;
+        --card: #0f0f0f;
+        --popover: #141414;
+        --primary: oklch(0.571 0.21 264);
+        --muted: rgba(255, 255, 255, 0.03);
+        --muted-fg: #a3a3a3;
+        --border: rgba(255, 255, 255, 0.09);
+        --input: rgba(255, 255, 255, 0.14);
+        --sidebar: #0a0a0a;
+        --control: rgba(255, 255, 255, 0.06);
+        --destructive: #f87171;
+        --destructive-surface: color-mix(in srgb, #ef4444 12%, transparent);
+        --info: #60a5fa;
+        --info-surface: color-mix(in srgb, #3b82f6 10%, transparent);
+        --composer: #0f0f0f;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --background: #000;
+          --foreground: #f5f5f5;
+          --card: #0f0f0f;
+          --muted-fg: #a3a3a3;
+          --border: rgba(255, 255, 255, 0.09);
+          --muted: rgba(255, 255, 255, 0.03);
+        }
+      }
+      :root[data-theme="dark"] {
+        --background: #000;
+        --foreground: #f5f5f5;
+        --card: #0f0f0f;
+        --muted-fg: #a3a3a3;
+        --border: rgba(255, 255, 255, 0.09);
+        --muted: rgba(255, 255, 255, 0.03);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--background);
+        color: var(--foreground);
+        font:
+          13px/1.45 ui-sans-serif,
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+      }
+      .wrap {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 20px 16px 60px;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0 0 4px;
+      }
+      h2 {
+        font-size: 15px;
+        margin: 32px 0 6px;
+        padding-top: 16px;
+        border-top: 1px solid var(--border);
+      }
+      h3 {
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted-fg);
+        margin: 18px 0 8px;
+        font-weight: 600;
+      }
+      p,
+      li {
+        color: var(--muted-fg);
+        max-width: 78ch;
+      }
+      p b,
+      li b {
+        color: var(--foreground);
+      }
+      code {
+        font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .pair {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+      }
+      @media (max-width: 820px) {
+        .pair {
+          grid-template-columns: 1fr;
+        }
+      }
+      /* A scene is a slice of the app: sidebar footer + popover beside a composer. */
+      .scene {
+        background: var(--background);
+        color: var(--foreground);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        overflow: hidden;
+        display: grid;
+        grid-template-columns: 220px 1fr;
+        min-height: 300px;
+      }
+      @media (max-width: 520px) {
+        .scene {
+          grid-template-columns: 1fr;
+        }
+      }
+      .scene .tag {
+        grid-column: 1 / -1;
+        font-size: 11px;
+        color: var(--muted-fg);
+        padding: 5px 10px;
+        border-bottom: 1px solid var(--border);
+        background: var(--muted);
+      }
+      .side {
+        background: var(--sidebar);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        padding: 10px;
+        gap: 8px;
+        position: relative;
+      }
+      .pop {
+        background: var(--popover);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        align-items: baseline;
+      }
+      .row .st {
+        color: var(--muted-fg);
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+      }
+      .row .st.bad {
+        color: var(--destructive);
+      }
+      .sub {
+        color: var(--muted-fg);
+        font-size: 11.5px;
+        overflow-wrap: anywhere;
+      }
+      .ver {
+        font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--foreground);
+      }
+      .btns {
+        display: flex;
+        justify-content: flex-end;
+        gap: 4px;
+      }
+      .btn {
+        border: 1px solid var(--input);
+        background: transparent;
+        color: var(--foreground);
+        border-radius: 6px;
+        padding: 2px 8px;
+        font: 500 11.5px/1.5 inherit;
+        font-family: inherit;
+      }
+      .btn.ghost {
+        border-color: transparent;
+      }
+      .btn.primary {
+        background: var(--primary);
+        border-color: transparent;
+        color: var(--primary-fg);
+      }
+      .capsule {
+        height: 32px;
+        border-radius: 999px;
+        background: var(--control);
+        display: flex;
+        align-items: center;
+        padding: 0 4px 0 12px;
+        font-size: 12px;
+        gap: 6px;
+      }
+      .capsule.bad {
+        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--destructive) 40%, transparent);
+      }
+      .capsule .lbl {
+        flex: 1;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .capsule .lbl.bad {
+        color: var(--destructive);
+      }
+      .capsule .act {
+        text-decoration: underline;
+        text-decoration-color: color-mix(in srgb, var(--muted-fg) 60%, transparent);
+        text-underline-offset: 3px;
+        padding-right: 8px;
+      }
+      .capsule .ic {
+        width: 24px;
+        height: 24px;
+        display: grid;
+        place-items: center;
+        color: var(--muted-fg);
+      }
+      .host {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        color: var(--muted-fg);
+        padding: 0 4px;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--success);
+        flex: none;
+      }
+      .main {
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        padding: 12px;
+        gap: 0;
+      }
+      .msg {
+        align-self: flex-end;
+        background: var(--muted);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 6px 10px;
+        margin-bottom: auto;
+        font-size: 12px;
+        color: var(--muted-fg);
+      }
+      .banner {
+        border: 1px solid var(--border);
+        border-bottom: none;
+        border-radius: 10px 10px 0 0;
+        padding: 8px 10px;
+        display: flex;
+        gap: 8px;
+        align-items: flex-start;
+        font-size: 12px;
+        background: var(--card);
+      }
+      .banner.error {
+        background: var(--destructive-surface);
+        border-color: color-mix(in srgb, var(--destructive) 30%, transparent);
+      }
+      .banner.info {
+        background: var(--info-surface);
+      }
+      .banner .bi {
+        flex: none;
+        margin-top: 1px;
+        color: var(--muted-fg);
+      }
+      .banner.error .bi,
+      .banner.error .bt {
+        color: var(--destructive);
+      }
+      .banner .bb {
+        flex: 1;
+        min-width: 0;
+      }
+      .banner .bt {
+        font-weight: 500;
+      }
+      .banner .bd {
+        color: var(--muted-fg);
+        overflow-wrap: anywhere;
+      }
+      .banner .x {
+        color: var(--muted-fg);
+        flex: none;
+      }
+      .composer {
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--composer);
+        padding: 10px;
+        min-height: 64px;
+        color: var(--muted-fg);
+        font-size: 12px;
+      }
+      .banner + .composer {
+        border-radius: 0 0 10px 10px;
+      }
+      .note {
+        font-size: 12px;
+        color: var(--muted-fg);
+        margin: 6px 2px 0;
+      }
+      .callout {
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px 14px;
+        background: var(--card);
+        margin: 10px 0;
+      }
+      .callout p {
+        margin: 4px 0;
+      }
+      table {
+        border-collapse: collapse;
+        font-size: 12px;
+        width: 100%;
+      }
+      td,
+      th {
+        border-bottom: 1px solid var(--border);
+        padding: 5px 8px;
+        text-align: left;
+        vertical-align: top;
+      }
+      th {
+        color: var(--muted-fg);
+        font-weight: 500;
+      }
+      pre {
+        background: var(--muted);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px;
+        overflow-x: auto;
+        font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .rec {
+        border-left: 3px solid var(--primary);
+        padding: 4px 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Mirror-aware update offer</h1>
+      <p>
+        The Mac moved to <code>0.1.14-nightly.20261204.1000025</code> and offered
+        <b>uit-gwserver</b> that exact version. uit-gwserver installs only from UIT's update
+        mirror, whose newest build is <code>0.1.14-nightly.20261203.1000019</code>, so the update
+        failed and offered a Retry that can never work. Goal: never offer a mirror-managed server a
+        version its mirror lacks; show a calm waiting state instead, and offer the update normally
+        once the mirror catches up.
+      </p>
+      <p>
+        Every scene renders twice: <b>light</b> (left) and <b>dark</b> (right). Left column of a
+        scene is the sidebar footer with the update capsule's host popover open; right is the
+        thread composer with its banner stack.
+      </p>
+
+      <h2>Today (the bug)</h2>
+      <div data-scene="today"></div>
+
+      <h2>Option A: quiet hold in the footer only</h2>
+      <div class="callout">
+        <p>
+          <b>A.</b> The client caps the offer at the mirror's newest build, so the failing
+          requestedVersion update never starts. The host row says “Waiting for UIT's update
+          mirror” with both versions; the composer stays clear because nothing failed.
+        </p>
+      </div>
+      <h3>After: mirror is behind the app</h3>
+      <div data-scene="a-wait"></div>
+      <p class="note">
+        If the mirror has something newer than the server but older than the app (e.g. server on
+        …1000010, mirror on …1000019), the row offers that build: “Update to
+        0.1.14-nightly.20261203.1000019”.
+      </p>
+      <h3>After: mirror catches up</h3>
+      <div data-scene="a-caught"></div>
+
+      <h2>Option B: hold plus a calm composer note</h2>
+      <div class="callout">
+        <p>
+          <b>B.</b> Same cap and same footer row as A, plus a neutral (info, not error) composer
+          note in threads on uit-gwserver that explains the version gap; it is dismissable and has
+          no Retry. When the mirror catches up the note turns into a one-time “Update available”
+          with an Update button.
+        </p>
+      </div>
+      <h3>After: mirror is behind the app</h3>
+      <div data-scene="b-wait"></div>
+      <h3>After: mirror catches up</h3>
+      <div data-scene="b-caught"></div>
+
+      <h2>Mobile</h2>
+      <p>
+        Both options: the mobile host row (connections sheet) shows the same “Waiting for UIT's
+        update mirror” subtitle with the mirror's newest version and no Retry; when the mirror
+        catches up it shows the normal Update action. Option B also shows its info banner above
+        the mobile composer.
+      </p>
+
+      <h2>Copy (translatable)</h2>
+      <table>
+        <tr>
+          <th>Key text</th>
+          <th>Where</th>
+        </tr>
+        <tr>
+          <td>Waiting for {organization}'s update mirror</td>
+          <td>Host row status (A, B), mobile host row, B banner title variant</td>
+        </tr>
+        <tr>
+          <td>Mirror has {version}</td>
+          <td>Host row subline (A, B)</td>
+        </tr>
+        <tr>
+          <td>This app is on {version}</td>
+          <td>Host row subline (A, B)</td>
+        </tr>
+        <tr>
+          <td>{environment} is waiting for {organization}'s update mirror</td>
+          <td>B composer banner title</td>
+        </tr>
+        <tr>
+          <td>The mirror's newest build is {version}. This updates once it has {targetVersion}.</td>
+          <td>B composer banner description</td>
+        </tr>
+        <tr>
+          <td>Update to {version}</td>
+          <td>Host row action when the mirror is between server and app</td>
+        </tr>
+        <tr>
+          <td>Update available for {environment}</td>
+          <td>B banner after catch-up (existing “Update” verb reused)</td>
+        </tr>
+      </table>
+
+      <h2>Implementation notes</h2>
+      <ul>
+        <li>
+          <b>Report the mirror's newest version.</b> Add an optional field to the environment
+          descriptor beside <code>selfUpdate</code> (<code>packages/contracts/src/environment.ts</code>):
+          <pre>updateMirror: Schema.optionalKey(Schema.Struct({
+  organization: TrimmedNonEmptyString,
+  /** Newest build the mirror's feed offers this machine on its channel; absent if unreadable. */
+  newestVersion: Schema.optionalKey(TrimmedNonEmptyString),
+}))</pre>
+          The server fills it from <code>managedUpdateMirror(policy.document)</code>
+          (<code>apps/server/src/policy/managedUpdates.ts</code>) and a cached
+          <code>resolveMirrorVersion(mirror, channel)</code> (<code>apps/server/src/cli/update.ts:172</code>),
+          refreshed on the existing update-check cadence. Never send <code>feedUrl</code>; it can
+          carry a token.
+        </li>
+        <li>
+          <b>Client decides the offer.</b> Where the version-mismatch target is chosen
+          (<code>targetVersion={versionMismatch.clientVersion}</code> in
+          <code>useSystemComposerBanners.tsx:257</code>, the capsule's run, and Update everything),
+          use <code>min(clientVersion, updateMirror.newestVersion)</code>. If that is not newer than
+          the server's version, show “Waiting” and offer nothing.
+        </li>
+        <li>
+          <b>Race fallback.</b> If the mirror changes between check and update, the server still
+          hits the “has no t3@…” path (<code>update.ts:641</code>,
+          <code>cloud/selfUpdate.ts:243</code>). Tag that failure (e.g.
+          <code>reason: "mirror-missing-version"</code> with <code>newestVersion</code>) so the
+          client renders the waiting state, not “Could not update” + Retry.
+        </li>
+        <li>
+          Older servers without <code>updateMirror</code> keep today's behavior.
+          <code>useAutoBalanceUpdateBanner.tsx</code> is unaffected (provider balance, not server
+          version).
+        </li>
+      </ul>
+
+      <h2>Recommendation</h2>
+      <div class="rec">
+        <p>
+          <b>Option A.</b> Waiting on an admin-run mirror is not something the user can act on, so
+          it belongs in the footer status, not in every thread's composer. A keeps the composer
+          banner stack for things that need attention, and the normal sidebar update pill already
+          announces the catch-up. Ship the race fallback either way.
+        </p>
+      </div>
+    </div>
+
+    <template id="ic-clock"
+      ><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 7v5l3 2" /></svg
+    ></template>
+    <template id="ic-alert"
+      ><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 8v5M12 16h.01" /></svg
+    ></template>
+    <template id="ic-up"
+      ><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M12 19V5M5 12l7-7 7 7" /></svg
+    ></template>
+    <template id="ic-check"
+      ><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M5 12l5 5 9-10" /></svg
+    ></template>
+
+    <script>
+      const icon = (id) => document.getElementById(id).innerHTML;
+      const APP = "0.1.14-nightly.20261204.1000025";
+      const MIRROR = "0.1.14-nightly.20261203.1000019";
+      const host = '<div class="host"><span class="dot"></span>uit-gwserver</div>';
+      const composer = '<div class="composer">Ask anything…</div>';
+      const msg = '<div class="msg">…thread on uit-gwserver</div>';
+      const waitingPop = `<div class="pop">
+        <div class="row"><span>This app</span><span class="st">Up to date</span></div>
+        <div class="row"><span>uit-gwserver</span><span class="st">${icon("ic-clock")}</span></div>
+        <div class="sub">Waiting for UIT's update mirror</div>
+        <div class="sub">Mirror has <span class="ver">${MIRROR}</span><br/>This app is on <span class="ver">${APP}</span></div>
+      </div>`;
+      const caughtPop = `<div class="pop">
+        <div class="row"><span>This app</span><span class="st">Up to date</span></div>
+        <div class="row"><span>uit-gwserver</span><span class="st">Update available</span></div>
+        <div class="sub"><span class="ver">${APP}</span></div>
+        <div class="btns"><span class="btn primary">Update</span></div>
+      </div>`;
+
+      const SCENES = {
+        today: {
+          tag: "Today: requestedVersion update fails",
+          side: `<div class="pop">
+              <div class="row"><span>This app</span><span class="st">Up to date</span></div>
+              <div class="row"><span>uit-gwserver</span><span class="st bad">Failed</span></div>
+              <div class="sub">UIT's update mirror has no t3@${APP} for this machine.</div>
+              <div class="btns"><span class="btn">Retry</span><span class="btn ghost">Dismiss</span></div>
+            </div>
+            <div class="capsule bad"><span class="lbl bad">Update failed</span><span class="act">Retry</span></div>${host}`,
+          main: `${msg}<div class="banner error"><span class="bi">${icon("ic-alert")}</span><div class="bb">
+              <div class="bt">Could not update uit-gwserver server</div>
+              <div class="bd">UIT's update mirror has no t3@${APP} for this machine.</div></div>
+              <span class="btn ghost">Retry</span><span class="x">✕</span></div>${composer}`,
+        },
+        "a-wait": {
+          tag: "A · mirror behind: footer holds quietly, composer clear",
+          side: `${waitingPop}<div class="capsule"><span class="lbl">Waiting for mirror</span><span class="ic">${icon("ic-clock")}</span></div>${host}`,
+          main: `${msg}${composer}`,
+        },
+        "a-caught": {
+          tag: "A · mirror caught up: normal update offer",
+          side: `${caughtPop}<div class="capsule"><span class="lbl">Update available</span><span class="ic">${icon("ic-up")}</span></div>${host}`,
+          main: `${msg}${composer}`,
+        },
+        "b-wait": {
+          tag: "B · mirror behind: same footer, info note in the composer",
+          side: `${waitingPop}<div class="capsule"><span class="lbl">Waiting for mirror</span><span class="ic">${icon("ic-clock")}</span></div>${host}`,
+          main: `${msg}<div class="banner info"><span class="bi">${icon("ic-clock")}</span><div class="bb">
+              <div class="bt">uit-gwserver is waiting for UIT's update mirror</div>
+              <div class="bd">The mirror's newest build is <span class="ver">${MIRROR}</span>. This updates once it has <span class="ver">${APP}</span>.</div></div>
+              <span class="x">✕</span></div>${composer}`,
+        },
+        "b-caught": {
+          tag: "B · mirror caught up: one-time offer in the composer",
+          side: `${caughtPop}<div class="capsule"><span class="lbl">Update available</span><span class="ic">${icon("ic-up")}</span></div>${host}`,
+          main: `${msg}<div class="banner"><span class="bi">${icon("ic-up")}</span><div class="bb">
+              <div class="bt">Update available for uit-gwserver</div>
+              <div class="bd">UIT's update mirror now has <span class="ver">${APP}</span>.</div></div>
+              <span class="btn primary">Update</span><span class="x">✕</span></div>${composer}`,
+        },
+      };
+
+      for (const el of document.querySelectorAll("[data-scene]")) {
+        const s = SCENES[el.dataset.scene];
+        el.className = "pair";
+        el.innerHTML = ["light", "dark"]
+          .map(
+            (theme) =>
+              `<div class="scene ${theme}"><div class="tag">${s.tag} · ${theme}</div>
+                <div class="side">${s.side}</div><div class="main">${s.main}</div></div>`,
+          )
+          .join("");
+      }
+    </script>
+  </body>
+</html>
