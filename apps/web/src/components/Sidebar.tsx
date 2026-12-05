@@ -4491,7 +4491,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     undefined,
                                     undefined,
                                     false,
-                                    { kind: "project_thread", depth: 1 },
+                                    { kind: "general_thread", depth: 1 },
                                     !host.online,
                                   ),
                                 );
@@ -4529,7 +4529,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     undefined,
                                     undefined,
                                     false,
-                                    { kind: "project_thread", depth: 2 },
+                                    { kind: "general_thread", depth: 2 },
                                     !host.online,
                                   ),
                                 );

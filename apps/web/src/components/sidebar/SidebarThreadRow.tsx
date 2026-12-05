@@ -750,7 +750,7 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className: 
 }
 
 export interface SidebarNestedHubOptions {
-  readonly kind: "subagent" | "project_thread";
+  readonly kind: "subagent" | "project_thread" | "general_thread";
   readonly depth: number;
   readonly isInProcessSubagent?: boolean;
   readonly isScheduleHolder?: boolean;
@@ -2396,6 +2396,66 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     );
   }
 
+  const isGeneralThread = props.nestedHub?.kind === "general_thread";
+  const folderLeadingStatus = pendingSync ? null : topStatus;
+  const folderLeadingStatusSlot =
+    isOrdinaryFolderRow || isGeneralThread ? (
+      <span
+        aria-hidden={folderLeadingStatus === null || undefined}
+        className={cn(
+          "inline-flex size-3.5 shrink-0 items-center justify-center",
+          isOrdinaryFolderRow && "mr-0.5",
+        )}
+      >
+        {folderLeadingStatus !== null ? (
+          isWokeStatus ? (
+            <SharedTooltipTrigger
+              holdPositionOnExit
+              render={
+                <button
+                  type="button"
+                  aria-label={gt("Dismiss Woke notification")}
+                  onClick={handleAcknowledgeWokeClick}
+                  className={cn(
+                    "inline-flex shrink-0 cursor-pointer items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                    folderLeadingStatus.className,
+                  )}
+                />
+              }
+              label={<T>Dismiss Woke notification</T>}
+            >
+              <TopStatusIcon icon="woke" className="size-3.5" />
+            </SharedTooltipTrigger>
+          ) : (
+            <SharedTooltipTrigger
+              render={
+                <span
+                  role="img"
+                  aria-label={folderLeadingStatus.label}
+                  className={cn("inline-flex shrink-0 items-center", folderLeadingStatus.className)}
+                />
+              }
+              label={
+                leadOrChildDurationStart !== null ? (
+                  <span className="inline-flex items-center gap-1">
+                    {folderLeadingStatus.label}
+                    <WorkingDuration
+                      environmentId={thread.environmentId}
+                      startedAt={leadOrChildDurationStart}
+                    />
+                  </span>
+                ) : (
+                  folderLeadingStatus.label
+                )
+              }
+            >
+              <TopStatusIcon icon={folderLeadingStatus.icon} className="size-3.5" />
+            </SharedTooltipTrigger>
+          )
+        ) : null}
+      </span>
+    ) : null;
+
   if (props.nested) {
     const depth = props.nestedHub?.depth ?? 1;
     const visualDepth = Math.min(Math.max(depth, 1), LEAD_SUBAGENT_MAX_VISUAL_DEPTH);
@@ -2412,24 +2472,22 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       status === "request" ||
       status === "failed" ||
       status === "limited";
-    const nestedLeadingIcon = isProjectThreadRow ? (
-      projectThreadHasLiveStatus ? (
-        leadOrChildStatusIcon
-      ) : props.nestedHub?.isScheduleHolder ? (
-        <CalendarIcon
-          aria-hidden
-          data-testid="project-thread-schedule-icon"
-          className="size-3.5 shrink-0 text-sidebar-muted-foreground"
-        />
-      ) : (
-        <MessageCircleIcon
-          aria-hidden
-          data-testid="project-thread-chat-icon"
-          className="size-3.5 shrink-0 text-sidebar-muted-foreground"
-        />
-      )
-    ) : (
+    const nestedLeadingIcon = isGeneralThread ? (
+      folderLeadingStatusSlot
+    ) : !isProjectThreadRow || projectThreadHasLiveStatus ? (
       leadOrChildStatusIcon
+    ) : props.nestedHub?.isScheduleHolder ? (
+      <CalendarIcon
+        aria-hidden
+        data-testid="project-thread-schedule-icon"
+        className="size-3.5 shrink-0 text-sidebar-muted-foreground"
+      />
+    ) : (
+      <MessageCircleIcon
+        aria-hidden
+        data-testid="project-thread-chat-icon"
+        className="size-3.5 shrink-0 text-sidebar-muted-foreground"
+      />
     );
     const depthChip =
       depth > LEAD_SUBAGENT_MAX_VISUAL_DEPTH ? (
@@ -2642,60 +2700,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     const multiline = variant === "folder-multiline" && !isOrdinaryFolderRow;
     const inFolder = inFolderVariant;
     const isDimmedRow = props.dimmed === true && !props.isActive && !isSelected;
-    const folderLeadingStatus = isOrdinaryFolderRow && !pendingSync ? topStatus : null;
-    const folderLeadingStatusSlot = isOrdinaryFolderRow ? (
-      <span
-        aria-hidden={folderLeadingStatus === null || undefined}
-        className="mr-0.5 inline-flex size-3.5 shrink-0 items-center justify-center"
-      >
-        {folderLeadingStatus !== null ? (
-          isWokeStatus ? (
-            <SharedTooltipTrigger
-              holdPositionOnExit
-              render={
-                <button
-                  type="button"
-                  aria-label={gt("Dismiss Woke notification")}
-                  onClick={handleAcknowledgeWokeClick}
-                  className={cn(
-                    "inline-flex shrink-0 cursor-pointer items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                    folderLeadingStatus.className,
-                  )}
-                />
-              }
-              label={<T>Dismiss Woke notification</T>}
-            >
-              <TopStatusIcon icon="woke" className="size-3.5" />
-            </SharedTooltipTrigger>
-          ) : (
-            <SharedTooltipTrigger
-              render={
-                <span
-                  role="img"
-                  aria-label={folderLeadingStatus.label}
-                  className={cn("inline-flex shrink-0 items-center", folderLeadingStatus.className)}
-                />
-              }
-              label={
-                leadOrChildDurationStart !== null ? (
-                  <span className="inline-flex items-center gap-1">
-                    {folderLeadingStatus.label}
-                    <WorkingDuration
-                      environmentId={thread.environmentId}
-                      startedAt={leadOrChildDurationStart}
-                    />
-                  </span>
-                ) : (
-                  folderLeadingStatus.label
-                )
-              }
-            >
-              <TopStatusIcon icon={folderLeadingStatus.icon} className="size-3.5" />
-            </SharedTooltipTrigger>
-          )
-        ) : null}
-      </span>
-    ) : null;
     const rightSlotShowsWoke = !isOrdinaryFolderRow && (inFolder ? isWokeStatus : isWoke);
     return (
       <li

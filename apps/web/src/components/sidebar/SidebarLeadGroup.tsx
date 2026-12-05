@@ -185,7 +185,7 @@ export function SidebarLeadGroup(props: {
             label={label}
           >
             <Icon className={cn("size-3 shrink-0", iconClassName)} aria-hidden />
-            <span>{count}</span>
+            {count > 1 || key === "project-threads" ? <span>{count}</span> : null}
           </SharedTooltipTrigger>
         ))}
       </span>

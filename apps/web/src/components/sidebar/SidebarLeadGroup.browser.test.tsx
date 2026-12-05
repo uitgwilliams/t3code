@@ -128,15 +128,17 @@ it("renders Subagents and Project threads sub-groups, toggles both, and caps Pro
   await expect.element(screen.getByText("Needs input worker")).not.toBeInTheDocument();
   await expect.element(screen.getByText("Project thread 0")).not.toBeInTheDocument();
 
-  await expect.element(screen.getByRole("img", { name: "1 working" })).toBeVisible();
+  for (const label of ["1 working", "1 waiting", "1 done"]) {
+    const summary = screen.getByRole("img", { name: label });
+    await expect.element(summary).toBeVisible();
+    expect(summary.element().textContent).toBe("");
+  }
   const waitingSummary = screen.getByRole("img", { name: "1 waiting" });
-  await expect.element(waitingSummary).toBeVisible();
   const waitingIconClass =
     waitingSummary.element().querySelector("svg")?.getAttribute("class") ?? "";
   expect(waitingIconClass).toContain("text-muted-foreground");
   expect(waitingIconClass).not.toContain("text-warning");
   expect(waitingIconClass).toContain("lucide-circle-dot-dashed");
-  await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
   await expect
     .element(
       screen.getByRole("img", {
@@ -263,7 +265,9 @@ it("keeps collapsed PM done count visible from server unsettledFinishedSubagentC
   }
 
   await using screen = await render(<Group />);
-  await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
+  const summary = screen.getByRole("img", { name: "2 done" });
+  await expect.element(summary).toBeVisible();
+  expect(summary.element().textContent).toBe("2");
   await screen.getByRole("button", { name: "Settle all" }).click();
   await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
 });
