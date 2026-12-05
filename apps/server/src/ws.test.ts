@@ -1536,7 +1536,7 @@ const layerConfigTestServerEnvironment = Layer.succeed(ServerEnvironment.ServerE
     platform: { os: "linux", arch: "x64" },
     serverVersion: "0.0.0",
     capabilities: { repositoryIdentity: false },
-  }),
+  } satisfies ServerConfig["environment"]),
 });
 
 it.effect.each([
