@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Render a concise GitHub job failure summary from CI step logs."""
+"""Render a concise GitHub job failure summary from Vitest reports and CI logs."""
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 ANSI_RE = re.compile(r"(?:\x1b|\^\[)\[[0-9;?]*[ -/]*[@-~]")
@@ -18,15 +21,33 @@ WWW_AUTOLINK_RE = re.compile(r"(?i)\b(www)\.")
 MAX_ITEMS_PER_STEP = 40
 MAX_MSG_LEN = 200
 MAX_TAIL_LINES = 20
+MAX_TAIL_LINE_LEN = 500
+MAX_SUMMARY_BYTES = 512 * 1024
+GITHUB_SUMMARY_LIMIT = 1024 * 1024 - 1
+TRUNCATION_NOTICE = "… (summary truncated to stay within size limit)\n"
 
 # Patterns for structured extraction from step logs.
 VP_RUN_HEADER_RE = re.compile(r"^~/([^$\s]+)\$")
 VITEST_FAIL_RE = re.compile(
-    r"^\s*FAIL\s+(?:(?:\S+\s+(?:\([^)]+\)\s+)?)?)((?:\S+/)?[^\s:]+\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s*>\s*(.+?)|\s*\[[^\]]+\])?\s*$"
+    r"^\s*FAIL\s+(?:(?:\|[^|\n]+\||\S+(?:\s+\([^)]+\))?)\s+)?"
+    r"((?:\S+/)?[^\s:]+\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s*>\s*(.+?)|\s*\[[^\]]+\])?\s*$"
 )
 VITEST_ARROW_FILE_RE = re.compile(
     r"^\s*(?:❯|\\u276f)\s+([^\s:()]+?\.(?:[cm]?[jt]sx?|py|rs))(?::(\d+)(?::(\d+))?)?"
 )
+VITEST_REPORT_PACKAGES = {
+    "web-unit": "apps/web",
+    "web-browser-1": "apps/web",
+    "web-browser-2": "apps/web",
+    "test-server": "apps/server",
+}
+VITEST_RULE = r"(?:[⎯─]|\\u(?:23af|2500)){3,}"
+VITEST_SECTION_RE = re.compile(
+    rf"^{VITEST_RULE} ([^\n]+) {VITEST_RULE}$",
+    re.MULTILINE,
+)
+VITEST_ORIGIN_RE = re.compile(r'^This error originated in "(.+?)" test file\.', re.MULTILINE)
+SAFE_OUTPUT_ESCAPE_RE = re.compile(r"\\x([89a-f][0-9a-f])|\\u([0-9a-f]{4})|\\U([0-9a-f]{8})")
 TS_ERROR_COLON_RE = re.compile(
     r"^\s*([^\s:()]+\.(?:[cm]?[jt]sx?)):(\d+):(\d+)\s*-\s*error\s+(TS\d+):\s*(.+)$"
 )
@@ -70,7 +91,7 @@ def escape_md(text: str) -> str:
 
 
 def md_code(text: str) -> str:
-    s = collapse_inline(text)
+    s = truncate(text, MAX_TAIL_LINE_LEN)
     if not s:
         return ""
     max_ticks = max((len(m.group(0)) for m in BACKTICK_RUN_RE.finditer(s)), default=0)
@@ -81,7 +102,7 @@ def md_code(text: str) -> str:
 
 
 def md_fenced_block(lines: list[str], info: str = "text") -> list[str]:
-    cleaned = [sanitize_text(line).replace("\r", "").replace("\n", " ") for line in lines]
+    cleaned = [sanitize_text(line[:MAX_TAIL_LINE_LEN]).replace("\r", "").replace("\n", " ") for line in lines]
     max_ticks = max(
         (len(m.group(0)) for line in cleaned for m in BACKTICK_RUN_RE.finditer(line)),
         default=0,
@@ -149,6 +170,110 @@ def dedupe_preserve(items: list[str]) -> list[str]:
             seen.add(item)
             out.append(item)
     return out
+
+
+def vitest_path(path: str, pkg_dir: str, workspace: Path | None) -> str:
+    return qualify_pkg_path(to_relpath(path, workspace).removeprefix("./"), pkg_dir, None)
+
+
+def vitest_item(path: str, name: str = "", message: str = "") -> str:
+    details = escape_md(truncate(": ".join(filter(None, (name, message)))))
+    return " — ".join(filter(None, (md_code(path), details)))
+
+
+def vitest_log_extras(log_text: str) -> Iterator[tuple[str, str | None, str]]:
+    def decode_char(match: re.Match[str]) -> str:
+        value = int(match.group(1) or match.group(2) or match.group(3), 16)
+        return chr(value) if 0x80 <= value <= 0x10FFFF else match.group(0)
+
+    log = "\n".join(strip_ansi(line) for line in log_text.splitlines())
+    sections = VITEST_SECTION_RE.split(log)
+    in_unhandled = False
+    for heading, block in zip(sections[1::2], sections[2::2]):
+        block = SAFE_OUTPUT_ESCAPE_RE.sub(decode_char, block)
+        if heading.startswith("Failed Suites"):
+            in_unhandled = False
+            pending = []
+            for line in block.splitlines():
+                failed = VITEST_FAIL_RE.match(line)
+                if failed:
+                    pending.append(failed.groups())
+                elif pending:
+                    for path, describe in pending:
+                        yield path, describe or "", line.strip()
+                    pending.clear()
+            for path, describe in pending:
+                yield path, describe or "", ""
+        elif heading == "Unhandled Errors":
+            in_unhandled = True
+        elif heading.startswith(("Failed Tests ", "Async Leaks ")) or heading == "Source Errors":
+            in_unhandled = False
+        elif in_unhandled:
+            origin = VITEST_ORIGIN_RE.search(block)
+            arrow = next(filter(None, map(VITEST_ARROW_FILE_RE.match, block.splitlines())), None)
+            path = origin.group(1) if origin else arrow.group(1) if arrow else ""
+            message = next(iter(block.strip().splitlines()), "")
+            yield path, None, ": ".join(filter(None, (heading, message)))
+
+
+def parse_vitest_report(
+    report_path: Path, log_text: str, pkg_dir: str, workspace: Path | None
+) -> list[str] | None:
+    items: list[str] = []
+    reported: set[tuple[str, str]] = set()
+    failed_without_details: set[str] = set()
+    try:
+        files = json.loads(report_path.read_text(encoding="utf-8"))["testResults"]
+        if not isinstance(files, list) or not files:
+            return None
+        for result in files:
+            name, status = result["name"], result["status"]
+            message, tests = result["message"], result["assertionResults"]
+            if not isinstance(name, str) or not name.strip() or not isinstance(status, str):
+                return None
+            if not isinstance(message, str) or not isinstance(tests, list):
+                return None
+            path = vitest_path(name, pkg_dir, workspace)
+
+            has_failed_test = False
+            for test in tests:
+                if not isinstance(test["status"], str):
+                    return None
+                if test["status"] != "failed":
+                    continue
+                ancestors, title, messages = test["ancestorTitles"], test["title"], test["failureMessages"]
+                if not isinstance(ancestors, list) or not isinstance(messages, list):
+                    return None
+                name = " > ".join([*ancestors, title])
+                error = next(iter(messages[0].splitlines()), "") if messages else ""
+                items.append(vitest_item(path, name, error))
+                reported.add((path, collapse_inline(" > ".join(ancestors))))
+                has_failed_test = True
+            if status == "failed":
+                if message:
+                    items.append(vitest_item(path, message=message))
+                    reported.add((path, ""))
+                elif not has_failed_test:
+                    failed_without_details.add(path)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+    reported_files = {path for path, _ in reported}
+    extras = []
+    for raw_path, describe, message in vitest_log_extras(log_text):
+        path = vitest_path(raw_path, pkg_dir, workspace) if raw_path else ""
+        if describe is None:
+            if path in reported_files:
+                continue
+        elif (path, collapse_inline(describe)) in reported:
+            continue
+        else:
+            failed_without_details.discard(path)
+        extras.append(vitest_item(path, describe or "", message))
+
+    items.extend(md_code(path) for path in sorted(failed_without_details - reported_files))
+    items.extend(dedupe_preserve(extras))
+    return items
 
 
 def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple[list[str], list[str]]:
@@ -331,37 +456,66 @@ def load_failed_steps(reports_dir: Path) -> list[tuple[str, str, int]]:
 
 
 def render_summary(job: str, reports_dir: Path, workspace: Path | None) -> str:
+    return render_steps(job, reports_dir, workspace, use_vitest=True)
+
+
+def render_steps(
+    job: str, reports_dir: Path, workspace: Path | None, *, use_vitest: bool
+) -> str:
     failed_steps = load_failed_steps(reports_dir)
     if not failed_steps:
         return ""
 
-    out: list[str] = [f"## {escape_md(job)} failure summary", ""]
+    out = [f"## {escape_md(truncate(job, MAX_TAIL_LINE_LEN))} failure summary\n\n"]
+    remaining_bytes = MAX_SUMMARY_BYTES - len((out[0] + TRUNCATION_NOTICE).encode("utf-8"))
     for key, label, exit_code in failed_steps:
-        out.append(f"### {escape_md(label)} (exit {exit_code})")
-        out.append("")
-
         log_path = reports_dir / f"{key}.log"
-        if log_path.is_file():
-            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        has_log = log_path.is_file()
+        log_text = log_path.read_text(encoding="utf-8", errors="replace") if has_log else ""
+        items = None
+        tail: list[str] = []
+        if use_vitest and (pkg_dir := VITEST_REPORT_PACKAGES.get(key)):
+            items = parse_vitest_report(reports_dir / f"vitest-{key}.json", log_text, pkg_dir, workspace)
+        if not items and has_log:
             items, tail = parse_log_failures(key, log_text, workspace)
-            if items:
-                for item in items[:MAX_ITEMS_PER_STEP]:
-                    out.append(f"- {item}")
-                remaining = len(items) - MAX_ITEMS_PER_STEP
-                if remaining > 0:
-                    out.append(f"- … and {remaining} more")
-                out.append("")
-            elif tail:
-                out.extend(md_fenced_block(tail, "text"))
-                out.append("")
-            else:
-                out.append("- No failure output captured.")
-                out.append("")
-        else:
-            out.append("- Step failed before writing a log.")
-            out.append("")
 
-    return sanitize_text("\n".join(out).rstrip() + "\n")
+        step = [f"### {escape_md(truncate(label, MAX_TAIL_LINE_LEN))} (exit {exit_code})", ""]
+        if items:
+            step.extend(f"- {item}" for item in items[:MAX_ITEMS_PER_STEP])
+            if len(items) > MAX_ITEMS_PER_STEP:
+                step.append(f"- … and {len(items) - MAX_ITEMS_PER_STEP} more")
+        elif tail:
+            step.extend(md_fenced_block(tail))
+        elif has_log or items is not None:
+            step.append("- No failure output captured.")
+        else:
+            step.append("- Step failed before writing a log.")
+        section = sanitize_text("\n".join(step) + "\n\n")
+        remaining_bytes -= len(section.encode("utf-8"))
+        if remaining_bytes < 0:
+            out.append(TRUNCATION_NOTICE)
+            break
+        out.append(section)
+
+    return "".join(out).rstrip() + "\n"
+
+
+def warn(message: str) -> None:
+    try:
+        print(f"failure-summary: {sanitize_text(message)}", file=sys.stderr, flush=True)
+    except OSError:
+        silence_failed_stream(sys.stderr, sys.__stderr__)
+
+
+def silence_failed_stream(stream, original_stream) -> None:
+    if stream is original_stream:
+        # Prevent Python's shutdown flush from repeating a failed buffered write.
+        try:
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), stream.fileno())
+            stream.flush()
+        except (OSError, ValueError):
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -373,7 +527,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     workspace = Path(args.workspace) if args.workspace else None
-    markdown = sanitize_text(render_summary(args.job, Path(args.reports_dir), workspace))
+    reports_dir = Path(args.reports_dir)
+    try:
+        markdown = render_summary(args.job, reports_dir, workspace)
+    except Exception as exc:
+        warn(f"could not render summary ({type(exc).__name__}); using step logs")
+        try:
+            markdown = render_steps(args.job, reports_dir, workspace, use_vitest=False)
+        except Exception as fallback_exc:
+            warn(f"could not render step logs ({type(fallback_exc).__name__})")
+            return 0
     if not markdown:
         return 0
 
@@ -381,16 +544,16 @@ def main(argv: list[str] | None = None) -> int:
         summary_path = Path(args.summary)
         try:
             summary_path.parent.mkdir(parents=True, exist_ok=True)
-            with summary_path.open("a", encoding="utf-8", errors="replace") as fh:
-                if summary_path.exists() and summary_path.stat().st_size > 0:
-                    fh.write("\n")
-                fh.write(markdown)
+            with summary_path.open("ab") as fh:
+                size = os.fstat(fh.fileno()).st_size
+                prefix = b"\n" if size else b""
+                data = prefix + markdown.encode("utf-8")
+                if size + len(data) > GITHUB_SUMMARY_LIMIT:
+                    data = prefix + TRUNCATION_NOTICE.encode("utf-8")
+                if size + len(data) <= GITHUB_SUMMARY_LIMIT:
+                    fh.write(data)
         except OSError as exc:
-            print(
-                f"failure-summary: failed to write summary to {sanitize_text(str(summary_path))}: {sanitize_text(str(exc))}",
-                file=sys.stderr,
-            )
-            return 0
+            warn(f"failed to write summary to {summary_path}: {exc}")
     else:
         stdout_encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
         safe_out = markdown.encode(stdout_encoding, errors="replace").decode(
@@ -400,11 +563,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(safe_out)
             sys.stdout.flush()
         except OSError as exc:
-            print(
-                f"failure-summary: failed to write summary to stdout: {sanitize_text(str(exc))}",
-                file=sys.stderr,
-            )
-            return 0
+            warn(f"failed to write summary to stdout: {exc}")
+            silence_failed_stream(sys.stdout, sys.__stdout__)
     return 0
 
 

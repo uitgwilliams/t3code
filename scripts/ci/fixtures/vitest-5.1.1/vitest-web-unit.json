@@ -1,0 +1,62 @@
+{
+  "testResults": [
+    {
+      "name": "/work/t3code/apps/web/src/after-all.test.ts",
+      "status": "failed",
+      "message": "top-level cleanup failed",
+      "assertionResults": [
+        {
+          "ancestorTitles": [],
+          "title": "passes before cleanup",
+          "status": "passed",
+          "failureMessages": []
+        }
+      ]
+    },
+    {
+      "name": "/work/t3code/apps/web/src/import-failure.test.ts",
+      "status": "failed",
+      "message": "Cannot find module './missing-fixture-module' imported from /work/t3code/apps/web/src/import-failure.test.ts",
+      "assertionResults": []
+    },
+    {
+      "name": "/work/t3code/apps/web/src/nested-hook.test.ts",
+      "status": "failed",
+      "message": "",
+      "assertionResults": [
+        {
+          "ancestorTitles": ["outer", "inner"],
+          "title": "passes in nested suite",
+          "status": "passed",
+          "failureMessages": []
+        }
+      ]
+    },
+    {
+      "name": "/work/t3code/apps/web/src/plain-failure.test.ts",
+      "status": "failed",
+      "message": "",
+      "assertionResults": [
+        {
+          "ancestorTitles": ["outer", "inner"],
+          "title": "reports <unsafe> & [text]",
+          "status": "failed",
+          "failureMessages": ["AssertionError: expected 1 to be 2 // Object.is equality"]
+        }
+      ]
+    },
+    {
+      "name": "/work/t3code/apps/web/src/unhandled.test.ts",
+      "status": "passed",
+      "message": "",
+      "assertionResults": [
+        {
+          "ancestorTitles": [],
+          "title": "passes but produces unhandled rejection",
+          "status": "passed",
+          "failureMessages": []
+        }
+      ]
+    }
+  ]
+}
