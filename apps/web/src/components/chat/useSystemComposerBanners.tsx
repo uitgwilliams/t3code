@@ -159,11 +159,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
   );
   const updateOffer =
     versionMismatch && serverConfig
-      ? resolveServerUpdateOffer(
-          serverConfig.environment,
-          versionMismatch.clientVersion,
-          serverUpdateState,
-        )
+      ? resolveServerUpdateOffer(serverConfig, versionMismatch.clientVersion, serverUpdateState)
       : null;
   const [dismissedServerUpdateState, setDismissedServerUpdateState] = useState<
     typeof serverUpdateState | null

@@ -55,7 +55,6 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Exit from "effect/Exit";
 import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
@@ -257,10 +256,10 @@ it.effect("refreshes mirror metadata in live server config when the feed changes
       platform: { os: "linux", arch: "x64" },
       serverVersion: "1.1.0",
       capabilities: { repositoryIdentity: false },
-      updateMirror: mirror,
     };
-    const nextConfig = yield* withLateConfigDiscovery(
-      snapshotConfig({ environment }),
+    const updatedMirror = { ...mirror, newestVersion: "1.2.0" };
+    const events = yield* withLateConfigDiscovery(
+      snapshotConfig({ environment, updateMirror: mirror }),
       Stream.empty,
       {
         resolveAvailableEditors: () => Effect.succeed([]),
@@ -268,15 +267,15 @@ it.effect("refreshes mirror metadata in live server config when the feed changes
       },
       { resolveTargets: () => Effect.succeed([]) },
       { resolve: () => Effect.succeed([]) },
-      Effect.succeed({ ...mirror, newestVersion: "1.2.0" }),
-    ).pipe(Stream.runHead);
-    assert.deepEqual(Option.getOrThrow(nextConfig), {
-      version: 1,
-      type: "snapshot",
-      config: snapshotConfig({
-        environment: { ...environment, updateMirror: { ...mirror, newestVersion: "1.2.0" } },
-      }),
-    });
+      Stream.make(mirror, updatedMirror, updatedMirror),
+    ).pipe(Stream.runCollect);
+    assert.deepEqual(Array.from(events), [
+      {
+        version: 1,
+        type: "snapshot",
+        config: snapshotConfig({ environment, updateMirror: updatedMirror }),
+      },
+    ]);
   }),
 );
 

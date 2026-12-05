@@ -10,7 +10,6 @@ import {
   type DesktopUpdateChannel,
   type EnvironmentId,
   type EnvironmentUpdateMirror,
-  type ExecutionEnvironmentDescriptor,
   type ProviderInstanceId,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -26,6 +25,7 @@ import {
   shouldRecommendDatabaseCompaction,
   type UsageSummary,
   type WorkflowRunsSnapshot,
+  UPDATE_MIRROR_CHECK_INTERVAL_MS,
   WS_METHODS,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -108,6 +108,7 @@ export type ServerUpdateState =
       readonly i18nMessage?: MarkedText;
       readonly mirrorMissingVersion?: EnvironmentUpdateMirror & {
         readonly newestVersionAtRequest?: string;
+        readonly retryAt?: number;
       };
     };
 
@@ -115,19 +116,25 @@ export type ServerUpdateOffer =
   | { readonly status: "available"; readonly targetVersion: string }
   | { readonly status: "waiting-for-mirror"; readonly mirror: EnvironmentUpdateMirror };
 
+function isCurrentMirrorRejection(
+  mirror: EnvironmentUpdateMirror | undefined,
+  rejected: EnvironmentUpdateMirror & { readonly newestVersionAtRequest?: string },
+): boolean {
+  return (
+    mirror === undefined ||
+    (mirror.organization === rejected.organization &&
+      mirror.newestVersion === rejected.newestVersionAtRequest)
+  );
+}
+
 export function resolveServerUpdateOffer(
-  environment: Pick<ExecutionEnvironmentDescriptor, "serverVersion" | "updateMirror">,
+  config: Pick<ServerConfig, "environment" | "updateMirror">,
   requestedVersion: string,
   state?: ServerUpdateState,
 ): ServerUpdateOffer {
-  const mirror = environment.updateMirror;
+  const { environment, updateMirror: mirror } = config;
   const rejected = state?.status === "failed" ? state.mirrorMissingVersion : undefined;
-  if (
-    rejected !== undefined &&
-    (mirror === undefined ||
-      (mirror.organization === rejected.organization &&
-        mirror.newestVersion === rejected.newestVersionAtRequest))
-  ) {
+  if (rejected !== undefined && isCurrentMirrorRejection(mirror, rejected)) {
     return { status: "waiting-for-mirror", mirror: rejected };
   }
   if (mirror === undefined) return { status: "available", targetVersion: requestedVersion };
@@ -1136,19 +1143,29 @@ export function createServerEnvironmentAtoms<R, E>(
       return { ...merged, providers: previousProviders };
     }).pipe(Atom.withLabel(`environment-data:server:config:${environmentId}`));
   });
+  const mirrorRetryReadyAtom = Atom.family((retryAt: number) =>
+    runtime.atom(
+      Clock.currentTimeMillis.pipe(
+        Effect.flatMap((now) => Effect.sleep(Math.max(0, retryAt - now))),
+      ),
+    ),
+  );
   const updateStateValueAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
-      const environment = get(configValueAtom(environmentId))?.environment;
+      const config = get(configValueAtom(environmentId));
       const state = serverUpdateStateForServerVersion(
         get(serverUpdateStateAtom(environmentId)),
-        environment?.serverVersion ?? null,
+        config?.environment.serverVersion ?? null,
       );
-      return state.status === "failed" &&
-        state.mirrorMissingVersion !== undefined &&
-        environment !== undefined &&
-        resolveServerUpdateOffer(environment, state.targetVersion, state).status === "available"
-        ? IDLE_SERVER_UPDATE_STATE
-        : state;
+      if (state.status !== "failed" || state.mirrorMissingVersion === undefined) return state;
+      const { retryAt } = state.mirrorMissingVersion;
+      if (
+        !isCurrentMirrorRejection(config?.updateMirror, state.mirrorMissingVersion) ||
+        (retryAt !== undefined && AsyncResult.isSuccess(get(mirrorRetryReadyAtom(retryAt))))
+      ) {
+        return IDLE_SERVER_UPDATE_STATE;
+      }
+      return state;
     }).pipe(Atom.withLabel(`environment-data:server:update-state-value:${environmentId}`)),
   );
   const updateStateAtom = (environmentId: EnvironmentId | null) =>
@@ -1214,7 +1231,7 @@ export function createServerEnvironmentAtoms<R, E>(
           Effect.gen(function* () {
             const currentConfig = atomRegistry.get(configValueAtom(target.environmentId));
             fromVersion = currentConfig?.environment.serverVersion ?? targetVersion;
-            observedMirror = currentConfig?.environment.updateMirror;
+            observedMirror = currentConfig?.updateMirror;
             atomRegistry.set(stateAtom, {
               status: "running",
               stage: currentStage,
@@ -1433,7 +1450,7 @@ export function createServerEnvironmentAtoms<R, E>(
         return result;
       }).pipe(
         Effect.onExit((exit) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
             if (Exit.isSuccess(exit)) {
               return;
             }
@@ -1443,6 +1460,7 @@ export function createServerEnvironmentAtoms<R, E>(
             }
             const error = Cause.squash(exit.cause);
             const rejected = serverUpdateMissingMirror(error);
+            const failedAt = yield* Clock.currentTimeMillis;
             atomRegistry.set(stateAtom, {
               status: "failed",
               stage: currentStage,
@@ -1454,6 +1472,7 @@ export function createServerEnvironmentAtoms<R, E>(
                 : {
                     mirrorMissingVersion: {
                       ...rejected,
+                      retryAt: failedAt + UPDATE_MIRROR_CHECK_INTERVAL_MS,
                       ...(observedMirror?.newestVersion === undefined
                         ? {}
                         : { newestVersionAtRequest: observedMirror.newestVersion }),

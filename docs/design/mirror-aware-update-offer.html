@@ -444,9 +444,10 @@
       <h2>Mobile</h2>
       <p>
         Both options: the mobile host row (connections sheet) shows the same “Waiting for UIT's
-        update mirror” subtitle with the mirror's newest version and no Retry; when the mirror
-        catches up it shows the normal Update action. Option B also shows its info banner above the
-        mobile composer.
+        update mirror” subtitle with the mirror's newest version. After an archive rejection, the
+        row offers “Retry update” for the last attempted version. The normal Update action returns
+        when the hold expires and the mirror offers a newer version. Option B also shows its info
+        banner above the mobile composer.
       </p>
 
       <h2>Copy (translatable)</h2>
@@ -480,6 +481,10 @@
           <td>Host row action when the mirror is between server and app</td>
         </tr>
         <tr>
+          <td>Retry update</td>
+          <td>Host popover and mobile host row after an archive rejection</td>
+        </tr>
+        <tr>
           <td>Update available for {environment}</td>
           <td>B banner after catch-up (existing “Update” verb reused)</td>
         </tr>
@@ -488,20 +493,21 @@
       <h2>Implementation notes</h2>
       <ul>
         <li>
-          <b>Report the mirror's newest version.</b> Add an optional field to the environment
-          descriptor beside
-          <code>selfUpdate</code> (<code>packages/contracts/src/environment.ts</code>):
+          <b>Report the mirror's newest version.</b> Add an optional field to signed-in
+          <code>ServerConfig</code> beside <code>managedPolicy</code>
+          (<code>packages/contracts/src/server.ts</code>):
           <pre>
 updateMirror: Schema.optionalKey(Schema.Struct({
   organization: TrimmedNonEmptyString,
   /** Newest build the mirror's feed offers this machine on its channel; absent if unreadable. */
   newestVersion: Schema.optionalKey(TrimmedNonEmptyString),
 }))</pre>
-          The server fills it from <code>managedUpdateMirror(policy.document)</code>
-          (<code>apps/server/src/policy/managedUpdates.ts</code>) and a cached
-          <code>resolveMirrorVersion(mirror, channel)</code>
-          (<code>apps/server/src/cli/update.ts:172</code>), refreshed on the existing update-check
-          cadence. Never send <code>feedUrl</code>; it can carry a token.
+          The server fills it from
+          <code>managedUpdateMirror(policy.document)</code>
+          (<code>apps/server/src/policy/managedUpdates.ts</code>) and polls the feed every five
+          minutes in the background. The public descriptor is independent of the feed. Signed-in
+          clients receive a config snapshot when the newest version changes. Keep
+          <code>feedUrl</code> and its token on the server.
         </li>
         <li>
           <b>Client decides the offer.</b> Where the version-mismatch target is chosen (<code
@@ -516,7 +522,8 @@ updateMirror: Schema.optionalKey(Schema.Struct({
           hits the “has no t3@…” path (<code>update.ts:641</code>,
           <code>cloud/selfUpdate.ts:243</code>). Tag that failure (e.g.
           <code>reason: "mirror-missing-version"</code> with <code>newestVersion</code>) so the
-          client renders the waiting state, not “Could not update” + Retry.
+          client renders the waiting state with a quiet host-level retry. The hold expires after
+          five minutes or when the reported version changes.
         </li>
         <li>
           Older servers without <code>updateMirror</code> keep today's behavior.

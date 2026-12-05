@@ -108,13 +108,13 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const disabled = !allowed || busy;
   const version = config?.environment.serverVersion;
   const checkedRelease = release?.fromVersion === version ? release : null;
-  const mirror = config?.environment.updateMirror;
+  const mirror = config?.updateMirror;
   const mirrorOffer =
     config &&
     (mirror !== undefined ||
       (updateState.status === "failed" && updateState.mirrorMissingVersion !== undefined))
       ? resolveServerUpdateOffer(
-          config.environment,
+          config,
           mirror?.newestVersion ?? config.environment.serverVersion,
           updateState,
         )
@@ -151,8 +151,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
     }
   }
 
-  function requestServerUpdate() {
-    const targetVersion = availableVersion;
+  function requestServerUpdate(targetVersion: string | null | undefined) {
     if (disabled || !targetVersion || !capabilities || !supportsEnvironmentUpdate(capabilities))
       return;
     Dialog.alert(
@@ -379,6 +378,18 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       }}
                     />
                   )}
+                  {mirrorOffer?.status === "waiting-for-mirror" &&
+                  updateState.status === "failed" &&
+                  updateState.mirrorMissingVersion !== undefined &&
+                  !updatesDenial &&
+                  supportsEnvironmentUpdate(config.environment.capabilities) ? (
+                    <SettingsActionRow
+                      icon="arrow.clockwise"
+                      label={gt("Retry update")}
+                      disabled={disabled}
+                      onPress={() => requestServerUpdate(updateState.targetVersion)}
+                    />
+                  ) : null}
                   {availableVersion &&
                   !updatesDenial &&
                   supportsEnvironmentUpdate(config.environment.capabilities) ? (
@@ -387,7 +398,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       label={gt("Update to {version}", { version: availableVersion })}
                       disabled={disabled}
                       loading={pending === "server" || running}
-                      onPress={requestServerUpdate}
+                      onPress={() => requestServerUpdate(availableVersion)}
                     />
                   ) : null}
                 </SettingsSection>

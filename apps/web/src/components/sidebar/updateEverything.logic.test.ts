@@ -114,7 +114,7 @@ describe("collectServerUpdateTargets", () => {
         ...base,
         serverConfig: {
           ...base.serverConfig!,
-          environment: { ...base.serverConfig!.environment, updateMirror },
+          updateMirror,
         },
       };
     };

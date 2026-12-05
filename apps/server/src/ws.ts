@@ -30,7 +30,6 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
-import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
 import { subscribeChatGptHandoff } from "./provider/CodexChatGptHandoff.ts";
@@ -370,7 +369,7 @@ export const withLateConfigDiscovery = <E, R>(
   launcher: EditorDiscovery,
   remoteOpenTargets: RemoteOpenTargets.RemoteOpenTargets["Service"],
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
-  getUpdateMirror?: ServerEnvironment.ServerEnvironment["Service"]["getUpdateMirror"],
+  updateMirrorChanges: ServerEnvironment.ServerEnvironment["Service"]["updateMirrorChanges"] = Stream.empty,
 ) => {
   const lateEditorConfig = Stream.fromEffect(launcher.resolveAvailableEditors()).pipe(
     Stream.filter(
@@ -407,20 +406,10 @@ export const withLateConfigDiscovery = <E, R>(
     lateEditorConfig,
     Stream.merge(lateRemoteOpenTargets, lateDirectEndpoints),
   );
-  const discoveryUpdates =
-    getUpdateMirror === undefined
-      ? discoveries
-      : Stream.merge(
-          discoveries,
-          Stream.fromEffectSchedule(
-            getUpdateMirror,
-            Schedule.spaced(ServerEnvironment.UPDATE_MIRROR_CHECK_INTERVAL),
-          ).pipe(
-            Stream.map((updateMirror) => ({ type: "updateMirrorResolved" as const, updateMirror })),
-          ),
-        );
-
-  return Stream.merge(liveUpdates, discoveryUpdates).pipe(
+  const mirrorUpdates = updateMirrorChanges.pipe(
+    Stream.map((updateMirror) => ({ type: "updateMirrorResolved" as const, updateMirror })),
+  );
+  return Stream.merge(liveUpdates, Stream.merge(discoveries, mirrorUpdates)).pipe(
     Stream.mapAccum(
       (): ClientServerConfig => config,
       (current, event): readonly [ClientServerConfig, ReadonlyArray<ServerConfigStreamEvent>] => {
@@ -448,15 +437,14 @@ export const withLateConfigDiscovery = <E, R>(
           }
           case "updateMirrorResolved": {
             if (
-              current.environment.updateMirror?.newestVersion ===
-                event.updateMirror.newestVersion &&
-              current.environment.updateMirror?.organization === event.updateMirror.organization
+              current.updateMirror?.newestVersion === event.updateMirror.newestVersion &&
+              current.updateMirror?.organization === event.updateMirror.organization
             ) {
               return [current, []];
             }
             const next = {
               ...current,
-              environment: { ...current.environment, updateMirror: event.updateMirror },
+              updateMirror: event.updateMirror,
             };
             return [next, [{ version: 1, type: "snapshot", config: next }]];
           }
@@ -2032,6 +2020,7 @@ export const layerWsRpc = (
           settingsClient,
         );
         const environment = yield* serverEnvironment.getDescriptor;
+        const updateMirror = yield* serverEnvironment.getUpdateMirror ?? Effect.undefined;
         const auth = yield* serverAuth.getDescriptor();
         const scratchWorkspaceRoot = yield* managedFolders.scratchRoot;
         const lastEventLoopStall = yield* eventLoopMonitor.latestNoticeableStall;
@@ -2092,6 +2081,7 @@ export const layerWsRpc = (
           ...(serverSettings.managedPolicy === undefined
             ? {}
             : { managedPolicy: serverSettings.managedPolicy }),
+          ...(updateMirror === undefined ? {} : { updateMirror }),
           shellResumeCompletionMarker: true,
           shellThreadFamilies: true,
           threadLinkMetadata: true,
@@ -3935,9 +3925,7 @@ export const layerWsRpc = (
                   resolveTargets: () => Fiber.join(remoteTargets),
                 },
                 { resolve: () => Fiber.join(directResult) },
-                config.environment.updateMirror === undefined
-                  ? undefined
-                  : serverEnvironment.getUpdateMirror,
+                serverEnvironment.updateMirrorChanges,
               );
               return Stream.concat(
                 rpcInitialItems([

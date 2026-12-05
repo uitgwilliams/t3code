@@ -29,11 +29,11 @@ import type { ServerUpdateOutcome, ServerUpdateTarget } from "../ServerUpdateAct
 export interface UpdateEverythingMachine {
   readonly environmentId: EnvironmentId;
   readonly label: string;
-  readonly serverConfig: {
-    readonly environment: ServerConfig["environment"];
-    readonly settings: Pick<ServerConfig["settings"], "continueThreadsAfterServerUpdate">;
-    readonly managedPolicy?: ServerConfig["managedPolicy"];
-  } | null;
+  readonly serverConfig:
+    | (Pick<ServerConfig, "environment" | "managedPolicy" | "updateMirror"> & {
+        readonly settings: Pick<ServerConfig["settings"], "continueThreadsAfterServerUpdate">;
+      })
+    | null;
   readonly connected: boolean;
   /** Why the connection is down, when it says, in the active language. */
   readonly connectionError?: string | null;
@@ -141,7 +141,7 @@ export function collectServerUpdateTargets(
       skip(resolve(msg("on the {channel} channel", { channel: serverChannel })));
       continue;
     }
-    const offer = resolveServerUpdateOffer(config.environment, targetVersion, machine.updateState);
+    const offer = resolveServerUpdateOffer(config, targetVersion, machine.updateState);
     if (offer.status === "waiting-for-mirror") {
       skip(
         `${serverUpdateMirrorWaitingLabel(offer.mirror.organization, resolve)} · ${serverUpdateMirrorVersionLabel(offer.mirror.newestVersion, resolve)}`,

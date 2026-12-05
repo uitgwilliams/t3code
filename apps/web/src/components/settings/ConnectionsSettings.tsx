@@ -325,11 +325,7 @@ function ConnectionsSettingsContent({
       ) {
         return [];
       }
-      const offer = resolveServerUpdateOffer(
-        config.environment,
-        mismatch.clientVersion,
-        updateState,
-      );
+      const offer = resolveServerUpdateOffer(config, mismatch.clientVersion, updateState);
       if (offer.status === "waiting-for-mirror") return [];
       return [
         {

@@ -50,11 +50,7 @@ export function useAutoBalanceUpdateBanner(
     const mismatch = resolveServerConfigVersionMismatch(environment.serverConfig, m);
     const offer =
       mismatch && environment.serverConfig
-        ? resolveServerUpdateOffer(
-            environment.serverConfig.environment,
-            mismatch.clientVersion,
-            state,
-          )
+        ? resolveServerUpdateOffer(environment.serverConfig, mismatch.clientVersion, state)
         : null;
     if (
       state.status !== "running" &&

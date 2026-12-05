@@ -63,7 +63,6 @@ import * as CliService from "./service.ts";
 
 export class CliUpdateError extends Schema.TaggedError<CliUpdateError>()("CliUpdateError", {
   reason: Schema.String,
-  mirrorMissingVersion: Schema.optionalKey(Schema.Struct({ organization: Schema.String })),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
@@ -603,7 +602,6 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
         return Effect.fail(
           new CliUpdateError({
             reason: `${mirror.organization}'s update mirror has no t3@${targetVersion} for this machine.`,
-            mirrorMissingVersion: { organization: mirror.organization },
           }),
         );
       }

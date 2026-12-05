@@ -12,7 +12,8 @@ import {
   serverUpdateMirrorWaitingLabel,
 } from "@t3tools/client-runtime/state/server";
 import { APP_VERSION } from "../../branding";
-import { resolveVersionMismatch } from "../../versionSkew";
+import { resolveServerSelfUpdateCapability, resolveVersionMismatch } from "../../versionSkew";
+import { useServerUpdate } from "../ServerUpdateAction";
 import { Button } from "../ui/button";
 import { isElectron } from "../../env";
 import { m } from "../../i18n/messages";
@@ -249,32 +250,42 @@ function SidebarUpdateControl() {
     state && action !== "none" ? getDesktopUpdateDownloadedVersion(state) : null;
   const everything = useUpdateEverything(localUpdateVersion);
   const checkProviderUpdates = useCheckProviderUpdates();
+  const updateServer = useServerUpdate();
   const waitingForMirror = everything.machines.flatMap((machine) => {
-    const environment = machine.serverConfig?.environment;
+    const config = machine.serverConfig;
     if (
-      !environment ||
+      !config ||
       !machine.connected ||
       machine.hostedByThisApp ||
-      machine.updateState.status === "running"
+      machine.updateState.status === "running" ||
+      managedUpdatesDenial(config.managedPolicy, messages) !== undefined
     )
       return [];
     const rejected =
       machine.updateState.status === "failed" &&
-      machine.updateState.mirrorMissingVersion !== undefined;
+      machine.updateState.mirrorMissingVersion !== undefined
+        ? machine.updateState
+        : null;
+    const requestedVersion = localUpdateVersion ?? APP_VERSION;
     if (
-      !rejected &&
-      (environment.updateMirror === undefined ||
-        resolveVersionMismatch(environment.serverVersion, localUpdateVersion ?? APP_VERSION) ===
-          null ||
-        managedUpdatesDenial(machine.serverConfig?.managedPolicy, messages) !== undefined)
+      rejected === null &&
+      (config.updateMirror === undefined ||
+        resolveVersionMismatch(config.environment.serverVersion, requestedVersion) === null)
     )
       return [];
-    const offer = resolveServerUpdateOffer(
-      environment,
-      localUpdateVersion ?? APP_VERSION,
-      machine.updateState,
-    );
-    return offer.status === "waiting-for-mirror" ? [{ machine, mirror: offer.mirror }] : [];
+    const offer = resolveServerUpdateOffer(config, requestedVersion, machine.updateState);
+    if (offer.status !== "waiting-for-mirror") return [];
+    const selfUpdate = resolveServerSelfUpdateCapability(config);
+    const retryTarget =
+      rejected && machine.canMaintain && selfUpdate === "boot-service"
+        ? {
+            environmentId: machine.environmentId,
+            serverLabel: machine.label,
+            selfUpdate,
+            targetVersion: rejected.targetVersion,
+          }
+        : null;
+    return [{ machine, mirror: offer.mirror, retryTarget }];
   });
   const runsEverything = everything.hasUpdates && !isDownloading;
   const run = useUpdateEverythingRun();
@@ -526,7 +537,7 @@ function SidebarUpdateControl() {
           />
           <PopoverPopup side="top" align="end" padding="compact" width="sm">
             <div className="space-y-2 text-xs">
-              {waitingForMirror.map(({ machine, mirror }) => (
+              {waitingForMirror.map(({ machine, mirror, retryTarget }) => (
                 <div key={machine.environmentId} className="min-w-0">
                   <div className="truncate font-medium">{machine.label}</div>
                   <div>{serverUpdateMirrorWaitingLabel(mirror.organization, messages)}</div>
@@ -536,13 +547,18 @@ function SidebarUpdateControl() {
                   <div className="break-words text-muted-foreground">
                     {gt("This app is on {version}", { version: APP_VERSION })}
                   </div>
+                  {retryTarget ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      className="mt-1"
+                      onClick={() => void updateServer(retryTarget)}
+                    >
+                      {gt("Retry update")}
+                    </Button>
+                  ) : null}
                 </div>
               ))}
-              {!isInteractionDisabled ? (
-                <Button size="xs" variant="outline" onClick={handleAction}>
-                  <T>Check for updates</T>
-                </Button>
-              ) : null}
             </div>
           </PopoverPopup>
         </Popover>

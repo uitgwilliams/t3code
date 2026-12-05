@@ -318,12 +318,13 @@ export function ServerUpdateAction({
   const gt = useGT();
   const messages = useMessages();
   const isDesktopAppUpdate = selfUpdate === "desktop-managed";
-  const environment = useServerConfigs().get(environmentId)?.environment;
+  const config = useServerConfigs().get(environmentId);
+  const environment = config?.environment;
   const state = useAtomValue(serverEnvironment.updateStateAtom(environmentId));
   const offer =
-    environment === undefined || channel !== undefined
+    config === undefined || channel !== undefined
       ? null
-      : resolveServerUpdateOffer(environment, requestedVersion, state);
+      : resolveServerUpdateOffer(config, requestedVersion, state);
   const targetVersion = offer?.status === "available" ? offer.targetVersion : requestedVersion;
   const serverVersion = environment?.serverVersion;
   const sessionStateAtom = environmentSession.sessionStateAtom(environmentId);

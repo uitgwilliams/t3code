@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => {
   const listeners = new Set<() => void>();
   return {
     update: null as DesktopUpdateState | null,
+    updateServer: vi.fn(),
     hasUpdates: false,
     machines: [] as ReadonlyArray<UpdateEverythingMachine>,
     rows: [] as ReadonlyArray<UpdateEverythingRow>,
@@ -35,6 +36,10 @@ vi.mock("../../state/desktopUpdate", async (importOriginal) => ({
 vi.mock("../../env", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../env")>()),
   isElectron: true,
+}));
+vi.mock("../ServerUpdateAction", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../ServerUpdateAction")>()),
+  useServerUpdate: () => mocks.updateServer,
 }));
 vi.mock("./useUpdateEverything", () => ({
   useUpdateEverything: () => ({
@@ -81,6 +86,7 @@ function setup(
   }: { hasUpdates?: boolean; rows?: ReadonlyArray<UpdateEverythingRow> } = {},
 ) {
   mocks.update = update;
+  mocks.updateServer.mockReset();
   mocks.machines = [];
   mocks.hasUpdates = hasUpdates;
   mocks.rows = rows;
@@ -89,6 +95,7 @@ function setup(
 function publish(update: DesktopUpdateState | null) {
   return act(() => {
     mocks.update = update;
+    mocks.updateServer.mockReset();
     mocks.notify();
   });
 }
@@ -172,7 +179,7 @@ describe("SidebarUpdatePill update everything", () => {
   });
 });
 
-it("opens the mirror waiting details without a retry action after a missing archive", async () => {
+it("retries the rejected server version from the mirror waiting popover", async () => {
   setup(null);
   const environmentId = EnvironmentId.make("mirror");
   const updateMirror = { organization: "Example Corp", newestVersion: "0.0.40" };
@@ -187,8 +194,8 @@ it("opens the mirror waiting details without a retry action after a missing arch
           platform: { os: "linux", arch: "x64" },
           serverVersion: "0.0.30",
           capabilities: { repositoryIdentity: true, serverSelfUpdate: "boot-service" },
-          updateMirror,
         },
+        updateMirror,
         settings: { continueThreadsAfterServerUpdate: false },
       },
       connected: true,
@@ -211,5 +218,11 @@ it("opens the mirror waiting details without a retry action after a missing arch
   await userEvent.click(screen.getByRole("button", { name: "Waiting for mirror" }));
   await expect.element(page.getByText("Waiting for Example Corp’s update mirror")).toBeVisible();
   await expect.element(page.getByText("Mirror has 0.0.40")).toBeVisible();
-  await expect.element(page.getByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  await userEvent.click(page.getByRole("button", { name: "Retry update" }));
+  expect(mocks.updateServer).toHaveBeenCalledWith({
+    environmentId,
+    serverLabel: "Mirror host",
+    selfUpdate: "boot-service",
+    targetVersion: "0.0.40",
+  });
 });
