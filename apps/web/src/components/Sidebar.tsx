@@ -610,9 +610,6 @@ function useSidebarThreads(input: {
     () => new Set(),
   );
   const [showAllLeadKeys, setShowAllLeadKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [collapsedLeadSubgroups, setCollapsedLeadSubgroups] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
   const [settledTail, setSettledTail] = useState({
     scopeKey: projectScopeKey,
     count: SETTLED_TAIL_INITIAL_COUNT,
@@ -766,22 +763,14 @@ function useSidebarThreads(input: {
   const leadDisplay = new Map(
     [...leadGroups.byLead].map(([key, group]) => {
       const expanded = projectExpandedById[`lead:${key}`] ?? false;
-      const subagentsExpanded = !collapsedLeadSubgroups.has(`${key}:subagents`);
-      const projectThreadsExpanded = !collapsedLeadSubgroups.has(`${key}:threads`);
-      const showAllProjectThreads = expanded && showAllLeadKeys.has(key);
       return [
         key,
         {
           expanded,
-          subagentsExpanded,
-          projectThreadsExpanded,
-          showAllProjectThreads,
           ...visibleLeadHub(group, {
             currentThreadKey: routeThreadKey,
             expanded,
-            subagentsExpanded,
-            projectThreadsExpanded,
-            showAllProjectThreads,
+            showAll: showAllLeadKeys.has(key),
             now: partition.snoozeNow,
           }),
         },
@@ -835,20 +824,6 @@ function useSidebarThreads(input: {
     snoozedThreads: snoozedCandidates,
     toggleLeadGroup: (key: string) =>
       setProjectExpanded(`lead:${key}`, !(projectExpandedById[`lead:${key}`] ?? false)),
-    toggleLeadSubagents: (key: string) =>
-      setCollapsedLeadSubgroups((current) => {
-        const subgroupKey = `${key}:subagents`;
-        const next = new Set(current);
-        if (!next.delete(subgroupKey)) next.add(subgroupKey);
-        return next;
-      }),
-    toggleLeadProjectThreads: (key: string) =>
-      setCollapsedLeadSubgroups((current) => {
-        const subgroupKey = `${key}:threads`;
-        const next = new Set(current);
-        if (!next.delete(subgroupKey)) next.add(subgroupKey);
-        return next;
-      }),
     toggleLeadShowAll: (key: string) =>
       setShowAllLeadKeys((current) => {
         const next = new Set(current);
@@ -1839,8 +1814,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     leadGroups,
     leadDisplay,
     toggleLeadGroup,
-    toggleLeadSubagents,
-    toggleLeadProjectThreads,
     toggleLeadShowAll,
     toggleGeneralHost,
     toggleGeneralHostShowAll,
@@ -2673,7 +2646,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     [...leadDisplay]
       .map(
         ([key, display]) =>
-          `${key}:${display.expanded}:${display.subagentsExpanded}:${display.projectThreadsExpanded}:${display.showAllProjectThreads}:${display.visibleThreads.map(threadShellKey).join(",")}`,
+          `${key}:${display.expanded}:${display.visibleThreads.map(threadShellKey).join(",")}`,
       )
       .join("\n"),
     projectFolders
@@ -4358,9 +4331,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           }
                           display={leadDisplay.get(key)!}
                           onToggle={() => toggleLeadGroup(key)}
-                          onToggleSubagents={() => toggleLeadSubagents(key)}
-                          onToggleProjectThreads={() => toggleLeadProjectThreads(key)}
-                          onToggleShowAllProjectThreads={() => toggleLeadShowAll(key)}
+                          onToggleShowAll={() => toggleLeadShowAll(key)}
                           renderLead={(details) =>
                             renderThreadRow(
                               thread,
