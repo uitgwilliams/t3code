@@ -232,7 +232,7 @@ export const make = Effect.gen(function* () {
       Effect.tap((next) =>
         SubscriptionRef.get(updateMirror).pipe(
           Effect.flatMap((current) =>
-            current.newestVersion === next.newestVersion
+            next.newestVersion === undefined || current.newestVersion === next.newestVersion
               ? Effect.void
               : SubscriptionRef.set(updateMirror, next),
           ),

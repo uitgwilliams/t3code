@@ -179,8 +179,8 @@ describe("SidebarUpdatePill update everything", () => {
   });
 });
 
-it("retries the rejected server version from the mirror waiting popover", async () => {
-  setup(null);
+it("offers a desktop update check and retries the rejected server version while waiting for the mirror", async () => {
+  setup({ ...nightlyUpdate([]), status: "idle", availableVersion: null });
   const environmentId = EnvironmentId.make("mirror");
   const updateMirror = { organization: "Example Corp", newestVersion: "0.0.40" };
   mocks.machines = [
@@ -218,6 +218,7 @@ it("retries the rejected server version from the mirror waiting popover", async 
   await userEvent.click(screen.getByRole("button", { name: "Waiting for mirror" }));
   await expect.element(page.getByText("Waiting for Example Corp’s update mirror")).toBeVisible();
   await expect.element(page.getByText("Mirror has 0.0.40")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Check for updates" })).toBeEnabled();
   await userEvent.click(page.getByRole("button", { name: "Retry update" }));
   expect(mocks.updateServer).toHaveBeenCalledWith({
     environmentId,

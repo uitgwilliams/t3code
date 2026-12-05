@@ -1,6 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts";
+import {
+  ORCHESTRATION_PROTOCOL_VERSION,
+  UPDATE_MIRROR_CHECK_INTERVAL_MS,
+} from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -10,6 +13,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient } from "effect/http";
@@ -86,7 +90,7 @@ const makeServerConfig = Effect.fn(function* (baseDir: string) {
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmentLive", (it) => {
-  it.effect("serves the public descriptor while the mirror feed is in flight", () =>
+  it.effect("starts before the mirror responds and publishes only successful version changes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const baseDir = yield* fs.makeTempDirectoryScoped();
@@ -94,6 +98,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
       yield* fs.makeDirectory(config.stateDir, { recursive: true });
       const started = Promise.withResolvers<void>();
       const respond = Promise.withResolvers<Response>();
+      const responses = [
+        respond.promise,
+        Promise.withResolvers<Response>().promise,
+        Promise.resolve(new Response("version: 1.2.0")),
+        Promise.resolve(new Response("version: 1.3.0")),
+      ];
+      let requests = 0;
       const layer = ServerEnvironment.layer.pipe(
         Layer.provide(layerEmptySecretStore),
         Layer.provide(ServerConfig.layer(config)),
@@ -111,22 +122,35 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         expect(yield* environment.getDescriptor).not.toHaveProperty("updateMirror");
         expect(yield* environment.getUpdateMirror!).toEqual({ organization: "Example Corp" });
 
-        respond.resolve(new Response("version: 1.2.0"));
-        const mirror = yield* environment.updateMirrorChanges!.pipe(
-          Stream.filter((mirror) => mirror.newestVersion !== undefined),
-          Stream.runHead,
+        const changes = yield* environment.updateMirrorChanges!.pipe(
+          Stream.toQueue({ capacity: "unbounded" }),
         );
-        expect(Option.getOrThrow(mirror)).toEqual({
-          organization: "Example Corp",
-          newestVersion: "1.2.0",
-        });
+        expect(yield* Queue.take(changes)).toEqual({ organization: "Example Corp" });
+        respond.resolve(new Response("version: 1.2.0"));
+        const firstVersion = { organization: "Example Corp", newestVersion: "1.2.0" };
+        expect(yield* Queue.take(changes)).toEqual(firstVersion);
         expect(yield* environment.getDescriptor).not.toHaveProperty("updateMirror");
+
+        yield* TestClock.adjust(UPDATE_MIRROR_CHECK_INTERVAL_MS - 1);
+        expect(requests).toBe(1);
+        yield* TestClock.adjust(1);
+        expect(requests).toBe(2);
+        yield* TestClock.adjust("3 seconds");
+        expect(yield* environment.getUpdateMirror!).toEqual(firstVersion);
+
+        yield* TestClock.adjust(UPDATE_MIRROR_CHECK_INTERVAL_MS);
+        expect(requests).toBe(3);
+        yield* TestClock.adjust(UPDATE_MIRROR_CHECK_INTERVAL_MS);
+        expect(requests).toBe(4);
+        const updatedVersion = { organization: "Example Corp", newestVersion: "1.3.0" };
+        expect(yield* Queue.take(changes)).toEqual(updatedVersion);
+        expect(yield* environment.getUpdateMirror!).toEqual(updatedVersion);
       }).pipe(
         Effect.provide(layer),
         Effect.provideService(HostProcess.Environment, {}),
         Effect.provideService(FetchHttpClient.Fetch, () => {
           started.resolve();
-          return respond.promise;
+          return responses[requests++] ?? Promise.reject(new Error("Unexpected mirror request"));
         }),
       );
     }),

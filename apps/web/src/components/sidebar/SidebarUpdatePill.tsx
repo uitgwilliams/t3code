@@ -552,6 +552,7 @@ function SidebarUpdateControl() {
                       size="xs"
                       variant="outline"
                       className="mt-1"
+                      disabled={isActionPending || isRunningEverything}
                       onClick={() => void updateServer(retryTarget)}
                     >
                       {gt("Retry update")}
@@ -559,6 +560,20 @@ function SidebarUpdateControl() {
                   ) : null}
                 </div>
               ))}
+              {isElectron ? (
+                <div>
+                  <div className="font-medium">{gt("Desktop app")}</div>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    className="mt-1"
+                    disabled={isInteractionDisabled}
+                    onClick={handleAction}
+                  >
+                    {gt("Check for updates")}
+                  </Button>
+                </div>
+              ) : null}
             </div>
           </PopoverPopup>
         </Popover>
