@@ -1,7 +1,6 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
-import { resolveProjectLead } from "@t3tools/client-runtime/state/threads";
 import type { EnvironmentId, EnvironmentMachineKind, ScopedProjectRef } from "@t3tools/contracts";
 
 import type {
@@ -64,13 +63,29 @@ export type GeneralLeadExclusionInput =
   | { readonly ledProjectKeys: ReadonlySet<string>; readonly threads?: never }
   | { readonly threads: readonly GeneralLeadThread[]; readonly ledProjectKeys?: never };
 
+// Matches resolveProjectLead without pulling the heavy @t3tools/client-runtime/state/threads barrel into pure logic.
+function hasActiveProjectLead(
+  project: Pick<Project, "environmentId" | "id" | "leadThreadId">,
+  threads: readonly GeneralLeadThread[],
+): boolean {
+  if (project.leadThreadId == null) return false;
+  return threads.some(
+    (thread) =>
+      thread.id === project.leadThreadId &&
+      thread.environmentId === project.environmentId &&
+      thread.projectId === project.id &&
+      thread.archivedAt === null &&
+      thread.deletedAt === null,
+  );
+}
+
 function resolveLedProjectKeys(
   projects: readonly Pick<Project, "environmentId" | "id" | "leadThreadId">[],
   threads: readonly GeneralLeadThread[],
 ): ReadonlySet<string> {
   const keys = new Set<string>();
   for (const project of projects) {
-    if (resolveProjectLead(project, threads) !== undefined) {
+    if (hasActiveProjectLead(project, threads)) {
       keys.add(`${project.environmentId}:${project.id}`);
     }
   }
