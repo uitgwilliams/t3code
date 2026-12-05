@@ -1,4 +1,5 @@
 import { CommandId, type RunId } from "@t3tools/contracts";
+import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -122,6 +123,50 @@ export const layerExecutor: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectionMaintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
     const settings = yield* ServerSettings.ServerSettingsService;
+    const canInterruptBackground = Effect.fn("EffectWorker.canInterruptBackground")(function* (
+      threadId: EffectOutbox.OrchestrationEffectV2["threadId"],
+      request: Extract<
+        EffectOutbox.OrchestrationEffectRequestV2,
+        { type: "provider-turn.interrupt" }
+      >,
+    ) {
+      if (request.backgroundOnly !== true || request.linkedTaskRunIds === undefined) return true;
+      const scope = new Set(request.linkedTaskRunIds);
+      const { providerThreads, runs, turnItems } = yield* threads.getThreadRecords(
+        threadId,
+        ["providerThreads", "runs", "turnItems"],
+        {
+          providerThreadIds: [request.providerThreadId],
+          turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+          turnItemStatuses: ["pending", "running", "waiting"],
+        },
+      );
+      const onProviderThread = runs.filter(
+        (run) => run.providerThreadId === request.providerThreadId,
+      );
+      const siblingRunIds = new Set(
+        onProviderThread.filter((run) => !scope.has(run.id)).map((run) => run.id),
+      );
+      // Some adapters stop the whole provider thread. Leave shared work running in that case.
+      return (
+        !onProviderThread.some(
+          (run) =>
+            siblingRunIds.has(run.id) &&
+            (run.status === "preparing" || run.status === "starting" || run.status === "running"),
+        ) &&
+        !providerThreads.some((thread) =>
+          thread.pendingBackgroundTasks?.some(
+            (task) => task.runId === undefined || !scope.has(task.runId),
+          ),
+        ) &&
+        !pendingBackgroundTurnItems({ turnItems, runs }).some(
+          (item) =>
+            (item.providerThreadId === request.providerThreadId ||
+              (item.runId !== null && siblingRunIds.has(item.runId))) &&
+            (item.runId === null || !scope.has(item.runId)),
+        )
+      );
+    });
     const startRun = (
       effect: EffectOutbox.OrchestrationEffectV2,
       runId: RunId,
@@ -286,7 +331,7 @@ export const layerExecutor: Layer.Layer<
             );
           case "provider-turn.interrupt": {
             const request = effect.request;
-            return providerTurnControl
+            const interrupt = providerTurnControl
               .interrupt({
                 threadId: effect.threadId,
                 providerSessionId: request.providerSessionId,
@@ -352,17 +397,23 @@ export const layerExecutor: Layer.Layer<
                           threadId: effect.threadId,
                           providerThreadId: request.providerThreadId,
                           providerTurnId: request.providerTurnId,
+                          ...(request.linkedTaskRunIds === undefined
+                            ? {}
+                            : { linkedTaskRunIds: request.linkedTaskRunIds }),
                         }),
                 ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: request.type,
-                      cause,
-                    }),
-                ),
               );
+            return canInterruptBackground(effect.threadId, request).pipe(
+              Effect.flatMap((canInterrupt) => (canInterrupt ? interrupt : Effect.void)),
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: request.type,
+                    cause,
+                  }),
+              ),
+            );
           }
           case "provider-turn.steer":
             return providerTurnControl
