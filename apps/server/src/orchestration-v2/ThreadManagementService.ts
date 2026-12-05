@@ -884,6 +884,11 @@ const make = Effect.gen(function* () {
     ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
+      Effect.tap(() =>
+        command.type !== "thread.linked-task.stop"
+          ? Effect.void
+          : stopLinkedTaskDescendants(command),
+      ),
     );
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
@@ -2013,6 +2018,21 @@ const make = Effect.gen(function* () {
     }
     if (failures[0] !== undefined) return yield* failures[0];
   });
+
+  const stopLinkedTaskDescendants = Effect.fn("ThreadManagementService.stopLinkedTaskDescendants")(
+    function* (
+      command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.linked-task.stop" }>,
+    ) {
+      const { threadId, commandId, reason, runId } = command;
+      const records = yield* orchestrator.getThreadRecords(threadId, ["runs", "messages"], {
+        delegatedTaskMessagesOnly: true,
+      });
+      const owner = records.runs.find((run) => run.id === runId)?.delegatedTaskId;
+      const runIds =
+        owner === undefined ? [runId] : delegatedTaskRuns(records, owner).map((run) => run.id);
+      yield* stopDelegatedTasks({ threadId, commandId, reason, runIds });
+    },
+  );
 
   return ThreadManagementService.of({
     ensureLegacyTranscript,

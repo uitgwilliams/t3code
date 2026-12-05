@@ -3183,11 +3183,33 @@ it.effect.each(["cancel one task", "stop an idle child", "deliver a merge wake"]
             ],
           });
         });
+        const delegate = Effect.fnUntraced(function* (runId: RunId) {
+          const run = (yield* child).runs.find((candidate) => candidate.id === runId)!;
+          yield* box_.orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make(`command:box:delegate:${runId}`),
+            parentThreadId: remoteId,
+            parentRunId: runId,
+            parentNodeId: run.rootNodeId!,
+            task: "Run a check while I watch the PR.",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const task = (yield* child).subagents.find((candidate) => candidate.runId === runId)!;
+          expect(task.status).toBe("running");
+          return task;
+        });
         const first = yield* followUp(11);
+        const descendant = scenario === "cancel one task" ? yield* delegate(first.runId) : null;
         yield* finish(first.runId, "Watching PR #11.");
 
-        if (scenario === "cancel one task") {
+        if (descendant !== null) {
           const sibling = yield* followUp(12);
+          const siblingDescendant = yield* delegate(sibling.runId);
           const cancelled = yield* a.call("task_cancel", { taskId: first.taskId });
           expect(cancelled.isError, JSON.stringify(cancelled.content)).toBe(false);
           const after = yield* child;
@@ -3200,6 +3222,18 @@ it.effect.each(["cancel one task", "stop an idle child", "deliver a merge wake"]
           expect(after.runs.find((candidate) => candidate.id === sibling.runId)?.status).toBe(
             "starting",
           );
+          const stoppedChild = yield* box_.orchestrator.getThreadProjection(
+            descendant.childThreadId!,
+          );
+          expect(stoppedChild.runs.map((run) => run.status)).toEqual(["interrupted"]);
+          expect(
+            after.subagents.find((task) => task.id === descendant.id)?.completionDelivery?.state,
+          ).toBe("disposed");
+          expect(after.runs).toHaveLength(2);
+          const runningChild = yield* box_.orchestrator.getThreadProjection(
+            siblingDescendant.childThreadId!,
+          );
+          expect(runningChild.runs.map((run) => run.status)).toEqual(["starting"]);
           expect(yield* taskResult(a, first.taskId)).toMatchObject({ status: "cancelled" });
         } else if (scenario === "stop an idle child") {
           yield* box_.orchestrator.dispatch({

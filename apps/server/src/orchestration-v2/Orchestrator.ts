@@ -15553,7 +15553,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
     const projection = yield* projectionStore
-      .getThreadRecords(command.threadId, ["runs", "messages"], { delegatedTaskMessagesOnly: true })
+      .getThreadRecords(command.threadId, ["runs", "messages", "subagents"], {
+        delegatedTaskMessagesOnly: true,
+      })
       .pipe(mapDispatchError(command));
     const { thread, runs } = projection;
     if (thread.deletedAt !== null) return undefined;
@@ -15593,19 +15595,46 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* markStoppedRun({ command, events, thread, run, now });
       }
     }
-    if (active === undefined || (yield* stopReachedRun(command, thread.id, active.id))) return;
-    return yield* dispatchRunInterrupt(
-      {
-        type: "run.interrupt",
-        commandId: command.commandId,
-        threadId: thread.id,
-        runId: active.id,
-        ...(command.reason === undefined ? {} : { reason: command.reason }),
-      },
-      events,
-      effects,
-      delegatedTask,
+    const interrupted =
+      active === undefined || (yield* stopReachedRun(command, thread.id, active.id))
+        ? undefined
+        : yield* dispatchRunInterrupt(
+            {
+              type: "run.interrupt",
+              commandId: command.commandId,
+              threadId: thread.id,
+              runId: active.id,
+              ...(command.reason === undefined ? {} : { reason: command.reason }),
+            },
+            events,
+            effects,
+            delegatedTask,
+          );
+
+    // Descendants stop after this command commits. Their results must not wake the cancelled task.
+    const cohortRunIds = new Set(
+      projection.subagents.filter((task) => task.origin === "app_owned").map((task) => task.runId),
     );
+    const cohorts = ownedRuns.filter(
+      (run) => run.delegatedCompletion !== undefined || cohortRunIds.has(run.id),
+    );
+    if (cohorts.length > 0) {
+      const current = yield* getProjectionWithPendingEvents(thread.id, events).pipe(
+        mapDispatchError(command),
+      );
+      for (const run of cohorts) {
+        yield* disposeDelegatedCompletionCohort({
+          command,
+          events,
+          projection: current,
+          parentRunId: run.id,
+          disposition: "stopped",
+          now,
+          cancelQueuedDelivery: false,
+        });
+      }
+    }
+    return interrupted;
   });
 
   const dispatchThreadStop = Effect.fn("Orchestrator.dispatchThreadStop")(function* (
