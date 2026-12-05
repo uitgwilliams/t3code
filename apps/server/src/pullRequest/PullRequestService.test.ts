@@ -119,6 +119,39 @@ function hostedChangeRequest(body: string, additions = 1) {
   };
 }
 
+it.effect(
+  "reads a repository Actions queue through the GitHub provider and falls back for other hosts",
+  () =>
+    Effect.gen(function* () {
+      const run = {
+        id: 42,
+        status: "queued" as const,
+        name: "Check",
+        title: "Update the router",
+        branch: "main",
+        event: "push",
+        headSha: "abc123",
+        queuedAt: 1_000,
+        startedAt: null,
+        pullRequestNumbers: [],
+      };
+      const provider = {
+        ...fakePullRequestProvider(SourceControlProviderKind.make("github")),
+        listRepoWorkflowRuns: () => Effect.succeed({ runs: [run], observedAt: 2_000 }),
+      };
+      const service = yield* makeService({ projects: [], providers: [provider] });
+      expect(
+        yield* service.repoWorkflowRuns({ host: "GITHUB.COM", repository: "Acme/Web" }),
+      ).toEqual({
+        runs: [run],
+        observedAt: 2_000,
+      });
+      expect(
+        yield* service.repoWorkflowRuns({ host: "gitlab.com", repository: "acme/web" }),
+      ).toBeNull();
+    }),
+);
+
 it.effect("reads maintainer edits and changes them through the update command", () =>
   Effect.gen(function* () {
     let enabled = true;

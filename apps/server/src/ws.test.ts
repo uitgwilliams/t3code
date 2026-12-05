@@ -1332,6 +1332,76 @@ const layerConfigSources = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+it.effect.each([true, false])(
+  "gates repository workflow reads on orchestration read access (%s)",
+  (allowed) =>
+    Effect.gen(function* () {
+      const scopes = allowed ? [AuthOrchestrationReadScope] : [AuthOrchestrationOperateScope];
+      const reads: unknown[] = [];
+      const replies = yield* Queue.unbounded<Exit.Exit<unknown, unknown>>();
+      const services = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(PullRequestService.PullRequestService)({
+          repoWorkflowRuns: (input) =>
+            Effect.sync(() => {
+              reads.push(input);
+              return { runs: [], observedAt: 1_000 };
+            }),
+        }),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      );
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Exit" ? Queue.offer(replies, response.exit) : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("repo-workflows-test"),
+              subject: "repo-workflows-test",
+              method: "browser-session-cookie",
+              scopes,
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+        ),
+      );
+      const payload = { host: "github.com", repository: "acme/web" };
+      yield* server.write(0, {
+        _tag: "Request",
+        id: RpcMessage.RequestId("repo-workflows"),
+        tag: WS_METHODS.pullRequestsRepoWorkflowRuns,
+        payload,
+        headers: Headers.empty,
+      });
+      const reply = yield* Queue.take(replies);
+      assert.deepEqual(reads, allowed ? [payload] : []);
+      if (allowed) assert.deepEqual(reply, Exit.succeed({ runs: [], observedAt: 1_000 }));
+      else assert.isTrue(Exit.isFailure(reply));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
+);
+
 it.live.each([
   { subject: "desktop-bootstrap", extensions: "", framed: false },
   { subject: "desktop-bootstrap", extensions: "", framed: true },

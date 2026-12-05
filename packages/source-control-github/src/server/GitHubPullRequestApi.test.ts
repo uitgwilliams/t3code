@@ -1494,6 +1494,56 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
+  it.effect("shares the two active workflow requests and orders the queued runs oldest first", () =>
+    Effect.gen(function* () {
+      const api = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const run = (id: number, status: string, created_at: string) => ({
+        id,
+        status,
+        created_at,
+        run_started_at: created_at,
+        head_branch: "main",
+        head_sha: "abc123",
+        display_title: "Update the router",
+        name: "Check",
+        event: "push",
+        pull_requests: [],
+      });
+      mockedExecute.mockImplementation((call) => {
+        const runs =
+          call.kind === "rest" && call.path.includes("status=in_progress")
+            ? [run(42, "in_progress", "2026-11-27T18:58:00Z")]
+            : [
+                run(44, "queued", "2026-11-27T18:57:00Z"),
+                run(43, "queued", "2026-11-27T18:56:00Z"),
+              ];
+        return Effect.succeed(
+          output(encodeJson({ total_count: runs.length, workflow_runs: runs })),
+        );
+      });
+      const read = api.listRepoWorkflowRuns({
+        cwd: "/w",
+        host: "github.com",
+        repository: "acme/queue",
+      });
+      const [first, second] = yield* Effect.all([read, read], { concurrency: 2 });
+      expect(first?.runs.map((run) => [run.id, run.status])).toEqual([
+        [42, "running"],
+        [43, "queued"],
+        [44, "queued"],
+      ]);
+      expect(second).toEqual(first);
+      expect(
+        restCallsTo("actions/runs?")
+          .map((call) => call.path)
+          .sort(),
+      ).toEqual([
+        "repos/acme/queue/actions/runs?status=in_progress&per_page=100",
+        "repos/acme/queue/actions/runs?status=queued&per_page=100",
+      ]);
+    }),
+  );
+
   it.effect("revalidates a polled stack, per credential, so an unchanged one costs no quota", () =>
     Effect.gen(function* () {
       const listing = encodeJson([

@@ -53,6 +53,8 @@ import {
   type PullRequestProviderSummary,
   type PullRequestReactionInput,
   type PullRequestRef,
+  type PullRequestRepoWorkflowRuns,
+  type PullRequestRepoWorkflowRunsInput,
   type PullRequestRoutingResult,
   type PullRequestRoutingIdentityInput,
   type PullRequestRoutingIdentityResult,
@@ -249,6 +251,9 @@ export class PullRequestService extends Context.Service<
     readonly checks: (
       input: PullRequestRef,
     ) => Effect.Effect<PullRequestChecks | null, PullRequestError>;
+    readonly repoWorkflowRuns: (
+      input: PullRequestRepoWorkflowRunsInput,
+    ) => Effect.Effect<PullRequestRepoWorkflowRuns | null, PullRequestError>;
     readonly watchFingerprint: (
       input: PullRequestRef,
     ) => Effect.Effect<ProviderChangeRequestWatchFingerprint | null, PullRequestError>;
@@ -599,6 +604,9 @@ function withRateLimitBackoff(
     ...(api.getChangeRequestChecks === undefined
       ? {}
       : { getChangeRequestChecks: wrap("getChangeRequestChecks", api.getChangeRequestChecks) }),
+    ...(api.listRepoWorkflowRuns === undefined
+      ? {}
+      : { listRepoWorkflowRuns: wrap("listRepoWorkflowRuns", api.listRepoWorkflowRuns) }),
     ...(api.getChangeRequestSummary === undefined
       ? {}
       : {
@@ -3399,6 +3407,31 @@ export const make = Effect.gen(function* () {
     );
   };
 
+  const repoWorkflowRuns = Effect.fn("PullRequestService.repoWorkflowRuns")(function* (
+    input: PullRequestRepoWorkflowRunsInput,
+  ) {
+    const host = input.host.toLowerCase();
+    const repository = input.repository.toLowerCase();
+    const publicHost = sourceControlDefinitions.findByPublicHost(host);
+    if (publicHost !== undefined && publicHost.kind !== "github") return null;
+    const api = registry.get(SourceControlProviderKind.make("github"));
+    const read =
+      api === null ? undefined : withRateLimitBackoff(api, host, rateLimits).listRepoWorkflowRuns;
+    if (read === undefined) return null;
+    const requiresCheckout = publicHost === undefined && !host.endsWith(".ghe.com");
+    const checkout = requiresCheckout
+      ? (yield* listWorkspaceProjects({ host })).supported.find(
+          (candidate) => candidate.kind === "github" && candidate.host === host,
+        )
+      : undefined;
+    if (requiresCheckout && checkout === undefined) return null;
+    return yield* read({
+      host,
+      repository,
+      cwd: checkout?.project.workspaceRoot ?? "",
+    }).pipe(Effect.mapError(toPullRequestError("repoWorkflowRuns")));
+  });
+
   const checksCache = yield* Cache.makeWith(
     (key: string) => {
       const input = refOfCacheKey(key);
@@ -4326,6 +4359,7 @@ export const make = Effect.gen(function* () {
     refreshAfterTurn,
     detail: credentialCached(detail),
     checks: credentialCached((input) => Cache.get(checksCache, refCacheKey(input))),
+    repoWorkflowRuns,
     watchFingerprint: credentialCached((input) =>
       Cache.get(watchFingerprintCache, refCacheKey(input)),
     ),

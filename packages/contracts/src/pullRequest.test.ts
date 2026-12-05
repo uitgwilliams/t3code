@@ -12,9 +12,19 @@ import {
   PullRequestDiffResult,
   PullRequestListResult,
   PullRequestOperationError,
+  PullRequestRepoWorkflowRunsInput,
   resolvePullRequestAuthorFilter,
 } from "./pullRequest.ts";
 import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
+
+it("accepts bare repository workflow hosts and rejects URL components", () => {
+  const isInput = Schema.is(PullRequestRepoWorkflowRunsInput);
+  const repository = "Acme/Web";
+  expect(isInput({ host: "github.com", repository })).toBe(true);
+  expect(isInput({ host: "GHE.example.com:8443", repository })).toBe(true);
+  expect(isInput({ host: "github.com/api", repository })).toBe(false);
+  expect(isInput({ host: "other.example/.ghe.com", repository })).toBe(false);
+});
 
 // Clients decode the detail inside the RPC's Exit, as the JSON serialization does.
 const decodeDetailExit = Schema.decodeUnknownSync(

@@ -1,13 +1,15 @@
-import type { PullRequestCheck } from "@t3tools/contracts";
+import type { PullRequestCheck, ThreadPullRequestLink } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   advanceCiProgressClock,
+  buildThreadCiQueue,
   CI_PROGRESS_TICK_INTERVAL_MS,
   clampCiProgressPercent,
   createCiProgressTicker,
   estimateThreadCiProgress,
   isThreadCiProgressActive,
+  selectThreadCiLead,
 } from "./threadCiProgress.logic";
 
 const now = Date.parse("2026-11-27T19:00:00Z");
@@ -19,6 +21,62 @@ const running: PullRequestCheck = {
   startedAt: "2026-11-27T18:54:00Z",
   estimatedDurationMs: 600_000,
 };
+
+const pr = (number: number, linkedAt: string): ThreadPullRequestLink => ({
+  host: "github.com",
+  repository: "tehss1/uit-router",
+  number,
+  url: `https://github.com/tehss1/uit-router/pull/${number}`,
+  linkedAt,
+  source: "manual",
+  snapshot: null,
+  stack: null,
+});
+
+it("leads with running, queued, then failed CI before using the latest link", () => {
+  const latest = { link: pr(252, "2026-11-27T18:58:00Z"), state: "passed" } as const;
+  const failed = { link: pr(218, "2026-11-27T18:57:00Z"), state: "failed" } as const;
+  const queued = { link: pr(248, "2026-11-27T18:56:00Z"), state: "queued" } as const;
+  const running = { link: pr(249, "2026-11-27T18:55:00Z"), state: "running" } as const;
+  expect(selectThreadCiLead([latest, failed, queued, running])).toBe(running);
+  expect(selectThreadCiLead([latest, failed, queued])).toBe(queued);
+  expect(selectThreadCiLead([latest, failed])).toBe(failed);
+  expect(selectThreadCiLead([{ ...failed, state: "passed" }, latest])).toBe(latest);
+});
+
+it("orders active workflows and keeps finished linked PRs out of the runner queue", () => {
+  const failed = { link: pr(218, "2026-11-27T18:50:00Z"), state: "failed", checks: [] } as const;
+  const queued = { link: pr(252, "2026-11-27T18:55:00Z"), state: "queued", checks: [] } as const;
+  const run = (id: number, status: "running" | "queued", minutesAgo: number, number?: number) => ({
+    id,
+    status,
+    name: "Check",
+    title: "Check",
+    branch: "main",
+    event: number === undefined ? "push" : "pull_request",
+    headSha: "sha",
+    queuedAt: now - minutesAgo * 60_000,
+    startedAt: status === "running" ? now - 60_000 : null,
+    pullRequestNumbers: number === undefined ? [] : [number],
+  });
+  const model = buildThreadCiQueue(
+    [failed, queued],
+    [
+      run(4, "queued", 3, 252),
+      run(3, "queued", 4, 240),
+      run(2, "queued", 5),
+      run(1, "running", 1, 249),
+    ],
+  );
+  expect(model.rows.map(({ run, linked }) => [run.id, linked?.link.number ?? null])).toEqual([
+    [1, null],
+    [2, null],
+    [3, null],
+    [4, 252],
+  ]);
+  expect(model.finished).toEqual([failed]);
+  expect(model.waiting(queued)).toEqual({ position: 3, behind: ["#249", "main", "#240"] });
+});
 
 describe("estimateThreadCiProgress", () => {
   it("weighs parallel jobs together and takes the ETA from the longest one", () => {
