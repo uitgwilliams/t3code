@@ -429,4 +429,114 @@ describe("applyShellStreamEvents", () => {
       events.reduce(applyShellStreamEvent, v2ShellSnapshot),
     );
   });
+
+  it("applies in-place parentThread updates on thread.updated and thread.removed at the same sequence", () => {
+    const parent = row("parent");
+    const child = {
+      ...row("child"),
+      lineage: {
+        parentThreadId: parent.id,
+        relationshipToParent: "subagent" as const,
+        rootThreadId: parent.id,
+      },
+    };
+    const absentParent = { ...row("omitted-parent"), unsettledFinishedSubagentCount: 1 };
+    const seed = { ...v2ShellSnapshot, snapshotSequence: 4, threads: [parent, child] };
+
+    // Single-event update carries both child and parent at the exact same sequence (5).
+    const finishedChild = { ...child, status: "completed" as const };
+    const parentCount1 = { ...parent, unsettledFinishedSubagentCount: 1 };
+    const afterFinish = applyShellStreamEvent(seed, {
+      kind: "thread.updated",
+      sequence: 5,
+      location: "active",
+      thread: finishedChild,
+      parentThread: parentCount1,
+    });
+    expect(afterFinish.snapshotSequence).toBe(5);
+    expect(afterFinish.threads.find((t) => t.id === child.id)?.status).toBe("completed");
+    expect(
+      afterFinish.threads.find((t) => t.id === parent.id)?.unsettledFinishedSubagentCount,
+    ).toBe(1);
+
+    // Even when the child shell itself is unchanged, an updated parentThread still applies in place.
+    const parentCount2 = { ...parent, unsettledFinishedSubagentCount: 2 };
+    const afterParentOnlyChange = applyShellStreamEvent(afterFinish, {
+      kind: "thread.updated",
+      sequence: 6,
+      location: "active",
+      thread: { ...finishedChild },
+      parentThread: parentCount2,
+    });
+    expect(afterParentOnlyChange.snapshotSequence).toBe(6);
+    expect(
+      afterParentOnlyChange.threads.find((t) => t.id === parent.id)?.unsettledFinishedSubagentCount,
+    ).toBe(2);
+
+    // An unchanged parentThread keeps the threads array identity.
+    const afterNoop = applyShellStreamEvent(afterParentOnlyChange, {
+      kind: "thread.updated",
+      sequence: 7,
+      location: "active",
+      thread: { ...finishedChild },
+      parentThread: { ...parentCount2 },
+    });
+    expect(afterNoop.threads).toBe(afterParentOnlyChange.threads);
+    expect(afterNoop.snapshotSequence).toBe(7);
+
+    // thread.removed drops the child and updates the parent in place at the same sequence.
+    const afterRemove = applyShellStreamEvent(afterNoop, {
+      kind: "thread.removed",
+      sequence: 8,
+      location: "active",
+      threadId: child.id,
+      parentThread: parent,
+    });
+    expect(afterRemove.snapshotSequence).toBe(8);
+    expect(afterRemove.threads.map((t) => t.id)).toEqual([parent.id]);
+    expect(afterRemove.threads[0]?.unsettledFinishedSubagentCount).toBeUndefined();
+
+    // Absent parent (e.g. omitted older-settled parent) is never inserted into the shell.
+    const afterAbsentParent = applyShellStreamEvent(afterRemove, {
+      kind: "thread.updated",
+      sequence: 9,
+      location: "active",
+      thread: finishedChild,
+      parentThread: absentParent,
+    });
+    expect(afterAbsentParent.threads.map((t) => t.id)).toEqual([parent.id, child.id]);
+
+    // Batched applyShellStreamEvents matches sequential application identically.
+    const batch: ReadonlyArray<ShellStreamEvent> = [
+      {
+        kind: "thread.updated",
+        sequence: 5,
+        location: "active",
+        thread: finishedChild,
+        parentThread: parentCount1,
+      },
+      {
+        kind: "thread.updated",
+        sequence: 6,
+        location: "active",
+        thread: { ...finishedChild },
+        parentThread: parentCount2,
+      },
+      {
+        kind: "thread.removed",
+        sequence: 7,
+        location: "active",
+        threadId: child.id,
+        parentThread: parent,
+      },
+      {
+        kind: "thread.updated",
+        sequence: 8,
+        location: "active",
+        thread: finishedChild,
+        parentThread: absentParent,
+      },
+    ];
+    expect(applyShellStreamEvents(seed, batch)).toEqual(batch.reduce(applyShellStreamEvent, seed));
+  });
 });

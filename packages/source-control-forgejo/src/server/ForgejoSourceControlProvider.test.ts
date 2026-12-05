@@ -493,8 +493,11 @@ it.effect.each([
     const provider = yield* ForgejoPullRequestProvider.make;
     const readChecks = provider.getChangeRequestChecks;
     if (readChecks === undefined) return yield* Effect.die("checks read missing");
-    for (const read of [readChecks, provider.getChangeRequest]) {
-      const error = yield* read(requiredChecksInput).pipe(Effect.flip);
+    for (const read of [
+      Effect.asVoid(readChecks(requiredChecksInput)),
+      Effect.asVoid(provider.getChangeRequest(requiredChecksInput)),
+    ]) {
+      const error = yield* Effect.flip(read);
       assert.strictEqual(error.reason, reason);
       assert.strictEqual(error.cause, cause);
     }

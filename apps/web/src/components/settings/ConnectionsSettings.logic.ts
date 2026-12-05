@@ -517,6 +517,24 @@ export function connectDeviceName(
   return client?.label ?? client?.os ?? client?.browser ?? resolve(msg("this device"));
 }
 
+/** Keeps disabled saved hosts so Default host settings agree with sidebar routing until a host is removed. */
+export function selectDefaultHostEnvironments<
+  T extends {
+    readonly environmentId: EnvironmentId;
+    readonly connection: { readonly phase: string };
+  },
+>(
+  primaryEnvironment: T | null,
+  savedEnvironments: ReadonlyArray<T>,
+  configuredDefaultEnvironmentId: EnvironmentId | null,
+): ReadonlyArray<T> {
+  return [...(primaryEnvironment ? [primaryEnvironment] : []), ...savedEnvironments].filter(
+    (environment) =>
+      environment.connection.phase !== "unsupported" ||
+      environment.environmentId === configuredDefaultEnvironmentId,
+  );
+}
+
 /** How a T3 Connect device describes itself. It can say anything, so the code is what to trust. */
 export function describeConnectDeviceClient(
   {

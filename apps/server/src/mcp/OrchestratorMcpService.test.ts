@@ -195,6 +195,7 @@ describe("OrchestratorMcpService", () => {
               }
               return snapshot;
             }),
+          getTurnItem: () => Effect.succeed({ item: null }),
           delegatedTaskResultPending: () => Effect.succeed(false),
           dispatch: (command) =>
             Ref.update(acknowledgementCommandIds, (commandIds) => [
@@ -327,6 +328,7 @@ describe("OrchestratorMcpService", () => {
                 ? parentProjection
                 : { ...childProjection, runs: childRuns },
             ),
+          getTurnItem: () => Effect.succeed({ item: null }),
           delegatedTaskResultPending: () =>
             readFails
               ? Effect.fail(new OrchestratorProjectionError({ threadId: childThreadId }))
@@ -575,6 +577,7 @@ describe("OrchestratorMcpService", () => {
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection()),
+          getTurnItem: () => Effect.succeed({ item: null }),
           delegatedTaskResultPending: () => Effect.succeed(false),
           dispatch: () => Effect.succeed({} as never),
         }),
@@ -898,6 +901,7 @@ describe("OrchestratorMcpService", () => {
                 : Effect.succeed(childProjection),
             getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
             listAppOwnedChildThreadIds: () => Effect.succeed([]),
+            getTurnItem: () => Effect.succeed({ item: null }),
             delegatedTaskResultPending: () => Effect.succeed(false),
             stopDelegatedTasks: () => Effect.void,
             cancelDelegatedTask: ({ command }) =>
@@ -942,7 +946,7 @@ describe("OrchestratorMcpService", () => {
           });
           assert.deepEqual(result, { taskId, status: "cancelled" });
           const commands = yield* Ref.get(dispatched);
-          // A child whose run finished can still run another turn's work, so it is stopped too.
+          // A finished run can still own a watch or queued work.
           assert.deepEqual(
             commands.flatMap((command) =>
               command.type === "thread.stop" ? [command.threadId] : [],
@@ -1007,7 +1011,7 @@ describe("OrchestratorMcpService", () => {
             ),
           stopDelegatedTasks: () => Effect.void,
           cancelDelegatedTask: ({ command, stopDescendants }) =>
-            stopDescendants(() => Effect.die("No remote descendants in this test")).pipe(
+            stopDescendants(() => Effect.die("No remote descendants in this test"), []).pipe(
               Effect.andThen(Ref.update(dispatched, (commands) => [...commands, command])),
               Effect.andThen(
                 Effect.fail(
@@ -1085,157 +1089,11 @@ describe("OrchestratorMcpService", () => {
           },
         ],
       } as unknown as OrchestrationV2ThreadProjection;
-      const otherTaskId = NodeId.make("node:mcp-cancel-other-task");
-      const ownQueuedRunId = RunId.make("run:mcp-cancel-pr-watch-queued");
-      const otherQueuedRunId = RunId.make("run:mcp-cancel-other-pr-watch-queued");
-      const manualQueuedRunId = RunId.make("run:mcp-cancel-manual-pr-watch-queued");
       const childProjection = {
-        thread: {
-          id: childThreadId,
-          title: "Child",
-          pullRequests: [
-            {
-              host: "github.com",
-              repository: "acme/app",
-              number: 42,
-              url: "https://github.com/acme/app/pull/42",
-              source: "agent",
-              linkedAt: "2026-10-02T12:00:00.000Z",
-              snapshot: null,
-              stack: null,
-              endedWatch: {
-                startedAt: "2026-10-02T12:00:00.000Z",
-                headSha: null,
-                failedChecks: [],
-                passed: false,
-                passedChecks: [],
-                remarksThrough: "2026-10-02T12:00:00.000Z",
-                remarkIds: [],
-                conflicting: false,
-                wakes: 0,
-                delegatedTaskId: taskId,
-              },
-            },
-            {
-              host: "github.com",
-              repository: "acme/app",
-              number: 43,
-              url: "https://github.com/acme/app/pull/43",
-              source: "agent",
-              linkedAt: "2026-10-02T12:01:00.000Z",
-              snapshot: null,
-              stack: null,
-              endedWatch: {
-                startedAt: "2026-10-02T12:01:00.000Z",
-                headSha: null,
-                failedChecks: [],
-                passed: false,
-                passedChecks: [],
-                remarksThrough: "2026-10-02T12:01:00.000Z",
-                remarkIds: [],
-                conflicting: false,
-                wakes: 0,
-                delegatedTaskId: otherTaskId,
-              },
-            },
-            {
-              host: "github.com",
-              repository: "acme/app",
-              number: 44,
-              url: "https://github.com/acme/app/pull/44",
-              source: "manual",
-              linkedAt: "2026-10-02T12:02:00.000Z",
-              snapshot: null,
-              stack: null,
-              endedWatch: {
-                startedAt: "2026-10-02T12:02:00.000Z",
-                headSha: null,
-                failedChecks: [],
-                passed: false,
-                passedChecks: [],
-                remarksThrough: "2026-10-02T12:02:00.000Z",
-                remarkIds: [],
-                conflicting: false,
-                wakes: 0,
-              },
-            },
-          ],
-        },
-        runs: [
-          { id: childRunId, status: "running" },
-          {
-            id: ownQueuedRunId,
-            status: "queued",
-            userMessageId: MessageId.make("message:mcp-cancel-pr-watch-queued"),
-          },
-          {
-            id: otherQueuedRunId,
-            status: "queued",
-            userMessageId: MessageId.make("message:mcp-cancel-other-pr-watch-queued"),
-          },
-          {
-            id: manualQueuedRunId,
-            status: "queued",
-            userMessageId: MessageId.make("message:mcp-cancel-manual-pr-watch-queued"),
-          },
-        ],
+        thread: { id: childThreadId, title: "Child" },
+        runs: [{ id: childRunId, status: "running" }],
         contextTransfers: [],
-        messages: [
-          {
-            id: MessageId.make("message:mcp-cancel-pr-watch-queued"),
-            role: "user",
-            notification: {
-              source: {
-                kind: "monitor",
-                pullRequest: {
-                  host: "github.com",
-                  repository: "acme/app",
-                  number: 42,
-                  watchStartedAt: "2026-10-02T12:00:00.000Z",
-                  headSha: null,
-                },
-              },
-              outcome: "updated",
-              summary: "#42: new comments",
-            },
-          },
-          {
-            id: MessageId.make("message:mcp-cancel-other-pr-watch-queued"),
-            role: "user",
-            notification: {
-              source: {
-                kind: "monitor",
-                pullRequest: {
-                  host: "github.com",
-                  repository: "acme/app",
-                  number: 43,
-                  watchStartedAt: "2026-10-02T12:01:00.000Z",
-                  headSha: null,
-                },
-              },
-              outcome: "updated",
-              summary: "#43: new comments",
-            },
-          },
-          {
-            id: MessageId.make("message:mcp-cancel-manual-pr-watch-queued"),
-            role: "user",
-            notification: {
-              source: {
-                kind: "monitor",
-                pullRequest: {
-                  host: "github.com",
-                  repository: "acme/app",
-                  number: 44,
-                  watchStartedAt: "2026-10-02T12:02:00.000Z",
-                  headSha: null,
-                },
-              },
-              outcome: "updated",
-              summary: "#44: new comments",
-            },
-          },
-        ],
+        messages: [],
         subagents: [],
         providerThreads: [],
         providerTurns: [],
@@ -1259,7 +1117,7 @@ describe("OrchestratorMcpService", () => {
             ),
           stopDelegatedTasks: () => Effect.void,
           cancelDelegatedTask: ({ command, stopDescendants }) =>
-            stopDescendants(() => Effect.die("No remote descendants in this test")).pipe(
+            stopDescendants(() => Effect.die("No remote descendants in this test"), []).pipe(
               Effect.andThen(Ref.update(dispatched, (commands) => [...commands, command])),
             ),
         }),
@@ -1296,13 +1154,7 @@ describe("OrchestratorMcpService", () => {
         const commands = yield* Ref.get(dispatched);
         assert.deepEqual(
           commands.map((command) => (command as { type: string }).type),
-          ["thread.stop", "queued-run.cancel", "delegated_task.completion-delivery.dispose"],
-        );
-        assert.deepEqual(
-          commands
-            .filter((command) => (command as { type: string }).type === "queued-run.cancel")
-            .map((command) => (command as { runId: RunId }).runId),
-          [ownQueuedRunId],
+          ["thread.stop", "delegated_task.completion-delivery.dispose"],
         );
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
     }),
@@ -1452,7 +1304,7 @@ describe("OrchestratorMcpService", () => {
             ),
           stopDelegatedTasks: () => Effect.void,
           cancelDelegatedTask: ({ command, stopDescendants }) =>
-            stopDescendants(() => Effect.die("No remote descendants in this test")).pipe(
+            stopDescendants(() => Effect.die("No remote descendants in this test"), []).pipe(
               Effect.andThen(Ref.update(dispatched, (commands) => [...commands, command])),
             ),
         }),
@@ -1621,7 +1473,7 @@ describe("OrchestratorMcpService", () => {
               Effect.as({} as never),
             ),
           cancelDelegatedTask: ({ command, stopDescendants }) =>
-            stopDescendants(() => Effect.die("No remote descendants in this test")).pipe(
+            stopDescendants(() => Effect.die("No remote descendants in this test"), []).pipe(
               Effect.andThen(Ref.update(dispatched, (commands) => [...commands, command])),
             ),
           stopDelegatedTasks: () =>
@@ -1908,6 +1760,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           getThreadRecords: (threadId) =>
             Effect.sync(() => (threadId === parentThreadId ? parentProjection([task()]) : child())),
           getThreadEventSequence: () => Effect.succeed(0),
+          getTurnItem: () => Effect.succeed({ item: null }),
           delegatedTaskResultPending: () => Effect.succeed(false),
           streamStoredEventsFrom: (input) =>
             input?.threadId === eventThreadId && input.eventType === eventType
@@ -2034,6 +1887,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               threadId === parentThreadId ? parentProjection([task]) : childProjection,
             ),
           getThreadEventSequence: () => Effect.succeed(0),
+          getTurnItem: () => Effect.succeed({ item: null }),
           delegatedTaskResultPending: () => Effect.succeed(false),
           streamStoredEventsFrom: () =>
             Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
@@ -2123,6 +1977,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               threadId === parentThreadId ? parentProjection([task]) : childProjection,
             ),
           getThreadEventSequence: () => Effect.succeed(0),
+          getTurnItem: () => Effect.succeed({ item: null }),
           delegatedTaskResultPending: () => Effect.succeed(false),
           streamStoredEventsFrom: () =>
             Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(

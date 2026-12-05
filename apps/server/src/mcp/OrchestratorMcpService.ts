@@ -68,17 +68,13 @@ import {
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
-import {
-  backgroundWorkHoldsCompletion,
-  pullRequestWatchStoppedForTask,
-} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
 import {
   normalizeThreadPullRequestKey,
-  threadPullRequestKeyOf,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
 import * as Clock from "effect/Clock";
@@ -117,6 +113,7 @@ import {
   delegatedTaskRuns,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
+import { makeDelegatedTaskWatchStopped } from "../orchestration-v2/delegatedTaskWatch.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
@@ -326,6 +323,14 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
     lastRunStatus: task.lastRunStatus,
+    ...(task.modelRoute === undefined ? {} : { modelRoute: task.modelRoute }),
+    ...(task.resolvedModelSelection === undefined
+      ? {}
+      : { resolvedModelSelection: task.resolvedModelSelection }),
+    ...(task.modelRouteFallback === undefined
+      ? {}
+      : { modelRouteFallback: task.modelRouteFallback }),
+    ...(task.modelRouteError === undefined ? {} : { modelRouteError: task.modelRouteError }),
     ...(task.webhook?.url == null || !mayRun || task.blockedByPolicy !== undefined
       ? {}
       : { webhookUrl: task.webhook.url }),
@@ -1420,6 +1425,12 @@ function timelineItemsWithinBudget(
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const delegatedTaskWatchStopped = makeDelegatedTaskWatchStopped((input) =>
+    threadManagement.getTurnItem(input).pipe(
+      Effect.map(({ item }) => item),
+      Effect.mapError(threadManagementFailure),
+    ),
+  );
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
@@ -2052,9 +2063,9 @@ const make = Effect.gen(function* () {
           )
         : workState === "result_available"
           ? // A cancelled or watch-stopped task's finished turn settles it as interrupted.
+            runStatus === "completed" &&
             (task.cancelledRunId !== undefined ||
-              pullRequestWatchStoppedForTask(childControls.thread.pullRequests, task.id)) &&
-            runStatus === "completed"
+              (yield* delegatedTaskWatchStopped(childControls.thread, task.id)))
             ? "interrupted"
             : runStatus
           : runStatus === "queued" || runStatus === "starting"
@@ -2572,6 +2583,7 @@ const make = Effect.gen(function* () {
             : "new_thread",
         workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
         modelSelection,
+        ...(input.modelRoute === undefined ? {} : { modelRoute: input.modelRoute }),
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
         createdBy: "agent",
@@ -2685,6 +2697,7 @@ const make = Effect.gen(function* () {
                   : "continue",
           workspaceStrategy,
           modelSelection: existing.modelSelection,
+          ...(input.modelRoute === undefined ? {} : { modelRoute: input.modelRoute }),
           runtimeMode: existing.runtimeMode,
           interactionMode: existing.interactionMode,
           createdBy: existing.createdBy,
@@ -3220,9 +3233,7 @@ const make = Effect.gen(function* () {
       }
       const key = yield* requestKey(input.clientRequestId);
       const parentProjection = yield* loadThreadRecords(scope.thread.threadId, []);
-      // Cancelling stops the child and every task under it, each a write to a
-      // thread its user may have raised above the parent's modes since it was
-      // delegated. All of them are checked before anything is stopped.
+      // Preflight the mode limits for the child and its descendants before any Stop.
       const assertStoppable = Effect.fn("OrchestratorMcpService.assertStoppable")(function* (
         threadId: ThreadId,
       ): Effect.fn.Return<void, OrchestratorMcpFailure> {
@@ -3285,12 +3296,13 @@ const make = Effect.gen(function* () {
             parentThreadId: scope.thread.threadId,
             taskId: input.taskId,
             command,
-            stopDescendants: (remoteDispatch) =>
+            stopDescendants: (remoteDispatch, runIds) =>
               threadManagement.stopDelegatedTasks({
                 threadId: childThreadId,
                 commandId,
                 reason,
                 remoteDispatch,
+                runIds,
               }),
           })
           .pipe(
@@ -3301,74 +3313,6 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-        const stopped = yield* threadManagement
-          .getThreadRecords(childThreadId, ["runs", "messages"], { messageRoles: ["user"] })
-          .pipe(Effect.mapError(threadManagementFailure));
-        const parentMessageIds = new Set(
-          stopped.messages
-            .filter((message) => message.senderThreadId === scope.thread.threadId)
-            .map((message) => message.id),
-        );
-        const watchStampKey = (stamp: {
-          readonly host: string;
-          readonly repository: string;
-          readonly number: number;
-          readonly watchStartedAt: string;
-        }) => `${threadPullRequestKeyOf(stamp)}\u0000${stamp.watchStartedAt}`;
-        const cancelledWatchKeys = new Set(
-          (stopped.thread.pullRequests ?? []).flatMap((link) => {
-            const watch =
-              link.watch?.delegatedTaskId === input.taskId
-                ? link.watch
-                : link.endedWatch?.delegatedTaskId === input.taskId
-                  ? link.endedWatch
-                  : undefined;
-            return watch === undefined
-              ? []
-              : [
-                  watchStampKey({
-                    host: link.host,
-                    repository: link.repository,
-                    number: link.number,
-                    watchStartedAt: watch.startedAt,
-                  }),
-                ];
-          }),
-        );
-        const prWatchWakeMessageIds = new Set(
-          stopped.messages
-            .filter((message) => {
-              const source = message.notification?.source;
-              if (source?.kind !== "monitor" || source.pullRequest === undefined) return false;
-              const stamps = [source.pullRequest, ...(source.otherPullRequests ?? [])];
-              return stamps.every((stamp) => cancelledWatchKeys.has(watchStampKey(stamp)));
-            })
-            .map((message) => message.id),
-        );
-        for (const run of stopped.runs) {
-          if (
-            run.status !== "queued" ||
-            (run.delegatedTaskId !== input.taskId &&
-              run.id !== current.childRunId &&
-              !parentMessageIds.has(run.userMessageId) &&
-              !(run.delegatedTaskId === undefined && prWatchWakeMessageIds.has(run.userMessageId)))
-          )
-            continue;
-          // Stop preserves the queue for Resume. Cancelling a task must also
-          // remove its queued turns, including parent follow-ups, PR watch wakes, and held ones.
-          yield* threadManagement
-            .dispatch({
-              type: "queued-run.cancel",
-              commandId: stableCommandId({
-                scope,
-                requestKey: key,
-                operation: `cancel-task-queued-run:${run.id}`,
-              }),
-              threadId: childThreadId,
-              runId: run.id,
-            })
-            .pipe(Effect.mapError(threadManagementFailure));
-        }
       });
       // Checked above; a user raising one of these threads meanwhile is
       // caught again under that thread's lock, which leaves it running.
@@ -3418,7 +3362,7 @@ const make = Effect.gen(function* () {
         return subagents.some((task) => task.id === input.taskId && task.status === "cancelled");
       }).pipe(Effect.mapError(threadManagementFailure));
       if (isTerminalTaskStatus(current.status)) {
-        // The child can still run work for another turn, so it is stopped either way.
+        // The task may still own queued work or a watch after its turn ends.
         yield* stopWithinLimit;
         const cancelled = yield* cancelOrphan;
         yield* disposeCompletionDelivery;

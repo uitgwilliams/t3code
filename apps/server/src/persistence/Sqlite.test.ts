@@ -14,6 +14,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
+import * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
@@ -79,7 +80,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   },
 );
 
-it.effect("drops planner statistics a database already has", () => {
+it.effect("applies 64 MiB cache_size and drops planner statistics a database already has", () => {
   const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sqlite-stats-"));
   const dbPath = NodePath.join(tempDir, "state.sqlite");
   const persistence = () =>
@@ -88,19 +89,30 @@ it.effect("drops planner statistics a database already has", () => {
   return Effect.gen(function* () {
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      yield* sql`PRAGMA journal_mode = WAL;`;
       yield* sql`CREATE TABLE walk_probe(node_id TEXT PRIMARY KEY, parent_node_id TEXT)`;
       yield* sql`INSERT INTO walk_probe VALUES ('node-1', NULL), ('node-2', 'node-1')`;
+      // Stats from a nearly empty table, as an older build collected on a new install.
       yield* sql`ANALYZE walk_probe`;
-    }).pipe(Effect.provide(persistence()));
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+
+    let optimizeSpans = 0;
+    const tracer = Tracer.make({
+      span(options) {
+        if (options.name === "Sqlite.optimize") optimizeSpans += 1;
+        return new Tracer.NativeSpan(options);
+      },
+    });
 
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      assert.deepEqual(yield* sql`PRAGMA cache_size`, [{ cache_size: -65536 }]);
       const stats = yield* sql<{ readonly count: number }>`
         SELECT COUNT(*) AS count FROM sqlite_stat1
       `;
       assert.equal(stats[0]?.count, 0);
-      // A connection still using the old stats scans the table at each step.
-      const plan = yield* sql<{ readonly detail: string }>`
+
+      const explainWalk = sql<{ readonly detail: string }>`
         EXPLAIN QUERY PLAN
         WITH RECURSIVE retained(node_id) AS (
           SELECT 'node-2'
@@ -110,11 +122,37 @@ it.effect("drops planner statistics a database already has", () => {
         )
         SELECT node_id FROM retained
       `;
+      // Warm a read-only WAL reader worker before growth; stale stats would leave it scanning.
+      const readerBefore = yield* NodeSqliteClient.readOnly(explainWalk);
       assert.include(
-        plan.map((row) => row.detail),
+        readerBefore.map((row) => row.detail),
         "SEARCH parent USING INDEX sqlite_autoindex_walk_probe_1 (node_id=?)",
       );
-    }).pipe(Effect.provide(persistence()));
+
+      yield* sql.withTransaction(
+        Effect.forEach(
+          Array.from({ length: 200 }, (_, i) => i + 3),
+          (i) => sql`INSERT INTO walk_probe VALUES (${`node-${i}`}, ${`node-${i - 1}`})`,
+        ),
+      );
+
+      const writerPlan = yield* explainWalk;
+      assert.include(
+        writerPlan.map((row) => row.detail),
+        "SEARCH parent USING INDEX sqlite_autoindex_walk_probe_1 (node_id=?)",
+      );
+      const readerAfter = yield* NodeSqliteClient.readOnly(explainWalk);
+      assert.include(
+        readerAfter.map((row) => row.detail),
+        "SEARCH parent USING INDEX sqlite_autoindex_walk_probe_1 (node_id=?)",
+      );
+    }).pipe(
+      Effect.provide(persistence()),
+      Effect.withTracer(tracer),
+      Effect.withTracerEnabled(true),
+    );
+
+    assert.equal(optimizeSpans, 0);
   }).pipe(
     Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),
   );

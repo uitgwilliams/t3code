@@ -27,17 +27,25 @@ import * as Deferred from "effect/Deferred";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
+const modelRouteDeps = Layer.mergeAll(
+  ServerSettings.layerTest(),
+  Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+  Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({}),
+);
 
 const threadShell = (
   projectId: ProjectId,
@@ -202,6 +210,7 @@ it.effect(
               ScheduledTaskService.layer,
               Layer.mergeAll(
                 ManagedPolicy.layerTest(),
+                modelRouteDeps,
                 Layer.mock(ThreadLaunchService.ThreadLaunchService)({
                   launch: () =>
                     Ref.updateAndGet(dispatched, (n) => n + 1).pipe(
@@ -296,6 +305,7 @@ it.effect(
               ScheduledTaskService.layer,
               Layer.mergeAll(
                 ManagedPolicy.layerTest(),
+                modelRouteDeps,
                 Layer.mock(ThreadLaunchService.ThreadLaunchService)({
                   launch: () =>
                     Ref.updateAndGet(dispatched, (n) => n + 1).pipe(
@@ -361,6 +371,7 @@ it.effect("thread cleanup notifies subscribers and a finishing run cannot recrea
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: () =>
@@ -436,6 +447,7 @@ it.effect.each([
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
@@ -527,6 +539,7 @@ it.effect("a one-time task is removed once its turn completes", () =>
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
@@ -599,6 +612,7 @@ it.effect("a paused one-time task run by hand before its time is kept", () =>
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
@@ -665,6 +679,7 @@ it.effect("a bound run follows its thread when promotion moves it mid-send", () 
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: (input) =>
@@ -735,6 +750,7 @@ it.effect("a fresh-session task launches one thread, then starts each later run 
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             launch: () =>
               Ref.update(launches, (n) => n + 1).pipe(
@@ -834,6 +850,7 @@ it.effect("an unbound task's launch carries its name as a chosen title", () =>
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             launch: (input) =>
               Ref.update(launchInputs, (all) => [
@@ -897,6 +914,7 @@ it.effect("a refused dispatch records its refusal, and opaque causes stay generi
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             getThreadShell: () => Effect.succeed(threadShell(ProjectId.make("project:test"))),
@@ -944,6 +962,7 @@ it.effect("a first run whose thread was deleted before it bound removes the task
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             launch: () =>
               Effect.succeed({
@@ -997,6 +1016,7 @@ it.effect.each(["recreated under the same id", "moved to another project"] as co
         Layer.provide(
           Layer.mergeAll(
             ManagedPolicy.layerTest(),
+            modelRouteDeps,
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({
               launch: () =>
                 Deferred.succeed(launching, undefined).pipe(
@@ -1057,6 +1077,7 @@ it.effect("refuses saving an enabled task above the policy ceiling", () =>
     const layer = ScheduledTaskService.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
+          modelRouteDeps,
           ManagedPolicy.layerTest({
             schemaVersion: 1,
             organization: "Example Corp",
@@ -1141,6 +1162,7 @@ it.effect("checks a task's destination thread only when the destination changes"
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             getThreadShell: (threadId) =>
@@ -1219,6 +1241,7 @@ it.effect("a run interrupted right after it reserves the task does not block the
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          modelRouteDeps,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             launch: () =>
               Ref.update(launches, (n) => n + 1).pipe(
@@ -1289,6 +1312,7 @@ it.effect(
         Layer.provide(
           Layer.mergeAll(
             ManagedPolicy.layerTest(),
+            modelRouteDeps,
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({
               isNonGitProject: () => Effect.succeed(true),
               launch: (input) =>

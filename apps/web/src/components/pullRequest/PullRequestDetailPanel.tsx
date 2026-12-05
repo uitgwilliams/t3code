@@ -5,6 +5,10 @@ import {
   type PullRequestAnchor,
 } from "@t3tools/shared/pullRequestAnchor";
 import { projectChangeRequestUrl } from "@t3tools/client-runtime/change-request-links";
+import {
+  classifyPullRequestChecks,
+  resolvePullRequestSummaryChecksState,
+} from "@t3tools/client-runtime/pull-request-checks";
 import { normalizeThreadPullRequestKey } from "@t3tools/client-runtime/thread-pull-requests";
 import { useAtomValue } from "@effect/atom-react";
 import { usePullRequestStack } from "~/state/usePullRequestStack";
@@ -31,7 +35,6 @@ import {
 import {
   ArrowDownUpIcon,
   ArrowLeftIcon,
-  CircleDotIcon,
   FileDiffIcon,
   GitCommitHorizontalIcon,
   MessageSquareIcon,
@@ -168,6 +171,7 @@ import { resolvePickableEnvironments } from "./pullRequestProjectAssignment.logi
 import { PullRequestChecksPopover } from "./PullRequestChecksPopover";
 import {
   PullRequestActorLabel,
+  PullRequestCheckStatusIcon,
   PullRequestMetaLine,
   PullRequestReviewOutcomeIcon,
   pullRequestChecksState,
@@ -1438,7 +1442,13 @@ export function PullRequestDetailPanel({
     detail.viewerPermissions.actions.includes(action);
   const detailChecksState = detail ? pullRequestChecksState(detail.checks) : null;
   const latestChecksState =
-    sharedSummary?.checksState === undefined ? detailChecksState : sharedSummary.checksState;
+    sharedSummary?.checksState === undefined
+      ? detailChecksState
+      : resolvePullRequestSummaryChecksState({
+          state: sharedSummary.state ?? detail?.state,
+          isDraft: sharedSummary.isDraft ?? detail?.isDraft,
+          checksState: sharedSummary.checksState,
+        });
   // List rollups can omit workflows awaiting approval. Only refreshed detail can clear those.
   const checksState =
     latestChecksState !== "failing" &&
@@ -1518,10 +1528,12 @@ export function PullRequestDetailPanel({
     workflowApprovalsRequired > 0 && !checksStale && can("approve-workflows");
   const checksSummary = checksStale
     ? checksState === null
-      ? gt("No checks reported")
+      ? detail?.isDraft
+        ? gt("Draft: CI runs when ready")
+        : gt("No checks reported")
       : pullRequestChecksStatePresentation(checksState, resolve).label
     : detail
-      ? summarizePullRequestChecks(detail.checks, resolve)
+      ? summarizePullRequestChecks(detail.checks, resolve, { isDraft: detail.isDraft })
       : null;
   const approvalCount =
     detail && !detail.commentsTruncated
@@ -2008,8 +2020,12 @@ export function PullRequestDetailPanel({
                         checksState={checksState}
                         threadRef={threadRef}
                       />
+                    ) : !checksStale &&
+                      classifyPullRequestChecks(detail.checks, { isDraft: detail.isDraft }) ===
+                        "skipped" ? (
+                      <PullRequestCheckStatusIcon status="skipped" />
                     ) : (
-                      <CircleDotIcon aria-hidden className="size-3.5" />
+                      <PullRequestCheckStatusIcon status="neutral" />
                     )
                   }
                   label={checksSummary}

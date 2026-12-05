@@ -219,6 +219,38 @@ describe("hasServerAcknowledgedLocalDispatch", () => {
     ).toBe(true);
   });
 
+  it.each(["ready", "disconnected"] as const)(
+    "acknowledges a redirected message in a %s thread without a new run",
+    (phase) => {
+      const thread =
+        phase === "ready"
+          ? makeThread({ latestRun: completedTurn, runtime: readySession })
+          : makeThread();
+      const previousMessageId = phase === "ready" ? MessageId.make("previous-message") : null;
+      const input = {
+        localDispatch: createLocalDispatchSnapshot(thread, {
+          latestUserMessageId: previousMessageId,
+        }),
+        phase,
+        latestRun: thread.latestRun,
+        runtime: thread.runtime,
+        hasPendingApproval: false,
+        hasPendingUserInput: false,
+        threadError: null,
+      };
+
+      expect(
+        hasServerAcknowledgedLocalDispatch({ ...input, latestUserMessageId: previousMessageId }),
+      ).toBe(false);
+      expect(
+        hasServerAcknowledgedLocalDispatch({
+          ...input,
+          latestUserMessageId: MessageId.make("redirected-message"),
+        }),
+      ).toBe(true);
+    },
+  );
+
   it("holds a first send while the thread shell still reports a preparing run", () => {
     const localDispatch = createLocalDispatchSnapshot(makeThread());
     const preparingRun = {

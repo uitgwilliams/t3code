@@ -112,4 +112,33 @@ describe("mobile overview check status", () => {
         .label,
     ).toBe("2 need attention");
   });
+
+  it("reports skipped-only heads and drafts neutrally instead of completed", () => {
+    expect(
+      pullRequestChecksSummary({ checks: [check("skipped"), check("skipped")] }),
+    ).toMatchObject({
+      title: "Checks skipped",
+      label: "Checks skipped",
+      count: undefined,
+      icon: "slash.circle",
+      tint: "accent-icon-muted",
+    });
+    expect(pullRequestChecksSummary({ isDraft: true, checks: [] })).toMatchObject({
+      title: "Draft: CI runs when ready",
+      label: "Draft: CI runs when ready",
+      count: undefined,
+      tint: "accent-icon-muted",
+    });
+    expect(
+      pullRequestChecksSummary({
+        isDraft: true,
+        checks: [check("skipped"), check("skipped")],
+      }),
+    ).toMatchObject({
+      title: "Draft: CI runs when ready",
+      label: "Draft: CI runs when ready",
+      count: undefined,
+      tint: "accent-icon-muted",
+    });
+  });
 });

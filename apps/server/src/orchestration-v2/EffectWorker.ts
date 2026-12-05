@@ -436,11 +436,15 @@ export const layerExecutor: Layer.Layer<
                         text: message.text,
                         ...(message.context ? { context: message.context } : {}),
                         attachments: message.attachments,
-                        ...(error.steerDeclined && effect.request.modelSelection !== undefined
+                        ...(effect.request.modelSelection !== undefined &&
+                        (error.steerDeclined || message.preserveThreadModelSelection === true)
                           ? { modelSelection: effect.request.modelSelection }
                           : message.delegatedCompletion === undefined
                             ? {}
                             : { modelSelection: run.modelSelection }),
+                        ...(message.preserveThreadModelSelection === true
+                          ? { preserveThreadModelSelection: true as const }
+                          : {}),
                         dispatchMode: {
                           type: queued ? "queue_after_active" : "start_immediately",
                         },
@@ -694,17 +698,12 @@ export const layerExecutor: Layer.Layer<
           case "attachment.cleanup": {
             const request = effect.request;
             return Effect.gen(function* () {
-              // Another message or answer may share the file, or a stale queued edit may restore it.
-              const referenced = new Set(
-                request.skipReferenced
-                  ? yield* projectionStore.getThreadAttachmentIds(effect.threadId, {
-                      includeShownByLiveFork: true,
-                    })
-                  : [],
+              const claimed = yield* projectionStore.claimUnreferencedAttachmentIds(
+                effect.threadId,
+                request.attachmentIds,
+                { includeLocalNonMessageReferences: request.skipReferenced === true },
               );
-              yield* resourceCleanup.cleanupAttachments(
-                request.attachmentIds.filter((id) => !referenced.has(id)),
-              );
+              yield* resourceCleanup.cleanupAttachments(claimed);
             }).pipe(
               Effect.mapError(
                 (cause) =>

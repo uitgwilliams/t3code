@@ -179,6 +179,7 @@ export function restartContinuationRun(
     | "providerTurns"
     | "runtimeRequests"
     | "turnItems"
+    | "messages"
   >,
   now: DateTime.Utc,
 ): OrchestrationV2Run | undefined {
@@ -198,7 +199,14 @@ export function restartContinuationRun(
   if (run.status !== "running" && !preparedContinuation && !settled) return;
   if (restartContinuationBlocked(projection, run, now, settled)) return;
   const liveTurnRequired = !preparedContinuation && !settled;
-  if (projection.thread.providerInstanceId !== run.providerInstanceId) return;
+  if (
+    projection.thread.providerInstanceId !== run.providerInstanceId &&
+    !projection.messages.some(
+      (message) =>
+        message.id === run.userMessageId && message.preserveThreadModelSelection === true,
+    )
+  )
+    return;
   const providerThread = projection.providerThreads.find(
     (thread) => thread.id === run.providerThreadId,
   );
@@ -288,7 +296,6 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       )
     )
       return;
-    if (projection.thread.providerInstanceId !== source.providerInstanceId) return;
     // A turn that keeps crashing the server would otherwise restart it forever.
     let chainLength = 0;
     const loopWindowStart =
@@ -317,6 +324,12 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {
       messageIds: [source.userMessageId],
     })).messages.find((message) => message.id === source.userMessageId);
+    const preserveThreadModelSelection = sourceMessage?.preserveThreadModelSelection;
+    if (
+      projection.thread.providerInstanceId !== source.providerInstanceId &&
+      preserveThreadModelSelection !== true
+    )
+      return;
     if (sourceMessage !== undefined && isNativeMaintenanceCommand(sourceMessage)) return;
     const note = restartContinuationNote(
       source,
@@ -354,6 +367,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         },
         attachments: [],
         modelSelection: source.modelSelection,
+        ...(preserveThreadModelSelection === true ? { preserveThreadModelSelection } : {}),
         dispatchMode: { type: "start_immediately" },
         createdBy: "agent",
         creationSource: "server",

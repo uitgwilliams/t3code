@@ -22,6 +22,7 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import {
+  ScheduledTaskModelRoute,
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
   ScheduledTaskUpsertSchedule,
@@ -509,6 +510,7 @@ export const ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS = [
   "workspaceRoot",
   "repositoryIdentity",
   "leadThreadId",
+  "scheduleHolderThreadId",
 ] as const;
 const OrchestratorMcpProjectListSummary = Project.mapFields(
   Struct.pick(ORCHESTRATOR_MCP_PROJECT_LIST_SUMMARY_KEYS),
@@ -908,14 +910,17 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean.annotate({ description: "Default true." })),
   bindToCurrentThread: Schema.optional(
     Schema.Boolean.annotate({
-      description:
-        "Post here, else new thread per run. Unset: true in own project, else false; updates keep it.",
+      description: "Post here, else new thread/run. Default: true in own project; kept on update.",
     }),
   ),
   freshSession: Schema.optional(
     Schema.Boolean.annotate({
-      description:
-        "Runs share one thread but each starts a fresh session. Unbound: the first run makes the thread.",
+      description: "Shared thread, fresh session/run. Unbound: first run creates thread.",
+    }),
+  ),
+  modelRoute: Schema.optional(
+    Schema.NullOr(ScheduledTaskModelRoute).annotate({
+      description: "Per-run route; null clears.",
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
@@ -943,6 +948,10 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
+  modelRoute: Schema.optional(Schema.NullOr(ScheduledTaskModelRoute)),
+  resolvedModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  modelRouteFallback: Schema.optional(Schema.Boolean),
+  modelRouteError: Schema.optional(Schema.NullOr(Schema.String)),
   webhookUrl: Schema.optional(Schema.String).annotate({
     description:
       "Webhook bearer URL, returned only on task creation to callers allowed to run it. Lists and updates omit it; the user can copy it from Settings. Creation may omit it without T3 Connect remote access or run permission.",
@@ -984,6 +993,7 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean),
   bindToCurrentThread: Schema.optional(Schema.Boolean),
   freshSession: Schema.optional(Schema.Boolean),
+  modelRoute: Schema.optional(Schema.NullOr(ScheduledTaskModelRoute)),
 });
 export type OrchestratorMcpUpdateScheduledTaskInput =
   typeof OrchestratorMcpUpdateScheduledTaskInput.Type;

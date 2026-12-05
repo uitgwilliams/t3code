@@ -1,63 +1,39 @@
 import type { ReactNode } from "react";
-import { Fragment } from "react";
+import { Fragment, useEffect } from "react";
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId, ScheduledTask, ThreadId } from "@t3tools/contracts";
-import { T, msg, useGT, useMessages } from "gt-react";
+import type { EnvironmentId, OrchestrationV2ShellSnapshot, ThreadId } from "@t3tools/contracts";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { T, useGT } from "gt-react";
 import {
   ChevronDownIcon,
-  CircleAlertIcon,
   CircleCheckIcon,
-  ClockIcon,
-  FileCheckIcon,
+  CircleDashedIcon,
+  CircleDotDashedIcon,
+  MessageCircleIcon,
   NetworkIcon,
 } from "lucide-react";
-import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import { cn } from "~/lib/utils";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { environmentSnapshotAtom } from "../../state/shell";
+import { threadFamilies } from "../../state/threads";
 import { useProjectLeadFamilies } from "./useProjectLeadFamilies";
-import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { ScheduledRelativeLabel } from "../settings/ScheduledTasksSettings";
 import {
-  leadMemberBlocker,
-  leadMemberNeedsInput,
-  leadMemberOutcome,
   projectLeadThreadKey,
-  type visibleLeadMembers,
+  type LeadProjectThreadItem,
+  type LeadSubagentNode,
   type LeadThread,
+  type VisibleLeadHub,
 } from "./projectLead.logic";
 
 export const LeadIcon = NetworkIcon;
-const outcomes = {
-  merged: msg("Merged", { $context: "project lead worker outcome" }),
-  failed: msg("Failed", { $context: "project lead worker outcome" }),
-  reviewed: msg("Reviewed", { $context: "project lead worker outcome" }),
-  reported: msg("Reported", { $context: "project lead worker outcome" }),
-};
-const blockers = {
-  question: msg("Waiting on a question"),
-  "pull-request": msg("PR still open"),
-  schedule: msg("Has a scheduled task"),
-};
 
 export interface SidebarLeadRowDetails {
-  marker: ReactNode;
+  expanded: boolean;
+  onToggle: () => void;
   toggle: ReactNode;
   summary: ReactNode;
 }
-
-const outcomeClasses = {
-  failed: "text-error-foreground",
-  merged: "text-success-foreground",
-  reviewed: "text-info-foreground",
-  reported: "text-muted-foreground",
-};
-
-const outcomeIcons = {
-  failed: CircleAlertIcon,
-  merged: PullRequestGlyph.merged,
-  reviewed: FileCheckIcon,
-  reported: CircleCheckIcon,
-};
 
 export function LeadMissingBadge() {
   const gt = useGT();
@@ -87,220 +63,284 @@ export function LoadOmittedProjectLead(props: {
   return null;
 }
 
+const olderSettledCutBySnapshotAtom = new WeakMap<
+  Atom.Atom<OrchestrationV2ShellSnapshot | null>,
+  Atom.Atom<number>
+>();
+
+function olderSettledCutAtom(snapshotAtom: Atom.Atom<OrchestrationV2ShellSnapshot | null>) {
+  let derived = olderSettledCutBySnapshotAtom.get(snapshotAtom);
+  if (!derived) {
+    derived = Atom.make((get) => get(snapshotAtom)?.olderSettled?.asOfSequence ?? 0).pipe(
+      Atom.withLabel("sidebar-lead-older-settled-cut"),
+    );
+    olderSettledCutBySnapshotAtom.set(snapshotAtom, derived);
+  }
+  return derived;
+}
+
 export function SidebarLeadGroup(props: {
   lead: LeadThread;
-  compact?: boolean;
-  display: ReturnType<typeof visibleLeadMembers> & {
+  leadRowKey: string;
+  shellOmitsIdleSubagents?: boolean;
+  display: VisibleLeadHub & {
     expanded: boolean;
-    doneExpanded: boolean;
-    doneLimit: number;
+    subagentsExpanded: boolean;
+    projectThreadsExpanded: boolean;
+    showAllProjectThreads: boolean;
   };
-  tasks: readonly ScheduledTask[];
   onToggle: () => void;
-  onToggleDone: () => void;
-  onShowMoreDone: () => void;
-  memberKind: (thread: LeadThread) => "worker" | "unmanaged" | null;
+  onToggleSubagents: () => void;
+  onToggleProjectThreads: () => void;
+  onToggleShowAllProjectThreads: () => void;
   renderLead: (details: SidebarLeadRowDetails) => ReactNode;
-  renderMember: (thread: LeadThread, label: ReactNode) => ReactNode;
-  onOpenAutomations: () => void;
+  renderSubagent: (node: LeadSubagentNode, parentRowKey: string) => ReactNode;
+  renderProjectThread: (item: LeadProjectThreadItem, parentRowKey: string) => ReactNode;
 }) {
   const gt = useGT();
-  const m = useMessages();
-  const { lead, display, tasks } = props;
-  const { active, done, visibleActive, visibleDone, expanded, doneExpanded, doneLimit } = display;
-  useProjectLeadFamilies(
-    expanded && !props.compact
-      ? [{ environmentId: lead.environmentId, leadThreadId: lead.id }]
-      : [],
+  const { lead, leadRowKey, display } = props;
+  const {
+    counts,
+    hasSubagents,
+    hasProjectThreads,
+    visibleSubagents,
+    visibleProjectThreads,
+    hiddenProjectThreadCount,
+    canShowLessProjectThreads,
+    expanded,
+    subagentsExpanded,
+    projectThreadsExpanded,
+  } = display;
+  const olderSettledCut = useAtomValue(
+    olderSettledCutAtom(environmentSnapshotAtom(lead.environmentId)),
   );
-  const enabled = tasks.filter((task) => task.enabled);
-  const bound = enabled.filter((task) => task.threadId === lead.id);
-  const scheduledThreads = new Set(enabled.map((task) => task.threadId));
-  const hasSchedule = (thread: LeadThread) =>
-    thread.environmentId === lead.environmentId && scheduledThreads.has(thread.id);
-  const doneCount = done.length;
-  const working = active.filter(
-    (thread) => !leadMemberNeedsInput(thread) && isThreadWorking(thread),
-  ).length;
-  const notSettled = active.filter(
-    (thread) =>
-      !leadMemberNeedsInput(thread) && leadMemberBlocker(thread, hasSchedule(thread)) !== null,
-  ).length;
-  const outcomeCounts = { failed: 0, merged: 0, reviewed: 0, reported: 0 };
-  for (const thread of done) outcomeCounts[leadMemberOutcome(thread)] += 1;
-  const outcomeLabels = [
-    {
-      count: outcomeCounts.failed,
-      label: gt("{count} failed", { count: outcomeCounts.failed }),
-      kind: "failed",
-    },
-    {
-      count: outcomeCounts.merged,
-      label: gt("{count} merged", { count: outcomeCounts.merged }),
-      kind: "merged",
-    },
-    {
-      count: outcomeCounts.reviewed,
-      label: gt("{count} reviewed", { count: outcomeCounts.reviewed }),
-      kind: "reviewed",
-    },
-    {
-      count: outcomeCounts.reported,
-      label: gt("{count} reported", { count: outcomeCounts.reported }),
-      kind: "reported",
-    },
-  ] as const;
-  const needsInput = active.filter(leadMemberNeedsInput).length;
-  const renderNested = (thread: LeadThread, doneRow = false) => {
-    const outcome = leadMemberOutcome(thread);
-    const OutcomeIcon = outcomeIcons[outcome];
-    const blocker = doneRow ? null : leadMemberBlocker(thread, hasSchedule(thread));
-    return (
-      <Fragment key={projectLeadThreadKey(thread)}>
-        {props.renderMember(
-          thread,
-          <>
-            {doneRow ? (
-              <SharedTooltipTrigger
-                render={
-                  <span
-                    role="img"
-                    aria-label={m(outcomes[outcome])}
-                    className={outcomeClasses[outcome]}
-                  />
-                }
-                label={m(outcomes[outcome])}
-              >
-                <OutcomeIcon className="size-3.5" aria-hidden />
-              </SharedTooltipTrigger>
-            ) : null}
-            {blocker ? (
-              <SharedTooltipTrigger
-                render={
-                  <span className="shrink-0 rounded border border-sidebar-border px-1 text-2xs text-muted-foreground" />
-                }
-                label={gt("Done, not settled: {blocker}", { blocker: m(blockers[blocker]) })}
-              >
-                <T>Not settled</T>
-              </SharedTooltipTrigger>
-            ) : null}
-            {!doneRow && props.memberKind(thread) === "unmanaged" ? (
-              <SharedTooltipTrigger
-                render={
-                  <span className="shrink-0 rounded border border-sidebar-border px-1 text-2xs text-muted-foreground" />
-                }
-                label={gt("Not started by the lead")}
-              >
-                <T>Unmanaged</T>
-              </SharedTooltipTrigger>
-            ) : null}
-          </>,
-        )}
-      </Fragment>
-    );
-  };
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mounts the PM family only while expanded and retries failed or stale reads
+  useEffect(() => {
+    if (!expanded) return;
+    const release = threadFamilies.mount(appAtomRegistry, lead.environmentId, lead.id);
+    if (olderSettledCut > 0) {
+      const read = appAtomRegistry.get(threadFamilies.familyAtom(lead.environmentId, lead.id));
+      if (
+        !read.waiting &&
+        AsyncResult.isSuccess(read) &&
+        read.value.snapshotSequence < olderSettledCut
+      ) {
+        threadFamilies.refresh(appAtomRegistry, lead.environmentId, lead.id);
+      }
+    }
+    return release;
+  }, [expanded, lead.environmentId, lead.id, olderSettledCut]);
 
-  const summaryParts = [
-    { count: needsInput, text: gt("{count} needs input", { count: needsInput }), warning: true },
-    { count: working, text: gt("{count} working", { count: working }) },
-    { count: notSettled, text: gt("{count} not settled", { count: notSettled }) },
-    { count: bound.length, text: gt("{count} scheduled", { count: bound.length }) },
-    { count: doneCount, text: gt("{count} done", { count: doneCount }) },
-  ].filter(({ count }) => count > 0);
-  const summaryText = summaryParts.map(({ text }) => text).join(" · ");
-  const leadLabel = gt("Project lead");
+  const countItems = [
+    counts.working > 0
+      ? {
+          key: "working",
+          count: counts.working,
+          label: gt("{count} working", { count: counts.working }),
+          Icon: CircleDashedIcon,
+          iconClassName: "text-info-foreground",
+        }
+      : null,
+    counts.waiting > 0
+      ? {
+          key: "waiting",
+          count: counts.waiting,
+          label: gt("{count} waiting", { count: counts.waiting }),
+          Icon: CircleDotDashedIcon,
+          iconClassName: "text-muted-foreground",
+        }
+      : null,
+    counts.finished > 0
+      ? {
+          key: "finished",
+          count: counts.finished,
+          label: gt("{count} done", { count: counts.finished }),
+          Icon: CircleCheckIcon,
+          iconClassName: "text-success-foreground",
+        }
+      : null,
+    counts.projectThreads > 0
+      ? {
+          key: "project-threads",
+          count: counts.projectThreads,
+          label: gt(
+            "{count, plural, one {{count} project thread} other {{count} project threads}}",
+            { count: counts.projectThreads },
+          ),
+          Icon: MessageCircleIcon,
+          iconClassName: "text-sidebar-muted-foreground",
+        }
+      : null,
+  ].filter((item) => item !== null);
+
+  const summary =
+    countItems.length > 0 ? (
+      <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+        {countItems.map(({ key, count, label, Icon, iconClassName }) => (
+          <SharedTooltipTrigger
+            key={key}
+            render={
+              <span role="img" aria-label={label} className="inline-flex items-center gap-0.75" />
+            }
+            label={label}
+          >
+            <Icon className={cn("size-3 shrink-0", iconClassName)} aria-hidden />
+            <span>{count}</span>
+          </SharedTooltipTrigger>
+        ))}
+      </span>
+    ) : null;
+
   const leadRow = props.renderLead({
-    marker: (
-      <SharedTooltipTrigger
-        render={<span role="img" aria-label={leadLabel} className="shrink-0 text-primary" />}
-        label={leadLabel}
-      >
-        <LeadIcon className="size-3" aria-hidden />
-      </SharedTooltipTrigger>
-    ),
-    toggle: props.compact ? null : (
+    expanded,
+    onToggle: props.onToggle,
+    toggle: (
       <button
         type="button"
         aria-label={gt("Toggle project lead group")}
         aria-expanded={expanded}
-        className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-sidebar-row-hover"
+        className="-my-1 -ms-1.5 -me-1.5 inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-sm text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        onPointerDown={(event) => event.stopPropagation()}
         onClick={(event) => {
           event.stopPropagation();
           props.onToggle();
         }}
+        onKeyDown={(event) => {
+          if (
+            event.defaultPrevented ||
+            event.nativeEvent.isComposing ||
+            event.altKey ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.shiftKey
+          ) {
+            return;
+          }
+          if (event.key === "ArrowRight" && !expanded) {
+            event.preventDefault();
+            event.stopPropagation();
+            props.onToggle();
+          } else if (event.key === "ArrowLeft" && expanded) {
+            event.preventDefault();
+            event.stopPropagation();
+            props.onToggle();
+          }
+        }}
       >
-        <ChevronDownIcon aria-hidden className={expanded ? "size-3" : "size-3 -rotate-90"} />
+        <ChevronDownIcon
+          aria-hidden
+          className={cn("size-3 transition-transform", !expanded && "-rotate-90")}
+        />
       </button>
     ),
-    summary: summaryText ? (
-      <SharedTooltipTrigger
-        render={<span className="block min-w-0 truncate text-2xs text-sidebar-muted-foreground" />}
-        label={summaryText}
-      >
-        {summaryParts.map(({ text, warning }, index) => (
-          <Fragment key={text}>
-            {index > 0 ? " · " : null}
-            <span className={warning ? "text-warning-foreground" : undefined}>{text}</span>
-          </Fragment>
-        ))}
-      </SharedTooltipTrigger>
-    ) : null,
+    summary,
   });
-  if (props.compact) return leadRow;
+
+  const subagentsGroupRowKey = `${leadRowKey}:subagents`;
+  const projectThreadsGroupRowKey = `${leadRowKey}:threads`;
+
+  const renderSubagentTree = (nodes: readonly LeadSubagentNode[], parentKey: string): ReactNode =>
+    nodes.map((node) => {
+      const nodeKey = projectLeadThreadKey(node.thread);
+      return (
+        <Fragment key={nodeKey}>
+          {props.renderSubagent(node, parentKey)}
+          {node.children.length > 0 ? renderSubagentTree(node.children, nodeKey) : null}
+        </Fragment>
+      );
+    });
+
+  const showMoreProjectThreads = expanded && projectThreadsExpanded && hiddenProjectThreadCount > 0;
+  const showLessProjectThreads = expanded && projectThreadsExpanded && canShowLessProjectThreads;
 
   return (
     <>
       {leadRow}
-      {visibleActive.map((thread) => renderNested(thread))}
-      {expanded
-        ? bound.map((task) => (
-            <li key={task.id} className="ms-5 list-none border-s border-sidebar-border">
-              <button
-                type="button"
-                className="flex w-full items-center gap-2 rounded-sm px-2 py-1 text-left text-xs text-muted-foreground hover:bg-sidebar-row-hover"
-                onClick={props.onOpenAutomations}
-              >
-                <ClockIcon className="size-3 shrink-0" aria-hidden />
-                <span className="min-w-0 flex-1 truncate">{task.title}</span>
-                <ScheduledRelativeLabel value={task.nextRunAt} />
-              </button>
-            </li>
-          ))
-        : null}
-      {expanded && doneCount > 0 ? (
-        <li className="ms-5 list-none border-s border-sidebar-border">
+      {expanded && hasSubagents ? (
+        <li
+          data-testid="sidebar-lead-subagents-group"
+          className="ms-5.5 list-none border-s border-sidebar-border ps-1"
+        >
           <button
             type="button"
-            aria-expanded={doneExpanded}
-            className="flex w-full items-center gap-2 rounded-sm px-2 py-1 text-left text-xs text-muted-foreground hover:bg-sidebar-row-hover"
-            onClick={props.onToggleDone}
+            data-sidebar-row={subagentsGroupRowKey}
+            data-sidebar-parent={leadRowKey}
+            aria-expanded={subagentsExpanded}
+            onClick={props.onToggleSubagents}
+            className="flex h-6 w-full cursor-pointer items-center gap-1 rounded-sm px-2 text-left text-3xs font-medium uppercase tracking-wider text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <ChevronDownIcon
-              className={doneExpanded ? "size-3" : "size-3 -rotate-90"}
               aria-hidden
+              className={cn(
+                "size-3 shrink-0 transition-transform",
+                !subagentsExpanded && "-rotate-90",
+              )}
             />
-            {gt("Done · {count}", { count: doneCount })}
-            <span className="ms-auto flex items-center gap-1 text-2xs">
-              {outcomeLabels
-                .filter(({ count }) => count > 0)
-                .map(({ kind, label }) => (
-                  <span key={kind} className={outcomeClasses[kind]}>
-                    {label}
-                  </span>
-                ))}
-            </span>
+            {gt("Subagents")}
           </button>
         </li>
       ) : null}
-      {visibleDone.map((thread) => renderNested(thread, true))}
-      {expanded && doneExpanded && doneCount > doneLimit ? (
-        <li className="ms-5 list-none border-s border-sidebar-border">
+      {renderSubagentTree(
+        visibleSubagents,
+        expanded && hasSubagents ? subagentsGroupRowKey : leadRowKey,
+      )}
+      {expanded && hasProjectThreads ? (
+        <li
+          data-testid="sidebar-lead-threads-group"
+          className={cn(
+            "ms-5.5 list-none border-s border-sidebar-border ps-1",
+            hasSubagents && "pt-1",
+          )}
+        >
           <button
             type="button"
-            className="w-full rounded-sm px-2 py-1 text-left text-xs text-muted-foreground hover:bg-sidebar-row-hover"
-            onClick={props.onShowMoreDone}
+            data-sidebar-row={projectThreadsGroupRowKey}
+            data-sidebar-parent={leadRowKey}
+            aria-expanded={projectThreadsExpanded}
+            onClick={props.onToggleProjectThreads}
+            className="flex h-6 w-full cursor-pointer items-center gap-1 rounded-sm px-2 text-left text-3xs font-medium uppercase tracking-wider text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <T>Show more</T>
+            <ChevronDownIcon
+              aria-hidden
+              className={cn(
+                "size-3 shrink-0 transition-transform",
+                !projectThreadsExpanded && "-rotate-90",
+              )}
+            />
+            {gt("Project threads · {count}", { count: counts.projectThreads })}
+          </button>
+        </li>
+      ) : null}
+      {visibleProjectThreads.map((item) => {
+        const itemKey = projectLeadThreadKey(item.thread);
+        return (
+          <Fragment key={itemKey}>
+            {props.renderProjectThread(
+              item,
+              expanded && hasProjectThreads ? projectThreadsGroupRowKey : leadRowKey,
+            )}
+            {item.subagents.length > 0 ? renderSubagentTree(item.subagents, itemKey) : null}
+          </Fragment>
+        );
+      })}
+      {showMoreProjectThreads || showLessProjectThreads ? (
+        <li className="ms-5.5 list-none border-s border-sidebar-border ps-1">
+          <button
+            type="button"
+            data-sidebar-row={`${leadRowKey}:more`}
+            data-sidebar-parent={projectThreadsGroupRowKey}
+            onClick={props.onToggleShowAllProjectThreads}
+            className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <ChevronDownIcon
+              aria-hidden
+              className={cn("size-3.5 shrink-0", !showMoreProjectThreads && "rotate-180")}
+            />
+            {showMoreProjectThreads
+              ? gt("{count, plural, one {Show {count} more} other {Show {count} more}}", {
+                  count: hiddenProjectThreadCount,
+                })
+              : gt("Show less")}
           </button>
         </li>
       ) : null}

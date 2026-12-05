@@ -126,6 +126,7 @@ export class ProjectOperationError extends Schema.TaggedError<ProjectOperationEr
       "list-projects",
       "list-threads",
       "read-lead-thread",
+      "read-schedule-holder-thread",
       "delete-thread",
       "dispatch-project-command",
     ]),
@@ -227,6 +228,7 @@ export const make = Effect.gen(function* () {
     defaultThreadEnvMode: row.defaultThreadEnvMode,
     autoPull: row.autoPull,
     leadThreadId: row.leadThreadId,
+    scheduleHolderThreadId: row.scheduleHolderThreadId,
     projectIcon: row.projectIcon,
     scripts: row.scripts,
     trackedFolders: row.trackedFolders,
@@ -656,6 +658,9 @@ export const make = Effect.gen(function* () {
           : { defaultModelSelection: input.defaultModelSelection }),
         ...(input.autoPull === undefined ? {} : { autoPull: input.autoPull }),
         ...(input.leadThreadId === undefined ? {} : { leadThreadId: input.leadThreadId }),
+        ...(input.scheduleHolderThreadId === undefined
+          ? {}
+          : { scheduleHolderThreadId: input.scheduleHolderThreadId }),
         ...(input.projectIcon === undefined ? {} : { projectIcon: input.projectIcon }),
         ...(input.faviconPath === undefined ? {} : { faviconPath: input.faviconPath }),
         ...(input.defaultThreadEnvMode === undefined
@@ -692,6 +697,26 @@ export const make = Effect.gen(function* () {
                 projectId: input.projectId,
                 detail:
                   "The project lead must be an existing, listed, non-delegated thread in this project.",
+              });
+            }
+          }
+          if (command.scheduleHolderThreadId != null) {
+            const thread = yield* threadProjections
+              .getThreadShell(command.scheduleHolderThreadId)
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProjectOperationError({
+                      operation: "read-schedule-holder-thread",
+                      projectId: input.projectId,
+                      cause,
+                    }),
+                ),
+              );
+            if (thread?.projectId !== input.projectId || thread.deletedAt !== null) {
+              return yield* new ProjectInvalidError({
+                projectId: input.projectId,
+                detail: "The schedule holder must be an existing thread in this project.",
               });
             }
           }

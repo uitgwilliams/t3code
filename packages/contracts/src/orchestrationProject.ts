@@ -18,6 +18,7 @@ export const OrchestrationProjectShell = Schema.Struct({
   // Opt-in because background sync performs network I/O and may move the checkout.
   autoPull: Schema.optional(Schema.Boolean),
   leadThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  scheduleHolderThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   faviconPath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   projectIcon: Schema.optional(Schema.NullOr(ReceivedProjectIcon)),
   scripts: Schema.Array(ProjectScript),

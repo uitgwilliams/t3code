@@ -41,6 +41,16 @@ query PullRequestSummary($owner: String!, $name: String!, $number: Int!, $stacks
           commit {
             statusCheckRollup {
               state
+              contexts {
+                checkRunCountsByState {
+                  state
+                  count
+                }
+                statusContextCountsByState {
+                  state
+                  count
+                }
+              }
             }
           }
         }

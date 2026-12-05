@@ -1606,6 +1606,7 @@ it.effect("project lists keep the lead and preserve full records for legacy peer
       launched: [],
     });
     const leadThreadId = ThreadId.make("project-lead");
+    const scheduleHolderThreadId = ThreadId.make("project-schedules");
     const project: ProjectRecord = {
       id: harness.projectId,
       title: "Client target",
@@ -1632,10 +1633,13 @@ it.effect("project lists keep the lead and preserve full records for legacy peer
         listPage: () => Effect.sync(() => ({ projects: [current], nextCursor: null })),
         update: (input) =>
           Effect.sync(() => {
-            current =
-              input.leadThreadId === undefined
-                ? current
-                : { ...current, leadThreadId: input.leadThreadId };
+            current = {
+              ...current,
+              ...(input.leadThreadId === undefined ? {} : { leadThreadId: input.leadThreadId }),
+              ...(input.scheduleHolderThreadId === undefined
+                ? {}
+                : { scheduleHolderThreadId: input.scheduleHolderThreadId }),
+            };
             return current;
           }),
       }),
@@ -1647,9 +1651,13 @@ it.effect("project lists keep the lead and preserve full records for legacy peer
     );
 
     const updated = yield* toolkit
-      .handle("t3_project_update", { projectId: harness.projectId, leadThreadId })
+      .handle("t3_project_update", {
+        projectId: harness.projectId,
+        leadThreadId,
+        scheduleHolderThreadId,
+      })
       .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
-    expect(updated.at(-1)?.result).toMatchObject({ leadThreadId });
+    expect(updated.at(-1)?.result).toMatchObject({ leadThreadId, scheduleHolderThreadId });
 
     const read = yield* toolkit
       .handle("t3_project_read", { projectId: harness.projectId })
@@ -1657,6 +1665,7 @@ it.effect("project lists keep the lead and preserve full records for legacy peer
 
     expect(read.at(-1)?.result).toMatchObject({
       leadThreadId,
+      scheduleHolderThreadId,
       defaultModelSelection: overrideModel,
       scripts: overrideScripts,
     });
@@ -1682,6 +1691,7 @@ it.effect("project lists keep the lead and preserve full records for legacy peer
           workspaceRoot: project.workspaceRoot,
           repositoryIdentity: project.repositoryIdentity,
           leadThreadId,
+          scheduleHolderThreadId,
         },
       ],
       nextCursor: null,

@@ -1738,6 +1738,7 @@
   "76b5803935a3adcd": "Öppna {label}",
   "2c550c1d3c7bb8ba": "Ta bort bilagor från utkastet innan du återställer meddelandet. Meddelanden kan innehålla högst {max} bilagor.",
   "6112d1a87300d1d0": "Det ej skickade meddelandet kunde inte återställas.",
+  "fd0a764b21fa1e88": "Huvudtråden är inte tillgänglig. Skicka direkt med !direct eller lås upp tråden.",
   "bf83acfba3fad1f7": "Meddelandet kunde inte skickas.",
   "1d128057483bd6a3": "En bilaga kunde inte laddas upp.",
   "5a7ed42a083e47bc": "{term, select, mr {MR-worktreen har lokala ändringar och kunde inte uppdateras till MR:ens head. Lös dem innan du försöker igen.} cr {Worktreen för ändringsbegäran har lokala ändringar och kunde inte uppdateras till ändringsbegärans head. Lös dem innan du försöker igen.} other {PR-worktreen har lokala ändringar och kunde inte uppdateras till PR:ens head. Lös dem innan du försöker igen.}}",
@@ -1787,6 +1788,8 @@
   "bdf11d0dcd29fc4c": "Kunde inte spara det köade meddelandet",
   "b02695b75d8b050d": "Din redigering finns kvar i inmatningsfältet.",
   "6ad508d2af838010": "Det kan redan ha startat. Din redigering finns kvar i inmatningsfältet.",
+  "2d3ad1215c5d8a52": "Den här anslutningen kan inte ändra trådar.",
+  "078f6634ca385458": "Huvudtrådens miljö är inte ansluten. Skicka direkt med !direct eller lås upp tråden.",
   "2498db230c4b87b6": "För mycket kontext",
   "74e7e5c0536cda02": "Sidochatten startades inte",
   "a0269861cbd8c727": "Ställ en sidofråga",
@@ -1794,6 +1797,8 @@
   "d6783ef5e11f3e89": "Kunde inte starta en sidochatt.",
   "ed68b68e83ee61bf": "Starta en {provider}-tråd först",
   "c9852e2500018a3c": "Skicka ett meddelande innan du skickar feedback.",
+  "f1f922c6ca3a5504": "Det gick inte att ladda upp bilagor.",
+  "dbba8f04cf03156e": "Det gick inte att skicka meddelandet.",
   "7a4248cbd73fad20": "Kunde inte spara det köade meddelandet.",
   "94d640e2a0d2e849": "Sidochattar kan inte starta sidochattar.",
   "3208297e5c0ed324": "Subagenttrådar kan inte starta sidochattar.",
@@ -2470,7 +2475,6 @@
   "8284fdcae84900d1": "Kunde inte markera tråden som klar",
   "e7b1e875d85c6799": "Kunde inte markera tråden som ej klar",
   "2c925c31823cd4f8": "Kunde inte ta bort tråden",
-  "2d3ad1215c5d8a52": "Den här anslutningen kan inte ändra trådar.",
   "8523f86d3c21edf3": "Den här miljöns server stöder inte markering som klar än. Uppdatera servern för att använda Markera som klar.",
   "0828126ed7f9d3f5": "Tråden arbetar. Avbryt den först och försök sedan igen.",
   "3e36eba09bae8803": "Ta bort tråden?",
@@ -2962,6 +2966,7 @@
   "8a764f8701428728": "Läser in detaljer för pull request",
   "7e5f3de9d35cd927": "Kontrollerna är klara",
   "aa14acb0ea65d943": "Kontrollerna körs",
+  "1ac3da6a98485635": "Utkast: CI körs när det är klart",
   "87afbfe1d757ed4f": "Kontroller",
   "c84af77ebd768014": "Granskningar",
   "698b57490dcff9b2": "Konflikter med {branch}",
@@ -3266,7 +3271,7 @@
   "a39948e68089494f": "{count, plural, one {{count} väntande} other {{count} väntande}}",
   "a764ad3d20c73c61": "{passed} av {total} godkända",
   "a7c33927d8e6d14d": "Alla kontroller godkända",
-  "c7dbf49a6ff877da": "{count, plural, one {{count} slutförd} other {{count} slutförda}}",
+  "bc1f4ce2fa0c86cf": "Kontroller överhoppade",
   "1b381201aba745c2": "Inga kontroller rapporterade",
   "20047e62baec76a5": "{count, plural, one {{count} granskare} other {{count} granskare}}",
   "4f54fe109bb1ffe3": "Godkänd av {login}",
@@ -3833,6 +3838,15 @@
   "377aa4ea24aa0c3b": "Spara uppgiften för att få dess webhook-URL.",
   "b10990191d5d5b76": "Signaturkontroll konfigurerad på skrivbordet/webben.",
   "adae883fd7189da7": "Läser in uppgifter…",
+  "dd9328604018b6e3": [
+    "Reservmodellrutt: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "aad195160532b3b8": "Reservmodellrutt",
   "6ad38baa7c6fc96e": [
     "Senaste körningen misslyckades: ",
     {
@@ -4790,6 +4804,9 @@
   "188db618b91bf237": "Konversationen kunde inte visas",
   "86ba20bb0ac0e5d0": "Skicka feedback för att avböja den här begäran",
   "880aa376639f0b04": "Skicka ett meddelande för att avböja och styra om agenten",
+  "33199082b156a831": "Skriv till {title}…",
+  "f491020332dae223": "Huvudtråden är inte tillgänglig",
+  "3a894161d6278a8c": "Skriv direkt i den här tråden…",
   "ef76f7e28f1a71f7": "Startar uppgiften…",
   "f496ce44f0581269": "Kopiera promptlänk",
   "5b7dfaf95a5da994": "{title} {before} → {after} token",
@@ -4925,6 +4942,34 @@
   "dd83da696367a07f": "Försök spela ljudet igen",
   "5cb179f8751a59f6": "Spela upp ljudet",
   "df880341ff5855a4": "Inte tillgängligt · tryck på spela för att försöka igen",
+  "2fa5b9e1695371be": "Skicka hit",
+  "5d664b4aacd5874f": "Skriv till huvudtråden",
+  "f7e511c5a0bb4c86": "Tillbaka till huvudtråden",
+  "7f328d55cde75733": [
+    "Kördes av",
+    " ",
+    {
+      "t": "AppText",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ],
+  "0a36eac3cd74761d": [
+    "Kördes av ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Körs av projektets huvudtråd",
+  "2bf45a203a7e6313": "Meddelanden som skrivs här skickas till huvudtråden.",
+  "49f85cf0cefd4a04": "Huvudtråden är inte tillgänglig.",
+  "20882ff5d957bd7d": "Direkt till den här tråden: skrivna och dikterade meddelanden skickas hit med !direct.",
   "c789ca71fee32889": "Markdown-bild",
   "b544b6d03b40aa09": "Bilden är inte tillgänglig. {detail}",
   "280c97ea2a4db41e": "Läser in bild…",

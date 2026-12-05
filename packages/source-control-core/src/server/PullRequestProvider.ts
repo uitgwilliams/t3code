@@ -13,6 +13,7 @@ import type {
   PullRequestChecksState,
   PullRequestCheck,
   PullRequestChecks,
+  PullRequestRepoWorkflowRuns,
   PullRequestComment,
   PullRequestFileViewed,
   PullRequestCommit,
@@ -449,6 +450,10 @@ export interface PullRequestProviderApi {
     },
     PullRequestProviderError
   >;
+
+  readonly listRepoWorkflowRuns?: (
+    input: ProviderRepositoryRef,
+  ) => Effect.Effect<PullRequestRepoWorkflowRuns | null, PullRequestProviderError>;
 
   readonly getChangeRequest: (
     input: ProviderRepositoryRef & { readonly number: number },

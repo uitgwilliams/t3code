@@ -3,6 +3,7 @@ import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type { PullRequestRepoWorkflowRun } from "@t3tools/contracts";
 import { GraphQL } from "effect/graphql";
 import type {
   PullRequestStackMembership,
@@ -45,15 +46,19 @@ import {
 import type { ProviderChangeRequestSummary } from "@t3tools/source-control-core/server/PullRequestProvider";
 
 import type * as GitHubSchema from "../../schema/github.graphql.ts";
-import type {
-  PullRequestSummaryRepositoryPullRequestPullRequest as SummarizedPullRequest,
-  PullRequestWatchFingerprintRepositoryPullRequestPullRequest as WatchedPullRequest,
+import {
+  PullRequestSummary,
+  PullRequestSummaryRepositoryPullRequestPullRequest,
+  type PullRequestWatchFingerprintRepositoryPullRequestPullRequest as WatchedPullRequest,
 } from "./pullRequestBatches.graphql.ts";
 import {
+  CheckRunStateCount,
   PageInfo as ListingPageInfo,
   PullRequestList,
   PullRequestRow,
   PullRequestSearch,
+  StatusCheckRollup,
+  StatusContextStateCount,
 } from "./pullRequestListings.graphql.ts";
 import type { PullRequestActionSummary } from "./pullRequestMutations.graphql.ts";
 import type {
@@ -135,6 +140,7 @@ interface LatestReviewFields {
 interface WorkflowRunFields {
   readonly event: string;
   readonly runNumber: number;
+  readonly runAttempt: number;
   readonly workflow: { readonly id: string };
 }
 
@@ -223,14 +229,29 @@ export function toReactions(
   return reactions;
 }
 
-const RawWorkflowRunsSchema = Schema.Struct({
+const RawWorkflowRunSchema = Schema.Struct({
+  id: Schema.Int,
+  run_attempt: Schema.optional(Schema.Int),
+  pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  html_url: Schema.optional(Schema.NullOr(Schema.String)),
+  status: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const RawWorkflowRunsSchema = Schema.Struct({ workflow_runs: Schema.Array(RawWorkflowRunSchema) });
+
+const RawRepoWorkflowRunsSchema = Schema.Struct({
+  total_count: Schema.Int,
   workflow_runs: Schema.Array(
     Schema.Struct({
-      id: Schema.Int,
-      pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
-      name: Schema.optional(Schema.NullOr(Schema.String)),
-      html_url: Schema.optional(Schema.NullOr(Schema.String)),
-      status: Schema.optional(Schema.NullOr(Schema.String)),
+      ...RawWorkflowRunSchema.fields,
+      created_at: Schema.optional(Schema.String),
+      updated_at: Schema.optional(Schema.String),
+      run_started_at: Schema.optional(Schema.NullOr(Schema.String)),
+      head_branch: Schema.optional(Schema.NullOr(Schema.String)),
+      head_sha: Schema.optional(Schema.String),
+      event: Schema.optional(Schema.String),
+      display_title: Schema.optional(Schema.String),
     }),
   ),
 });
@@ -394,6 +415,7 @@ export interface GitHubWorkflowRunApproval {
   readonly name: string;
   readonly url: string | null;
   readonly queued?: boolean;
+  readonly runAttempt?: number;
 }
 
 export interface GitHubPullRequestHead {
@@ -671,7 +693,8 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
       const replacedBy = check.isRequired === true ? `${lineageOf(run)} ${name}` : lineageOf(run);
       if (run.runNumber < (newestRunNumber.get(replacedBy) ?? run.runNumber)) return [];
     }
-    const startedAt = check.status === "IN_PROGRESS" ? realTimestamp(check.startedAt) : null;
+    const startedAt = realTimestamp(check.startedAt);
+    const completedAt = realTimestamp(check.completedAt);
     return [
       {
         check: {
@@ -679,17 +702,18 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
           status,
           description: trimmed(check.description),
           url: trimmed(check.detailsUrl) ?? trimmed(check.targetUrl),
+          ...(status === "pending" && run != null && run.runAttempt > 1
+            ? { runAttempt: run.runAttempt }
+            : {}),
           ...(["QUEUED", "WAITING", "PENDING", "REQUESTED"].includes(check.status ?? "")
             ? { queued: true }
             : {}),
           ...(startedAt === null ? {} : { startedAt }),
+          ...(completedAt === null ? {} : { completedAt }),
           ...(typeof check.isRequired === "boolean" ? { required: check.isRequired } : {}),
         },
         workflowName: trimmed(check.workflowName),
-        at:
-          status === "pending"
-            ? STILL_RUNNING
-            : (realTimestamp(check.completedAt) ?? realTimestamp(check.startedAt)),
+        at: status === "pending" ? STILL_RUNNING : (completedAt ?? startedAt),
       },
     ];
   });
@@ -854,10 +878,58 @@ function toDetail(raw: DetailFields): GitHubPullRequestDetail {
   };
 }
 
+const LenientStatusCheckRollupContexts = Schema.Struct({
+  checkRunCountsByState: Schema.optionalKey(Schema.NullOr(Schema.Array(CheckRunStateCount))),
+  statusContextCountsByState: Schema.optionalKey(
+    Schema.NullOr(Schema.Array(StatusContextStateCount)),
+  ),
+});
+
+const LenientStatusCheckRollup = Schema.Struct({
+  state: StatusCheckRollup.fields.state,
+  contexts: Schema.optionalKey(Schema.NullOr(LenientStatusCheckRollupContexts)),
+});
+
+const LenientRollupCommits = Schema.Struct({
+  nodes: Schema.NullOr(
+    Schema.Array(
+      Schema.NullOr(
+        Schema.Struct({
+          commit: Schema.Struct({
+            statusCheckRollup: Schema.NullOr(LenientStatusCheckRollup),
+          }),
+        }),
+      ),
+    ),
+  ),
+});
+
+const LenientPullRequestRow = Schema.Struct({
+  ...PullRequestRow.fields,
+  commits: LenientRollupCommits,
+});
+
+const LenientSummarizedPullRequest = Schema.Struct({
+  ...PullRequestSummaryRepositoryPullRequestPullRequest.fields,
+  commits: LenientRollupCommits,
+});
+type SummarizedPullRequest = typeof LenientSummarizedPullRequest.Type;
+
+export const LenientPullRequestSummary = GraphQL.query(PullRequestSummary.name, {
+  document: PullRequestSummary.template ?? PullRequestSummary.document,
+  variables: PullRequestSummary.variables,
+  result: Schema.Struct({
+    repository: Schema.NullOr(
+      Schema.Struct({ pullRequest: Schema.NullOr(LenientSummarizedPullRequest) }),
+    ),
+  }),
+});
+
 const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeWorkflowRuns = decodeJsonResult(RawWorkflowRunsSchema);
+const decodeRepoWorkflowRuns = decodeJsonResult(RawRepoWorkflowRunsSchema);
 const decodeFileEntry = Schema.decodeUnknownExit(RawPullRequestFileSchema);
-const decodeRow = Schema.decodeUnknownExit(PullRequestRow);
+const decodeRow = Schema.decodeUnknownExit(LenientPullRequestRow);
 
 /** Decode rows individually so one invalid node cannot blank the entire listing. */
 const LenientRows = Schema.Struct({
@@ -939,12 +1011,35 @@ function toRow(
 
 function rollupStates(commits: {
   readonly nodes: ReadonlyArray<{
-    readonly commit: { readonly statusCheckRollup: { readonly state: string } | null };
+    readonly commit: {
+      readonly statusCheckRollup: {
+        readonly state: string;
+        readonly contexts?: {
+          readonly checkRunCountsByState?: StateCounts | undefined;
+          readonly statusContextCountsByState?: StateCounts | undefined;
+        } | null;
+      } | null;
+    };
   } | null> | null;
 }): ReadonlyArray<CheckFields> {
-  return nodesOf(commits).flatMap((commitNode) => {
-    const state = trimmed(commitNode.commit.statusCheckRollup?.state);
-    return state === null ? [] : [{ state }];
+  return nodesOf(commits).flatMap((commitNode): ReadonlyArray<CheckFields> => {
+    const rollup = commitNode.commit.statusCheckRollup;
+    if (rollup === null) return [];
+    const state = trimmed(rollup.state);
+    if (state === null) return [];
+    // Rollup state is authoritative for failure/error/pending; counts only refine SUCCESS
+    // to null when both complete count lists show zero actual passing checks.
+    if (state.toUpperCase() === "SUCCESS") {
+      const checkRuns = rollup.contexts?.checkRunCountsByState ?? null;
+      const statusContexts = rollup.contexts?.statusContextCountsByState ?? null;
+      if (checkRuns !== null && statusContexts !== null) {
+        const hasSuccess = [...checkRuns, ...statusContexts].some(
+          (entry) => entry.count > 0 && trimmed(entry.state)?.toUpperCase() === "SUCCESS",
+        );
+        return hasSuccess ? [{ state }] : [];
+      }
+    }
+    return [{ state }];
   });
 }
 
@@ -1216,8 +1311,44 @@ export function decodeUnfinishedWorkflowRunsJson(
         name: trimmed(run.name) ?? `Workflow run ${run.id}`,
         url: trimmed(run.html_url),
         queued: run.status !== "in_progress",
+        ...(run.run_attempt !== undefined && run.run_attempt > 1
+          ? { runAttempt: run.run_attempt }
+          : {}),
       })),
   );
+}
+
+export function decodeRepoWorkflowRunsJson(
+  raw: string,
+): Result.Result<ReadonlyArray<PullRequestRepoWorkflowRun> | null, DecodeFailure> {
+  const decoded = decodeRepoWorkflowRuns(raw);
+  if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
+  const { total_count, workflow_runs } = decoded.success;
+  if (total_count > workflow_runs.length || workflow_runs.length > 100) return Result.succeed(null);
+  const runs: PullRequestRepoWorkflowRun[] = [];
+  for (const run of workflow_runs) {
+    if (run.status !== "in_progress" && run.status !== "queued") continue;
+    const startedAt = Date.parse(run.run_started_at ?? "");
+    const queuedAt = Date.parse(
+      (run.run_attempt ?? 1) > 1 && run.status === "queued"
+        ? (run.updated_at ?? run.created_at ?? "")
+        : (run.created_at ?? ""),
+    );
+    if (!Number.isFinite(queuedAt)) return Result.succeed(null);
+    runs.push({
+      id: run.id,
+      status: run.status === "in_progress" ? "running" : "queued",
+      name: (run.name ?? "").slice(0, 100),
+      title: (run.display_title ?? "").slice(0, 200),
+      branch: (run.head_branch ?? "").slice(0, 255),
+      event: (run.event ?? "").slice(0, 50),
+      headSha: (run.head_sha ?? "").slice(0, 64),
+      queuedAt,
+      startedAt: run.status === "in_progress" && Number.isFinite(startedAt) ? startedAt : null,
+      pullRequestNumbers: run.pull_requests?.map((pr) => pr.number) ?? [],
+    });
+  }
+  return Result.succeed(runs);
 }
 
 export function toPullRequestHeads(result: PullRequestHeads.Result): {

@@ -1738,6 +1738,7 @@
   "76b5803935a3adcd": "Abrir {label}",
   "2c550c1d3c7bb8ba": "Remova os anexos do rascunho antes de restaurar esta mensagem. As mensagens podem conter no máximo {max} anexos.",
   "6112d1a87300d1d0": "Não foi possível restaurar a mensagem não enviada.",
+  "fd0a764b21fa1e88": "O thread principal está indisponível. Envie diretamente com !direct ou desbloqueie o thread.",
   "bf83acfba3fad1f7": "Não foi possível enviar a mensagem.",
   "1d128057483bd6a3": "Não foi possível enviar um anexo.",
   "5a7ed42a083e47bc": "{term, select, mr {O worktree do MR tem alterações locais e não pôde ser atualizado para o head do MR. Resolva-as antes de tentar novamente.} cr {O worktree da solicitação de alteração tem alterações locais e não pôde ser atualizado para o head da solicitação de alteração. Resolva-as antes de tentar novamente.} other {O worktree do PR tem alterações locais e não pôde ser atualizado para o head do PR. Resolva-as antes de tentar novamente.}}",
@@ -1787,6 +1788,8 @@
   "bdf11d0dcd29fc4c": "Não foi possível salvar a mensagem da fila",
   "b02695b75d8b050d": "Sua edição continua no editor de mensagens.",
   "6ad508d2af838010": "Ela pode já ter começado. Sua edição continua no editor de mensagens.",
+  "2d3ad1215c5d8a52": "Esta conexão não pode alterar threads.",
+  "078f6634ca385458": "O ambiente principal não está conectado. Envie diretamente com !direct ou desbloqueie o thread.",
   "2498db230c4b87b6": "Contexto demais",
   "74e7e5c0536cda02": "Chat paralelo não iniciado",
   "a0269861cbd8c727": "Fazer uma pergunta paralela",
@@ -1794,6 +1797,8 @@
   "d6783ef5e11f3e89": "Não foi possível iniciar um chat paralelo.",
   "ed68b68e83ee61bf": "Inicie uma thread do {provider} primeiro",
   "c9852e2500018a3c": "Envie uma mensagem antes de enviar feedback.",
+  "f1f922c6ca3a5504": "Falha ao enviar os anexos.",
+  "dbba8f04cf03156e": "Falha ao enviar a mensagem.",
   "7a4248cbd73fad20": "Falha ao salvar a mensagem da fila.",
   "94d640e2a0d2e849": "Chats paralelos não podem iniciar chats paralelos.",
   "3208297e5c0ed324": "Threads de subagentes não podem iniciar chats paralelos.",
@@ -2470,7 +2475,6 @@
   "8284fdcae84900d1": "Não foi possível concluir a thread",
   "e7b1e875d85c6799": "Não foi possível reabrir a thread",
   "2c925c31823cd4f8": "Não foi possível excluir a thread",
-  "2d3ad1215c5d8a52": "Esta conexão não pode alterar threads.",
   "8523f86d3c21edf3": "O servidor deste ambiente ainda não permite concluir threads. Atualize o servidor para usar Concluir.",
   "0828126ed7f9d3f5": "Esta thread está trabalhando. Interrompa-a primeiro e tente novamente.",
   "3e36eba09bae8803": "Excluir thread?",
@@ -2958,6 +2962,7 @@
   "8a764f8701428728": "Carregando detalhes do pull request",
   "7e5f3de9d35cd927": "Verificações concluídas",
   "aa14acb0ea65d943": "Verificações em execução",
+  "1ac3da6a98485635": "Rascunho: a CI é executada quando estiver pronto",
   "87afbfe1d757ed4f": "Verificações",
   "c84af77ebd768014": "Revisões",
   "698b57490dcff9b2": "Conflita com {branch}",
@@ -3260,7 +3265,7 @@
   "a39948e68089494f": "{count, plural, one {{count} pendente} other {{count} pendentes}}",
   "a764ad3d20c73c61": "{passed} de {total} passaram",
   "a7c33927d8e6d14d": "Todas as verificações passaram",
-  "c7dbf49a6ff877da": "{count, plural, one {{count} concluído} other {{count} concluídos}}",
+  "bc1f4ce2fa0c86cf": "Verificações puladas",
   "1b381201aba745c2": "Nenhuma verificação informada",
   "20047e62baec76a5": "{count, plural, one {{count} revisor} other {{count} revisores}}",
   "4f54fe109bb1ffe3": "Aprovado por {login}",
@@ -3827,6 +3832,15 @@
   "377aa4ea24aa0c3b": "Salve a tarefa para obter a URL do webhook.",
   "b10990191d5d5b76": "Verificação de assinatura configurada no desktop/web.",
   "adae883fd7189da7": "Carregando tarefas…",
+  "dd9328604018b6e3": [
+    "Rota alternativa de modelo: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "aad195160532b3b8": "Rota alternativa de modelo",
   "6ad38baa7c6fc96e": [
     "A última execução falhou: ",
     {
@@ -4784,6 +4798,9 @@
   "188db618b91bf237": "Não foi possível exibir a conversa",
   "86ba20bb0ac0e5d0": "Envie um feedback para recusar esta solicitação",
   "880aa376639f0b04": "Envie uma mensagem para recusar e redirecionar o agente",
+  "33199082b156a831": "Enviar mensagem para {title}…",
+  "f491020332dae223": "O thread principal está indisponível",
+  "3a894161d6278a8c": "Enviar mensagem diretamente neste thread…",
   "ef76f7e28f1a71f7": "Iniciando a tarefa…",
   "f496ce44f0581269": "Copiar link do prompt",
   "5b7dfaf95a5da994": "{title} {before} → {after} tokens",
@@ -4919,6 +4936,34 @@
   "dd83da696367a07f": "Tentar o áudio novamente",
   "5cb179f8751a59f6": "Reproduzir áudio",
   "df880341ff5855a4": "Indisponível · toque em reproduzir para tentar novamente",
+  "2fa5b9e1695371be": "Enviar aqui",
+  "5d664b4aacd5874f": "Enviar mensagem ao thread principal",
+  "f7e511c5a0bb4c86": "Voltar ao thread principal",
+  "7f328d55cde75733": [
+    "Executado por",
+    " ",
+    {
+      "t": "AppText",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ],
+  "0a36eac3cd74761d": [
+    "Executado por ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Executado pelo thread principal do projeto",
+  "2bf45a203a7e6313": "As mensagens digitadas aqui vão para o thread principal.",
+  "49f85cf0cefd4a04": "O thread principal está indisponível.",
+  "20882ff5d957bd7d": "Direto para este thread: mensagens digitadas e ditadas vão para cá com !direct.",
   "c789ca71fee32889": "Imagem Markdown",
   "b544b6d03b40aa09": "Imagem indisponível. {detail}",
   "280c97ea2a4db41e": "Carregando a imagem…",

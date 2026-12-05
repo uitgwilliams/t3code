@@ -800,7 +800,6 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
                 variantAction="settle"
                 settlementSupported
                 snoozeSupported
-                pinningSupported
                 isPinned={sample.pinned}
                 dropVerb={null}
                 sweepAction={null}
@@ -820,6 +819,7 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
                     ? "laptop"
                     : (machines.get(environmentId) ?? "server")
                 }
+                hideHostIcon={!(showsEnvironments && sample.remote)}
                 project={sample.project}
                 projectDisplayName={sample.project.title}
                 providerEntryByInstanceId={entries}
@@ -838,8 +838,6 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
                 onUnsettle={noop}
                 onSnooze={noop}
                 onUnsnooze={noop}
-                onPin={noop}
-                onUnpin={noop}
                 onAcknowledgeWoke={noop}
               />
             ))}

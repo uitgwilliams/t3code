@@ -74,12 +74,17 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { projectTurnItemForDetail } from "./WireProjection.ts";
-import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
+import {
+  cancelledBeforeStart,
+  delegatedTaskResultRun,
+  delegatedTaskRuns,
+} from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
+import { HumanMessageEnvironment, isHumanTurn } from "./UserInputProvenance.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
@@ -167,6 +172,8 @@ export interface ThreadManagementSendInput {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
+  /** Apply `modelSelection` to this run only without updating the thread's saved model. */
+  readonly preserveThreadModelSelection?: true;
   readonly mode: ThreadManagementSendMode;
   /** Start a new provider session; the orchestrator queues it instead of steering. */
   readonly freshContext?: boolean;
@@ -555,6 +562,7 @@ export interface ThreadManagementServiceShape {
   readonly stopDelegatedTasks: (input: {
     readonly remoteDispatch?: Orchestrator.OrchestratorV2["Service"]["dispatch"];
     readonly threadId: ThreadId;
+    readonly runIds?: ReadonlyArray<RunId>;
     readonly commandId: CommandId;
     readonly reason?: string | undefined;
   }) => Effect.Effect<
@@ -797,6 +805,27 @@ const make = Effect.gen(function* () {
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
     switch (command.type) {
+      case "thread.create":
+        return command.initialMessage === undefined
+          ? Effect.void
+          : Effect.gen(function* () {
+              yield* assertProviderInstanceEnabled({
+                projectId: command.projectId,
+                commandId: command.commandId,
+                instanceId: command.modelSelection.instanceId,
+              });
+              if (
+                command.initialMessage?.modelSelection !== undefined &&
+                command.initialMessage.modelSelection.instanceId !==
+                  command.modelSelection.instanceId
+              ) {
+                yield* assertProviderInstanceEnabled({
+                  projectId: command.projectId,
+                  commandId: command.commandId,
+                  instanceId: command.initialMessage.modelSelection.instanceId,
+                });
+              }
+            });
       case "thread.metadata.update":
         return command.continuation === undefined
           ? Effect.void
@@ -810,15 +839,16 @@ const make = Effect.gen(function* () {
               ),
             );
       case "message.dispatch":
-        return orchestrator.getThreadRecords(command.threadId, []).pipe(
-          Effect.flatMap((projection) =>
-            assertProviderInstanceEnabled({
-              projectId: projection.thread.projectId,
-              commandId: command.commandId,
-              instanceId: (command.modelSelection ?? projection.thread.modelSelection).instanceId,
-            }),
-          ),
-        );
+        return Effect.gen(function* () {
+          // The orchestrator checks the selected destination for authenticated human sends.
+          if (isHumanTurn(command) && (yield* HumanMessageEnvironment) !== undefined) return;
+          const { thread } = yield* orchestrator.getThreadRecords(command.threadId, []);
+          yield* assertProviderInstanceEnabled({
+            projectId: thread.projectId,
+            commandId: command.commandId,
+            instanceId: (command.modelSelection ?? thread.modelSelection).instanceId,
+          });
+        });
       case "delegated_task.request":
         return orchestrator.getThreadRecords(command.parentThreadId, []).pipe(
           Effect.flatMap((parent) =>
@@ -986,6 +1016,9 @@ const make = Effect.gen(function* () {
       text: input.text,
       attachments: input.attachments,
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+      ...(input.preserveThreadModelSelection
+        ? { preserveThreadModelSelection: true as const }
+        : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
       dispatchMode,
@@ -1160,63 +1193,53 @@ const make = Effect.gen(function* () {
     });
     const untilDelegatedWorkSettled = input.untilDelegatedWorkSettled === true;
     const supportsLinkedWatches = target.thread.delegatedFrom?.taskOwnedPullRequestWatches === true;
-    const linkedOwner =
-      supportsLinkedWatches && input.runId !== undefined ? selectedRun.delegatedTaskId : undefined;
-    const delegatedWorkResult = Effect.gen(function* () {
+    // The wait span covers this read on each matching event.
+    const delegatedWorkResult = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+      const taskId = run.delegatedTaskId;
+      if (taskId !== undefined) {
+        const pending = yield* orchestrator
+          .delegatedTaskResultPending(input.threadId, taskId)
+          .pipe(Effect.mapError(loadError));
+        if (pending) return undefined;
+        const records = yield* getProjectThreadRecords(input, ["runs", "messages"], {
+          delegatedTaskMessagesOnly: true,
+        });
+        const runs = delegatedTaskRuns(records, taskId);
+        const resultRun = delegatedTaskResultRun(runs);
+        // A wake can start another run between the pending check and this read.
+        if (resultRun === undefined || !isTerminalRunStatus(resultRun.status)) return undefined;
+        const resultPending = yield* orchestrator
+          .delegatedTaskResultPending(input.threadId, taskId, resultRun.id)
+          .pipe(Effect.mapError(loadError));
+        if (resultPending) return undefined;
+        if (!supportsLinkedWatches || input.runId === undefined) return { resultRun };
+        const pullRequests = threadPullRequestsOf(records.thread);
+        const runIds = new Set(runs.map((ownedRun) => ownedRun.id));
+        const linkedWatchResult =
+          pullRequests.some(
+            (link) =>
+              link.watch?.delegatedTaskId === taskId || link.endedWatch?.delegatedTaskId === taskId,
+          ) ||
+          records.messages.some(
+            (message) =>
+              message.runId !== null &&
+              runIds.has(message.runId) &&
+              message.notification?.source.kind === "monitor" &&
+              message.notification.source.pullRequest !== undefined,
+          );
+        return {
+          resultRun:
+            resultRun.status === "completed" && pullRequestWatchStoppedForTask(pullRequests, taskId)
+              ? { ...resultRun, status: "interrupted" as const }
+              : resultRun,
+          ...(linkedWatchResult && { linkedWatchResult: true as const }),
+        };
+      }
       const records = yield* getProjectThreadRecords(
         input,
         ["runs", "messages", "subagents", "providerThreads"],
         { messageRoles: ["user"], monitorNotificationsOnly: true },
       );
-      if (linkedOwner !== undefined) {
-        const pullRequests = threadPullRequestsOf(records.thread).filter(
-          (link) =>
-            link.watch?.delegatedTaskId === linkedOwner ||
-            link.endedWatch?.delegatedTaskId === linkedOwner,
-        );
-        const runs = records.runs.filter((run) => run.delegatedTaskId === linkedOwner);
-        const runIds = new Set(runs.map((run) => run.id));
-        const hasWatchWake = records.messages.some(
-          (message) =>
-            message.runId !== null &&
-            runIds.has(message.runId) &&
-            message.notification?.source.kind === "monitor" &&
-            message.notification.source.pullRequest !== undefined,
-        );
-        if (pullRequests.length > 0 || hasWatchWake) {
-          const progress = delegatedTaskProgress(
-            {
-              ...records,
-              thread: { pullRequests },
-              runs,
-              subagents: records.subagents.filter(
-                (task) => task.runId === null || runIds.has(task.runId),
-              ),
-              providerThreads: records.providerThreads.map((thread) => ({
-                pendingBackgroundTasks: (thread.pendingBackgroundTasks ?? []).filter(
-                  (task) => task.runId === undefined || runIds.has(task.runId),
-                ),
-              })),
-            },
-            { taskId: linkedOwner, unsettled: true },
-          );
-          const run = progress.resultRun;
-          if (
-            progress.state !== "result_available" ||
-            run === undefined ||
-            (yield* orchestrator.restartContinuationPending(run))
-          )
-            return undefined;
-          return {
-            resultRun:
-              run.status === "completed" &&
-              pullRequestWatchStoppedForTask(pullRequests, linkedOwner)
-                ? { ...run, status: "interrupted" as const }
-                : run,
-            linkedWatchResult: true as const,
-          };
-        }
-      }
       const progress = delegatedTaskProgress(records);
       // A thread rolled back past all its work, with nothing left running, has no answer to wait for.
       if (
@@ -1241,7 +1264,7 @@ const make = Effect.gen(function* () {
       if (!current.settled || !untilDelegatedWorkSettled) {
         return { ...current, resultRun: undefined, linkedWatchResult: undefined };
       }
-      const result = yield* delegatedWorkResult;
+      const result = yield* delegatedWorkResult(current.run);
       return {
         ...current,
         settled: result !== undefined,
@@ -1890,7 +1913,11 @@ const make = Effect.gen(function* () {
   const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = Effect.fn(
     "ThreadManagementService.stopDelegatedTasks",
   )(function* (input) {
-    const { subagents } = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"]);
+    const { subagents } = yield* orchestrator.getThreadRecords(
+      input.threadId,
+      ["subagents"],
+      input.runIds === undefined ? undefined : { subagentRunIds: input.runIds },
+    );
     const failures: Array<
       Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
     > = [];

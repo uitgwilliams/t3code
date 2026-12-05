@@ -104,7 +104,7 @@ export function useLiveRefresh(
   const fallbackViewId = useId();
   const viewId = key ?? fallbackViewId;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refresh interval tied to page visibility and user interaction listeners
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- arrival refresh tied to window focus, page visibility, and user interaction listeners
   useEffect(() => {
     if (!enabled) return;
     const read = (now: number) => runRefresh(viewId, now);
@@ -119,6 +119,28 @@ export function useLiveRefresh(
       }
       if (shouldRefreshOnArrival({ visible: visible(), now, lastRefreshedAt })) read(now);
     };
+    const stopWatchingInteraction = watchInteraction(onArrival);
+    if (refreshOnShow) {
+      const now = Date.now();
+      const lastRefreshedAt = lastRefreshedAtByView.get(viewId);
+      if (lastRefreshedAt === undefined || now - lastRefreshedAt >= LIVE_REFRESH_MIN_INTERVAL_MS) {
+        read(now);
+      }
+    } else onArrival();
+    window.addEventListener("focus", onArrival);
+    document.addEventListener("visibilitychange", onArrival);
+    return () => {
+      window.removeEventListener("focus", onArrival);
+      document.removeEventListener("visibilitychange", onArrival);
+      stopWatchingInteraction();
+    };
+  }, [enabled, viewId, refreshOnShow]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- periodic refresh timer paused while hidden and rescheduled from the last read on interval changes
+  useEffect(() => {
+    if (!enabled || intervalMs === null) return;
+    const read = (now: number) => runRefresh(viewId, now);
+    const visible = () => document.visibilityState === "visible";
     const onInterval = () => {
       const now = Date.now();
       const lastRefreshedAt = lastRefreshedAtByView.get(viewId) ?? now;
@@ -128,42 +150,44 @@ export function useLiveRefresh(
           now,
           lastRefreshedAt,
           lastInteractedAt,
-          minIntervalMs: coalesceInterval ? (intervalMs ?? 0) - LIVE_REFRESH_MIN_INTERVAL_MS : 0,
+          minIntervalMs: coalesceInterval ? intervalMs - LIVE_REFRESH_MIN_INTERVAL_MS : 0,
         })
       ) {
         read(now);
       }
     };
 
+    let initialTimer: ReturnType<typeof setTimeout> | undefined;
     let timer: ReturnType<typeof setInterval> | undefined;
-    const syncTimer = () => {
+    const clearTimers = () => {
+      clearTimeout(initialTimer);
       clearInterval(timer);
-      timer = visible() && intervalMs !== null ? setInterval(onInterval, intervalMs) : undefined;
+      initialTimer = undefined;
+      timer = undefined;
     };
-    const onVisibilityChange = () => {
-      onArrival();
-      syncTimer();
+    const syncTimer = () => {
+      clearTimers();
+      if (!visible()) return;
+      const now = Date.now();
+      const lastRefreshedAt = lastRefreshedAtByView.get(viewId) ?? now;
+      const firstDelayMs = Math.max(
+        Math.min(intervalMs, LIVE_REFRESH_MIN_INTERVAL_MS),
+        lastRefreshedAt + intervalMs - now,
+      );
+      initialTimer = setTimeout(() => {
+        initialTimer = undefined;
+        onInterval();
+        if (visible()) timer = setInterval(onInterval, intervalMs);
+      }, firstDelayMs);
     };
 
-    const stopWatchingInteraction = watchInteraction(() => {
-      onArrival();
-      syncTimer();
-    });
-    if (refreshOnShow) {
-      const now = Date.now();
-      const lastRefreshedAt = lastRefreshedAtByView.get(viewId);
-      if (lastRefreshedAt === undefined || now - lastRefreshedAt >= LIVE_REFRESH_MIN_INTERVAL_MS) {
-        read(now);
-      }
-    } else onArrival();
+    const stopWatchingInteraction = watchInteraction(syncTimer);
     syncTimer();
-    window.addEventListener("focus", onArrival);
-    document.addEventListener("visibilitychange", onVisibilityChange);
+    document.addEventListener("visibilitychange", syncTimer);
     return () => {
-      clearInterval(timer);
-      window.removeEventListener("focus", onArrival);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      clearTimers();
+      document.removeEventListener("visibilitychange", syncTimer);
       stopWatchingInteraction();
     };
-  }, [enabled, viewId, intervalMs, refreshOnShow, coalesceInterval]);
+  }, [enabled, viewId, intervalMs, coalesceInterval]);
 }

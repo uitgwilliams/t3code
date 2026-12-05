@@ -83,7 +83,8 @@ vi.mock("../hooks/useSettings", async (original) => ({
   useClientSettings: () => DEFAULT_CLIENT_SETTINGS,
   useUpdateEnvironmentSettings: () => () => undefined,
 }));
-vi.mock("../hooks/useScratchProject", () => ({
+vi.mock("../hooks/useScratchProject", async (original) => ({
+  ...(await original<typeof import("../hooks/useScratchProject")>()),
   useScratchProject: () => ({ scratchEnvironmentId: () => null }),
 }));
 vi.mock("../hooks/useHandleNewThread", () => ({

@@ -73,6 +73,14 @@ function fnv1a(buffer: Buffer): number {
   return hash >>> 0;
 }
 
+function isMissingPath(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    (error.code === "ENOENT" || error.code === "ENOTDIR")
+  );
+}
+
 /** Skips Grok logs without usage; preserves readdir order for first-seen deduplication. */
 export async function listTranscriptFiles(
   root: string,
@@ -82,9 +90,11 @@ export async function listTranscriptFiles(
   readonly files: readonly TranscriptFile[];
   readonly walked: readonly string[];
   readonly failedPaths: number;
+  readonly unreadDirectories: readonly string[];
 }> {
   const fileName = options?.fileName;
   let failedPaths = 0;
+  const unreadDirectories: string[] = [];
   let reading = 0;
   const waiting: Array<() => void> = [];
   // Sibling directories read together; each returns its own list so the result keeps readdir order.
@@ -94,7 +104,8 @@ export async function listTranscriptFiles(
     let entries;
     try {
       entries = await NodeFSP.readdir(dir, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (!isMissingPath(error)) unreadDirectories.push(dir);
       failedPaths += 1;
       return [];
     } finally {
@@ -121,6 +132,7 @@ export async function listTranscriptFiles(
   const candidates = await walk(root);
 
   const found: Array<TranscriptFile | undefined> = Array.from({ length: candidates.length });
+  const missing = new Set<number>();
   const queue = candidates.entries();
   const statQueued = async (): Promise<void> => {
     for (const [index, path] of queue) {
@@ -130,7 +142,9 @@ export async function listTranscriptFiles(
           found[index] = { path, size: stats.size, mtimeMs: stats.mtimeMs };
         }
       } catch (error) {
-        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+        if (isMissingPath(error)) {
+          missing.add(index);
+        } else {
           failedPaths += 1;
         }
       }
@@ -139,7 +153,14 @@ export async function listTranscriptFiles(
   await Promise.all(
     Array.from({ length: Math.min(STAT_CONCURRENCY, candidates.length) }, statQueued),
   );
-  return { files: found.filter((file) => file !== undefined), walked: candidates, failedPaths };
+  const walked =
+    missing.size === 0 ? candidates : candidates.filter((_, index) => !missing.has(index));
+  return {
+    files: found.filter((file) => file !== undefined),
+    walked,
+    failedPaths,
+    unreadDirectories,
+  };
 }
 
 export async function readDirectoryVolumeId(path: string): Promise<string> {
@@ -335,14 +356,17 @@ export async function readTranscriptRecords<State>(
   filePath: string,
   format: TranscriptUsageFormat<State>,
   resumeFrom?: TranscriptParsePosition,
-  options?: { readonly streamingThresholdBytes?: number },
+  options?: { readonly streamingThresholdBytes?: number; readonly onMissing?: () => void },
 ): Promise<TranscriptParseResult | null> {
   const streamingThresholdBytes = options?.streamingThresholdBytes ?? STREAMING_THRESHOLD_BYTES;
   const compressed = filePath.endsWith(".jsonl.zst");
   let handle: NodeFSP.FileHandle;
   try {
     handle = await NodeFSP.open(filePath, "r");
-  } catch {
+  } catch (error) {
+    if (isMissingPath(error)) {
+      options?.onMissing?.();
+    }
     return null;
   }
 

@@ -1,0 +1,1302 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>CI Banner Queue</title>
+    <style>
+      :root {
+        --background: #fafafa;
+        --foreground: #18181b;
+        --card: #fff;
+        --muted: #f4f4f5;
+        --muted-fg: #71717a;
+        --border: #e4e4e7;
+        --info: #3b82f6;
+        --success: #10b981;
+        --error: #ef4444;
+        --warning: #f59e0b;
+        --tag: color-mix(in srgb, #3b82f6 10%, transparent);
+        --tag-fg: #1d4ed8;
+        --err-tint: color-mix(in srgb, #ef4444 7%, transparent);
+        --note: color-mix(in srgb, #f59e0b 9%, transparent);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --background: #000;
+          --foreground: #f5f5f5;
+          --card: #0f0f0f;
+          --muted: rgba(255, 255, 255, 0.06);
+          --muted-fg: #a3a3a3;
+          --border: rgba(255, 255, 255, 0.09);
+          --tag: color-mix(in srgb, #3b82f6 18%, transparent);
+          --tag-fg: #93c5fd;
+          --err-tint: color-mix(in srgb, #ef4444 12%, transparent);
+          --note: color-mix(in srgb, #f59e0b 12%, transparent);
+        }
+      }
+      :root[data-theme="dark"] {
+        --background: #000;
+        --foreground: #f5f5f5;
+        --card: #0f0f0f;
+        --muted: rgba(255, 255, 255, 0.06);
+        --muted-fg: #a3a3a3;
+        --border: rgba(255, 255, 255, 0.09);
+        --tag: color-mix(in srgb, #3b82f6 18%, transparent);
+        --tag-fg: #93c5fd;
+        --err-tint: color-mix(in srgb, #ef4444 12%, transparent);
+        --note: color-mix(in srgb, #f59e0b 12%, transparent);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--background);
+        color: var(--foreground);
+        font:
+          13px/1.4 ui-sans-serif,
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+      }
+      header.top {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        padding: 16px;
+        border-bottom: 1px solid var(--border);
+      }
+      header.top h1 {
+        font-size: 15px;
+        margin: 0;
+      }
+      header.top p {
+        margin: 0;
+        color: var(--muted-fg);
+        flex: 1 1 320px;
+      }
+      .toggle button {
+        font: inherit;
+        font-size: 12px;
+        padding: 4px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--foreground);
+        cursor: pointer;
+      }
+      .cols {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 660px), 1fr));
+        gap: 24px;
+        padding: 16px;
+      }
+      .col h2 {
+        font-size: 14px;
+        margin: 0 0 4px;
+      }
+      .col > p.lede {
+        margin: 0 0 12px;
+        color: var(--muted-fg);
+      }
+      .col ul.summary {
+        margin: 0 0 16px;
+        padding-left: 18px;
+        color: var(--muted-fg);
+      }
+      .state {
+        margin: 0 0 20px;
+      }
+      .state h3 {
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted-fg);
+        margin: 0 0 6px;
+      }
+      .frame {
+        max-width: 640px;
+        padding: 12px;
+        border: 1px dashed var(--border);
+        border-radius: 12px;
+        background: var(--background);
+      }
+      .frame.phone {
+        max-width: 390px;
+      }
+      .composer {
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        background: var(--card);
+        padding: 10px 12px;
+        color: var(--muted-fg);
+        height: 64px;
+      }
+
+      /* Banner */
+      .banner {
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        background: var(--card);
+        margin-bottom: 4px;
+        overflow: hidden;
+        font-size: 12px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 8px 7px 12px;
+        min-width: 0;
+      }
+      .row .content {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+      }
+      .row .actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-variant-numeric: tabular-nums;
+        color: var(--foreground);
+        flex-shrink: 0;
+      }
+      .num {
+        font-weight: 600;
+      }
+      .mf {
+        color: var(--muted-fg);
+      }
+      .ellip {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .bar {
+        width: 64px;
+        height: 6px;
+        border-radius: 999px;
+        background: var(--muted);
+        overflow: hidden;
+        flex-shrink: 0;
+      }
+      .bar > i {
+        display: block;
+        height: 100%;
+        background: var(--info);
+      }
+      .bar.sm {
+        width: 48px;
+      }
+      .chev {
+        width: 12px;
+        height: 12px;
+        color: var(--muted-fg);
+      }
+      .chev.up {
+        transform: rotate(180deg);
+      }
+      .chip {
+        border-radius: 999px;
+        padding: 0 6px;
+        font-size: 11px;
+        line-height: 18px;
+        background: var(--muted);
+        color: var(--muted-fg);
+        white-space: nowrap;
+      }
+      .chip.err {
+        background: var(--err-tint);
+        color: var(--error);
+      }
+      .chip.tag {
+        background: var(--tag);
+        color: var(--tag-fg);
+      }
+      .dot {
+        width: 12px;
+        flex-shrink: 0;
+        text-align: center;
+        font-size: 11px;
+        line-height: 1;
+      }
+      .dot.run {
+        color: var(--info);
+      }
+      .dot.q {
+        color: var(--muted-fg);
+      }
+      .dot.fail {
+        color: var(--error);
+      }
+      .dot.pass {
+        color: var(--success);
+      }
+
+      .panel {
+        border-top: 1px solid var(--border);
+        max-height: 12rem;
+        overflow-y: auto;
+      }
+      .phead {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 12px 2px;
+        font-size: 11px;
+        color: var(--muted-fg);
+      }
+      .q {
+        list-style: none;
+        margin: 0;
+        padding: 0 0 4px;
+      }
+      .q > li > .qrow,
+      .q > li > details > summary {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 4px 12px;
+        min-width: 0;
+        font-variant-numeric: tabular-nums;
+      }
+      .q summary {
+        cursor: pointer;
+        list-style: none;
+      }
+      .q summary::-webkit-details-marker {
+        display: none;
+      }
+      .q summary:hover,
+      .q .qrow:hover {
+        background: var(--muted);
+      }
+      .q .lbl {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+      }
+      .q .meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--muted-fg);
+        flex-shrink: 0;
+      }
+      .q .pos {
+        width: 14px;
+        color: var(--muted-fg);
+        font-size: 11px;
+        flex-shrink: 0;
+      }
+      .q li.failed {
+        background: var(--err-tint);
+      }
+      .q li.dim {
+        opacity: 0.7;
+      }
+      .q details[open] .chev {
+        transform: rotate(180deg);
+      }
+      .checks {
+        list-style: none;
+        margin: 0;
+        padding: 0 12px 4px 46px;
+      }
+      .checks li {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        color: var(--foreground);
+        padding: 1px 0;
+      }
+      .checks li span:last-child {
+        color: var(--muted-fg);
+        flex-shrink: 0;
+      }
+      .checks a {
+        color: inherit;
+        text-decoration: none;
+      }
+      .checks a:hover {
+        text-decoration: underline;
+      }
+      .foot {
+        margin: 0 12px 6px;
+        padding: 4px 8px;
+        border-radius: 6px;
+        background: var(--note);
+        font-size: 11px;
+        color: var(--muted-fg);
+      }
+      .annot {
+        margin: 6px 0 0;
+        font-size: 12px;
+        color: var(--muted-fg);
+      }
+      .annot b {
+        color: var(--foreground);
+        font-weight: 600;
+      }
+      .cost {
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 16px;
+        background: var(--card);
+        font-size: 12px;
+      }
+      .cost h4 {
+        margin: 0 0 4px;
+        font-size: 12px;
+      }
+      .cost ul {
+        margin: 0;
+        padding-left: 18px;
+        color: var(--muted-fg);
+      }
+      .rec {
+        margin: 0 16px 24px;
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--card);
+      }
+      .rec h2 {
+        font-size: 14px;
+        margin: 0 0 6px;
+      }
+      .rec p {
+        margin: 4px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="top">
+      <h1>Composer CI banner: show what's running</h1>
+      <p>
+        Router PM thread, tehss1/uit-router, linked PRs #218, #249, #252. Today the banner shows
+        <code>#252 CI queued · 0% · 1 job queued</code> while #249 is at 29%. Both options lead with
+        the running PR; they differ in what the expanded queue contains. Click any row with ⌄ to
+        expand.
+      </p>
+      <div class="toggle" role="group" aria-label="Theme">
+        <button type="button" data-set="light">Light</button>
+        <button type="button" data-set="dark">Dark</button>
+        <button type="button" data-set="">System</button>
+      </div>
+    </header>
+
+    <section class="cols">
+      <!-- ===================== OPTION A ===================== -->
+      <div class="col">
+        <h2>Option A: linked PRs only (client-only)</h2>
+        <p class="lede">
+          Queue = open PRs linked to <b>this thread</b>, grouped by repo. Uses the per-PR checks we
+          already fetch.
+        </p>
+        <ul class="summary">
+          <li>
+            Collapsed row picks <b>running → queued → failed → latest</b>, plus “+N queued” / “1
+            failed” chips.
+          </li>
+          <li>
+            Expanded lists each linked PR in that order with progress and elapsed/queued time;
+            per-check rows nest under each PR.
+          </li>
+          <li>No server change. PRs not linked here and main-branch runs are invisible.</li>
+        </ul>
+
+        <div class="state">
+          <h3>A1 · Collapsed: 1 running + 2 queued</h3>
+          <div class="frame">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot run">●</span><span class="num">#249</span
+                  ><span class="mf">CI running</span>
+                  <span class="chip">+2 queued</span>
+                </div>
+                <div class="actions">
+                  <span class="bar"><i style="width: 29%"></i></span><span>29%</span>
+                  <span class="mf">~6 min left</span>
+                  <svg
+                    class="chev"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <p class="annot">
+            <b>Change:</b> #249 wins because it's running, even though #252 was linked last.
+          </p>
+        </div>
+
+        <div class="state">
+          <h3>A2 · Expanded</h3>
+          <div class="frame">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot run">●</span><span class="num">#249</span
+                  ><span class="mf">CI running</span>
+                  <span class="chip">+2 queued</span>
+                </div>
+                <div class="actions">
+                  <span class="bar"><i style="width: 29%"></i></span><span>29%</span>
+                  <span class="mf">~6 min left</span>
+                  <svg
+                    class="chev up"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+              <div class="panel">
+                <div class="phead">
+                  <span>Linked PRs · tehss1/uit-router</span><span>1 running · 2 queued</span>
+                </div>
+                <ul class="q">
+                  <li>
+                    <details open>
+                      <summary>
+                        <span class="dot run">●</span>
+                        <span class="lbl"
+                          ><span class="num">#249</span
+                          ><span class="ellip">router: re-pick Claude gate picks</span></span
+                        >
+                        <span class="meta"
+                          ><span class="bar sm"><i style="width: 29%"></i></span><span>29%</span
+                          ><span>4m 12s</span>
+                          <svg
+                            class="chev"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                          >
+                            <path d="m6 9 6 6 6-6" /></svg
+                        ></span>
+                      </summary>
+                      <ul class="checks">
+                        <li><a href="#">check / test</a><span>41%</span></li>
+                        <li><a href="#">check / lint</a><span>Passed</span></li>
+                        <li><a href="#">check / build</a><span>Queued</span></li>
+                      </ul>
+                    </details>
+                  </li>
+                  <li>
+                    <details>
+                      <summary>
+                        <span class="dot q">○</span>
+                        <span class="lbl"
+                          ><span class="num">#252</span
+                          ><span class="ellip">lead claim timeout to 3s</span></span
+                        >
+                        <span class="meta"
+                          ><span>1 job queued</span><span>waiting 3m</span>
+                          <svg
+                            class="chev"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                          >
+                            <path d="m6 9 6 6 6-6" /></svg
+                        ></span>
+                      </summary>
+                      <ul class="checks">
+                        <li><a href="#">check / test</a><span>Queued</span></li>
+                      </ul>
+                    </details>
+                  </li>
+                  <li>
+                    <details>
+                      <summary>
+                        <span class="dot q">○</span>
+                        <span class="lbl"
+                          ><span class="num">#218</span
+                          ><span class="ellip">roles: neon-orch preset</span></span
+                        >
+                        <span class="meta"
+                          ><span>2 jobs queued</span><span>waiting 1m</span>
+                          <svg
+                            class="chev"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                          >
+                            <path d="m6 9 6 6 6-6" /></svg
+                        ></span>
+                      </summary>
+                      <ul class="checks">
+                        <li><a href="#">check / test</a><span>Queued</span></li>
+                        <li><a href="#">check / lint</a><span>Queued</span></li>
+                      </ul>
+                    </details>
+                  </li>
+                </ul>
+                <p class="foot">
+                  Only PRs linked to this thread. Other PRs and main-branch runs in this repo aren't
+                  shown, so the order here isn't the runner's order.
+                </p>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <p class="annot">
+            Order: running, then queued (oldest wait first), then failed, then passed. Each PR row
+            expands to today's per-check list. If a thread links PRs in two repos, each repo gets
+            its own sub-header.
+          </p>
+        </div>
+
+        <div class="state">
+          <h3>A3 · All passed</h3>
+          <div class="frame">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot pass">✓</span><span class="num">3 PRs</span
+                  ><span class="mf">CI passed</span>
+                </div>
+                <div class="actions">
+                  <span class="mf">#249 · #252 · #218</span>
+                  <svg
+                    class="chev"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <p class="annot">
+            One linked PR keeps today's copy (<code>#249 CI passed</code>). Expanded: three ✓ rows
+            with total run time.
+          </p>
+        </div>
+
+        <div class="state">
+          <h3>A4 · One failed while another runs</h3>
+          <div class="frame">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot run">●</span><span class="num">#249</span
+                  ><span class="mf">CI running</span> <span class="chip err">#218 failed</span
+                  ><span class="chip">+1 queued</span>
+                </div>
+                <div class="actions">
+                  <span class="bar"><i style="width: 62%"></i></span><span>62%</span>
+                  <svg
+                    class="chev up"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+              <div class="panel">
+                <div class="phead">
+                  <span>Linked PRs · tehss1/uit-router</span
+                  ><span>1 running · 1 queued · 1 failed</span>
+                </div>
+                <ul class="q">
+                  <li>
+                    <div class="qrow">
+                      <span class="dot run">●</span
+                      ><span class="lbl"
+                        ><span class="num">#249</span
+                        ><span class="ellip">router: re-pick Claude gate picks</span></span
+                      ><span class="meta"
+                        ><span class="bar sm"><i style="width: 62%"></i></span><span>62%</span
+                        ><span>8m 40s</span
+                        ><svg
+                          class="chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
+                          <path d="m6 9 6 6 6-6" /></svg
+                      ></span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="qrow">
+                      <span class="dot q">○</span
+                      ><span class="lbl"
+                        ><span class="num">#252</span
+                        ><span class="ellip">lead claim timeout to 3s</span></span
+                      ><span class="meta"
+                        ><span>1 job queued</span><span>waiting 7m</span
+                        ><svg
+                          class="chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
+                          <path d="m6 9 6 6 6-6" /></svg
+                      ></span>
+                    </div>
+                  </li>
+                  <li class="failed">
+                    <details open>
+                      <summary>
+                        <span class="dot fail">✕</span
+                        ><span class="lbl"
+                          ><span class="num">#218</span
+                          ><span class="ellip">roles: neon-orch preset</span></span
+                        ><span class="meta" style="color: var(--error)"
+                          ><span>1 of 3 failed</span><span>6m 02s</span
+                          ><svg
+                            class="chev"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                          >
+                            <path d="m6 9 6 6 6-6" /></svg
+                        ></span>
+                      </summary>
+                      <ul class="checks">
+                        <li>
+                          <a href="#">check / test</a
+                          ><span style="color: var(--error)">Failed</span>
+                        </li>
+                        <li><a href="#">check / lint</a><span>Passed</span></li>
+                        <li><a href="#">check / build</a><span>Passed</span></li>
+                      </ul>
+                    </details>
+                  </li>
+                </ul>
+                <p class="foot">Only PRs linked to this thread.</p>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <p class="annot">
+            Running still owns the row; the red chip keeps the failure visible without expanding.
+            Failed rows auto-open to show which check broke.
+          </p>
+        </div>
+
+        <div class="state">
+          <h3>A5 · Phone (390px), collapsed + expanded</h3>
+          <div class="frame phone">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot run">●</span><span class="num">#249</span
+                  ><span class="mf ellip">CI running</span><span class="chip">+2</span>
+                </div>
+                <div class="actions">
+                  <span class="bar sm"><i style="width: 29%"></i></span><span>29%</span
+                  ><svg
+                    class="chev"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <div class="frame phone" style="margin-top: 8px">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot run">●</span><span class="num">#249</span
+                  ><span class="mf ellip">CI running</span><span class="chip">+2</span>
+                </div>
+                <div class="actions">
+                  <span class="bar sm"><i style="width: 29%"></i></span><span>29%</span
+                  ><svg
+                    class="chev up"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+              <div class="panel">
+                <div class="phead"><span>Linked PRs · uit-router</span></div>
+                <ul class="q">
+                  <li>
+                    <div class="qrow">
+                      <span class="dot run">●</span
+                      ><span class="lbl"><span class="num">#249</span></span
+                      ><span class="meta"
+                        ><span class="bar sm"><i style="width: 29%"></i></span><span>29%</span
+                        ><span>4m</span
+                        ><svg
+                          class="chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
+                          <path d="m6 9 6 6 6-6" /></svg
+                      ></span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="qrow">
+                      <span class="dot q">○</span
+                      ><span class="lbl"><span class="num">#252</span></span
+                      ><span class="meta"
+                        ><span>queued 3m</span
+                        ><svg
+                          class="chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
+                          <path d="m6 9 6 6 6-6" /></svg
+                      ></span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="qrow">
+                      <span class="dot q">○</span
+                      ><span class="lbl"><span class="num">#218</span></span
+                      ><span class="meta"
+                        ><span>queued 1m</span
+                        ><svg
+                          class="chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
+                          <path d="m6 9 6 6 6-6" /></svg
+                      ></span>
+                    </div>
+                  </li>
+                </ul>
+                <p class="foot">Only PRs linked to this thread.</p>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <p class="annot">
+            Phone drops PR titles and the time-left label; the chip shortens to “+2”. Tapping a PR
+            row opens its checks.
+          </p>
+        </div>
+      </div>
+
+      <!-- ===================== OPTION B ===================== -->
+      <div class="col">
+        <h2>Option B: whole repo queue (new server query)</h2>
+        <p class="lede">
+          Queue = every running or queued workflow run in the repo (all PRs + main), in runner
+          order. Rows linked to this thread are tagged.
+        </p>
+        <ul class="summary">
+          <li>
+            Collapsed row still leads with this thread's running PR, and adds its place in the repo
+            queue when it's waiting.
+          </li>
+          <li>
+            Expanded shows the real runner order: running first, then queued by enqueue time, with
+            “this thread” tags and per-check rows under linked PRs.
+          </li>
+          <li>Needs a new server query + contract, and a shared per-repo poll.</li>
+        </ul>
+        <div class="cost">
+          <h4>Extra cost</h4>
+          <ul>
+            <li>
+              Contract: new
+              <code>pullRequestEnvironment.repoWorkflowRuns({host, repository})</code> RPC (GitHub
+              <code>GET /repos/{o}/{r}/actions/runs?status=in_progress|queued</code>, 2 calls).
+            </li>
+            <li>
+              Polling: one shared poll per repo per environment, only while a banner is visible and
+              a run is pending; same 45s cadence as checks. ~2 extra API calls / 45s / active repo.
+            </li>
+            <li>
+              Forge parity: GitHub Actions only at first; other forges (and self-hosted CI outside
+              Actions) fall back to Option A.
+            </li>
+          </ul>
+        </div>
+
+        <div class="state">
+          <h3>B1 · Collapsed: 1 running + N queued</h3>
+          <div class="frame">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot run">●</span><span class="num">#249</span
+                  ><span class="mf">CI running</span>
+                  <span class="chip">repo: 1 running · 3 queued</span>
+                </div>
+                <div class="actions">
+                  <span class="bar"><i style="width: 29%"></i></span><span>29%</span>
+                  <span class="mf">~6 min left</span>
+                  <svg
+                    class="chev"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <p class="annot">
+            If none of this thread's PRs is running, the row shows the waiting one with its place:
+            <code>#252 CI queued · 2nd in line · behind main, #240</code>.
+          </p>
+        </div>
+
+        <div class="state">
+          <h3>B2 · Expanded</h3>
+          <div class="frame">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot run">●</span><span class="num">#249</span
+                  ><span class="mf">CI running</span>
+                  <span class="chip">repo: 1 running · 3 queued</span>
+                </div>
+                <div class="actions">
+                  <span class="bar"><i style="width: 29%"></i></span><span>29%</span>
+                  <span class="mf">~6 min left</span>
+                  <svg
+                    class="chev up"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+              <div class="panel">
+                <div class="phead">
+                  <span>CI queue · tehss1/uit-router</span><span>updated 12s ago</span>
+                </div>
+                <ul class="q">
+                  <li>
+                    <details open>
+                      <summary>
+                        <span class="pos">1</span><span class="dot run">●</span>
+                        <span class="lbl"
+                          ><span class="num">#249</span><span class="chip tag">this thread</span
+                          ><span class="ellip">router: re-pick Claude gate picks</span></span
+                        >
+                        <span class="meta"
+                          ><span class="bar sm"><i style="width: 29%"></i></span><span>29%</span
+                          ><span>4m 12s</span>
+                          <svg
+                            class="chev"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                          >
+                            <path d="m6 9 6 6 6-6" /></svg
+                        ></span>
+                      </summary>
+                      <ul class="checks" style="padding-left: 66px">
+                        <li><a href="#">check / test</a><span>41%</span></li>
+                        <li><a href="#">check / lint</a><span>Passed</span></li>
+                        <li><a href="#">check / build</a><span>Queued</span></li>
+                      </ul>
+                    </details>
+                  </li>
+                  <li class="dim">
+                    <div class="qrow">
+                      <span class="pos">2</span><span class="dot q">○</span
+                      ><span class="lbl"
+                        ><span class="num">main</span
+                        ><span class="ellip mf">push · 7c1e9a2 · Check</span></span
+                      ><span class="meta"
+                        ><span>waiting 5m</span><span style="width: 12px"></span
+                      ></span>
+                    </div>
+                  </li>
+                  <li class="dim">
+                    <div class="qrow">
+                      <span class="pos">3</span><span class="dot q">○</span
+                      ><span class="lbl"
+                        ><span class="num">#240</span
+                        ><span class="ellip mf">deps: bump effect</span></span
+                      ><span class="meta"
+                        ><span>waiting 4m</span><span style="width: 12px"></span
+                      ></span>
+                    </div>
+                  </li>
+                  <li>
+                    <details>
+                      <summary>
+                        <span class="pos">4</span><span class="dot q">○</span>
+                        <span class="lbl"
+                          ><span class="num">#252</span><span class="chip tag">this thread</span
+                          ><span class="ellip">lead claim timeout to 3s</span></span
+                        >
+                        <span class="meta"
+                          ><span>waiting 3m</span>
+                          <svg
+                            class="chev"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                          >
+                            <path d="m6 9 6 6 6-6" /></svg
+                        ></span>
+                      </summary>
+                      <ul class="checks" style="padding-left: 66px">
+                        <li><a href="#">check / test</a><span>Queued</span></li>
+                      </ul>
+                    </details>
+                  </li>
+                </ul>
+                <p class="foot">
+                  Linked but idle: #218 (passed 1h ago). Unlinked rows open the run on GitHub; they
+                  don't expand.
+                </p>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <p class="annot">
+            Numbers are the runner order. Unlinked rows are dimmed and only link out (we don't fetch
+            their checks).
+          </p>
+        </div>
+
+        <div class="state">
+          <h3>B3 · All passed</h3>
+          <div class="frame">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot pass">✓</span><span class="num">3 PRs</span
+                  ><span class="mf">CI passed</span>
+                  <span class="chip">repo queue empty</span>
+                </div>
+                <div class="actions">
+                  <svg
+                    class="chev"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <p class="annot">
+            Repo poll stops once the queue is empty and no linked PR is pending. Expanded: linked
+            PRs only, all ✓.
+          </p>
+        </div>
+
+        <div class="state">
+          <h3>B4 · One failed while another runs</h3>
+          <div class="frame">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot run">●</span><span class="num">#249</span
+                  ><span class="mf">CI running</span> <span class="chip err">#218 failed</span
+                  ><span class="chip">repo: 2 queued</span>
+                </div>
+                <div class="actions">
+                  <span class="bar"><i style="width: 62%"></i></span><span>62%</span>
+                  <svg
+                    class="chev up"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+              <div class="panel">
+                <div class="phead">
+                  <span>CI queue · tehss1/uit-router</span><span>updated 8s ago</span>
+                </div>
+                <ul class="q">
+                  <li>
+                    <div class="qrow">
+                      <span class="pos">1</span><span class="dot run">●</span
+                      ><span class="lbl"
+                        ><span class="num">#249</span
+                        ><span class="chip tag">this thread</span></span
+                      ><span class="meta"
+                        ><span class="bar sm"><i style="width: 62%"></i></span><span>62%</span
+                        ><span>8m 40s</span
+                        ><svg
+                          class="chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
+                          <path d="m6 9 6 6 6-6" /></svg
+                      ></span>
+                    </div>
+                  </li>
+                  <li class="dim">
+                    <div class="qrow">
+                      <span class="pos">2</span><span class="dot q">○</span
+                      ><span class="lbl"
+                        ><span class="num">main</span
+                        ><span class="ellip mf">push · Check</span></span
+                      ><span class="meta"
+                        ><span>waiting 9m</span><span style="width: 12px"></span
+                      ></span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="qrow">
+                      <span class="pos">3</span><span class="dot q">○</span
+                      ><span class="lbl"
+                        ><span class="num">#252</span
+                        ><span class="chip tag">this thread</span></span
+                      ><span class="meta"
+                        ><span>waiting 7m</span
+                        ><svg
+                          class="chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
+                          <path d="m6 9 6 6 6-6" /></svg
+                      ></span>
+                    </div>
+                  </li>
+                </ul>
+                <div class="phead"><span>Finished · this thread</span></div>
+                <ul class="q">
+                  <li class="failed">
+                    <details open>
+                      <summary>
+                        <span class="pos"></span><span class="dot fail">✕</span
+                        ><span class="lbl"
+                          ><span class="num">#218</span
+                          ><span class="chip tag">this thread</span></span
+                        ><span class="meta" style="color: var(--error)"
+                          ><span>1 of 3 failed</span><span>6m 02s</span
+                          ><svg
+                            class="chev"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                          >
+                            <path d="m6 9 6 6 6-6" /></svg
+                        ></span>
+                      </summary>
+                      <ul class="checks" style="padding-left: 66px">
+                        <li>
+                          <a href="#">check / test</a
+                          ><span style="color: var(--error)">Failed</span>
+                        </li>
+                      </ul>
+                    </details>
+                  </li>
+                </ul>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <p class="annot">
+            Failures leave the repo queue, so they move to a “Finished · this thread” group below
+            it.
+          </p>
+        </div>
+
+        <div class="state">
+          <h3>B5 · Phone (390px), collapsed + expanded</h3>
+          <div class="frame phone">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot run">●</span><span class="num">#249</span
+                  ><span class="mf ellip">CI running</span><span class="chip">+3</span>
+                </div>
+                <div class="actions">
+                  <span class="bar sm"><i style="width: 29%"></i></span><span>29%</span
+                  ><svg
+                    class="chev"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <div class="frame phone" style="margin-top: 8px">
+            <div class="banner">
+              <div class="row">
+                <div class="content">
+                  <span class="dot run">●</span><span class="num">#249</span
+                  ><span class="mf ellip">CI running</span><span class="chip">+3</span>
+                </div>
+                <div class="actions">
+                  <span class="bar sm"><i style="width: 29%"></i></span><span>29%</span
+                  ><svg
+                    class="chev up"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+              <div class="panel">
+                <div class="phead"><span>CI queue · uit-router</span></div>
+                <ul class="q">
+                  <li>
+                    <div class="qrow">
+                      <span class="pos">1</span><span class="dot run">●</span
+                      ><span class="lbl"
+                        ><span class="num">#249</span><span class="chip tag">here</span></span
+                      ><span class="meta"
+                        ><span>29%</span><span>4m</span
+                        ><svg
+                          class="chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
+                          <path d="m6 9 6 6 6-6" /></svg
+                      ></span>
+                    </div>
+                  </li>
+                  <li class="dim">
+                    <div class="qrow">
+                      <span class="pos">2</span><span class="dot q">○</span
+                      ><span class="lbl"><span class="num">main</span></span
+                      ><span class="meta"><span>5m</span><span style="width: 12px"></span></span>
+                    </div>
+                  </li>
+                  <li class="dim">
+                    <div class="qrow">
+                      <span class="pos">3</span><span class="dot q">○</span
+                      ><span class="lbl"><span class="num">#240</span></span
+                      ><span class="meta"><span>4m</span><span style="width: 12px"></span></span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="qrow">
+                      <span class="pos">4</span><span class="dot q">○</span
+                      ><span class="lbl"
+                        ><span class="num">#252</span><span class="chip tag">here</span></span
+                      ><span class="meta"
+                        ><span>3m</span
+                        ><svg
+                          class="chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
+                          <path d="m6 9 6 6 6-6" /></svg
+                      ></span>
+                    </div>
+                  </li>
+                </ul>
+              </div>
+            </div>
+            <div class="composer">Ask anything…</div>
+          </div>
+          <p class="annot">
+            Phone shortens the tag to “here” and drops titles; four rows still fit inside 12rem.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="rec">
+      <h2>Recommendation: ship A now, keep B's layout as the upgrade path</h2>
+      <p>
+        A fixes the reported bug (#252 shown while #249 runs) with no server or contract change, and
+        every check it shows is data we already poll. Its rows are the same shape as B's, so B can
+        later add position numbers, unlinked rows and the “this thread” tag without redesigning the
+        banner.
+      </p>
+      <p>
+        Go straight to B only if knowing <i>why</i> a PR is queued (main or other PRs ahead of it on
+        the runner) matters enough to pay for a new RPC, a per-repo poll and a GitHub-only feature.
+      </p>
+    </section>
+
+    <script>
+      for (const b of document.querySelectorAll("[data-set]")) {
+        b.addEventListener("click", () => {
+          const t = b.dataset.set;
+          if (t) document.documentElement.dataset.theme = t;
+          else delete document.documentElement.dataset.theme;
+        });
+      }
+    </script>
+  </body>
+</html>

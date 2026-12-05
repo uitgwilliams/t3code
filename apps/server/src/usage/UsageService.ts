@@ -17,7 +17,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -59,6 +59,7 @@ import {
   readDirectoryVolumeId,
   readPhysicalSourceId,
   readTranscriptRecords,
+  type TranscriptFile,
 } from "./usageTranscriptReader.ts";
 import {
   decodeScanCache,
@@ -67,6 +68,7 @@ import {
   makeScanCacheWriter,
   pruneScanCache,
   SCAN_CACHE_FILE_NAME,
+  SCAN_CACHE_PERSIST_INTERVAL_MS,
   type CachedFile,
   type ScanCache,
 } from "./usageScanCache.ts";
@@ -85,6 +87,8 @@ const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
 const MAX_HOURLY_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
+const SCAN_CACHE_URGENT_RETRY_BASE_MS = 5 * 1000;
+const PROVISIONAL_WALK_CHECK_INTERVAL_MS = 30 * 1000;
 
 const TRANSCRIPT_READ_CONCURRENCY = 4;
 
@@ -113,6 +117,12 @@ interface TranscriptSource {
   readonly volumeId: string;
   readonly physicalSourceId?: string;
   readonly fileName?: string;
+}
+
+interface UnpersistedFile {
+  readonly entry: CachedFile;
+  deleted: boolean;
+  walkCheckedAtMs: number | null;
 }
 
 const RatesCacheFile = Schema.Struct({
@@ -210,6 +220,19 @@ export const make = Effect.gen(function* () {
   const coveredSince = new Map<string, number>();
   const coverageKey = (source: TranscriptSource) => `${source.provider}\0${source.dir}`;
   let cacheDirty = false;
+  // Tracks the latest unpersisted fileCache entry per path; `deleted` marks entries
+  // observed missing from disk so the cache (their only copy) flushes promptly.
+  const unpersistedFiles = new Map<string, UnpersistedFile>();
+  const hasDeletedUnpersistedFile = () => {
+    for (const state of unpersistedFiles.values()) {
+      if (state.deleted) return true;
+    }
+    return false;
+  };
+  const isWalkCheckDue = (state: UnpersistedFile, now: number) =>
+    state.walkCheckedAtMs === null ||
+    now < state.walkCheckedAtMs ||
+    now - state.walkCheckedAtMs >= PROVISIONAL_WALK_CHECK_INTERVAL_MS;
   const cover = (source: TranscriptSource, windowStartMs: number) => {
     if ((coveredSince.get(coverageKey(source)) ?? Infinity) <= windowStartMs) return;
     coveredSince.set(coverageKey(source), windowStartMs);
@@ -556,44 +579,186 @@ export const make = Effect.gen(function* () {
     }
   }).pipe(Effect.ignore);
 
+  let lastPersistAtMs: number | null = null;
+  let persistFailures = 0;
+  let cacheRetentionDays = Infinity;
+  let persistedRetentionDays: number | undefined;
+  let closed = false;
+  const activeScans = new Set<Fiber.Fiber<UsageSummary, UsageReadError>>();
+  let activePersist: Fiber.Fiber<void> | undefined;
+  let delayedPersist: { readonly fiber: Fiber.Fiber<void>; readonly dueAtMs: number } | undefined;
+  const cancelDelayedPersist: Effect.Effect<void> = Effect.suspend(() => {
+    const current = delayedPersist;
+    delayedPersist = undefined;
+    return current === undefined ? Effect.void : Fiber.interrupt(current.fiber);
+  });
+
+  const nextPersistDelayMs = (now: number): number => {
+    if (lastPersistAtMs === null) return 0;
+    const elapsedMs = Math.max(0, now - lastPersistAtMs);
+    const urgent =
+      (persistedRetentionDays !== undefined && cacheRetentionDays < persistedRetentionDays) ||
+      hasDeletedUnpersistedFile();
+    if (persistFailures > 0) {
+      const backoffMs = urgent
+        ? Math.min(
+            SCAN_CACHE_PERSIST_INTERVAL_MS,
+            SCAN_CACHE_URGENT_RETRY_BASE_MS * 2 ** Math.min(persistFailures - 1, 10),
+          )
+        : SCAN_CACHE_PERSIST_INTERVAL_MS;
+      return Math.max(0, backoffMs - elapsedMs);
+    }
+    if (urgent) return 0;
+    return Math.max(0, SCAN_CACHE_PERSIST_INTERVAL_MS - elapsedMs);
+  };
+
   // Clear dirty before encoding to retain concurrent changes; restore it on failure for retry.
-  const persistCaches = Effect.gen(function* () {
-    if (cacheDirty) {
+  const runPersist: Effect.Effect<void> = Effect.gen(function* () {
+    if (!cacheDirty) return;
+    const attemptStartedAtMs = yield* Clock.currentTimeMillis;
+    if (!cacheDirty) return;
+    const { persistingFiles, retentionDays, contents } = yield* Effect.sync(() => {
       cacheDirty = false;
-      yield* Effect.sync(() =>
-        writeScanCache(fileCache, {
+      lastPersistAtMs = attemptStartedAtMs;
+      return {
+        retentionDays: cacheRetentionDays,
+        persistingFiles: Array.from(
+          unpersistedFiles,
+          ([filePath, state]) => [filePath, state.entry] as const,
+        ),
+        contents: writeScanCache(fileCache, {
           sources: Object.fromEntries(sourceCache),
           coveredSince: Object.fromEntries(coveredSince),
         }),
-      ).pipe(
-        Effect.flatMap((contents) => writeCacheFile(scanCachePath, contents)),
-        Effect.andThen(
-          Effect.suspend(() => {
-            if (supersededFilesRemoved) return Effect.void;
-            supersededFilesRemoved = true;
-            return removeSupersededCacheFiles;
-          }),
-        ),
-        Effect.catchCause(() =>
-          Effect.sync(() => {
+      };
+    });
+    yield* writeCacheFile(scanCachePath, contents).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          persistFailures = 0;
+          persistedRetentionDays = retentionDays;
+          for (const [filePath, entry] of persistingFiles) {
+            if (unpersistedFiles.get(filePath)?.entry === entry) {
+              unpersistedFiles.delete(filePath);
+            }
+          }
+        }),
+      ),
+      Effect.andThen(
+        Effect.suspend(() => {
+          if (supersededFilesRemoved) return Effect.void;
+          supersededFilesRemoved = true;
+          return removeSupersededCacheFiles;
+        }),
+      ),
+      Effect.catchCause(() =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((failedAtMs) => {
             cacheDirty = true;
+            persistFailures += 1;
+            lastPersistAtMs = failedAtMs;
           }),
         ),
-      );
-    }
+      ),
+    );
   }).pipe(persistLock.withPermit, Effect.withSpan("UsageService.persistCaches"));
 
-  const pendingPersists = new Set<Fiber.Fiber<void>>();
-  const schedulePersist = Effect.forkDetach(persistCaches).pipe(
-    Effect.map((fiber) => {
-      pendingPersists.add(fiber);
-      fiber.addObserver(() => pendingPersists.delete(fiber));
+  const forkPersist: Effect.Effect<void> = Effect.uninterruptible(
+    Effect.suspend(() => {
+      if (closed || !cacheDirty || activePersist !== undefined) return Effect.void;
+      let fiber: Fiber.Fiber<void> | undefined;
+      return runPersist.pipe(
+        Effect.ensuring(
+          Effect.suspend(() => {
+            if (activePersist === fiber) activePersist = undefined;
+            return !closed && cacheDirty ? schedulePersist : Effect.void;
+          }),
+        ),
+        Effect.forkDetach,
+        Effect.map((created) => {
+          fiber = created;
+          activePersist = created;
+          created.addObserver(() => {
+            if (activePersist === created) activePersist = undefined;
+          });
+        }),
+      );
     }),
   );
-  const awaitPersisted = Effect.suspend(() => Fiber.awaitAll([...pendingPersists])).pipe(
-    Effect.asVoid,
+
+  const armDelayedPersist = (dueAtMs: number): Effect.Effect<void> =>
+    Effect.uninterruptible(
+      Effect.suspend(() => {
+        if (closed || !cacheDirty || delayedPersist !== undefined) return Effect.void;
+        let entry: { readonly fiber: Fiber.Fiber<void>; readonly dueAtMs: number } | undefined;
+        return Clock.currentTimeMillis.pipe(
+          Effect.flatMap((now) =>
+            now >= dueAtMs ? Effect.void : Effect.sleep(Duration.millis(dueAtMs - now)),
+          ),
+          Effect.andThen(
+            Effect.suspend(() => {
+              if (delayedPersist === entry) delayedPersist = undefined;
+              return schedulePersist;
+            }),
+          ),
+          Effect.interruptible,
+          Effect.forkDetach,
+          Effect.map((created) => {
+            entry = { fiber: created, dueAtMs };
+            delayedPersist = entry;
+            created.addObserver(() => {
+              if (delayedPersist === entry) delayedPersist = undefined;
+            });
+          }),
+        );
+      }),
+    );
+
+  // Live transcripts can be reread. Deletions and retention changes need a durable snapshot promptly.
+  const schedulePersist: Effect.Effect<void> = Effect.uninterruptible(
+    Effect.gen(function* () {
+      if (closed || !cacheDirty || activePersist !== undefined) return;
+      const now = yield* Clock.currentTimeMillis;
+      const delayMs = nextPersistDelayMs(now);
+      if (delayMs <= 0) {
+        yield* cancelDelayedPersist;
+        yield* forkPersist;
+        return;
+      }
+      const dueAtMs = now + delayMs;
+      if (delayedPersist !== undefined && delayedPersist.dueAtMs <= dueAtMs) return;
+      yield* cancelDelayedPersist;
+      if (closed || !cacheDirty || activePersist !== undefined) return;
+      const retryNow = yield* Clock.currentTimeMillis;
+      const retryDelayMs = nextPersistDelayMs(retryNow);
+      if (retryDelayMs <= 0) {
+        yield* forkPersist;
+        return;
+      }
+      yield* armDelayedPersist(retryNow + retryDelayMs);
+    }),
   );
-  yield* Effect.addFinalizer(() => awaitPersisted);
+
+  const awaitPersisted = Effect.gen(function* () {
+    yield* cancelDelayedPersist;
+    for (let current = activePersist; current !== undefined; current = activePersist) {
+      yield* Fiber.await(current);
+    }
+    if (cacheDirty) {
+      yield* cancelDelayedPersist;
+      yield* runPersist;
+      if (!closed && cacheDirty) yield* schedulePersist;
+    }
+  });
+  yield* Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      closed = true;
+      while (activeScans.size > 0) {
+        yield* Fiber.interruptAll([...activeScans]);
+      }
+      yield* awaitPersisted;
+    }),
+  );
 
   /**
    * Reads run concurrently, and the caller stores updates in walk order rather
@@ -611,6 +776,7 @@ export const make = Effect.gen(function* () {
     readonly records: readonly UsageRecord[];
     readonly malformedRecords: readonly number[];
     readonly failed?: true;
+    readonly missing?: true;
     readonly update?: { readonly entry: CachedFile; readonly replaces: CachedFile | undefined };
   }> {
     const cached = fileCache.get(filePath);
@@ -638,14 +804,21 @@ export const make = Effect.gen(function* () {
         ? cached.position
         : undefined;
 
-    const parsed = yield* Effect.promise(() => readTranscriptRecords(filePath, format, resumeFrom));
+    let missing = false;
+    const parsed = yield* Effect.promise(() =>
+      readTranscriptRecords(filePath, format, resumeFrom, {
+        onMissing: () => {
+          missing = true;
+        },
+      }),
+    );
     // A read failure is not an empty transcript: caching it under this
     // (size, mtime) would silently drop the file's usage until it changes.
     if (parsed === null)
       return {
         records: cached?.provider === provider ? [...cached.records, ...cached.tailRecords] : [],
         malformedRecords: cached?.provider === provider ? cached.malformedRecords : [],
-        failed: true,
+        ...(missing ? { missing: true as const } : { failed: true as const }),
       };
 
     const identity = (record: UsageRecord) =>
@@ -737,8 +910,25 @@ export const make = Effect.gen(function* () {
       | null;
     /** Every transcript path the walk listed, in walk order, whatever its mtime. */
     readonly walked?: readonly string[];
+    readonly unreadDirectories?: readonly string[];
     readonly refreshing?: true;
   }
+
+  const missingFromWalk = (
+    walked: readonly string[],
+    unreadDirectories: readonly string[] = [],
+  ) => {
+    const listed = new Set(walked);
+    return (filePath: string) =>
+      !listed.has(filePath) && !unreadDirectories.some((dir) => isWithinDirectory(filePath, dir));
+  };
+
+  // A later walk can observe deletion while an earlier walk still holds the only read of a file.
+  const pendingReads = new Set<{
+    key: string;
+    files: readonly TranscriptFile[];
+    deleted: Set<string>;
+  }>();
 
   const scanTranscriptDir = Effect.fn("UsageService.scanTranscriptDir")(function* (
     source: TranscriptSource,
@@ -752,18 +942,30 @@ export const make = Effect.gen(function* () {
       volumeId,
       ...(physicalSourceId === undefined ? {} : { physicalSourceId }),
     };
-    const exists = yield* fileSystem
-      .exists(dir)
-      .pipe(Effect.catchCause(() => Effect.succeed(false)));
+    const key = coverageKey(source);
+    const markPendingDeletions = (isMissing: (filePath: string) => boolean) => {
+      for (const pending of pendingReads) {
+        if (pending.key !== key) continue;
+        for (const file of pending.files) {
+          if (isMissing(file.path)) pending.deleted.add(file.path);
+        }
+      }
+    };
+    const exists = yield* fileSystem.exists(dir).pipe(Effect.orElseSucceed(() => true));
     if (!exists) {
+      markPendingDeletions(() => true);
       cover(source, windowStartMs);
       return { ...identity, files: null } satisfies ScannedDir;
     }
     // scanSummary aggregates the saved files, as it does for a deleted directory.
     if (fromMemory) return { ...identity, files: [] } satisfies ScannedDir;
-    const { files, walked, failedPaths } = yield* Effect.promise(() =>
+    const { files, walked, failedPaths, unreadDirectories } = yield* Effect.promise(() =>
       listTranscriptFiles(dir, windowStartMs, fileName === undefined ? undefined : { fileName }),
     );
+    if (pendingReads.size > 0) markPendingDeletions(missingFromWalk(walked, unreadDirectories));
+    const pending = { key, files, deleted: new Set<string>() };
+    yield* Effect.addFinalizer(() => Effect.sync(() => pendingReads.delete(pending)));
+    pendingReads.add(pending);
     const read = yield* Effect.forEach(
       files,
       (file) =>
@@ -783,21 +985,36 @@ export const make = Effect.gen(function* () {
         current === undefined ||
         isLaterRead(update.entry, current)
       ) {
-        fileCache.set(path, {
+        const nextEntry: CachedFile = {
           ...update.entry,
           records: correctedBatch(update.entry.records),
           tailRecords: correctedBatch(update.entry.tailRecords),
+        };
+        fileCache.set(path, nextEntry);
+        unpersistedFiles.set(path, {
+          entry: nextEntry,
+          deleted: pending.deleted.has(path) || unpersistedFiles.get(path)?.deleted === true,
+          walkCheckedAtMs: null,
         });
         cacheDirty = true;
       }
       return { path, records, malformedRecords };
     });
-    const livePaths = new Set(files.map((file) => file.path));
+    const missingPaths = new Set(read.flatMap((file) => (file.missing ? [file.path] : [])));
+    const presentWalked =
+      missingPaths.size === 0 ? walked : walked.filter((filePath) => !missingPaths.has(filePath));
+    if (missingPaths.size > 0) markPendingDeletions((filePath) => missingPaths.has(filePath));
+    const livePaths = new Set(
+      files.map((file) => file.path).filter((filePath) => !missingPaths.has(filePath)),
+    );
     for (const file of read) {
-      if (file.failed || !file.path.endsWith(".jsonl.zst")) continue;
+      if (file.failed || file.missing || !file.path.endsWith(".jsonl.zst")) continue;
       const originalPath = file.path.slice(0, -4);
       // A successfully read archive replaces the original's saved records and diagnostics.
-      if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) cacheDirty = true;
+      if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) {
+        unpersistedFiles.delete(originalPath);
+        cacheDirty = true;
+      }
     }
     const unread = failedPaths + read.filter((file) => file.failed).length;
     if (unread === 0) cover(source, windowStartMs);
@@ -808,7 +1025,8 @@ export const make = Effect.gen(function* () {
     return {
       ...identity,
       files: parsedFiles,
-      walked,
+      walked: presentWalked,
+      unreadDirectories,
       ...(unread > 0
         ? {
             status: "partial",
@@ -860,7 +1078,12 @@ export const make = Effect.gen(function* () {
 
     // Scan independent sources together, directories sequentially to bound open files; keep order, since the first copy decides a duplicate's bucket.
     const [transcripts, scanDirs] = yield* Effect.all(
-      [Effect.forEach(dirs, (dir) => scanTranscriptDir(dir, windowStartMs, fromMemory)), scans],
+      [
+        Effect.forEach(dirs, (dir) =>
+          Effect.scoped(scanTranscriptDir(dir, windowStartMs, fromMemory)),
+        ),
+        scans,
+      ],
       { concurrency: "unbounded" },
     );
     const scanned: readonly ScannedDir[] = [...transcripts, ...pending, ...scanDirs.flat()];
@@ -916,10 +1139,11 @@ export const make = Effect.gen(function* () {
     const windowStartMs =
       (hourlyWindow?.sinceTimeMs ?? DateTime.toEpochMillis(windowStart.value)) - MTIME_SLACK_MS;
 
-    const retentionCutoffMs =
+    const retentionDays =
       settings.usageHistoryRetentionDays === "unlimited"
-        ? 0
-        : Math.max(0, startedAtMs - settings.usageHistoryRetentionDays * 24 * 60 * 60 * 1000);
+        ? Infinity
+        : settings.usageHistoryRetentionDays;
+    const retentionCutoffMs = Math.max(0, startedAtMs - retentionDays * 24 * 60 * 60 * 1000);
 
     const inWindow = usageTimestampFilter({ ...input, ...hourlyWindow });
     const windowEndMs =
@@ -1104,7 +1328,14 @@ export const make = Effect.gen(function* () {
         const tailRecords = correctedBatch(entry.tailRecords);
         if (records === entry.records && tailRecords === entry.tailRecords) continue;
         // Update the current entry by identity; a slow resolver cannot restore an older file.
-        fileCache.set(filePath, { ...entry, records, tailRecords });
+        const updated: CachedFile = { ...entry, records, tailRecords };
+        fileCache.set(filePath, updated);
+        const previous = unpersistedFiles.get(filePath);
+        unpersistedFiles.set(filePath, {
+          entry: updated,
+          deleted: previous?.deleted ?? false,
+          walkCheckedAtMs: previous?.walkCheckedAtMs ?? null,
+        });
         cacheDirty = true;
       }
     }
@@ -1206,8 +1437,12 @@ export const make = Effect.gen(function* () {
       .withSettingsSnapshot((currentSettings) =>
         Effect.sync(() => {
           if (settings.usageHistoryRetentionDays === currentSettings.usageHistoryRetentionDays) {
+            cacheRetentionDays = retentionDays;
             const pruned = pruneScanCache(fileCache, retentionCutoffMs);
             if (pruned > 0) {
+              for (const filePath of unpersistedFiles.keys()) {
+                if (!fileCache.has(filePath)) unpersistedFiles.delete(filePath);
+              }
               cacheDirty = true;
               // Pruned files are no longer saved, so nothing before the cutoff stays covered.
               for (const [key, since] of coveredSince) {
@@ -1222,6 +1457,38 @@ export const make = Effect.gen(function* () {
           Effect.logWarning("failed to read settings before pruning the usage cache", { cause }),
         ),
       );
+
+    // Detect unpersisted files whose source disappeared from disk using the scan's own walk.
+    const walkCheckStates: UnpersistedFile[] = [];
+    if (unpersistedFiles.size > 0) {
+      const now = yield* Clock.currentTimeMillis;
+      for (const { provider, dir, files, walked, refreshing, unreadDirectories } of scannedDirs) {
+        if (!transcriptFormats.has(provider)) continue;
+        if (files !== null && walked === undefined) {
+          if (fromMemory && !refreshing && !hasDeletedUnpersistedFile()) {
+            const within = withinDir(dir);
+            for (const [filePath, state] of unpersistedFiles) {
+              if (
+                state.entry.provider === provider &&
+                isWalkCheckDue(state, now) &&
+                within(filePath)
+              ) {
+                walkCheckStates.push(state);
+              }
+            }
+          }
+          continue;
+        }
+        const isMissing = missingFromWalk(walked ?? [], unreadDirectories);
+        const within = withinDir(dir);
+        for (const [filePath, state] of unpersistedFiles) {
+          if (state.entry.provider !== provider || !within(filePath)) continue;
+          if (isMissing(filePath)) {
+            state.deleted = true;
+          }
+        }
+      }
+    }
 
     const aggregated = aggregator.finish();
     const readAt = yield* DateTime.now;
@@ -1240,7 +1507,11 @@ export const make = Effect.gen(function* () {
       ...(input.modelFilter === undefined ? {} : { modelFilter: input.modelFilter }),
       accessRequests: yield* accessRequests(settings).pipe(Effect.provideContext(readerContext)),
     } satisfies UsageSummary;
-    return { summary, fromMemory };
+    return {
+      summary,
+      fromMemory,
+      walkCheckStates: hasDeletedUnpersistedFile() ? [] : walkCheckStates,
+    };
   });
 
   const readWindow = Effect.fn("UsageService.readWindow")(function* (
@@ -1248,14 +1519,22 @@ export const make = Effect.gen(function* () {
     settings: ServerSettingsValue,
     provisional: boolean,
   ) {
-    const { summary, fromMemory } = yield* scanSummary(input, settings, provisional);
+    const { summary, fromMemory, walkCheckStates } = yield* scanSummary(
+      input,
+      settings,
+      provisional,
+    );
     // With nothing marked refreshing the client would keep a saved answer as final.
-    return fromMemory && !summary.sources.some((source) => source.refreshing === true)
-      ? (yield* scanSummary(input, settings, false)).summary
-      : summary;
+    if (fromMemory && !summary.sources.some((source) => source.refreshing === true)) {
+      return {
+        summary: (yield* scanSummary(input, settings, false)).summary,
+        walkCheckStates: [] as readonly UnpersistedFile[],
+      };
+    }
+    return { summary, walkCheckStates };
   });
 
-  const inflightScans = new Map<string, Deferred.Deferred<UsageSummary, UsageReadError>>();
+  const inflightScans = new Map<string, Fiber.Fiber<UsageSummary, UsageReadError>>();
 
   const scanKey = (
     input: UsageSummaryInput,
@@ -1275,38 +1554,86 @@ export const make = Effect.gen(function* () {
       input.modelFilter ?? null,
     ]);
 
+  const startScan = (
+    input: UsageSummaryInput,
+    settings: ServerSettingsValue,
+    provisional: boolean,
+  ): Effect.Effect<Fiber.Fiber<UsageSummary, UsageReadError>, UsageReadError> => {
+    const key = scanKey(input, settings, provisional);
+    return Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (closed) {
+          return yield* new UsageReadError({
+            reason: "scanFailed",
+            detail: "Usage service is closed.",
+          });
+        }
+        const existing = inflightScans.get(key);
+        if (existing !== undefined) return existing;
+
+        // Detach so caller departure cannot cancel shared scans; finished scans warm the cache.
+        // Register writes before releasing waiters, but start writing after delivering their summary.
+        const fiber = yield* readWindow(input, settings, provisional).pipe(
+          Effect.flatMap(({ summary, walkCheckStates }) =>
+            walkCheckStates.length > 0
+              ? Effect.uninterruptible(
+                  Effect.gen(function* () {
+                    if (closed || hasDeletedUnpersistedFile()) return;
+                    const checkedAtMs = yield* Clock.currentTimeMillis;
+                    const dueStates = walkCheckStates.filter((state) =>
+                      isWalkCheckDue(state, checkedAtMs),
+                    );
+                    if (dueStates.length === 0) return;
+                    const background = yield* startScan(input, settings, false).pipe(Effect.option);
+                    if (Option.isNone(background)) return;
+                    const previous = dueStates.map(
+                      (state) => [state, state.walkCheckedAtMs] as const,
+                    );
+                    for (const state of dueStates) state.walkCheckedAtMs = checkedAtMs;
+                    background.value.addObserver((exit) => {
+                      if (Exit.isFailure(exit) && !closed) {
+                        for (const [state, previousAtMs] of previous) {
+                          if (state.walkCheckedAtMs === checkedAtMs) {
+                            state.walkCheckedAtMs = previousAtMs;
+                          }
+                        }
+                      }
+                    });
+                  }),
+                ).pipe(Effect.as(summary))
+              : Effect.succeed(summary),
+          ),
+          Effect.onExit((exit) => (Exit.isSuccess(exit) ? schedulePersist : Effect.void)),
+          Effect.forkDetach,
+        );
+        inflightScans.set(key, fiber);
+        activeScans.add(fiber);
+        // Clear maps in a fiber observer so interruption before onExit installs cannot orphan waiters.
+        fiber.addObserver(() => {
+          if (inflightScans.get(key) === fiber) inflightScans.delete(key);
+          activeScans.delete(fiber);
+        });
+        return fiber;
+      }),
+    );
+  };
+
   const readSummary = Effect.fn("UsageService.readSummary")(function* (
     requested: UsageSummaryInput,
   ) {
+    if (closed) {
+      return yield* new UsageReadError({
+        reason: "scanFailed",
+        detail: "Usage service is closed.",
+      });
+    }
     const { modelFilter: requestedFilter, ...unfiltered } = requested;
     const modelFilter = canonicalModelFilter(requestedFilter);
     const input = modelFilter === undefined ? unfiltered : { ...unfiltered, modelFilter };
     const settings = yield* readSettings;
     const provisional = input.provisional === true && input.awaitRefresh !== true;
-    const key = scanKey(input, settings, provisional);
-    const deferred = yield* Effect.uninterruptible(
-      Effect.gen(function* () {
-        const existing = inflightScans.get(key);
-        if (existing !== undefined) return existing;
-
-        // Register and fork atomically so cancellation cannot leave a Deferred without a scan.
-        const created = Deferred.makeUnsafe<UsageSummary, UsageReadError>();
-        inflightScans.set(key, created);
-        // Detach so caller departure cannot cancel shared scans; finished scans warm the cache.
-        // Register writes before releasing waiters, but start writing after delivering their summary.
-        yield* readWindow(input, settings, provisional).pipe(
-          Effect.onExit((exit) =>
-            Effect.sync(() => inflightScans.delete(key)).pipe(
-              Effect.andThen(Exit.isSuccess(exit) ? schedulePersist : Effect.void),
-              Effect.andThen(Deferred.done(created, exit)),
-            ),
-          ),
-          Effect.forkDetach,
-        );
-        return created;
-      }),
-    );
-    return yield* Deferred.await(deferred);
+    const fiber = yield* startScan(input, settings, provisional);
+    return yield* Fiber.join(fiber);
   });
 
   return { readSummary, refreshRates, awaitPersisted } as const;

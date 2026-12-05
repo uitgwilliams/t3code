@@ -157,7 +157,11 @@ import { scopedThreadKey } from "../lib/scopedEntities";
 import { appAtomRegistry } from "./atom-registry";
 import { pendingThreadCreationOutcomesAtom } from "./pending-thread-creation";
 import { clearThreadComposerError, threadComposerErrorsAtom } from "./thread-composer-error";
-import type { QueuedThreadMessage } from "./thread-outbox-model";
+import {
+  decodeQueuedThreadMessage,
+  encodeQueuedThreadMessage,
+  type QueuedThreadMessage,
+} from "./thread-outbox-model";
 import * as composerDrafts from "./use-composer-drafts";
 import { startComposerDraftOperation } from "./composerDraftOperations";
 import { recoverFailedThreadDraft } from "./recover-failed-thread-draft";
@@ -960,6 +964,43 @@ describe("thread outbox recovery rollback", () => {
         message: "rejected",
         messageId: message.messageId,
       });
+    }),
+  );
+
+  it.effect("returns a rejected PM send and its error to the worker after outbox reload", () =>
+    Effect.gen(function* () {
+      const workerId = ThreadId.make("worker");
+      const message = decodeQueuedThreadMessage(
+        encodeQueuedThreadMessage({
+          ...queuedMessage({
+            messageId: "worker-restore",
+            text: "Re: worker\nCheck the build",
+            fileUri: "file:///report.pdf",
+          }),
+          workerDraft: { threadId: workerId, text: "Check the build" },
+          runtimeMode: "full-access",
+        }),
+      );
+      const workerKey = scopedThreadKey(message.environmentId, workerId);
+      const leadKey = scopedThreadKey(message.environmentId, message.threadId);
+      appAtomRegistry.set(composerDrafts.composerDraftsAtom, {
+        [workerKey]: { text: "Next draft", attachments: [], runtimeMode: "approval-required" },
+        [leadKey]: { text: "PM draft", attachments: [] },
+      });
+      const leadDraft = composerDrafts.getComposerDraftSnapshot(leadKey);
+      yield* Effect.promise(() => harness.manager.enqueue(message));
+      expect(yield* restoreRejectedQueuedMessage(message, "rejected")).toBe("restored");
+      const restored = composerDrafts.getComposerDraftSnapshot(workerKey);
+      expect(restored.text).toContain("Next draft");
+      expect(restored.text).toContain("Check the build");
+      expect(restored.text).not.toContain("Re: worker");
+      expect(restored.attachments).toEqual(message.attachments);
+      expect(restored.runtimeMode).toBe("approval-required");
+      expect(composerDrafts.getComposerDraftSnapshot(leadKey)).toEqual(leadDraft);
+      expect(appAtomRegistry.get(threadComposerErrorsAtom)).toEqual({
+        [workerKey]: { message: "rejected", messageId: message.messageId },
+      });
+      expect(remainingMessages()).toEqual([]);
     }),
   );
 

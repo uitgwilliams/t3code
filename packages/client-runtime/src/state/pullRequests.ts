@@ -1289,6 +1289,11 @@ export function createPullRequestEnvironmentAtoms<R, E>(
     preview,
     previewCard,
     checks,
+    repoWorkflowRuns: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:pull-requests:repo-workflow-runs",
+      tag: WS_METHODS.pullRequestsRepoWorkflowRuns,
+      staleTimeMs: 45_000,
+    }),
     activity,
     threadComments: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:pull-requests:thread-comments",

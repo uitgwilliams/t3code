@@ -10,6 +10,15 @@ import {
   DATABASE_MIGRATIONS_STARTED_MESSAGE,
 } from "@t3tools/shared/databaseMigrationLog";
 import { reconcileV2PreviewMigration } from "./reconcileV2PreviewMigration.ts";
+import {
+  g3MigrationEntries,
+  g3MigrationTable,
+  isLegacyG3Migration,
+  legacyG3MigrationId,
+  legacyG3MigrationUnmirrored,
+  mirrorLegacyG3Migration,
+  retireLegacyG3Migration,
+} from "./G3Migrations.ts";
 
 import Migration0001 from "./Migrations/001_OrchestrationEvents.ts";
 import Migration0002 from "./Migrations/002_OrchestrationCommandReceipts.ts";
@@ -131,9 +140,8 @@ import Migration0117 from "./Migrations/117_WorkflowMailSender.ts";
 import Migration0118 from "./Migrations/118_WorkflowPools.ts";
 import Migration0119 from "./Migrations/119_WorkflowRunSubject.ts";
 import Migration0120 from "./Migrations/120_PeerLinkReachabilityErrors.ts";
-import Migration0121 from "./Migrations/121_ProjectLeadThread.ts";
 
-const migrationEntries = [
+export const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
   [2, "OrchestrationCommandReceipts", Migration0002],
   [3, "CheckpointDiffBlobs", Migration0003],
@@ -255,165 +263,227 @@ const migrationEntries = [
   [118, "WorkflowPools", Migration0118],
   [119, "WorkflowRunSubject", Migration0119],
   [120, "PeerLinkReachabilityErrors", Migration0120],
-  [121, "ProjectLeadThread", Migration0121],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
 
-const makeMigrationLoader = (throughId?: number) =>
+type MigrationEntry = readonly [
+  id: number,
+  name: string,
+  migration: (typeof migrationEntries)[number][2] | (typeof g3MigrationEntries)[number][2],
+];
+type MigrationRow = { readonly id: number; readonly name: string };
+
+const makeMigrationLoader = (entries: ReadonlyArray<MigrationEntry>, throughId: number) =>
   Migrator.fromRecord(
     Object.fromEntries(
-      migrationEntries
-        .filter(([id]) => throughId === undefined || id <= throughId)
+      entries
+        .filter(([id]) => id <= throughId)
         .map(([id, name, migration]) => [`${id}_${name}`, migration]),
     ),
   );
 
 const FIRST_V2_MIGRATION_ID = 55;
+const upstreamMigrationTable = "effect_sql_migrations";
 
-export function skippedV2Migrations(
-  recorded: ReadonlyArray<{ readonly id: number; readonly name: string }>,
-  throughId?: number,
-): string[] {
-  const latestRecordedId = Math.max(0, ...recorded.map((row) => row.id));
+const latestId = (recorded: ReadonlyArray<MigrationRow>) =>
+  Math.max(0, ...recorded.map(({ id }) => id));
+
+function skippedMigrations(
+  manifest: ReadonlyArray<readonly [id: number, name: string]>,
+  recorded: ReadonlyArray<MigrationRow>,
+  throughId = Infinity,
+) {
+  const latestRecordedId = latestId(recorded);
   const recordedNames = new Map(recorded.map((row) => [row.id, row.name]));
-  return migrationManifest.flatMap(([id, name]) => {
-    if (
-      id < FIRST_V2_MIGRATION_ID ||
-      id > latestRecordedId ||
-      (throughId !== undefined && id > throughId)
-    )
-      return [];
+  return manifest.flatMap(([id, name]) => {
+    if (id > latestRecordedId || id > throughId) return [];
     const recordedName = recordedNames.get(id);
     return recordedName === name ? [] : [`${id}_${name} (recorded: ${recordedName ?? "nothing"})`];
   });
 }
 
-// Migrators skip ids up to the highest recorded; reject collisions that would skip V2 schema.
-const assertV2MigrationsCanRun = Effect.fn("assertV2MigrationsCanRun")(function* (
-  throughId?: number,
+const v2Manifest = migrationManifest.filter(([id]) => id >= FIRST_V2_MIGRATION_ID);
+const g3Manifest = g3MigrationEntries.map(([id, name]) => [id, name] as const);
+
+export function skippedV2Migrations(recorded: ReadonlyArray<MigrationRow>, throughId?: number) {
+  return skippedMigrations(v2Manifest, recorded, throughId);
+}
+
+const readMigrationHistory = Effect.fn("readMigrationHistory")(function* (
+  table = upstreamMigrationTable,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const tables = yield* sql`
-    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
+    SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${table}
   `;
-  if (tables.length === 0) return;
-  const recorded = yield* sql<{
-    readonly migration_id: number;
-    readonly name: string;
-  }>`SELECT migration_id, name FROM effect_sql_migrations`;
-  const skipped = skippedV2Migrations(
-    recorded.map((row) => ({ id: row.migration_id, name: row.name })),
-    throughId,
-  );
-  const latestRecordedId = Math.max(0, ...recorded.map((row) => row.migration_id));
-  if (skipped.length === 0) return;
-  return yield* new Migrator.MigrationError({
-    kind: "BadState",
-    message: `This database's migration history would skip required schema migrations: ${skipped.join(", ")}. The migrator skips every id up to the highest recorded id (${latestRecordedId}), regardless of name. It was probably written by a different build. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
-  });
+  return tables.length === 0
+    ? []
+    : yield* sql<MigrationRow>`SELECT migration_id AS id, name FROM ${sql(table)}`;
 });
 
-const latestMigrationId = Math.max(...migrationEntries.map(([id]) => id));
-
-// Mirrors the Migrator, which runs only ids above the highest recorded, plus the V2-preview reconciliation.
-export const hasPendingMigrations = Effect.fn("hasPendingMigrations")(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  const tables = yield* sql`
-    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
-  `;
-  if (tables.length === 0) return true;
-  const rows = yield* sql<{ readonly latestId: number | null; readonly previewRows: number }>`
-    SELECT
-      MAX(migration_id) AS latestId,
-      SUM(name = 'OrchestrationV2' AND migration_id IN (53, 54)) AS previewRows
-    FROM effect_sql_migrations
-  `;
-  const row = rows[0];
-  return (row?.latestId ?? 0) < latestMigrationId || (row?.previewRows ?? 0) > 0;
-});
+const isV2Preview = ({ id, name }: MigrationRow) =>
+  (id === 53 || id === 54) && name === "OrchestrationV2";
 
 const run = Migrator.make({});
 
 export interface RunMigrationsOptions {
+  /** A bounded run applies upstream migrations through this id, with required ledger repairs. */
   readonly toMigrationInclusive?: number | undefined;
 }
 
-export const runMigrations = Effect.fn("runMigrations")(function* ({
-  toMigrationInclusive,
-}: RunMigrationsOptions = {}) {
-  const progress = yield* Effect.serviceOption(DatabaseMigrationProgress.DatabaseMigrationProgress);
-  // The desktop waits past its readiness budget until the finished line follows this one.
-  const hasPending = yield* hasPendingMigrations();
-  if (hasPending) yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
-  const includesV2 =
-    toMigrationInclusive === undefined || toMigrationInclusive >= FIRST_V2_MIGRATION_ID;
-  // The reconcile takes the write lock; CLI startup must not contend with the server for a no-op.
-  const previewMigrations = includesV2 && hasPending ? yield* reconcileV2PreviewMigration() : [];
-  if (includesV2) {
-    yield* assertV2MigrationsCanRun(toMigrationInclusive);
-  }
-  const sql = yield* SqlClient.SqlClient;
-  const ledger = yield* sql`
-    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
-  `;
-  const [latest] =
-    ledger.length === 0
-      ? []
-      : yield* sql<{
-          readonly id: number | null;
-        }>`SELECT MAX(migration_id) AS id FROM effect_sql_migrations`;
-  const latestRecordedId = latest?.id ?? 0;
-  const pending = migrationEntries.filter(
-    ([id]) =>
-      id > latestRecordedId && (toMigrationInclusive === undefined || id <= toMigrationInclusive),
-  );
-  // One transaction per migration: an index build on a large database can take minutes, and a
-  // restart then resumes after the last finished migration instead of rolling all of them back.
-  const executedMigrations: Array<readonly [id: number, name: string]> = [...previewMigrations];
-  yield* Effect.gen(function* () {
-    for (const [index, [id, name]] of pending.entries()) {
-      if (Option.isSome(progress)) {
-        yield* Ref.set(progress.value.current, { current: index + 1, total: pending.length });
+/** Tests pass another upstream manifest to stand in for a build rebased onto newer migrations. */
+export function makeMigrations(upstreamEntries: ReadonlyArray<MigrationEntry>) {
+  const upstreamManifest = upstreamEntries.map(([id, name]) => [id, name] as const);
+  const upstreamV2Manifest = upstreamManifest.filter(([id]) => id >= FIRST_V2_MIGRATION_ID);
+  const upstreamTakesLegacyG3Id = upstreamEntries.some(([id]) => id === legacyG3MigrationId);
+  const upstreamHistory = (recorded: ReadonlyArray<MigrationRow>) =>
+    upstreamTakesLegacyG3Id ? recorded.filter((row) => !isLegacyG3Migration(row)) : recorded;
+
+  // CLI startup needs the writer lock for pending migrations and ledger repairs only.
+  const hasPendingMigrations = Effect.fn("hasPendingMigrations")(function* () {
+    const recorded = yield* readMigrationHistory();
+    const upstreamId = latestId(upstreamHistory(recorded));
+    if (upstreamEntries.some(([id]) => id > upstreamId) || recorded.some(isV2Preview)) return true;
+    const g3Recorded = yield* readMigrationHistory(g3MigrationTable);
+    return (
+      legacyG3MigrationUnmirrored(recorded, g3Recorded) ||
+      g3MigrationEntries.some(([id]) => id > latestId(g3Recorded))
+    );
+  });
+
+  const runMigrations = Effect.fn("runMigrations")(function* ({
+    toMigrationInclusive,
+  }: RunMigrationsOptions = {}) {
+    const sql = yield* SqlClient.SqlClient;
+    const progress = yield* Effect.serviceOption(
+      DatabaseMigrationProgress.DatabaseMigrationProgress,
+    );
+    const includesG3 = toMigrationInclusive === undefined;
+    let recorded = yield* readMigrationHistory();
+    const replacingLegacyG3 =
+      upstreamTakesLegacyG3Id &&
+      (toMigrationInclusive ?? Infinity) >= legacyG3MigrationId &&
+      recorded.some(isLegacyG3Migration);
+    const checksG3History = includesG3 || replacingLegacyG3;
+    let g3Recorded = checksG3History ? yield* readMigrationHistory(g3MigrationTable) : [];
+    const needsPreviewRepair =
+      (includesG3 || toMigrationInclusive >= FIRST_V2_MIGRATION_ID) && recorded.some(isV2Preview);
+    const needsG3Mirror = checksG3History && legacyG3MigrationUnmirrored(recorded, g3Recorded);
+    const repairsHistory = needsPreviewRepair || needsG3Mirror;
+    // The desktop waits past its readiness budget until the finished line follows this one.
+    if (repairsHistory) yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
+    const previewMigrations = needsPreviewRepair ? yield* reconcileV2PreviewMigration() : [];
+    if (needsG3Mirror) yield* mirrorLegacyG3Migration();
+    if (repairsHistory) {
+      recorded = yield* readMigrationHistory();
+      if (checksG3History) g3Recorded = yield* readMigrationHistory(g3MigrationTable);
+    }
+
+    const upstreamRecorded = upstreamHistory(recorded);
+    const ledgers = [
+      {
+        table: upstreamMigrationTable,
+        entries: upstreamEntries,
+        recorded: upstreamRecorded,
+        skipped: skippedMigrations(upstreamV2Manifest, upstreamRecorded, toMigrationInclusive),
+        limit: toMigrationInclusive ?? Infinity,
+      },
+      ...(checksG3History
+        ? [
+            {
+              table: g3MigrationTable,
+              entries: g3MigrationEntries,
+              recorded: g3Recorded,
+              skipped: skippedMigrations(g3Manifest, g3Recorded),
+              limit: includesG3 ? Infinity : 0,
+            },
+          ]
+        : []),
+    ];
+    // Each Migrator skips ids up to its own latest recorded id, regardless of name.
+    for (const { table, recorded, skipped } of ledgers) {
+      if (skipped.length > 0) {
+        return yield* new Migrator.MigrationError({
+          kind: "BadState",
+          message: `This database's migration history would skip required schema migrations: ${skipped.join(", ")}. The migrator skips every id up to the highest recorded id in ${table} (${latestId(recorded)}), regardless of name. It was probably written by a different build. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
+        });
       }
-      if (latestRecordedId > 0) {
-        yield* Effect.log(
-          `${DATABASE_MIGRATION_PROGRESS_MESSAGE} (${index + 1} of ${pending.length})`,
-        ).pipe(
-          Effect.annotateLogs({
-            migration: `${id}_${name}`,
-            progress: `${index + 1} of ${pending.length}`,
-          }),
+    }
+    const pending = ledgers.flatMap(({ table, entries, recorded, limit }) => {
+      const head = latestId(recorded);
+      return entries
+        .filter(([id]) => id > head && id <= limit)
+        .map(([id, name]) => ({ table, entries, id, name }));
+    });
+    if (!repairsHistory && pending.length > 0) {
+      yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
+    }
+
+    // One transaction per migration: an index build on a large database can take minutes, and a
+    // restart then resumes after the last finished migration instead of rolling all of them back.
+    const executedMigrations: Array<readonly [id: number, name: string]> = [...previewMigrations];
+    const migrations = previewMigrations.map(([id, name]) => `${id}_${name}`);
+    if (needsG3Mirror) {
+      migrations.push("Mirrored legacy 121_ProjectLeadThread to g3_sql_migrations");
+    }
+    yield* Effect.gen(function* () {
+      for (const [index, { id, name, table, entries }] of pending.entries()) {
+        const prefix = table === g3MigrationTable ? "g3_" : "";
+        if (Option.isSome(progress)) {
+          yield* Ref.set(progress.value.current, { current: index + 1, total: pending.length });
+        }
+        if (recorded.length > 0) {
+          yield* Effect.log(
+            `${DATABASE_MIGRATION_PROGRESS_MESSAGE} (${index + 1} of ${pending.length})`,
+          ).pipe(
+            Effect.annotateLogs({
+              migration: `${prefix}${id}_${name}`,
+              progress: `${index + 1} of ${pending.length}`,
+            }),
+          );
+        }
+        const step = run({ table, loader: makeMigrationLoader(entries, id) });
+        const retiresLegacyG3 =
+          table === upstreamMigrationTable &&
+          id === legacyG3MigrationId &&
+          recorded.some(isLegacyG3Migration);
+        // Retiring the receipt with the migration that replaces it keeps the upstream head >= 121.
+        const applied = yield* retiresLegacyG3
+          ? sql.withTransaction(Effect.andThen(retireLegacyG3Migration(), step))
+          : step;
+        executedMigrations.push(...applied);
+        migrations.push(
+          ...applied.map(([appliedId, appliedName]) => `${prefix}${appliedId}_${appliedName}`),
         );
       }
-      executedMigrations.push(...(yield* run({ loader: makeMigrationLoader(id) })));
-    }
-  }).pipe(
-    Effect.ensuring(Option.isSome(progress) ? Ref.set(progress.value.current, null) : Effect.void),
-  );
-  const migrations = executedMigrations.map(([id, name]) => `${id}_${name}`);
-  yield* migrations.length === 0
-    ? Effect.logDebug("Database schema is current")
-    : Effect.log(DATABASE_MIGRATIONS_FINISHED_MESSAGE).pipe(Effect.annotateLogs({ migrations }));
+    }).pipe(
+      Effect.ensuring(
+        Option.isSome(progress) ? Ref.set(progress.value.current, null) : Effect.void,
+      ),
+    );
+    yield* repairsHistory || pending.length > 0
+      ? Effect.log(DATABASE_MIGRATIONS_FINISHED_MESSAGE).pipe(Effect.annotateLogs({ migrations }))
+      : Effect.logDebug("Database schema is current");
 
-  const recorded = yield* sql<{
-    readonly migration_id: number;
-    readonly name: string;
-  }>`SELECT migration_id, name FROM effect_sql_migrations`;
-  const manifestNames = new Map<number, string>(migrationEntries.map(([id, name]) => [id, name]));
-  const divergent = recorded.flatMap((row) => {
-    const expected = manifestNames.get(row.migration_id);
-    if (expected === undefined) {
-      return [`${row.migration_id}:${row.name} (unknown to this build)`];
+    const manifestNames = new Map<number, string>(upstreamManifest);
+    const divergent = upstreamRecorded.flatMap(({ id, name }) => {
+      if (isLegacyG3Migration({ id, name })) return [];
+      const expected = manifestNames.get(id);
+      if (expected === undefined) {
+        return [`${id}:${name} (unknown to this build)`];
+      }
+      return expected === name ? [] : [`${id}:${name} (this build: ${expected})`];
+    });
+    if (divergent.length > 0) {
+      yield* Effect.logWarning(
+        "Database migration history diverges from this build; recorded migration ids are skipped, not reconciled by name.",
+      ).pipe(Effect.annotateLogs({ divergent }));
     }
-    return expected === row.name
-      ? []
-      : [`${row.migration_id}:${row.name} (this build: ${expected})`];
+    return executedMigrations;
   });
-  if (divergent.length > 0) {
-    yield* Effect.logWarning(
-      "Database migration history diverges from this build; recorded migration ids are skipped, not reconciled by name.",
-    ).pipe(Effect.annotateLogs({ divergent }));
-  }
-  return executedMigrations;
-});
+
+  return { hasPendingMigrations, runMigrations };
+}
+
+export const { hasPendingMigrations, runMigrations } = makeMigrations(migrationEntries);
