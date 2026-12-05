@@ -103,6 +103,7 @@ function makeRowProps(thread: SidebarThreadSummary) {
     variantAction: "settle" as const,
     settlementSupported: true,
     snoozeSupported: true,
+    multiplePullRequestsSupported: true,
     isPinned: false,
     dropVerb: null,
     sweepAction: null,

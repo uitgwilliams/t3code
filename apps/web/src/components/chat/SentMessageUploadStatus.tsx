@@ -1,4 +1,4 @@
-import { useGT } from "gt-react";
+import { part, plural, useGT } from "gt-react";
 import { useShallow } from "zustand/react/shallow";
 
 import { cn } from "../../lib/utils";
@@ -80,19 +80,21 @@ function uploadStatusLabel(
   const percent = `${summary.percent}%`;
   return summary.percent === 0
     ? imagesOnly
-      ? gt("Sending · uploading {count, plural, =1 {1 image} other {{count} images}}…", {
-          count,
-        })
-      : gt("Sending · uploading {count, plural, =1 {1 attachment} other {{count} attachments}}…", {
-          count,
-        })
+      ? gt`Sending · uploading ${plural(
+          { count },
+          { "=1": "1 image", other: part`${{ count }} images` },
+        )}…`
+      : gt`Sending · uploading ${plural(
+          { count },
+          { "=1": "1 attachment", other: part`${{ count }} attachments` },
+        )}…`
     : imagesOnly
-      ? gt("Sending · uploading {count, plural, =1 {1 image} other {{count} images}} ({percent})", {
-          count,
-          percent,
-        })
-      : gt(
-          "Sending · uploading {count, plural, =1 {1 attachment} other {{count} attachments}} ({percent})",
-          { count, percent },
-        );
+      ? gt`Sending · uploading ${plural(
+          { count },
+          { "=1": "1 image", other: part`${{ count }} images` },
+        )} (${{ percent }})`
+      : gt`Sending · uploading ${plural(
+          { count },
+          { "=1": "1 attachment", other: part`${{ count }} attachments` },
+        )} (${{ percent }})`;
 }

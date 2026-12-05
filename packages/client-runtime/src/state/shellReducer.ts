@@ -1,25 +1,16 @@
-import {
+import type {
   OrchestrationProjectShell,
+  OrchestrationV2ShellSnapshot,
+  OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
-  RepositoryIdentity,
-  ThreadPullRequestLink,
-  type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2ShellStreamItem,
 } from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
-
-const sameThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
-const sameProjectShell = Schema.toEquivalence(OrchestrationProjectShell);
-const sameLinks = Schema.toEquivalence(Schema.UndefinedOr(Schema.Array(ThreadPullRequestLink)));
-const sameRepositoryIdentity = Schema.toEquivalence(
-  Schema.UndefinedOr(Schema.NullOr(RepositoryIdentity)),
-);
+import { sameData } from "./sameData.ts";
 
 export function sameThreadPullRequests(
   left: OrchestrationV2ThreadShell["pullRequests"],
   right: OrchestrationV2ThreadShell["pullRequests"],
 ): boolean {
-  return left === right || sameLinks(left, right);
+  return left === right || sameData(left, right);
 }
 
 /**
@@ -40,7 +31,7 @@ export function reuseUnchangedThreadShells(
       thread.pullRequests === undefined && prior.pullRequests !== undefined
         ? { ...thread, pullRequests: prior.pullRequests }
         : thread;
-    const retained = sameThreadShell(prior, candidate) ? prior : candidate;
+    const retained = sameData(prior, candidate) ? prior : candidate;
     if (retained !== thread) changed = true;
     return retained;
   });
@@ -63,7 +54,7 @@ function updateExistingThreadById(
   if (updated === undefined) return threads;
   const index = threads.findIndex((candidate) => candidate.id === updated.id);
   if (index === -1) return threads;
-  if (sameThreadShell(threads[index]!, updated)) return threads;
+  if (sameData(threads[index]!, updated)) return threads;
   return threads.map((candidate, candidateIndex) =>
     candidateIndex === index ? updated : candidate,
   );
@@ -114,7 +105,7 @@ export function mergeShellSnapshotProjects(
       if (resolvedRootSet?.has(project.workspaceRoot) === true) {
         // Refreshes re-resolve every root; an unchanged identity keeps the project's identity
         // so every subscriber (each pull request row, the sidebar) skips re-rendering.
-        if (sameRepositoryIdentity(project.repositoryIdentity, candidate.repositoryIdentity)) {
+        if (sameData(project.repositoryIdentity, candidate.repositoryIdentity)) {
           return project;
         }
         return { ...project, repositoryIdentity: candidate.repositoryIdentity };
@@ -134,7 +125,7 @@ export function mergeShellSnapshotProjects(
   const projects = next.projects.map((project) => {
     const prior = previousById.get(project.id);
     const merged = retainRepositoryIdentity(prior, project);
-    return prior !== undefined && sameProjectShell(prior, merged) ? prior : merged;
+    return prior !== undefined && sameData(prior, merged) ? prior : merged;
   });
   const unchanged =
     projects.length === previous.projects.length &&
@@ -177,7 +168,7 @@ export function applyShellStreamEvent(
         threads.filter((thread) => thread.id !== event.thread.id);
       const nextThreadsBase =
         event.location === "active"
-          ? existing !== undefined && sameThreadShell(existing, event.thread)
+          ? existing !== undefined && sameData(existing, event.thread)
             ? snapshot.threads
             : upsertById(snapshot.threads, event.thread)
           : withoutThread(snapshot.threads);
@@ -256,7 +247,7 @@ export function applyShellStreamEvents(
   const updateExistingParent = (parent: OrchestrationV2ThreadShell | undefined) => {
     if (parent === undefined) return;
     const previousParent = threads.get(parent.id);
-    if (previousParent !== undefined && !sameThreadShell(previousParent, parent)) {
+    if (previousParent !== undefined && !sameData(previousParent, parent)) {
       threads.set(parent);
     }
   };
@@ -274,7 +265,7 @@ export function applyShellStreamEvents(
         const id = event.thread.id;
         if (event.location === "active") {
           const previous = threads.get(id);
-          if (previous === undefined || !sameThreadShell(previous, event.thread)) {
+          if (previous === undefined || !sameData(previous, event.thread)) {
             threads.set(event.thread);
           }
         } else {

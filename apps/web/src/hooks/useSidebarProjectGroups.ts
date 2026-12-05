@@ -13,7 +13,7 @@ import { useClientSettings } from "./useSettings";
 
 function useScratchProjectLabel() {
   const gt = useGT();
-  return gt("No project");
+  return gt`No project`;
 }
 
 export function useSidebarProjectGroups() {

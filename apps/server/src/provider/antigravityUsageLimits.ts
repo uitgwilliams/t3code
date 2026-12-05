@@ -1,259 +1,229 @@
-// @effect-diagnostics nodeBuiltinImport:off - The probe needs no-follow file opens and a bounded execFile timeout.
-import * as NodeChildProcess from "node:child_process";
-import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
-
-import type { ServerProviderUsageLimits } from "@t3tools/contracts";
+import type {
+  AntigravitySettings,
+  ServerProviderUsageLimits,
+  ServerProviderUsageWindow,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Clock from "effect/Clock";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
+import type * as Scope from "effect/Scope";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import type { AntigravityProfile } from "./antigravityAuthSupport.ts";
+import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
+import {
+  clampPercent,
+  makeUnavailableUsageLimits,
+  makeUsageLimits,
+} from "@t3tools/provider-core/server/usageLimits";
 
-const MAX_OUTPUT = 4 * 1024 * 1024;
-const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
-const COMMAND_TIMEOUT_MS = 20_000;
-const ENV_KEYS = ["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "XDG_RUNTIME_DIR"];
-const ACP_LOG = /^acp-server-(\d{8}_\d{6})-\d+\.log$/;
+import {
+  antigravityUsageEnvironment,
+  resolveAntigravityCaBundle,
+} from "./antigravityAuthSupport.ts";
+import type { AntigravityInstallationError } from "./AntigravityInstallation.ts";
 
-const UsageResponse = Schema.Struct({
-  status: Schema.Literal("SUCCESS"),
-  num_turns: Schema.Literal(0),
+/** The first release with `agy usage`. */
+const ANTIGRAVITY_USAGE_MIN_VERSION = "1.5.22";
+
+const UPDATE_MESSAGE = `Update Antigravity to ${ANTIGRAVITY_USAGE_MIN_VERSION} or newer to see limits.`;
+const SIGN_IN_MESSAGE = "Sign in with Google to see Antigravity limits.";
+const FAILED_MESSAGE = "Could not read Antigravity limits. Refresh provider status to retry.";
+
+const UsageBucket = Schema.Struct({
+  id: Schema.String,
+  name: Schema.optional(Schema.String),
+  window: Schema.optional(Schema.String),
+  remaining_fraction: Schema.optional(Schema.Number),
+  reset_time: Schema.optional(Schema.String),
+});
+
+const UsageOutput = Schema.Struct({
+  status: Schema.String,
   command: Schema.Struct({
     name: Schema.Literal("usage"),
     data: Schema.Struct({
       groups: Schema.Array(
         Schema.Struct({
-          buckets: Schema.Array(
-            Schema.Struct({
-              id: Schema.String,
-              window: Schema.String,
-              remaining_fraction: Schema.Finite,
-              reset_time: Schema.optional(Schema.String),
-              disabled: Schema.optional(Schema.Boolean),
-            }),
-          ),
+          name: Schema.optional(Schema.String),
+          buckets: Schema.optional(Schema.Array(UsageBucket)),
         }),
       ),
     }),
   }),
 });
+const decodeUsageOutput = Schema.decodeUnknownOption(Schema.fromJsonString(UsageOutput));
 
-const decode = Schema.decodeUnknownOption(Schema.fromJsonString(UsageResponse));
+const WINDOWS: Record<
+  string,
+  { kind: ServerProviderUsageWindow["kind"]; label: string; mins: number }
+> = {
+  "5h": { kind: "session", label: "5-hour", mins: 5 * 60 },
+  weekly: { kind: "weekly", label: "Weekly", mins: 7 * 24 * 60 },
+};
 
-export function parseAntigravityUsage(stdout: string) {
-  const response = Option.getOrUndefined(decode(stdout));
-  if (!response) return undefined;
-  const windows = new Map<string, ServerProviderUsageLimits["windows"][number]>();
-  let recognized = false;
-  for (const group of response.command.data.groups) {
-    for (const bucket of group.buckets) {
-      const weekly = bucket.window === "weekly";
-      if (!weekly && bucket.window !== "5h") continue;
-      const family =
-        bucket.id === `gemini-${bucket.window}`
-          ? "Gemini"
-          : bucket.id === `3p-${bucket.window}`
-            ? "Claude and GPT"
-            : null;
-      if (!family) continue;
-      recognized = true;
-      if (bucket.disabled) continue;
-      const reset = Date.parse(bucket.reset_time ?? "");
-      windows.set(bucket.id, {
+/** Maps `agy usage --json` output; groups such as Gemini and Claude/GPT are metered apart. */
+function antigravityUsageOutputToLimits(
+  stdout: string,
+  checkedAt: string,
+): ServerProviderUsageLimits {
+  const decoded = decodeUsageOutput(stdout.trim());
+  if (Option.isNone(decoded) || decoded.value.status !== "SUCCESS") {
+    return makeUnavailableUsageLimits({
+      checkedAt,
+      reason: "probeFailed",
+      message: FAILED_MESSAGE,
+    });
+  }
+  const windows: ServerProviderUsageWindow[] = [];
+  for (const group of decoded.value.command.data.groups) {
+    for (const bucket of group.buckets ?? []) {
+      const fraction = bucket.remaining_fraction;
+      if (fraction === undefined || !Number.isFinite(fraction)) continue;
+      const window = WINDOWS[bucket.window ?? ""];
+      const reset = DateTime.make(bucket.reset_time ?? "");
+      // An untouched bucket reports the Unix epoch: its window has not started.
+      const resetsAt =
+        Option.isSome(reset) && DateTime.toEpochMillis(reset.value) > 0
+          ? DateTime.formatIso(reset.value)
+          : undefined;
+      windows.push({
         id: bucket.id,
-        kind: weekly ? "weekly" : "session",
-        label: `${family} ${weekly ? "weekly" : "5h"}`,
-        usedPercent: Math.max(0, Math.min(100, Math.round((1 - bucket.remaining_fraction) * 100))),
-        windowDurationMins: weekly ? 10_080 : 300,
-        ...(Number.isFinite(reset) && reset !== 0 ? { resetsAt: bucket.reset_time } : {}),
+        kind: window?.kind ?? "other",
+        label: `${group.name?.trim() || "Antigravity"} · ${window?.label ?? (bucket.name?.trim() || "Quota")}`,
+        usedPercent: clampPercent((1 - fraction) * 100),
+        ...(resetsAt ? { resetsAt } : {}),
+        ...(window ? { windowDurationMins: window.mins } : {}),
       });
     }
   }
-  return recognized ? [...windows.values()] : undefined;
+  return windows.length > 0
+    ? makeUsageLimits({ checkedAt, windows })
+    : makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "probeFailed",
+        message: "Antigravity did not return usable quota information.",
+      });
 }
 
-export function antigravityLogEmail(text: string): string | undefined {
-  let email: string | undefined;
-  for (const match of text.matchAll(/applyAuthResult: email=([^\s,<>@]+@[^\s,<>@]+)/g)) {
-    email = match[1]?.toLowerCase();
-  }
-  return email;
-}
-
-async function readLogEmail(path: string) {
-  if (!NodeFS.constants.O_NOFOLLOW) return undefined;
-  const file = await NodeFSP.open(
-    path,
-    NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(function* (input: {
+  readonly profileDirectory: string;
+  readonly authMethod: AntigravitySettings["authMethod"];
+  readonly environment: NodeJS.ProcessEnv;
+  /** The executable sessions use, held for the duration of the read. */
+  readonly executable: Effect.Effect<
+    { readonly executablePath: string; readonly version: string | null },
+    AntigravityInstallationError,
+    Scope.Scope
+  >;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const caBundlePath = yield* resolveAntigravityCaBundle(
+    yield* HostProcess.Platform,
+    input.environment,
   );
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile()) return undefined;
-    const buffer = Buffer.alloc(Math.min(MAX_OUTPUT, stat.size));
-    const tailOffset = stat.size - buffer.length;
-    const tail = await file.read(buffer, 0, buffer.length, tailOffset);
-    const email = antigravityLogEmail(buffer.toString("utf8", 0, tail.bytesRead));
-    if (email || tailOffset === 0) return email;
-    const head = await file.read(buffer, 0, buffer.length, 0);
-    const headText = buffer.toString("utf8", 0, head.bytesRead);
-    return antigravityLogEmail(headText.slice(0, Math.max(0, headText.lastIndexOf("\n"))));
-  } finally {
-    await file.close();
-  }
-}
+  const tokenPath = path.join(input.profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+  const usageHome = path.join(input.profileDirectory, "usage-home");
+  const usageTokenPath = path.join(
+    usageHome,
+    ".gemini",
+    "antigravity-cli",
+    "antigravity-oauth-token",
+  );
 
-async function profileEmail(geminiHome: AntigravityProfile["geminiHome"]) {
-  const acp = NodePath.join(geminiHome, "antigravity-acp");
-  const log = NodePath.join(acp, "log");
-  for (const directory of [geminiHome, acp, log]) {
-    if (!(await NodeFSP.lstat(directory)).isDirectory()) return undefined;
-  }
-  const names = (await NodeFSP.readdir(log))
-    .filter((name) => ACP_LOG.test(name))
-    .sort()
-    .reverse();
-  const newest = names[0];
-  // The suffix is a process ID. Starts in the same second cannot be ordered reliably.
-  if (!newest || ACP_LOG.exec(newest)?.[1] === ACP_LOG.exec(names[1] ?? "")?.[1]) {
-    return undefined;
-  }
-  return readLogEmail(NodePath.join(log, newest));
-}
-
-class UsageSampleError extends Schema.TaggedError<UsageSampleError>()("UsageSampleError", {}) {}
-
-export function runCommand(
-  executable: string,
-  args: readonly string[],
-  options: NodeChildProcess.ExecFileOptionsWithStringEncoding,
-) {
-  return Effect.callback<{ stdout: string } | undefined>((resume) => {
-    const child = NodeChildProcess.execFile(executable, args, options, (error, stdout) => {
-      resume(Effect.succeed(error ? undefined : { stdout }));
-    });
-    // Wait for exit, not close: processes the CLI started can keep its output pipes open.
-    // A failed spawn emits error instead of exit.
-    const exited = new Promise<void>((resolve) => {
-      child.once("exit", () => resolve());
-      child.once("error", () => resolve());
-    });
-    child.stdin?.end();
-    return Effect.promise(() => {
-      child.kill("SIGKILL");
-      return exited;
-    });
-  });
-}
-
-export const makeAntigravityUsageProbe = Effect.fn("AntigravityUsageLimits.make")(function* (
-  home: string,
-  environment: NodeJS.ProcessEnv,
-  run: typeof runCommand = runCommand,
-) {
-  const platform = yield* HostProcess.Platform;
-  const gate = yield* Semaphore.make(1);
-  const cache = new Map<
-    string,
-    { at: number; sample: Effect.Success<ReturnType<typeof sample>> }
-  >();
-  const env: NodeJS.ProcessEnv = { HOME: home, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
-  for (const key of ENV_KEYS) {
-    if (environment[key] !== undefined) env[key] = environment[key];
-  }
-
-  function sample(executable: string) {
-    return Effect.acquireUseRelease(
-      Effect.tryPromise({
-        try: () => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-agy-usage-")),
-        catch: () => new UsageSampleError(),
-      }),
-      (cwd) =>
-        Effect.gen(function* () {
-          const log = NodePath.join(cwd, "usage.log");
-          yield* Effect.tryPromise({
-            try: async () => {
-              await (await NodeFSP.open(log, "wx", 0o600)).close();
-            },
-            catch: () => new UsageSampleError(),
-          }).pipe(Effect.uninterruptible);
-          const output = yield* run(
-            executable,
-            ["--log-file", log, "-p", "/usage", "--output-format", "json"],
-            {
-              cwd,
-              env,
-              encoding: "utf8",
-              timeout: COMMAND_TIMEOUT_MS,
-              killSignal: "SIGKILL",
-              maxBuffer: MAX_OUTPUT,
-            },
-          );
-          if (!output) return undefined;
-          const windows = parseAntigravityUsage(output.stdout);
-          if (!windows) return undefined;
-          return {
-            windows,
-            email: yield* Effect.tryPromise({
-              try: () => readLogEmail(log),
-              catch: () => new UsageSampleError(),
-            }).pipe(Effect.uninterruptible),
-          };
-        }),
-      (cwd) =>
-        Effect.tryPromise({
-          try: () => NodeFSP.rm(cwd, { recursive: true, force: true }),
-          catch: () => new UsageSampleError(),
-        }),
-    ).pipe(Effect.orElseSucceed(() => undefined));
-  }
-
-  return Effect.fn("AntigravityUsageLimits.probe")(function* (
-    executable: string,
-    geminiHome: string,
-  ) {
-    const at = yield* Clock.currentTimeMillis;
-    const unavailable = (message: string): ServerProviderUsageLimits => ({
-      source: "agy-cli",
-      checkedAt: DateTime.formatIso(DateTime.makeUnsafe(at)),
-      windows: [],
-      unavailable: { reason: "probeFailed", message },
-    });
-    if (platform === "win32") {
-      return unavailable("Antigravity usage limits are not supported on Windows yet.");
+  const read = Effect.gen(function* () {
+    const checkedAt = DateTime.formatIso(yield* DateTime.now);
+    // API-key and Agent Platform sign-ins have no account quota.
+    if (input.authMethod !== "oauth-personal" && input.authMethod !== "oauth-business") {
+      return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
     }
-    const readProfile = Effect.promise(() => profileEmail(geminiHome).catch(() => undefined));
-    const before = yield* readProfile;
-    if (!before) return unavailable("Could not verify the Antigravity instance account.");
-    const reading = yield* gate.withPermits(1)(
-      Effect.gen(function* () {
-        const now = yield* Clock.currentTimeMillis;
-        const cached = cache.get(executable);
-        if (cached && now - cached.at < REFRESH_INTERVAL_MS) return cached;
-        const reading = { at: now, sample: yield* sample(executable) };
-        cache.set(executable, reading);
-        return reading;
+    if (!(yield* fs.exists(tokenPath))) {
+      yield* fs.remove(usageTokenPath, { force: true });
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: SIGN_IN_MESSAGE,
+      });
+    }
+    const executable = yield* input.executable;
+    if (
+      executable.version !== null &&
+      compareSemverVersions(executable.version, ANTIGRAVITY_USAGE_MIN_VERSION) < 0
+    ) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: UPDATE_MESSAGE,
+      });
+    }
+    // Copy each time so the read follows the instance's current sign-in, not an older account.
+    yield* fs.makeDirectory(path.dirname(usageTokenPath), { recursive: true, mode: 0o700 });
+    yield* fs.copyFile(tokenPath, usageTokenPath);
+    yield* fs.chmod(usageTokenPath, 0o600);
+    const child = yield* spawner.spawn(
+      ChildProcess.make(executable.executablePath, ["usage", "--json"], {
+        cwd: usageHome,
+        env: antigravityUsageEnvironment(input.environment, usageHome, caBundlePath),
+        extendEnv: false,
+        shell: false,
+        stdin: "ignore",
       }),
     );
-    if (!reading.sample) return unavailable("Could not read usage from the Antigravity CLI.");
-    if (!reading.sample.email) return unavailable("Could not verify the Antigravity CLI account.");
-    const after = yield* readProfile;
-    if (!after || after !== before) {
-      return unavailable("Could not verify the Antigravity instance account.");
+    const [stdout, stderr, exitCode] = yield* Effect.all(
+      [
+        collectUint8StreamText({ stream: child.stdout, maxBytes: 256 * 1024 }),
+        collectUint8StreamText({ stream: child.stderr, maxBytes: 16 * 1024 }),
+        child.exitCode,
+      ],
+      { concurrency: "unbounded" },
+    );
+    if (Number(exitCode) === 0) return antigravityUsageOutputToLimits(stdout.text, checkedAt);
+    if (/please sign in/i.test(stderr.text)) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: SIGN_IN_MESSAGE,
+      });
     }
-    if (after !== reading.sample.email) {
-      return unavailable("Antigravity CLI is signed into a different account.");
+    // A PATH or custom executable has no known version until it rejects the subcommand.
+    if (/unexpected argument "usage"/.test(stderr.text)) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: UPDATE_MESSAGE,
+      });
     }
-    return {
-      source: "agy-cli",
-      checkedAt: DateTime.formatIso(DateTime.makeUnsafe(reading.at)),
-      windows: reading.sample.windows,
-    } satisfies ServerProviderUsageLimits;
+    return yield* Effect.logWarning("Antigravity usage read failed.", {
+      exitCode: Number(exitCode),
+    }).pipe(
+      Effect.as(
+        makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed", message: FAILED_MESSAGE }),
+      ),
+    );
   });
+
+  return {
+    probe: read.pipe(
+      Effect.scoped,
+      Effect.timeout("30 seconds"),
+      Effect.catch(() =>
+        Effect.map(DateTime.now, (now) =>
+          makeUnavailableUsageLimits({
+            checkedAt: DateTime.formatIso(now),
+            reason: "probeFailed",
+            message: FAILED_MESSAGE,
+          }),
+        ),
+      ),
+    ),
+    // Sign-out removes the copied credential with the instance's own.
+    clear: fs.remove(usageTokenPath, { force: true }).pipe(Effect.ignore),
+  };
 });

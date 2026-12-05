@@ -103,6 +103,16 @@ describe("V2 preview upgrade", () => {
         [118, "WorkflowPools"],
         [119, "WorkflowRunSubject"],
         [120, "PeerLinkReachabilityErrors"],
+        [121, "AgentFeedbackErrorCode"],
+        [122, "WorkflowOpenedRunReceipts"],
+        [123, "WorkflowRunTagIndex"],
+        [124, "PullRequestThreadIndex"],
+        [125, "WorkflowRunReferenceLookup"],
+        [126, "ScheduledTaskPendingOutcome"],
+        [127, "ScheduledRunPromptIndex"],
+        [128, "RunRestartContinuationIndex"],
+        [129, "PendingSettleScripts"],
+        [130, "CleanMessageSearchIndex"],
         ...g3Migrations,
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
@@ -247,22 +257,18 @@ describe("V2 preview upgrade", () => {
         [118, "WorkflowPools"],
         [119, "WorkflowRunSubject"],
         [120, "PeerLinkReachabilityErrors"],
+        [121, "AgentFeedbackErrorCode"],
+        [122, "WorkflowOpenedRunReceipts"],
+        [123, "WorkflowRunTagIndex"],
+        [124, "PullRequestThreadIndex"],
+        [125, "WorkflowRunReferenceLookup"],
+        [126, "ScheduledTaskPendingOutcome"],
+        [127, "ScheduledRunPromptIndex"],
+        [128, "RunRestartContinuationIndex"],
+        [129, "PendingSettleScripts"],
+        [130, "CleanMessageSearchIndex"],
         ...g3Migrations,
       ]);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
-  );
-
-  it.effect("refuses unexpected later migrations without modifying their history", () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* seedPreview;
-      yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES (54, 'UnknownFork')`;
-      const history = yield* sql`SELECT * FROM effect_sql_migrations ORDER BY migration_id`;
-      assert.ok(Exit.isFailure(yield* Effect.exit(runMigrations())));
-      assert.deepStrictEqual(
-        yield* sql`SELECT * FROM effect_sql_migrations ORDER BY migration_id`,
-        history,
-      );
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });

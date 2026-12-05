@@ -59,7 +59,7 @@ export function ThreadLeadRunBanner(props: {
             size="compact"
             tone="secondary"
             fullWidth
-            label={gt("Send here")}
+            label={gt`Send here`}
             onPress={props.onUnlock}
           />
         </View>
@@ -69,7 +69,7 @@ export function ThreadLeadRunBanner(props: {
               size="compact"
               tone="primary"
               fullWidth
-              label={gt("Message lead")}
+              label={gt`Message lead`}
               onPress={props.onMessageLead}
             />
           </View>
@@ -91,7 +91,7 @@ export function ThreadLeadDirectNotice(props: { readonly onLock: () => void }) {
       <AppText textRole="caption" className="min-w-0 flex-1 text-warning-foreground">
         <T>Direct to this thread: typed and dictated messages go here with !direct.</T>
       </AppText>
-      <Button size="compact" tone="text" label={gt("Back to lead")} onPress={props.onLock} />
+      <Button size="compact" tone="text" label={gt`Back to lead`} onPress={props.onLock} />
     </View>
   );
 }

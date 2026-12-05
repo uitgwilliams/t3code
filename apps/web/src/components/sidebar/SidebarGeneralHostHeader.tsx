@@ -107,7 +107,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
       ? {
           key: "working",
           count: working,
-          label: gt("{count} working", { count: working }),
+          label: gt`${{ count: working }} working`,
           Icon: CircleDashedIcon,
           iconClassName: "text-info-foreground",
         }
@@ -116,7 +116,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
       ? {
           key: "waiting",
           count: waiting,
-          label: gt("{count} waiting", { count: waiting }),
+          label: gt`${{ count: waiting }} waiting`,
           Icon: CircleAlertIcon,
           iconClassName: "text-warning-foreground",
         }
@@ -125,7 +125,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
       ? {
           key: "done",
           count: done,
-          label: gt("{count} done", { count: done }),
+          label: gt`${{ count: done }} done`,
           Icon: CircleCheckIcon,
           iconClassName: "text-success-foreground",
         }
@@ -134,7 +134,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
       ? {
           key: "failed",
           count: failed,
-          label: gt("{count} failed", { count: failed }),
+          label: gt`${{ count: failed }} failed`,
           Icon: CircleAlertIcon,
           iconClassName: "text-error-foreground",
         }
@@ -190,19 +190,19 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
 
   const connectionStatusLabel = (() => {
     if (connectionState === "online") return null;
-    if (connectionState === "connecting") return gt("Connecting");
-    if (connectionState === "reconnecting") return gt("Reconnecting");
+    if (connectionState === "connecting") return gt`Connecting`;
+    if (connectionState === "reconnecting") return gt`Reconnecting`;
     if (host.lastSeenAt === null) {
-      return gt("Offline");
+      return gt`Offline`;
     }
     const age = compactSidebarTimeLabel(host.lastSeenAt, Date.parse(`${nowMinute}:00.000Z`), m);
     if (!age) {
-      return gt("Offline");
+      return gt`Offline`;
     }
-    if (age === m(msg("now", { $context: "relative time" }))) {
-      return gt("Offline · seen just now");
+    if (age === m(msg({ context: "relative time" })`now`)) {
+      return gt`Offline · seen just now`;
     }
-    return gt("Offline · seen {age} ago", { age });
+    return gt`Offline · seen ${{ age }} ago`;
   })();
 
   return (
