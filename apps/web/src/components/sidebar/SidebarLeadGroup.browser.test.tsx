@@ -6,16 +6,11 @@ import { userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { makeThreadFixture } from "../../test-fixtures";
 import { LeadMissingBadge, SidebarLeadGroup } from "./SidebarLeadGroup";
-import {
-  LEAD_PROJECT_THREADS_PREVIEW_COUNT,
-  planSidebarLeadGroups,
-  projectLeadThreadKey,
-  visibleLeadHub,
-} from "./projectLead.logic";
+import { planSidebarLeadGroups, projectLeadThreadKey, visibleLeadHub } from "./projectLead.logic";
 
 const NOW = "2026-11-30T19:00:00.000Z";
 
-it("renders Subagents and Project threads sub-groups, toggles both, and caps Project threads with Show more", async () => {
+it("shows one newest-first page of workers and project threads plus older live rows", async () => {
   const lead = makeThreadFixture({ id: ThreadId.make("test-lead-group"), title: "G3 PM" });
   const leadRowKey = projectLeadThreadKey(lead);
   const workingWorker = makeThreadFixture({
@@ -37,7 +32,7 @@ it("renders Subagents and Project threads sub-groups, toggles both, and caps Pro
     title: "Needs input worker",
     delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
     hasPendingUserInput: true,
-    updatedAt: "2026-11-30T18:50:00.000Z",
+    updatedAt: "2026-11-30T18:30:00.000Z",
   });
   const finishedWorker = makeThreadFixture({
     id: ThreadId.make("test-worker-done"),
@@ -45,14 +40,13 @@ it("renders Subagents and Project threads sub-groups, toggles both, and caps Pro
     delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
     updatedAt: "2026-11-30T18:45:00.000Z",
   });
-  const projectThreads = Array.from(
-    { length: LEAD_PROJECT_THREADS_PREVIEW_COUNT + 2 },
-    (_, index) =>
-      makeThreadFixture({
-        id: ThreadId.make(`test-proj-thread-${index}`),
-        title: `Project thread ${index}`,
-        updatedAt: `2026-11-30T18:${String(40 - index).padStart(2, "0")}:00.000Z`,
-      }),
+  const projectThreads = Array.from({ length: 7 }, (_, index) =>
+    makeThreadFixture({
+      id: ThreadId.make(`test-proj-thread-${index}`),
+      title: `Project thread ${index}`,
+      updatedAt: `2026-11-30T18:${String(40 - index).padStart(2, "0")}:00.000Z`,
+      latestUserMessageAt: index === 0 ? "2026-11-30T18:55:00.000Z" : null,
+    }),
   );
 
   const project = {
@@ -76,9 +70,7 @@ it("renders Subagents and Project threads sub-groups, toggles both, and caps Pro
 
   function Group() {
     const [expanded, setExpanded] = useState(false);
-    const [subagentsExpanded, setSubagentsExpanded] = useState(true);
-    const [projectThreadsExpanded, setProjectThreadsExpanded] = useState(true);
-    const [showAllProjectThreads, setShowAllProjectThreads] = useState(false);
+    const [showAll, setShowAll] = useState(false);
     return (
       <ul>
         <SidebarLeadGroup
@@ -86,22 +78,15 @@ it("renders Subagents and Project threads sub-groups, toggles both, and caps Pro
           leadRowKey={leadRowKey}
           display={{
             expanded,
-            subagentsExpanded,
-            projectThreadsExpanded,
-            showAllProjectThreads,
             ...visibleLeadHub(group, {
               currentThreadKey: projectLeadThreadKey(workingWorker),
               expanded,
-              subagentsExpanded,
-              projectThreadsExpanded,
-              showAllProjectThreads,
+              showAll,
               now: NOW,
             }),
           }}
           onToggle={() => setExpanded(!expanded)}
-          onToggleSubagents={() => setSubagentsExpanded(!subagentsExpanded)}
-          onToggleProjectThreads={() => setProjectThreadsExpanded(!projectThreadsExpanded)}
-          onToggleShowAllProjectThreads={() => setShowAllProjectThreads(!showAllProjectThreads)}
+          onToggleShowAll={() => setShowAll(!showAll)}
           renderLead={({ toggle, summary }) => (
             <li>
               {toggle}
@@ -142,7 +127,7 @@ it("renders Subagents and Project threads sub-groups, toggles both, and caps Pro
   await expect
     .element(
       screen.getByRole("img", {
-        name: `${LEAD_PROJECT_THREADS_PREVIEW_COUNT + 2} project threads`,
+        name: "7 project threads",
       }),
     )
     .toBeVisible();
@@ -152,29 +137,33 @@ it("renders Subagents and Project threads sub-groups, toggles both, and caps Pro
 
   await toggle.click();
   await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
-  await expect.element(screen.getByRole("button", { name: "Subagents" })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Subagents" })).not.toBeInTheDocument();
   await expect
-    .element(
-      screen.getByRole("button", {
-        name: `Project threads · ${LEAD_PROJECT_THREADS_PREVIEW_COUNT + 2}`,
-      }),
-    )
-    .toBeVisible();
-  await expect.element(screen.getByText("Needs input worker")).toBeVisible();
-  await expect.element(screen.getByText("Project thread 4")).toBeVisible();
-  await expect.element(screen.getByText("Project thread 5")).not.toBeInTheDocument();
+    .element(screen.getByRole("button", { name: /^Project threads · / }))
+    .not.toBeInTheDocument();
+  await expect.element(screen.getByText("Project thread 1")).toBeVisible();
+  expect(
+    screen
+      .getByRole("listitem")
+      .elements()
+      .slice(1, -1)
+      .map((row) => row.textContent),
+  ).toEqual([
+    "Open worker",
+    "Project thread 0",
+    "Finished worker",
+    "Project thread 1",
+    "Project thread 2",
+    "Needs input worker",
+  ]);
+  await expect.element(screen.getByText("Project thread 3")).not.toBeInTheDocument();
 
-  await screen.getByRole("button", { name: "Show 2 more" }).click();
+  await screen.getByRole("button", { name: "Show 4 more" }).click();
   await expect.element(screen.getByText("Project thread 6")).toBeVisible();
-  await expect.element(screen.getByRole("button", { name: "Show less" })).toBeVisible();
 
   await screen.getByRole("button", { name: "Show less" }).click();
   await expect.element(screen.getByText("Project thread 6")).not.toBeInTheDocument();
-
-  // Collapsing Subagents hides non-route subagents while retaining active route worker.
-  await screen.getByRole("button", { name: "Subagents" }).click();
-  await expect.element(screen.getByText("Needs input worker")).not.toBeInTheDocument();
-  await expect.element(screen.getByText("Open worker")).toBeVisible();
+  await expect.element(screen.getByText("Needs input worker")).toBeVisible();
 
   (toggle.element() as HTMLElement).focus();
   await userEvent.keyboard("{ArrowLeft}");
@@ -233,22 +222,15 @@ it("keeps collapsed PM done count visible from server unsettledFinishedSubagentC
             shellOmitsIdleSubagents
             display={{
               expanded: false,
-              subagentsExpanded: true,
-              projectThreadsExpanded: true,
-              showAllProjectThreads: false,
               ...visibleLeadHub(group, {
                 currentThreadKey: null,
                 expanded: false,
-                subagentsExpanded: true,
-                projectThreadsExpanded: true,
-                showAllProjectThreads: false,
+                showAll: false,
                 now: NOW,
               }),
             }}
             onToggle={() => {}}
-            onToggleSubagents={() => {}}
-            onToggleProjectThreads={() => {}}
-            onToggleShowAllProjectThreads={() => {}}
+            onToggleShowAll={() => {}}
             renderLead={({ toggle, summary }) => (
               <li>
                 {toggle}

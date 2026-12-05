@@ -1350,7 +1350,7 @@ it.each(["folder", "settled"] as const)(
         `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(olderWorker.environmentId, olderWorker.id))}"]`,
       );
       expect(workerRow?.getAttribute("data-sidebar-parent")).toBe(
-        `${scopedThreadKey(scopeThreadRef(olderLead.environmentId, olderLead.id))}:subagents`,
+        scopedThreadKey(scopeThreadRef(olderLead.environmentId, olderLead.id)),
       );
       await screen.getByRole("button", { name: "Show 5 more" }).click();
       await expect.element(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
@@ -1777,7 +1777,7 @@ describe("PM sidebar redesign", () => {
     await expect.element(screen.getByText(worker.title, { exact: true })).toBeVisible();
     expect(useUiStateStore.getState().projectExpandedById[`lead:${pmKey}`]).toBe(true);
 
-    // ArrowLeft on focused PM collapses without navigating; ArrowRight expands and enters sub-groups & children.
+    // ArrowLeft on focused PM collapses without navigating; ArrowRight expands and moves directly to the first child.
     const pmRowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${pmKey}"]`)!;
     expect(pmRowEl.getAttribute("aria-label")).toContain("Router PM");
     pmRowEl.focus();
@@ -1794,19 +1794,14 @@ describe("PM sidebar redesign", () => {
     expect(document.activeElement).toBe(pmRowEl);
 
     await userEvent.keyboard("{ArrowRight}");
-    expect(document.activeElement?.getAttribute("data-sidebar-row")).toBe(`${pmKey}:subagents`);
-
-    await userEvent.keyboard("{ArrowRight}");
     expect(document.activeElement?.getAttribute("data-sidebar-row")).toBe(workerKey);
 
     await userEvent.keyboard("{ArrowLeft}");
-    expect(document.activeElement?.getAttribute("data-sidebar-row")).toBe(`${pmKey}:subagents`);
+    expect(document.activeElement?.getAttribute("data-sidebar-row")).toBe(pmKey);
 
     await userEvent.keyboard("{ArrowLeft}");
-    expect(document.activeElement?.getAttribute("aria-expanded")).toBe("false");
-    await userEvent.keyboard("{ArrowLeft}");
     expect(document.activeElement).toBe(pmRowEl);
-    await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
   });
 
   it("aligns columns across PM, nested workers, and pinned rows and renders Claude, Codex, and Antigravity icons", async () => {
@@ -2024,7 +2019,7 @@ describe("PM sidebar redesign", () => {
   });
 
   it.each([false, true])(
-    "groups human threads and schedules holders under the PM hub Project threads sub-group with folders=%s",
+    "groups workers, human threads, and schedule holders directly under the PM with folders=%s",
     async (folders) => {
       using stack = new DisposableStack();
       const previousSettings = getClientSettings();
@@ -2090,10 +2085,12 @@ describe("PM sidebar redesign", () => {
 
       const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
       await screen.getByRole("button", { name: "Toggle project lead group" }).click();
-      await expect.element(screen.getByRole("button", { name: "Subagents" })).toBeVisible();
+      await expect
+        .element(screen.getByRole("button", { name: "Subagents" }))
+        .not.toBeInTheDocument();
       await expect
         .element(screen.getByRole("button", { name: "Project threads · 3" }))
-        .toBeVisible();
+        .not.toBeInTheDocument();
       await expect.element(screen.getByText("Fix CI", { exact: true })).toBeVisible();
       await expect.element(screen.getByText(human.title, { exact: true })).toBeVisible();
       await expect.element(screen.getByText(holder.title, { exact: true })).toBeVisible();
@@ -2103,13 +2100,13 @@ describe("PM sidebar redesign", () => {
       const workerRow = screen.container.querySelector<HTMLElement>(
         `[data-sidebar-row="${workerKey}"]`,
       );
-      expect(workerRow?.getAttribute("data-sidebar-parent")).toBe(`${pmKey}:subagents`);
+      expect(workerRow?.getAttribute("data-sidebar-parent")).toBe(pmKey);
 
       const holderKey = scopedThreadKey(scopeThreadRef(holder.environmentId, holder.id));
       const holderRow = screen.container.querySelector<HTMLElement>(
         `[data-sidebar-row="${holderKey}"]`,
       );
-      expect(holderRow?.getAttribute("data-sidebar-parent")).toBe(`${pmKey}:threads`);
+      expect(holderRow?.getAttribute("data-sidebar-parent")).toBe(pmKey);
       expect(
         holderRow?.querySelector('[data-testid="project-thread-schedule-icon"]'),
       ).not.toBeNull();
@@ -2258,7 +2255,7 @@ describe("sidebar folder ordering", () => {
 });
 
 describe("PM sidebar hub", () => {
-  it("groups PM Subagents and Project threads, caps nesting at level 3 with L4+ chips, and enforces both retention modes", async () => {
+  it("pages one PM list while preserving nesting and both retention modes", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     const { projectExpandedById } = useUiStateStore.getState();
@@ -2408,9 +2405,9 @@ describe("PM sidebar hub", () => {
       ...threadShell(active.id, 420),
       title: "Gradle cache warmup",
       delegatedFrom: {
-        environmentId: projectThreads[2]!.environmentId,
-        threadId: projectThreads[2]!.id,
-        title: projectThreads[2]!.title,
+        environmentId: projectThreads[5]!.environmentId,
+        threadId: projectThreads[5]!.id,
+        title: projectThreads[5]!.title,
       },
       runtime: runningRuntime,
       updatedAt: "2026-11-30T18:55:00.000Z",
@@ -2447,15 +2444,6 @@ describe("PM sidebar hub", () => {
     const pmRow = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${pmKey}"]`)!;
     expect(pmRow.getAttribute("aria-label")).toContain("G3 PM");
 
-    // Two sub-groups: Subagents on top, Project threads below with 5-thread cap + Show 1 more.
-    const subagentsBtn = screen.getByRole("button", { name: "Subagents" });
-    const threadsBtn = screen.getByRole("button", { name: "Project threads · 6" });
-    await expect.element(subagentsBtn).toBeVisible();
-    await expect.element(threadsBtn).toBeVisible();
-    expect(subagentsBtn.element().compareDocumentPosition(threadsBtn.element())).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
-    );
-
     // Nesting depths 1..3 step in; depth 4 stays capped at visual depth 3 with L4 chip.
     const rowOf = (t: Pick<EnvironmentThreadShell, "environmentId" | "id">) =>
       screen.container.querySelector<HTMLElement>(
@@ -2468,12 +2456,9 @@ describe("PM sidebar hub", () => {
     expect(rowOf(l4).getAttribute("data-nesting-depth")).toBe("4");
     expect(rowOf(l4).querySelector('[data-testid="subagent-depth-chip"]')?.textContent).toBe("L4");
 
-    // Retention: finished delegated worker stays 45m later with dimmed check + "to settle" chip; settled worker is dropped.
-    const awaitingRow = rowOf(awaitingSettleWorker);
-    expect(awaitingRow.getAttribute("data-dimmed")).toBe("true");
-    expect(awaitingRow.querySelector('[data-testid="subagent-to-settle-chip"]')?.textContent).toBe(
-      "to settle",
-    );
+    await expect
+      .element(screen.getByText(awaitingSettleWorker.title, { exact: true }))
+      .not.toBeInTheDocument();
     await expect
       .element(screen.getByText(settledWorker.title, { exact: true }))
       .not.toBeInTheDocument();
@@ -2486,18 +2471,33 @@ describe("PM sidebar hub", () => {
       .element(screen.getByText(expiredInProcess.title, { exact: true }))
       .not.toBeInTheDocument();
 
-    // Project threads cap at 5 newest + Show 1 more; project thread's own subagent nests under it.
     await expect.element(screen.getByText("Project chat 1", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Project chat 6", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText(projectThreadChild.title, { exact: true })).toBeVisible();
     await expect
-      .element(screen.getByText("Project chat 6", { exact: true }))
+      .element(screen.getByText("Project chat 5", { exact: true }))
       .not.toBeInTheDocument();
+
+    const olderParent = rowOf(projectThreads[5]!);
     const nestedUnderProjectThread = rowOf(projectThreadChild);
     expect(nestedUnderProjectThread.getAttribute("data-sidebar-parent")).toBe(
-      scopedThreadKey(scopeThreadRef(projectThreads[2]!.environmentId, projectThreads[2]!.id)),
+      olderParent.getAttribute("data-sidebar-row"),
     );
     expect(nestedUnderProjectThread.getAttribute("data-visual-depth")).toBe("2");
-    await screen.getByRole("button", { name: "Show 1 more" }).click();
-    await expect.element(screen.getByText("Project chat 6", { exact: true })).toBeVisible();
+    olderParent.focus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(nestedUnderProjectThread);
+
+    await screen.getByRole("button", { name: "Show 3 more" }).click();
+    await expect.element(screen.getByText("Project chat 5", { exact: true })).toBeVisible();
+    const awaitingRow = rowOf(awaitingSettleWorker);
+    expect(awaitingRow.getAttribute("data-dimmed")).toBe("true");
+    expect(awaitingRow.querySelector('[data-testid="subagent-to-settle-chip"]')?.textContent).toBe(
+      "to settle",
+    );
+    await expect
+      .element(screen.getByText(settledWorker.title, { exact: true }))
+      .not.toBeInTheDocument();
   });
 
   it("renders General with Server and MacBook host sub-headers without per-host +, 3-chat cap, and dimmed offline host", async () => {

@@ -10,7 +10,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { makeThreadFixture } from "../../test-fixtures";
 import {
   LEAD_IN_PROCESS_RETENTION_MS,
-  LEAD_PROJECT_THREADS_PREVIEW_COUNT,
+  LEAD_HUB_PREVIEW_COUNT,
   compareLeadMembers,
   countLeadHubStates,
   displayProjectLeadTitle,
@@ -274,9 +274,7 @@ describe("project lead hub groups", () => {
     const visible = visibleLeadHub(group, {
       currentThreadKey: null,
       expanded: true,
-      subagentsExpanded: true,
-      projectThreadsExpanded: true,
-      showAllProjectThreads: false,
+      showAll: false,
       now,
     });
     expect(visible.counts).toEqual({
@@ -286,67 +284,206 @@ describe("project lead hub groups", () => {
       live: 1,
       projectThreads: 2,
     });
-    expect(
-      countLeadHubStates(visible.visibleSubagents, visible.visibleProjectThreads.length),
-    ).toEqual(visible.counts);
   });
 
-  it("caps Project threads at 5 newest, retains open route thread, and reveals hidden threads on showAll", () => {
+  it("retains the open branch beyond the combined preview limit", () => {
     const project = makeProject();
-    const projectThreads = Array.from(
-      { length: LEAD_PROJECT_THREADS_PREVIEW_COUNT + 2 },
-      (_, index) =>
-        makeThreadFixture({
-          id: ThreadId.make(`proj-thread-${index}`),
-          updatedAt: `2026-11-30T1${9 - index}:00:00.000Z`,
-        }),
+    const projectThreads = Array.from({ length: LEAD_HUB_PREVIEW_COUNT + 2 }, (_, index) =>
+      makeThreadFixture({
+        id: ThreadId.make(`proj-thread-${index}`),
+        updatedAt: `2026-11-30T1${9 - index}:00:00.000Z`,
+      }),
     );
+    const tailParent = {
+      ...worker,
+      updatedAt: "2026-11-30T12:00:00.000Z",
+    };
+    const tailChild = {
+      ...worker,
+      id: ThreadId.make("routed-nested-worker"),
+      delegatedFrom: {
+        environmentId: tailParent.environmentId,
+        threadId: tailParent.id,
+        title: tailParent.title,
+      },
+    };
     const planned = planSidebarLeadGroups({
       configuredProjects: [project],
-      threads: [lead, ...projectThreads],
+      threads: [lead, ...projectThreads, tailParent, tailChild],
       renderedThreads: [lead],
       now,
       folderMode: true,
     });
     const group = planned.byLead.get(projectLeadThreadKey(lead))!;
-    const tailKey = projectLeadThreadKey(projectThreads[LEAD_PROJECT_THREADS_PREVIEW_COUNT + 1]!);
+    const tailKey = projectLeadThreadKey(tailChild);
 
     const collapsed = visibleLeadHub(group, {
       currentThreadKey: tailKey,
       expanded: false,
-      subagentsExpanded: true,
-      projectThreadsExpanded: true,
-      showAllProjectThreads: false,
+      showAll: false,
       now,
     });
-    expect(collapsed.visibleProjectThreads.map((item) => item.thread.id)).toEqual([
-      projectThreads[LEAD_PROJECT_THREADS_PREVIEW_COUNT + 1]!.id,
+    expect(collapsed.visibleThreads.map((thread) => thread.id)).toEqual([
+      tailParent.id,
+      tailChild.id,
     ]);
-    expect(collapsed.hiddenProjectThreadCount).toBe(0);
+    expect(collapsed.hiddenCount).toBe(0);
 
     const expanded = visibleLeadHub(group, {
       currentThreadKey: tailKey,
       expanded: true,
-      subagentsExpanded: true,
-      projectThreadsExpanded: true,
-      showAllProjectThreads: false,
+      showAll: false,
       now,
     });
-    expect(expanded.visibleProjectThreads).toHaveLength(LEAD_PROJECT_THREADS_PREVIEW_COUNT + 1);
-    expect(expanded.hiddenProjectThreadCount).toBe(1);
-    expect(expanded.canShowLessProjectThreads).toBe(false);
+    expect(expanded.visibleRows).toHaveLength(LEAD_HUB_PREVIEW_COUNT + 1);
+    expect(expanded.visibleThreads.slice(-2).map((thread) => thread.id)).toEqual([
+      tailParent.id,
+      tailChild.id,
+    ]);
+    expect(expanded.hiddenCount).toBe(2);
+    expect(expanded.canShowLess).toBe(false);
 
     const expandedAll = visibleLeadHub(group, {
       currentThreadKey: tailKey,
       expanded: true,
-      subagentsExpanded: true,
-      projectThreadsExpanded: true,
-      showAllProjectThreads: true,
+      showAll: true,
       now,
     });
-    expect(expandedAll.visibleProjectThreads).toHaveLength(projectThreads.length);
-    expect(expandedAll.hiddenProjectThreadCount).toBe(0);
-    expect(expandedAll.canShowLessProjectThreads).toBe(true);
+    expect(expandedAll.visibleRows).toHaveLength(projectThreads.length + 1);
+    expect(expandedAll.hiddenCount).toBe(0);
+    expect(expandedAll.canShowLess).toBe(true);
+  });
+
+  it("keeps old live workers beyond the preview in newest-first order", () => {
+    const working = {
+      ...worker,
+      id: ThreadId.make("old-working"),
+      latestRun: {
+        ...completed.latestRun,
+        status: "running" as const,
+        requestedAt: "2026-11-30T10:00:00.000Z",
+        startedAt: "2026-11-30T10:00:00.000Z",
+        completedAt: null,
+      },
+      runtime: {
+        status: "running" as const,
+        activeRunId: null,
+        providerInstanceId: worker.modelSelection.instanceId,
+        providerName: "Claude",
+        lastError: null,
+        updatedAt: now,
+      },
+    };
+    const waiting = {
+      ...worker,
+      id: ThreadId.make("old-waiting"),
+      updatedAt: "2026-11-30T11:00:00.000Z",
+      hasPendingUserInput: true,
+    };
+    const projectThreads = Array.from({ length: LEAD_HUB_PREVIEW_COUNT }, (_, index) =>
+      makeThreadFixture({
+        id: ThreadId.make(`recent-project-${index}`),
+        updatedAt: `2026-11-30T17:0${4 - index}:00.000Z`,
+      }),
+    );
+    const group = planSidebarLeadGroups({
+      configuredProjects: [makeProject()],
+      threads: [lead, working, waiting, ...projectThreads],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    }).byLead.get(projectLeadThreadKey(lead))!;
+
+    const visible = visibleLeadHub(group, {
+      currentThreadKey: null,
+      expanded: true,
+      showAll: false,
+      now,
+    });
+    expect(visible.visibleThreads.map((thread) => thread.id)).toEqual([
+      ...projectThreads.map((thread) => thread.id),
+      waiting.id,
+      working.id,
+    ]);
+    expect(visible.hiddenCount).toBe(0);
+    expect(
+      countLeadHubStates(
+        visible.visibleRows.filter((row) => row.type === "subagent"),
+        projectThreads.length,
+      ),
+    ).toEqual(visible.counts);
+    expect(visible.counts).toMatchObject({ working: 1, waiting: 1, live: 2 });
+  });
+
+  it.each(["subagent", "project thread"])("keeps a live descendant under an older %s", (kind) => {
+    const parent = {
+      ...(kind === "subagent" ? worker : unmanaged),
+      id: ThreadId.make("old-parent"),
+      updatedAt: "2026-11-30T10:00:00.000Z",
+    };
+    const delegatedFrom = {
+      environmentId: parent.environmentId,
+      threadId: parent.id,
+      title: parent.title,
+    };
+    const child = {
+      ...worker,
+      id: ThreadId.make("live-child"),
+      delegatedFrom,
+      hasPendingApprovals: true,
+    };
+    const sibling = {
+      ...worker,
+      id: ThreadId.make("finished-sibling"),
+      delegatedFrom,
+    };
+    const newest = makeThreadFixture({ id: ThreadId.make("newest"), updatedAt: now });
+    const group = planSidebarLeadGroups({
+      configuredProjects: [makeProject()],
+      threads: [lead, parent, child, sibling, newest],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    }).byLead.get(projectLeadThreadKey(lead))!;
+
+    const visible = visibleLeadHub(group, {
+      currentThreadKey: null,
+      expanded: true,
+      showAll: false,
+      now,
+      previewCount: 1,
+    });
+    expect(visible.visibleRows.map((row) => row.thread.id)).toEqual([newest.id, parent.id]);
+    expect(visible.visibleThreads.map((thread) => thread.id)).toEqual([
+      newest.id,
+      parent.id,
+      child.id,
+      sibling.id,
+    ]);
+    expect(visible.hiddenCount).toBe(0);
+  });
+
+  it("keeps a subagent before a project thread with the same activity timestamp", () => {
+    const tiedWorker = { ...worker, updatedAt: now };
+    const projectThread = makeThreadFixture({ id: ThreadId.make("tied-project"), updatedAt: now });
+    const group = planSidebarLeadGroups({
+      configuredProjects: [makeProject()],
+      threads: [lead, projectThread, tiedWorker],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    }).byLead.get(projectLeadThreadKey(lead))!;
+
+    const visible = visibleLeadHub(group, {
+      currentThreadKey: null,
+      expanded: true,
+      showAll: true,
+      now,
+    });
+    expect(visible.visibleThreads.map((thread) => thread.id)).toEqual([
+      tiedWorker.id,
+      projectThread.id,
+    ]);
   });
 
   it("sorts working before waiting before finished before settled, then latest first", () => {
@@ -442,9 +579,7 @@ describe("project lead hub groups", () => {
       return visibleLeadHub(group, {
         currentThreadKey: null,
         expanded,
-        subagentsExpanded: true,
-        projectThreadsExpanded: true,
-        showAllProjectThreads: false,
+        showAll: false,
         now,
       }).counts;
     };
@@ -520,12 +655,10 @@ describe("project lead hub groups", () => {
       const visible = visibleLeadHub(group, {
         currentThreadKey: projectLeadThreadKey(viewed),
         expanded: false,
-        subagentsExpanded: true,
-        projectThreadsExpanded: true,
-        showAllProjectThreads: false,
+        showAll: false,
         now,
       });
-      expect(visible.visibleSubagents.map((node) => node.thread.id)).toEqual([viewed.id]);
+      expect(visible.visibleRows.map((node) => node.thread.id)).toEqual([viewed.id]);
       expect(visible.counts.finished).toBe(0);
     }
 

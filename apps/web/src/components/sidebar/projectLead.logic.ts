@@ -4,7 +4,11 @@ import {
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
+import {
+  resolveSettledThreadTimestamp,
+  resolveThreadActivityTimestamp,
+  toSortableTimestamp,
+} from "@t3tools/client-runtime/state/thread-sort";
 import {
   isProjectLeadSchedulesHolder,
   isProjectLeadWorker,
@@ -19,7 +23,7 @@ export type LeadThread = EnvironmentThreadShell;
 export { projectLeadThreadKey, resolveProjectLead };
 
 export const LEAD_IN_PROCESS_RETENTION_MS = 5 * 60 * 1000;
-export const LEAD_PROJECT_THREADS_PREVIEW_COUNT = 5;
+export const LEAD_HUB_PREVIEW_COUNT = 5;
 export const LEAD_SUBAGENT_MAX_VISUAL_DEPTH = 3;
 
 export type LeadSubagentKind = "worker" | "in_process";
@@ -53,14 +57,15 @@ export interface LeadHubCounts {
   readonly projectThreads: number;
 }
 
+type LeadHubRow =
+  | (LeadSubagentNode & { readonly type: "subagent" })
+  | (LeadProjectThreadItem & { readonly type: "project_thread" });
+
 export interface VisibleLeadHub {
   readonly counts: LeadHubCounts;
-  readonly hasSubagents: boolean;
-  readonly hasProjectThreads: boolean;
-  readonly visibleSubagents: readonly LeadSubagentNode[];
-  readonly visibleProjectThreads: readonly LeadProjectThreadItem[];
-  readonly hiddenProjectThreadCount: number;
-  readonly canShowLessProjectThreads: boolean;
+  readonly visibleRows: readonly LeadHubRow[];
+  readonly hiddenCount: number;
+  readonly canShowLess: boolean;
   readonly visibleThreads: readonly LeadThread[];
 }
 
@@ -148,20 +153,28 @@ export function leadWorkersWithOwnSection(
   return ownSection;
 }
 
-function leadMemberSortRank(thread: LeadThread): number {
-  if (thread.settledOverride === "settled") return 3;
+function leadMemberLiveState(thread: LeadThread): "working" | "waiting" | null {
+  if (thread.settledOverride === "settled") return null;
   switch (resolveSidebarThreadStatus(thread)) {
     case "preparing":
     case "working":
-      return 0;
+      return "working";
     case "waiting":
     case "approval":
     case "input":
     case "request":
-      return 1;
+      return "waiting";
     default:
-      return 2;
+      return null;
   }
+}
+
+function leadMemberSortRank(thread: LeadThread): number {
+  if (thread.settledOverride === "settled") return 3;
+  const liveState = leadMemberLiveState(thread);
+  if (liveState === "working") return 0;
+  if (liveState === "waiting") return 1;
+  return 2;
 }
 
 function leadMemberSortTimestamp(thread: LeadThread): string {
@@ -177,12 +190,12 @@ export function compareLeadMembers(a: LeadThread, b: LeadThread): number {
   );
 }
 
-function projectThreadSortTimestamp(thread: LeadThread): string {
-  return resolveThreadActivityTimestamp(thread) ?? thread.updatedAt;
-}
-
-function compareProjectThreads(a: LeadProjectThreadItem, b: LeadProjectThreadItem): number {
-  return projectThreadSortTimestamp(b.thread).localeCompare(projectThreadSortTimestamp(a.thread));
+function leadHubActivity(thread: LeadThread): number {
+  const timestamp =
+    thread.settledOverride === "settled"
+      ? resolveSettledThreadTimestamp(thread)
+      : resolveThreadActivityTimestamp(thread);
+  return toSortableTimestamp(timestamp ?? undefined) ?? Number.NEGATIVE_INFINITY;
 }
 
 export function displayProjectLeadTitle(
@@ -287,6 +300,18 @@ function subagentTreeContainsKey(
   return false;
 }
 
+function keepInLeadPreview(
+  thread: LeadThread,
+  children: readonly LeadSubagentNode[],
+  currentThreadKey: string | null,
+): boolean {
+  return (
+    leadMemberLiveState(thread) !== null ||
+    (currentThreadKey !== null && projectLeadThreadKey(thread) === currentThreadKey) ||
+    children.some((child) => keepInLeadPreview(child.thread, child.children, currentThreadKey))
+  );
+}
+
 function flattenSubagentNodes(nodes: readonly LeadSubagentNode[], out: LeadThread[]) {
   for (const node of nodes) {
     out.push(node.thread);
@@ -320,15 +345,11 @@ export function countLeadHubStates(
       else otherFinished += 1;
       continue;
     }
-    switch (resolveSidebarThreadStatus(node.thread)) {
-      case "preparing":
+    switch (leadMemberLiveState(node.thread)) {
       case "working":
         working += 1;
         break;
       case "waiting":
-      case "approval":
-      case "input":
-      case "request":
         waiting += 1;
         break;
       default:
@@ -359,9 +380,7 @@ export function visibleLeadHub(
   input: {
     readonly currentThreadKey: string | null;
     readonly expanded: boolean;
-    readonly subagentsExpanded: boolean;
-    readonly projectThreadsExpanded: boolean;
-    readonly showAllProjectThreads: boolean;
+    readonly showAll: boolean;
     readonly now: string;
     readonly retentionMs?: number;
     readonly previewCount?: number;
@@ -369,7 +388,7 @@ export function visibleLeadHub(
 ): VisibleLeadHub {
   const nowMs = Date.parse(input.now);
   const retentionMs = input.retentionMs ?? LEAD_IN_PROCESS_RETENTION_MS;
-  const previewCount = input.previewCount ?? LEAD_PROJECT_THREADS_PREVIEW_COUNT;
+  const previewCount = input.previewCount ?? LEAD_HUB_PREVIEW_COUNT;
 
   const retainedSubagents = filterSubagentTree(
     group.subagents,
@@ -386,81 +405,57 @@ export function visibleLeadHub(
     retainedProjectThreads.length,
     group.lead?.unsettledFinishedSubagentCount,
   );
-  const hasSubagents = retainedSubagents.length > 0;
-  const hasProjectThreads = retainedProjectThreads.length > 0;
-
   const projectItemRetained = (item: LeadProjectThreadItem) =>
     projectLeadThreadKey(item.thread) === input.currentThreadKey ||
     subagentTreeContainsKey(item.subagents, input.currentThreadKey);
 
-  if (!input.expanded) {
-    const visibleSubagents = retainSubagentRouteBranch(retainedSubagents, input.currentThreadKey);
-    const visibleProjectThreads = retainedProjectThreads
-      .filter(projectItemRetained)
-      .map((item) => ({
-        ...item,
-        subagents: retainSubagentRouteBranch(item.subagents, input.currentThreadKey),
-      }));
-    const visibleThreads: LeadThread[] = [];
-    flattenSubagentNodes(visibleSubagents, visibleThreads);
-    for (const item of visibleProjectThreads) {
-      visibleThreads.push(item.thread);
-      flattenSubagentNodes(item.subagents, visibleThreads);
-    }
-    return {
-      counts,
-      hasSubagents,
-      hasProjectThreads,
-      visibleSubagents,
-      visibleProjectThreads,
-      hiddenProjectThreadCount: 0,
-      canShowLessProjectThreads: false,
-      visibleThreads,
-    };
-  }
+  let visibleRows: LeadHubRow[];
+  let hiddenCount = 0;
+  let canShowLess = false;
 
-  const visibleSubagents = input.subagentsExpanded
-    ? retainedSubagents
-    : retainSubagentRouteBranch(retainedSubagents, input.currentThreadKey);
-
-  let visibleProjectThreads: LeadProjectThreadItem[];
-  let hiddenProjectThreadCount = 0;
-  let canShowLessProjectThreads = false;
-
-  if (!input.projectThreadsExpanded) {
-    visibleProjectThreads = retainedProjectThreads.filter(projectItemRetained).map((item) => ({
-      ...item,
-      subagents: retainSubagentRouteBranch(item.subagents, input.currentThreadKey),
-    }));
+  if (input.expanded) {
+    const rows: LeadHubRow[] = [
+      ...retainedSubagents.map((node) => ({ ...node, type: "subagent" as const })),
+      ...retainedProjectThreads.map((item) => ({ ...item, type: "project_thread" as const })),
+    ];
+    const sorted = rows
+      .map((row) => ({ row, activity: leadHubActivity(row.thread) }))
+      .sort((a, b) => b.activity - a.activity)
+      .map(({ row }) => row);
+    const tail = sorted.slice(previewCount);
+    const kept = tail.filter((row) =>
+      keepInLeadPreview(
+        row.thread,
+        row.type === "subagent" ? row.children : row.subagents,
+        input.currentThreadKey,
+      ),
+    );
+    const omittedCount = tail.length - kept.length;
+    visibleRows =
+      input.showAll || omittedCount === 0 ? sorted : [...sorted.slice(0, previewCount), ...kept];
+    hiddenCount = input.showAll ? 0 : omittedCount;
+    canShowLess = input.showAll && omittedCount > 0;
   } else {
-    const sortedThreads = retainedProjectThreads.toSorted(compareProjectThreads);
-    const tail = sortedThreads.slice(previewCount);
-    const hidden = tail.filter((item) => !projectItemRetained(item));
-    const listsAll = input.showAllProjectThreads || hidden.length === 0;
-    visibleProjectThreads = listsAll
-      ? sortedThreads
-      : [...sortedThreads.slice(0, previewCount), ...tail.filter(projectItemRetained)];
-    hiddenProjectThreadCount = listsAll ? 0 : hidden.length;
-    canShowLessProjectThreads = input.showAllProjectThreads && hidden.length > 0;
+    visibleRows = [
+      ...retainSubagentRouteBranch(retainedSubagents, input.currentThreadKey).map((node) => ({
+        ...node,
+        type: "subagent" as const,
+      })),
+      ...retainedProjectThreads.filter(projectItemRetained).map((item) => ({
+        ...item,
+        type: "project_thread" as const,
+        subagents: retainSubagentRouteBranch(item.subagents, input.currentThreadKey),
+      })),
+    ];
   }
 
   const visibleThreads: LeadThread[] = [];
-  flattenSubagentNodes(visibleSubagents, visibleThreads);
-  for (const item of visibleProjectThreads) {
-    visibleThreads.push(item.thread);
-    flattenSubagentNodes(item.subagents, visibleThreads);
+  for (const row of visibleRows) {
+    visibleThreads.push(row.thread);
+    flattenSubagentNodes(row.type === "subagent" ? row.children : row.subagents, visibleThreads);
   }
 
-  return {
-    counts,
-    hasSubagents,
-    hasProjectThreads,
-    visibleSubagents,
-    visibleProjectThreads,
-    hiddenProjectThreadCount,
-    canShowLessProjectThreads,
-    visibleThreads,
-  };
+  return { counts, visibleRows, hiddenCount, canShowLess, visibleThreads };
 }
 
 export function planSidebarLeadGroups(input: {
