@@ -1894,16 +1894,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   });
   const planGeneralComposeTarget = (
     candidates: ReadonlyArray<
-      Pick<Project, "id" | "environmentId" | "title" | "isScratch" | "archivedAt">
+      Pick<Project, "id" | "environmentId" | "title" | "isScratch" | "archivedAt" | "leadThreadId">
     >,
   ) => {
     const connectedSet = new Set(connectedEnvironmentIds);
     return planGeneralNewThread({
       candidates,
+      threads: listedThreads,
       defaultEnvironmentId,
       primaryEnvironmentId,
       connectedEnvironmentIds: connectedSet,
-      ledProjectKeys: resolvedLeadProjectKeys,
       canCreateScratchOn: (environmentId) =>
         connectedSet.has(environmentId) &&
         serverConfigs.get(environmentId)?.scratchWorkspaceRoot != null,
@@ -1912,7 +1912,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const startGeneralThreadOnDefaultHost = useStableCallback(
     (
       candidates: ReadonlyArray<
-        Pick<Project, "id" | "environmentId" | "title" | "isScratch" | "archivedAt">
+        Pick<
+          Project,
+          "id" | "environmentId" | "title" | "isScratch" | "archivedAt" | "leadThreadId"
+        >
       >,
     ): boolean => {
       const plan = planGeneralComposeTarget(candidates);

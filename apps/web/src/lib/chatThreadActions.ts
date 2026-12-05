@@ -7,7 +7,11 @@ import type {
   ScopedProjectRef,
 } from "@t3tools/contracts";
 import type { ComposerThreadDraftState, DraftThreadEnvMode } from "../composerDraftStore";
-import { isGeneralProject, planGeneralNewThread } from "../components/sidebar/generalFolder.logic";
+import {
+  type GeneralLeadExclusionInput,
+  isGeneralProject,
+  planGeneralNewThread,
+} from "../components/sidebar/generalFolder.logic";
 import type { Project } from "../types";
 
 type ComposerModelSelectionState = Pick<
@@ -32,17 +36,16 @@ interface NewThreadHandler {
   ): Promise<unknown>;
 }
 
-export interface GeneralThreadRouting {
+export type GeneralThreadRouting = {
   readonly projects: ReadonlyArray<
-    Pick<Project, "environmentId" | "id" | "title" | "isScratch" | "archivedAt">
+    Pick<Project, "environmentId" | "id" | "title" | "isScratch" | "archivedAt" | "leadThreadId">
   >;
   readonly defaultEnvironmentId: EnvironmentId | null;
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
-  readonly ledProjectKeys?: ReadonlySet<string> | undefined;
   readonly canCreateScratchOn?: ((environmentId: EnvironmentId) => boolean) | undefined;
   readonly startScratchThread?: ((environmentId: EnvironmentId) => Promise<unknown>) | undefined;
-}
+} & GeneralLeadExclusionInput;
 
 export interface ChatThreadActionContext {
   readonly activeDraftThread: ThreadContextLike | null;
@@ -131,7 +134,9 @@ function planGeneralTargetForProjectRef(
     defaultEnvironmentId: generalRouting.defaultEnvironmentId,
     primaryEnvironmentId: generalRouting.primaryEnvironmentId,
     connectedEnvironmentIds: generalRouting.connectedEnvironmentIds,
-    ...(generalRouting.ledProjectKeys ? { ledProjectKeys: generalRouting.ledProjectKeys } : {}),
+    ...(generalRouting.ledProjectKeys !== undefined
+      ? { ledProjectKeys: generalRouting.ledProjectKeys }
+      : { threads: generalRouting.threads }),
     ...(generalRouting.canCreateScratchOn
       ? { canCreateScratchOn: generalRouting.canCreateScratchOn }
       : {}),

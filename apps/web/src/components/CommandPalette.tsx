@@ -574,7 +574,8 @@ function OpenCommandPaletteDialog(props: {
   };
   // Threads the sidebar shows under their parent open there, so opening a project never lands on one.
   const delegatedUnderParent = useDelegatedUnderParent();
-  const threads = useVisibleThreadShells().filter(
+  const visibleThreads = useVisibleThreadShells();
+  const threads = visibleThreads.filter(
     (thread) =>
       !isShownUnderParent(
         { environmentId: thread.environmentId, threadId: thread.id },
@@ -1009,6 +1010,7 @@ function OpenCommandPaletteDialog(props: {
           if (isGeneralProject(project)) {
             const plan = planGeneralNewThread({
               candidates: projects,
+              threads: visibleThreads,
               defaultEnvironmentId,
               primaryEnvironmentId,
               connectedEnvironmentIds: connectedEnvironmentIdSet,
@@ -1495,6 +1497,7 @@ function OpenCommandPaletteDialog(props: {
             handleNewThread,
             generalRouting: {
               projects,
+              threads: visibleThreads,
               defaultEnvironmentId,
               primaryEnvironmentId,
               connectedEnvironmentIds: connectedEnvironmentIdSet,

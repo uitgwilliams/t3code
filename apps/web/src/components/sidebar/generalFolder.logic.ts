@@ -1,6 +1,7 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
+import { resolveProjectLead } from "@t3tools/client-runtime/state/threads";
 import type { EnvironmentId, EnvironmentMachineKind, ScopedProjectRef } from "@t3tools/contracts";
 
 import type {
@@ -54,21 +55,49 @@ export type GeneralNewThreadPlan<T> =
   | { readonly kind: "project"; readonly project: T }
   | { readonly kind: "open-scratch"; readonly environmentId: EnvironmentId };
 
+type GeneralLeadThread = Pick<
+  EnvironmentThreadShell,
+  "environmentId" | "id" | "projectId" | "archivedAt" | "deletedAt"
+>;
+
+export type GeneralLeadExclusionInput =
+  | { readonly ledProjectKeys: ReadonlySet<string>; readonly threads?: never }
+  | { readonly threads: readonly GeneralLeadThread[]; readonly ledProjectKeys?: never };
+
+function resolveLedProjectKeys(
+  projects: readonly Pick<Project, "environmentId" | "id" | "leadThreadId">[],
+  threads: readonly GeneralLeadThread[],
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const project of projects) {
+    if (resolveProjectLead(project, threads) !== undefined) {
+      keys.add(`${project.environmentId}:${project.id}`);
+    }
+  }
+  return keys;
+}
+
 /**
  * Picks where a new General thread should open: prefer the default host (creating scratch there
  * before falling back), then an existing reachable General project, then a reachable fallback host
- * that can create scratch.
+ * that can create scratch. Requires lead-exclusion input so sidebar, palette, and shortcuts agree.
  */
 export function planGeneralNewThread<
-  T extends Pick<Project, "environmentId" | "id" | "title" | "isScratch" | "archivedAt">,
->(input: {
-  readonly candidates: readonly T[];
-  readonly defaultEnvironmentId: EnvironmentId | null;
-  readonly primaryEnvironmentId?: EnvironmentId | null;
-  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
-  readonly ledProjectKeys?: ReadonlySet<string>;
-  readonly canCreateScratchOn?: (environmentId: EnvironmentId) => boolean;
-}): GeneralNewThreadPlan<T> | null {
+  T extends Pick<
+    Project,
+    "environmentId" | "id" | "title" | "isScratch" | "archivedAt" | "leadThreadId"
+  >,
+>(
+  input: {
+    readonly candidates: readonly T[];
+    readonly defaultEnvironmentId: EnvironmentId | null;
+    readonly primaryEnvironmentId?: EnvironmentId | null;
+    readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+    readonly canCreateScratchOn?: (environmentId: EnvironmentId) => boolean;
+  } & GeneralLeadExclusionInput,
+): GeneralNewThreadPlan<T> | null {
+  const ledProjectKeys =
+    input.ledProjectKeys ?? resolveLedProjectKeys(input.candidates, input.threads);
   const hasActiveGeneralOn = (environmentId: EnvironmentId) =>
     input.candidates.some(
       (project) =>
@@ -91,7 +120,7 @@ export function planGeneralNewThread<
       ),
       defaultEnvironmentId: input.defaultEnvironmentId,
       connectedEnvironmentIds: input.connectedEnvironmentIds,
-      ...(input.ledProjectKeys ? { ledProjectKeys: input.ledProjectKeys } : {}),
+      ledProjectKeys,
     });
     if (onDefault !== null) {
       return { kind: "project", project: onDefault };
@@ -108,7 +137,7 @@ export function planGeneralNewThread<
       ? { primaryEnvironmentId: input.primaryEnvironmentId }
       : {}),
     connectedEnvironmentIds: input.connectedEnvironmentIds,
-    ...(input.ledProjectKeys ? { ledProjectKeys: input.ledProjectKeys } : {}),
+    ledProjectKeys,
   });
   if (existingFallback !== null) {
     return { kind: "project", project: existingFallback };

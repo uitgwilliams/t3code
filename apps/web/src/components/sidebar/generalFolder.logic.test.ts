@@ -583,6 +583,7 @@ describe("generalFolder.logic", () => {
     expect(
       planGeneralNewThread({
         candidates: [macGeneral],
+        threads: [],
         defaultEnvironmentId: serverEnv,
         primaryEnvironmentId: macEnv,
         connectedEnvironmentIds: new Set([serverEnv, macEnv]),
@@ -594,6 +595,7 @@ describe("generalFolder.logic", () => {
     expect(
       planGeneralNewThread({
         candidates: [serverGeneral],
+        threads: [],
         defaultEnvironmentId: serverEnv,
         primaryEnvironmentId: macEnv,
         connectedEnvironmentIds: new Set([macEnv]),
@@ -605,10 +607,31 @@ describe("generalFolder.logic", () => {
     expect(
       planGeneralNewThread({
         candidates: [serverGeneral, macGeneral],
+        threads: [],
         defaultEnvironmentId: serverEnv,
         primaryEnvironmentId: macEnv,
         connectedEnvironmentIds: new Set([macEnv]),
         canCreateScratchOn: (envId) => envId === macEnv,
+      }),
+    ).toEqual({ kind: "project", project: macGeneral });
+
+    // Default host online with an active PM lead skips the PM-led host and picks the non-lead host.
+    const serverLeadId = ThreadId.make("lead-srv");
+    const ledServerGeneral = { ...serverGeneral, leadThreadId: serverLeadId };
+    const activeLeadThread = makeThreadFixture({
+      id: serverLeadId,
+      environmentId: serverEnv,
+      projectId: ledServerGeneral.id,
+      title: "Server General PM",
+    });
+    expect(
+      planGeneralNewThread({
+        candidates: [ledServerGeneral, macGeneral],
+        threads: [activeLeadThread],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+        canCreateScratchOn: () => true,
       }),
     ).toEqual({ kind: "project", project: macGeneral });
 
@@ -628,6 +651,7 @@ describe("generalFolder.logic", () => {
     expect(
       planGeneralNewThread({
         candidates: [serverGeneral],
+        threads: [],
         defaultEnvironmentId: serverEnv,
         primaryEnvironmentId: macEnv,
         connectedEnvironmentIds: new Set([macEnv]),

@@ -24,7 +24,7 @@ import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/pro
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
-import { readProjects, readThreadShell } from "../state/entities";
+import { readProjects, readThreadShell, readThreadShells } from "../state/entities";
 import { readDefaultEnvironmentId } from "../state/environments";
 import { defaultProjectFallbackReadyAtom } from "../state/projects";
 import { environmentPresentations, environmentSummaries } from "../state/presentation";
@@ -101,6 +101,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
       handleNewThread,
       generalRouting: {
         projects,
+        threads: readThreadShells(),
         defaultEnvironmentId: readDefaultHost(),
         primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
         connectedEnvironmentIds: new Set(

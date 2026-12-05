@@ -316,6 +316,7 @@ import {
 import { projectEnvironment } from "../state/projects";
 import { isGeneralProject, planGeneralNewThread } from "./sidebar/generalFolder.logic";
 import {
+  readThreadShells,
   resolveThreadDetailRef,
   useEnvironmentSupportsServerBrowser,
   useProject,
@@ -1323,6 +1324,7 @@ export default function ChatView(props: ChatViewProps) {
       const connectedSet = new Set(connectedEnvironmentIds);
       const plan = planGeneralNewThread({
         candidates: projects,
+        threads: readThreadShells(),
         defaultEnvironmentId,
         primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
         connectedEnvironmentIds: connectedSet,

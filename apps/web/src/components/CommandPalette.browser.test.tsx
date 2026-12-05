@@ -494,4 +494,110 @@ describe("CommandPalette open intents", () => {
       ),
     );
   });
+
+  it("skips a PM-led default General host and opens on the same non-lead host as the sidebar", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+
+    const serverEnv = EnvironmentId.make("env-server-led");
+    const macEnv = EnvironmentId.make("env-mac-unled");
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      defaultEnvironmentId: serverEnv,
+    });
+
+    const serverLeadId = ThreadId.make("server-general-lead");
+    const serverGeneral: Project = {
+      ...makeProject("General"),
+      id: ProjectId.make("general-server-led"),
+      environmentId: serverEnv,
+      workspaceRoot: "/home/gwilliams/general",
+      isScratch: true,
+      leadThreadId: serverLeadId,
+    };
+    const macGeneral: Project = {
+      ...makeProject("General"),
+      id: ProjectId.make("general-mac-unled"),
+      environmentId: macEnv,
+      workspaceRoot: "/Users/gwilliams/general",
+      isScratch: true,
+    };
+    const serverLeadThread = makeThreadFixture({
+      id: serverLeadId,
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Server General PM",
+    });
+    const macThread = makeThreadFixture({
+      id: ThreadId.make("mac-general-thread-unled"),
+      environmentId: macEnv,
+      projectId: macGeneral.id,
+      title: "Mac General chat",
+    });
+
+    const mockEnvironments: EnvironmentPresentation[] = [
+      {
+        environmentId: macEnv,
+        label: "MacBook",
+        displayUrl: null,
+        relayManaged: false,
+        entry: {
+          enabled: true,
+          target: { _tag: "PrimaryConnectionTarget", label: "MacBook" },
+        } as never,
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig: {
+          scratchWorkspaceRoot: "/Users/gwilliams/general",
+          environment: { platform: { os: "darwin", machine: "laptop" }, capabilities: {} },
+          settings: {},
+        } as never,
+        refusedRouteIds: [],
+      },
+      {
+        environmentId: serverEnv,
+        label: "Server",
+        displayUrl: null,
+        relayManaged: false,
+        entry: {
+          enabled: true,
+          target: { _tag: "SavedConnectionTarget", label: "Server" },
+        } as never,
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig: {
+          scratchWorkspaceRoot: "/home/gwilliams/general",
+          environment: { platform: { os: "linux", machine: "server" }, capabilities: {} },
+          settings: {},
+        } as never,
+        refusedRouteIds: [],
+      },
+    ];
+    vi.mocked(useEnvironments).mockReturnValue({
+      isReady: true,
+      networkStatus: "online",
+      environments: mockEnvironments,
+      presentationById: new Map(mockEnvironments.map((env) => [env.environmentId, env])),
+    });
+    stack.defer(() => vi.mocked(useEnvironments).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(macEnv);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useLocalEnvironmentId).mockReturnValue(macEnv);
+    stack.defer(() => vi.mocked(useLocalEnvironmentId).mockRestore());
+
+    setup({
+      projects: [serverGeneral, macGeneral],
+      threads: [serverLeadThread, macThread],
+      activeThread: macThread,
+    });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+    openCommandPalette({});
+    const newGeneralOption = page.getByRole("option", { name: /^New thread in General/ });
+    await expect.element(newGeneralOption).toBeVisible();
+    await userEvent.click(newGeneralOption.element());
+
+    await vi.waitFor(() =>
+      expect(entities.handleNewThread).toHaveBeenCalledWith(scopeProjectRef(macEnv, macGeneral.id)),
+    );
+  });
 });

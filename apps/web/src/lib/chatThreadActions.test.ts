@@ -3,9 +3,11 @@ import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
+  ThreadId,
   type ModelSelection,
 } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { planGeneralNewThread } from "../components/sidebar/generalFolder.logic";
 import {
   resolveNewThreadModelSelectionOverride,
   startNewThreadFromContext,
@@ -71,6 +73,7 @@ describe("chatThreadActions", () => {
       handleNewThread,
       generalRouting: {
         projects: [macGeneral, serverGeneral],
+        threads: [],
         defaultEnvironmentId: serverEnv,
         primaryEnvironmentId: macEnv,
         connectedEnvironmentIds: new Set([serverEnv, macEnv]),
@@ -89,6 +92,7 @@ describe("chatThreadActions", () => {
       handleNewThread,
       generalRouting: {
         projects: [macGeneral],
+        threads: [],
         defaultEnvironmentId: serverEnv,
         primaryEnvironmentId: macEnv,
         connectedEnvironmentIds: new Set([serverEnv, macEnv]),
@@ -98,5 +102,44 @@ describe("chatThreadActions", () => {
     });
     expect(startScratchThread).toHaveBeenCalledWith(serverEnv);
     expect(handleNewThread).not.toHaveBeenCalled();
+
+    handleNewThread.mockClear();
+    startScratchThread.mockClear();
+    const leadId = ThreadId.make("lead-server-general");
+    const ledServerGeneral = { ...serverGeneral, leadThreadId: leadId };
+    const leadThread = {
+      environmentId: serverEnv,
+      id: leadId,
+      projectId: ledServerGeneral.id,
+      archivedAt: null,
+      deletedAt: null,
+    };
+    const sidebarPlan = planGeneralNewThread({
+      candidates: [ledServerGeneral, macGeneral],
+      threads: [leadThread],
+      defaultEnvironmentId: serverEnv,
+      primaryEnvironmentId: macEnv,
+      connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+      canCreateScratchOn: () => true,
+    });
+    expect(sidebarPlan).toEqual({ kind: "project", project: macGeneral });
+
+    await startNewThreadFromContext({
+      activeDraftThread: null,
+      activeThread: { environmentId: serverEnv, projectId: ledServerGeneral.id },
+      defaultProjectRef: null,
+      handleNewThread,
+      generalRouting: {
+        projects: [ledServerGeneral, macGeneral],
+        threads: [leadThread],
+        defaultEnvironmentId: serverEnv,
+        primaryEnvironmentId: macEnv,
+        connectedEnvironmentIds: new Set([serverEnv, macEnv]),
+        canCreateScratchOn: () => true,
+        startScratchThread,
+      },
+    });
+    expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(macEnv, macGeneral.id));
+    expect(startScratchThread).not.toHaveBeenCalled();
   });
 });
