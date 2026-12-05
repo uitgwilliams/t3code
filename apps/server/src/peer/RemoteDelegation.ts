@@ -32,6 +32,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Tool from "effect/ai/Tool";
 import { withExecutedModelNote } from "@t3tools/provider-core/server/subagentProjection";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
@@ -170,6 +171,7 @@ const make = Effect.gen(function* () {
   );
   // Followers live as long as this service, so shutting down stops them.
   const followers = yield* Scope.Scope;
+  const taskEndLock = yield* KeyedLock.make<NodeId>();
 
   // One follower runs per open task and holds what it read across a wait of
   // up to FOLLOW_WAIT_MS, so it reads its own task, never the parent's whole
@@ -383,6 +385,7 @@ const make = Effect.gen(function* () {
             environmentId: hereId,
             threadId: parent.thread.id,
             title: parent.thread.title,
+            taskOwnedPullRequestWatches: true,
           },
         },
       );
@@ -627,8 +630,8 @@ const make = Effect.gen(function* () {
       .pipe(Effect.asVoid);
 
   /**
-   * Stops the task there. A follow-up whose run there is still queued shares the thread with
-   * other runs, so only that run is cancelled; anything else is stopped as `stopThere` does.
+   * New peers stop the named run and its watch work. Older peers can cancel a queued run
+   * by id, or Stop the thread as before.
    */
   const stopTaskThere = (
     scope: ThreadScope,
@@ -645,22 +648,26 @@ const make = Effect.gen(function* () {
         runLimit: 50,
       })
       .pipe(
-        Effect.map((read) =>
-          read.recentRuns.some((run) => run.runId === runId && run.status === "queued"),
-        ),
-        Effect.orElseSucceed(() => false),
-        Effect.flatMap((queued) =>
-          queued
-            ? forwarding
-                .interruptThread(scope, remote.environmentId, {
-                  threadId: remote.threadId,
-                  runId,
-                  ...(reason === undefined ? {} : { reason }),
-                  clientRequestId: `${key}:${remote.threadId}`,
-                })
-                .pipe(Effect.asVoid)
-            : stopThere(scope, remote, key, reason),
-        ),
+        Effect.flatMap((read) => {
+          const from = read.thread.delegatedFrom;
+          const scoped =
+            from?.taskOwnedPullRequestWatches === true &&
+            from.environmentId === scope.environmentId &&
+            from.threadId === scope.thread.threadId;
+          const queued = read.recentRuns.some(
+            (run) => run.runId === runId && run.status === "queued",
+          );
+          if (!scoped && !queued) return stopThere(scope, remote, key, reason);
+          return forwarding
+            .interruptThread(scope, remote.environmentId, {
+              threadId: remote.threadId,
+              runId,
+              ...(scoped ? { stop: true } : {}),
+              ...(reason === undefined ? {} : { reason }),
+              clientRequestId: `${key}:${remote.threadId}`,
+            })
+            .pipe(Effect.asVoid);
+        }),
       );
   };
 
@@ -930,6 +937,7 @@ const make = Effect.gen(function* () {
     // answer is its own run's latest restart, the one waited on.
     const sharedThread =
       waited.resultRun !== undefined &&
+      waited.resultRun.linkedWatchResult !== true &&
       waited.resultRun.runId !== waited.runId &&
       (yield* threads.getThreadRecords(parentThreadId, ["subagents"]).pipe(
         Effect.map(({ subagents }) => {
@@ -957,14 +965,18 @@ const make = Effect.gen(function* () {
       resultRun.status === "failed",
       resultRun.status === "completed",
     );
-    yield* complete(
-      parentThreadId,
+    // An explicit cancel owns the result while the stop it sent can wake this waiter.
+    yield* taskEndLock.withLock(
       taskId,
-      terminalStatus(resultRun.status),
-      result.text ?? noReply,
-      "ran-out",
-      undefined,
-      result.executedModel,
+      complete(
+        parentThreadId,
+        taskId,
+        terminalStatus(resultRun.status),
+        result.text ?? noReply,
+        "ran-out",
+        undefined,
+        result.executedModel,
+      ),
     );
     return yield* settled(parentThreadId, taskId);
   });
@@ -1033,7 +1045,7 @@ const make = Effect.gen(function* () {
       }`;
       if (task.result !== null) {
         // Best effort: the result stands whether or not the stop gets there.
-        yield* stopThere(there, remote, key, reason).pipe(
+        yield* stopTaskThere(there, remote, key, reason).pipe(
           Effect.andThen(
             complete(
               task.threadId,
@@ -1087,6 +1099,7 @@ const make = Effect.gen(function* () {
         status: "cancel_requested",
       } satisfies OrchestratorMcpTaskCancelResult;
     },
+    (effect, _scope, task) => taskEndLock.withLock(task.id, effect),
   );
 
   const runStatus = Effect.fn("RemoteDelegation.runStatus")(
