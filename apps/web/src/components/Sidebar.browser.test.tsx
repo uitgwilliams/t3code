@@ -5248,6 +5248,14 @@ describe("sidebar folder and General host nesting", () => {
       title: "Mac idle chat",
       updatedAt: "2026-11-30T18:40:00.000Z",
     });
+    const macDoneThreads = [1, 2].map((index) => ({
+      ...serverDone,
+      id: ThreadId.make(`gen-nest-mac-done-${index}`),
+      environmentId: macEnv,
+      projectId: macGeneral.id,
+      title: `Mac done chat ${index}`,
+      latestRun: { ...serverDone.latestRun!, runId: RunId.make(`run-gen-nest-mac-done-${index}`) },
+    }));
 
     const previousPrimaryEnv = vi.mocked(usePrimaryEnvironmentId).getMockImplementation();
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(serverEnv);
@@ -5279,6 +5287,7 @@ describe("sidebar folder and General host nesting", () => {
       serverDone,
       macAttention,
       macIdle,
+      ...macDoneThreads,
     ]);
 
     await using screen = await render(
@@ -5331,7 +5340,12 @@ describe("sidebar folder and General host nesting", () => {
     expect(serverHostLi.querySelector(".bg-success")).toBeNull();
     expect(serverHostLi.querySelector('[role="img"][aria-label="1 working"]')).not.toBeNull();
     expect(serverHostLi.querySelector('[role="img"][aria-label="1 failed"]')).not.toBeNull();
-    expect(serverHostLi.querySelector('[role="img"][aria-label="1 done"]')).not.toBeNull();
+    const serverDoneSummary = serverHostLi.querySelector('[role="img"][aria-label="1 done"]');
+    expect(serverDoneSummary?.querySelector("svg.lucide-circle-check")).toBeInstanceOf(SVGElement);
+    expect(serverDoneSummary?.textContent).toBe("");
+    const macDoneSummary = macHostLi.querySelector('[role="img"][aria-label="2 done"]');
+    expect(macDoneSummary?.querySelector("svg.lucide-circle-check")).toBeInstanceOf(SVGElement);
+    expect(macDoneSummary?.textContent).toBe("2");
     expect(macHostLi.querySelector('[role="img"][aria-label="1 waiting"]')).not.toBeNull();
 
     // Collapse uit-gwserver host: hides its threads, persists per-host, omits Online and per-host +, shows worst-status (failed) + count (3).
@@ -5351,7 +5365,7 @@ describe("sidebar folder and General host nesting", () => {
       serverHostLi.querySelector('[data-testid="sidebar-general-host-count"]')?.textContent,
     ).toBe("3");
 
-    // Collapse uit-gwmbp host: shows worst-status attention dot + count (2).
+    // Collapse uit-gwmbp host: shows the attention dot and total thread count.
     await userEvent.click(macToggle);
     expect(macToggle.getAttribute("aria-expanded")).toBe("false");
     expect(useUiStateStore.getState().projectExpandedById[`general-host:${macEnv}`]).toBe(false);
@@ -5360,7 +5374,7 @@ describe("sidebar folder and General host nesting", () => {
       .not.toBeInTheDocument();
     expect(macHostLi.querySelector('[data-host-status-dot="attention"]')).not.toBeNull();
     expect(macHostLi.querySelector('[data-testid="sidebar-general-host-count"]')?.textContent).toBe(
-      "2",
+      "4",
     );
 
     // Re-expand uit-gwserver: restores its threads and clears collapsed count/dot.

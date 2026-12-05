@@ -868,9 +868,15 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
 });
 
 describe("SidebarThreadRow project folder rows", () => {
-  it.each(["w-48", "w-64", "w-80"] as const)(
-    "places the status badge in its own slot before the title with no overlap at %s width",
-    async (widthClass) => {
+  it.each([
+    { widthClass: "w-48", folder: "project", variant: "folder" },
+    { widthClass: "w-64", folder: "project", variant: "folder" },
+    { widthClass: "w-80", folder: "project", variant: "folder" },
+    { widthClass: "w-64", folder: "project", variant: "folder-multiline" },
+    { widthClass: "w-64", folder: "General host", variant: "folder" },
+  ] as const)(
+    "shows one status icon before the title for $folder rows ($variant, $widthClass)",
+    async ({ widthClass, folder, variant }) => {
       using stack = new DisposableStack();
       const style = document.createElement("style");
       style.textContent = appCss;
@@ -943,29 +949,20 @@ describe("SidebarThreadRow project folder rows", () => {
         },
       });
 
+      const folderRowProps = {
+        variant,
+        environmentLabel: "uit-gwserver",
+        environmentMachine: "server",
+        hideHostIcon: true,
+        ...(folder === "General host"
+          ? { nested: true, nestedHub: { kind: "general_thread" as const, depth: 2 } }
+          : {}),
+      } as const;
       const renderRows = (done: SidebarThreadSummary) => (
         <ul className={`flex ${widthClass} flex-col gap-px`}>
-          <SidebarThreadRow
-            {...makeRowProps(idleThread)}
-            variant="folder"
-            environmentLabel="uit-gwserver"
-            environmentMachine="server"
-            hideHostIcon
-          />
-          <SidebarThreadRow
-            {...makeRowProps(done)}
-            variant="folder"
-            environmentLabel="uit-gwserver"
-            environmentMachine="server"
-            hideHostIcon
-          />
-          <SidebarThreadRow
-            {...makeRowProps(workingThread)}
-            variant="folder"
-            environmentLabel="uit-gwserver"
-            environmentMachine="server"
-            hideHostIcon
-          />
+          <SidebarThreadRow {...makeRowProps(idleThread)} {...folderRowProps} />
+          <SidebarThreadRow {...makeRowProps(done)} {...folderRowProps} />
+          <SidebarThreadRow {...makeRowProps(workingThread)} {...folderRowProps} />
         </ul>
       );
 
@@ -974,25 +971,29 @@ describe("SidebarThreadRow project folder rows", () => {
       const idleRow = screen.container.querySelector<HTMLElement>(
         `li[data-thread-item$=":${idleThread.id}"] [data-testid="sidebar-row-folder"]`,
       )!;
-      expect(idleRow.querySelector('[role="img"]')).toBeNull();
       const idleTitleLeft = screen
         .getByText(idleThread.title, { exact: true })
         .element()
         .getBoundingClientRect().left;
 
-      for (const [thread, expectedLabel] of [
-        [doneThread, "Done"],
-        [workingThread, "Working"],
+      for (const [thread, expectedLabel, icon, color] of [
+        [doneThread, "Done", "circle-check", "text-success-foreground"],
+        [workingThread, "Working", "circle-dashed", "text-info-foreground"],
       ] as const) {
         const li = screen.container.querySelector<HTMLElement>(
           `li[data-thread-item$=":${thread.id}"]`,
         )!;
         const row = li.querySelector<HTMLElement>('[data-testid="sidebar-row-folder"]')!;
-        const badge = row.querySelector<HTMLElement>(`[role="img"][aria-label="${expectedLabel}"]`);
+        const badges = row.querySelectorAll<HTMLElement>(
+          `[role="img"][aria-label="${expectedLabel}"]`,
+        );
+        expect(badges).toHaveLength(1);
+        const badge = badges[0]!;
+        expect(badge).toHaveClass(color);
+        expect(row.querySelectorAll(`svg.lucide-${icon}`)).toHaveLength(1);
+        expect(badge.querySelector(`svg.lucide-${icon}`)).not.toBeNull();
         const title = screen.getByText(thread.title, { exact: true }).element();
-
-        expect(badge).not.toBeNull();
-        const badgeRect = badge!.getBoundingClientRect();
+        const badgeRect = badge.getBoundingClientRect();
         const titleRect = title.getBoundingClientRect();
         const rowRect = row.getBoundingClientRect();
 
@@ -1001,14 +1002,16 @@ describe("SidebarThreadRow project folder rows", () => {
         expect(titleRect.width).toBeGreaterThan(0);
         expect(badgeRect.right).toBeLessThanOrEqual(titleRect.left);
         expect(Math.abs(titleRect.left - idleTitleLeft)).toBeLessThanOrEqual(0.5);
-        expect(Math.abs(centerY(badge!) - centerY(title))).toBeLessThanOrEqual(4);
-        expect(Math.abs(centerY(badge!) - centerY(row))).toBeLessThanOrEqual(4);
+        expect(Math.abs(centerY(badge) - centerY(title))).toBeLessThanOrEqual(4);
+        expect(Math.abs(centerY(badge) - centerY(row))).toBeLessThanOrEqual(4);
         // No trailing vertical gap inside the li below the row.
         expect(li.getBoundingClientRect().bottom - rowRect.bottom).toBeLessThanOrEqual(1);
         // Right slot shows relative time rather than duplicating status text.
         expect(row.textContent).not.toContain(expectedLabel);
         expect(row.textContent).toContain("m");
       }
+      expect(idleRow.querySelector('[role="img"]')).toBeNull();
+      expect(idleRow.querySelector("svg.lucide-message-circle")).toBeNull();
 
       // Opening the unread Done thread clears its badge without shifting its title.
       await screen.rerender(

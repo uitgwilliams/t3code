@@ -156,7 +156,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
             label={label}
           >
             <Icon className={cn("size-3 shrink-0", iconClassName)} aria-hidden />
-            <span>{count}</span>
+            {count > 1 ? <span>{count}</span> : null}
           </SharedTooltipTrigger>
         ))}
       </span>
