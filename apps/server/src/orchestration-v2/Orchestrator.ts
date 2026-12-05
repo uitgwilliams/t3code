@@ -15720,6 +15720,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const turn = projection.providerTurns.findLast(
             (candidate) =>
               candidate.providerThreadId === providerThread.id &&
+              candidate.runAttemptId !== null &&
               ownedAttempts.has(candidate.runAttemptId),
           );
           if (turn === undefined) continue;
