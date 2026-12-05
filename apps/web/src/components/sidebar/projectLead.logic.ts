@@ -153,20 +153,28 @@ export function leadWorkersWithOwnSection(
   return ownSection;
 }
 
-function leadMemberSortRank(thread: LeadThread): number {
-  if (thread.settledOverride === "settled") return 3;
+function leadMemberLiveState(thread: LeadThread): "working" | "waiting" | null {
+  if (thread.settledOverride === "settled") return null;
   switch (resolveSidebarThreadStatus(thread)) {
     case "preparing":
     case "working":
-      return 0;
+      return "working";
     case "waiting":
     case "approval":
     case "input":
     case "request":
-      return 1;
+      return "waiting";
     default:
-      return 2;
+      return null;
   }
+}
+
+function leadMemberSortRank(thread: LeadThread): number {
+  if (thread.settledOverride === "settled") return 3;
+  const liveState = leadMemberLiveState(thread);
+  if (liveState === "working") return 0;
+  if (liveState === "waiting") return 1;
+  return 2;
 }
 
 function leadMemberSortTimestamp(thread: LeadThread): string {
@@ -292,6 +300,18 @@ function subagentTreeContainsKey(
   return false;
 }
 
+function keepInLeadPreview(
+  thread: LeadThread,
+  children: readonly LeadSubagentNode[],
+  currentThreadKey: string | null,
+): boolean {
+  return (
+    leadMemberLiveState(thread) !== null ||
+    (currentThreadKey !== null && projectLeadThreadKey(thread) === currentThreadKey) ||
+    children.some((child) => keepInLeadPreview(child.thread, child.children, currentThreadKey))
+  );
+}
+
 function flattenSubagentNodes(nodes: readonly LeadSubagentNode[], out: LeadThread[]) {
   for (const node of nodes) {
     out.push(node.thread);
@@ -325,15 +345,11 @@ export function countLeadHubStates(
       else otherFinished += 1;
       continue;
     }
-    switch (resolveSidebarThreadStatus(node.thread)) {
-      case "preparing":
+    switch (leadMemberLiveState(node.thread)) {
       case "working":
         working += 1;
         break;
       case "waiting":
-      case "approval":
-      case "input":
-      case "request":
         waiting += 1;
         break;
       default:
@@ -407,13 +423,12 @@ export function visibleLeadHub(
       .sort((a, b) => b.activity - a.activity)
       .map(({ row }) => row);
     const tail = sorted.slice(previewCount);
-    const kept = tail.filter(
-      (row) =>
-        projectLeadThreadKey(row.thread) === input.currentThreadKey ||
-        subagentTreeContainsKey(
-          row.type === "subagent" ? row.children : row.subagents,
-          input.currentThreadKey,
-        ),
+    const kept = tail.filter((row) =>
+      keepInLeadPreview(
+        row.thread,
+        row.type === "subagent" ? row.children : row.subagents,
+        input.currentThreadKey,
+      ),
     );
     const omittedCount = tail.length - kept.length;
     visibleRows =

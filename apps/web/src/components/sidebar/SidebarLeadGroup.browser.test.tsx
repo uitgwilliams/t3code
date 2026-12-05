@@ -6,16 +6,11 @@ import { userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { makeThreadFixture } from "../../test-fixtures";
 import { LeadMissingBadge, SidebarLeadGroup } from "./SidebarLeadGroup";
-import {
-  LEAD_HUB_PREVIEW_COUNT,
-  planSidebarLeadGroups,
-  projectLeadThreadKey,
-  visibleLeadHub,
-} from "./projectLead.logic";
+import { planSidebarLeadGroups, projectLeadThreadKey, visibleLeadHub } from "./projectLead.logic";
 
 const NOW = "2026-11-30T19:00:00.000Z";
 
-it("shows one newest-first page of workers and project threads", async () => {
+it("shows one newest-first page of workers and project threads plus older live rows", async () => {
   const lead = makeThreadFixture({ id: ThreadId.make("test-lead-group"), title: "G3 PM" });
   const leadRowKey = projectLeadThreadKey(lead);
   const workingWorker = makeThreadFixture({
@@ -37,7 +32,7 @@ it("shows one newest-first page of workers and project threads", async () => {
     title: "Needs input worker",
     delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
     hasPendingUserInput: true,
-    updatedAt: "2026-11-30T18:50:00.000Z",
+    updatedAt: "2026-11-30T18:30:00.000Z",
   });
   const finishedWorker = makeThreadFixture({
     id: ThreadId.make("test-worker-done"),
@@ -45,7 +40,7 @@ it("shows one newest-first page of workers and project threads", async () => {
     delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
     updatedAt: "2026-11-30T18:45:00.000Z",
   });
-  const projectThreads = Array.from({ length: LEAD_HUB_PREVIEW_COUNT + 2 }, (_, index) =>
+  const projectThreads = Array.from({ length: 7 }, (_, index) =>
     makeThreadFixture({
       id: ThreadId.make(`test-proj-thread-${index}`),
       title: `Project thread ${index}`,
@@ -132,7 +127,7 @@ it("shows one newest-first page of workers and project threads", async () => {
   await expect
     .element(
       screen.getByRole("img", {
-        name: `${LEAD_HUB_PREVIEW_COUNT + 2} project threads`,
+        name: "7 project threads",
       }),
     )
     .toBeVisible();
@@ -156,17 +151,19 @@ it("shows one newest-first page of workers and project threads", async () => {
   ).toEqual([
     "Open worker",
     "Project thread 0",
-    "Needs input worker",
     "Finished worker",
     "Project thread 1",
+    "Project thread 2",
+    "Needs input worker",
   ]);
-  await expect.element(screen.getByText("Project thread 2")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Project thread 3")).not.toBeInTheDocument();
 
-  await screen.getByRole("button", { name: "Show 5 more" }).click();
+  await screen.getByRole("button", { name: "Show 4 more" }).click();
   await expect.element(screen.getByText("Project thread 6")).toBeVisible();
 
   await screen.getByRole("button", { name: "Show less" }).click();
   await expect.element(screen.getByText("Project thread 6")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Needs input worker")).toBeVisible();
 
   (toggle.element() as HTMLElement).focus();
   await userEvent.keyboard("{ArrowLeft}");

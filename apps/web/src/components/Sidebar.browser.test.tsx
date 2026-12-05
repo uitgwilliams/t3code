@@ -2405,9 +2405,9 @@ describe("PM sidebar hub", () => {
       ...threadShell(active.id, 420),
       title: "Gradle cache warmup",
       delegatedFrom: {
-        environmentId: projectThreads[2]!.environmentId,
-        threadId: projectThreads[2]!.id,
-        title: projectThreads[2]!.title,
+        environmentId: projectThreads[5]!.environmentId,
+        threadId: projectThreads[5]!.id,
+        title: projectThreads[5]!.title,
       },
       runtime: runningRuntime,
       updatedAt: "2026-11-30T18:55:00.000Z",
@@ -2472,11 +2472,24 @@ describe("PM sidebar hub", () => {
       .not.toBeInTheDocument();
 
     await expect.element(screen.getByText("Project chat 1", { exact: true })).toBeVisible();
-    await expect
-      .element(screen.getByText("Project chat 6", { exact: true }))
-      .not.toBeInTheDocument();
-    await screen.getByRole("button", { name: "Show 4 more" }).click();
     await expect.element(screen.getByText("Project chat 6", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText(projectThreadChild.title, { exact: true })).toBeVisible();
+    await expect
+      .element(screen.getByText("Project chat 5", { exact: true }))
+      .not.toBeInTheDocument();
+
+    const olderParent = rowOf(projectThreads[5]!);
+    const nestedUnderProjectThread = rowOf(projectThreadChild);
+    expect(nestedUnderProjectThread.getAttribute("data-sidebar-parent")).toBe(
+      olderParent.getAttribute("data-sidebar-row"),
+    );
+    expect(nestedUnderProjectThread.getAttribute("data-visual-depth")).toBe("2");
+    olderParent.focus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(nestedUnderProjectThread);
+
+    await screen.getByRole("button", { name: "Show 3 more" }).click();
+    await expect.element(screen.getByText("Project chat 5", { exact: true })).toBeVisible();
     const awaitingRow = rowOf(awaitingSettleWorker);
     expect(awaitingRow.getAttribute("data-dimmed")).toBe("true");
     expect(awaitingRow.querySelector('[data-testid="subagent-to-settle-chip"]')?.textContent).toBe(
@@ -2485,11 +2498,6 @@ describe("PM sidebar hub", () => {
     await expect
       .element(screen.getByText(settledWorker.title, { exact: true }))
       .not.toBeInTheDocument();
-    const nestedUnderProjectThread = rowOf(projectThreadChild);
-    expect(nestedUnderProjectThread.getAttribute("data-sidebar-parent")).toBe(
-      scopedThreadKey(scopeThreadRef(projectThreads[2]!.environmentId, projectThreads[2]!.id)),
-    );
-    expect(nestedUnderProjectThread.getAttribute("data-visual-depth")).toBe("2");
   });
 
   it("renders General with Server and MacBook host sub-headers without per-host +, 3-chat cap, and dimmed offline host", async () => {
