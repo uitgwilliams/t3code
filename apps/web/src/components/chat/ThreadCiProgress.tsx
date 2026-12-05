@@ -734,7 +734,7 @@ export function ThreadCiProgress({
                 groupBy(linkedOnly.toSorted(compareThreadCiEntries), ({ link }) => repoKey(link)),
               ).map(([key, group]) => (
                 <div key={key}>
-                  {queue === null || group[0]?.link.repository !== repo?.repository ? (
+                  {queue === null || key !== repositoryKey ? (
                     <h3 className="mb-1 px-1 text-muted-foreground">
                       {gt("Linked PRs · {repository}", { repository: group[0]!.link.repository })}
                     </h3>

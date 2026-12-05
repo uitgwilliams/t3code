@@ -718,7 +718,12 @@ export const PullRequestChecks = Schema.Struct({
 export type PullRequestChecks = typeof PullRequestChecks.Type;
 
 export const PullRequestRepoWorkflowRunsInput = Schema.Struct({
-  host: TrimmedNonEmptyString.check(Schema.isMaxLength(259)),
+  host: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(259),
+    Schema.isPattern(
+      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::\d{1,5})?$/i,
+    ),
+  ),
   repository: TrimmedNonEmptyString.check(
     Schema.isMaxLength(241),
     Schema.isPattern(/^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/),

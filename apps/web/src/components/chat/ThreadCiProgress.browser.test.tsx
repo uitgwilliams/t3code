@@ -119,7 +119,7 @@ const link = (
   snapshot: ThreadPullRequestLink["snapshot"] = null,
 ): ThreadPullRequestLink => ({
   host: "github.com",
-  repository: "owner/repo",
+  repository: "Owner/Repo",
   number,
   url: "https://github.com/owner/repo/pull/" + number,
   linkedAt,
@@ -199,6 +199,7 @@ it("opens the repo queue and keeps unlinked actions as links", async () => {
   await screen.rerender(strip(null, undefined, links));
   await expect.element(screen.getByText("3 PRs")).toBeVisible();
   await expect.element(screen.getByText("repo queue empty")).toBeVisible();
+  await expect.element(screen.getByText("Linked PRs · Owner/Repo")).not.toBeInTheDocument();
   resetQueryResult();
 });
 
