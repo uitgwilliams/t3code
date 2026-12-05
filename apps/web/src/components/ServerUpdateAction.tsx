@@ -15,7 +15,11 @@ import type {
   ServerSelfUpdateCapability,
 } from "@t3tools/contracts";
 import {
+  resolveServerUpdateOffer,
   serverUpdateFailureText,
+  serverUpdateMissingMirror,
+  serverUpdateMirrorVersionLabel,
+  serverUpdateMirrorWaitingLabel,
   type ServerUpdateStage,
   type ServerUpdateState,
 } from "@t3tools/client-runtime/state/server";
@@ -118,7 +122,7 @@ type UpdateButtonProps = Pick<ComponentProps<typeof Button>, "variant" | "size" 
 
 export type ServerUpdateOutcome =
   | { readonly status: "updated" | "skipped" }
-  | { readonly status: "failed"; readonly message: string };
+  | { readonly status: "failed" | "waiting-for-mirror"; readonly message: string };
 
 /** Toasts its success or failure unless `quiet`; never rejects. */
 export function useServerUpdate() {
@@ -158,7 +162,15 @@ export function useServerUpdate() {
     pendingUpdateEnvironmentIds.delete(environmentId);
     if (result._tag === "Failure") {
       if (isAtomCommandInterrupted(result)) return { status: "skipped" };
-      const message = updateFailureMessage(squashAtomCommandFailure(result));
+      const error = squashAtomCommandFailure(result);
+      const mirror = serverUpdateMissingMirror(error);
+      if (mirror !== undefined) {
+        return {
+          status: "waiting-for-mirror",
+          message: `${serverUpdateMirrorWaitingLabel(mirror.organization, m)} · ${serverUpdateMirrorVersionLabel(mirror.newestVersion, m)}`,
+        };
+      }
+      const message = updateFailureMessage(error);
       if (!quiet) {
         toastManager.add({
           type: "error",
@@ -260,6 +272,13 @@ export function ServerUpdateProgress({
   readonly state: Exclude<ServerUpdateState, { status: "idle" }>;
 }) {
   const messages = useMessages();
+  if (state.status === "failed" && state.mirrorMissingVersion !== undefined) {
+    return (
+      <div className="mt-1 text-xs text-muted-foreground">
+        {serverUpdateMirrorWaitingLabel(state.mirrorMissingVersion.organization, messages)}
+      </div>
+    );
+  }
   if (state.status === "failed") {
     return (
       <div className="mt-1 flex min-w-0 items-center gap-2 text-xs text-destructive" role="alert">
@@ -288,7 +307,7 @@ export function ServerUpdateAction({
   selfUpdate,
   installation,
   desktopAppUpdate = false,
-  targetVersion,
+  targetVersion: requestedVersion,
   channel,
   label,
   variant = "outline",
@@ -299,7 +318,14 @@ export function ServerUpdateAction({
   const gt = useGT();
   const messages = useMessages();
   const isDesktopAppUpdate = selfUpdate === "desktop-managed";
-  const serverVersion = useServerConfigs().get(environmentId)?.environment.serverVersion;
+  const environment = useServerConfigs().get(environmentId)?.environment;
+  const state = useAtomValue(serverEnvironment.updateStateAtom(environmentId));
+  const offer =
+    environment === undefined || channel !== undefined
+      ? null
+      : resolveServerUpdateOffer(environment, requestedVersion, state);
+  const targetVersion = offer?.status === "available" ? offer.targetVersion : requestedVersion;
+  const serverVersion = environment?.serverVersion;
   const sessionStateAtom = environmentSession.sessionStateAtom(environmentId);
   const canUpdate = useAtomValue(sessionStateAtom, canUpdateServer);
   const updatesDenial = managedUpdatesDenial(useManagedPolicy(environmentId), messages);
@@ -384,6 +410,14 @@ export function ServerUpdateAction({
     );
   }
 
+  if (offer?.status === "waiting-for-mirror") {
+    return (
+      <span className="text-xs text-muted-foreground">
+        {serverUpdateMirrorWaitingLabel(offer.mirror.organization, messages)}
+      </span>
+    );
+  }
+
   if (selfUpdate === "desktop-managed" && !desktopAppUpdate) {
     return (
       <span className="text-muted-foreground text-xs">
@@ -403,7 +437,9 @@ export function ServerUpdateAction({
       ? updatesInstall
         ? gt("Copy update command")
         : gt("Copy relaunch command")
-      : (label ?? gt("Update", { $context: "verb, updates the server" }));
+      : targetVersion !== requestedVersion
+        ? gt("Update to {version}", { version: targetVersion })
+        : (label ?? gt("Update", { $context: "verb, updates the server" }));
   const onClick =
     manualCommand !== null
       ? () => copyToClipboard(manualCommand, { command: manualCommand })

@@ -23,10 +23,15 @@ import {
   RELAY_URL_SECRET,
 } from "../cloud/config.ts";
 import * as ServerConfig from "../config.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 
+const layerUnmanagedEnvironment = ServerEnvironment.layer.pipe(
+  Layer.provide(ManagedPolicy.layerTest()),
+);
+
 const layerServerEnvironment = (baseDir: string) =>
-  ServerEnvironment.layer.pipe(
+  layerUnmanagedEnvironment.pipe(
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
   );
@@ -102,7 +107,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
           return yield* environment.getDescriptor;
         }).pipe(
           Effect.provide(
-            ServerEnvironment.layer.pipe(
+            layerUnmanagedEnvironment.pipe(
               Layer.provide(layerEmptySecretStore),
               Layer.provide(ServerConfig.layer({ ...config, mode })),
             ),
@@ -143,7 +148,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
           return yield* environment.getDescriptor;
         }).pipe(
           Effect.provide(
-            ServerEnvironment.layer.pipe(
+            layerUnmanagedEnvironment.pipe(
               Layer.provide(layerEmptySecretStore),
               Layer.provide(
                 ServerConfig.layer({
@@ -337,7 +342,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         prefix: "t3-server-environment-publish-test-",
       });
       const layerTest = Layer.mergeAll(
-        ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer)),
+        layerUnmanagedEnvironment.pipe(Layer.provide(ServerSecretStore.layer)),
         ServerSecretStore.layer,
       ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)));
 
@@ -409,7 +414,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         return yield* probe;
       }).pipe(
         Effect.provide(
-          ServerEnvironment.layer.pipe(
+          layerUnmanagedEnvironment.pipe(
             Layer.provide(layerStallableSecretStore),
             Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
           ),

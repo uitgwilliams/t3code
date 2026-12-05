@@ -60,13 +60,18 @@ export function settleUpdateRunMachine(
   {
     serverUpdated = false,
     providerFailure,
-  }: { readonly serverUpdated?: boolean; readonly providerFailure?: string | null } = {},
+    waitingForMirror = false,
+  }: {
+    readonly serverUpdated?: boolean;
+    readonly providerFailure?: string | null;
+    readonly waitingForMirror?: boolean;
+  } = {},
 ): void {
   updateRunMachines((machine) =>
     machine.environmentId === environmentId
       ? {
           ...machine,
-          result: failure === null ? "done" : "failed",
+          result: waitingForMirror ? "mirror-waiting" : failure === null ? "done" : "failed",
           failure,
           ...(serverUpdated ? { server: null } : {}),
           ...(providerFailure === undefined ? {} : { providerFailure }),
@@ -140,10 +145,13 @@ export function retryFailedUpdateRunServers(
         target.environmentId,
         outcome.status === "updated"
           ? providerFailure
-          : outcome.status === "failed"
+          : outcome.status === "failed" || outcome.status === "waiting-for-mirror"
             ? outcome.message
             : m(msg("Could not start the update")),
-        { serverUpdated: outcome.status === "updated" },
+        {
+          serverUpdated: outcome.status === "updated",
+          waitingForMirror: outcome.status === "waiting-for-mirror",
+        },
       ),
     );
   }

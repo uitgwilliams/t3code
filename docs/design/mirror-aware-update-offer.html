@@ -109,7 +109,11 @@
         color: var(--foreground);
       }
       code {
-        font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+        font:
+          12px ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
       }
       .pair {
         display: grid;
@@ -186,7 +190,11 @@
         overflow-wrap: anywhere;
       }
       .ver {
-        font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
+        font:
+          11px ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
         color: var(--foreground);
       }
       .btns {
@@ -369,7 +377,11 @@
         border-radius: 8px;
         padding: 10px;
         overflow-x: auto;
-        font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+        font:
+          11.5px/1.5 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
       }
       .rec {
         border-left: 3px solid var(--primary);
@@ -382,16 +394,16 @@
       <h1>Mirror-aware update offer</h1>
       <p>
         The Mac moved to <code>0.1.14-nightly.20261204.1000025</code> and offered
-        <b>uit-gwserver</b> that exact version. uit-gwserver installs only from UIT's update
-        mirror, whose newest build is <code>0.1.14-nightly.20261203.1000019</code>, so the update
-        failed and offered a Retry that can never work. Goal: never offer a mirror-managed server a
-        version its mirror lacks; show a calm waiting state instead, and offer the update normally
-        once the mirror catches up.
+        <b>uit-gwserver</b> that exact version. uit-gwserver installs only from UIT's update mirror,
+        whose newest build is <code>0.1.14-nightly.20261203.1000019</code>, so the update failed and
+        offered a Retry that can never work. Goal: never offer a mirror-managed server a version its
+        mirror lacks; show a calm waiting state instead, and offer the update normally once the
+        mirror catches up.
       </p>
       <p>
         Every scene renders twice: <b>light</b> (left) and <b>dark</b> (right). Left column of a
-        scene is the sidebar footer with the update capsule's host popover open; right is the
-        thread composer with its banner stack.
+        scene is the sidebar footer with the update capsule's host popover open; right is the thread
+        composer with its banner stack.
       </p>
 
       <h2>Today (the bug)</h2>
@@ -401,8 +413,8 @@
       <div class="callout">
         <p>
           <b>A.</b> The client caps the offer at the mirror's newest build, so the failing
-          requestedVersion update never starts. The host row says “Waiting for UIT's update
-          mirror” with both versions; the composer stays clear because nothing failed.
+          requestedVersion update never starts. The host row says “Waiting for UIT's update mirror”
+          with both versions; the composer stays clear because nothing failed.
         </p>
       </div>
       <h3>After: mirror is behind the app</h3>
@@ -433,8 +445,8 @@
       <p>
         Both options: the mobile host row (connections sheet) shows the same “Waiting for UIT's
         update mirror” subtitle with the mirror's newest version and no Retry; when the mirror
-        catches up it shows the normal Update action. Option B also shows its info banner above
-        the mobile composer.
+        catches up it shows the normal Update action. Option B also shows its info banner above the
+        mobile composer.
       </p>
 
       <h2>Copy (translatable)</h2>
@@ -477,24 +489,27 @@
       <ul>
         <li>
           <b>Report the mirror's newest version.</b> Add an optional field to the environment
-          descriptor beside <code>selfUpdate</code> (<code>packages/contracts/src/environment.ts</code>):
-          <pre>updateMirror: Schema.optionalKey(Schema.Struct({
+          descriptor beside
+          <code>selfUpdate</code> (<code>packages/contracts/src/environment.ts</code>):
+          <pre>
+updateMirror: Schema.optionalKey(Schema.Struct({
   organization: TrimmedNonEmptyString,
   /** Newest build the mirror's feed offers this machine on its channel; absent if unreadable. */
   newestVersion: Schema.optionalKey(TrimmedNonEmptyString),
 }))</pre>
           The server fills it from <code>managedUpdateMirror(policy.document)</code>
           (<code>apps/server/src/policy/managedUpdates.ts</code>) and a cached
-          <code>resolveMirrorVersion(mirror, channel)</code> (<code>apps/server/src/cli/update.ts:172</code>),
-          refreshed on the existing update-check cadence. Never send <code>feedUrl</code>; it can
-          carry a token.
+          <code>resolveMirrorVersion(mirror, channel)</code>
+          (<code>apps/server/src/cli/update.ts:172</code>), refreshed on the existing update-check
+          cadence. Never send <code>feedUrl</code>; it can carry a token.
         </li>
         <li>
-          <b>Client decides the offer.</b> Where the version-mismatch target is chosen
-          (<code>targetVersion={versionMismatch.clientVersion}</code> in
-          <code>useSystemComposerBanners.tsx:257</code>, the capsule's run, and Update everything),
-          use <code>min(clientVersion, updateMirror.newestVersion)</code>. If that is not newer than
-          the server's version, show “Waiting” and offer nothing.
+          <b>Client decides the offer.</b> Where the version-mismatch target is chosen (<code
+            >targetVersion={versionMismatch.clientVersion}</code
+          >
+          in <code>useSystemComposerBanners.tsx:257</code>, the capsule's run, and Update
+          everything), use <code>min(clientVersion, updateMirror.newestVersion)</code>. If that is
+          not newer than the server's version, show “Waiting” and offer nothing.
         </li>
         <li>
           <b>Race fallback.</b> If the mirror changes between check and update, the server still
@@ -522,21 +537,49 @@
     </div>
 
     <template id="ic-clock"
-      ><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      ><svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+      >
         <circle cx="12" cy="12" r="9" />
         <path d="M12 7v5l3 2" /></svg
     ></template>
     <template id="ic-alert"
-      ><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      ><svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+      >
         <circle cx="12" cy="12" r="9" />
         <path d="M12 8v5M12 16h.01" /></svg
     ></template>
     <template id="ic-up"
-      ><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      ><svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+      >
         <path d="M12 19V5M5 12l7-7 7 7" /></svg
     ></template>
     <template id="ic-check"
-      ><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      ><svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+      >
         <path d="M5 12l5 5 9-10" /></svg
     ></template>
 

@@ -55,6 +55,7 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Exit from "effect/Exit";
 import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
@@ -244,6 +245,38 @@ it.effect("resends late editors without rolling back updates already sent", () =
       assert.equal(second.config.shellRevealInFileManagerKind, "file-explorer");
       assert.deepEqual(second.config.settings, { enableProviderUpdateChecks: false } as never);
     }
+  }),
+);
+
+it.effect("refreshes mirror metadata in live server config when the feed changes", () =>
+  Effect.gen(function* () {
+    const mirror = { organization: "Example Corp", newestVersion: "1.1.0" };
+    const environment: ServerConfig["environment"] = {
+      environmentId: EnvironmentId.make("mirror-host"),
+      label: "Mirror host",
+      platform: { os: "linux", arch: "x64" },
+      serverVersion: "1.1.0",
+      capabilities: { repositoryIdentity: false },
+      updateMirror: mirror,
+    };
+    const nextConfig = yield* withLateConfigDiscovery(
+      snapshotConfig({ environment }),
+      Stream.empty,
+      {
+        resolveAvailableEditors: () => Effect.succeed([]),
+        resolveFileManagerRevealKind: () => Effect.undefined,
+      },
+      { resolveTargets: () => Effect.succeed([]) },
+      { resolve: () => Effect.succeed([]) },
+      Effect.succeed({ ...mirror, newestVersion: "1.2.0" }),
+    ).pipe(Stream.runHead);
+    assert.deepEqual(Option.getOrThrow(nextConfig), {
+      version: 1,
+      type: "snapshot",
+      config: snapshotConfig({
+        environment: { ...environment, updateMirror: { ...mirror, newestVersion: "1.2.0" } },
+      }),
+    });
   }),
 );
 

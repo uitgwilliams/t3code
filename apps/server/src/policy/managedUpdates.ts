@@ -1,9 +1,28 @@
 import {
+  type EnvironmentUpdateMirror,
   managedNightlyDeniedMessage,
   managedUpdatesMessage,
   type ManagedPolicyDocument,
 } from "@t3tools/contracts";
-import type { CliReleaseChannel } from "@t3tools/shared/cliRelease";
+import {
+  cliReleaseChannelOf,
+  releaseAssetUrl,
+  updateFeedFileName,
+  type CliReleaseChannel,
+} from "@t3tools/shared/cliRelease";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import { isExactServiceVersion } from "../cloud/serviceProtocol.ts";
+
+class UpdateMirrorReadError extends Schema.TaggedError<UpdateMirrorReadError>()(
+  "UpdateMirrorReadError",
+  {
+    reason: Schema.String,
+  },
+) {}
 
 /**
  * The update mirror the policy sends updates to, or `undefined` for the public releases. It wins
@@ -33,3 +52,58 @@ export function managedUpdateRefusal(
   }
   return undefined;
 }
+
+/** The version an update mirror's feed file for this platform offers on `channel`. */
+export const resolveMirrorVersion = Effect.fn("managedUpdates.resolveMirrorVersion")(function* (
+  mirror: { readonly organization: string; readonly feedUrl: string },
+  channel: CliReleaseChannel,
+) {
+  if (channel === "preview") {
+    return yield* new UpdateMirrorReadError({
+      reason: `${mirror.organization}'s update mirror has no preview builds.`,
+    });
+  }
+  const httpClient = yield* HttpClient.HttpClient;
+  const fileName = updateFeedFileName(
+    channel === "nightly" ? "nightly" : "latest",
+    yield* HostProcess.Platform,
+    yield* HostProcess.Architecture,
+  );
+  const url = releaseAssetUrl(mirror.feedUrl, fileName);
+  // Not the URL, whose query can hold the mirror's access token.
+  const unreadable = new UpdateMirrorReadError({
+    reason: `Could not read ${fileName} from ${mirror.organization}'s update mirror.`,
+  });
+  const body = yield* httpClient.get(url).pipe(
+    Effect.flatMap(HttpClientResponse.filterStatusOk),
+    Effect.flatMap((response) => response.text),
+    Effect.mapError(() => unreadable),
+    Effect.timeoutOrElse({
+      duration: "30 seconds",
+      orElse: () => Effect.fail(unreadable),
+    }),
+  );
+  const version = /^version:\s*["']?([^"'\s]+)/m.exec(body)?.[1];
+  if (
+    version === undefined ||
+    !isExactServiceVersion(version) ||
+    cliReleaseChannelOf(version) !== channel
+  ) {
+    return yield* unreadable;
+  }
+  return version;
+});
+
+export const readUpdateMirror = Effect.fn("managedUpdates.readUpdateMirror")(function* (
+  mirror: NonNullable<ReturnType<typeof managedUpdateMirror>>,
+  channel: CliReleaseChannel,
+) {
+  const newestVersion = yield* resolveMirrorVersion(mirror, channel).pipe(
+    Effect.timeoutOption("3 seconds"),
+    Effect.orElseSucceed(() => Option.none<string>()),
+  );
+  return {
+    organization: mirror.organization,
+    ...(Option.isNone(newestVersion) ? {} : { newestVersion: newestVersion.value }),
+  } satisfies EnvironmentUpdateMirror;
+});

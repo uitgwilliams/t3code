@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import { AcpRegistryUrlAuthAction } from "./acpRegistry.ts";
 import {
   type EnvironmentMachineKind,
+  EnvironmentUpdateMirror,
   ExecutionEnvironmentDescriptor,
   ServerSelfUpdateMethod,
 } from "./environment.ts";
@@ -1134,6 +1135,7 @@ export class ServerSelfUpdateError extends Schema.TaggedError<ServerSelfUpdateEr
   "ServerSelfUpdateError",
   {
     reason: TrimmedNonEmptyString,
+    mirrorMissingVersion: Schema.optionalKey(EnvironmentUpdateMirror),
     /** Set when the host's desktop app refused only because its build and saved tracks differ. */
     trackMismatch: Schema.optionalKey(
       Schema.Struct({

@@ -30,6 +30,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
 import { subscribeChatGptHandoff } from "./provider/CodexChatGptHandoff.ts";
@@ -369,6 +370,7 @@ export const withLateConfigDiscovery = <E, R>(
   launcher: EditorDiscovery,
   remoteOpenTargets: RemoteOpenTargets.RemoteOpenTargets["Service"],
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
+  getUpdateMirror?: ServerEnvironment.ServerEnvironment["Service"]["getUpdateMirror"],
 ) => {
   const lateEditorConfig = Stream.fromEffect(launcher.resolveAvailableEditors()).pipe(
     Stream.filter(
@@ -401,10 +403,24 @@ export const withLateConfigDiscovery = <E, R>(
     Stream.map((endpoints) => ({ type: "directEndpointsResolved" as const, endpoints })),
   );
 
-  return Stream.merge(
-    liveUpdates,
-    Stream.merge(lateEditorConfig, Stream.merge(lateRemoteOpenTargets, lateDirectEndpoints)),
-  ).pipe(
+  const discoveries = Stream.merge(
+    lateEditorConfig,
+    Stream.merge(lateRemoteOpenTargets, lateDirectEndpoints),
+  );
+  const discoveryUpdates =
+    getUpdateMirror === undefined
+      ? discoveries
+      : Stream.merge(
+          discoveries,
+          Stream.fromEffectSchedule(
+            getUpdateMirror,
+            Schedule.spaced(ServerEnvironment.UPDATE_MIRROR_CHECK_INTERVAL),
+          ).pipe(
+            Stream.map((updateMirror) => ({ type: "updateMirrorResolved" as const, updateMirror })),
+          ),
+        );
+
+  return Stream.merge(liveUpdates, discoveryUpdates).pipe(
     Stream.mapAccum(
       (): ClientServerConfig => config,
       (current, event): readonly [ClientServerConfig, ReadonlyArray<ServerConfigStreamEvent>] => {
@@ -428,6 +444,20 @@ export const withLateConfigDiscovery = <E, R>(
               return [current, []];
             }
             const next = { ...current, directEndpoints: event.endpoints };
+            return [next, [{ version: 1, type: "snapshot", config: next }]];
+          }
+          case "updateMirrorResolved": {
+            if (
+              current.environment.updateMirror?.newestVersion ===
+                event.updateMirror.newestVersion &&
+              current.environment.updateMirror?.organization === event.updateMirror.organization
+            ) {
+              return [current, []];
+            }
+            const next = {
+              ...current,
+              environment: { ...current.environment, updateMirror: event.updateMirror },
+            };
             return [next, [{ version: 1, type: "snapshot", config: next }]];
           }
           case "keybindingsUpdated":
@@ -3905,6 +3935,9 @@ export const layerWsRpc = (
                   resolveTargets: () => Fiber.join(remoteTargets),
                 },
                 { resolve: () => Fiber.join(directResult) },
+                config.environment.updateMirror === undefined
+                  ? undefined
+                  : serverEnvironment.getUpdateMirror,
               );
               return Stream.concat(
                 rpcInitialItems([

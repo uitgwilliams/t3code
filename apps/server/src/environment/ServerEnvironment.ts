@@ -2,8 +2,10 @@ import {
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  type EnvironmentUpdateMirror,
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
+import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -14,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { FetchHttpClient, HttpClient } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -23,6 +26,8 @@ import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { managedUpdateMirror, readUpdateMirror } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
@@ -49,6 +54,7 @@ export class ServerEnvironment extends Context.Service<
   {
     readonly getEnvironmentId: Effect.Effect<EnvironmentId>;
     readonly getDescriptor: Effect.Effect<ExecutionEnvironmentDescriptor>;
+    readonly getUpdateMirror?: Effect.Effect<EnvironmentUpdateMirror>;
   }
 >()("t3/environment/ServerEnvironment") {}
 
@@ -184,6 +190,8 @@ const makeIdentity = Effect.gen(function* () {
   });
 });
 
+export const UPDATE_MIRROR_CHECK_INTERVAL = "5 minutes";
+
 /** @public */
 export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
@@ -209,6 +217,19 @@ export const make = Effect.gen(function* () {
     serverConfig.desktopAppUpdate === true &&
     serverConfig.desktopTelemetryControlFd !== undefined;
 
+  const policy = yield* ManagedPolicy.ManagedPolicy;
+  const httpClient = yield* HttpClient.HttpClient;
+  const mirror =
+    serverSelfUpdate === "desktop-managed" ? undefined : managedUpdateMirror(policy.document);
+  const getUpdateMirror =
+    mirror === undefined
+      ? undefined
+      : yield* readUpdateMirror(mirror, cliReleaseChannelOf(packageJson.version)).pipe(
+          Effect.provideService(HttpClient.HttpClient, httpClient),
+          Effect.provideService(HostProcess.Platform, hostPlatform),
+          Effect.provideService(HostProcess.Architecture, hostArchitecture),
+          Effect.cachedWithTTL(UPDATE_MIRROR_CHECK_INTERVAL),
+        );
   const databaseMigration = databaseMigrationHead(serverConfig.dbPath);
   const descriptor: ExecutionEnvironmentDescriptor = {
     environmentId,
@@ -348,9 +369,14 @@ export const make = Effect.gen(function* () {
 
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
-    getDescriptor: agentActivityPublishing.pipe(
-      Effect.map((agentActivityPublishing) => ({
+    ...(getUpdateMirror === undefined ? {} : { getUpdateMirror }),
+    getDescriptor: Effect.all(
+      { agentActivityPublishing, updateMirror: getUpdateMirror ?? Effect.undefined },
+      { concurrency: "unbounded" },
+    ).pipe(
+      Effect.map(({ agentActivityPublishing, updateMirror }) => ({
         ...descriptor,
+        ...(updateMirror === undefined ? {} : { updateMirror }),
         capabilities: { ...descriptor.capabilities, agentActivityPublishing },
       })),
     ),
@@ -361,5 +387,5 @@ export const layerIdentity = Layer.effect(ServerEnvironmentIdentity, makeIdentit
 
 export const layer = Layer.effect(ServerEnvironment, make).pipe(
   Layer.provideMerge(layerIdentity),
-  Layer.provide(ProcessRunner.layer),
+  Layer.provide(Layer.merge(ProcessRunner.layer, FetchHttpClient.layer)),
 );

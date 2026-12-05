@@ -9,6 +9,8 @@ import {
 import {
   type DesktopUpdateChannel,
   type EnvironmentId,
+  type EnvironmentUpdateMirror,
+  type ExecutionEnvironmentDescriptor,
   type ProviderInstanceId,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -78,6 +80,7 @@ import {
   type ServerConfigProjection,
   withoutEnvironmentThemes,
 } from "./serverConfigProjection.ts";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -103,7 +106,58 @@ export type ServerUpdateState =
       readonly message: string;
       /** `message` as marked text, so it follows the UI language; absent for plain error text. */
       readonly i18nMessage?: MarkedText;
+      readonly mirrorMissingVersion?: EnvironmentUpdateMirror & {
+        readonly newestVersionAtRequest?: string;
+      };
     };
+
+export type ServerUpdateOffer =
+  | { readonly status: "available"; readonly targetVersion: string }
+  | { readonly status: "waiting-for-mirror"; readonly mirror: EnvironmentUpdateMirror };
+
+export function resolveServerUpdateOffer(
+  environment: Pick<ExecutionEnvironmentDescriptor, "serverVersion" | "updateMirror">,
+  requestedVersion: string,
+  state?: ServerUpdateState,
+): ServerUpdateOffer {
+  const mirror = environment.updateMirror;
+  const rejected = state?.status === "failed" ? state.mirrorMissingVersion : undefined;
+  if (
+    rejected !== undefined &&
+    (mirror === undefined ||
+      (mirror.organization === rejected.organization &&
+        mirror.newestVersion === rejected.newestVersionAtRequest))
+  ) {
+    return { status: "waiting-for-mirror", mirror: rejected };
+  }
+  if (mirror === undefined) return { status: "available", targetVersion: requestedVersion };
+
+  const newest = mirror.newestVersion;
+  if (newest === undefined || compareSemverVersions(newest, environment.serverVersion) <= 0) {
+    return { status: "waiting-for-mirror", mirror };
+  }
+
+  return {
+    status: "available",
+    targetVersion: compareSemverVersions(newest, requestedVersion) < 0 ? newest : requestedVersion,
+  };
+}
+
+export function serverUpdateMirrorWaitingLabel(
+  organization: string,
+  resolve: MFunctionType = mFallback,
+): string {
+  return resolve(msg("Waiting for {organization}’s update mirror", { organization }));
+}
+
+export function serverUpdateMirrorVersionLabel(
+  newestVersion: string | undefined,
+  resolve: MFunctionType = mFallback,
+): string {
+  return newestVersion === undefined
+    ? resolve(msg("Mirror version unavailable"))
+    : resolve(msg("Mirror has {version}", { version: newestVersion }));
+}
 
 export interface ServerUpdateTarget {
   readonly environmentId: EnvironmentId;
@@ -414,6 +468,10 @@ export function desktopTrackMismatchText(mismatch: {
 }
 
 const isServerSelfUpdateError = Schema.is(ServerSelfUpdateError);
+
+export function serverUpdateMissingMirror(error: unknown): EnvironmentUpdateMirror | undefined {
+  return isServerSelfUpdateError(error) ? error.mirrorMissingVersion : undefined;
+}
 
 /** Gives a host's track mismatch marked text; older hosts send only the English `reason`. */
 export function localizeServerSelfUpdateError<E>(error: E): E {
@@ -1079,12 +1137,19 @@ export function createServerEnvironmentAtoms<R, E>(
     }).pipe(Atom.withLabel(`environment-data:server:config:${environmentId}`));
   });
   const updateStateValueAtom = Atom.family((environmentId: EnvironmentId) =>
-    Atom.make((get) =>
-      serverUpdateStateForServerVersion(
+    Atom.make((get) => {
+      const environment = get(configValueAtom(environmentId))?.environment;
+      const state = serverUpdateStateForServerVersion(
         get(serverUpdateStateAtom(environmentId)),
-        get(configValueAtom(environmentId))?.environment.serverVersion ?? null,
-      ),
-    ).pipe(Atom.withLabel(`environment-data:server:update-state-value:${environmentId}`)),
+        environment?.serverVersion ?? null,
+      );
+      return state.status === "failed" &&
+        state.mirrorMissingVersion !== undefined &&
+        environment !== undefined &&
+        resolveServerUpdateOffer(environment, state.targetVersion, state).status === "available"
+        ? IDLE_SERVER_UPDATE_STATE
+        : state;
+    }).pipe(Atom.withLabel(`environment-data:server:update-state-value:${environmentId}`)),
   );
   const updateStateAtom = (environmentId: EnvironmentId | null) =>
     environmentId === null ? EMPTY_SERVER_UPDATE_STATE_ATOM : updateStateValueAtom(environmentId);
@@ -1104,6 +1169,7 @@ export function createServerEnvironmentAtoms<R, E>(
       let fromVersion =
         atomRegistry.get(configValueAtom(target.environmentId))?.environment.serverVersion ??
         targetVersion;
+      let observedMirror: EnvironmentUpdateMirror | undefined;
       let currentStage: ServerUpdateStage = "downloading";
       let desktopCommitLostTransport = false;
       atomRegistry.set(stateAtom, {
@@ -1148,6 +1214,7 @@ export function createServerEnvironmentAtoms<R, E>(
           Effect.gen(function* () {
             const currentConfig = atomRegistry.get(configValueAtom(target.environmentId));
             fromVersion = currentConfig?.environment.serverVersion ?? targetVersion;
+            observedMirror = currentConfig?.environment.updateMirror;
             atomRegistry.set(stateAtom, {
               status: "running",
               stage: currentStage,
@@ -1374,12 +1441,24 @@ export function createServerEnvironmentAtoms<R, E>(
               atomRegistry.set(stateAtom, IDLE_SERVER_UPDATE_STATE);
               return;
             }
+            const error = Cause.squash(exit.cause);
+            const rejected = serverUpdateMissingMirror(error);
             atomRegistry.set(stateAtom, {
               status: "failed",
               stage: currentStage,
               fromVersion,
               targetVersion,
-              ...serverUpdateFailure(Cause.squash(exit.cause)),
+              ...serverUpdateFailure(error),
+              ...(rejected === undefined
+                ? {}
+                : {
+                    mirrorMissingVersion: {
+                      ...rejected,
+                      ...(observedMirror?.newestVersion === undefined
+                        ? {}
+                        : { newestVersionAtRequest: observedMirror.newestVersion }),
+                    },
+                  }),
             });
           }),
         ),
