@@ -461,6 +461,18 @@ class VitestReportTests(unittest.TestCase):
     def render(self) -> str:
         return summary.render_summary("Check", self.reports, self.workspace)
 
+    def write_report(self, *paths: str, status: str) -> None:
+        results = [
+            {
+                "name": str(self.workspace / "apps/web" / path),
+                "status": status,
+                "message": "",
+                "assertionResults": [{"status": "passed"}],
+            }
+            for path in paths
+        ]
+        self.report.write_text(json.dumps({"testResults": results}), encoding="utf-8")
+
     def test_real_vitest_report_and_log_list_each_failure_once(self) -> None:
         md = self.render()
         bullets = [line for line in md.splitlines() if line.startswith("- ")]
@@ -511,6 +523,57 @@ class VitestReportTests(unittest.TestCase):
             with self.subTest(broken=broken):
                 self.report.write_text(broken, encoding="utf-8")
                 self.assertEqual(self.render(), log_only)
+
+    def test_browser_unhandled_errors_are_reported_when_json_passes(self) -> None:
+        self.write_report("bsrc/window-error.test.ts", status="passed")
+        rule = r"\u23af" * 6
+        for heading in ("Error", "Unhandled Error", "Teardown Error", "Coverage Error", "RPC Error"):
+            with self.subTest(heading=heading):
+                self.log.write_text(
+                    f"{rule} Unhandled Errors {rule}\n\n"
+                    "Vitest caught 1 unhandled error during the test run.\n\n"
+                    f"{rule} {heading} {rule}\n"
+                    "Error: browser window error\n"
+                    'This error originated in "bsrc/window-error.test.ts" test file.\n',
+                    encoding="utf-8",
+                )
+                self.assertIn(
+                    f"- `apps/web/bsrc/window-error.test.ts` — {heading}: Error: browser window error",
+                    self.render(),
+                )
+
+    def test_passing_report_falls_back_to_log_tail(self) -> None:
+        self.write_report("src/passing.test.ts", status="passed")
+        self.log.write_text("Process exited before teardown completed\n", encoding="utf-8")
+        self.assertIn("```text\nProcess exited before teardown completed\n```", self.render())
+
+    def test_grouped_failed_suites_share_the_error_message(self) -> None:
+        self.write_report("src/one.test.ts", "src/two.test.ts", status="failed")
+        rule = r"\u23af" * 6
+        self.log.write_text(
+            f"{rule} Failed Suites 2 {rule}\n\n"
+            " FAIL  |unit| src/one.test.ts > first\n"
+            " FAIL  |unit| src/two.test.ts > second\n"
+            "Error: shared cleanup failed\n",
+            encoding="utf-8",
+        )
+        md = self.render()
+        self.assertIn("- `apps/web/src/one.test.ts` — first: Error: shared cleanup failed", md)
+        self.assertIn("- `apps/web/src/two.test.ts` — second: Error: shared cleanup failed", md)
+
+    def test_browser_project_label_preserves_failed_suite_details(self) -> None:
+        self.write_report("bsrc/nested-hook.test.ts", status="failed")
+        rule = r"\u23af" * 6
+        self.log.write_text(
+            f"{rule} Failed Suites 1 {rule}\n\n"
+            " FAIL  |browser (chromium)| bsrc/nested-hook.test.ts > outer > inner\n"
+            "Error: browser cleanup failed\n",
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "- `apps/web/bsrc/nested-hook.test.ts` — outer &gt; inner: Error: browser cleanup failed",
+            self.render(),
+        )
 
     def test_main_recovers_from_unexpected_render_crash(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()

@@ -29,7 +29,8 @@ TRUNCATION_NOTICE = "… (summary truncated to stay within size limit)\n"
 # Patterns for structured extraction from step logs.
 VP_RUN_HEADER_RE = re.compile(r"^~/([^$\s]+)\$")
 VITEST_FAIL_RE = re.compile(
-    r"^\s*FAIL\s+(?:(?:\S+\s+(?:\([^)]+\)\s+)?)?)((?:\S+/)?[^\s:]+\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s*>\s*(.+?)|\s*\[[^\]]+\])?\s*$"
+    r"^\s*FAIL\s+(?:(?:\|[^|\n]+\||\S+(?:\s+\([^)]+\))?)\s+)?"
+    r"((?:\S+/)?[^\s:]+\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s*>\s*(.+?)|\s*\[[^\]]+\])?\s*$"
 )
 VITEST_ARROW_FILE_RE = re.compile(
     r"^\s*(?:❯|\\u276f)\s+([^\s:()]+?\.(?:[cm]?[jt]sx?|py|rs))(?::(\d+)(?::(\d+))?)?"
@@ -42,7 +43,7 @@ VITEST_REPORT_PACKAGES = {
 }
 VITEST_RULE = r"(?:[⎯─]|\\u(?:23af|2500)){3,}"
 VITEST_SECTION_RE = re.compile(
-    rf"^{VITEST_RULE} (Failed Suites \d+|Failed Tests \d+|Unhandled Errors|Unhandled Rejection|Uncaught Exception) {VITEST_RULE}$",
+    rf"^{VITEST_RULE} ([^\n]+) {VITEST_RULE}$",
     re.MULTILINE,
 )
 VITEST_ORIGIN_RE = re.compile(r'^This error originated in "(.+?)" test file\.', re.MULTILINE)
@@ -187,17 +188,27 @@ def vitest_log_extras(log_text: str) -> Iterator[tuple[str, str | None, str]]:
 
     log = "\n".join(strip_ansi(line) for line in log_text.splitlines())
     sections = VITEST_SECTION_RE.split(log)
+    in_unhandled = False
     for heading, block in zip(sections[1::2], sections[2::2]):
         block = SAFE_OUTPUT_ESCAPE_RE.sub(decode_char, block)
         if heading.startswith("Failed Suites"):
-            lines = block.splitlines()
-            for index, line in enumerate(lines):
+            in_unhandled = False
+            pending = []
+            for line in block.splitlines():
                 failed = VITEST_FAIL_RE.match(line)
                 if failed:
-                    path, describe = failed.groups()
-                    message = lines[index + 1].strip() if index + 1 < len(lines) else ""
-                    yield path, describe or "", message
-        elif heading in ("Unhandled Rejection", "Uncaught Exception"):
+                    pending.append(failed.groups())
+                elif pending:
+                    for path, describe in pending:
+                        yield path, describe or "", line.strip()
+                    pending.clear()
+            for path, describe in pending:
+                yield path, describe or "", ""
+        elif heading == "Unhandled Errors":
+            in_unhandled = True
+        elif heading.startswith(("Failed Tests ", "Async Leaks ")) or heading == "Source Errors":
+            in_unhandled = False
+        elif in_unhandled:
             origin = VITEST_ORIGIN_RE.search(block)
             arrow = next(filter(None, map(VITEST_ARROW_FILE_RE.match, block.splitlines())), None)
             path = origin.group(1) if origin else arrow.group(1) if arrow else ""
@@ -465,7 +476,7 @@ def render_steps(
         tail: list[str] = []
         if use_vitest and (pkg_dir := VITEST_REPORT_PACKAGES.get(key)):
             items = parse_vitest_report(reports_dir / f"vitest-{key}.json", log_text, pkg_dir, workspace)
-        if items is None and has_log:
+        if not items and has_log:
             items, tail = parse_log_failures(key, log_text, workspace)
 
         step = [f"### {escape_md(truncate(label, MAX_TAIL_LINE_LEN))} (exit {exit_code})", ""]
