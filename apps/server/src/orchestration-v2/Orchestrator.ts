@@ -1422,7 +1422,7 @@ function stopsRun(
 
 function backgroundWorkForStop(
   projection: Pick<OrchestrationV2ThreadProjection, "providerThreads" | "turnItems">,
-  scope: DelegatedTaskStop | undefined,
+  scope: Pick<DelegatedTaskStop, "runIds"> | undefined,
 ) {
   if (scope === undefined) return projection;
   return {
@@ -15737,7 +15737,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 providerTurnId: turn.id,
                 linkedTaskRunIds,
               },
-            },
+            } satisfies PendingOrchestrationEffectV2,
           ]);
         }
         yield* settleBackgroundWork({
