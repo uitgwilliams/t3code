@@ -1527,6 +1527,18 @@ it.live.each([
     }).pipe(Effect.scoped),
 );
 
+const configTestEnvironmentId = EnvironmentId.make("config-test");
+const layerConfigTestServerEnvironment = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+  getEnvironmentId: Effect.succeed(configTestEnvironmentId),
+  getDescriptor: Effect.succeed({
+    environmentId: configTestEnvironmentId,
+    label: "Config test",
+    platform: { os: "linux", arch: "x64" },
+    serverVersion: "0.0.0",
+    capabilities: { repositoryIdentity: false },
+  }),
+});
+
 it.effect.each([
   "pending",
   "cached",
@@ -1612,15 +1624,7 @@ it.effect.each([
           namedProjectsRoot: process.cwd(),
         }),
         Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-        Layer.mock(ServerEnvironment.ServerEnvironment)({
-          getDescriptor: Effect.succeed({
-            environmentId: EnvironmentId.make("config-test"),
-            label: "Config test",
-            platform: { os: "linux", arch: "x64" },
-            serverVersion: "0.0.0",
-            capabilities: { repositoryIdentity: false },
-          }),
-        }),
+        layerConfigTestServerEnvironment,
         Layer.mock(EnvironmentAuth.EnvironmentAuth)({
           getDescriptor: () =>
             Effect.succeed({
@@ -1993,15 +1997,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
         namedProjectsRoot: process.cwd(),
       }),
       Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-      Layer.mock(ServerEnvironment.ServerEnvironment)({
-        getDescriptor: Effect.succeed({
-          environmentId: EnvironmentId.make("config-test"),
-          label: "Config test",
-          platform: { os: "linux", arch: "x64" },
-          serverVersion: "0.0.0",
-          capabilities: { repositoryIdentity: false },
-        }),
-      }),
+      layerConfigTestServerEnvironment,
       Layer.mock(EnvironmentAuth.EnvironmentAuth)({
         getDescriptor: () =>
           Effect.succeed({
