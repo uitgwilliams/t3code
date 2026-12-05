@@ -1,3 +1,5 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqlite from "node:sqlite";
 import type { DesktopUpdateState } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -5,10 +7,12 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopState from "./DesktopState.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
@@ -97,16 +101,97 @@ describe("resolveStartupRecoveryOffer", () => {
   });
 });
 
+const backendPoolLayer = (executablePath: string) =>
+  Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
+    primary: Effect.succeed({ currentConfig: Effect.succeedSome({ executablePath }) }),
+  } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
+
+const upstreamStamp = '\n[{"migration_id":121,"name":"AgentFeedbackErrorCode"}]';
+const freshG3Stamp = '\n{"upstream":[],"g3":[{"migration_id":1,"name":"ProjectLeadThread"}]}';
+
 it.effect.each([
   { visible: false, started: false, closeMain: false },
   { visible: true, started: false, closeMain: false },
   { visible: true, started: true, closeMain: false },
   { visible: true, started: false, closeMain: true },
-])("closes recovery safely with closeMain=$closeMain", ({ visible, started, closeMain }) =>
+  { visible: false, started: false, closeMain: false, migration: "ProjectLeadThread" },
+  {
+    visible: false,
+    started: false,
+    closeMain: false,
+    migration: "AgentFeedbackErrorCode",
+    historyStamp: upstreamStamp,
+    releases: true,
+  },
+  {
+    visible: false,
+    started: false,
+    closeMain: false,
+    migration: "AgentFeedbackErrorCode",
+    historyStamp: upstreamStamp,
+    matchedHistory: true,
+  },
+  {
+    visible: false,
+    started: false,
+    closeMain: false,
+    g3Ledger: true,
+    historyStamp: freshG3Stamp,
+    releases: true,
+  },
+  {
+    visible: false,
+    started: false,
+    closeMain: false,
+    g3Ledger: true,
+    historyStamp: freshG3Stamp,
+    matchedHistory: true,
+  },
+  {
+    visible: false,
+    started: false,
+    closeMain: false,
+    g3Ledger: true,
+    migration: "ProjectLeadThread",
+  },
+  { visible: false, started: false, closeMain: false, unreadable: true, releases: true },
+  { visible: false, started: false, closeMain: false, wsl: true, releases: true },
+])("recovers on startup %# with $migration g3=$g3Ledger", (testCase) =>
   Effect.scoped(
     Effect.gen(function* () {
+      const {
+        visible,
+        started,
+        closeMain,
+        migration,
+        matchedHistory,
+        g3Ledger,
+        wsl,
+        historyStamp = "",
+      } = testCase;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "g3-desktop-recovery-" });
+      const databasePath = path.join(stateDir, "statev2.sqlite");
+      if (testCase.unreadable) yield* fs.writeFileString(databasePath, "invalid SQLite file");
+      if (migration !== undefined || g3Ledger) {
+        using database = new NodeSqlite.DatabaseSync(databasePath);
+        database.exec(
+          "CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)",
+        );
+        if (g3Ledger) {
+          database.exec(`
+            INSERT INTO effect_sql_migrations VALUES (120, 'PeerLinkReachabilityErrors');
+            CREATE TABLE g3_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT);
+            INSERT INTO g3_sql_migrations VALUES (1, 'ProjectLeadThread');
+          `);
+        }
+        if (migration !== undefined) {
+          database.prepare("INSERT INTO effect_sql_migrations VALUES (121, ?)").run(migration);
+        }
+      }
       const checked = yield* Deferred.make<void>();
-      const remembered = yield* Deferred.make<void>();
+      const remembered = yield* Deferred.make<string>();
       const shouldRecover = !visible || !started;
       const closed = Promise.withResolvers<void>();
       const loaded: string[] = [];
@@ -140,14 +225,19 @@ it.effect.each([
         Effect.provide(
           Layer.mergeAll(
             FileSystem.layerNoop({
-              readFileString: () => Effect.succeed("0.1.2"),
-              writeFileString: () => Deferred.succeed(remembered, undefined).pipe(Effect.asVoid),
+              exists: fs.exists,
+              readFileString: () =>
+                Effect.succeed(matchedHistory ? `0.1.2${historyStamp}` : "0.1.2"),
+              writeFileString: (_path, content) =>
+                Deferred.succeed(remembered, content).pipe(Effect.asVoid),
             }),
+            backendPoolLayer(wsl ? "wsl.exe" : "electron"),
             Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
               appVersion: "0.1.3",
-              stateDir: "/task/state",
+              platform: wsl ? "win32" : "linux",
+              stateDir,
               logDir: "/task/logs",
-              path: { join: (...parts: string[]) => parts.join("/") },
+              path,
             } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
             Layer.succeed(ElectronApp.ElectronApp, {
               on: (event: string, listener: (...args: readonly unknown[]) => void) =>
@@ -187,10 +277,13 @@ it.effect.each([
       yield* Deferred.await(checked);
       expect(loaded.length).toBe(shouldRecover ? 1 : 0);
       if (shouldRecover) {
-        expect(decodeURIComponent(loaded[0]!)).toContain("Failure details");
+        const html = decodeURIComponent(loaded[0]!);
+        expect(html).toContain("Failure details");
+        expect(html.includes("startup-recovery.invalid/reinstall")).toBe(!testCase.releases);
+        expect(html.includes("startup-recovery.invalid/releases")).toBe(testCase.releases === true);
         if (closeMain) yield* Ref.set(mainRef, Option.none());
         yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
-        yield* Deferred.await(remembered);
+        expect(yield* Deferred.await(remembered)).toBe(`0.1.3${historyStamp}`);
         if (closeMain || !visible) {
           expect(closeCount).toBe(0);
           if (closeMain) {
@@ -209,7 +302,7 @@ it.effect.each([
         expect(closeCount).toBe(1);
       }
     }),
-  ).pipe(Effect.provide(DesktopState.layer)),
+  ).pipe(Effect.provide(Layer.merge(DesktopState.layer, NodeServices.layer))),
 );
 
 it.effect("installs the build the update action downloaded, not the one it offered", () =>
@@ -236,6 +329,7 @@ it.effect("installs the build the update action downloaded, not the one it offer
         Effect.provide(
           Layer.mergeAll(
             FileSystem.layerNoop({ readFileString: () => Effect.succeed("0.1.3") }),
+            backendPoolLayer("electron"),
             Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
               appVersion: "0.1.3",
               stateDir: "/task/state",

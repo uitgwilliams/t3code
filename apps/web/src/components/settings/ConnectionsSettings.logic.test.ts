@@ -10,6 +10,7 @@ import {
   resolveAccessEnvironmentId,
   resolveCurrentOriginPairingUrl,
   resolveTailscaleServeBaseUrl,
+  selectDefaultHostEnvironments,
   selectQrEndpointOption,
   togglePairingScopeSelection,
 } from "./ConnectionsSettings.logic";
@@ -286,5 +287,35 @@ describe("isServerNetworkAccessible", () => {
     { authPolicy: null, directEndpoints: served, expected: false },
   ] as const)("$authPolicy with $directEndpoints.length endpoints", (row) => {
     expect(isServerNetworkAccessible(row)).toBe(row.expected);
+  });
+});
+
+describe("selectDefaultHostEnvironments", () => {
+  const local = EnvironmentId.make("env-local");
+  const disabled = EnvironmentId.make("env-disabled");
+  const unsupported = EnvironmentId.make("env-unsupported");
+
+  it("keeps disabled saved hosts so Settings agrees with sidebar default routing", () => {
+    const primary = {
+      environmentId: local,
+      entry: { enabled: true },
+      connection: { phase: "connected" },
+    };
+    const saved = [
+      { environmentId: disabled, entry: { enabled: false }, connection: { phase: "available" } },
+      {
+        environmentId: unsupported,
+        entry: { enabled: true },
+        connection: { phase: "unsupported" },
+      },
+    ];
+
+    expect(
+      selectDefaultHostEnvironments(primary, saved, disabled).map((env) => env.environmentId),
+    ).toEqual([local, disabled]);
+
+    expect(
+      selectDefaultHostEnvironments(primary, saved, unsupported).map((env) => env.environmentId),
+    ).toEqual([local, disabled, unsupported]);
   });
 });

@@ -1738,6 +1738,7 @@
   "76b5803935a3adcd": "{label} öffnen",
   "2c550c1d3c7bb8ba": "Entferne Anhänge aus dem Entwurf, bevor du diese Nachricht wiederherstellst. Nachrichten können höchstens {max} Anhänge enthalten.",
   "6112d1a87300d1d0": "Die nicht gesendete Nachricht konnte nicht wiederhergestellt werden.",
+  "fd0a764b21fa1e88": "Leit-Thread ist nicht verfügbar. Sende direkt mit !direct oder entsperre den Thread.",
   "bf83acfba3fad1f7": "Die Nachricht konnte nicht gesendet werden.",
   "1d128057483bd6a3": "Ein Anhang konnte nicht hochgeladen werden.",
   "5a7ed42a083e47bc": "{term, select, mr {Der MR-Worktree hat lokale Änderungen und konnte nicht auf den MR-Head aktualisiert werden. Löse sie, bevor du es erneut versuchst.} cr {Der Änderungsanfrage-Worktree hat lokale Änderungen und konnte nicht auf den Änderungsanfrage-Head aktualisiert werden. Löse sie, bevor du es erneut versuchst.} other {Der PR-Worktree hat lokale Änderungen und konnte nicht auf den PR-Head aktualisiert werden. Löse sie, bevor du es erneut versuchst.}}",
@@ -1787,6 +1788,8 @@
   "bdf11d0dcd29fc4c": "Die eingereihte Nachricht konnte nicht gespeichert werden",
   "b02695b75d8b050d": "Deine Bearbeitung ist noch im Eingabefeld.",
   "6ad508d2af838010": "Sie wurde möglicherweise bereits gestartet. Deine Bearbeitung ist noch im Eingabefeld.",
+  "2d3ad1215c5d8a52": "Diese Verbindung kann keine Threads ändern.",
+  "078f6634ca385458": "Die Leit-Umgebung ist nicht verbunden. Sende direkt mit !direct oder entsperre den Thread.",
   "2498db230c4b87b6": "Zu viel Kontext",
   "74e7e5c0536cda02": "Nebenchat nicht gestartet",
   "a0269861cbd8c727": "Eine Nebenfrage stellen",
@@ -1794,6 +1797,8 @@
   "d6783ef5e11f3e89": "Nebenchat konnte nicht gestartet werden.",
   "ed68b68e83ee61bf": "Starte zuerst einen {provider}-Thread",
   "c9852e2500018a3c": "Sende eine Nachricht, bevor du Feedback gibst.",
+  "f1f922c6ca3a5504": "Anhänge konnten nicht hochgeladen werden.",
+  "dbba8f04cf03156e": "Nachricht konnte nicht gesendet werden.",
   "7a4248cbd73fad20": "Die eingereihte Nachricht konnte nicht gespeichert werden.",
   "94d640e2a0d2e849": "Nebenchats können keine Nebenchats starten.",
   "3208297e5c0ed324": "Subagenten-Threads können keine Nebenchats starten.",
@@ -2470,7 +2475,6 @@
   "8284fdcae84900d1": "Thread konnte nicht erledigt werden",
   "e7b1e875d85c6799": "Erledigt-Status konnte nicht aufgehoben werden",
   "2c925c31823cd4f8": "Thread konnte nicht gelöscht werden",
-  "2d3ad1215c5d8a52": "Diese Verbindung kann keine Threads ändern.",
   "8523f86d3c21edf3": "Der Server dieser Umgebung unterstützt das Erledigen noch nicht. Aktualisiere den Server, um „Erledigen“ zu nutzen.",
   "0828126ed7f9d3f5": "Dieser Thread arbeitet gerade. Unterbrich ihn zuerst und versuch es dann erneut.",
   "3e36eba09bae8803": "Thread löschen?",
@@ -2962,6 +2966,7 @@
   "8a764f8701428728": "Pull-Request-Details werden geladen",
   "7e5f3de9d35cd927": "Checks abgeschlossen",
   "aa14acb0ea65d943": "Checks laufen",
+  "1ac3da6a98485635": "Entwurf: CI läuft, sobald bereit",
   "87afbfe1d757ed4f": "Checks",
   "c84af77ebd768014": "Reviews",
   "698b57490dcff9b2": "Konflikte mit {branch}",
@@ -3265,7 +3270,7 @@
   "a39948e68089494f": "{count, plural, one {{count} ausstehend} other {{count} ausstehend}}",
   "a764ad3d20c73c61": "{passed} von {total} erfolgreich",
   "a7c33927d8e6d14d": "Alle Checks bestanden",
-  "c7dbf49a6ff877da": "{count, plural, one {{count} abgeschlossen} other {{count} abgeschlossen}}",
+  "bc1f4ce2fa0c86cf": "Checks übersprungen",
   "1b381201aba745c2": "Keine Checks gemeldet",
   "20047e62baec76a5": "{count, plural, one {{count} Reviewer} other {{count} Reviewer}}",
   "4f54fe109bb1ffe3": "Genehmigt von {login}",
@@ -3832,6 +3837,15 @@
   "377aa4ea24aa0c3b": "Speichere die Aufgabe, um ihre Webhook-URL zu erhalten.",
   "b10990191d5d5b76": "Signaturprüfung auf Desktop/Web konfiguriert.",
   "adae883fd7189da7": "Aufgaben werden geladen…",
+  "dd9328604018b6e3": [
+    "Modellrouten-Fallback: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "aad195160532b3b8": "Modellrouten-Fallback",
   "6ad38baa7c6fc96e": [
     "Letzte Ausführung fehlgeschlagen: ",
     {
@@ -4790,6 +4804,9 @@
   "188db618b91bf237": "Die Unterhaltung konnte nicht angezeigt werden",
   "86ba20bb0ac0e5d0": "Sende Feedback, um diese Anfrage abzulehnen",
   "880aa376639f0b04": "Sende eine Nachricht, um abzulehnen und den Agenten umzulenken",
+  "33199082b156a831": "Nachricht an {title}…",
+  "f491020332dae223": "Leit-Thread ist nicht verfügbar",
+  "3a894161d6278a8c": "Direkt an diesen Thread schreiben…",
   "ef76f7e28f1a71f7": "Aufgabe wird gestartet…",
   "f496ce44f0581269": "Prompt-Link kopieren",
   "5b7dfaf95a5da994": "{title} {before} → {after} Tokens",
@@ -4925,6 +4942,34 @@
   "dd83da696367a07f": "Audio erneut versuchen",
   "5cb179f8751a59f6": "Audio abspielen",
   "df880341ff5855a4": "Nicht verfügbar · tippe auf Abspielen, um es erneut zu versuchen",
+  "2fa5b9e1695371be": "Hier senden",
+  "5d664b4aacd5874f": "Nachricht an den Leit-Thread",
+  "f7e511c5a0bb4c86": "Zurück zum Leit-Thread",
+  "7f328d55cde75733": [
+    "Ausgeführt von",
+    " ",
+    {
+      "t": "AppText",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ],
+  "0a36eac3cd74761d": [
+    "Ausgeführt von ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f9f8bbaa1bbb8036": "Ausgeführt vom Leit-Thread des Projekts",
+  "2bf45a203a7e6313": "Nachrichten hier gehen an den Leit-Thread.",
+  "49f85cf0cefd4a04": "Leit-Thread ist nicht verfügbar.",
+  "20882ff5d957bd7d": "Direkt an diesen Thread: Getippte und diktierte Nachrichten gehen mit !direct hierher.",
   "c789ca71fee32889": "Markdown-Bild",
   "b544b6d03b40aa09": "Bild nicht verfügbar. {detail}",
   "280c97ea2a4db41e": "Bild wird geladen…",

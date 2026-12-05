@@ -157,11 +157,12 @@ import {
   waitForProject,
 } from "../state/entities";
 import { isShownUnderParent, visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
+import { resolveThreadActionProjectRef, threadHasStarted } from "../lib/chatThreadActions";
 import {
-  resolveThreadActionProjectRef,
+  startGeneralNewThread,
   startNewThreadFromContext,
-  threadHasStarted,
-} from "../lib/chatThreadActions";
+  useCanStartGeneralNewThread,
+} from "../lib/generalNewThread";
 import {
   appendBrowsePathSegment,
   findProjectByPath,
@@ -239,6 +240,7 @@ import {
   type SearchOverlayMode,
 } from "./CommandPalette.logic";
 import { resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
+import { isGeneralProject } from "./sidebar/generalFolder.logic";
 import { CommandPaletteContent, type PendingInputSelection } from "./CommandPaletteContent";
 import {
   selectCommandPaletteClientSettings,
@@ -516,6 +518,7 @@ function OpenCommandPaletteDialog(props: {
   const { environments } = useEnvironments();
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const canStartGeneralThread = useCanStartGeneralNewThread();
   const settingsSearchItems = useCommandPaletteSettingsItems(deferredQuery.trim().length > 0);
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
     useHandleNewThread();
@@ -558,7 +561,8 @@ function OpenCommandPaletteDialog(props: {
   };
   // Threads the sidebar shows under their parent open there, so opening a project never lands on one.
   const delegatedUnderParent = useDelegatedUnderParent();
-  const threads = useVisibleThreadShells().filter(
+  const visibleThreads = useVisibleThreadShells();
+  const threads = visibleThreads.filter(
     (thread) =>
       !isShownUnderParent(
         { environmentId: thread.environmentId, threadId: thread.id },
@@ -666,9 +670,8 @@ function OpenCommandPaletteDialog(props: {
   const projectGroups = useSortedProjectGroups(environmentLabelById);
   const contextualProjectRef = resolveThreadActionProjectRef({
     activeDraftThread,
-    activeThread: activeThread ?? undefined,
+    activeThread,
     defaultProjectRef,
-    handleNewThread,
   });
   const projectPickerEntries = buildSidebarProjectPickerEntries({
     groups: pickableProjectGroups(projectGroups),
@@ -982,7 +985,9 @@ function OpenCommandPaletteDialog(props: {
           ? undefined
           : projectPickerEntries.find((entry) => entry.isPreferred);
       const projectItems = buildNewThreadInProjectItems({
-        projects: pickerProjects.filter((project) => !isScratch(project)),
+        projects: pickerProjects.filter(
+          (project) => !isScratch(project) && (canStartGeneralThread || !isGeneralProject(project)),
+        ),
         currentProjectKey: currentEntry
           ? `${currentEntry.targetProject.environmentId}:${currentEntry.targetProject.id}`
           : null,
@@ -990,6 +995,10 @@ function OpenCommandPaletteDialog(props: {
         locationByEnvironmentId: projectEnvironmentLocationById,
         pin: projectPin,
         runProject: async (project) => {
+          if (isGeneralProject(project)) {
+            await startGeneralNewThread(handleNewThread);
+            return;
+          }
           const group = projectGroupByTargetKey.get(`${project.environmentId}:${project.id}`);
           const contextualProjectIsEligible =
             contextualProjectRef !== null &&
@@ -1433,12 +1442,14 @@ function OpenCommandPaletteDialog(props: {
   const actionItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [];
 
   if (projects.length > 0) {
-    const activeProjectTitle =
-      projectPickerEntries.find((entry) => entry.isPreferred)?.group.displayName ??
-      currentProject?.title ??
-      null;
+    const preferredEntry = projectPickerEntries.find((entry) => entry.isPreferred);
+    const activeProject = preferredEntry?.targetProject ?? currentProject;
+    const activeProjectTitle = preferredEntry?.group.displayName ?? currentProject?.title;
 
-    if (activeProjectTitle) {
+    if (
+      activeProjectTitle &&
+      (canStartGeneralThread || !activeProject || !isGeneralProject(activeProject))
+    ) {
       actionItems.push({
         kind: "action",
         value: "action:new-thread",
@@ -1457,7 +1468,7 @@ function OpenCommandPaletteDialog(props: {
         run: async () => {
           await startNewThreadFromContext({
             activeDraftThread,
-            activeThread: activeThread ?? undefined,
+            activeThread,
             defaultProjectRef,
             handleNewThread,
           });

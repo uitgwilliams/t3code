@@ -8,6 +8,7 @@ import { isPreviewAvailableFor } from "../browser/previewRuntime";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { dispatchPreviewAction, type PreviewAction } from "../components/preview/previewActionBus";
+import { consolidateGeneralFolderGroups } from "../components/sidebar/generalFolder.logic";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { isBrowserSurfaceFocused } from "../lib/previewFocus";
 import { shouldCreateNewThreadInCurrentProject } from "../components/Sidebar.logic";
@@ -18,12 +19,13 @@ import {
 } from "../hooks/useHandleNewThread";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
-import { startNewThreadFromContext } from "../lib/chatThreadActions";
+import { startNewThreadFromContext } from "../lib/generalNewThread";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
 import { readProjects, readThreadShell } from "../state/entities";
+import { readDefaultEnvironmentId } from "../state/environments";
 import { defaultProjectFallbackReadyAtom } from "../state/projects";
 import { environmentPresentations } from "../state/presentation";
 import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
@@ -42,6 +44,7 @@ const CHAT_ROUTE_ID = "/_chat";
  * the scope is registered once instead of re-registering on every store change.
  */
 export function installChatRouteCommands(router: AnyRouter): () => void {
+  const readDefaultHost = () => readDefaultEnvironmentId(getClientSettings().defaultEnvironmentId);
   const handleNewThread = createNewThreadHandler(router);
   const scratch = createScratchProjectActions({
     environments: () =>
@@ -49,6 +52,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         ([environmentId, presentation]) => ({ ...presentation, environmentId }),
       ),
     primaryEnvironmentId: () => appAtomRegistry.get(primaryEnvironmentIdAtom),
+    defaultEnvironmentId: readDefaultHost,
     registry: appAtomRegistry,
     handleNewThread,
   });
@@ -83,11 +87,12 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         ? drafts.getDraftThread(target.threadRef)
         : drafts.getDraftSession(target.draftId)
       : null;
+    const projects = readProjects();
     return {
       activeDraftThread,
       activeThread: activeThread ?? undefined,
       defaultProjectRef: resolveDefaultProjectRef(
-        readProjects(),
+        projects,
         useUiStateStore.getState().projectOrder,
         lastUsedProjectKey,
         appAtomRegistry.get(defaultProjectFallbackReadyAtom(lastUsedProjectKey)),
@@ -98,13 +103,16 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
   };
   // Grouped like the sidebar, so the shortcut and the New thread button agree.
   const readProjectGroups = () =>
-    buildSidebarProjectSnapshots({
-      projects: readProjects(),
-      groupScratchProjects: true,
-      settings: selectProjectGroupingSettings(getClientSettings()),
-      primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
-      resolveEnvironmentLabel: () => null,
-    });
+    consolidateGeneralFolderGroups(
+      buildSidebarProjectSnapshots({
+        projects: readProjects(),
+        groupScratchProjects: true,
+        settings: selectProjectGroupingSettings(getClientSettings()),
+        primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
+        resolveEnvironmentLabel: () => null,
+      }),
+      readDefaultHost(),
+    );
   const canOperatePreview = (environmentId: EnvironmentId) =>
     readEnvironmentScope(environmentId, AuthPreviewOperateScope);
 

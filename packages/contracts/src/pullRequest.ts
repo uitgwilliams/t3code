@@ -119,7 +119,10 @@ export const PullRequestCheck = Schema.Struct({
   required: Schema.optional(Schema.Boolean),
   queued: Schema.optional(Schema.Boolean),
   startedAt: Schema.optional(IsoDateTime),
+  completedAt: Schema.optional(IsoDateTime),
   estimatedDurationMs: Schema.optional(PositiveInt),
+  /** GitHub Actions workflow attempt, omitted for the initial attempt. */
+  runAttempt: Schema.optional(PositiveInt),
   /**
    * Not a check: it stands for ones the host could not list, such as workflow runs awaiting
    * approval when that read fails, so nothing waits on it or counts it as passing.
@@ -709,8 +712,54 @@ export const PullRequestChecks = Schema.Struct({
   state: PullRequestState,
   checks: Schema.Array(PullRequestCheck),
   workflowApprovalsRequired: Schema.optional(NonNegativeInt),
+  headSha: Schema.optional(TrimmedNonEmptyString),
+  updatedAt: Schema.optional(IsoDateTime),
 });
 export type PullRequestChecks = typeof PullRequestChecks.Type;
+
+export const PullRequestRepoWorkflowRunsInput = Schema.Struct({
+  host: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(259),
+    Schema.isPattern(
+      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::\d{1,5})?$/i,
+    ),
+  ),
+  repository: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(241),
+    Schema.isPattern(/^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/),
+  ),
+});
+export type PullRequestRepoWorkflowRunsInput = typeof PullRequestRepoWorkflowRunsInput.Type;
+
+export const PullRequestRepoWorkflowRun = Schema.Struct({
+  id: PositiveInt,
+  status: Schema.Literals(["running", "queued"]),
+  name: Schema.String,
+  title: Schema.String,
+  branch: Schema.String,
+  event: Schema.String,
+  headSha: Schema.String,
+  queuedAt: NonNegativeInt,
+  startedAt: Schema.NullOr(NonNegativeInt),
+  pullRequestNumbers: Schema.Array(PositiveInt),
+});
+export type PullRequestRepoWorkflowRun = typeof PullRequestRepoWorkflowRun.Type;
+
+export function comparePullRequestRepoWorkflowRuns(
+  left: PullRequestRepoWorkflowRun,
+  right: PullRequestRepoWorkflowRun,
+): number {
+  if (left.status !== right.status) return left.status === "running" ? -1 : 1;
+  return (
+    (left.startedAt ?? left.queuedAt) - (right.startedAt ?? right.queuedAt) || left.id - right.id
+  );
+}
+
+export const PullRequestRepoWorkflowRuns = Schema.Struct({
+  runs: Schema.Array(PullRequestRepoWorkflowRun).check(Schema.isMaxLength(200)),
+  observedAt: NonNegativeInt,
+});
+export type PullRequestRepoWorkflowRuns = typeof PullRequestRepoWorkflowRuns.Type;
 
 export const PullRequestActivity = Schema.Struct({
   author: Schema.optional(Schema.NullOr(PullRequestActor)),

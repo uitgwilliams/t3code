@@ -529,7 +529,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "boring-sidebar-multiline",
-    title: msg("Two-line folder rows"),
+    title: msg("Two-line folder rows (legacy)"),
     to: "/settings/labs",
     // Shown inside the boring sidebar row only while it is on, so search lands on the parent.
     targetId: "boring-sidebar",
@@ -1521,6 +1521,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("Environments"),
     to: "/settings/connections",
     searchTerms: [msg("add pair backend host code ssh config agent tunnel saved t3 connect")],
+  },
+  {
+    id: "default-host",
+    title: msg("Default host"),
+    to: "/settings/connections",
+    searchTerms: [msg("default host environment machine general sidebar primary")],
   },
   {
     id: "load-balancing",

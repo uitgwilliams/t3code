@@ -238,6 +238,7 @@ function withUnfinishedWorkflowRuns(
         status: "pending",
         description: "This workflow run has not finished.",
         ...(run.queued ? { queued: true } : {}),
+        ...(run.runAttempt === undefined ? {} : { runAttempt: run.runAttempt }),
         url: run.url,
       })),
   ];
@@ -518,11 +519,15 @@ export const make = Effect.gen(function* () {
     getChangeRequestPreview: (input) =>
       cli.getPullRequestPreview(input).pipe(Effect.mapError(fail("getChangeRequestPreview"))),
 
+    listRepoWorkflowRuns: (input) =>
+      cli.listRepoWorkflowRuns(input).pipe(Effect.mapError(fail("repoWorkflowRuns"))),
     getChangeRequestChecks: (input) =>
       cli.revalidateChecks(input, readChecks(input)).pipe(
-        Effect.map(({ state, checks, workflowApprovalsRequired }) => ({
+        Effect.map(({ state, checks, headSha, updatedAt, workflowApprovalsRequired }) => ({
           state,
           checks,
+          ...(headSha ? { headSha } : {}),
+          ...(updatedAt ? { updatedAt } : {}),
           ...(workflowApprovalsRequired === undefined ? {} : { workflowApprovalsRequired }),
         })),
         Effect.mapError(fail("getChangeRequestChecks")),

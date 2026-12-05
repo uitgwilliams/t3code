@@ -8,6 +8,7 @@ import { PlusIcon, ScaleIcon } from "lucide-react";
 import { memo } from "react";
 import { T, useGT } from "gt-react";
 
+import { cn } from "~/lib/utils";
 import { ADD_TO_MACHINE_LABEL_CLASS, type EnvironmentOption } from "./BranchToolbar.logic";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { useComposerMenuProps } from "./chat/composerEventScope";
@@ -67,7 +68,12 @@ export const BranchToolbarEnvironmentSelector = memo(function BranchToolbarEnvir
 
   // Match the xs control's height and padding: the composer strip has no min-height,
   // and its glass seam assumes that height even when this label is the only control.
-  if (envLocked || (onEnvironmentChange === undefined && onAddToMachine === undefined)) {
+  const hasMultipleChoices = availableEnvironments.length > 1 || onAddToMachine !== undefined;
+  if (
+    envLocked ||
+    !hasMultipleChoices ||
+    (onEnvironmentChange === undefined && onAddToMachine === undefined)
+  ) {
     const lockedRow = (
       <span
         className="inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 border border-transparent px-1.75 font-normal text-muted-foreground/70 text-sm sm:h-6 sm:text-xs"
@@ -95,7 +101,11 @@ export const BranchToolbarEnvironmentSelector = memo(function BranchToolbarEnvir
         } else if (value === AUTO_VALUE) {
           onAutoEnvironment?.();
         } else if (value?.startsWith("env:")) {
-          onEnvironmentChange?.(value.slice(4) as EnvironmentId);
+          const nextId = value.slice(4) as EnvironmentId;
+          const nextEnv = availableEnvironments.find((env) => env.environmentId === nextId);
+          if (nextEnv?.online !== false) {
+            onEnvironmentChange?.(nextId);
+          }
         }
       }}
       items={environmentItems}
@@ -147,18 +157,34 @@ export const BranchToolbarEnvironmentSelector = memo(function BranchToolbarEnvir
               </span>
             </SelectItem>
           )}
-          {availableEnvironments.map((env) => (
-            <SelectItem
-              key={env.environmentId}
-              value={environmentValue(env.environmentId)}
-              disabled={onEnvironmentChange === undefined && env.environmentId !== environmentId}
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <EnvironmentMachineIcon kind={env.machine} className="size-3" />
-                {env.label}
-              </span>
-            </SelectItem>
-          ))}
+          {availableEnvironments.map((env) => {
+            const isOffline = env.online === false;
+            return (
+              <SelectItem
+                key={env.environmentId}
+                value={environmentValue(env.environmentId)}
+                disabled={
+                  isOffline ||
+                  (onEnvironmentChange === undefined && env.environmentId !== environmentId)
+                }
+              >
+                <span
+                  className={cn(
+                    "inline-flex w-full min-w-0 items-center gap-1.5",
+                    isOffline && "text-muted-foreground",
+                  )}
+                >
+                  <EnvironmentMachineIcon kind={env.machine} className="size-3 shrink-0" />
+                  <span className="min-w-0 truncate">{env.label}</span>
+                  {isOffline ? (
+                    <span className="ms-auto shrink-0 text-xs text-muted-foreground">
+                      <T>Offline</T>
+                    </span>
+                  ) : null}
+                </span>
+              </SelectItem>
+            );
+          })}
           {onAddToMachine ? (
             <SelectItem value={ADD_MACHINE_VALUE}>
               <span className={ADD_TO_MACHINE_LABEL_CLASS}>

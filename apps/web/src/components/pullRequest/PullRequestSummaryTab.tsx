@@ -1133,7 +1133,7 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
           </div>
         ) : detail.checks.length === 0 ? (
           <p className="text-xs text-muted-foreground">
-            <T>No checks reported.</T>
+            {detail.isDraft ? gt("Draft: CI runs when ready") : <T>No checks reported.</T>}
           </p>
         ) : (
           detail.checks.map(

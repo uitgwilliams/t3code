@@ -1,3 +1,4 @@
+import { resolvePullRequestSummaryChecksState } from "@t3tools/client-runtime/pull-request-checks";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../../lib/changeRequestTerm";
 import { useGT, useMessages } from "gt-react-native";
@@ -85,21 +86,22 @@ export const PullRequestListRow = memo(
     const status = pullRequestStatus(item, m);
     const conflict = pullRequestConflict(item, m);
     const review = pullRequestListReviewStatus(item, m);
-    const checksSpoken = item.checksState
+    const checksState = resolvePullRequestSummaryChecksState(item);
+    const checksSpoken = checksState
       ? {
           passing: gt("checks passing"),
           failing: gt("checks failing"),
           pending: gt("checks pending"),
-        }[item.checksState]
+        }[checksState]
       : null;
-    const checksLabel = item.checksState
+    const checksLabel = checksState
       ? {
           passing: gt("Checks passing"),
           failing: gt("Checks failing"),
           pending: gt("Checks pending"),
-        }[item.checksState]
+        }[checksState]
       : undefined;
-    const checks = item.checksState ? pullRequestChecksStatus(item.checksState) : null;
+    const checks = checksState ? pullRequestChecksStatus(checksState) : null;
     return (
       <View style={props.sidebar ? THREAD_LIST_V2_SIDEBAR_ROW_CONTAINER_STYLE : undefined}>
         <Menu

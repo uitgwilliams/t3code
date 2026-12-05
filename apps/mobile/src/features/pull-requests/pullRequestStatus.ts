@@ -1,3 +1,4 @@
+import { classifyPullRequestChecks } from "@t3tools/client-runtime/pull-request-checks";
 import type {
   PullRequestActivity,
   PullRequestCheck,
@@ -123,16 +124,17 @@ export function isFailingCheck(check: PullRequestCheck) {
 }
 
 export function pullRequestChecksSummary(
-  pr: Pick<PullRequestDetail, "checks">,
+  pr: Pick<PullRequestDetail, "checks"> & { readonly isDraft?: boolean | undefined },
   resolve: MessageResolver = m,
 ) {
+  const classification = classifyPullRequestChecks(pr.checks, { isDraft: pr.isDraft });
   const failed = pr.checks.filter(isFailingCheck).length;
   const required = pr.checks.filter((check) => check.status === "action-required").length;
   const pending = pr.checks.filter((check) => check.status === "pending").length;
   const passed = pr.checks.filter((check) => check.status === "success").length;
   const total = pr.checks.length;
   const count = total ? resolve(msg("{passed} of {total}", { passed, total })) : undefined;
-  if (failed) {
+  if (classification === "failing") {
     const failing = resolve(
       msg("{count, plural, one {{count} check failing} other {{count} checks failing}}", {
         count: failed,
@@ -146,7 +148,7 @@ export function pullRequestChecksSummary(
       tint: "accent-danger-foreground",
     } as const;
   }
-  if (required)
+  if (classification === "pending" && required)
     return {
       label: resolve(
         msg("{count, plural, one {{count} needs attention} other {{count} need attention}}", {
@@ -162,7 +164,7 @@ export function pullRequestChecksSummary(
       icon: "exclamationmark.circle",
       tint: "accent-warning-foreground",
     } as const;
-  if (pending)
+  if (classification === "pending")
     return {
       label: resolve(
         msg("{count, plural, one {{count} pending} other {{count} pending}}", { count: pending }),
@@ -174,7 +176,7 @@ export function pullRequestChecksSummary(
       icon: "clock",
       tint: "accent-warning-foreground",
     } as const;
-  if (passed)
+  if (classification === "passing")
     return {
       label: resolve(msg("{passed} of {total} passed", { passed, total })),
       title:
@@ -183,16 +185,26 @@ export function pullRequestChecksSummary(
       icon: "checkmark.circle",
       tint: "accent-adaptive-emerald-600-400",
     } as const;
+  if (classification === "draft")
+    return {
+      label: resolve(msg("Draft: CI runs when ready")),
+      title: resolve(msg("Draft: CI runs when ready")),
+      count: undefined,
+      icon: "minus",
+      tint: "accent-icon-muted",
+    } as const;
+  if (classification === "skipped")
+    return {
+      label: resolve(msg("Checks skipped")),
+      title: resolve(msg("Checks skipped")),
+      count: undefined,
+      icon: "slash.circle",
+      tint: "accent-icon-muted",
+    } as const;
   return {
-    label: total
-      ? resolve(
-          msg("{count, plural, one {{count} completed} other {{count} completed}}", {
-            count: total,
-          }),
-        )
-      : resolve(msg("No checks reported")),
-    title: total ? resolve(msg("Checks completed")) : resolve(msg("No checks reported")),
-    count,
+    label: resolve(msg("No checks reported")),
+    title: resolve(msg("No checks reported")),
+    count: undefined,
     icon: "minus",
     tint: "accent-icon-muted",
   } as const;

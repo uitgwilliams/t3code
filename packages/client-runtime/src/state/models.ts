@@ -198,6 +198,7 @@ export interface EnvironmentThreadShell {
   readonly linkOrigin: OrchestrationV2ThreadShell["linkOrigin"] | null;
   /** The thread in a linked environment that delegated this one, if one did. */
   readonly delegatedFrom: OrchestrationV2ThreadShell["delegatedFrom"] | null;
+  readonly createdBy?: OrchestrationV2ThreadShell["createdBy"];
   /** A move to a linked environment: waiting, under way, done, or failed. */
   readonly handoff: NonNullable<OrchestrationV2ThreadShell["handoff"]> | null;
   /** The workflow run this thread is an agent step of, if it is one. */
@@ -222,6 +223,8 @@ export interface EnvironmentThreadShell {
   readonly activeSubagents: ReadonlyArray<
     NonNullable<OrchestrationV2ThreadShell["activeSubagents"]>[number]
   >;
+  /** Direct same-host non-provider subagent children that finished and are not settled; omitted when 0 or on older servers. */
+  readonly unsettledFinishedSubagentCount?: number;
   readonly providerInstanceHistory: ReadonlyArray<ProviderInstanceId>;
   readonly goal: OrchestrationV2ProviderGoal | null;
   readonly itemCount: number;
@@ -358,6 +361,7 @@ export function presentThreadShell(
     forkedFrom: thread.forkedFrom,
     linkOrigin: thread.linkOrigin ?? null,
     delegatedFrom: thread.delegatedFrom ?? null,
+    createdBy: thread.createdBy,
     handoff: thread.handoff ?? null,
     workflowRun: thread.workflowRun ?? null,
     activeProviderThreadId: thread.activeProviderThreadId,
@@ -383,6 +387,9 @@ export function presentThreadShell(
     hasActionableProposedPlan: thread.hasActionableProposedPlan,
     pendingBackgroundTasks: thread.pendingBackgroundTasks ?? [],
     activeSubagents: thread.activeSubagents ?? [],
+    ...(thread.unsettledFinishedSubagentCount === undefined
+      ? {}
+      : { unsettledFinishedSubagentCount: thread.unsettledFinishedSubagentCount }),
     providerInstanceHistory: thread.providerInstanceHistory ?? [],
     goal: thread.goal ?? null,
     itemCount: thread.itemCount,

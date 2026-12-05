@@ -18,8 +18,10 @@ import {
   resolveDefaultWorktreeBaseBranch,
   resolveLocalCheckoutBranchMismatch,
   resolveLockedWorkspaceLabel,
+  resolveNextCycleEnvironmentId,
   sanitizeNewRefName,
   shouldIncludeBranchPickerItem,
+  shouldShowEnvironmentIndicator,
   isBranchHoldCurrent,
   offersWorkspaceModes,
   toBranchActionErrorMessage,
@@ -473,5 +475,96 @@ describe("resolveConfirmedSelectedRef", () => {
     expect(resolveConfirmedSelectedRef(listed, refs === null ? null : { refs }).worktreePath).toBe(
       expected,
     );
+  });
+});
+
+describe("shouldShowEnvironmentIndicator", () => {
+  it("shows a single host chip when alwaysShow is set and respects isDefault otherwise", () => {
+    expect(
+      shouldShowEnvironmentIndicator({
+        activeEnvironment: { isPrimary: true, isDefault: true },
+        canPickEnvironment: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowEnvironmentIndicator({
+        activeEnvironment: { isPrimary: true, isDefault: true },
+        canPickEnvironment: false,
+        alwaysShow: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowEnvironmentIndicator({
+        activeEnvironment: { isPrimary: true, isDefault: false },
+        canPickEnvironment: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowEnvironmentIndicator({
+        activeEnvironment: { isPrimary: false, isDefault: true },
+        canPickEnvironment: false,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("resolveNextCycleEnvironmentId", () => {
+  const serverEnv = EnvironmentId.make("env-server");
+  const macEnv = EnvironmentId.make("env-mac");
+  const linuxEnv = EnvironmentId.make("env-linux");
+
+  it("switches away from an offline current host when only one alternate host is online", () => {
+    expect(
+      resolveNextCycleEnvironmentId(
+        [
+          { environmentId: serverEnv, online: false },
+          { environmentId: macEnv, online: true },
+        ],
+        serverEnv,
+      ),
+    ).toBe(macEnv);
+  });
+
+  it("picks the first online alternate when the current host is offline and multiple alternates are online", () => {
+    expect(
+      resolveNextCycleEnvironmentId(
+        [
+          { environmentId: serverEnv, online: false },
+          { environmentId: macEnv, online: true },
+          { environmentId: linuxEnv, online: true },
+        ],
+        serverEnv,
+      ),
+    ).toBe(macEnv);
+  });
+
+  it("cycles across online hosts and ignores when no other host is reachable", () => {
+    expect(
+      resolveNextCycleEnvironmentId(
+        [
+          { environmentId: serverEnv, online: true },
+          { environmentId: macEnv, online: true },
+        ],
+        serverEnv,
+      ),
+    ).toBe(macEnv);
+    expect(
+      resolveNextCycleEnvironmentId(
+        [
+          { environmentId: serverEnv, online: true },
+          { environmentId: macEnv, online: false },
+        ],
+        serverEnv,
+      ),
+    ).toBeNull();
+    expect(
+      resolveNextCycleEnvironmentId(
+        [
+          { environmentId: serverEnv, online: false },
+          { environmentId: macEnv, online: false },
+        ],
+        serverEnv,
+      ),
+    ).toBeNull();
   });
 });

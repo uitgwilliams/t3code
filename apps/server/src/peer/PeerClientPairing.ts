@@ -120,15 +120,22 @@ const makeIssuer = Effect.gen(function* () {
       : caller.label;
     const refusedByPolicy = (error: { readonly message: string }) =>
       Effect.fail(new PeerClientPairingRefused({ reason: "policy", message: error.message }));
+    const issuer = {
+      sessionId: caller.sessionId,
+      provenance: { authKind: "mcpClient", agentOriginated: true },
+    } as const;
     if (request.link !== undefined) {
       // A link pairing code, as this machine's own Sharing & access would mint: the full-access
       // caller could mint it by running the CLI here, so no access level is more than it holds.
       const issued = yield* auth
-        .issuePairingCredential({
-          access: request.link.access,
-          purpose: "peer-link",
-          label: `Link · via ${via}`,
-        })
+        .issuePairingCredential(
+          {
+            access: request.link.access,
+            purpose: "peer-link",
+            label: `Link · via ${via}`,
+          },
+          issuer,
+        )
         .pipe(Effect.catchTags({ ManagedPolicyRefusedError: refusedByPolicy }));
       return { credential: issued.credential, expiresAt: issued.expiresAt };
     }
@@ -146,6 +153,7 @@ const makeIssuer = Effect.gen(function* () {
         scopes,
         ttl: CLIENT_PAIRING_TTL,
         label: `${clientLabel} · via ${via}`,
+        provenance: EnvironmentAuth.pairedClientProvenance(issuer),
       })
       .pipe(Effect.catchTags({ ManagedPolicyRefusedError: refusedByPolicy }));
     return { credential: issued.credential, expiresAt: issued.expiresAt };

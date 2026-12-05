@@ -29,6 +29,7 @@ import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
+import { AnsweringClient } from "../../../orchestration-v2/UserInputProvenance.ts";
 import { ThreadToolkit } from "./tools.ts";
 
 function queueEntry(
@@ -283,7 +284,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       Effect.gen(function* () {
         const requestId = yield* required(input.requestId, "requestId");
         const answers = yield* required(input.answers, "answers");
-        const { threads, projection } = yield* readQuestion({
+        const { scope, threads, projection } = yield* readQuestion({
           threadId: input.threadId,
           requestId,
         });
@@ -295,7 +296,28 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             requestId,
             answers,
           })
-          .pipe(Effect.mapError(dispatchFailure));
+          .pipe(
+            // The tool accepts answer content only. Its answer source is unknown.
+            Effect.provideService(
+              AnsweringClient,
+              scope.thread !== undefined
+                ? {
+                    authKind: scope.thread.subagent === true ? "delegatedChild" : "agentThread",
+                    sessionId: scope.thread.providerSessionId,
+                    threadId: scope.thread.threadId,
+                    agentOriginated: true,
+                  }
+                : scope.client !== undefined
+                  ? {
+                      authKind: "mcpClient",
+                      sessionId: scope.client.sessionId,
+                      sessionMethod: "bearer-access-token",
+                      agentOriginated: true,
+                    }
+                  : undefined,
+            ),
+            Effect.mapError(dispatchFailure),
+          );
         return { sequence: result.sequence };
       }),
     ),

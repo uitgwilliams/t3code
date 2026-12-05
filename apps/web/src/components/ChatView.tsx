@@ -1,7 +1,5 @@
-import { resolveProjectLead } from "./sidebar/projectLead.logic";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { LeadDirectNotice, LeadRunBanner } from "./chat/LeadRunBanner";
-import { setProjectLeadUnlocked, useProjectLeadUnlocks } from "../projectLeadStore";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -126,10 +124,16 @@ import {
 import { resolvePendingHandoff } from "@t3tools/client-runtime/handoff";
 import { HandoffRow } from "./chat/V2LifecycleRow";
 import {
+  appendLeadMessageReference,
   codexFeedbackMessage,
   deriveWorkspaceMutationId,
   isCompleteTurnItemRow,
+  isProjectLeadUnlocked,
+  resolveWorkerLeadState,
+  setProjectLeadUnlocked,
   shouldShowLoadEarlierControl,
+  subscribeProjectLeadUnlocks,
+  workerDelegationParentRef,
   type CodexFeedbackSubmission,
 } from "@t3tools/client-runtime/state/threads";
 import {
@@ -154,6 +158,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { BackgroundThreadContext } from "./chat/backgroundThread";
 import { WorkspaceMutationIdContext } from "./chat/ChatMarkdownMedia";
@@ -305,10 +310,13 @@ import {
   useEnvironments,
   usePrimaryEnvironment,
 } from "../state/environments";
+import { startNewThreadInProject } from "../lib/generalNewThread";
+import { isGeneralProject } from "./sidebar/generalFolder.logic";
 import {
   resolveThreadDetailRef,
   useEnvironmentSupportsServerBrowser,
   useProject,
+  useProjects,
   useThreadShell,
   useQuietThreadProjection,
   useThreadUpdatedAt,
@@ -361,6 +369,7 @@ import {
   offersWorkspaceModes,
   resolveEffectiveEnvMode,
   resolveLocalCheckoutBranchMismatch,
+  resolveNextCycleEnvironmentId,
   shouldShowComposerContextStrip,
   shouldShowEnvironmentIndicator,
 } from "./BranchToolbar.logic";
@@ -405,7 +414,6 @@ import {
   resolveComposerProviderSelection,
   resolveThreadMetadataUpdateForNextTurn,
   resolveSendEnvMode,
-  startNewThreadForProject,
   codexArtifactTemplatePromptToAppend,
   shouldRefocusComposerOnWindowFocus,
   hasCompactableConversation,
@@ -1246,25 +1254,37 @@ export default function ChatView(props: ChatViewProps) {
       ? scopeProjectRef(activeThreadEnvironmentId, activeThreadProjectId)
       : null;
   const activeProject = useProject(activeProjectRef);
-  const projectLeadId = activeProject?.leadThreadId;
+  const delegationParentRef = isServerThread ? workerDelegationParentRef(activeThread) : null;
+  const delegationParent = useThreadShell(delegationParentRef);
+  const projects = useProjects();
+  const workerLeadState = resolveWorkerLeadState(projects, delegationParent, activeThread);
+  const workerLead = workerLeadState.status === "live" ? workerLeadState.lead : null;
   const projectLeadRef =
-    projectLeadId == null || !isServerThread || projectLeadId === threadId
-      ? null
-      : scopeThreadRef(environmentId, projectLeadId);
-  const projectLead = useThreadShell(projectLeadRef);
-  const workerLead =
-    activeProject && projectLead
-      ? (resolveProjectLead(activeProject, [projectLead]) ?? null)
-      : null;
-  const unlockedForLead = useProjectLeadUnlocks((keys) => keys.has(routeThreadKey));
-  const directToWorker = workerLead !== null && unlockedForLead;
+    workerLeadState.status === "live"
+      ? scopeThreadRef(workerLeadState.lead.environmentId, workerLeadState.lead.id)
+      : workerLeadState.status === "unavailable"
+        ? workerLeadState.leadRef
+        : null;
+  const workerLeadTitle =
+    workerLeadState.status === "live"
+      ? workerLeadState.lead.title
+      : workerLeadState.status === "unavailable"
+        ? workerLeadState.title
+        : null;
+  const hasWorkerLeadGuard = workerLeadState.status !== "none";
+  const unlockedForLead = useSyncExternalStore(
+    subscribeProjectLeadUnlocks,
+    () => isProjectLeadUnlocked(routeThreadKey),
+    () => false,
+  );
+  const directToWorker = hasWorkerLeadGuard && unlockedForLead;
   function messageProjectLead() {
     if (!projectLeadRef || !workerLead || !activeThread) return;
     const store = useComposerDraftStore.getState();
     const previous = store.getComposerDraft(projectLeadRef)?.prompt ?? "";
     const reference = formatThreadLink(routeThreadRef, activeThread.title);
     requestComposerFocusOnNavigation(projectLeadRef);
-    store.setPrompt(projectLeadRef, `${previous ? `${previous}\n\n` : ""}Re: ${reference}\n`);
+    store.setPrompt(projectLeadRef, appendLeadMessageReference(previous, reference));
     void navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(projectLeadRef),
@@ -1284,7 +1304,7 @@ export default function ChatView(props: ChatViewProps) {
       ? draftFallback.selection
       : activeProjectSettings.settings.defaultModelSelection;
   const handleNewThreadInActiveProject = () => {
-    startNewThreadForProject(activeProjectRef, handleNewThread);
+    void startNewThreadInProject(activeProjectRef, handleNewThread);
   };
   const handleNewThreadInActiveProjectStable = useStableCallback(handleNewThreadInActiveProject);
   const projectGroupingSettings = selectProjectGroupingSettings(settings);
@@ -1358,12 +1378,14 @@ export default function ChatView(props: ChatViewProps) {
       activeProject,
       environmentById.get(activeProject.environmentId)?.serverConfig?.scratchWorkspaceRoot ?? null,
     );
+  const activeProjectIsGeneral =
+    activeProjectIsScratch || (activeProject !== null && isGeneralProject(activeProject));
   const logicalProjectEnvironments = useLogicalProjectEnvironments(
     activeProject,
-    activeProjectIsScratch && draftId !== null,
+    activeProjectIsGeneral && draftId !== null,
   );
   const hasMultipleEnvironments = logicalProjectEnvironments.length > 1;
-  const canAutoBalanceEnvironments = hasMultipleEnvironments && !activeProjectIsScratch;
+  const canAutoBalanceEnvironments = hasMultipleEnvironments && !activeProjectIsGeneral;
   const activeEnvironmentOption =
     logicalProjectEnvironments.find(
       (environment) => environment.environmentId === activeThread?.environmentId,
@@ -1371,6 +1393,7 @@ export default function ChatView(props: ChatViewProps) {
   const showComposerEnvironmentIndicator = shouldShowEnvironmentIndicator({
     activeEnvironment: activeEnvironmentOption,
     canPickEnvironment: hasMultipleEnvironments,
+    alwaysShow: !isServerThread && activeProjectIsGeneral,
   });
 
   const pullRequestLinking = usePullRequestLinking(environmentId);
@@ -2037,7 +2060,7 @@ export default function ChatView(props: ChatViewProps) {
     selectedProvider,
     composerHasAttachments,
     activeProjectKey,
-    activeProjectIsScratch,
+    activeProjectIsScratch: activeProjectIsGeneral,
     projectGroupingSettings,
     sendInFlightRef,
   });
@@ -3044,11 +3067,11 @@ export default function ChatView(props: ChatViewProps) {
         if (!canChangeEnvironment) return false;
         if (event.repeat) return;
         const currentId = readPendingEnvironmentChange()?.environmentId ?? environmentId;
-        const index = logicalProjectEnvironments.findIndex(
-          (env) => env.environmentId === currentId,
+        const nextEnvironmentId = resolveNextCycleEnvironmentId(
+          logicalProjectEnvironments,
+          currentId,
         );
-        const next = logicalProjectEnvironments[(index + 1) % logicalProjectEnvironments.length];
-        if (next) onEnvironmentChangeStable(next.environmentId);
+        if (nextEnvironmentId !== null) onEnvironmentChangeStable(nextEnvironmentId);
       },
       "thread.steerQueuedMessage": ({ event }) => steerNextQueuedMessage(event.repeat),
       "thread.editQueuedMessage": ({ event }) =>
@@ -3208,12 +3231,12 @@ export default function ChatView(props: ChatViewProps) {
     setThreadError,
   });
   const showLeadRunBanner =
-    workerLead !== null &&
+    hasWorkerLeadGuard &&
     !directToWorker &&
     pendingApprovals.length === 0 &&
     pendingUserInputs.length === 0;
   const { onSend, onExplicitSend, captureDetachedSend } = useComposerSend({
-    directToWorker,
+    workerLeadState,
     environmentId,
     routeThreadKey,
     currentRouteThreadKeyRef,
@@ -3313,7 +3336,7 @@ export default function ChatView(props: ChatViewProps) {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => {
-    void onSend(undefined, "auto", "foreground", { annotation, image });
+    void onExplicitSend(undefined, "auto", "foreground", { annotation, image });
   };
   const sendPreviewAnnotationStable = useStableCallback(sendPreviewAnnotation);
   const onComposerResumeStable = useStableCallback(onResume);
@@ -3962,29 +3985,38 @@ export default function ChatView(props: ChatViewProps) {
                                 links={visiblePullRequests}
                               />
                             ) : null}
-                            {directToWorker &&
+                            {composerMounted &&
+                            directToWorker &&
                             pendingApprovals.length === 0 &&
                             pendingUserInputs.length === 0 ? (
                               <LeadDirectNotice
                                 onLock={() => setProjectLeadUnlocked(routeThreadKey, false)}
                               />
                             ) : null}
-                            {!composerMounted ? null : showLeadRunBanner &&
-                              workerLead &&
-                              projectLeadRef ? (
+                            {composerMounted && showLeadRunBanner && hasWorkerLeadGuard ? (
                               <LeadRunBanner
-                                lead={projectLeadRef}
-                                title={workerLead.title}
-                                onMessageLead={messageProjectLeadStable}
+                                lead={workerLead ? projectLeadRef : null}
+                                title={workerLeadTitle}
+                                onMessageLead={workerLead ? messageProjectLeadStable : undefined}
                                 onUnlock={unlockProjectLeadStable}
-                                onInterrupt={onInterruptStable}
-                                canInterrupt={canInterruptRunningThread}
-                                canOperateThread={canOperateThread}
-                                runId={activeLatestRun?.runId ?? null}
                               />
-                            ) : (
+                            ) : null}
+                            {composerMounted ? (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
+                                composerPlaceholder={
+                                  showLeadRunBanner && workerLead
+                                    ? gt("Message {title} about this thread…", {
+                                        title: workerLead.title,
+                                      })
+                                    : showLeadRunBanner && workerLeadState.status === "unavailable"
+                                      ? gt("Lead thread is unavailable")
+                                      : directToWorker &&
+                                          pendingApprovals.length === 0 &&
+                                          pendingUserInputs.length === 0
+                                        ? gt("Message this thread directly…")
+                                        : undefined
+                                }
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}
                                 supportsMultipleModels={
@@ -4151,7 +4183,7 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 onMoveEditingQueuedMessageToStash={queuedRunEdit.removeEditedRun}
                               />
-                            )}
+                            ) : null}
                           </div>
                         </ComposerSurface.Host>
                         <div className="min-h-0">

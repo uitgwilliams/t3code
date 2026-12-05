@@ -3,7 +3,9 @@ import * as Schema from "effect/Schema";
 
 import {
   MIN_SCHEDULED_TASK_INTERVAL_MS,
+  ScheduledTaskModelRoute,
   ScheduledTaskSchedule,
+  ScheduledTaskUpsertInput,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
 
@@ -72,5 +74,37 @@ describe("webhook filters", () => {
     expect(accepts([{ path: "body.label.name", op: "in", value: ["needs review"] }])).toBe(true);
     expect(accepts([{ path: "body.action", op: "equals" }])).toBe(false);
     expect(accepts([{ path: "body.action", op: "matches", value: "^opened$" }])).toBe(false);
+  });
+});
+
+describe("ScheduledTaskModelRoute", () => {
+  const decodeRoute = Schema.decodeUnknownSync(ScheduledTaskModelRoute);
+  const decodeUpsert = Schema.decodeUnknownSync(ScheduledTaskUpsertInput);
+
+  it("trims role and optional class, rejects blanks, and allows null to clear on upsert", () => {
+    expect(decodeRoute({ role: "  worker  ", class: " hard " })).toEqual({
+      role: "worker",
+      class: "hard",
+    });
+    expect(decodeRoute({ role: "pm" })).toEqual({ role: "pm" });
+    expect(() => decodeRoute({ role: "  " })).toThrow();
+    expect(() => decodeRoute({ role: "pm", class: " " })).toThrow();
+
+    const base = {
+      title: "Check",
+      prompt: "Run check",
+      enabled: true,
+      schedule: { type: "interval", everyMs: MIN_SCHEDULED_TASK_INTERVAL_MS },
+      projectId: "project:1",
+      workspaceStrategy: { type: "root" },
+      modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+    };
+    expect(decodeUpsert(base).modelRoute).toBeUndefined();
+    expect(decodeUpsert({ ...base, modelRoute: null }).modelRoute).toBeNull();
+    expect(decodeUpsert({ ...base, modelRoute: { role: " worker " } }).modelRoute).toEqual({
+      role: "worker",
+    });
   });
 });

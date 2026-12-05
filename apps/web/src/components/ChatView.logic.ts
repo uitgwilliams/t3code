@@ -39,7 +39,6 @@ import {
   type ProviderInstanceId,
   type ProviderThreadId,
   type ServerProvider,
-  type ScopedProjectRef,
   type ScopedThreadRef,
   type ThreadContextRecord,
   type EnvironmentContextRecord,
@@ -416,16 +415,6 @@ export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input:
   }
 
   return input.nextEntries;
-}
-
-export function startNewThreadForProject(
-  projectRef: ScopedProjectRef | null,
-  handleNewThread: (projectRef: ScopedProjectRef) => Promise<unknown>,
-): boolean {
-  if (projectRef === null) return false;
-  void handleNewThread(projectRef);
-
-  return true;
 }
 
 export function resolveThreadMetadataUpdateForNextTurn(input: {
@@ -1145,6 +1134,7 @@ export function hasServerAcknowledgedLocalDispatch(input: {
   }
 
   return (
+    latestUserMessageChanged ||
     latestRunChanged ||
     input.localDispatch.runtimeStatus !== (runtime?.status ?? null) ||
     input.localDispatch.runtimeUpdatedAt !== (runtime?.updatedAt ?? null)

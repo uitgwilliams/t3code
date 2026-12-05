@@ -71,12 +71,17 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { projectTurnItemForDetail } from "./WireProjection.ts";
-import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
+import {
+  cancelledBeforeStart,
+  delegatedTaskResultRun,
+  delegatedTaskRuns,
+} from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
+import { HumanMessageEnvironment, isHumanTurn } from "./UserInputProvenance.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
@@ -164,6 +169,8 @@ export interface ThreadManagementSendInput {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
+  /** Apply `modelSelection` to this run only without updating the thread's saved model. */
+  readonly preserveThreadModelSelection?: true;
   readonly mode: ThreadManagementSendMode;
   /** Start a new provider session; the orchestrator queues it instead of steering. */
   readonly freshContext?: boolean;
@@ -794,6 +801,27 @@ const make = Effect.gen(function* () {
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
     switch (command.type) {
+      case "thread.create":
+        return command.initialMessage === undefined
+          ? Effect.void
+          : Effect.gen(function* () {
+              yield* assertProviderInstanceEnabled({
+                projectId: command.projectId,
+                commandId: command.commandId,
+                instanceId: command.modelSelection.instanceId,
+              });
+              if (
+                command.initialMessage?.modelSelection !== undefined &&
+                command.initialMessage.modelSelection.instanceId !==
+                  command.modelSelection.instanceId
+              ) {
+                yield* assertProviderInstanceEnabled({
+                  projectId: command.projectId,
+                  commandId: command.commandId,
+                  instanceId: command.initialMessage.modelSelection.instanceId,
+                });
+              }
+            });
       case "thread.metadata.update":
         return command.continuation === undefined
           ? Effect.void
@@ -807,15 +835,16 @@ const make = Effect.gen(function* () {
               ),
             );
       case "message.dispatch":
-        return orchestrator.getThreadRecords(command.threadId, []).pipe(
-          Effect.flatMap((projection) =>
-            assertProviderInstanceEnabled({
-              projectId: projection.thread.projectId,
-              commandId: command.commandId,
-              instanceId: (command.modelSelection ?? projection.thread.modelSelection).instanceId,
-            }),
-          ),
-        );
+        return Effect.gen(function* () {
+          // The orchestrator checks the selected destination for authenticated human sends.
+          if (isHumanTurn(command) && (yield* HumanMessageEnvironment) !== undefined) return;
+          const { thread } = yield* orchestrator.getThreadRecords(command.threadId, []);
+          yield* assertProviderInstanceEnabled({
+            projectId: thread.projectId,
+            commandId: command.commandId,
+            instanceId: (command.modelSelection ?? thread.modelSelection).instanceId,
+          });
+        });
       case "delegated_task.request":
         return orchestrator.getThreadRecords(command.parentThreadId, []).pipe(
           Effect.flatMap((parent) =>
@@ -983,6 +1012,9 @@ const make = Effect.gen(function* () {
       text: input.text,
       attachments: input.attachments,
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+      ...(input.preserveThreadModelSelection
+        ? { preserveThreadModelSelection: true as const }
+        : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
       dispatchMode,
@@ -1156,7 +1188,24 @@ const make = Effect.gen(function* () {
       return { run, pending, settled: isTerminalRunStatus(run.status) && !pending && !owesOutput };
     });
     const untilDelegatedWorkSettled = input.untilDelegatedWorkSettled === true;
-    const delegatedWorkResult = Effect.gen(function* () {
+    const delegatedWorkResult = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+      const taskId = run.delegatedTaskId;
+      if (taskId !== undefined) {
+        const pending = yield* orchestrator
+          .delegatedTaskResultPending(input.threadId, taskId)
+          .pipe(Effect.mapError(loadError));
+        if (pending) return undefined;
+        const records = yield* getProjectThreadRecords(input, ["runs", "messages"], {
+          delegatedTaskMessagesOnly: true,
+        });
+        const result = delegatedTaskResultRun(delegatedTaskRuns(records, taskId));
+        // A wake can start another run between the pending check and this read.
+        if (result === undefined || !isTerminalRunStatus(result.status)) return undefined;
+        const resultPending = yield* orchestrator
+          .delegatedTaskResultPending(input.threadId, taskId, result.id)
+          .pipe(Effect.mapError(loadError));
+        return resultPending ? undefined : result;
+      }
       const records = yield* getProjectThreadRecords(
         input,
         ["runs", "messages", "subagents", "providerThreads"],
@@ -1183,7 +1232,7 @@ const make = Effect.gen(function* () {
       if (!current.settled || !untilDelegatedWorkSettled) {
         return { ...current, resultRun: undefined };
       }
-      const resultRun = yield* delegatedWorkResult;
+      const resultRun = yield* delegatedWorkResult(current.run);
       return { ...current, settled: resultRun !== undefined, resultRun };
     });
     const settledResult = (current: Effect.Success<ReturnType<typeof evaluate>>) => ({

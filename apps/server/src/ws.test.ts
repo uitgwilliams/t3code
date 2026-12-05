@@ -38,6 +38,7 @@ import {
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
   WsSubscribeServerConfigRpc,
+  type ApplicationStoredEvent,
   type AuthAccessStreamEvent,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
@@ -52,6 +53,7 @@ import { SOCKET_FRAME_PARTS_QUERY_PARAM } from "@t3tools/shared/socketFrameParts
 import * as Deferred from "effect/Deferred";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Cause from "effect/Cause";
@@ -681,6 +683,335 @@ it.effect("shell resume keeps a repeated unpin receipt from a later replay batch
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
+it.effect(
+  "carries parentThread only on count-changing subagent transitions and batches parent fetches",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-10-27T00:00:00.000Z");
+      const makeShell = (
+        id: string,
+        overrides: Partial<OrchestrationV2ThreadShell> = {},
+      ): OrchestrationV2ThreadShell => ({
+        id: ThreadId.make(id),
+        projectId: ProjectId.make("project:parent-deltas"),
+        title: id,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: {
+          parentThreadId: null,
+          relationshipToParent: null,
+          rootThreadId: ThreadId.make(id),
+        },
+        forkedFrom: null,
+        createdBy: "user",
+        creationSource: "web",
+        latestRunId: null,
+        activeRunId: null,
+        status: "idle",
+        pendingRuntimeRequest: null,
+        latestVisibleMessage: null,
+        latestUserMessageAt: null,
+        hasActionableProposedPlan: false,
+        pendingBackgroundTasks: [],
+        itemCount: 0,
+        visibleItemCount: 0,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        deletedAt: null,
+        ...overrides,
+      });
+      const makeChild = (
+        id: string,
+        parentId: string,
+        overrides: Partial<OrchestrationV2ThreadShell> = {},
+      ) =>
+        makeShell(id, {
+          createdBy: "agent",
+          creationSource: "mcp",
+          lineage: {
+            parentThreadId: ThreadId.make(parentId),
+            relationshipToParent: "subagent",
+            rootThreadId: ThreadId.make(parentId),
+          },
+          ...overrides,
+        });
+
+      const shells = new Map<string, OrchestrationV2ThreadShell | null>([
+        ["parent-a", makeShell("parent-a")],
+        ["parent-b", makeShell("parent-b")],
+        ["child-a1", makeChild("child-a1", "parent-a", { status: "running" })],
+        ["child-b1", makeChild("child-b1", "parent-b", { status: "running" })],
+        [
+          "native-a",
+          makeChild("native-a", "parent-a", { creationSource: "provider", status: "completed" }),
+        ],
+      ]);
+      const shellReads: Array<ReadonlyArray<string>> = [];
+      const liveQueue = yield* Queue.unbounded<ApplicationStoredEvent>();
+      let seq = 0;
+      const emit = (threadId: string, type: string, payload: Record<string, unknown>) =>
+        Queue.offer(liveQueue, {
+          sequence: ++seq,
+          commandId: null,
+          event: { threadId: ThreadId.make(threadId), type, payload },
+        } as unknown as ApplicationStoredEvent);
+
+      const stream = yield* subscribeOrchestrationV2Shell({ requestCompletionMarker: true }).pipe(
+        Effect.provideService(OrchestrationEventStore.OrchestrationEventStore, {
+          latestApplicationSequence: Effect.succeed(0),
+          streamProjectedApplicationEvents: ({
+            project,
+            filter,
+          }: {
+            readonly project: (stored: ApplicationStoredEvent) => unknown;
+            readonly filter?: (stored: ApplicationStoredEvent) => boolean;
+          }) =>
+            Stream.fromQueue(liveQueue).pipe(
+              Stream.filter((stored) => (filter ? filter(stored) : true)),
+              Stream.map(project),
+            ),
+        } as unknown as OrchestrationEventStore.OrchestrationEventStore["Service"]),
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          listActiveShellIndex: () => Effect.succeed([]),
+          readShellSnapshot: () =>
+            Effect.succeed(
+              Effect.succeed({
+                schemaVersion: 1,
+                snapshotSequence: 0,
+                threads: [...shells.values()].filter(
+                  (row): row is OrchestrationV2ThreadShell => row !== null,
+                ),
+                archivedThreads: [],
+              }),
+            ),
+          getShellSnapshot: (options?: { readonly threadIds?: ReadonlyArray<string> }) =>
+            Effect.sync(() => {
+              const ids = options?.threadIds ?? [];
+              shellReads.push([...ids]);
+              const rows = ids.flatMap((id) => {
+                const row = shells.get(id);
+                return row ? [row] : [];
+              });
+              return {
+                schemaVersion: 1,
+                snapshotSequence: seq,
+                threads: rows.filter((row) => row.archivedAt === null),
+                archivedThreads: rows.filter((row) => row.archivedAt !== null),
+              };
+            }),
+          getThreadShell: (threadId: string) =>
+            Effect.sync(() => {
+              shellReads.push([`scalar:${threadId}`]);
+              return shells.get(threadId) ?? null;
+            }),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        Effect.provideService(ProjectStore.ProjectStoreV2, {
+          listShells: () => Effect.succeed([]),
+        } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+        Effect.provideService(ProjectService.ProjectService, {
+          getShell: () => Effect.succeedNone,
+        } as unknown as ProjectService.ProjectService["Service"]),
+        Effect.provideServiceEffect(
+          ProjectEnrichment.ProjectEnrichmentService,
+          PubSub.unbounded().pipe(
+            Effect.map(
+              (changes) =>
+                ({
+                  subscribeChanges: PubSub.subscribe(changes),
+                }) as unknown as ProjectEnrichment.ProjectEnrichmentService["Service"],
+            ),
+          ),
+        ),
+      );
+
+      const pull = yield* Stream.toPull(stream);
+      // Drain initial snapshot and synchronized marker.
+      const initial = yield* pull;
+      assert.equal(initial[0]?.kind, "snapshot");
+      const syncBatch = yield* pull;
+      assert.equal(syncBatch[0]?.kind, "synchronized");
+
+      const pullItems = (expectedCount: number) =>
+        Effect.gen(function* () {
+          const fiber = yield* Stream.fromPull(Effect.succeed(pull)).pipe(
+            Stream.take(expectedCount),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          yield* TestClock.adjust(Duration.millis(50));
+          return Array.from(yield* Fiber.join(fiber));
+        });
+
+      // 1. Ordinary child title update and running run.updated do not fetch parents or attach parentThread.
+      shells.set(
+        "child-a1",
+        makeChild("child-a1", "parent-a", { title: "Renamed", status: "running" }),
+      );
+      yield* emit("child-a1", "thread.metadata-updated", {
+        creationSource: "mcp",
+        lineage: {
+          parentThreadId: "parent-a",
+          relationshipToParent: "subagent",
+          rootThreadId: "parent-a",
+        },
+      });
+      const titleBatch = yield* pullItems(1);
+      assert.lengthOf(titleBatch, 1);
+      assert.equal(titleBatch[0]?.kind, "thread.updated");
+      assert.isUndefined(
+        titleBatch[0]?.kind === "thread.updated" ? titleBatch[0].parentThread : "unexpected",
+      );
+      assert.deepEqual(shellReads, [["scalar:child-a1"]]);
+
+      shellReads.length = 0;
+      yield* emit("child-a1", "run.updated", { status: "running" });
+      shells.set(
+        "child-a1",
+        makeChild("child-a1", "parent-a", { title: "Running again", status: "running" }),
+      );
+      const runningBatch = yield* pullItems(1);
+      assert.lengthOf(runningBatch, 1);
+      assert.isUndefined(
+        runningBatch[0]?.kind === "thread.updated" ? runningBatch[0].parentThread : "unexpected",
+      );
+      assert.deepEqual(shellReads, [["scalar:child-a1"]]);
+
+      // 2. Two children under different parents finish in one batch: parents are fetched in ONE batch call.
+      shellReads.length = 0;
+      shells.set("child-a1", makeChild("child-a1", "parent-a", { status: "completed" }));
+      shells.set("child-b1", makeChild("child-b1", "parent-b", { status: "completed" }));
+      shells.set("parent-a", makeShell("parent-a", { unsettledFinishedSubagentCount: 1 }));
+      shells.set("parent-b", makeShell("parent-b", { unsettledFinishedSubagentCount: 1 }));
+      yield* emit("child-a1", "run.updated", { status: "completed" });
+      yield* emit("child-b1", "run.updated", { status: "completed" });
+      const finishBatch = yield* pullItems(2);
+      assert.deepEqual(
+        finishBatch.map((item) =>
+          item.kind === "thread.updated"
+            ? [
+                item.thread.id,
+                item.parentThread?.id,
+                item.parentThread?.unsettledFinishedSubagentCount,
+              ]
+            : [item.kind],
+        ),
+        [
+          [ThreadId.make("child-a1"), ThreadId.make("parent-a"), 1],
+          [ThreadId.make("child-b1"), ThreadId.make("parent-b"), 1],
+        ],
+      );
+      assert.deepEqual(shellReads, [
+        ["child-a1", "child-b1"],
+        ["parent-a", "parent-b"],
+      ]);
+
+      // 3. Settling child-a1 drops parent-a's count -> carries parentThread without the count field.
+      shellReads.length = 0;
+      shells.set(
+        "child-a1",
+        makeChild("child-a1", "parent-a", {
+          status: "completed",
+          settledOverride: "settled",
+          settledAt: now,
+        }),
+      );
+      shells.set("parent-a", makeShell("parent-a"));
+      yield* emit("child-a1", "thread.settled", {
+        creationSource: "mcp",
+        lineage: {
+          parentThreadId: "parent-a",
+          relationshipToParent: "subagent",
+          rootThreadId: "parent-a",
+        },
+      });
+      const settleBatch = yield* pullItems(1);
+      assert.equal(settleBatch[0]?.kind, "thread.updated");
+      if (settleBatch[0]?.kind === "thread.updated") {
+        assert.equal(settleBatch[0].parentThread?.id, "parent-a");
+        assert.isUndefined(settleBatch[0].parentThread?.unsettledFinishedSubagentCount);
+      }
+
+      // 4. Archiving the already-settled child-a1 does not change parent-a's count -> no parentThread.
+      shellReads.length = 0;
+      shells.set(
+        "child-a1",
+        makeChild("child-a1", "parent-a", {
+          status: "completed",
+          settledOverride: "settled",
+          settledAt: now,
+          archivedAt: now,
+        }),
+      );
+      yield* emit("child-a1", "thread.archived", {
+        creationSource: "mcp",
+        lineage: {
+          parentThreadId: "parent-a",
+          relationshipToParent: "subagent",
+          rootThreadId: "parent-a",
+        },
+      });
+      const archiveSettledBatch = yield* pullItems(1);
+      assert.equal(archiveSettledBatch[0]?.kind, "thread.removed");
+      assert.isUndefined(
+        archiveSettledBatch[0]?.kind === "thread.removed"
+          ? archiveSettledBatch[0].parentThread
+          : "unexpected",
+      );
+
+      // 5. Deleting unsettled finished child-b1 (shell === null) still drops parent-b's count via parentThread.
+      shells.set("child-b1", null);
+      shells.set("parent-b", makeShell("parent-b"));
+      yield* emit("child-b1", "thread.deleted", {
+        creationSource: "mcp",
+        lineage: {
+          parentThreadId: "parent-b",
+          relationshipToParent: "subagent",
+          rootThreadId: "parent-b",
+        },
+      });
+      const deleteBatch = yield* pullItems(1);
+      assert.equal(deleteBatch[0]?.kind, "thread.removed");
+      if (deleteBatch[0]?.kind === "thread.removed") {
+        assert.equal(deleteBatch[0].threadId, "child-b1");
+        assert.equal(deleteBatch[0].parentThread?.id, "parent-b");
+        assert.isUndefined(deleteBatch[0].parentThread?.unsettledFinishedSubagentCount);
+      }
+
+      // 6. Provider-native subagent settle never fetches its parent or attaches parentThread.
+      shellReads.length = 0;
+      shells.set(
+        "native-a",
+        makeChild("native-a", "parent-a", {
+          creationSource: "provider",
+          status: "completed",
+          settledOverride: "settled",
+        }),
+      );
+      yield* emit("native-a", "thread.settled", {
+        creationSource: "provider",
+        lineage: {
+          parentThreadId: "parent-a",
+          relationshipToParent: "subagent",
+          rootThreadId: "parent-a",
+        },
+      });
+      const nativeBatch = yield* pullItems(1);
+      assert.equal(nativeBatch[0]?.kind, "thread.updated");
+      assert.isUndefined(
+        nativeBatch[0]?.kind === "thread.updated" ? nativeBatch[0].parentThread : "unexpected",
+      );
+      assert.deepEqual(shellReads, [["scalar:native-a"]]);
+    }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
 it.effect("shares each live event item across subscribers and dedupes bodies per subscriber", () =>
   Effect.gen(function* () {
     const threadId = ThreadId.make("thread:shared-live");
@@ -999,6 +1330,76 @@ const layerConfigSources = Layer.mergeAll(
     ),
   ),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+it.effect.each([true, false])(
+  "gates repository workflow reads on orchestration read access (%s)",
+  (allowed) =>
+    Effect.gen(function* () {
+      const scopes = allowed ? [AuthOrchestrationReadScope] : [AuthOrchestrationOperateScope];
+      const reads: unknown[] = [];
+      const replies = yield* Queue.unbounded<Exit.Exit<unknown, unknown>>();
+      const services = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(PullRequestService.PullRequestService)({
+          repoWorkflowRuns: (input) =>
+            Effect.sync(() => {
+              reads.push(input);
+              return { runs: [], observedAt: 1_000 };
+            }),
+        }),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      );
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Exit" ? Queue.offer(replies, response.exit) : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("repo-workflows-test"),
+              subject: "repo-workflows-test",
+              method: "browser-session-cookie",
+              scopes,
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+        ),
+      );
+      const payload = { host: "github.com", repository: "acme/web" };
+      yield* server.write(0, {
+        _tag: "Request",
+        id: RpcMessage.RequestId("repo-workflows"),
+        tag: WS_METHODS.pullRequestsRepoWorkflowRuns,
+        payload,
+        headers: Headers.empty,
+      });
+      const reply = yield* Queue.take(replies);
+      assert.deepEqual(reads, allowed ? [payload] : []);
+      if (allowed) assert.deepEqual(reply, Exit.succeed({ runs: [], observedAt: 1_000 }));
+      else assert.isTrue(Exit.isFailure(reply));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
 );
 
 it.live.each([

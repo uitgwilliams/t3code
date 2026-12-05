@@ -33,6 +33,8 @@ export interface EnvironmentOption {
   projectId: ProjectId | null;
   label: string;
   isPrimary: boolean;
+  isDefault?: boolean;
+  online?: boolean;
   machine: EnvironmentMachineKind;
 }
 
@@ -74,11 +76,26 @@ export function resolveEnvironmentOptionLabel(
 }
 
 export function shouldShowEnvironmentIndicator(input: {
-  activeEnvironment: Pick<EnvironmentOption, "isPrimary"> | null;
+  activeEnvironment: Pick<EnvironmentOption, "isPrimary" | "isDefault"> | null;
   canPickEnvironment: boolean;
+  alwaysShow?: boolean;
 }): boolean {
   if (input.canPickEnvironment) return true;
-  return input.activeEnvironment !== null && !input.activeEnvironment.isPrimary;
+  if (input.alwaysShow && input.activeEnvironment !== null) return true;
+  const isDefaultHost = input.activeEnvironment?.isDefault ?? input.activeEnvironment?.isPrimary;
+  return input.activeEnvironment !== null && !isDefaultHost;
+}
+
+export function resolveNextCycleEnvironmentId(
+  environments: ReadonlyArray<Pick<EnvironmentOption, "environmentId" | "online">>,
+  currentEnvironmentId: EnvironmentId,
+): EnvironmentId | null {
+  const selectable = environments.filter((env) => env.online !== false);
+  if (selectable.length === 0) return null;
+  const currentIndex = selectable.findIndex((env) => env.environmentId === currentEnvironmentId);
+  if (currentIndex === -1) return selectable[0]?.environmentId ?? null;
+  if (selectable.length < 2) return null;
+  return selectable[(currentIndex + 1) % selectable.length]?.environmentId ?? null;
 }
 
 /** Whether a new thread here may choose between Current checkout and New worktree. */

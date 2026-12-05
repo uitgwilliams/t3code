@@ -16,6 +16,9 @@ export function decide(
   outputs: {
     typecheck: boolean;
     build: boolean;
+    build_desktop: boolean;
+    build_server: boolean;
+    i18n: boolean;
     desktop_launch: boolean;
     test: boolean;
     test_packages: string;

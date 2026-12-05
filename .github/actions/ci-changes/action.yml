@@ -5,6 +5,12 @@ outputs:
     value: ${{ steps.detect.outputs.typecheck }}
   build:
     value: ${{ steps.detect.outputs.build }}
+  build_desktop:
+    value: ${{ steps.detect.outputs.build_desktop }}
+  build_server:
+    value: ${{ steps.detect.outputs.build_server }}
+  i18n:
+    value: ${{ steps.detect.outputs.i18n }}
   desktop_launch:
     value: ${{ steps.detect.outputs.desktop_launch }}
   test:

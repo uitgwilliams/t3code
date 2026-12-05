@@ -200,6 +200,7 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
     deleteForThread: () => Effect.die("unused in this test"),
     moveThreadTasks: () => Effect.die("unused in this test"),
     runNow: () => Effect.die("ScheduledTaskService.runNow is unused in this test"),
+    listRuns: () => Effect.die("unused in this test"),
     rotateWebhookToken: () => Effect.die("unused in this test"),
     listWebhookDeliveries: () => Effect.die("unused in this test"),
     getWebhookDelivery: () => Effect.die("unused in this test"),
@@ -734,10 +735,12 @@ describe("orchestrator MCP toolkit", () => {
         expect(
           messageReads.filter((query) => query.includes("$.notification.source.kind")),
         ).toHaveLength(1);
-        // The orchestrator's restart-continuation guard still reads its own records.
-        expect(
-          messageReads.filter((query) => !query.includes("$.notification.source.kind")),
-        ).toHaveLength(1);
+        // The pending-work guard reads once before selection and again to validate the chosen run.
+        const pendingWorkReads = messageReads.filter(
+          (query) => !query.includes("$.notification.source.kind"),
+        );
+        expect(pendingWorkReads).toHaveLength(2);
+        expect(pendingWorkReads[1]).toBe(pendingWorkReads[0]);
         const parentlessRead = yield* invoke(
           "t3_thread_read",
           {

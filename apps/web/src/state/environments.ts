@@ -16,7 +16,7 @@ import {
   environmentSummaries,
   useEnvironmentPresentation,
 } from "./presentation";
-import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
+import { localEnvironmentIdAtom, primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import { relayEnvironmentDiscovery } from "./relay";
 import { usePreparedConnection } from "./session";
 
@@ -74,6 +74,51 @@ export function usePrimaryEnvironmentId(): EnvironmentId | null {
 
 export function readPrimaryEnvironmentId(): EnvironmentId | null {
   return appAtomRegistry.get(primaryEnvironmentIdAtom);
+}
+
+export function useLocalEnvironmentId(): EnvironmentId | null {
+  return useAtomValue(localEnvironmentIdAtom);
+}
+
+export function resolveDefaultEnvironmentId(input: {
+  readonly configuredEnvironmentId: EnvironmentId | null;
+  readonly localEnvironmentId: EnvironmentId | null;
+  readonly connectedEnvironmentIds: readonly EnvironmentId[];
+  readonly knownEnvironmentIds?: readonly EnvironmentId[];
+}): EnvironmentId | null {
+  const {
+    configuredEnvironmentId,
+    localEnvironmentId,
+    connectedEnvironmentIds,
+    knownEnvironmentIds,
+  } = input;
+  if (
+    configuredEnvironmentId !== null &&
+    (knownEnvironmentIds === undefined ||
+      knownEnvironmentIds.length === 0 ||
+      knownEnvironmentIds.includes(configuredEnvironmentId))
+  ) {
+    return configuredEnvironmentId;
+  }
+  if (localEnvironmentId !== null) return localEnvironmentId;
+  return connectedEnvironmentIds[0] ?? null;
+}
+
+/** Takes the setting from callers so `state/environments` never creates a cycle with `hooks/useSettings`. */
+export function readDefaultEnvironmentId(
+  configuredEnvironmentId: EnvironmentId | null,
+): EnvironmentId | null {
+  const localEnvironmentId = appAtomRegistry.get(localEnvironmentIdAtom);
+  const connectedEnvironmentIds = appAtomRegistry.get(
+    environmentSummaries.connectedEnvironmentIdsAtom,
+  );
+  const identities = appAtomRegistry.get(environmentSummaries.identitiesAtom);
+  return resolveDefaultEnvironmentId({
+    configuredEnvironmentId,
+    localEnvironmentId,
+    connectedEnvironmentIds,
+    knownEnvironmentIds: identities.map((identity) => identity.environmentId),
+  });
 }
 
 /** The environment's state now, for handlers that should not re-render on every change. */

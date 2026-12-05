@@ -87,6 +87,7 @@ function makeHarness(
               hasCustomTitle: false,
               autoPull: false,
               leadThreadId: null,
+              scheduleHolderThreadId: null,
               faviconPath: null,
               projectIcon: null,
               scripts: [],

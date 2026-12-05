@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  buildPendingUserInputAnswerSources,
   buildPendingUserInputAnswers,
   isPendingUserInputOptionSelected,
   resolvePendingUserInputAnswer,
@@ -30,6 +31,25 @@ const nativeChoiceQuestion = {
   allowCustomAnswer: false,
   multiSelect: false,
 } as const;
+
+it("distinguishes picking an option from typing its label", () => {
+  const question = singleSelectQuestion;
+  const drafts = {
+    [question.id]: togglePendingUserInputOptionSelection(question, undefined, "Node.js"),
+  };
+  const typed = {
+    [question.id]: setPendingUserInputCustomAnswer(question, drafts[question.id], "Node.js"),
+  };
+  const answers = { [question.id]: "Node.js" };
+  expect(buildPendingUserInputAnswers([question], drafts)).toEqual(answers);
+  expect(buildPendingUserInputAnswers([question], typed)).toEqual(answers);
+  expect(buildPendingUserInputAnswerSources([question], drafts, answers)).toEqual({
+    [question.id]: { source: "option", optionIds: ["Node.js"] },
+  });
+  expect(buildPendingUserInputAnswerSources([question], typed, answers)).toEqual({
+    [question.id]: { source: "freeText" },
+  });
+});
 
 describe("resolvePendingUserInputAnswer", () => {
   it("preserves exact editor text, including a deliberately cleared answer", () => {

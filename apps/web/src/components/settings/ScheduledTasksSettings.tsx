@@ -897,10 +897,23 @@ function ScheduledTaskRow({
               {messages(RUN_STATUS_LABELS[task.lastRunStatus])}
             </Badge>
           ) : null}
+          {task.resolvedModelSelection ? (
+            <Badge variant="outline">
+              {`${task.resolvedModelSelection.instanceId}/${task.resolvedModelSelection.model}`}
+            </Badge>
+          ) : null}
+          {task.modelRouteFallback ? (
+            <Badge variant="warning">
+              <T>Fallback</T>
+            </Badge>
+          ) : null}
           {task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread" ? (
             <ScheduledTaskThreadLink environmentId={environmentId} threadId={task.threadId} />
           ) : null}
           {task.lastRunError ? <span className="text-destructive">{task.lastRunError}</span> : null}
+          {task.modelRouteFallback && task.modelRouteError ? (
+            <span className="text-muted-foreground">{task.modelRouteError}</span>
+          ) : null}
         </div>
       }
       control={

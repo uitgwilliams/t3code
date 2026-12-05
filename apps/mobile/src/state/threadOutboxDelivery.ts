@@ -22,6 +22,7 @@ import {
   MessageId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type EnvironmentId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { buildTemporaryWorktreeBranchName } from "@t3tools/shared/git";
 import * as Cause from "effect/Cause";
@@ -103,6 +104,7 @@ import {
   threadOutboxShellStatusesAtom,
 } from "./use-thread-outbox";
 import { clearThreadComposerError, setThreadComposerError } from "./thread-composer-error";
+import { workerStillRoutesToLead } from "./worker-project-lead";
 import { workspaceConnections } from "./workspace";
 
 const threadOutboxDebug = createDebugLogger("thread-outbox");
@@ -337,10 +339,7 @@ export const completeQueuedMessageDelivery = Effect.fn("ThreadOutbox.completeDel
   deliveryRevision: number,
   sequence?: number,
 ) {
-  clearThreadComposerError(
-    scopedThreadKey(queuedMessage.environmentId, queuedMessage.threadId),
-    queuedMessage.messageId,
-  );
+  clearThreadComposerError(recoveryThreadKey(queuedMessage), queuedMessage.messageId);
   yield* forgetCloudQueuedMessage(queuedMessage);
   // Editors can acquire entries during startTurn without bumping revisions; CAS alone would lose unsaved edits.
   if (isEditingQueuedMessage(queuedMessage.messageId)) return "edited" as const;
@@ -464,7 +463,7 @@ export const recoverEditedCreationAfterDelivery = Effect.fn("ThreadOutbox.recove
 export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejectedMessage")(
   function* (queuedMessage: QueuedThreadMessage, message: string) {
     const draftKey = recoveryDraftKey(queuedMessage);
-    const threadKey = scopedThreadKey(queuedMessage.environmentId, queuedMessage.threadId);
+    const threadKey = recoveryThreadKey(queuedMessage);
     const editing = () => isEditingQueuedMessage(queuedMessage.messageId);
     // Until the queue drops the message, a failure undoes the merge, keeping concurrent edits.
     let rollback: { readonly snapshot: ComposerDraft; readonly merged: ComposerDraft } | null =
@@ -521,7 +520,7 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
       // The merge publishes even when persisting it fails, so the rollback is captured either way.
       yield* storage("restore-to-draft", queuedMessage.messageId, () =>
         mergeComposerDraftContent(draftKey, {
-          text: queuedMessage.text,
+          text: queuedMessage.workerDraft?.text ?? queuedMessage.text,
           context: queuedMessage.context,
           attachments: queuedMessage.attachments,
         }),
@@ -533,30 +532,32 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
         ),
       );
       if (editing()) return yield* withdraw(getComposerDraftSnapshot(draftKey));
-      updateComposerDraftSettings(draftKey, {
-        ...(queuedMessage.modelSelection ? { modelSelection: queuedMessage.modelSelection } : {}),
-        ...(queuedMessage.runtimeMode ? { runtimeMode: queuedMessage.runtimeMode } : {}),
-        ...(queuedMessage.interactionMode
-          ? { interactionMode: queuedMessage.interactionMode }
-          : {}),
-        ...(queuedMessage.freshContext ? { freshContext: true } : {}),
-        ...(queuedMessage.creation
-          ? {
-              workspaceSelection: {
-                mode: queuedMessage.creation.workspaceMode,
-                branch: queuedMessage.creation.branch,
-                worktreePath: queuedMessage.creation.worktreePath,
-                pullRequestReference: queuedMessage.creation.pullRequestReference,
-                ...(queuedMessage.creation.startFromOrigin !== undefined
-                  ? { startFromOrigin: queuedMessage.creation.startFromOrigin }
-                  : {}),
-                ...(queuedMessage.creation.repositories !== undefined
-                  ? { repositories: queuedMessage.creation.repositories }
-                  : {}),
-              },
-            }
-          : {}),
-      });
+      if (!queuedMessage.workerDraft) {
+        updateComposerDraftSettings(draftKey, {
+          ...(queuedMessage.modelSelection ? { modelSelection: queuedMessage.modelSelection } : {}),
+          ...(queuedMessage.runtimeMode ? { runtimeMode: queuedMessage.runtimeMode } : {}),
+          ...(queuedMessage.interactionMode
+            ? { interactionMode: queuedMessage.interactionMode }
+            : {}),
+          ...(queuedMessage.freshContext ? { freshContext: true } : {}),
+          ...(queuedMessage.creation
+            ? {
+                workspaceSelection: {
+                  mode: queuedMessage.creation.workspaceMode,
+                  branch: queuedMessage.creation.branch,
+                  worktreePath: queuedMessage.creation.worktreePath,
+                  pullRequestReference: queuedMessage.creation.pullRequestReference,
+                  ...(queuedMessage.creation.startFromOrigin !== undefined
+                    ? { startFromOrigin: queuedMessage.creation.startFromOrigin }
+                    : {}),
+                  ...(queuedMessage.creation.repositories !== undefined
+                    ? { repositories: queuedMessage.creation.repositories }
+                    : {}),
+                },
+              }
+            : {}),
+        });
+      }
       const restoredDraft = getComposerDraftSnapshot(draftKey);
       rollback = { snapshot: originalDraft, merged: restoredDraft };
       yield* storage("flush-drafts", queuedMessage.messageId, () => flushComposerDrafts());
@@ -609,11 +610,18 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
   },
 );
 
+const leadUnavailableError = () =>
+  m(msg("Lead thread is unavailable. Send directly with !direct or unlock the thread."));
+
+function recoveryThreadKey(message: QueuedThreadMessage): string {
+  return scopedThreadKey(message.environmentId, message.workerDraft?.threadId ?? message.threadId);
+}
+
 /** Derive keys from message ids so failed recovery retries reuse the same draft. */
 function recoveryDraftKey(queuedMessage: QueuedThreadMessage): string {
   return queuedMessage.creation
     ? restoredNewTaskDraftKey(queuedMessage.messageId)
-    : scopedThreadKey(queuedMessage.environmentId, queuedMessage.threadId);
+    : recoveryThreadKey(queuedMessage);
 }
 
 function stampRecoveryDraftProject(queuedMessage: QueuedThreadMessage, draftKey: string): void {
@@ -803,7 +811,7 @@ export function createThreadOutboxDelivery(): {
   >();
   // Targets the shell may have left out hold their thread family until they leave the queue, so
   // the row stays readable through dispatch.
-  const familyMounts = new Map<MessageId, () => void>();
+  const familyMounts = new Map<string, () => void>();
   const blockedRecoveries = new Map<
     MessageId,
     { readonly message: QueuedThreadMessage; readonly unsubscribe: () => void }
@@ -863,6 +871,39 @@ export function createThreadOutboxDelivery(): {
     blockedRecoveries.set(queuedMessage.messageId, { message: queuedMessage, unsubscribe });
   });
 
+  function readQueuedFamily(environmentId: EnvironmentId, threadId: ThreadId) {
+    const key = scopedThreadKey(environmentId, threadId);
+    if (!familyMounts.has(key)) {
+      familyMounts.set(key, threadFamilies.mount(appAtomRegistry, environmentId, threadId));
+    }
+    const read = threadFamilyRead(
+      appAtomRegistry.get(threadFamilies.familyAtom(environmentId, threadId)),
+    );
+    if (read === "failed") threadFamilies.refresh(appAtomRegistry, environmentId, threadId);
+    return read;
+  }
+
+  const workerLeadChanged = Effect.fn("ThreadOutbox.workerLeadChanged")(function* (
+    message: QueuedThreadMessage,
+  ) {
+    if (!message.workerDraft) return false;
+    const workerRef = {
+      environmentId: message.environmentId,
+      threadId: message.workerDraft.threadId,
+    };
+    if (!appAtomRegistry.get(environmentThreadShells.threadShellAtom(workerRef))) {
+      const config = appAtomRegistry.get(serverEnvironment.configValueAtom(message.environmentId));
+      if (
+        !config ||
+        (config.shellThreadFamilies === true &&
+          readQueuedFamily(workerRef.environmentId, workerRef.threadId) !== "settled")
+      ) {
+        return yield* retryDelivery;
+      }
+    }
+    return !workerStillRoutesToLead(workerRef, message);
+  });
+
   const sendQueuedMessage = Effect.fn("ThreadOutbox.sendQueuedMessage")(function* (
     queuedMessage: QueuedThreadMessage,
     thread: EnvironmentThreadShell,
@@ -870,6 +911,8 @@ export function createThreadOutboxDelivery(): {
     const hasAccess = () =>
       readEnvironmentScope(queuedMessage.environmentId, AuthOrchestrationOperateScope);
     if (!hasAccess()) return;
+    if (yield* workerLeadChanged(queuedMessage))
+      return yield* restoreQueuedMessage(queuedMessage, leadUnavailableError());
     const serverConfig = appAtomRegistry.get(
       serverEnvironment.configValueAtom(queuedMessage.environmentId),
     );
@@ -912,6 +955,8 @@ export function createThreadOutboxDelivery(): {
 
     if (settings.interactionMode !== thread.interactionMode) {
       if (!hasAccess()) return;
+      if (yield* workerLeadChanged(queuedMessage))
+        return yield* restoreQueuedMessage(queuedMessage, leadUnavailableError());
       const interactionResult = yield* deliveryCommand(threadEnvironment.setInteractionMode, {
         environmentId: queuedMessage.environmentId,
         input: {
@@ -973,6 +1018,8 @@ export function createThreadOutboxDelivery(): {
     );
     if (queuedMessage.compactBeforeSend === true) {
       if (!hasAccess()) return;
+      if (yield* workerLeadChanged(persistedMessage))
+        return yield* restoreQueuedMessage(persistedMessage, leadUnavailableError());
       // Queued, since steering a running turn with a compaction is rejected.
       const compactionResult = yield* deliveryCommand(threadEnvironment.startTurn, {
         environmentId: queuedMessage.environmentId,
@@ -1004,6 +1051,8 @@ export function createThreadOutboxDelivery(): {
       if (!isQueuedMessagePayloadCurrent(persistedMessage, deliveryRevision)) return;
     }
     if (!hasAccess()) return;
+    if (yield* workerLeadChanged(persistedMessage))
+      return yield* restoreQueuedMessage(persistedMessage, leadUnavailableError());
     const deliveryResult = yield* deliveryCommand(threadEnvironment.startTurn, {
       environmentId: queuedMessage.environmentId,
       input: {
@@ -1303,33 +1352,13 @@ export function createThreadOutboxDelivery(): {
     ) {
       // The family keeps the row readable through dispatch once it loads; the current shell
       // generation's read decides whether the thread is gone.
-      if (!familyMounts.has(nextQueuedMessage.messageId)) {
-        familyMounts.set(
-          nextQueuedMessage.messageId,
-          threadFamilies.mount(
-            appAtomRegistry,
-            nextQueuedMessage.environmentId,
-            nextQueuedMessage.threadId,
-          ),
-        );
-      }
-      familyRead = threadFamilyRead(
-        appAtomRegistry.get(
-          threadFamilies.familyAtom(nextQueuedMessage.environmentId, nextQueuedMessage.threadId),
-        ),
-      );
+      familyRead = readQueuedFamily(nextQueuedMessage.environmentId, nextQueuedMessage.threadId);
       if (familyRead === "settled") {
         // The rows read at the start of this pass can lag the family that just settled;
         // decide from the merged rows as they are now.
         thread = findThread(
           appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
           nextQueuedMessage,
-        );
-      } else if (familyRead === "failed") {
-        threadFamilies.refresh(
-          appAtomRegistry,
-          nextQueuedMessage.environmentId,
-          nextQueuedMessage.threadId,
         );
       }
     }
@@ -1435,6 +1464,9 @@ export function createThreadOutboxDelivery(): {
         if (liveDeliveryAction !== "send") return;
       }
       if (deliveryAction === "remove") {
+        if (nextQueuedMessage.workerDraft) {
+          return yield* restoreQueuedMessage(nextQueuedMessage, leadUnavailableError());
+        }
         // Edited since launch, or launched before a restart that lost the revision: hand it back.
         return yield* creation !== undefined
           ? recoverEditedCreationAfterDelivery(nextQueuedMessage)
@@ -1537,10 +1569,16 @@ export function createThreadOutboxDelivery(): {
     for (const messageId of launchedCreations.keys()) {
       if (!queuedMessageIds.has(messageId)) launchedCreations.delete(messageId);
     }
-    for (const [messageId, release] of familyMounts) {
-      if (!queuedMessageIds.has(messageId)) {
-        release();
-        familyMounts.delete(messageId);
+    if (familyMounts.size > 0) {
+      const queuedThreadKeys = new Set(Object.keys(queuedMessagesByThreadKey));
+      for (const message of queued) {
+        if (message.workerDraft) queuedThreadKeys.add(recoveryThreadKey(message));
+      }
+      for (const [key, release] of familyMounts) {
+        if (!queuedThreadKeys.has(key)) {
+          familyMounts.delete(key);
+          release();
+        }
       }
     }
 

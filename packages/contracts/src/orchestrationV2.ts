@@ -47,7 +47,12 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
-import { AuthMcpClientAccess } from "./auth.ts";
+import {
+  AuthClientSessionOrigin,
+  AuthClientSessionProvenance,
+  AuthMcpClientAccess,
+  ServerAuthSessionMethod,
+} from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
@@ -1476,6 +1481,30 @@ export function isQueuedProviderThreadPlaceholder(
   );
 }
 
+export const UserInputAnswerSources = Schema.Record(
+  Schema.String,
+  Schema.Union([
+    Schema.Struct({ source: Schema.Literal("freeText") }),
+    Schema.Struct({ source: Schema.Literal("option"), optionIds: Schema.Array(Schema.String) }),
+  ]),
+);
+export type UserInputAnswerSources = typeof UserInputAnswerSources.Type;
+
+const UserInputResponder = Schema.Struct({
+  ...AuthClientSessionProvenance.fields,
+  authKind: Schema.Literals([...AuthClientSessionOrigin.literals, "agentThread", "delegatedChild"]),
+  sessionId: Schema.String,
+  sessionMethod: Schema.optional(ServerAuthSessionMethod),
+  threadId: Schema.optional(ThreadId),
+});
+export type UserInputResponder = typeof UserInputResponder.Type;
+
+export const UserInputAnswerProvenance = Schema.Struct({
+  responder: Schema.optional(UserInputResponder),
+  // Absent sources are unknown, including tool answers and responses from older clients.
+  sources: Schema.optional(UserInputAnswerSources),
+});
+
 export const OrchestrationV2RuntimeRequest = Schema.Struct({
   id: RuntimeRequestId,
   nodeId: NodeId,
@@ -1500,6 +1529,7 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   decision: Schema.optional(ProviderApprovalDecision),
   feedback: Schema.optional(Schema.String),
   answers: Schema.optional(ProviderUserInputAnswers),
+  answerProvenance: Schema.optional(UserInputAnswerProvenance),
 });
 export type OrchestrationV2RuntimeRequest = typeof OrchestrationV2RuntimeRequest.Type;
 
@@ -1592,6 +1622,8 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   scheduledTaskId: Schema.optional(ScheduledTaskId),
   /** A message that named no model; it runs on the thread's selection at start. */
   followsThreadSelection: Schema.optional(Schema.Literal(true)),
+  /** A message whose model selection applies to this run only and does not update the thread's saved model. */
+  preserveThreadModelSelection: Schema.optional(Schema.Literal(true)),
   senderThreadId: Schema.optional(ThreadId),
   linkedSender: Schema.optional(OrchestrationV2LinkedSender),
   idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
@@ -2570,6 +2602,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   ),
   /** Pending, running or waiting subagents; absent from older servers. */
   activeSubagents: Schema.optional(Schema.Array(OrchestrationV2ShellActiveSubagent)),
+  /** Direct same-host non-provider subagent children that finished and are not settled; omitted when 0. */
+  unsettledFinishedSubagentCount: Schema.optional(NonNegativeInt),
   goal: Schema.optional(Schema.NullOr(OrchestrationV2ProviderGoal)),
   itemCount: NonNegativeInt,
   visibleItemCount: NonNegativeInt,
@@ -2733,12 +2767,16 @@ export const OrchestrationV2ShellStreamItem = Schema.Union([
     sequence: NonNegativeInt,
     location: Schema.Literals(["active", "archive"]),
     thread: OrchestrationV2ThreadShell,
+    /** Direct parent shell carried when this child's change updates its unsettled finished subagent count. */
+    parentThread: Schema.optional(OrchestrationV2ThreadShell),
   }),
   Schema.Struct({
     kind: Schema.Literal("thread.removed"),
     sequence: NonNegativeInt,
     location: Schema.Literals(["active", "archive"]),
     threadId: ThreadId,
+    /** Direct parent shell carried when removing this child updates its unsettled finished subagent count. */
+    parentThread: Schema.optional(OrchestrationV2ThreadShell),
   }),
 ]);
 export type OrchestrationV2ShellStreamItem = typeof OrchestrationV2ShellStreamItem.Type;
@@ -3481,6 +3519,8 @@ export const OrchestrationV2Command = Schema.Union([
         titleSeed: Schema.optional(TrimmedNonEmptyString),
         scheduledTaskId: Schema.optional(ScheduledTaskId),
         senderThreadId: Schema.optional(ThreadId),
+        modelSelection: Schema.optional(ModelSelection),
+        preserveThreadModelSelection: Schema.optional(Schema.Literal(true)),
         outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
         workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
       }),
@@ -3756,6 +3796,7 @@ export const OrchestrationV2Command = Schema.Union([
     attachments: Schema.Array(ChatAttachment),
     titleSeed: Schema.optional(TrimmedNonEmptyString),
     modelSelection: Schema.optional(ModelSelection),
+    preserveThreadModelSelection: Schema.optional(Schema.Literal(true)),
     sourcePlanRef: Schema.optional(Schema.Struct({ threadId: ThreadId, planId: PlanId })),
     restartContinuationOfRunId: Schema.optional(RunId),
     usageLimitContinuationOfRunId: Schema.optional(RunId),
@@ -3880,6 +3921,7 @@ export const OrchestrationV2Command = Schema.Union([
     decision: Schema.optional(ProviderApprovalDecision),
     feedback: Schema.optional(Schema.String),
     answers: Schema.optional(ProviderUserInputAnswers),
+    answerSources: Schema.optional(UserInputAnswerSources),
     attachmentsByQuestionId: Schema.optional(UserInputAttachments),
   }),
   Schema.Struct({

@@ -81,6 +81,7 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadStreamItem,
   type ApplicationStoredEvent,
   type ProjectEntriesFailure,
@@ -139,6 +140,10 @@ import * as McpSignIn from "./mcpApps/McpSignIn.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
+import {
+  AnsweringClient,
+  HumanMessageEnvironment,
+} from "./orchestration-v2/UserInputProvenance.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
@@ -150,6 +155,8 @@ import {
   bufferShellLiveStream,
   coalesceShellApplicationEvents,
   composeShellStreamWithEnrichment,
+  countedSubagentParentThreadId,
+  createParentSubagentCountTracker,
   dedupeShellEnrichment,
   loadOlderSettledThreadsPage,
   loadShellSnapshotParts,
@@ -1186,6 +1193,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const projectService = yield* ProjectService.ProjectService;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
     let subagentThreadIds = new Set<string>();
+    const parentSubagentCounts = createParentSubagentCountTracker();
     const filterSubagentTranscript = (stored: ApplicationStoredEvent) =>
       shouldPublishShellApplicationEvent(stored, subagentThreadIds);
 
@@ -1222,6 +1230,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         },
       });
       subagentThreadIds = forSubscriber.subagentThreadIds;
+      parentSubagentCounts.seedFromSnapshot(forSubscriber.snapshot.threads);
       const enriched = yield* enrichProjectShells(forSubscriber.snapshot.projects);
       return {
         snapshot: {
@@ -1278,22 +1287,105 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
                 (shell) => [shell.id, shell] as const,
               ),
             );
-      return yield* Effect.forEach(
+      const resolved = yield* Effect.forEach(
         coalesced,
         (stored) =>
           Effect.gen(function* () {
             if ("aggregateKind" in stored) {
-              return yield* projectItem(stored);
+              return { kind: "project" as const, item: yield* projectItem(stored) };
             }
             const threadId = stored.event.threadId;
             const shell =
               batchedShells === null
                 ? yield* threadManagement.getThreadShell(threadId)
                 : (batchedShells.get(threadId) ?? null);
-            return shellStreamItemFromThreadShell({ stored, shell });
+            return { kind: "thread" as const, stored, shell };
           }),
         { concurrency: 8 },
       );
+
+      const resolvedShells = new Map<ThreadId, OrchestrationV2ThreadShell | null>();
+      const lastActiveIndexByThreadId = new Map<ThreadId, number>();
+      for (let index = 0; index < resolved.length; index++) {
+        const entry = resolved[index]!;
+        if (entry.kind !== "thread") continue;
+        const threadId = entry.stored.event.threadId;
+        resolvedShells.set(threadId, entry.shell);
+        if (entry.shell !== null && entry.shell.archivedAt === null) {
+          lastActiveIndexByThreadId.set(threadId, index);
+        }
+      }
+
+      const candidateParents = new Array<ThreadId | null>(resolved.length).fill(null);
+      const missingParentIdsSet = new Set<ThreadId>();
+      for (let index = 0; index < resolved.length; index++) {
+        const entry = resolved[index]!;
+        if (entry.kind !== "thread" || entry.stored.mayChangeParentSubagentCount !== true) continue;
+        const threadId = entry.stored.event.threadId;
+        const parentId =
+          entry.shell !== null
+            ? countedSubagentParentThreadId(entry.shell)
+            : (entry.stored.subagentParentThreadId ?? null);
+        if (parentId === null || parentId === threadId) continue;
+        const parentIndex = lastActiveIndexByThreadId.get(parentId);
+        if (parentIndex !== undefined && parentIndex > index) continue;
+        candidateParents[index] = parentId;
+        if (!resolvedShells.has(parentId)) {
+          missingParentIdsSet.add(parentId);
+        }
+      }
+
+      const parentShells = new Map<ThreadId, OrchestrationV2ThreadShell | null>(resolvedShells);
+      const missingParentIds = [...missingParentIdsSet];
+      if (missingParentIds.length === 1) {
+        const parentId = missingParentIds[0]!;
+        const parentShell = yield* threadManagement
+          .getThreadShell(parentId)
+          .pipe(Effect.orElseSucceed(() => null));
+        parentShells.set(parentId, parentShell);
+      } else if (missingParentIds.length > 1) {
+        const parentBatch = yield* threadManagement
+          .getShellSnapshot({ threadIds: missingParentIds })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (parentBatch !== null) {
+          for (const shell of [...parentBatch.threads, ...parentBatch.archivedThreads]) {
+            parentShells.set(shell.id, shell);
+          }
+        } else {
+          yield* Effect.forEach(
+            missingParentIds,
+            (parentId) =>
+              threadManagement.getThreadShell(parentId).pipe(
+                Effect.orElseSucceed(() => null),
+                Effect.tap((parentShell) =>
+                  Effect.sync(() => parentShells.set(parentId, parentShell)),
+                ),
+              ),
+            { concurrency: 8, discard: true },
+          );
+        }
+      }
+
+      return resolved.map((entry, index) => {
+        if (entry.kind === "project") return entry.item;
+        const threadId = entry.stored.event.threadId;
+        if (entry.shell !== null && entry.shell.archivedAt === null) {
+          parentSubagentCounts.observeThreadShell(entry.shell);
+        } else {
+          parentSubagentCounts.observeThreadRemoved(threadId);
+        }
+        const parentId = candidateParents[index] ?? null;
+        const parentShell = parentId === null ? null : (parentShells.get(parentId) ?? null);
+        const attachParent =
+          parentShell !== null &&
+          parentShell.archivedAt === null &&
+          parentSubagentCounts.shouldAttachParent(parentShell);
+        return shellStreamItemFromThreadShell({
+          stored: entry.stored,
+          shell: entry.shell,
+          ...(attachParent ? { parentThread: parentShell } : {}),
+        });
+      });
     });
 
     const toShellStream = <E, R>(stream: Stream.Stream<ShellApplicationEvent, E, R>) =>
@@ -1611,6 +1703,11 @@ export const layerWsRpc = (
         yield* LayoutCommandApprovalWrites.LayoutCommandApprovalWrites;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+      // CLI pairing credentials can be minted by scripts as well as by people.
+      const humanMessageEnvironmentId =
+        currentSession.provenance?.agentOriginated === false
+          ? yield* serverEnvironment.getEnvironmentId
+          : undefined;
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
       yield* Effect.addFinalizer(() =>
@@ -2095,6 +2192,16 @@ export const layerWsRpc = (
                           managesProviders:
                             currentSession.scopes.includes(AuthProvidersManageScope),
                         },
+                      ).pipe(
+                        Effect.provideService(HumanMessageEnvironment, humanMessageEnvironmentId),
+                        Effect.provideService(AnsweringClient, {
+                          sessionId: currentSessionId,
+                          sessionMethod: currentSession.method,
+                          ...(currentSession.provenance ?? {
+                            authKind: "unknown",
+                            agentOriginated: null,
+                          }),
+                        }),
                       )
                   ).pipe(Effect.provide(intakeContext)),
                 )
@@ -3043,6 +3150,7 @@ export const layerWsRpc = (
           withPullRequestViewer(input, pullRequests.preview(input)),
         [WS_METHODS.pullRequestsChecks]: (input) =>
           withPullRequestViewer(input, pullRequests.checks(input)),
+        [WS_METHODS.pullRequestsRepoWorkflowRuns]: (input) => pullRequests.repoWorkflowRuns(input),
         [WS_METHODS.pullRequestsActivity]: (input) =>
           withPullRequestViewer(input, openedPullRequestRead(pullRequests.activity(input))),
         [WS_METHODS.pullRequestsReviewGuide]: (input) =>

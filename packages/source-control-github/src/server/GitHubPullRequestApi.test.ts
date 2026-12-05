@@ -294,7 +294,23 @@ function rows(
           }),
       ...(checks === undefined
         ? {}
-        : { commits: { nodes: [{ commit: { statusCheckRollup: { state: checks } } }] } }),
+        : {
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    statusCheckRollup: {
+                      state: checks,
+                      contexts: {
+                        checkRunCountsByState: null,
+                        statusContextCountsByState: null,
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          }),
       ...rest,
     };
   });
@@ -1261,7 +1277,29 @@ layer("GitHubPullRequestApi.layer", (it) => {
         updatedAt: "2026-08-24T12:34:56.000Z",
         mergedAt: null,
         closedAt: null,
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+        commits: {
+          nodes: [
+            {
+              commit: {
+                statusCheckRollup: {
+                  state: "SUCCESS",
+                  contexts:
+                    number === 9
+                      ? {}
+                      : number === 10
+                        ? null
+                        : {
+                            checkRunCountsByState:
+                              number === 8
+                                ? [{ state: "SKIPPED", count: 2 }]
+                                : [{ state: "SUCCESS", count: 1 }],
+                            statusContextCountsByState: [],
+                          },
+                },
+              },
+            },
+          ],
+        },
       });
       mockedExecute.mockReturnValueOnce(
         Effect.succeed(
@@ -1270,6 +1308,8 @@ layer("GitHubPullRequestApi.layer", (it) => {
               data: {
                 _0_repository: { pullRequest: node(7) },
                 _1_repository: { pullRequest: node(8) },
+                _2_repository: { pullRequest: node(9) },
+                _3_repository: { pullRequest: node(10) },
               },
             }),
           ),
@@ -1278,7 +1318,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
 
       const reads = yield* Effect.forEach(
-        [7, 8],
+        [7, 8, 9, 10],
         (number) =>
           cli.getPullRequestSummary({
             cwd: "/w",
@@ -1289,7 +1329,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         { concurrency: "unbounded" },
       ).pipe(Effect.forkChild);
       yield* TestClock.adjust("10 millis");
-      const [seven, eight] = yield* Fiber.join(reads);
+      const [seven, eight, nine, ten] = yield* Fiber.join(reads);
 
       assert.deepStrictEqual(
         {
@@ -1314,6 +1354,9 @@ layer("GitHubPullRequestApi.layer", (it) => {
         },
       );
       assert.strictEqual(eight?.headBranch, "feat/8");
+      assert.strictEqual(eight?.checksState, null);
+      assert.strictEqual(nine?.checksState, "passing");
+      assert.strictEqual(ten?.checksState, "passing");
       expect(mockedExecute).toHaveBeenCalledOnce();
       expect(queryAt(0)).toContain(
         "_0_repository:repository(owner:$_0_owner name:$_0_name){pullRequest(number:$_0_number)",
@@ -1448,6 +1491,56 @@ layer("GitHubPullRequestApi.layer", (it) => {
         host: "ghe.example.com",
         path: "repos/acme/web/stacks?pull_request=7",
       });
+    }),
+  );
+
+  it.effect("shares the two active workflow requests and orders the queued runs oldest first", () =>
+    Effect.gen(function* () {
+      const api = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const run = (id: number, status: string, created_at: string) => ({
+        id,
+        status,
+        created_at,
+        run_started_at: created_at,
+        head_branch: "main",
+        head_sha: "abc123",
+        display_title: "Update the router",
+        name: "Check",
+        event: "push",
+        pull_requests: [],
+      });
+      mockedExecute.mockImplementation((call) => {
+        const runs =
+          call.kind === "rest" && call.path.includes("status=in_progress")
+            ? [run(42, "in_progress", "2026-11-27T18:58:00Z")]
+            : [
+                run(44, "queued", "2026-11-27T18:57:00Z"),
+                run(43, "queued", "2026-11-27T18:56:00Z"),
+              ];
+        return Effect.succeed(
+          output(encodeJson({ total_count: runs.length, workflow_runs: runs })),
+        );
+      });
+      const read = api.listRepoWorkflowRuns({
+        cwd: "/w",
+        host: "github.com",
+        repository: "acme/queue",
+      });
+      const [first, second] = yield* Effect.all([read, read], { concurrency: 2 });
+      expect(first?.runs.map((run) => [run.id, run.status])).toEqual([
+        [42, "running"],
+        [43, "queued"],
+        [44, "queued"],
+      ]);
+      expect(second).toEqual(first);
+      expect(
+        restCallsTo("actions/runs?")
+          .map((call) => call.path)
+          .sort(),
+      ).toEqual([
+        "repos/acme/queue/actions/runs?status=in_progress&per_page=100",
+        "repos/acme/queue/actions/runs?status=queued&per_page=100",
+      ]);
     }),
   );
 
@@ -3189,6 +3282,57 @@ layer("GitHubPullRequestApi.layer", (it) => {
     ),
   );
 
+  it.effect("populates headSha and updatedAt on both 200 and 304 conditional checks paths", () =>
+    Effect.gen(function* () {
+      let sha = "a".repeat(40);
+      let updatedAt = "2026-09-01T00:00:00Z";
+      let etag = "v1";
+      let reads = 0;
+      mockedExecute.mockImplementation((call) => {
+        if (call.kind !== "rest") return Effect.die("Expected REST");
+        if (call.ifNoneMatch === etag) return Effect.succeed(output("", false, false, {}, 304));
+        const body = call.path.endsWith("/pulls/7")
+          ? { head: { sha, repo: { id: 1 } }, base: { repo: { id: 1 } }, updated_at: updatedAt }
+          : call.path.includes("actions/runs?")
+            ? { workflow_runs: [] }
+            : {};
+        return Effect.succeed(output(encodeJson(body), false, false, { etag }));
+      });
+      const revalidate = yield* makeChecksRevalidator;
+      const read = Effect.sync(() => {
+        reads++;
+        return {
+          state: "open" as const,
+          checks: [],
+          headSha: sha,
+          updatedAt,
+          workflowApprovalsRequired: 0,
+        };
+      });
+
+      const first = yield* revalidate(pullRequestInput, read);
+      expect(first).toMatchObject({ state: "open", checks: [], headSha: sha, updatedAt });
+      expect(reads).toBe(1);
+
+      const cached = yield* revalidate(pullRequestInput, read);
+      expect(cached).toMatchObject({ state: "open", checks: [], headSha: sha, updatedAt });
+      expect(reads).toBe(1);
+
+      sha = "b".repeat(40);
+      updatedAt = "2026-09-01T00:11:40Z";
+      etag = "v2";
+      const pushed = yield* revalidate(pullRequestInput, read);
+      expect(pushed).toMatchObject({ state: "open", checks: [], headSha: sha, updatedAt });
+      expect(reads).toBe(2);
+    }).pipe(
+      Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+        host: "github.com",
+        token: Redacted.make("token"),
+        credentialFingerprint: "head-metadata-cache",
+      }),
+    ),
+  );
+
   it.effect.each(["pinned", "unpinned", "unavailable", "missing workflow id"] as const)(
     "caches workflow IDs and retries failed workflow history lookups after a minute ($0)",
     (mode) =>
@@ -3599,7 +3743,13 @@ layer("GitHubPullRequestApi.layer", (it) => {
           output(
             encodeJson({
               workflow_runs: ["queued", "in_progress", "completed", "action_required", null].map(
-                (status, index) => ({ id: index, name: `${status}`, html_url: null, status }),
+                (status, index) => ({
+                  id: index,
+                  name: `${status}`,
+                  html_url: null,
+                  status,
+                  run_attempt: index === 0 ? 2 : 1,
+                }),
               ),
             }),
           ),
@@ -3618,7 +3768,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         "repos/acme/web/actions/runs?head_sha=abc123&per_page=100",
       );
       expect(runs).toEqual([
-        { pullRequestNumbers: [], id: 0, name: "queued", url: null, queued: true },
+        { pullRequestNumbers: [], id: 0, name: "queued", url: null, queued: true, runAttempt: 2 },
         { pullRequestNumbers: [], id: 1, name: "in_progress", url: null, queued: false },
       ]);
     }),
@@ -4505,6 +4655,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
                                   workflowRun: {
                                     event: "push",
                                     runNumber: 1,
+                                    runAttempt: 1,
                                     workflow: { id: "W_linux", name: "linux" },
                                   },
                                 },
@@ -4517,6 +4668,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
                                   workflowRun: {
                                     event: "push",
                                     runNumber: 1,
+                                    runAttempt: 1,
                                     workflow: { id: "W_windows", name: "windows" },
                                   },
                                 },
