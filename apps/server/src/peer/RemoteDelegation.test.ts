@@ -53,6 +53,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { makeSubagentConversationArtifacts } from "@t3tools/provider-core/server/subagentProjection";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
@@ -1156,6 +1157,7 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         environmentId: laptop.environmentId,
         threadId: parentThreadId,
         title: "Laptop parent",
+        taskOwnedPullRequestWatches: true,
       });
       // A retry with the same key launches nothing new and records nothing new.
       const retried = yield* delegateToBox(a);
@@ -3008,48 +3010,53 @@ it.effect("a local task runs in this thread's project", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+const makeBoxForFollowUps = Effect.gen(function* () {
+  const thread = yield* makeBoxThread;
+  const box_ = yield* makeBoxState;
+  const b = yield* serveBox(thread);
+  const offers = yield* SubscriptionRef.make<
+    ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+  >([]);
+  const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+  const a = yield* makeLaptop(database, offers);
+  yield* a.remote.start();
+  yield* linkTo(a.links, b, "full-access");
+  yield* seedParent(a);
+  const delegated = yield* delegateToBox(a);
+  yield* Ref.set(thread.reply, "All green.");
+  yield* Ref.set(thread.status, "completed");
+  yield* Deferred.succeed(thread.finished, undefined);
+  expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status: "completed" });
+
+  // The box's real orchestration takes over the thread, created as the launch recorded it.
+  const remoteId = delegated.remoteChild.threadId;
+  const launchedWith = (yield* Ref.get(thread.launchedWith))!;
+  const linkOrigin = (yield* Ref.get(thread.linkOrigin))!;
+  const delegatedFrom = (yield* Ref.get(thread.delegatedFrom))!;
+  yield* box_.orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make("command:box:create-task-thread"),
+    threadId: remoteId,
+    projectId: boxProject,
+    title: "Run the full suite on the box.",
+    modelSelection: launchedWith.modelSelection!,
+    runtimeMode: launchedWith.runtimeMode!,
+    interactionMode: launchedWith.interactionMode!,
+    branch: null,
+    worktreePath: null,
+    linkOrigin: linkOrigin as never,
+    delegatedFrom: delegatedFrom!,
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  yield* Ref.set(thread.real, box_.threads);
+  return { a, box_, remoteId, thread };
+});
+
 it.effect("cancelling a queued follow-up task there cancels only its own run", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const box_ = yield* makeBoxState;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* a.remote.start();
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
-      const delegated = yield* delegateToBox(a);
-      yield* Ref.set(thread.reply, "All green.");
-      yield* Ref.set(thread.status, "completed");
-      yield* Deferred.succeed(thread.finished, undefined);
-      expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status: "completed" });
-
-      // The box's real orchestration takes over the thread, created as the launch recorded it.
-      const remoteId = delegated.remoteChild.threadId;
-      const launchedWith = (yield* Ref.get(thread.launchedWith))!;
-      const linkOrigin = (yield* Ref.get(thread.linkOrigin))!;
-      const delegatedFrom = (yield* Ref.get(thread.delegatedFrom))!;
-      yield* box_.orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("command:box:create-task-thread"),
-        threadId: remoteId,
-        projectId: boxProject,
-        title: "Run the full suite on the box.",
-        modelSelection: launchedWith.modelSelection!,
-        runtimeMode: launchedWith.runtimeMode!,
-        interactionMode: launchedWith.interactionMode!,
-        branch: null,
-        worktreePath: null,
-        linkOrigin: linkOrigin as never,
-        delegatedFrom: delegatedFrom!,
-        createdBy: "agent",
-        creationSource: "mcp",
-      });
-      yield* Ref.set(thread.real, box_.threads);
+      const { a, box_, remoteId, thread } = yield* makeBoxForFollowUps;
 
       type Sent = { taskId?: NodeId; runId: RunId; delivery: string };
       const busy = yield* a.call("t3_thread_send", {
@@ -3097,4 +3104,183 @@ it.effect("cancelling a queued follow-up task there cancels only its own run", (
       expect(resumed.runs.find((run) => run.id === queuedSent.runId)?.status).toBe("cancelled");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each(["cancel one task", "stop an idle child", "deliver a merge wake"] as const)(
+  "scopes linked PR watch work: %s",
+  (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { a, box_, remoteId } = yield* makeBoxForFollowUps;
+        const child = box_.orchestrator.getThreadProjection(remoteId);
+        const prKey = (number: number) => ({
+          host: "github.com",
+          repository: "acme/example",
+          number,
+        });
+        const followUp = Effect.fnUntraced(function* (number: number) {
+          const sent = yield* a.call("t3_thread_send", {
+            environmentId: box.environmentId,
+            threadId: remoteId,
+            message: `Watch pull request #${number} until merge.`,
+          });
+          expect(sent.isError, JSON.stringify(sent.content)).toBe(false);
+          const { taskId, runId } = sent.structuredContent as { taskId: NodeId; runId: RunId };
+          yield* box_.orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`command:box:watch:${number}`),
+            threadId: remoteId,
+            ...prKey(number),
+            watching: true,
+            until: "merged",
+            link: { url: `https://github.com/acme/example/pull/${number}`, source: "agent" },
+          });
+          return { taskId, runId };
+        });
+        const finish = Effect.fnUntraced(function* (runId: RunId, reply: string) {
+          const { runs, turnItems } = yield* child;
+          const run = runs.find((candidate) => candidate.id === runId)!;
+          const now = yield* DateTime.now;
+          const { message, turnItem } = makeSubagentConversationArtifacts({
+            messageId: MessageId.make(`message:box:watch-reply:${runId}`),
+            turnItemId: TurnItemId.make(`item:box:watch-reply:${runId}`),
+            threadId: remoteId,
+            rootNodeId: run.rootNodeId!,
+            providerThreadId: run.providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            role: "assistant",
+            text: reply,
+            ordinal: Math.max(0, ...turnItems.map((item) => item.ordinal)) + 1,
+            now,
+          });
+          yield* box_.sink.write({
+            events: [
+              {
+                id: EventId.make(`event:box:watch-reply:${runId}`),
+                type: "message.updated",
+                threadId: remoteId,
+                runId,
+                occurredAt: now,
+                payload: { ...message, runId },
+              },
+              {
+                id: EventId.make(`event:box:watch-reply-item:${runId}`),
+                type: "turn-item.updated",
+                threadId: remoteId,
+                runId,
+                occurredAt: now,
+                payload: { ...turnItem, runId },
+              },
+              {
+                id: EventId.make(`event:box:watch-turn-ended:${runId}`),
+                type: "run.updated",
+                threadId: remoteId,
+                runId,
+                occurredAt: now,
+                payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+        });
+        const delegate = Effect.fnUntraced(function* (runId: RunId) {
+          const run = (yield* child).runs.find((candidate) => candidate.id === runId)!;
+          yield* box_.orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make(`command:box:delegate:${runId}`),
+            parentThreadId: remoteId,
+            parentRunId: runId,
+            parentNodeId: run.rootNodeId!,
+            task: "Run a check while I watch the PR.",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const task = (yield* child).subagents.find((candidate) => candidate.runId === runId)!;
+          expect(task.status).toBe("running");
+          return task;
+        });
+        const first = yield* followUp(11);
+        const descendant = scenario === "cancel one task" ? yield* delegate(first.runId) : null;
+        yield* finish(first.runId, "Watching PR #11.");
+
+        if (descendant !== null) {
+          const sibling = yield* followUp(12);
+          const siblingDescendant = yield* delegate(sibling.runId);
+          const cancelled = yield* a.call("task_cancel", { taskId: first.taskId });
+          expect(cancelled.isError, JSON.stringify(cancelled.content)).toBe(false);
+          const after = yield* child;
+          expect(
+            after.thread.pullRequests?.find((link) => link.number === 11)?.watch,
+          ).toBeUndefined();
+          expect(
+            after.thread.pullRequests?.find((link) => link.number === 12)?.watch,
+          ).toBeDefined();
+          expect(after.runs.find((candidate) => candidate.id === sibling.runId)?.status).toBe(
+            "starting",
+          );
+          const stoppedChild = yield* box_.orchestrator.getThreadProjection(
+            descendant.childThreadId!,
+          );
+          expect(stoppedChild.runs.map((run) => run.status)).toEqual(["interrupted"]);
+          expect(
+            after.subagents.find((task) => task.id === descendant.id)?.completionDelivery?.state,
+          ).toBe("disposed");
+          expect(after.runs).toHaveLength(2);
+          const runningChild = yield* box_.orchestrator.getThreadProjection(
+            siblingDescendant.childThreadId!,
+          );
+          expect(runningChild.runs.map((run) => run.status)).toEqual(["starting"]);
+          expect(yield* taskResult(a, first.taskId)).toMatchObject({ status: "cancelled" });
+        } else if (scenario === "stop an idle child") {
+          yield* box_.orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make("command:box:idle-stop"),
+            threadId: remoteId,
+          });
+          expect((yield* child).thread.pullRequests?.[0]?.watch).toBeUndefined();
+          expect(yield* taskResult(a, first.taskId)).toMatchObject({ status: "interrupted" });
+        } else {
+          const sibling = yield* followUp(12);
+          yield* finish(sibling.runId, "Watching PR #12.");
+          const watch = (yield* child).thread.pullRequests?.find(
+            (link) => link.number === 11,
+          )?.watch;
+          expect(watch).toBeDefined();
+          const messageId = MessageId.make("message:box:pr-11-merged");
+          yield* box_.orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make("command:box:pr-11-merged"),
+            threadId: remoteId,
+            ...prKey(11),
+            startedAt: watch!.startedAt,
+            watch: null,
+            endedWatch: watch!,
+            wake: {
+              messageId,
+              text: "PR #11 merged.",
+              notification: {
+                source: { kind: "monitor" },
+                summary: "#11 merged",
+                outcome: "completed",
+              },
+            },
+          });
+          const wakeRun = (yield* child).runs.find(
+            (candidate) => candidate.userMessageId === messageId,
+          );
+          expect(wakeRun).toBeDefined();
+          yield* finish(wakeRun!.id, "PR #11 is merged.");
+          expect(yield* taskResult(a, first.taskId)).toMatchObject({
+            status: "completed",
+            result: "PR #11 is merged.",
+          });
+          const { subagents } = yield* a.threads.getThreadRecords(parentThreadId, ["subagents"]);
+          expect(subagents.find((task) => task.id === sibling.taskId)?.result).toBeNull();
+        }
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
