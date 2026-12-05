@@ -1570,6 +1570,20 @@ export function createServerEnvironmentAtoms<R, E>(
 
   return {
     configValueAtom,
+    monitorSave: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:monitor-save",
+      tag: WS_METHODS.serverMonitorSave,
+    }),
+    monitorOptions: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:monitor-options",
+      tag: WS_METHODS.serverMonitorOptions,
+      idleTtlMs: 0,
+    }),
+    monitorFrames: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:monitor-frames",
+      tag: WS_METHODS.serverMonitorFrames,
+      idleTtlMs: 0,
+    }),
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:run-storage-cleanup",
       tag: WS_METHODS.serverRunStorageCleanup,

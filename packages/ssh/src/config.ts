@@ -15,7 +15,7 @@ const NO_HOSTS: ReadonlyArray<string> = [] as const;
 // then the arguments are split like misc.c argv_split() with quotes, the
 // escapes \\ \" \' and unquoted "\ ", and "#" starting a comment only at
 // the start of a token. Invalid quoting leaves hostname resolution uncertain.
-function parseSshConfigLine(line: string) {
+export function parseSshConfigLine(line: string) {
   const match = /^[ \t\r]*([^ \t\r=]+)[ \t\r]*=?[ \t\r]*(.*)$/su.exec(
     line.replace(/[ \t\r\f]+$/u, ""),
   );
