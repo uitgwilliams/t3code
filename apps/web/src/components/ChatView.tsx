@@ -174,7 +174,6 @@ import { useShallow } from "zustand/react/shallow";
 import {
   isAtomCommandInterrupted,
   mapAtomCommandResult,
-  runAtomCommand,
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
@@ -306,17 +305,14 @@ import {
 import { chatGitStatusAtom, NO_CHAT_GIT_STATUS_ATOM, vcsEnvironment } from "../state/vcs";
 import {
   type EnvironmentPresentation,
-  resolveDefaultEnvironmentId,
   useEnvironment,
   useEnvironmentProviders,
   useEnvironments,
-  useLocalEnvironmentId,
   usePrimaryEnvironment,
 } from "../state/environments";
-import { projectEnvironment } from "../state/projects";
-import { isGeneralProject, planGeneralNewThread } from "./sidebar/generalFolder.logic";
+import { startNewThreadInProject } from "../lib/generalNewThread";
+import { isGeneralProject } from "./sidebar/generalFolder.logic";
 import {
-  readThreadShells,
   resolveThreadDetailRef,
   useEnvironmentSupportsServerBrowser,
   useProject,
@@ -418,7 +414,6 @@ import {
   resolveComposerProviderSelection,
   resolveThreadMetadataUpdateForNextTurn,
   resolveSendEnvMode,
-  startNewThreadForProject,
   codexArtifactTemplatePromptToAppend,
   shouldRefocusComposerOnWindowFocus,
   hasCompactableConversation,
@@ -557,20 +552,9 @@ export default function ChatView(props: ChatViewProps) {
   const { environments } = useEnvironments();
   const providersByEnvironment = useEnvironmentProviders();
   const primaryEnvironment = usePrimaryEnvironment();
-  const localEnvironmentId = useLocalEnvironmentId();
-  const configuredDefaultEnvironmentId = useClientSettings((s) => s.defaultEnvironmentId);
   const environmentById = new Map(
     environments.map((environment) => [environment.environmentId, environment]),
   );
-  const connectedEnvironmentIds = environments
-    .filter((environment) => environment.connection.phase === "connected")
-    .map((environment) => environment.environmentId);
-  const defaultEnvironmentId = resolveDefaultEnvironmentId({
-    configuredEnvironmentId: configuredDefaultEnvironmentId,
-    localEnvironmentId: primaryEnvironment?.environmentId ?? localEnvironmentId,
-    connectedEnvironmentIds,
-    knownEnvironmentIds: environments.map((environment) => environment.environmentId),
-  });
   const baseComposerDraftTarget: ScopedThreadRef | DraftId =
     routeKind === "server" ? routeThreadRef : props.draftId;
   const draftThread = useComposerDraftStore((store) =>
@@ -1320,56 +1304,7 @@ export default function ChatView(props: ChatViewProps) {
       ? draftFallback.selection
       : activeProjectSettings.settings.defaultModelSelection;
   const handleNewThreadInActiveProject = () => {
-    if (activeProject !== null && isGeneralProject(activeProject)) {
-      const connectedSet = new Set(connectedEnvironmentIds);
-      const plan = planGeneralNewThread({
-        candidates: projects,
-        threads: readThreadShells(),
-        defaultEnvironmentId,
-        primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
-        connectedEnvironmentIds: connectedSet,
-        canCreateScratchOn: (envId) =>
-          connectedSet.has(envId) &&
-          environmentById.get(envId)?.serverConfig?.scratchWorkspaceRoot != null,
-      });
-      if (plan?.kind === "project") {
-        startNewThreadForProject(
-          scopeProjectRef(plan.project.environmentId, plan.project.id),
-          handleNewThread,
-        );
-        return;
-      }
-      if (plan?.kind === "open-scratch") {
-        void runAtomCommand(
-          appAtomRegistry,
-          projectEnvironment.openScratch,
-          { environmentId: plan.environmentId, input: {} },
-          {
-            label: projectEnvironment.openScratch.label,
-            reportFailure: false,
-            reportDefect: true,
-          },
-        ).then((result) => {
-          if (result._tag === "Success") {
-            startNewThreadForProject(
-              scopeProjectRef(result.value.environmentId, result.value.id),
-              handleNewThread,
-            );
-            return;
-          }
-          if (!isAtomCommandInterrupted(result)) {
-            toastManager.add({
-              type: "error",
-              title: gt("Could not start without a project"),
-              description:
-                thrownErrorMessage(squashAtomCommandFailure(result), m) ?? gt("An error occurred."),
-            });
-          }
-        });
-        return;
-      }
-    }
-    startNewThreadForProject(activeProjectRef, handleNewThread);
+    void startNewThreadInProject(activeProjectRef, handleNewThread);
   };
   const handleNewThreadInActiveProjectStable = useStableCallback(handleNewThreadInActiveProject);
   const projectGroupingSettings = selectProjectGroupingSettings(settings);

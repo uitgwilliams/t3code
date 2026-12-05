@@ -68,36 +68,46 @@ export function createScratchProjectActions(input: {
     return offering.length === 1 ? (offering[0]?.environmentId ?? null) : null;
   };
 
-  const openScratchProject = async (
-    environmentId: EnvironmentId,
-    failureTitle = m(msg("Could not start without a project")),
-  ): Promise<EnvironmentProject | null> => {
-    const command = projectEnvironment.openScratch;
-    const result = await runAtomCommand(
-      input.registry,
-      command,
-      { environmentId, input: {} },
-      { label: command.label, reportFailure: false, reportDefect: true },
+  return {
+    scratchWorkspaceRootFor,
+    scratchEnvironmentId,
+    openScratchProject: (environmentId: EnvironmentId, failureTitle?: string) =>
+      openScratchProject(input.registry, environmentId, failureTitle),
+    startScratchThread: (environmentId: EnvironmentId) =>
+      startScratchThread(input.registry, environmentId, input.handleNewThread),
+  };
+}
+
+async function openScratchProject(
+  registry: AtomRegistry.AtomRegistry,
+  environmentId: EnvironmentId,
+  failureTitle = m(msg("Could not start without a project")),
+): Promise<EnvironmentProject | null> {
+  const command = projectEnvironment.openScratch;
+  const result = await runAtomCommand(
+    registry,
+    command,
+    { environmentId, input: {} },
+    { label: command.label, reportFailure: false, reportDefect: true },
+  );
+  if (result._tag === "Success") return result.value;
+  if (!isAtomCommandInterrupted(result)) {
+    reportScratchFailure(failureTitle, squashAtomCommandFailure(result));
+  }
+  return null;
+}
+
+export async function startScratchThread(
+  registry: AtomRegistry.AtomRegistry,
+  environmentId: EnvironmentId,
+  handleNewThread: NewThreadHandler,
+) {
+  const project = await openScratchProject(registry, environmentId);
+  if (project) {
+    await handleNewThread(scopeProjectRef(project.environmentId, project.id)).catch(
+      (error: unknown) => reportScratchFailure(m(msg("Could not start without a project")), error),
     );
-    if (result._tag === "Success") return result.value;
-    if (!isAtomCommandInterrupted(result)) {
-      reportScratchFailure(failureTitle, squashAtomCommandFailure(result));
-    }
-    return null;
-  };
-
-  const startScratchThread = async (environmentId: EnvironmentId) => {
-    const project = await openScratchProject(environmentId);
-    if (project) {
-      await input
-        .handleNewThread(scopeProjectRef(project.environmentId, project.id))
-        .catch((error: unknown) =>
-          reportScratchFailure(m(msg("Could not start without a project")), error),
-        );
-    }
-  };
-
-  return { scratchWorkspaceRootFor, scratchEnvironmentId, openScratchProject, startScratchThread };
+  }
 }
 
 export function useScratchProject() {

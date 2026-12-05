@@ -11,7 +11,7 @@ import {
   deriveProviderEntriesByEnvironment,
   deriveProviderInstanceEntries,
 } from "../providerInstances";
-import { environmentPresentations } from "../state/presentation";
+import { environmentPresentations, environmentSummaries } from "../state/presentation";
 import { environmentSnapshotAtom } from "../state/shell";
 import appCss from "../index.css?inline";
 import {
@@ -64,6 +64,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, fakeTimers, render } from "../../test/render";
+import { stubAppAtom } from "../../test/stubAppAtom";
 import { openCommandPalette } from "../commandPaletteBus";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { makeThreadFixture } from "../test-fixtures";
@@ -71,7 +72,7 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
-import { projectEnvironment } from "../state/projects";
+import { environmentProjects, projectEnvironment } from "../state/projects";
 import { useProjects, useServerConfigs, useQuietThreadShells } from "../state/entities";
 import {
   readEnvironment,
@@ -2571,10 +2572,15 @@ describe("PM sidebar hub", () => {
     vi.mocked(useProjects).mockReturnValue([serverGeneral, macGeneral]);
     vi.mocked(useQuietThreadShells).mockReturnValue([...serverThreads, ...macThreads]);
 
+    using _projects = stubAppAtom(environmentProjects.projectsAtom, [serverGeneral, macGeneral]);
+    using _connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, [serverEnv]);
+
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
     );
 
     const hostHeaders = [
@@ -2734,10 +2740,23 @@ describe("PM sidebar hub", () => {
       bitlockerThread,
     ]);
 
+    using _projects = stubAppAtom(environmentProjects.projectsAtom, [
+      haloDispatch,
+      serverGeneral,
+      bitlocker,
+      macGeneral,
+    ]);
+    using _connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, [
+      serverEnv,
+      macEnv,
+    ]);
+
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
     );
 
     const folders = [
@@ -2791,9 +2810,11 @@ describe("PM sidebar hub", () => {
       bitlockerThread,
     ]);
     await screen.rerender(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
     );
     const activeHeaders = [
       ...screen.container.querySelectorAll<HTMLElement>(
@@ -2817,9 +2838,11 @@ describe("PM sidebar hub", () => {
       bitlockerThread,
     ]);
     await screen.rerender(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
     );
     expect(
       screen.container.querySelectorAll('[data-testid="sidebar-general-host-header"]'),
@@ -3076,10 +3099,21 @@ describe("PM sidebar hub", () => {
     vi.mocked(useProjects).mockReturnValue([serverGeneral, archivedMacGeneral]);
     vi.mocked(useQuietThreadShells).mockReturnValue([archivedMacThread]);
 
+    using _projects = stubAppAtom(environmentProjects.projectsAtom, [
+      serverGeneral,
+      archivedMacGeneral,
+    ]);
+    using _connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, [
+      serverEnv,
+      macEnv,
+    ]);
+
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
     );
 
     const folders = [
@@ -3398,10 +3432,15 @@ describe("PM sidebar hub", () => {
     vi.mocked(useProjects).mockReturnValue([serverGeneral, macGeneral]);
     vi.mocked(useQuietThreadShells).mockReturnValue([]);
 
+    using _projects = stubAppAtom(environmentProjects.projectsAtom, [serverGeneral, macGeneral]);
+    using connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, []);
+
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
     );
 
     const folderCompose = screen.getByRole("button", { name: "New thread in General" });
@@ -3415,10 +3454,13 @@ describe("PM sidebar hub", () => {
     expect(handleNewThread).not.toHaveBeenCalled();
 
     vi.mocked(useConnectedEnvironmentIds).mockReturnValue([macEnv]);
+    await act(() => connected.set([macEnv]));
     await screen.rerender(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
     );
     await expect.element(folderCompose).toBeEnabled();
     await folderCompose.click({ force: true });
@@ -5447,12 +5489,30 @@ describe("sidebar folder and General host nesting", () => {
       macAppThread,
     ]);
 
+    using _projects = stubAppAtom(environmentProjects.projectsAtom, [
+      serverGeneral,
+      macGeneral,
+      serverApp,
+      macApp,
+    ]);
+    using _connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, [
+      serverEnv,
+      macEnv,
+    ]);
+
+    using _identities = stubAppAtom(environmentSummaries.identitiesAtom, [
+      { environmentId: serverEnv, label: "Server" },
+      { environmentId: macEnv, label: "MacBook" },
+    ]);
+
     await using screen = await render(
-      <SidebarProvider>
-        <div className="flex w-72 min-w-0 flex-col overflow-hidden">
-          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-        </div>
-      </SidebarProvider>,
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <div className="flex w-72 min-w-0 flex-col overflow-hidden">
+            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+          </div>
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
     );
 
     // Configured default host (MacBook) sorts first under General.
@@ -5546,17 +5606,16 @@ describe("sidebar folder and General host nesting", () => {
       ]),
     );
     stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
-    vi.mocked(useServerConfigs).mockReturnValue(
-      new Map([
-        [
-          macEnv,
-          {
-            scratchWorkspaceRoot: "/Users/gwilliams/general",
-            environment: { capabilities: {} },
-          } as unknown as EnvironmentServerConfig,
-        ],
-      ]),
-    );
+    const configs = new Map([
+      [
+        macEnv,
+        {
+          scratchWorkspaceRoot: "/Users/gwilliams/general",
+          environment: { capabilities: {} },
+        } as EnvironmentServerConfig,
+      ],
+    ]);
+    vi.mocked(useServerConfigs).mockReturnValue(configs);
     stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
     const openScratchSpy = vi.mocked(runAtomCommand).mockResolvedValue({
       _tag: "Success",
@@ -5566,10 +5625,16 @@ describe("sidebar folder and General host nesting", () => {
     vi.mocked(useProjects).mockReturnValue([serverGeneral]);
     vi.mocked(useQuietThreadShells).mockReturnValue([serverThread]);
 
+    using _projects = stubAppAtom(environmentProjects.projectsAtom, [serverGeneral]);
+    using _connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, [macEnv]);
+    using _configs = stubAppAtom(environmentPresentations.serverConfigsAtom, configs);
+
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
     );
 
     const generalCompose = screen.getByRole("button", { name: "New thread in No project" });

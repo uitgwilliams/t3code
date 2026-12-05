@@ -110,7 +110,6 @@ import { type AnyRouter, useRouter } from "@tanstack/react-router";
 
 import {
   isAtomCommandInterrupted,
-  runAtomCommand,
   settlePromise,
   squashAtomCommandFailure,
   type AtomCommandResult,
@@ -156,7 +155,13 @@ import { useProjectPin } from "../hooks/useProjectGroupUpdate";
 import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerSettleAndAdvance } from "../settleAndAdvance";
-import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
+import { resolveThreadActionProjectRef } from "../lib/chatThreadActions";
+import {
+  startGeneralNewThread,
+  startNewThreadFromContext,
+  startNewThreadInProject,
+  useCanStartGeneralNewThread,
+} from "../lib/generalNewThread";
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
@@ -179,7 +184,7 @@ import {
 } from "../state/entities";
 import { environmentPresentations } from "../state/presentation";
 import { primaryServerKeybindingsAtom } from "../state/server";
-import { environmentProjects, projectEnvironment } from "../state/projects";
+import { environmentProjects } from "../state/projects";
 import { environmentShell, environmentSnapshotAtom } from "../state/shell";
 import { threadEnvironment, threadFamilies } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
@@ -196,7 +201,7 @@ import {
   resolveActiveThreadRouteRef,
   resolveThreadRouteTarget,
 } from "../threadRoutes";
-import type { Project, SidebarThreadSummary } from "../types";
+import type { SidebarThreadSummary } from "../types";
 import { resolveSidebarRowLayout, DEFAULT_THREAD_CARD_LAYOUT } from "./sidebar/sidebarRowLayout";
 import { cn } from "~/lib/utils";
 import { ProjectEnvironmentBadge } from "./ProjectEnvironmentBadge";
@@ -310,9 +315,7 @@ import {
   generalHostExpansionKey,
   generalHostShowAllKey,
   isGeneralFolderGroup,
-  isGeneralProject,
   planGeneralHostSections,
-  planGeneralNewThread,
   resolveGeneralPinTargetMembers,
   SidebarGeneralHostHeader,
   sidebarGeneralHostRowId,
@@ -1892,86 +1895,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : null,
     keepEmptyFolders: scopedProjectGroups.length > 0,
   });
-  const planGeneralComposeTarget = (
-    candidates: ReadonlyArray<
-      Pick<Project, "id" | "environmentId" | "title" | "isScratch" | "archivedAt" | "leadThreadId">
-    >,
-  ) => {
-    const connectedSet = new Set(connectedEnvironmentIds);
-    return planGeneralNewThread({
-      candidates,
-      threads: listedThreads,
-      defaultEnvironmentId,
-      primaryEnvironmentId,
-      connectedEnvironmentIds: connectedSet,
-      canCreateScratchOn: (environmentId) =>
-        connectedSet.has(environmentId) &&
-        serverConfigs.get(environmentId)?.scratchWorkspaceRoot != null,
-    });
-  };
-  const startGeneralThreadOnDefaultHost = useStableCallback(
-    (
-      candidates: ReadonlyArray<
-        Pick<
-          Project,
-          "id" | "environmentId" | "title" | "isScratch" | "archivedAt" | "leadThreadId"
-        >
-      >,
-    ): boolean => {
-      const plan = planGeneralComposeTarget(candidates);
-      if (plan === null) return false;
-      if (plan.kind === "project") {
-        void handleNewThread(scopeProjectRef(plan.project.environmentId, plan.project.id));
-        return true;
-      }
-      void runAtomCommand(
-        appAtomRegistry,
-        projectEnvironment.openScratch,
-        { environmentId: plan.environmentId, input: {} },
-        {
-          label: projectEnvironment.openScratch.label,
-          reportFailure: false,
-          reportDefect: true,
-        },
-      ).then((result) => {
-        if (result._tag === "Success") {
-          void handleNewThread(scopeProjectRef(result.value.environmentId, result.value.id));
-          return;
-        }
-        if (!isAtomCommandInterrupted(result)) {
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: gt("Could not start without a project"),
-              description:
-                thrownErrorMessage(squashAtomCommandFailure(result), m) ?? gt("An error occurred."),
-            }),
-          );
-        }
-      });
-      return true;
-    },
-  );
+  const canStartGeneralThread = useCanStartGeneralNewThread(boringSidebarEnabled);
   const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
     if (isMobile) setOpenMobile(false);
     if (isGeneralFolderGroup(group)) {
-      startGeneralThreadOnDefaultHost(group.memberProjects);
+      void startGeneralNewThread(handleNewThread);
       return;
     }
     const target = resolveLeaderlessFolderNewThreadTarget({
       group,
       ledProjectKeys: resolvedLeadProjectKeys,
-      preferredProjectRef: resolveThreadActionProjectRef({
-        ...newThreadContext,
-        activeThread: newThreadContext.activeThread ?? undefined,
-      }),
+      preferredProjectRef: resolveThreadActionProjectRef(newThreadContext),
     });
     if (target === null) return;
     void handleNewThread(scopeProjectRef(target.environmentId, target.id));
   });
   const canStartThreadInProjectFolder = (group: SidebarProjectSnapshot) => {
-    if (!isGeneralFolderGroup(group)) return true;
-    return planGeneralComposeTarget(group.memberProjects) !== null;
+    return !isGeneralFolderGroup(group) || canStartGeneralThread;
   };
   const handleProjectFolderContextMenu = useStableCallback(
     (
@@ -3764,35 +3704,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       scopedProjectGroups,
       viewed: newThreadContext.activeThread ?? newThreadContext.activeDraftThread,
     });
-    if (scopedProjectRef) {
-      const scopedProject = projectByKey.get(
-        `${scopedProjectRef.environmentId}:${scopedProjectRef.projectId}`,
-      );
-      if (scopedProject && isGeneralProject(scopedProject)) {
-        if (startGeneralThreadOnDefaultHost(projects)) return;
-      }
-      void handleNewThread(scopedProjectRef);
-      return;
-    }
-    const actionProjectRef = resolveThreadActionProjectRef({
-      activeDraftThread: newThreadContext.activeDraftThread,
-      activeThread: newThreadContext.activeThread ?? undefined,
-      defaultProjectRef: newThreadContext.defaultProjectRef,
-      handleNewThread,
-    });
-    const actionProject = actionProjectRef
-      ? projectByKey.get(`${actionProjectRef.environmentId}:${actionProjectRef.projectId}`)
-      : undefined;
-    if (actionProject && isGeneralProject(actionProject)) {
-      if (startGeneralThreadOnDefaultHost(projects)) return;
-    }
     // With no current or open project, such as when every project is archived, pick one.
-    void startNewThreadFromContext({
-      activeDraftThread: newThreadContext.activeDraftThread,
-      activeThread: newThreadContext.activeThread ?? undefined,
-      defaultProjectRef: newThreadContext.defaultProjectRef,
-      handleNewThread,
-    }).then((started) => {
+    const start = scopedProjectRef
+      ? startNewThreadInProject(scopedProjectRef, handleNewThread)
+      : startNewThreadFromContext(newThreadContext);
+    void start.then((started) => {
       if (!started) openCommandPalette({ open: "new-thread-in" });
     });
   };

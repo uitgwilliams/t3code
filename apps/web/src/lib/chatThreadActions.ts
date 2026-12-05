@@ -7,12 +7,6 @@ import type {
   ScopedProjectRef,
 } from "@t3tools/contracts";
 import type { ComposerThreadDraftState, DraftThreadEnvMode } from "../composerDraftStore";
-import {
-  type GeneralLeadExclusionInput,
-  isGeneralProject,
-  planGeneralNewThread,
-} from "../components/sidebar/generalFolder.logic";
-import type { Project } from "../types";
 
 type ComposerModelSelectionState = Pick<
   ComposerThreadDraftState,
@@ -24,38 +18,10 @@ interface ThreadContextLike {
   projectId: ProjectId;
 }
 
-interface NewThreadHandler {
-  (
-    projectRef: ScopedProjectRef,
-    options?: {
-      branch?: string | null;
-      worktreePath?: string | null;
-      envMode?: DraftThreadEnvMode;
-      startFromOrigin?: boolean;
-    },
-  ): Promise<unknown>;
-}
-
-export type GeneralThreadRouting = {
-  readonly projects: ReadonlyArray<
-    Pick<Project, "environmentId" | "id" | "title" | "isScratch" | "archivedAt" | "leadThreadId">
-  >;
-  readonly defaultEnvironmentId: EnvironmentId | null;
-  readonly primaryEnvironmentId: EnvironmentId | null;
-  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
-  readonly canCreateScratchOn?: ((environmentId: EnvironmentId) => boolean) | undefined;
-  readonly startScratchThread?: ((environmentId: EnvironmentId) => Promise<unknown>) | undefined;
-} & GeneralLeadExclusionInput;
-
-export interface ChatThreadActionContext {
+export interface ThreadActionProjectContext {
   readonly activeDraftThread: ThreadContextLike | null;
-  readonly activeThread: ThreadContextLike | undefined;
+  readonly activeThread: ThreadContextLike | null | undefined;
   readonly defaultProjectRef: ScopedProjectRef | null;
-  readonly handleNewThread: NewThreadHandler;
-  readonly resolveProjectRef?:
-    | ((projectRef: ScopedProjectRef) => ScopedProjectRef | null)
-    | undefined;
-  readonly generalRouting?: GeneralThreadRouting | undefined;
 }
 
 export function resolveNewDraftStartFromOrigin(input: {
@@ -107,8 +73,8 @@ export function draftModelSelectionApplies(
   return !threadStarted || draft?.modelSelectionExplicit === true;
 }
 
-function resolveRawThreadActionProjectRef(
-  context: ChatThreadActionContext,
+export function resolveThreadActionProjectRef(
+  context: ThreadActionProjectContext,
 ): ScopedProjectRef | null {
   return context.activeThread
     ? scopeProjectRef(context.activeThread.environmentId, context.activeThread.projectId)
@@ -118,72 +84,4 @@ function resolveRawThreadActionProjectRef(
           context.activeDraftThread.projectId,
         )
       : context.defaultProjectRef;
-}
-
-function planGeneralTargetForProjectRef(
-  projectRef: ScopedProjectRef,
-  generalRouting: GeneralThreadRouting,
-) {
-  const activeProject = generalRouting.projects.find(
-    (candidate) =>
-      candidate.environmentId === projectRef.environmentId && candidate.id === projectRef.projectId,
-  );
-  if (!activeProject || !isGeneralProject(activeProject)) return null;
-  return planGeneralNewThread({
-    candidates: generalRouting.projects,
-    defaultEnvironmentId: generalRouting.defaultEnvironmentId,
-    primaryEnvironmentId: generalRouting.primaryEnvironmentId,
-    connectedEnvironmentIds: generalRouting.connectedEnvironmentIds,
-    ...(generalRouting.ledProjectKeys !== undefined
-      ? { ledProjectKeys: generalRouting.ledProjectKeys }
-      : { threads: generalRouting.threads }),
-    ...(generalRouting.canCreateScratchOn
-      ? { canCreateScratchOn: generalRouting.canCreateScratchOn }
-      : {}),
-  });
-}
-
-export function resolveThreadActionProjectRef(
-  context: ChatThreadActionContext,
-): ScopedProjectRef | null {
-  const projectRef = resolveRawThreadActionProjectRef(context);
-  if (projectRef === null) return null;
-  if (context.generalRouting) {
-    const plan = planGeneralTargetForProjectRef(projectRef, context.generalRouting);
-    if (plan?.kind === "project") {
-      return scopeProjectRef(plan.project.environmentId, plan.project.id);
-    }
-  }
-  return context.resolveProjectRef ? context.resolveProjectRef(projectRef) : projectRef;
-}
-
-export async function startNewThreadFromContext(
-  context: ChatThreadActionContext,
-): Promise<boolean> {
-  const rawProjectRef = resolveRawThreadActionProjectRef(context);
-  if (!rawProjectRef) {
-    return false;
-  }
-
-  if (context.generalRouting) {
-    const plan = planGeneralTargetForProjectRef(rawProjectRef, context.generalRouting);
-    if (plan?.kind === "open-scratch" && context.generalRouting.startScratchThread) {
-      await context.generalRouting.startScratchThread(plan.environmentId);
-      return true;
-    }
-    if (plan?.kind === "project") {
-      await context.handleNewThread(scopeProjectRef(plan.project.environmentId, plan.project.id));
-      return true;
-    }
-  }
-
-  const projectRef = context.resolveProjectRef
-    ? context.resolveProjectRef(rawProjectRef)
-    : rawProjectRef;
-  if (!projectRef) {
-    return false;
-  }
-
-  await context.handleNewThread(projectRef);
-  return true;
 }

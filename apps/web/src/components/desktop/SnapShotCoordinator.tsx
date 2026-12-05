@@ -309,9 +309,8 @@ export function SnapShotCoordinator() {
     }
     const projectRef = resolveThreadActionProjectRef({
       activeDraftThread,
-      activeThread: activeThread ?? undefined,
+      activeThread,
       defaultProjectRef,
-      handleNewThread,
     });
     if (!projectRef) return null;
     const created = await handleNewThread(projectRef);

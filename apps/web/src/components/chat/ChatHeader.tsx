@@ -1,3 +1,5 @@
+import { useCanStartGeneralNewThread } from "../../lib/generalNewThread";
+import { isGeneralProject } from "../sidebar/generalFolder.logic";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
@@ -88,6 +90,8 @@ export const ChatHeader = memo(function ChatHeader({
   const gt = useGT();
   const activeProjectName = activeProject?.isScratch ? gt("No project") : activeProject?.title;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
+  const isGeneral = activeProject !== null && isGeneralProject(activeProject);
+  const canStartGeneralThread = useCanStartGeneralNewThread(isGeneral);
   const interfaceFont = useClientSettings((settings) => settings.fontFamilySans);
   const breadcrumbContainerRef = useRef<HTMLDivElement>(null);
   const [collapseParentTitle, setCollapseParentTitle] = useState(false);
@@ -272,6 +276,7 @@ export const ChatHeader = memo(function ChatHeader({
                     type="button"
                     aria-label={gt("New thread in {project}", { project: activeProjectName })}
                     onClick={onNewThreadInProject}
+                    disabled={isGeneral && !canStartGeneralThread}
                     className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                   />
                 }

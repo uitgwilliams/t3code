@@ -59,10 +59,6 @@ type GeneralLeadThread = Pick<
   "environmentId" | "id" | "projectId" | "archivedAt" | "deletedAt"
 >;
 
-export type GeneralLeadExclusionInput =
-  | { readonly ledProjectKeys: ReadonlySet<string>; readonly threads?: never }
-  | { readonly threads: readonly GeneralLeadThread[]; readonly ledProjectKeys?: never };
-
 // Matches resolveProjectLead without pulling the heavy @t3tools/client-runtime/state/threads barrel into pure logic.
 function hasActiveProjectLead(
   project: Pick<Project, "environmentId" | "id" | "leadThreadId">,
@@ -95,24 +91,22 @@ function resolveLedProjectKeys(
 /**
  * Picks where a new General thread should open: prefer the default host (creating scratch there
  * before falling back), then an existing reachable General project, then a reachable fallback host
- * that can create scratch. Requires lead-exclusion input so sidebar, palette, and shortcuts agree.
+ * that can create scratch.
  */
 export function planGeneralNewThread<
   T extends Pick<
     Project,
     "environmentId" | "id" | "title" | "isScratch" | "archivedAt" | "leadThreadId"
   >,
->(
-  input: {
-    readonly candidates: readonly T[];
-    readonly defaultEnvironmentId: EnvironmentId | null;
-    readonly primaryEnvironmentId?: EnvironmentId | null;
-    readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
-    readonly canCreateScratchOn?: (environmentId: EnvironmentId) => boolean;
-  } & GeneralLeadExclusionInput,
-): GeneralNewThreadPlan<T> | null {
-  const ledProjectKeys =
-    input.ledProjectKeys ?? resolveLedProjectKeys(input.candidates, input.threads);
+>(input: {
+  readonly candidates: readonly T[];
+  readonly defaultEnvironmentId: EnvironmentId | null;
+  readonly primaryEnvironmentId?: EnvironmentId | null;
+  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly canCreateScratchOn?: (environmentId: EnvironmentId) => boolean;
+  readonly threads: readonly GeneralLeadThread[];
+}): GeneralNewThreadPlan<T> | null {
+  const ledProjectKeys = resolveLedProjectKeys(input.candidates, input.threads);
   const hasActiveGeneralOn = (environmentId: EnvironmentId) =>
     input.candidates.some(
       (project) =>

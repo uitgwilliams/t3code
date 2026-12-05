@@ -19,15 +19,15 @@ import {
 } from "../hooks/useHandleNewThread";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
-import { startNewThreadFromContext } from "../lib/chatThreadActions";
+import { startNewThreadFromContext } from "../lib/generalNewThread";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
-import { readProjects, readThreadShell, readThreadShells } from "../state/entities";
+import { readProjects, readThreadShell } from "../state/entities";
 import { readDefaultEnvironmentId } from "../state/environments";
 import { defaultProjectFallbackReadyAtom } from "../state/projects";
-import { environmentPresentations, environmentSummaries } from "../state/presentation";
+import { environmentPresentations } from "../state/presentation";
 import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { readEnvironmentScope } from "../state/session";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
@@ -99,18 +99,6 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         selectProjectGroupingSettings(getClientSettings()),
       ),
       handleNewThread,
-      generalRouting: {
-        projects,
-        threads: readThreadShells(),
-        defaultEnvironmentId: readDefaultHost(),
-        primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
-        connectedEnvironmentIds: new Set(
-          appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom),
-        ),
-        canCreateScratchOn: (environmentId: EnvironmentId) =>
-          scratch.scratchWorkspaceRootFor(environmentId) !== null,
-        startScratchThread: scratch.startScratchThread,
-      },
     };
   };
   // Grouped like the sidebar, so the shortcut and the New thread button agree.

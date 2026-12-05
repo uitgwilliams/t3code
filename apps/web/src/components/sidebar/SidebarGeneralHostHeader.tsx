@@ -30,9 +30,7 @@ export {
   type GeneralHostSection,
   generalHostShowAllKey,
   isGeneralFolderGroup,
-  isGeneralProject,
   planGeneralHostSections,
-  planGeneralNewThread,
   resolveGeneralPinTargetMembers,
 } from "./generalFolder.logic";
 

@@ -142,10 +142,8 @@ import { useNewProject } from "../hooks/useNewProject";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { reportProjectFailure, useProjectPin } from "../hooks/useProjectGroupUpdate";
 import {
-  resolveDefaultEnvironmentId,
   useEnvironmentProviders,
   useEnvironments,
-  useLocalEnvironmentId,
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
@@ -159,11 +157,12 @@ import {
   waitForProject,
 } from "../state/entities";
 import { isShownUnderParent, visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
+import { resolveThreadActionProjectRef, threadHasStarted } from "../lib/chatThreadActions";
 import {
-  resolveThreadActionProjectRef,
+  startGeneralNewThread,
   startNewThreadFromContext,
-  threadHasStarted,
-} from "../lib/chatThreadActions";
+  useCanStartGeneralNewThread,
+} from "../lib/generalNewThread";
 import {
   appendBrowsePathSegment,
   findProjectByPath,
@@ -241,7 +240,7 @@ import {
   type SearchOverlayMode,
 } from "./CommandPalette.logic";
 import { resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
-import { isGeneralProject, planGeneralNewThread } from "./sidebar/generalFolder.logic";
+import { isGeneralProject } from "./sidebar/generalFolder.logic";
 import { CommandPaletteContent, type PendingInputSelection } from "./CommandPaletteContent";
 import {
   selectCommandPaletteClientSettings,
@@ -519,19 +518,7 @@ function OpenCommandPaletteDialog(props: {
   const { environments } = useEnvironments();
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const localEnvironmentId = useLocalEnvironmentId();
-  const connectedEnvironmentIds = environments
-    .filter((environment) => environment.connection.phase === "connected")
-    .map((environment) => environment.environmentId);
-  const defaultEnvironmentId = resolveDefaultEnvironmentId({
-    configuredEnvironmentId: clientSettings.defaultEnvironmentId,
-    localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
-    connectedEnvironmentIds,
-    knownEnvironmentIds: environments.map((environment) => environment.environmentId),
-  });
-  const connectedEnvironmentIdSet = new Set(connectedEnvironmentIds);
-  const canCreateScratchOn = (environmentId: EnvironmentId) =>
-    scratchWorkspaceRootFor ? scratchWorkspaceRootFor(environmentId) !== null : false;
+  const canStartGeneralThread = useCanStartGeneralNewThread();
   const settingsSearchItems = useCommandPaletteSettingsItems(deferredQuery.trim().length > 0);
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
     useHandleNewThread();
@@ -683,9 +670,8 @@ function OpenCommandPaletteDialog(props: {
   const projectGroups = useSortedProjectGroups(environmentLabelById);
   const contextualProjectRef = resolveThreadActionProjectRef({
     activeDraftThread,
-    activeThread: activeThread ?? undefined,
+    activeThread,
     defaultProjectRef,
-    handleNewThread,
   });
   const projectPickerEntries = buildSidebarProjectPickerEntries({
     groups: pickableProjectGroups(projectGroups),
@@ -999,7 +985,9 @@ function OpenCommandPaletteDialog(props: {
           ? undefined
           : projectPickerEntries.find((entry) => entry.isPreferred);
       const projectItems = buildNewThreadInProjectItems({
-        projects: pickerProjects.filter((project) => !isScratch(project)),
+        projects: pickerProjects.filter(
+          (project) => !isScratch(project) && (canStartGeneralThread || !isGeneralProject(project)),
+        ),
         currentProjectKey: currentEntry
           ? `${currentEntry.targetProject.environmentId}:${currentEntry.targetProject.id}`
           : null,
@@ -1008,22 +996,8 @@ function OpenCommandPaletteDialog(props: {
         pin: projectPin,
         runProject: async (project) => {
           if (isGeneralProject(project)) {
-            const plan = planGeneralNewThread({
-              candidates: projects,
-              threads: visibleThreads,
-              defaultEnvironmentId,
-              primaryEnvironmentId,
-              connectedEnvironmentIds: connectedEnvironmentIdSet,
-              canCreateScratchOn,
-            });
-            if (plan?.kind === "open-scratch") {
-              await startScratchThread(plan.environmentId);
-              return;
-            }
-            if (plan?.kind === "project") {
-              await handleNewThread(scopeProjectRef(plan.project.environmentId, plan.project.id));
-              return;
-            }
+            await startGeneralNewThread(handleNewThread);
+            return;
           }
           const group = projectGroupByTargetKey.get(`${project.environmentId}:${project.id}`);
           const contextualProjectIsEligible =
@@ -1468,12 +1442,14 @@ function OpenCommandPaletteDialog(props: {
   const actionItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [];
 
   if (projects.length > 0) {
-    const activeProjectTitle =
-      projectPickerEntries.find((entry) => entry.isPreferred)?.group.displayName ??
-      currentProject?.title ??
-      null;
+    const preferredEntry = projectPickerEntries.find((entry) => entry.isPreferred);
+    const activeProject = preferredEntry?.targetProject ?? currentProject;
+    const activeProjectTitle = preferredEntry?.group.displayName ?? currentProject?.title;
 
-    if (activeProjectTitle) {
+    if (
+      activeProjectTitle &&
+      (canStartGeneralThread || !activeProject || !isGeneralProject(activeProject))
+    ) {
       actionItems.push({
         kind: "action",
         value: "action:new-thread",
@@ -1492,18 +1468,9 @@ function OpenCommandPaletteDialog(props: {
         run: async () => {
           await startNewThreadFromContext({
             activeDraftThread,
-            activeThread: activeThread ?? undefined,
+            activeThread,
             defaultProjectRef,
             handleNewThread,
-            generalRouting: {
-              projects,
-              threads: visibleThreads,
-              defaultEnvironmentId,
-              primaryEnvironmentId,
-              connectedEnvironmentIds: connectedEnvironmentIdSet,
-              canCreateScratchOn,
-              startScratchThread,
-            },
           });
         },
       });

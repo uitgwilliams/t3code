@@ -7,12 +7,13 @@ import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import * as previewActions from "../components/preview/previewActionBus";
 import * as settings from "../hooks/useSettings";
 import * as storage from "../hooks/useLocalStorage";
-import * as threadActions from "../lib/chatThreadActions";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { stubAppAtom } from "../../test/stubAppAtom";
+import * as threadActions from "../lib/generalNewThread";
+import * as newThread from "../hooks/useHandleNewThread";
 import * as entities from "../state/entities";
-import * as environmentsState from "../state/environments";
 import * as projectsState from "../state/projects";
 import * as session from "../state/session";
-import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentSummaries } from "../state/presentation";
 import { Atom } from "effect/reactivity";
 import type { Project } from "../types";
@@ -104,23 +105,17 @@ describe("new thread commands", () => {
       ...DEFAULT_CLIENT_SETTINGS,
       defaultEnvironmentId: serverEnv,
     });
-    using defaultEnv = vi
-      .spyOn(environmentsState, "readDefaultEnvironmentId")
-      .mockReturnValue(serverEnv);
-    const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
-    using _registryGet = vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
-      if (atom === environmentSummaries.connectedEnvironmentIdsAtom) {
-        return [serverEnv, macEnv] as never;
-      }
-      return originalGet(atom);
-    });
-    using _projects = vi
-      .spyOn(entities, "readProjects")
-      .mockReturnValue([serverGeneral, macGeneral]);
-    using _ready = vi
-      .spyOn(projectsState, "defaultProjectFallbackReadyAtom")
-      .mockReturnValue(Atom.make(true));
-    using startLocal = vi.spyOn(threadActions, "startNewThreadFromContext").mockResolvedValue(true);
+    using _readProject = vi.spyOn(entities, "readProject").mockReturnValue(macGeneral);
+    using _projects = stubAppAtom(projectsState.environmentProjects.projectsAtom, [
+      serverGeneral,
+      macGeneral,
+    ]);
+    using _connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, [
+      serverEnv,
+      macEnv,
+    ]);
+    const start = vi.fn(async () => null);
+    using _start = vi.spyOn(newThread, "createNewThreadHandler").mockReturnValue(start);
     using register = vi.spyOn(dispatcher, "registerCommands").mockReturnValue(() => {});
     const router = {
       state: { matches: [{ routeId: "/_chat/draft/$draftId", params: { draftId } }] },
@@ -130,10 +125,7 @@ describe("new thread commands", () => {
 
     register.mock.calls[0]![0]["chat.newLocal"]!(event);
 
-    expect(defaultEnv).toHaveBeenCalledWith(serverEnv);
-    expect(startLocal).toHaveBeenCalledOnce();
-    const resolved = threadActions.resolveThreadActionProjectRef(startLocal.mock.calls[0]![0]);
-    expect(resolved).toEqual({ environmentId: serverEnv, projectId: serverGeneral.id });
+    expect(start).toHaveBeenCalledWith(scopeProjectRef(serverEnv, serverGeneral.id));
   });
 });
 

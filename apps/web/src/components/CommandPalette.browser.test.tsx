@@ -5,6 +5,11 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../test/render";
+import { stubAppAtom } from "../../test/stubAppAtom";
+import { environmentSummaries } from "../state/presentation";
+import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
+import { environmentProjects } from "../state/projects";
+import { environmentThreadShells } from "../state/threads";
 import { openCommandPalette } from "../commandPaletteBus";
 import { dispatchCommandPalette, useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
@@ -13,7 +18,6 @@ import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSett
 import {
   type EnvironmentPresentation,
   useEnvironments,
-  useLocalEnvironmentId,
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import { makeThreadFixture } from "../test-fixtures";
@@ -57,6 +61,10 @@ vi.mock("../hooks/useHandleNewThread", async (original) => {
 vi.mock("../state/entities", async (original) => ({
   ...(await original<typeof import("../state/entities")>()),
   useProjects: () => entities.projects,
+  readProject: (ref: { environmentId: EnvironmentId; projectId: ProjectId }) =>
+    entities.projects.find(
+      (project) => project.environmentId === ref.environmentId && project.id === ref.projectId,
+    ) ?? null,
   useVisibleThreadShells: () => entities.threads,
   useDelegatedUnderParent: () => entities.delegatedUnderParent,
 }));
@@ -473,15 +481,27 @@ describe("CommandPalette open intents", () => {
     stack.defer(() => vi.mocked(useEnvironments).mockRestore());
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(macEnv);
     stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
-    vi.mocked(useLocalEnvironmentId).mockReturnValue(macEnv);
-    stack.defer(() => vi.mocked(useLocalEnvironmentId).mockRestore());
 
     setup({
       projects: [macGeneral, serverGeneral],
       threads: [macThread],
       activeThread: macThread,
     });
-    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    using _projects = stubAppAtom(environmentProjects.projectsAtom, entities.projects);
+    using _threads = stubAppAtom(environmentThreadShells.threadShellsAtom, entities.threads);
+    using _connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, [
+      macEnv,
+      serverEnv,
+    ]);
+    using _identities = stubAppAtom(
+      environmentSummaries.identitiesAtom,
+      mockEnvironments.map(({ environmentId, label }) => ({ environmentId, label })),
+    );
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <CommandPalette>{null}</CommandPalette>
+      </AppAtomRegistryProvider>,
+    );
 
     openCommandPalette({});
     const newGeneralOption = page.getByRole("option", { name: /^New thread in General/ });
@@ -581,15 +601,27 @@ describe("CommandPalette open intents", () => {
     stack.defer(() => vi.mocked(useEnvironments).mockRestore());
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(macEnv);
     stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
-    vi.mocked(useLocalEnvironmentId).mockReturnValue(macEnv);
-    stack.defer(() => vi.mocked(useLocalEnvironmentId).mockRestore());
 
     setup({
       projects: [serverGeneral, macGeneral],
       threads: [serverLeadThread, macThread],
       activeThread: macThread,
     });
-    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    using _projects = stubAppAtom(environmentProjects.projectsAtom, entities.projects);
+    using _threads = stubAppAtom(environmentThreadShells.threadShellsAtom, entities.threads);
+    using _connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, [
+      macEnv,
+      serverEnv,
+    ]);
+    using _identities = stubAppAtom(
+      environmentSummaries.identitiesAtom,
+      mockEnvironments.map(({ environmentId, label }) => ({ environmentId, label })),
+    );
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <CommandPalette>{null}</CommandPalette>
+      </AppAtomRegistryProvider>,
+    );
 
     openCommandPalette({});
     const newGeneralOption = page.getByRole("option", { name: /^New thread in General/ });

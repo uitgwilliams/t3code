@@ -638,12 +638,12 @@ describe("generalFolder.logic", () => {
     // Do not call open-scratch on a host whose active General project is PM-led.
     expect(
       planGeneralNewThread({
-        candidates: [macGeneral],
+        candidates: [ledServerGeneral],
+        threads: [activeLeadThread],
         defaultEnvironmentId: serverEnv,
-        primaryEnvironmentId: macEnv,
-        connectedEnvironmentIds: new Set([macEnv]),
-        ledProjectKeys: new Set([`${macEnv}:${macGeneral.id}`]),
-        canCreateScratchOn: (envId) => envId === macEnv,
+        primaryEnvironmentId: serverEnv,
+        connectedEnvironmentIds: new Set([serverEnv]),
+        canCreateScratchOn: () => true,
       }),
     ).toBeNull();
 
