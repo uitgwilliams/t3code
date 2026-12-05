@@ -7,6 +7,7 @@ import contextlib
 import errno
 import importlib.util
 import io
+import json
 import os
 import subprocess
 import tempfile
@@ -17,6 +18,8 @@ from unittest import mock
 SCRIPT_DIR = Path(__file__).resolve().parent
 SUMMARY_SCRIPT = SCRIPT_DIR / "failure-summary.py"
 RUN_STEP_SCRIPT = SCRIPT_DIR / "run-step.sh"
+# Captured through run-step.sh --safe-output with the workflow's three reporters.
+VITEST_FIXTURES = SCRIPT_DIR / "fixtures" / "vitest-5.1.1"
 
 
 def load_summary_module():
@@ -443,6 +446,105 @@ class FailureSummaryTests(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0)
                 self.assertIn("failure-summary:", proc.stderr)
+
+
+class VitestReportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.reports = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.workspace = Path("/work/t3code")
+        self.report = self.reports / "vitest-web-unit.json"
+        self.log = self.reports / "web-unit.log"
+        (self.reports / "failed-steps.tsv").write_text("web-unit\tTest Web (unit)\t1\n", encoding="utf-8")
+        self.report.write_bytes((VITEST_FIXTURES / self.report.name).read_bytes())
+        self.log.write_bytes((VITEST_FIXTURES / self.log.name).read_bytes())
+
+    def render(self) -> str:
+        return summary.render_summary("Check", self.reports, self.workspace)
+
+    def test_real_vitest_report_and_log_list_each_failure_once(self) -> None:
+        md = self.render()
+        bullets = [line for line in md.splitlines() if line.startswith("- ")]
+        for file in ("import-failure", "after-all", "nested-hook", "plain-failure", "unhandled"):
+            with self.subTest(file=file):
+                self.assertEqual(sum(f"{file}.test.ts" in line.split(" — ", 1)[0] for line in bullets), 1)
+        self.assertIn(
+            "- `apps/web/src/import-failure.test.ts` — Cannot find module",
+            md,
+        )
+        for file, details in (
+            ("after-all", "top-level cleanup failed"),
+            ("nested-hook", "outer &gt; inner: Error: nested cleanup failed"),
+            ("plain-failure", r"outer &gt; inner &gt; reports &lt;unsafe&gt; &amp; \[text\]: AssertionError:"),
+            ("unhandled", "Unhandled Rejection: Error: unhandled fixture rejection"),
+        ):
+            self.assertIn(f"{summary.md_code(f'apps/web/src/{file}.test.ts')} — {details}", md)
+        self.assertEqual(len(bullets), 5)
+        self.assertNotIn("<unsafe>", md)
+
+    def test_report_works_without_log(self) -> None:
+        self.log.unlink()
+        md = self.render()
+        self.assertIn("top-level cleanup failed", md)
+        self.assertIn("src/nested-hook.test.ts", md)
+        self.assertIn("AssertionError:", md)
+        self.assertNotIn("unhandled fixture rejection", md)
+
+    def test_suite_log_only_fills_missing_describe_paths(self) -> None:
+        fixture = json.loads(self.report.read_text(encoding="utf-8"))
+        results = fixture["testResults"]
+        nested = next(result for result in results if result["name"].endswith("/nested-hook.test.ts"))
+        plain = next(result for result in results if result["name"].endswith("/plain-failure.test.ts"))
+        failed_test = plain["assertionResults"][0]
+        for ancestors, includes_hook in ((["outer", "other"], True), (["outer", "inner"], False)):
+            with self.subTest(ancestors=ancestors):
+                nested["assertionResults"].append(dict(failed_test, ancestorTitles=ancestors))
+                self.report.write_text(json.dumps(fixture), encoding="utf-8")
+                self.assertEqual("nested cleanup failed" in self.render(), includes_hook)
+                nested["assertionResults"].pop()
+
+    def test_missing_empty_and_malformed_reports_use_log_only(self) -> None:
+        self.report.unlink()
+        log_only = self.render()
+        self.assertIn("src/import-failure.test.ts", log_only)
+        self.assertNotIn("Cannot find module", log_only)
+        for broken in ("", "{", "{}", '{"testResults":[]}', '{"testResults":[null]}'):
+            with self.subTest(broken=broken):
+                self.report.write_text(broken, encoding="utf-8")
+                self.assertEqual(self.render(), log_only)
+
+    def test_main_recovers_from_unexpected_render_crash(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(summary, "render_summary", side_effect=RuntimeError),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            result = summary.main(
+                ["--job", "Check", "--reports-dir", str(self.reports), "--workspace", str(self.workspace)]
+            )
+        self.assertEqual(result, 0)
+        self.assertIn("using step logs", stderr.getvalue())
+        self.assertIn("src/plain-failure.test.ts", stdout.getvalue())
+        self.assertNotIn("Cannot find module", stdout.getvalue())
+
+    def test_report_bullets_are_capped_and_existing_summary_stays_under_limit(self) -> None:
+        fixture = json.loads(self.report.read_text(encoding="utf-8"))
+        failed = next(result for result in fixture["testResults"] if result["message"])
+        fixture["testResults"] = [dict(failed, name=f"src/case-{index}.test.ts") for index in range(60)]
+        self.report.write_text(json.dumps(fixture), encoding="utf-8")
+        self.log.unlink()
+        md = self.render()
+        self.assertEqual(sum(line.startswith("- ") for line in md.splitlines()), 41)
+        self.assertIn("- … and 20 more", md)
+
+        (self.reports / "summary.md").write_bytes(b"x" * (1024 * 1024 - 100))
+        destination = self.reports / "summary.md"
+        self.assertEqual(
+            summary.main(["--job", "Check", "--reports-dir", str(self.reports), "--summary", str(destination)]),
+            0,
+        )
+        self.assertLess(destination.stat().st_size, 1024 * 1024)
+        self.assertTrue(destination.read_text(encoding="utf-8").endswith(summary.TRUNCATION_NOTICE))
 
 
 if __name__ == "__main__":
