@@ -2,6 +2,8 @@ import {
   EnvironmentId,
   ProjectId,
   type PullRequestCheck,
+  type PullRequestChecks,
+  type PullRequestRepoWorkflowRuns,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
@@ -17,6 +19,8 @@ const { queryResult } = vi.hoisted(() => ({
     observedAt: Date.parse("2026-11-27T19:00:00Z"),
     headSha: "sha-1" as string | undefined,
     customChecks: null as ReadonlyArray<PullRequestCheck> | null,
+    additionalChecks: new Map<number, ReadonlyArray<PullRequestCheck>>(),
+    repoQueue: null as PullRequestRepoWorkflowRuns | null,
   },
 }));
 
@@ -26,54 +30,82 @@ function resetQueryResult() {
   queryResult.observedAt = DEFAULT_OBSERVED_AT;
   queryResult.headSha = "sha-1";
   queryResult.customChecks = null;
+  queryResult.additionalChecks.clear();
+  queryResult.repoQueue = null;
 }
+
+function checksFor(number: number): PullRequestChecks {
+  return {
+    state: "open",
+    observedAt: queryResult.observedAt,
+    ...(queryResult.headSha === undefined ? {} : { headSha: queryResult.headSha }),
+    checks: queryResult.additionalChecks.get(number) ??
+      queryResult.customChecks ?? [
+        {
+          name: "Integration tests",
+          status: "pending",
+          description: null,
+          url: "https://github.com/owner/repo/actions/runs/42/job/43",
+          startedAt: "2026-11-27T18:54:00Z",
+          estimatedDurationMs: 600_000,
+        },
+        ...(queryResult.withQueuedJob
+          ? [
+              {
+                name: "Build",
+                status: "pending" as const,
+                queued: true,
+                description: null,
+                url: "https://github.com/owner/repo/actions/runs/42/job/44",
+                estimatedDurationMs: 600_000,
+              },
+            ]
+          : []),
+        {
+          name: "Test Web ${{ matrix.shard }}",
+          status: "skipped",
+          description: null,
+          url: null,
+        },
+        {
+          name: "Test Web (${{ matrix.browser }})",
+          status: "skipped",
+          description: null,
+          url: null,
+        },
+      ],
+  };
+}
+
+vi.mock(import("~/state/pullRequests"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useThreadCiObservations: (environmentId, projectId, links) =>
+      queryResult.settledNull
+        ? []
+        : links.map((link) => {
+            const reference = {
+              projectId,
+              host: link.host,
+              repository: link.repository,
+              number: link.number,
+            };
+            return {
+              atom: actual.pullRequestEnvironment.checks({ environmentId, input: reference }),
+              link,
+              reference,
+              result: checksFor(link.number),
+              summary: null,
+            };
+          }),
+  };
+});
 
 vi.mock(import("~/state/query"), async (original) => ({
   ...(await original()),
   useEnvironmentQuerySelector: ((_atom: unknown, select: (value: unknown) => unknown) =>
-    select(
-      queryResult.settledNull
-        ? AsyncResult.success(null)
-        : AsyncResult.success({
-            state: "open",
-            observedAt: queryResult.observedAt,
-            ...(queryResult.headSha === undefined ? {} : { headSha: queryResult.headSha }),
-            checks: queryResult.customChecks ?? [
-              {
-                name: "Integration tests",
-                status: "pending",
-                description: null,
-                url: "https://github.com/owner/repo/actions/runs/42/job/43",
-                startedAt: "2026-11-27T18:54:00Z",
-                estimatedDurationMs: 600_000,
-              },
-              ...(queryResult.withQueuedJob
-                ? [
-                    {
-                      name: "Build",
-                      status: "pending",
-                      queued: true,
-                      description: null,
-                      url: "https://github.com/owner/repo/actions/runs/42/job/44",
-                      estimatedDurationMs: 600_000,
-                    },
-                  ]
-                : []),
-              {
-                name: "Test Web ${{ matrix.shard }}",
-                status: "skipped",
-                description: null,
-                url: null,
-              },
-              {
-                name: "Test Web (${{ matrix.browser }})",
-                status: "skipped",
-                description: null,
-                url: null,
-              },
-            ],
-          }),
-    )) as never,
+    select(AsyncResult.success(queryResult.repoQueue))) as never,
   useEnvironmentQueryRefresh: () => ({ refresh: vi.fn(), isPending: () => false }),
 }));
 
@@ -81,27 +113,94 @@ import { act, fakeTimers, render } from "../../../test/render";
 import { ThreadCiProgress } from "./ThreadCiProgress";
 import { CI_PROGRESS_TICK_INTERVAL_MS } from "./threadCiProgress.logic";
 
+const link = (
+  number: number,
+  linkedAt: string,
+  snapshot: ThreadPullRequestLink["snapshot"] = null,
+): ThreadPullRequestLink => ({
+  host: "github.com",
+  repository: "owner/repo",
+  number,
+  url: "https://github.com/owner/repo/pull/" + number,
+  linkedAt,
+  source: "manual",
+  snapshot,
+  stack: null,
+});
+
 const strip = (
   snapshot: ThreadPullRequestLink["snapshot"] = null,
   linkedAt = "2026-11-27T18:50:00Z",
+  extraLinks: ReadonlyArray<ThreadPullRequestLink> = [],
 ) => (
   <ThreadCiProgress
     environmentId={EnvironmentId.make("environment")}
     projectId={ProjectId.make("project")}
-    links={[
-      {
-        host: "github.com",
-        repository: "owner/repo",
-        number: 7,
-        url: "https://github.com/owner/repo/pull/7",
-        linkedAt,
-        source: "manual",
-        snapshot,
-        stack: null,
-      },
-    ]}
+    links={[link(7, linkedAt, snapshot), ...extraLinks]}
   />
 );
+
+it("opens the repo queue and keeps unlinked actions as links", async () => {
+  resetQueryResult();
+  queryResult.additionalChecks.set(8, [
+    { name: "Check", status: "pending", queued: true, description: null, url: null },
+  ]);
+  queryResult.additionalChecks.set(9, [
+    { name: "Build", status: "failure", description: null, url: null },
+  ]);
+  const run = (id: number, number: number | null, status: "running" | "queued") => ({
+    id,
+    status,
+    name: "Check",
+    title: "Run checks",
+    branch: "main",
+    event: number === null ? "push" : "pull_request",
+    headSha: "7c1e9a2",
+    queuedAt: DEFAULT_OBSERVED_AT - (50 - id) * 60_000,
+    startedAt: status === "running" ? DEFAULT_OBSERVED_AT - 360_000 : null,
+    pullRequestNumbers: number === null ? [] : [number],
+  });
+  queryResult.repoQueue = {
+    observedAt: DEFAULT_OBSERVED_AT,
+    runs: [run(42, 7, "running"), run(44, null, "queued"), run(45, 8, "queued")],
+  };
+  const links = [link(8, "2026-11-27T18:55:00Z"), link(9, "2026-11-27T18:45:00Z")];
+  await using screen = await render(strip(null, undefined, links));
+  await expect.element(screen.getByText("#7")).toBeVisible();
+  await expect.element(screen.getByText("#9 failed")).toBeVisible();
+  await userEvent.click(screen.getByText("CI running"));
+  await expect.element(screen.getByText("CI queue · owner/repo")).toBeVisible();
+  await expect
+    .element(screen.getByRole("link", { name: /main/ }))
+    .toHaveAttribute("href", "https://github.com/owner/repo/actions/runs/44");
+  await expect.element(screen.getByText("Finished · this thread")).toBeVisible();
+  await userEvent.click(screen.getByText("this thread").first());
+  await expect.element(screen.getByRole("link", { name: "Integration tests" })).toBeVisible();
+
+  const passing = [
+    {
+      name: "Check",
+      status: "success",
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/39/job/39",
+    },
+  ] as const;
+  queryResult.additionalChecks.set(7, passing);
+  queryResult.repoQueue = {
+    observedAt: DEFAULT_OBSERVED_AT,
+    runs: [run(43, null, "running"), run(44, 6, "queued"), run(45, 8, "queued")],
+  };
+  await screen.rerender(strip(null, undefined, links));
+  await expect.element(screen.getByText(/2nd in line/)).toBeVisible();
+
+  queryResult.additionalChecks.set(8, passing);
+  queryResult.additionalChecks.set(9, passing);
+  queryResult.repoQueue = { runs: [], observedAt: DEFAULT_OBSERVED_AT };
+  await screen.rerender(strip(null, undefined, links));
+  await expect.element(screen.getByText("3 PRs")).toBeVisible();
+  await expect.element(screen.getByText("repo queue empty")).toBeVisible();
+  resetQueryResult();
+});
 
 it("opens the linked CI job with the keyboard", async () => {
   queryResult.settledNull = false;

@@ -599,6 +599,40 @@ export function useSharedPullRequestSummary(
   );
   return applyPullRequestSummaryEdits(reference, newestPullRequestSummary(saved, observed), edits);
 }
+
+export function useThreadCiObservations(
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  links: ReadonlyArray<ThreadPullRequestLink>,
+) {
+  const observations = Atom.make((get) =>
+    links.flatMap((link) => {
+      if (link.snapshot !== null && link.snapshot.state !== "open") return [];
+      const reference = {
+        projectId,
+        host: link.host,
+        repository: link.repository,
+        number: link.number,
+      };
+      const atom = pullRequestEnvironment.checks({ environmentId, input: reference });
+      const answer = get(atom);
+      if (answer._tag === "Success" && answer.value === null) return [];
+      const result = AsyncResult.getOrElse(answer, () => null);
+      if (result !== null && result.state !== "open") return [];
+      const key = pullRequestSummaryKey(environmentId, reference);
+      const observed = observedPullRequestSummary(get(pullRequestObservationsAtom(key)));
+      const saved = get(savedPullRequestSummaryAtom(savedPullRequestKey(environmentId, reference)));
+      const edits = get(pullRequestPendingEditsFor(environmentId, reference));
+      const summary = applyPullRequestSummaryEdits(
+        reference,
+        newestPullRequestSummary(saved, observed),
+        edits,
+      );
+      return [{ atom, link, reference, result, summary }];
+    }),
+  );
+  return useAtomValue(observations);
+}
 export const pullRequestStackAtom = createPullRequestStackAtomFamily(
   connectionAtomRuntime,
   pullRequestEnvironment.refreshes,

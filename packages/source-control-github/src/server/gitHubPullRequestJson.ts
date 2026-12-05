@@ -3,6 +3,7 @@ import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type { PullRequestRepoWorkflowRun } from "@t3tools/contracts";
 import { GraphQL } from "effect/graphql";
 import type {
   PullRequestStackMembership,
@@ -228,15 +229,29 @@ export function toReactions(
   return reactions;
 }
 
-const RawWorkflowRunsSchema = Schema.Struct({
+const RawWorkflowRunSchema = Schema.Struct({
+  id: Schema.Int,
+  run_attempt: Schema.optional(Schema.Int),
+  pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  html_url: Schema.optional(Schema.NullOr(Schema.String)),
+  status: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const RawWorkflowRunsSchema = Schema.Struct({ workflow_runs: Schema.Array(RawWorkflowRunSchema) });
+
+const RawRepoWorkflowRunsSchema = Schema.Struct({
+  total_count: Schema.Int,
   workflow_runs: Schema.Array(
     Schema.Struct({
-      id: Schema.Int,
-      run_attempt: Schema.optional(Schema.Int),
-      pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
-      name: Schema.optional(Schema.NullOr(Schema.String)),
-      html_url: Schema.optional(Schema.NullOr(Schema.String)),
-      status: Schema.optional(Schema.NullOr(Schema.String)),
+      ...RawWorkflowRunSchema.fields,
+      created_at: Schema.optional(Schema.String),
+      updated_at: Schema.optional(Schema.String),
+      run_started_at: Schema.optional(Schema.NullOr(Schema.String)),
+      head_branch: Schema.optional(Schema.NullOr(Schema.String)),
+      head_sha: Schema.optional(Schema.String),
+      event: Schema.optional(Schema.String),
+      display_title: Schema.optional(Schema.String),
     }),
   ),
 });
@@ -678,7 +693,8 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
       const replacedBy = check.isRequired === true ? `${lineageOf(run)} ${name}` : lineageOf(run);
       if (run.runNumber < (newestRunNumber.get(replacedBy) ?? run.runNumber)) return [];
     }
-    const startedAt = check.status === "IN_PROGRESS" ? realTimestamp(check.startedAt) : null;
+    const startedAt = realTimestamp(check.startedAt);
+    const completedAt = realTimestamp(check.completedAt);
     return [
       {
         check: {
@@ -693,13 +709,11 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
             ? { queued: true }
             : {}),
           ...(startedAt === null ? {} : { startedAt }),
+          ...(completedAt === null ? {} : { completedAt }),
           ...(typeof check.isRequired === "boolean" ? { required: check.isRequired } : {}),
         },
         workflowName: trimmed(check.workflowName),
-        at:
-          status === "pending"
-            ? STILL_RUNNING
-            : (realTimestamp(check.completedAt) ?? realTimestamp(check.startedAt)),
+        at: status === "pending" ? STILL_RUNNING : (completedAt ?? startedAt),
       },
     ];
   });
@@ -913,6 +927,7 @@ export const LenientPullRequestSummary = GraphQL.query(PullRequestSummary.name, 
 
 const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeWorkflowRuns = decodeJsonResult(RawWorkflowRunsSchema);
+const decodeRepoWorkflowRuns = decodeJsonResult(RawRepoWorkflowRunsSchema);
 const decodeFileEntry = Schema.decodeUnknownExit(RawPullRequestFileSchema);
 const decodeRow = Schema.decodeUnknownExit(LenientPullRequestRow);
 
@@ -1301,6 +1316,39 @@ export function decodeUnfinishedWorkflowRunsJson(
           : {}),
       })),
   );
+}
+
+export function decodeRepoWorkflowRunsJson(
+  raw: string,
+): Result.Result<ReadonlyArray<PullRequestRepoWorkflowRun> | null, DecodeFailure> {
+  const decoded = decodeRepoWorkflowRuns(raw);
+  if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
+  const { total_count, workflow_runs } = decoded.success;
+  if (total_count > workflow_runs.length || workflow_runs.length > 100) return Result.succeed(null);
+  const runs: PullRequestRepoWorkflowRun[] = [];
+  for (const run of workflow_runs) {
+    if (run.status !== "in_progress" && run.status !== "queued") continue;
+    const startedAt = Date.parse(run.run_started_at ?? "");
+    const queuedAt = Date.parse(
+      (run.run_attempt ?? 1) > 1 && run.status === "queued"
+        ? (run.updated_at ?? run.created_at ?? "")
+        : (run.created_at ?? ""),
+    );
+    if (!Number.isFinite(queuedAt)) return Result.succeed(null);
+    runs.push({
+      id: run.id,
+      status: run.status === "in_progress" ? "running" : "queued",
+      name: (run.name ?? "").slice(0, 100),
+      title: (run.display_title ?? "").slice(0, 200),
+      branch: (run.head_branch ?? "").slice(0, 255),
+      event: (run.event ?? "").slice(0, 50),
+      headSha: (run.head_sha ?? "").slice(0, 64),
+      queuedAt,
+      startedAt: run.status === "in_progress" && Number.isFinite(startedAt) ? startedAt : null,
+      pullRequestNumbers: run.pull_requests?.map((pr) => pr.number) ?? [],
+    });
+  }
+  return Result.succeed(runs);
 }
 
 export function toPullRequestHeads(result: PullRequestHeads.Result): {

@@ -2,7 +2,94 @@ import {
   classifyPullRequestChecks,
   isWaitingForFreshHeadChecks,
 } from "@t3tools/client-runtime/pull-request-checks";
-import type { PullRequestCheck } from "@t3tools/contracts";
+import {
+  comparePullRequestRepoWorkflowRuns,
+  type PullRequestCheck,
+  type PullRequestRepoWorkflowRun,
+  type ThreadPullRequestLink,
+} from "@t3tools/contracts";
+
+export type ThreadCiState = ReturnType<typeof estimateThreadCiProgress>["state"];
+
+interface ThreadCiEntry {
+  readonly link: ThreadPullRequestLink;
+  readonly state: ThreadCiState;
+}
+
+const leadPriority: Partial<Record<ThreadCiState, number>> = { running: 3, queued: 2, failed: 1 };
+
+export function compareThreadCiEntries(left: ThreadCiEntry, right: ThreadCiEntry) {
+  return (
+    (leadPriority[right.state] ?? 0) - (leadPriority[left.state] ?? 0) ||
+    Date.parse(right.link.linkedAt) - Date.parse(left.link.linkedAt)
+  );
+}
+
+export function selectThreadCiLead<A extends ThreadCiEntry>(entries: ReadonlyArray<A>): A | null {
+  return entries.reduce<A | null>((lead, entry) => {
+    return lead === null || compareThreadCiEntries(entry, lead) < 0 ? entry : lead;
+  }, null);
+}
+
+export function actionsRunId(check: PullRequestCheck): number | null {
+  const id = check.url?.match(/\/actions\/runs\/(\d+)(?:[/?#]|$)/)?.[1];
+  return id === undefined ? null : Number(id);
+}
+
+export function buildThreadCiQueue<
+  A extends ThreadCiEntry & {
+    readonly checks: ReadonlyArray<PullRequestCheck>;
+    readonly headSha?: string | undefined;
+  },
+>(entries: ReadonlyArray<A>, runs: ReadonlyArray<PullRequestRepoWorkflowRun>) {
+  const byNumber = new Map(entries.map((entry) => [entry.link.number, entry]));
+  const byRun = new Map<number, A>();
+  const byHead = new Map<string, A | null>();
+  for (const entry of entries) {
+    if (entry.headSha !== undefined) {
+      byHead.set(entry.headSha, byHead.has(entry.headSha) ? null : entry);
+    }
+    for (const check of entry.checks) {
+      const id = actionsRunId(check);
+      if (id !== null) byRun.set(id, entry);
+    }
+  }
+  const linkedStates = new Map<A, "running" | "queued">();
+  let running = 0;
+  const rows = runs.toSorted(comparePullRequestRepoWorkflowRuns).map((run) => {
+    const linked =
+      run.pullRequestNumbers.map((number) => byNumber.get(number)).find(Boolean) ??
+      byRun.get(run.id) ??
+      (run.pullRequestNumbers.length === 0 &&
+      ["pull_request", "pull_request_target"].includes(run.event)
+        ? byHead.get(run.headSha)
+        : null) ??
+      null;
+    if (run.status === "running") running++;
+    if (linked !== null && !linkedStates.has(linked)) linkedStates.set(linked, run.status);
+    const number = linked?.link.number ?? run.pullRequestNumbers[0];
+    return { run, linked, label: number === undefined ? run.branch || run.name : `#${number}` };
+  });
+  const finished = entries.filter((entry) => entry.state === "failed" && !linkedStates.has(entry));
+  return {
+    rows,
+    running,
+    queued: rows.length - running,
+    linkedStates,
+    finished,
+    waiting(entry: A) {
+      const index = rows.findIndex(
+        ({ run, linked }) => run.status === "queued" && linked === entry,
+      );
+      return index < 0
+        ? null
+        : {
+            position: index - running + 1,
+            behind: rows.slice(0, index).map(({ label }) => label),
+          };
+    },
+  };
+}
 
 export const CI_PROGRESS_TICK_INTERVAL_MS = 5_000;
 
@@ -169,7 +256,7 @@ export function clampCiProgressPercent(
   let updatedRuns: Map<string, number> | undefined;
   for (const check of checks) {
     if (check.placeholder || check.status !== "pending") continue;
-    const runId = check.url?.match(/\/actions\/runs\/(\d+)(?:[/?#]|$)/)?.[1];
+    const runId = actionsRunId(check)?.toString();
     if (runId === undefined) continue;
     const attempt = check.runAttempt ?? 1;
     if (attempt > ((updatedRuns ?? head?.runs)?.get(runId) ?? 0)) {

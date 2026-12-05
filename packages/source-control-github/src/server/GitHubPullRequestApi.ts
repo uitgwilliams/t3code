@@ -11,6 +11,7 @@ import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -22,6 +23,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import {
+  comparePullRequestRepoWorkflowRuns,
   resolvePullRequestAuthorFilter,
   PositiveInt,
   TrimmedNonEmptyString,
@@ -47,6 +49,7 @@ import {
   type PullRequestThreadCommentsResult,
   type PullRequestUpdateMethod,
   type PullRequestPreview,
+  type PullRequestRepoWorkflowRuns,
 } from "@t3tools/contracts";
 
 import * as GitHubAppAccess from "./GitHubAppAccess.ts";
@@ -78,6 +81,7 @@ import {
   pullRequestChecksFromContexts,
   decodeWorkflowRunsJson,
   decodeUnfinishedWorkflowRunsJson,
+  decodeRepoWorkflowRunsJson,
   type GitHubPullRequestCore,
   type GitHubPullRequestFileStat,
   type GitHubPullRequestWatchFingerprint,
@@ -616,6 +620,12 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly host: string;
       readonly headSha: string;
     }) => Effect.Effect<ReadonlyArray<GitHubWorkflowRunApproval>, GitHubPullRequestApiError>;
+
+    readonly listRepoWorkflowRuns: (input: {
+      readonly cwd: string;
+      readonly repository: string;
+      readonly host: string;
+    }) => Effect.Effect<PullRequestRepoWorkflowRuns | null, GitHubPullRequestApiError>;
 
     readonly getPullRequestStack: (input: {
       readonly cwd: string;
@@ -1420,6 +1430,50 @@ export const make = Effect.gen(function* () {
       : Cache.invalidate(validators, key);
     return decoded;
   });
+
+  const clock = yield* Clock.Clock;
+  const repoWorkflowRunsCache = yield* Cache.makeWith(
+    Effect.fn("GitHubPullRequestApi.readRepoWorkflowRuns")(function* (key: string) {
+      const [host, repository, fingerprint] = key.split("\0") as [string, string, string];
+      const credential = yield* api.credential(host);
+      const operation = "listRepoWorkflowRuns";
+      if (credential.fingerprint !== fingerprint) {
+        return yield* new GitHubRequestPolicy.GitHubApiAuthenticationError({ host, operation });
+      }
+      const { owner, name } = parseRepositorySelector(repository);
+      const observedAt = yield* Clock.currentTimeMillis;
+      const [running, queued] = yield* Effect.forEach(
+        ["in_progress", "queued"],
+        (status) =>
+          revalidatedRestRead({
+            cwd: "",
+            host,
+            operation,
+            path: `repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/actions/runs?status=${status}&per_page=100`,
+            decode: decodeRepoWorkflowRunsJson,
+          }),
+        { concurrency: 2 },
+      ).pipe(
+        Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+          host,
+          token: credential.token,
+          credentialFingerprint: fingerprint,
+        }),
+      );
+      if (running == null || queued == null) return null;
+      // A run can start between the two reads. Keep its running observation if both returned it.
+      const byId = new Map([...queued, ...running].map((run) => [run.id, run]));
+      return { runs: [...byId.values()].sort(comparePullRequestRepoWorkflowRuns), observedAt };
+    }),
+    {
+      capacity: 128,
+      timeToLive: (exit) => {
+        if (Exit.isFailure(exit)) return Duration.zero;
+        const now = clock.currentTimeMillisUnsafe();
+        return Duration.millis(Math.max(0, (exit.value?.observedAt ?? now) + 45_000 - now));
+      },
+    },
+  );
 
   const diffFilesPage = (input: {
     readonly cwd: string;
@@ -2262,6 +2316,14 @@ export const make = Effect.gen(function* () {
         });
       },
     ),
+    listRepoWorkflowRuns: Effect.fn("GitHubPullRequestApi.listRepoWorkflowRuns")(function* (input) {
+      const host = normalizeHost(input.host);
+      const { fingerprint } = yield* api.credential(host);
+      return yield* Cache.get(
+        repoWorkflowRunsCache,
+        `${host}\0${input.repository.toLowerCase()}\0${fingerprint}`,
+      );
+    }),
 
     getPullRequestStack: Effect.fn("GitHubPullRequestApi.getPullRequestStack")(function (input) {
       const { owner, name } = parseRepositorySelector(input.repository);
