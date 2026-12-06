@@ -1134,7 +1134,7 @@ export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = [
 export const MAC_APPLE_SPEECH_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/apple-speech", to: "apple-speech" },
 ] as const;
-export const MAC_LOCALIZED_BRANDING_EXTRA_RESOURCES = [
+const MAC_LOCALIZED_BRANDING_EXTRA_RESOURCES = [
   {
     from: "apps/desktop/resources/mac/en.lproj/InfoPlist.strings",
     to: "en.lproj/InfoPlist.strings",
