@@ -514,7 +514,11 @@ describe("project lead hub groups", () => {
       settledOverride: "settled" as const,
       hasPendingApprovals: true,
     };
-    const summarize = (questionAt: string, expanded: boolean) => {
+    const summarize = (
+      questionAt: string,
+      expanded: boolean,
+      currentThreadKey: string | null = null,
+    ) => {
       const group = planSidebarLeadGroups({
         configuredProjects: [makeProject()],
         threads: [lead, { ...question, pendingUserInputAt: questionAt }, guest, settled],
@@ -522,12 +526,15 @@ describe("project lead hub groups", () => {
         now,
         folderMode: true,
       }).byLead.get(projectLeadThreadKey(lead))!;
-      return visibleLeadHub(group, { currentThreadKey: null, expanded, showAll: false, now });
+      return visibleLeadHub(group, { currentThreadKey, expanded, showAll: false, now });
     };
     const collapsed = summarize(now, false);
     expect(collapsed.visibleThreads).toEqual([]);
     expect(collapsed.inputSignatures).toHaveLength(2);
     expect(summarize(now, true).inputSignatures).toEqual(collapsed.inputSignatures);
+    const viewingChild = summarize(now, true, projectLeadThreadKey(question));
+    expect(viewingChild.viewedChildSignatures).toHaveLength(1);
+    expect(viewingChild.inputSignatures).toContain(viewingChild.viewedChildSignatures[0]);
     const nextQuestion = summarize("2026-11-30T18:01:00.000Z", false);
     expect(
       nextQuestion.inputSignatures.filter(

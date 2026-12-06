@@ -81,6 +81,7 @@ export interface VisibleLeadHub {
   readonly hiddenMemberStates: AggregateRingMemberStates;
   readonly hasUnsettledSubthreads: boolean;
   readonly inputSignatures: readonly string[];
+  readonly viewedChildSignatures: readonly string[];
   readonly visibleRows: readonly LeadHubRow[];
   readonly hiddenCount: number;
   readonly canShowLess: boolean;
@@ -355,15 +356,20 @@ function summarizeLeadHubStates(
   projectThreads: readonly LeadProjectThreadItem[],
   leadOutcomes: LeadThread["unsettledSubagentOutcomes"],
   shouldCountSubagent: (thread: LeadThread) => boolean,
+  currentThreadKey: string | null,
 ) {
   const counts = { needsInput: 0, working: 0, waiting: 0, failed: 0, finished: 0, live: 0 };
   const memberStates: Record<string, AggregateRingMemberState> = {};
   const inputSignatures: string[] = [];
+  let viewedChildSignatures: string[] = [];
   function visit(thread: LeadThread, countTerminal: boolean, projectThread = false) {
     if (thread.settledOverride === "settled") return;
-    inputSignatures.push(...sidebarInputSignatures(thread));
+    const key = projectLeadThreadKey(thread);
+    const signatures = sidebarInputSignatures(thread);
+    inputSignatures.push(...signatures);
+    if (key === currentThreadKey) viewedChildSignatures = signatures;
     const state = aggregateMemberState(thread);
-    memberStates[projectLeadThreadKey(thread)] = state;
+    memberStates[key] = state;
     switch (state) {
       case "working":
       case "waiting":
@@ -404,7 +410,7 @@ function summarizeLeadHubStates(
     visitChildren(item.subagents, item.thread.unsettledSubagentOutcomes);
     visit(item.thread, true, true);
   }
-  return { counts, memberStates, inputSignatures };
+  return { counts, memberStates, inputSignatures, viewedChildSignatures };
 }
 
 function summarizeHiddenLiveRows(rows: readonly LeadHubRow[]): {
@@ -464,11 +470,12 @@ export function visibleLeadHub(
     ...item,
     subagents: filterSubagentTree(item.subagents, input.currentThreadKey, nowMs, retentionMs),
   }));
-  const { counts, memberStates, inputSignatures } = summarizeLeadHubStates(
+  const { counts, memberStates, inputSignatures, viewedChildSignatures } = summarizeLeadHubStates(
     group.subagents,
     group.projectThreads,
     group.lead?.unsettledSubagentOutcomes,
     (thread) => shouldRetainSubagent(thread, nowMs, retentionMs),
+    input.currentThreadKey,
   );
   const hasUnsettledSubthreads =
     counts.live + counts.failed + counts.finished > 0 ||
@@ -557,6 +564,7 @@ export function visibleLeadHub(
     hiddenMemberStates,
     hasUnsettledSubthreads,
     inputSignatures,
+    viewedChildSignatures,
     visibleRows,
     hiddenCount,
     canShowLess,

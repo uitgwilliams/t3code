@@ -4,6 +4,7 @@ import {
   buildThreadListV2Items,
   buildThreadListV2ListItems,
   getThreadListV2OrderedSection,
+  splitThreadListV2LeadThreads,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   threadListInboxReturns,
@@ -467,6 +468,11 @@ function ChatsContent() {
     activeReorderEnvironmentIds,
   } = listEnvironments;
   const moveAvailability = useMemo(() => {
+    const { ordinaryThreads } = splitThreadListV2LeadThreads({
+      projects: projects,
+      threads,
+      now: layoutTime,
+    });
     const sections = workingShelfEnabled ? (["pinned"] as const) : (["pinned", "active"] as const);
     return new Map(
       sections.flatMap((section) => [
@@ -477,7 +483,7 @@ function ChatsContent() {
             section === "pinned" ? pinReorderEnvironmentIds : activeReorderEnvironmentIds,
           pendingOrder,
           ordered: getThreadListV2OrderedSection({
-            threads,
+            threads: ordinaryThreads,
             section,
             pendingOrder,
             now: layoutTime,
@@ -488,6 +494,7 @@ function ChatsContent() {
       ]),
     );
   }, [
+    projects,
     workingShelfEnabled,
     threads,
     pinReorderEnvironmentIds,

@@ -1,4 +1,4 @@
-import { buildThreadListV2LeadItems } from "@t3tools/client-runtime/state/thread-list";
+import { splitThreadListV2LeadThreads } from "@t3tools/client-runtime/state/thread-list";
 import { useProjects } from "../../state/entities";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { SheetHeader } from "../../components/ui/SheetHeader";
@@ -210,15 +210,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     visibleCount: settledVisibleCount,
   });
   const sections = useMemo(() => {
-    const pms = buildThreadListV2LeadItems({
-      projects,
-      threads: threads.filter((thread) => thread.archivedAt === null),
-      snoozed: new Set(),
-      settled: new Set(),
-      now,
-    }).map(({ thread }) => thread);
-    const pmKeys = new Set(pms.map(keyOf));
-    const ordinaryThreads = threads.filter((thread) => !pmKeys.has(keyOf(thread)));
+    const { pms, ordinaryThreads } = splitThreadListV2LeadThreads({ projects, threads, now });
     const shared = {
       threads: ordinaryThreads,
       now,

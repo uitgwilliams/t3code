@@ -3597,7 +3597,13 @@ describe("PM sidebar hub", () => {
     const pinnedAt = "2026-11-30T18:00:00.000Z";
     const desk = { ...threadShell(deskProject.id, 470), pinnedAt, pinOrderKey: "z" };
     const first = { ...threadShell(firstProject.id, 471), pinnedAt, pinOrderKey: "b" };
-    const second = { ...threadShell(secondProject.id, 472), pinnedAt, pinOrderKey: "d" };
+    const second = {
+      ...threadShell(secondProject.id, 472),
+      pinnedAt,
+      pinOrderKey: "d",
+      snoozedAt: pinnedAt,
+      snoozedUntil: "2099-01-01T00:00:00.000Z",
+    };
     const worker = {
       ...threadShell(secondProject.id, 473),
       delegatedFrom: {

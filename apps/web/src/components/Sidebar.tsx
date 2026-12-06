@@ -68,7 +68,11 @@ import {
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
 } from "@t3tools/client-runtime/state/thread-list";
-import { activeThreadSortKey, sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
+import {
+  activeThreadSortKey,
+  sortPinnedThreadsByOrderKey,
+  sortSettledThreads,
+} from "@t3tools/client-runtime/state/thread-sort";
 import {
   filterSearchableThreads,
   groupProjectIdsByEnvironment,
@@ -1022,14 +1026,10 @@ function useSidebarThreadPlan(
       .filter(([project]) => isDeskProject(project))
       .map(([, lead]) => projectLeadThreadKey(lead)),
   );
-  const pinnedLeadKeys = new Set(basePartition.pinnedThreads.map(projectLeadThreadKey));
+  const resolvedLeads = resolvedLeadEntries.map(([, lead]) => lead);
   const orderedLeads = [
-    ...basePartition.pinnedThreads.filter((thread) =>
-      folderLeadKeys.has(projectLeadThreadKey(thread)),
-    ),
-    ...resolvedLeadEntries
-      .map(([, lead]) => lead)
-      .filter((lead) => !pinnedLeadKeys.has(projectLeadThreadKey(lead))),
+    ...sortPinnedThreadsByOrderKey(resolvedLeads.filter((lead) => lead.pinnedAt != null)),
+    ...resolvedLeads.filter((lead) => lead.pinnedAt == null),
   ];
   const canonicalPmThreads = [
     ...orderedLeads.filter((thread) => deskKeys.has(projectLeadThreadKey(thread))),

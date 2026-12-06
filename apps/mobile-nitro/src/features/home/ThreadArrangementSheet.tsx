@@ -2,7 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { sortInboxThreadsByReturn } from "@t3tools/client-runtime/state/thread-inbox";
 import {
-  buildThreadListV2LeadItems,
+  splitThreadListV2LeadThreads,
   getThreadListV2OrderedSection,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
@@ -189,7 +189,7 @@ function DragHandle(props: {
 
 /**
  * apps/mobile's ThreadArrangementSheet: drag-and-drop thread arrangement across Pinned, Active,
- * Snoozed, and Settled sections.
+ * Snoozed, and Settled sections, with a read-only PMs section.
  */
 export function ThreadArrangementSheet() {
   const theme = useTheme();
@@ -210,15 +210,7 @@ export function ThreadArrangementSheet() {
   );
 
   const sections = useMemo(() => {
-    const pms = buildThreadListV2LeadItems({
-      projects,
-      threads: threads.filter((thread) => thread.archivedAt === null),
-      snoozed: new Set(),
-      settled: new Set(),
-      now,
-    }).map(({ thread }) => thread);
-    const pmKeys = new Set(pms.map(keyOf));
-    const ordinaryThreads = threads.filter((thread) => !pmKeys.has(keyOf(thread)));
+    const { pms, ordinaryThreads } = splitThreadListV2LeadThreads({ projects, threads, now });
     const shared = {
       threads: ordinaryThreads,
       now,

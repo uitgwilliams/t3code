@@ -10,8 +10,10 @@ export function sidebarInputSignatures(
     | "hasPendingUserInput"
     | "pendingUserInputAt"
     | "pendingGuestMessageCount"
+    | "pendingSubagentRequest"
     | "source"
   >,
+  includeDelegated = false,
 ): string[] {
   const key = projectLeadThreadKey(thread);
   const runtimeRequest = thread.source?.pendingRuntimeRequest;
@@ -24,6 +26,9 @@ export function sidebarInputSignatures(
         runtimeRequest?.id ?? thread.pendingUserInputAt,
       ]),
     );
+  }
+  if (includeDelegated && thread.pendingSubagentRequest != null) {
+    signatures.push(JSON.stringify([key, "delegated", thread.pendingSubagentRequest]));
   }
   // The shell exposes the number of pending guest messages without their IDs.
   for (let index = 0; index < (thread.pendingGuestMessageCount ?? 0); index += 1) {

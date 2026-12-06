@@ -1370,15 +1370,20 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     leadOwnStatus === "input" ||
     leadOwnStatus === "request" ||
     leadOwnStatus === "limited";
-  const canFlash = !props.nested && !props.preview;
+  const isLeadChild = props.nested && props.nestedHub?.kind !== "general_thread";
+  const canFlash = !isLeadChild && !props.preview;
   const inputSignatures = !canFlash
     ? []
-    : [...sidebarInputSignatures(thread), ...(props.leadDetails?.inputSignatures ?? [])];
+    : [
+        ...sidebarInputSignatures(thread, props.leadDetails === undefined),
+        ...(props.leadDetails?.inputSignatures ?? []),
+      ];
   const inputFlash = useSidebarInputFlash(
     threadKey,
     inputSignatures,
     canFlash,
     props.isRouteThread,
+    props.leadDetails?.viewedChildSignatures,
   );
   const needsAttention = inputSignatures.length > 0 || leadNeedsAttention;
   const inputFlashAttribute = inputFlash ? "true" : undefined;
@@ -2606,6 +2611,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             role="button"
             tabIndex={0}
             data-sidebar-row={props.navigationKey ?? threadKey}
+            data-input-flash={inputFlashAttribute}
             data-sidebar-parent={props.navigationParent}
             data-dimmed={isDimmedNested ? "true" : undefined}
             data-nesting-depth={depth}

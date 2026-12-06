@@ -546,8 +546,13 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 }
 
 /* Graham approved the repeating input pulse until the Desk workflow replaces it. */
+[data-input-flash="true"] {
+  isolation: isolate;
+}
+
 [data-input-flash="true"]::after {
   position: absolute;
+  z-index: -1;
   inset: 0;
   border-radius: inherit;
   background: rgb(242 184 75 / 22%);

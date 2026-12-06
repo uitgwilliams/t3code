@@ -1698,28 +1698,37 @@ it("acknowledges a PM's child request on open and restarts for a new request", a
     hasPendingUserInput: true,
     pendingUserInputAt: "2026-11-30T19:00:00.000Z",
   };
-  const renderRows = (viewing: boolean, questionAt: string) => (
-    <TooltipProvider>
-      <SharedTooltipProvider>
-        <ul>
-          <SidebarThreadRow
-            {...makeRowProps(lead)}
-            isActive={viewing}
-            isRouteThread={viewing}
-            leadDetails={{
-              ...makeLeadDetails(),
-              inputSignatures: sidebarInputSignatures({ ...child, pendingUserInputAt: questionAt }),
-            }}
-          />
-          <SidebarThreadRow {...makeRowProps(child)} variant="folder" nested />
-          <SidebarThreadRow {...makeRowProps(standalone)} />
-        </ul>
-      </SharedTooltipProvider>
-    </TooltipProvider>
-  );
+  const renderRows = (viewing: "pm" | "child" | null, questionAt: string) => {
+    const childSignatures = sidebarInputSignatures({ ...child, pendingUserInputAt: questionAt });
+    return (
+      <TooltipProvider>
+        <SharedTooltipProvider>
+          <ul>
+            <SidebarThreadRow
+              {...makeRowProps(lead)}
+              isActive={viewing === "pm"}
+              isRouteThread={viewing === "pm"}
+              leadDetails={{
+                ...makeLeadDetails(),
+                inputSignatures: childSignatures,
+                viewedChildSignatures: viewing === "child" ? childSignatures : [],
+              }}
+            />
+            <SidebarThreadRow
+              {...makeRowProps(child)}
+              variant="folder"
+              nested
+              isRouteThread={viewing === "child"}
+            />
+            <SidebarThreadRow {...makeRowProps(standalone)} />
+          </ul>
+        </SharedTooltipProvider>
+      </TooltipProvider>
+    );
+  };
   const first = "2026-11-30T19:00:00.000Z";
   const second = "2026-11-30T19:01:00.000Z";
-  await using screen = await render(renderRows(false, first));
+  await using screen = await render(renderRows(null, first));
   const pm = screen.getByRole("button", { name: /Attention PM/ });
   const standaloneRow = screen.getByRole("button", { name: /Standalone input/ });
   const childRow = screen.getByRole("button", { name: /Nested input/ });
@@ -1727,7 +1736,7 @@ it("acknowledges a PM's child request on open and restarts for a new request", a
   await expect.element(standaloneRow).toHaveAttribute("data-input-flash", "true");
   await expect.element(childRow).not.toHaveAttribute("data-input-flash");
 
-  await screen.rerender(renderRows(true, first));
+  await screen.rerender(renderRows("pm", first));
   await expect.element(pm).not.toHaveAttribute("data-input-flash");
   await expect.element(pm).toHaveAttribute("data-lead-attention", "true");
   await expect.element(pm).toHaveClass("sidebar-row-attention-selected");
@@ -1742,9 +1751,17 @@ it("acknowledges a PM's child request on open and restarts for a new request", a
   expect(dark).toContain("linear-gradient");
   expect(dark).not.toBe(light);
   themeRoot.classList.toggle("dark", wasDark);
-  await screen.rerender(renderRows(false, first));
+  await screen.rerender(renderRows(null, first));
   await expect.element(pm).not.toHaveAttribute("data-input-flash");
-  await screen.rerender(renderRows(false, second));
+  await screen.rerender(renderRows(null, second));
+  await expect.element(pm).toHaveAttribute("data-input-flash", "true");
+
+  await screen.rerender(renderRows("child", second));
+  await expect.element(pm).not.toHaveAttribute("data-input-flash");
+  await expect.element(pm).toHaveAttribute("data-lead-attention", "true");
+  await screen.rerender(renderRows(null, second));
+  await expect.element(pm).not.toHaveAttribute("data-input-flash");
+  await screen.rerender(renderRows(null, "2026-11-30T19:02:00.000Z"));
   await expect.element(pm).toHaveAttribute("data-input-flash", "true");
 
   const session = cdp();
@@ -1761,4 +1778,37 @@ it("acknowledges a PM's child request on open and restarts for a new request", a
   } finally {
     await session.send("Emulation.setEmulatedMedia", { features: [] });
   }
+});
+
+it("flashes a General folder thread again after a viewed guest request clears", async () => {
+  const thread = makeThreadFixture({ id: ThreadId.make("general-guest"), title: "General guest" });
+  const row = (pendingGuestMessageCount: number, viewing = false) => (
+    <TooltipProvider>
+      <SharedTooltipProvider>
+        <ul>
+          <SidebarThreadRow
+            {...makeRowProps({ ...thread, pendingGuestMessageCount })}
+            variant="folder"
+            nested
+            nestedHub={{ kind: "general_thread", depth: 2 }}
+            isActive={viewing}
+            isRouteThread={viewing}
+          />
+        </ul>
+      </SharedTooltipProvider>
+    </TooltipProvider>
+  );
+  await using screen = await render(row(1));
+  const guest = screen.getByRole("button", { name: /General guest/ });
+  await expect.element(guest).toHaveAttribute("data-input-flash", "true");
+  await expect.element(guest).toHaveClass("sidebar-row-attention");
+  await screen.rerender(row(1, true));
+  await expect.element(guest).not.toHaveAttribute("data-input-flash");
+  await expect.element(guest).toHaveClass("sidebar-row-attention-selected");
+  await screen.rerender(row(1));
+  await expect.element(guest).not.toHaveAttribute("data-input-flash");
+  await screen.rerender(row(0));
+  await expect.element(guest).not.toHaveClass("sidebar-row-attention");
+  await screen.rerender(row(1));
+  await expect.element(guest).toHaveAttribute("data-input-flash", "true");
 });

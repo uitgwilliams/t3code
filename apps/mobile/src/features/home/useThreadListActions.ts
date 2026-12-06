@@ -1,3 +1,4 @@
+import { splitThreadListV2LeadThreads } from "@t3tools/client-runtime/state/thread-list";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -16,6 +17,7 @@ import { m } from "../../i18n/messages";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { refreshArchivedThreadsForEnvironment } from "../archive/useArchivedThreadSnapshots";
 import { pinOrderKeyBetween } from "@t3tools/client-runtime/state/thread-sort";
+import { environmentProjects } from "../../state/projects";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
@@ -742,10 +744,17 @@ export function useThreadListActions(): {
       );
       return false;
     }
-    const ordered = getThreadListV2OrderedSection({
+    const now = new Date().toISOString();
+    const { pms, ordinaryThreads } = splitThreadListV2LeadThreads({
+      projects: appAtomRegistry.get(environmentProjects.projectsAtom),
       threads: shells,
+      now,
+    });
+    if (pms.includes(thread)) return false;
+    const ordered = getThreadListV2OrderedSection({
+      threads: ordinaryThreads,
       section,
-      now: new Date().toISOString(),
+      now,
       queuedThreadKeys: appAtomRegistry.get(queuedThreadKeysAtom),
       settlementEnvironmentIds: new Set(configs.keys()),
       snoozeEnvironmentIds: new Set(configs.keys()),
@@ -759,7 +768,7 @@ export function useThreadListActions(): {
       ),
     })(scopedThreadKey(thread.environmentId, thread.id), direction);
     if (assignments === null) return false;
-    const lifecycle = threadDropLifecycle(thread, section, new Date().toISOString());
+    const lifecycle = threadDropLifecycle(thread, section, now);
     const crossSection = !ordered.some(
       (row) => row.id === thread.id && row.environmentId === thread.environmentId,
     );

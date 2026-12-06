@@ -1,5 +1,8 @@
 import { makeThreadShellFixture } from "../../test-fixtures";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type {
+  EnvironmentProject,
+  EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationOperateScope,
   EnvironmentId,
@@ -24,6 +27,7 @@ const state = vi.hoisted(() => ({
   onArchivedRefresh: undefined as (() => void) | undefined,
   scopes: new Map<string, Set<string>>(),
   shells: [] as EnvironmentThreadShell[],
+  projects: [] as EnvironmentProject[],
   requests: [] as {
     action: string;
     environmentId: string;
@@ -76,6 +80,9 @@ vi.mock("../../state/session", () => ({
 vi.mock("../../state/presentation", () => ({
   connectedEnvironmentIdsAtom: "connected-environments",
 }));
+vi.mock("../../state/projects", () => ({
+  environmentProjects: { projectsAtom: "projects" },
+}));
 vi.mock("../../state/server", () => ({
   environmentServerConfigsAtom: "server-configs",
 }));
@@ -85,8 +92,9 @@ vi.mock("../../state/atom-registry", async () => {
     set: (_atom: string, value: boolean) => {
       state.dropBusy = value;
     },
-    get: (atom: string) =>
-      atom === "connected-environments"
+    get: (atom: string) => {
+      if (atom === "projects") return state.projects;
+      return atom === "connected-environments"
         ? state.connectedEnvironmentIds
         : atom === "thread-drop-busy"
           ? state.dropBusy
@@ -111,7 +119,8 @@ vi.mock("../../state/atom-registry", async () => {
                         },
                       },
                     ]),
-                  ),
+                  );
+    },
   };
   // Real atoms such as composerDraftsAtom go to a real registry; strings are stubbed state.
   return {
@@ -240,6 +249,7 @@ beforeEach(() => {
   ]);
   state.requests = [];
   state.shells = [];
+  state.projects = [];
   state.dialogs = [];
   state.alerts = [];
   state.afterRequest = undefined;
@@ -287,6 +297,38 @@ describe("thread list operation permissions", () => {
 });
 
 describe("pinned thread operation permissions", () => {
+  it.each(["up", "down"] as const)(
+    "moves %s past a hidden PM without writing its pin key",
+    async (direction) => {
+      const pinnedAt = "2026-09-02T00:00:00.000Z";
+      const first = makeThread({ id: ThreadId.make("first"), pinnedAt, pinOrderKey: "a" });
+      const pm = makeThread({ id: ThreadId.make("pm"), pinnedAt, pinOrderKey: "b" });
+      const last = makeThread({ id: ThreadId.make("last"), pinnedAt, pinOrderKey: null });
+      state.shells = [first, pm, last];
+      state.projects = [
+        {
+          id: pm.projectId,
+          environmentId: pm.environmentId,
+          title: "Project",
+          workspaceRoot: "/work/project",
+          leadThreadId: pm.id,
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: pinnedAt,
+          updatedAt: pinnedAt,
+        },
+      ];
+
+      expect(
+        await useThreadListActions().moveThread(direction === "up" ? last : first, direction),
+      ).toBe(true);
+      const keys = new Map(state.requests.map(({ input }) => [input.threadId, input.orderKey]));
+      expect(keys.has(pm.id)).toBe(false);
+      expect([...keys.values()]).not.toContain(pm.pinOrderKey);
+      expect(keys.get(last.id)! < (keys.get(first.id) ?? first.pinOrderKey!)).toBe(true);
+    },
+  );
+
   it("moves a keyed thread past a read-only neighbor without writing that neighbor", async () => {
     const moved = makeThread({ pinnedAt: "2026-09-02T00:00:00.000Z", pinOrderKey: "m" });
     state.shells = [
