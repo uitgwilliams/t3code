@@ -3347,7 +3347,7 @@
   "16fdda75ed209332": "Miljön har ingen session.",
   "73697a9ce78c8797": "Källmiljön är inte ansluten.",
   "a4737907fab5726a": "Mappen för trådar utan projekt har inte nått den här enheten än. Försök igen.",
-  "6a34c0d17c259cc9": "Inget projekt",
+  "236a3358c0e50ed0": "Allmänt",
   "c4b7304c1507325a": [
     [
       "count",
@@ -7876,6 +7876,7 @@
   ],
   "a23adc330fb9a3a3": "Visa mindre",
   "b81a0782242b4583": "Projekt",
+  "ebcd2fee1444e5c5": "Projektledare",
   "1c8202dc72ed807c": "Fästa",
   "3b9253caa570fffe": "Aktiva",
   "abfca5724188e907": "Arbetar",
@@ -10962,7 +10963,7 @@
   "2df76011417604dd": "Tråden fortsätter i en tom mapp. Konversationen finns kvar här.",
   "9ed416604a3e6a5f": "Konversationen följer med tråden. Filerna ligger kvar i den nuvarande mappen.",
   "6837963e9a802a65": "Nuvarande mapp",
-  "cf13d3cec58613fb": "Inget projekt",
+  "237ee24b10552041": "Allmänt",
   "7ac4455553fe632a": "Fortsätt",
   "dbdefddd97dbdbac": "Flytta tråd",
   "2eb5dc55455e0d27": "(tomt svar)",
@@ -20987,7 +20988,6 @@
   "5145e5f0cbd6a98b": "Utcheckningen är inte längre tillgänglig i det valda projektet och den valda miljön.",
   "a1b1741582304d10": "Projektet har ingen utcheckning i den här miljön.",
   "0ece23c84a555473": "Utcheckningens miljö är inte längre tillgänglig.",
-  "236a3358c0e50ed0": "Allmänt",
   "009cca2f3dd7fb4d": "Chatt",
   "057b5e3a90013be0": "Diffar och pull requests",
   "6cc80e231e32f6d3": "Kortkommandon",
@@ -21356,16 +21356,6 @@
   "3289313a9cc92802": "Klar",
   "49765aff5820ce4a": "Visa eller dölj huvudtrådens grupp",
   "93377b092899bdb7": "Huvudtråden saknas",
-  "d95855c349d15cb6": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " tråd"],
-        "other": [["count"], " trådar"]
-      }
-    ]
-  ],
   "e2d530b6975f1016": "Stäng meddelandet om leverantörsuppdatering",
   "3cef7762c22f5fb1": "Stäng tills leverantörsstatusen ändras",
   "689aaab6a2ebc383": ["Ny tråd (", ["shortcut"], ")"],
@@ -21436,6 +21426,8 @@
   "900f49caecae46fd": "In-process-subagent",
   "7be59a0cb77e6f86": "In-process-subagent (ingen egen tråd). Försvinner ~5 min efter avslut",
   "2e39e8c8279662d7": "Väck tråden nu",
+  "53e877b0527d6e88": "Skrivbord",
+  "97d5f4d69a5713bc": ["Skrivbord · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Projektledare",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],

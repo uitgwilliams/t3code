@@ -254,7 +254,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
       environmentId,
       threadId: draft.threadId,
       title: text.split("\n")[0]!.slice(0, 60) || mNow(msg("New thread")),
-      subtitle: isScratchDraft ? mNow(msg("No project")) : (project?.title ?? ""),
+      subtitle: isScratchDraft ? mNow(msg("General")) : (project?.title ?? ""),
     });
     return null;
   };
@@ -266,7 +266,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
   const headingBreak = headingBefore.trimEnd().lastIndexOf(" ");
   const headingFirstLine = headingBreak < 0 ? headingBefore : headingBefore.slice(0, headingBreak);
   const headingLead = headingBreak < 0 ? "" : headingBefore.slice(headingBreak + 1);
-  const contextProjectLabel = isScratchDraft ? m(msg("No project")) : (projectLabel ?? "");
+  const contextProjectLabel = isScratchDraft ? m(msg("General")) : (projectLabel ?? "");
   const environmentLabel = target?.label ?? m(msg("Environment"));
   const machineIcon = ENVIRONMENT_MACHINE_SYMBOLS[resolveEnvironmentMachineKind(context.config)];
   const offlineDot =
@@ -444,7 +444,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
                 />
                 {scratchOffered ? (
                   <Button
-                    label={openingScratch ? m(msg("Starting…")) : m(msg("No project"))}
+                    label={openingScratch ? m(msg("Starting…")) : m(msg("General"))}
                     icon="text.bubble"
                     tone="secondary"
                     disabled={!scratchReady || openingScratch}
@@ -467,7 +467,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
                 />
                 {scratchOffered ? (
                   <Button
-                    label={openingScratch ? m(msg("Starting…")) : m(msg("No project"))}
+                    label={openingScratch ? m(msg("Starting…")) : m(msg("General"))}
                     icon="text.bubble"
                     tone="secondary"
                     disabled={!scratchReady || openingScratch}
@@ -483,7 +483,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
             <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <InlineControl
                 icon="folder"
-                label={m(msg("No project"))}
+                label={m(msg("General"))}
                 onPress={chooseProject}
                 chevron
               />

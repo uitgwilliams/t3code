@@ -186,12 +186,9 @@ export interface GeneralHostSection {
 }
 
 export function isGeneralFolderGroup(
-  group: Pick<SidebarProjectSnapshot, "title" | "displayName" | "isScratch">,
+  group: Pick<SidebarProjectSnapshot, "displayName" | "isScratch">,
 ): boolean {
-  return (
-    group.displayName === GENERAL_PROJECT_TITLE ||
-    (group.isScratch === true && group.title === GENERAL_PROJECT_TITLE)
-  );
+  return group.isScratch === true || group.displayName === GENERAL_PROJECT_TITLE;
 }
 
 export function consolidateGeneralFolderGroups(

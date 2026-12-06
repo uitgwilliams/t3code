@@ -3413,7 +3413,7 @@
   "16fdda75ed209332": "Die Umgebung hat keine Sitzung.",
   "73697a9ce78c8797": "Die Quellumgebung ist nicht verbunden.",
   "a4737907fab5726a": "Der Ordner für Threads ohne Projekt ist noch nicht auf diesem Gerät angekommen. Versuche es erneut.",
-  "6a34c0d17c259cc9": "Kein Projekt",
+  "236a3358c0e50ed0": "Allgemein",
   "c4b7304c1507325a": [
     [
       "count",
@@ -8000,6 +8000,7 @@
   ],
   "a23adc330fb9a3a3": "Weniger anzeigen",
   "b81a0782242b4583": "Projekte",
+  "ebcd2fee1444e5c5": "PMs",
   "1c8202dc72ed807c": "Angeheftet",
   "3b9253caa570fffe": "Aktiv",
   "abfca5724188e907": "In Arbeit",
@@ -11132,7 +11133,7 @@
   "2df76011417604dd": "Dieser Thread wird in einem leeren Ordner fortgesetzt. Der Gesprächsverlauf bleibt erhalten.",
   "9ed416604a3e6a5f": "Der Gesprächsverlauf bleibt im Thread. Die Dateien bleiben in ihrem aktuellen Ordner.",
   "6837963e9a802a65": "Aktueller Ordner",
-  "cf13d3cec58613fb": "Kein Projekt",
+  "237ee24b10552041": "Allgemein",
   "7ac4455553fe632a": "Weiter",
   "dbdefddd97dbdbac": "Thread verschieben",
   "2eb5dc55455e0d27": "(leere Antwort)",
@@ -21160,7 +21161,6 @@
   "5145e5f0cbd6a98b": "Dieser Checkout ist im ausgewählten Projekt und in der ausgewählten Umgebung nicht mehr verfügbar.",
   "a1b1741582304d10": "Dieses Projekt hat keinen Checkout in dieser Umgebung.",
   "0ece23c84a555473": "Die Umgebung dieses Checkouts ist nicht mehr verfügbar.",
-  "236a3358c0e50ed0": "Allgemein",
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs & Pull Requests",
   "6cc80e231e32f6d3": "Tastenkürzel",
@@ -21538,16 +21538,6 @@
   "3289313a9cc92802": "Fertig",
   "49765aff5820ce4a": "Gruppe des Leit-Threads ein- oder ausklappen",
   "93377b092899bdb7": "Leit-Thread fehlt",
-  "d95855c349d15cb6": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " Thread"],
-        "other": [["count"], " Threads"]
-      }
-    ]
-  ],
   "e2d530b6975f1016": "Hinweis zum Anbieter-Update schließen",
   "3cef7762c22f5fb1": "Ausblenden, bis sich der Anbieterstatus ändert",
   "689aaab6a2ebc383": ["Neuer Thread (", ["shortcut"], ")"],
@@ -21618,6 +21608,8 @@
   "900f49caecae46fd": "In-Process-Subagent",
   "7be59a0cb77e6f86": "In-Process-Subagent (kein eigener Thread). Verschwindet ca. 5 Min. nach Abschluss",
   "2e39e8c8279662d7": "Thread jetzt aufwecken",
+  "53e877b0527d6e88": "Schreibtisch",
+  "97d5f4d69a5713bc": ["Schreibtisch · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Projektleitung",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],

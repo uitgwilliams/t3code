@@ -239,7 +239,7 @@ export function DraftHeroHeadline({
           }
         >
           <DraftProjectName
-            value={isScratchDraft ? gt`No project` : (resolvedProjectTitle ?? gt`Choose a project`)}
+            value={isScratchDraft ? gt`General` : (resolvedProjectTitle ?? gt`Choose a project`)}
             singleLine
           />
         </TooltipTrigger>

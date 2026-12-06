@@ -47,17 +47,10 @@ describe("generalFolder.logic", () => {
   const macEnv = EnvironmentId.make("env-macbook");
 
   it("identifies General groups across regular, renamed, and scratch-titled projects", () => {
-    expect(isGeneralFolderGroup({ title: "General", displayName: "General" })).toBe(true);
-    expect(
-      isGeneralFolderGroup({ title: "General", displayName: "No project", isScratch: true }),
-    ).toBe(true);
-    expect(
-      isGeneralFolderGroup({ title: "No project", displayName: "No project", isScratch: true }),
-    ).toBe(false);
-    expect(isGeneralFolderGroup({ title: "General", displayName: "Renamed Work" })).toBe(false);
-    expect(isGeneralFolderGroup({ title: "Halo Dispatch", displayName: "Halo Dispatch" })).toBe(
-      false,
-    );
+    expect(isGeneralFolderGroup({ displayName: "General" })).toBe(true);
+    expect(isGeneralFolderGroup({ displayName: "Général", isScratch: true })).toBe(true);
+    expect(isGeneralFolderGroup({ displayName: "Renamed Work" })).toBe(false);
+    expect(isGeneralFolderGroup({ displayName: "Halo Dispatch" })).toBe(false);
   });
 
   it("merges ungrouped non-scratch General projects from multiple hosts into one group while preserving other folder order", () => {

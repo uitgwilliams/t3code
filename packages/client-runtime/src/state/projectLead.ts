@@ -19,6 +19,18 @@ export function projectLeadThreadKey(
   return `${thread.environmentId}:${thread.id}`;
 }
 
+export function isDeskProject(
+  project: Pick<EnvironmentProject, "title" | "workspaceRoot">,
+): boolean {
+  return (
+    project.title.trim().toLowerCase() === "desk" ||
+    project.workspaceRoot
+      .split(/[\\/]+/)
+      .filter(Boolean)
+      .at(-1) === "uit-desk"
+  );
+}
+
 export function resolveProjectLead<
   T extends Pick<
     EnvironmentThreadShell,

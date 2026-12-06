@@ -8,7 +8,7 @@ import {
 import type { EnvironmentId, OrchestrationV2ShellSnapshot, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { part, plural, T, useGT } from "gt-react";
-import { ChevronDownIcon, NetworkIcon } from "lucide-react";
+import { ChevronDownIcon, createLucideIcon, NetworkIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { environmentSnapshotAtom } from "../../state/shell";
@@ -33,6 +33,10 @@ import {
 } from "./projectLead.logic";
 
 export const LeadIcon = NetworkIcon;
+export const DeskIcon = createLucideIcon("desk", [
+  ["path", { d: "M2 6h20v4H2z", key: "top" }],
+  ["path", { d: "M4 10v10h7V10m-7 5h7m9-5v5", key: "base" }],
+]);
 
 export interface SidebarLeadRowDetails {
   expanded: boolean;
@@ -254,7 +258,10 @@ export function SidebarLeadGroup(props: {
       >
         <ChevronDownIcon
           aria-hidden
-          className={cn("size-3 transition-transform", !expanded && "-rotate-90")}
+          className={cn(
+            "size-3 transition-transform motion-reduce:transition-none",
+            !expanded && "-rotate-90",
+          )}
         />
       </button>
     ),

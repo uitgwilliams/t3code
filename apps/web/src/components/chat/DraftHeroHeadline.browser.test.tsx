@@ -40,7 +40,7 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   trackRpcRequestSent: () => {},
 }));
 
-it("starting without a project moves focus to the newly mounted No project trigger", async () => {
+it("starting without a project moves focus to the newly mounted General trigger", async () => {
   const scratchProjectId = ProjectId.make("project-scratch");
   using _environment = installFakeEnvironment([], {
     extraProjects: [{ id: scratchProjectId, title: "scratch" }],
@@ -76,7 +76,7 @@ it("starting without a project moves focus to the newly mounted No project trigg
     .toBeVisible();
   await vi.waitFor(() => {
     const trigger = document.querySelector<HTMLElement>("[data-draft-project-trigger]");
-    expect(trigger?.textContent).toBe("No project");
+    expect(trigger?.textContent).toBe("General");
     expect(document.activeElement).toBe(trigger);
   });
 });

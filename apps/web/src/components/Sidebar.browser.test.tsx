@@ -134,6 +134,7 @@ vi.mock(import("../state/server"), async (original) => {
   const keybindings = compileResolvedKeybindingsConfig([
     { key: "mod+1", command: "thread.jump.1" },
     { key: "mod+2", command: "thread.jump.2" },
+    { key: "mod+3", command: "thread.jump.3" },
     { key: "mod+shift+[", command: "thread.previous" },
   ]);
   return { ...(await original()), primaryServerKeybindingsAtom: Atom.make(keybindings) };
@@ -146,6 +147,8 @@ vi.mock("./sidebar/SidebarChrome", () => ({
   SidebarChromeHeader: () => null,
   SidebarChromeFooter: () => null,
 }));
+
+const decodeDeskProvider = Schema.decodeSync(ServerProvider);
 
 function project(id: string): Project {
   return {
@@ -348,7 +351,7 @@ describe("sidebar render isolation", () => {
     const beforeHold = rowRenders();
     await userEvent.keyboard(`{${modifier}>}`);
     await act(() => vi.advanceTimersByTime(THREAD_JUMP_HINT_SHOW_DELAY_MS));
-    expect(jumpLabelsSince(beforeHold), "holding Mod showed no jump hints").toHaveLength(2);
+    expect(jumpLabelsSince(beforeHold), "holding Mod showed no jump hints").toHaveLength(3);
     const beforeRelease = rowRenders();
     await userEvent.keyboard(`{/${modifier}}`);
     expect(rowRenders()).toBeGreaterThan(beforeRelease);
@@ -857,6 +860,8 @@ describe("sidebar thread card layout", () => {
       ...(environments === 2 ? [{ environmentId: remoteId, label: remoteLabel }] : []),
     ]);
     stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+    vi.mocked(useEnvironmentMachines).mockReturnValue(new Map([[remoteId, "laptop"]]));
+    stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
     const thread = (state: (typeof states)[number]) =>
       makeThreadFixture({
         environmentId: state === "long" ? longProject.environmentId : environmentId,
@@ -1367,7 +1372,7 @@ it.each([
       .toBeInTheDocument();
     const leadRow = toggle.element().closest("[data-thread-item]");
     const workerRow = workerTitle.element().closest("[data-thread-item]");
-    expect(leadRow?.querySelector('[role="img"][aria-label="server"]')).not.toBeNull();
+    expect(leadRow?.querySelector('[role="img"][aria-label="server"]')).toBeNull();
     expect(workerRow?.querySelector('[role="img"][aria-label="server"]')).toBeNull();
     expect(leadRow?.nextElementSibling).toBe(workerRow);
     const leadRows = [...screen.container.querySelectorAll(`[data-thread-item$=":${lead.id}"]`)];
@@ -1467,18 +1472,8 @@ describe("PM sidebar redesign", () => {
 
     const folderButton = folders[0]!.querySelector("button")!;
     expect(folderButton.getBoundingClientRect().height).toBeLessThanOrEqual(36);
-    const countSpan = [...folderButton.querySelectorAll("span")].find(
-      (span) => span.textContent === "2",
-    )!;
-    const hostIcon = folderButton.querySelector('[role="img"][aria-label="uit-gwserver"]')!;
-    const ageSpan = folderButton.querySelector<HTMLElement>(".min-w-7.text-right")!;
-    expect(ageSpan.textContent?.trim()).not.toBe("");
-    const buttonMidY =
-      folderButton.getBoundingClientRect().top + folderButton.getBoundingClientRect().height / 2;
-    for (const el of [countSpan, hostIcon, ageSpan]) {
-      const rect = el.getBoundingClientRect();
-      expect(Math.abs(rect.top + rect.height / 2 - buttonMidY)).toBeLessThanOrEqual(4);
-    }
+    expect(folderButton.textContent?.trim()).toBe("uit-gwserver-setup");
+    expect(folderButton.querySelector(".lucide-server")).toBeNull();
   });
 
   it("navigates on PM click, toggles only via chevron and ArrowRight/ArrowLeft, and persists expansion", async () => {
@@ -1720,15 +1715,16 @@ describe("PM sidebar redesign", () => {
       .toBeInTheDocument();
 
     // Check single-line PM layout and right-edge alignment with workers.
-    const pmHostEl = pmRowEl.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwserver"]')!;
     const pmAgeEl = pmRowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
     const w1AgeEl = w1RowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
     expect(
       Math.abs(pmRowEl.getBoundingClientRect().height - w1RowEl.getBoundingClientRect().height),
     ).toBeLessThanOrEqual(1);
-    expect(pmHostEl.getBoundingClientRect().right).toBeLessThanOrEqual(
-      pmAgeEl.getBoundingClientRect().left + 1,
-    );
+    expect(pmRowEl.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
+    expect(pmRowEl.querySelector('button[aria-label="Settle thread"]')).toBeNull();
+    expect(pmRowEl.querySelector('button[aria-label="Snooze thread"]')).toBeNull();
+    expect(pmRowEl.getAttribute("data-lead-attention")).toBe("true");
+    expect(pmRowEl.classList.contains("sidebar-row-attention")).toBe(true);
     expect(
       Math.abs(w1AgeEl.getBoundingClientRect().right - pmAgeEl.getBoundingClientRect().right),
     ).toBeLessThanOrEqual(2);
@@ -1879,7 +1875,7 @@ describe("PM sidebar redesign", () => {
 
 describe("sidebar folder ordering", () => {
   it.each([false, true])(
-    "renders General first, then unpinned leads, then other folders above bottom-anchored shelves (withSnoozed=%s)",
+    "renders PMs, Pinned, and Projects above bottom-anchored shelves (withSnoozed=%s)",
     async (withSnoozed) => {
       using stack = new DisposableStack();
       const previousSettings = getClientSettings();
@@ -1987,9 +1983,10 @@ describe("sidebar folder ordering", () => {
       }
 
       const orderedNodes: Element[] = [
+        screen.getByText("PMs", { exact: true }).element(),
+        screen.getByText("Repo", { exact: true }).element(),
         screen.getByText("Pinned", { exact: true }).element(),
         screen.getByText(pinnedThread.title, { exact: true }).element(),
-        screen.getByText("Repo", { exact: true }).element(),
         projectsHeadings[0]!,
         folders[0]!,
         screen.getByText(generalThread.title, { exact: true }).element(),
@@ -2383,7 +2380,7 @@ describe("PM sidebar hub", () => {
     await expect
       .element(screen.getByRole("button", { name: "New chat on MacBook" }))
       .not.toBeInTheDocument();
-    const generalCompose = screen.getByRole("button", { name: "New thread in No project" });
+    const generalCompose = screen.getByRole("button", { name: "New thread in General" });
     await expect.element(generalCompose).toBeEnabled();
     await generalCompose.click({ force: true });
     expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(serverEnv, serverGeneral.id));
@@ -3111,7 +3108,7 @@ describe("PM sidebar hub", () => {
       </SidebarProvider>,
     );
 
-    const generalToggle = screen.getByRole("button", { name: /^No project|^General/ }).element();
+    const generalToggle = screen.getByRole("button", { name: /^General/ }).element();
     generalToggle.dispatchEvent(
       new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }),
     );
@@ -3136,7 +3133,7 @@ describe("PM sidebar hub", () => {
       </SidebarProvider>,
     );
     screen
-      .getByRole("button", { name: /^No project|^General/ })
+      .getByRole("button", { name: /^General/ })
       .element()
       .dispatchEvent(
         new MouseEvent("contextmenu", {
@@ -3374,15 +3371,9 @@ describe("PM sidebar hub", () => {
     expect(generalToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).not.toBeNull();
 
-    // Non-General project folders render on one line with count and newest age, omit the folder icon and local host icon.
     const websiteFolder = folders[1]!;
     const websiteToggle = websiteFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-    expect(websiteToggle.textContent).toContain("Website");
-    expect(websiteToggle.textContent).not.toMatch(/threads?\s*·\s*newest/);
-    expect(
-      [...websiteToggle.querySelectorAll("span")].some((span) => span.textContent === "2"),
-    ).toBe(true);
-    expect(websiteToggle.lastElementChild?.textContent?.trim()).not.toBe("");
+    expect(websiteToggle.textContent?.trim()).toBe("Website");
     expect(websiteToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
     expect(websiteFolder.querySelector("svg.lucide-folder")).toBeNull();
   });
@@ -3432,49 +3423,151 @@ describe("PM sidebar hub", () => {
     expect(document.activeElement?.getAttribute("data-sidebar-row")).not.toBe("shelf:settled");
   });
 
-  it("displays an unpinned configured PM in Pinned before Projects without calling pin APIs", async () => {
+  it("orders Desk, PMs, pinned threads and pinned folders without calling pin APIs", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
 
     const pmProject = { ...project("new-pm-repo"), title: "New PM Repo" };
+    const deskProject = {
+      ...project("desk-repo"),
+      title: "Dispatch",
+      workspaceRoot: "/work/uit-desk",
+    };
     const generalProject = { ...project("general-only"), title: "General" };
-    const unpinnedPm = {
-      ...threadShell(pmProject.id, 460),
-      title: "Router PM",
-      pinnedAt: null,
+    const pinnedProject = {
+      ...project("pinned-folder"),
+      title: "Pinned folder",
+      pinnedAt: "2026-11-30T18:00:00.000Z",
     };
-    const generalThread = {
-      ...threadShell(generalProject.id, 461),
-      title: "Quick question",
+    const unpinnedPm = { ...threadShell(pmProject.id, 460), title: "Router PM" };
+    const desk = {
+      ...threadShell(deskProject.id, 462),
+      title: "Rotated dispatch thread",
+      pinnedAt: "2026-11-30T18:00:00.000Z",
+      pinOrderKey: "z",
     };
+    const pinnedThread = {
+      ...threadShell(generalProject.id, 463),
+      title: "Pinned chat",
+      pinnedAt: "2026-11-30T18:00:00.000Z",
+      pinOrderKey: "a",
+    };
+    const generalThread = { ...threadShell(generalProject.id, 461), title: "Quick question" };
+    const provider = decodeDeskProvider({
+      instanceId: desk.modelSelection.instanceId,
+      driver: "codex",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-11-30T18:00:00.000Z",
+      models: [],
+    });
+    const entries = deriveProviderInstanceEntries([provider]);
+    vi.mocked(deriveProviderEntriesByEnvironment).mockReturnValue(
+      new Map([[desk.environmentId, new Map(entries.map((entry) => [entry.instanceId, entry]))]]),
+    );
+    stack.defer(() => vi.mocked(deriveProviderEntriesByEnvironment).mockRestore());
+
+    const show = vi.fn().mockResolvedValue(null);
+    vi.mocked(readLocalApi).mockReturnValue({ contextMenu: { show } } as unknown as LocalApi);
+    stack.defer(() => vi.mocked(readLocalApi).mockRestore());
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          desk.environmentId,
+          { environment: { capabilities: {} } } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
+    vi.mocked(readEnvironmentScope).mockReturnValue(true);
+    stack.defer(() => vi.mocked(readEnvironmentScope).mockRestore());
 
     const runCommand = vi.fn().mockResolvedValue(undefined);
     vi.mocked(useOrchestrationCommand).mockReturnValue(runCommand as never);
     stack.defer(() => vi.mocked(useOrchestrationCommand).mockRestore());
     vi.mocked(useProjects).mockReturnValue([
       { ...pmProject, leadThreadId: unpinnedPm.id },
+      { ...deskProject, leadThreadId: desk.id },
       generalProject,
+      pinnedProject,
     ]);
-    vi.mocked(useQuietThreadShells).mockReturnValue([unpinnedPm, generalThread]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      pinnedThread,
+      unpinnedPm,
+      generalThread,
+      desk,
+    ]);
 
+    const registry = AtomRegistry.make();
+    stack.defer(() => registry.dispose());
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <RegistryContext.Provider value={registry}>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </RegistryContext.Provider>,
     );
 
-    const pinnedHeading = screen.getByText("Pinned", { exact: true }).element();
-    const pmTitle = screen.getByText("Router", { exact: true }).element();
-    const projectsHeading = screen.getByText("Projects", { exact: true }).element();
-    const generalLabel = screen.getByText("General", { exact: true }).element();
-
-    expect(pinnedHeading.compareDocumentPosition(pmTitle)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(pmTitle.compareDocumentPosition(projectsHeading)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(projectsHeading.compareDocumentPosition(generalLabel)).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
+    const labels = [
+      "PMs",
+      "Desk",
+      "Router",
+      "Pinned",
+      "Pinned chat",
+      "Pinned folder",
+      "Projects",
+      "General",
+    ];
+    const elements = labels.map((label) =>
+      label === "General"
+        ? screen.getByRole("button", { name: "General", exact: true }).element()
+        : screen.getByText(label, { exact: true }).element(),
     );
+    for (const [index, element] of elements.slice(1).entries()) {
+      expect(elements[index]!.compareDocumentPosition(element)).toBe(
+        Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+    }
+    const deskRow = elements[1]!.closest("[data-sidebar-row]")!;
+    const marker = deskRow.querySelector('[role="img"][aria-label="Desk · Codex"]')!;
+    expect(marker).not.toBeNull();
+    expect(marker.querySelector("svg.lucide-desk")).not.toBeNull();
+    expect(marker.querySelector('[data-testid="sidebar-lead-provider-badge"] svg')).not.toBeNull();
+    expect(deskRow.querySelector(".lucide-server")).toBeNull();
+    expect(
+      deskRow.querySelector(
+        'button[aria-label="Snooze thread"], button[aria-label="Settle thread"]',
+      ),
+    ).toBeNull();
+    expect(
+      screen.container.querySelector('[data-testid="sidebar-project-folder"]')?.textContent,
+    ).not.toContain("Dispatch");
+    for (const row of [deskRow, elements[2]!.closest("[data-sidebar-row]")!]) {
+      await act(() => {
+        row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+      });
+      expect(show).toHaveBeenLastCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "settle" }),
+          expect.objectContaining({ id: "snooze" }),
+        ]),
+        expect.anything(),
+        expect.anything(),
+      );
+    }
+    using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+    const modifier = isMacPlatform(navigator.platform) ? "Meta" : "Control";
+    for (const [index, thread] of [desk, unpinnedPm, pinnedThread].entries()) {
+      await userEvent.keyboard(`{${modifier}>}${index + 1}{/${modifier}}`);
+      expect(navigate).toHaveBeenLastCalledWith(
+        expect.objectContaining({ params: expect.objectContaining({ threadId: thread.id }) }),
+      );
+    }
     expect(runCommand).not.toHaveBeenCalled();
   });
 
@@ -5331,7 +5424,6 @@ describe("sidebar folder and General host nesting", () => {
     await screen.getByRole("button", { name: "New thread in General" }).click({ force: true });
     expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(macEnv, macGeneral.id));
 
-    // MacBook rows (configured default) omit host icons; Server rows show the Server icon inline before the title.
     const macRow = screen.container.querySelector<HTMLElement>(
       `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(macEnv, macAppThread.id))}"]`,
     )!;
@@ -5339,11 +5431,11 @@ describe("sidebar folder and General host nesting", () => {
       `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(serverEnv, serverAppThread.id))}"]`,
     )!;
     expect(macRow.querySelector('[role="img"][aria-label="MacBook"]')).toBeNull();
-    const serverIcon = serverRow.querySelector<HTMLElement>('[role="img"][aria-label="Server"]');
-    expect(serverIcon).not.toBeNull();
-    const serverTitle = screen.getByText("Server app task", { exact: true }).element();
-    expect(serverIcon!.getBoundingClientRect().right).toBeLessThanOrEqual(
-      serverTitle.getBoundingClientRect().left + 1,
+    expect(serverRow.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
+    expect(hostHeaders[0]!.querySelector("svg.lucide-laptop")).not.toBeNull();
+    expect(hostHeaders[1]!.querySelector("svg.lucide-server")).toBeNull();
+    expect(hostHeaders[1]!.querySelector("[data-aggregate-title]")?.className).toContain(
+      "text-sm font-medium",
     );
   });
 
@@ -5438,7 +5530,7 @@ describe("sidebar folder and General host nesting", () => {
       </AppAtomRegistryProvider>,
     );
 
-    const generalCompose = screen.getByRole("button", { name: "New thread in No project" });
+    const generalCompose = screen.getByRole("button", { name: "New thread in General" });
     await expect.element(generalCompose).toBeEnabled();
     await generalCompose.click({ force: true });
 

@@ -1,14 +1,12 @@
 import { LeadMissingBadge } from "./SidebarLeadGroup";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import type { ContextMenuSource, EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
 import { ChevronDownIcon, FolderIcon, PlusIcon } from "lucide-react";
-import { plural, part, T, useGT, useMessages, Var } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import { memo } from "react";
 
 import { cn } from "~/lib/utils";
 import { contextMenuSourceOf } from "../../contextMenuSource";
-import { useNowMinute } from "../../hooks/useNowMinute";
 import { useClientSettings } from "../../hooks/useSettings";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import {
@@ -24,17 +22,10 @@ import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { SidebarAggregateRings } from "./SidebarAggregateRings";
 import { summarizeThreadStatusesForAggregate } from "./sidebarAggregateRings.logic";
-import { compactSidebarTimeLabel } from "./SidebarThreadRow";
 
 /** The folder's sidebar tree row; its thread rows name it as their parent. */
 export function sidebarFolderRowId(projectKey: string) {
   return `folder:${projectKey}`;
-}
-
-function ProjectFolderNewestAge(props: { timestamp: string }) {
-  const nowMinute = useNowMinute();
-  const m = useMessages();
-  return <>{compactSidebarTimeLabel(props.timestamp, Date.parse(`${nowMinute}:00.000Z`), m)}</>;
 }
 
 /**
@@ -46,12 +37,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   leadMissing?: boolean;
   newThreadDisabled?: boolean;
   showFolderIcon?: boolean;
-  hideSubtitle?: boolean;
-  hideCount?: boolean;
   defaultEnvironmentId?: EnvironmentId | null;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
   allThreads: readonly EnvironmentThreadShell[];
-  hiddenThreads: readonly EnvironmentThreadShell[];
   onToggle: (group: SidebarProjectSnapshot) => void;
   onNewThread: (group: SidebarProjectSnapshot) => void;
   onContextMenu: (
@@ -83,23 +71,8 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   const collapsedAggregate = collapsed
     ? summarizeThreadStatusesForAggregate(allThreads, { localLastVisitedAtById })
     : null;
-  const totalCount = allThreads.length;
-  const showCount = !props.hideCount && totalCount > 0;
-  let newestTimestamp: string | null = null;
-  if (!props.hideSubtitle) {
-    let newestMs = Number.NEGATIVE_INFINITY;
-    for (const thread of allThreads) {
-      const timestamp = resolveThreadActivityTimestamp(thread);
-      if (timestamp === null) continue;
-      const ms = Date.parse(timestamp);
-      if (Number.isFinite(ms) && ms > newestMs) {
-        newestMs = ms;
-        newestTimestamp = timestamp;
-      }
-    }
-  }
   const visibleHosts = (props.hosts ?? []).filter(
-    (host) => host.id !== effectiveDefaultEnvironmentId,
+    (host) => host.kind !== "server" && host.id !== effectiveDefaultEnvironmentId,
   );
   const hostIcons = visibleHosts.length ? (
     <span className="flex shrink-0 items-center gap-1">
@@ -118,15 +91,6 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
       ))}
     </span>
   ) : null;
-  const countLabel = showCount
-    ? gt`${plural(
-        { count: totalCount },
-        {
-          one: part`${{ count: totalCount }} thread`,
-          other: part`${{ count: totalCount }} threads`,
-        },
-      )}`
-    : null;
   return (
     <li
       data-testid="sidebar-project-folder"
@@ -154,15 +118,13 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         <ChevronDownIcon
           aria-hidden
           className={cn(
-            "size-3 shrink-0 text-sidebar-muted-foreground transition-transform",
+            "size-3 shrink-0 text-sidebar-muted-foreground transition-transform motion-reduce:transition-none",
             collapsed && "-rotate-90",
           )}
         />
         {props.showFolderIcon ? (
           <FolderIcon aria-hidden className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
-        ) : (
-          <span aria-hidden className="size-3.5 shrink-0" />
-        )}
+        ) : null}
         <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-1.5">
           {hostIcons}
           <span
@@ -180,26 +142,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             data-testid="sidebar-project-folder-summary"
           />
         ) : null}
-        {showCount && newestTimestamp !== null ? (
-          <SharedTooltipTrigger
-            render={
-              <span className="shrink-0 text-xs tabular-nums text-sidebar-muted-foreground" />
-            }
-            label={countLabel}
-          >
-            {totalCount}
-          </SharedTooltipTrigger>
-        ) : null}
-        <span className="min-w-7 shrink-0 text-right text-xs tabular-nums text-sidebar-muted-foreground group-hover/project-folder:invisible group-has-[[data-sidebar-action-for]:focus]/project-folder:invisible pointer-coarse:invisible">
-          {newestTimestamp !== null ? (
-            <ProjectFolderNewestAge timestamp={newestTimestamp} />
-          ) : showCount ? (
-            totalCount
-          ) : null}
-        </span>
+        <span aria-hidden className="w-6 shrink-0" />
       </button>
-      {/* Sits over the right age/count slot, which hides on hover or focus. */}
-      <span className="absolute inset-y-0 right-2 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
+      <span className="pointer-events-none absolute inset-y-0 right-2 flex items-center opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/project-folder:pointer-events-auto group-hover/project-folder:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100">
         <SharedTooltipTrigger
           render={
             <Button

@@ -84,7 +84,7 @@ function summarize(
       details: [
         repository
           ? resolve(msg`Repository ${{ repository: `${repository.owner}/${repository.name}` }}`)
-          : resolve(msg("No project")),
+          : resolve(msg("General")),
         ...(provider
           ? [resolve(msg`Model ${{ model: model ? `${provider} ${model}` : provider }}`)]
           : []),

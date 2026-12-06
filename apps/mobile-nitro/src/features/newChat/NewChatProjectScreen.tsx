@@ -231,7 +231,7 @@ function ProjectPicker(props: { readonly draft: NewChatDraft }) {
           <GroupedSection key="scratch">
             <PickerRow
               leading={<Icon name="text.bubble" size={18} color={theme.iconMuted} />}
-              title={m(msg("No project"))}
+              title={m(msg("General"))}
               subtitle={m(msg("Start a task without a project"))}
               disabled={!context.scratchReady}
               onPress={() => void startScratch()}

@@ -3401,7 +3401,7 @@
   "16fdda75ed209332": "L’environnement n’a pas de session.",
   "73697a9ce78c8797": "L’environnement source n’est pas connecté.",
   "a4737907fab5726a": "Le dossier des fils sans projet n’est pas encore arrivé sur cet appareil. Réessayez.",
-  "6a34c0d17c259cc9": "Aucun projet",
+  "236a3358c0e50ed0": "Général",
   "c4b7304c1507325a": [
     [
       "count",
@@ -7985,6 +7985,7 @@
   ],
   "a23adc330fb9a3a3": "Afficher moins",
   "b81a0782242b4583": "Projets",
+  "ebcd2fee1444e5c5": "Responsables",
   "1c8202dc72ed807c": "Épinglés",
   "3b9253caa570fffe": "Actifs",
   "abfca5724188e907": "En cours",
@@ -11074,7 +11075,7 @@
   "2df76011417604dd": "Cette conversation continuera dans un dossier vide. Son historique reste ici.",
   "9ed416604a3e6a5f": "L’historique de la conversation est conservé. Les fichiers restent dans leur dossier actuel.",
   "6837963e9a802a65": "Dossier actuel",
-  "cf13d3cec58613fb": "Aucun projet",
+  "237ee24b10552041": "Général",
   "7ac4455553fe632a": "Continuer",
   "dbdefddd97dbdbac": "Déplacer le fil",
   "2eb5dc55455e0d27": "(réponse vide)",
@@ -21208,7 +21209,6 @@
   "5145e5f0cbd6a98b": "Ce checkout n’est plus disponible dans le projet et l’environnement sélectionnés.",
   "a1b1741582304d10": "Ce projet n’a pas de checkout dans cet environnement.",
   "0ece23c84a555473": "L’environnement de ce checkout n’est plus disponible.",
-  "236a3358c0e50ed0": "Général",
   "009cca2f3dd7fb4d": "Discussion",
   "057b5e3a90013be0": "Diffs et pull requests",
   "6cc80e231e32f6d3": "Raccourcis clavier",
@@ -21576,16 +21576,6 @@
   "3289313a9cc92802": "Terminé",
   "49765aff5820ce4a": "Développer ou réduire le groupe du fil principal",
   "93377b092899bdb7": "Fil principal introuvable",
-  "d95855c349d15cb6": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " fil"],
-        "other": [["count"], " fils"]
-      }
-    ]
-  ],
   "e2d530b6975f1016": "Ignorer l’avis de mise à jour du fournisseur",
   "3cef7762c22f5fb1": "Ignorer jusqu’au prochain changement de statut du fournisseur",
   "689aaab6a2ebc383": ["Nouveau fil (", ["shortcut"], ")"],
@@ -21656,6 +21646,8 @@
   "900f49caecae46fd": "Sous-agent intégré",
   "7be59a0cb77e6f86": "Sous-agent intégré (sans fil propre). Disparaît ~5 min après la fin",
   "2e39e8c8279662d7": "Réveiller le fil maintenant",
+  "53e877b0527d6e88": "Bureau",
+  "97d5f4d69a5713bc": ["Bureau · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Fil principal",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],
