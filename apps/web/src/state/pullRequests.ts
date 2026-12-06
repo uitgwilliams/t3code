@@ -59,6 +59,7 @@ import {
   writePullRequestDetailSnapshot,
 } from "../components/pullRequest/pullRequestDetail.logic";
 import { pullRequestChecksState } from "../components/pullRequest/pullRequestPresentation";
+import { collectWorkingPullRequestKeys } from "../components/chat/threadCiProgress.logic";
 import { useGuideRunStore } from "../components/pullRequest/guide/guideRunStore";
 import { formatEnvironmentQueryError } from "./query";
 import { environmentProjects } from "./projects";
@@ -806,10 +807,30 @@ export function useThreadCiObservations(
         newestPullRequestSummary(saved, observed),
         edits,
       );
+      if (summary !== null && summary.state !== "open") return [];
       return [{ atom, link, reference, result, summary }];
     }),
   );
   return useAtomValue(observations);
+}
+
+function setsEqual(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  if (left.size !== right.size) return false;
+  for (const item of left) {
+    if (!right.has(item)) return false;
+  }
+  return true;
+}
+
+const workingPullRequestKeysAtom = Atom.make((get) =>
+  collectWorkingPullRequestKeys(
+    get(environmentThreadShells.threadShellsAtom),
+    threadPullRequestKeyOf,
+  ),
+).pipe(Atom.withEquality(setsEqual));
+
+export function useWorkingPullRequestKeys(): ReadonlySet<string> {
+  return useAtomValue(workingPullRequestKeysAtom);
 }
 
 export function useLinkedThreadPullRequestSummary(

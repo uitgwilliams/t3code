@@ -6,7 +6,6 @@ import {
   shouldPollPullRequestDraftState,
 } from "@t3tools/client-runtime/pull-request-checks";
 import { threadPullRequestKeyOf } from "@t3tools/client-runtime/thread-pull-requests";
-import { groupBy } from "effect/Array";
 import type {
   EnvironmentId,
   ProjectId,
@@ -25,6 +24,7 @@ import {
   linkedPullRequestDetailAtom,
   pullRequestEnvironment,
   useThreadCiObservations,
+  useWorkingPullRequestKeys,
 } from "~/state/pullRequests";
 import { useEnvironmentQueryRefresh, useEnvironmentQuerySelector } from "~/state/query";
 import { cn } from "~/lib/utils";
@@ -36,11 +36,15 @@ import {
   advanceCiProgressClock,
   buildThreadCiQueue,
   clampCiProgressPercent,
-  compareThreadCiEntries,
   createCiProgressTicker,
   estimateCiJob,
   estimateThreadCiProgress,
+  isOpenThreadCiPullRequest,
   isThreadCiProgressActive,
+  isWithinCiRecentWindow,
+  lastCiResultAtMs,
+  partitionThreadCiHistory,
+  selectHeaderFailedCiEntries,
   selectThreadCiLead,
   type CiProgressClockAnchor,
   type CiProgressHighWater,
@@ -70,7 +74,13 @@ function entryOf(observation: Observation) {
   const timing = { loaded: result !== null, isDraft, observedAt, headUpdatedAt };
   const estimate = estimateThreadCiProgress(checks, observedAt, timing);
   const headSha = result?.headSha ?? summary?.headSha ?? link.watch?.headSha ?? undefined;
-  return { ...observation, checks, timing, estimate, state: estimate.state, headSha };
+  const lastResultAt = lastCiResultAtMs({
+    checks,
+    resultUpdatedAt: result?.updatedAt,
+    summaryUpdatedAt: summary?.updatedAt,
+    link,
+  });
+  return { ...observation, checks, timing, estimate, state: estimate.state, headSha, lastResultAt };
 }
 
 type Entry = ReturnType<typeof entryOf>;
@@ -105,6 +115,37 @@ function elapsedLabel(ms: number, gt: Gt, detail = false): string {
   if (minutes === 0) return gt`${{ seconds }}s`;
   if (detail) return gt`${{ minutes }}m ${{ seconds: seconds % 60 }}s`;
   return gt`${{ minutes }}m`;
+}
+
+function ageLabel(ms: number, gt: Gt): string {
+  const seconds = Math.max(0, Math.floor(ms / 1_000));
+  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  if (hours >= 24) return gt`${{ days: Math.floor(hours / 24) }}d ago`;
+  if (hours >= 1) return gt`${{ hours }}h ago`;
+  if (minutes >= 1) return gt`${{ minutes }}m ago`;
+  return gt`${{ seconds }}s ago`;
+}
+
+function olderToggleLabel(
+  summary: { readonly total: number; readonly passed: number; readonly failed: number },
+  gt: Gt,
+): string {
+  const { total, passed, failed } = summary;
+  if (passed > 0 && failed > 0) {
+    return gt`Show ${{ count: total }} older · ${{ passed }} passed, ${{ failed }} failed`;
+  }
+  if (passed > 0) {
+    return gt`Show ${{ count: total }} older · ${{ passed }} passed`;
+  }
+  if (failed > 0) {
+    return gt`Show ${{ count: total }} older · ${{ failed }} failed`;
+  }
+  return gt`Show ${{ count: total }} older`;
+}
+
+function shortRepositoryName(repository: string): string {
+  return repository.split("/").at(-1) ?? repository;
 }
 
 function isPending(state: ThreadCiState) {
@@ -280,6 +321,9 @@ function LinkedCiRow({
   position,
   tagged,
   percent,
+  repoLabel,
+  resultAgeMs,
+  muted = false,
 }: {
   entry: Entry;
   state: ThreadCiState;
@@ -288,6 +332,9 @@ function LinkedCiRow({
   position?: number | undefined;
   tagged?: boolean;
   percent?: number | null | undefined;
+  repoLabel?: string | undefined;
+  resultAgeMs?: number | null | undefined;
+  muted?: boolean;
 }) {
   const gt = useGT();
   const title = entry.summary?.title ?? entry.link.snapshot?.title ?? run?.title;
@@ -300,14 +347,29 @@ function LinkedCiRow({
     (check) => check.status === "failure" || check.status === "cancelled",
   ).length;
   const checkNow = Math.max(entry.timing.observedAt, now);
-  const elapsed = state === "failed" ? finishedDuration(checks) : null;
+  const ageText = resultAgeMs != null ? ageLabel(resultAgeMs, gt) : null;
+  const highlightFailed = run === undefined && state === "failed";
   return (
     <li>
       <details className="group/ci-run">
-        <summary className={cn(queueRow, detailsSummary, "rounded-md hover:bg-foreground/5")}>
+        <summary
+          className={cn(
+            queueRow,
+            detailsSummary,
+            "rounded-md",
+            highlightFailed ? "bg-error/5 hover:bg-error/10" : "hover:bg-foreground/5",
+          )}
+        >
           {tagged ? <QueuePosition position={position} /> : null}
           <CiStateMark state={state} />
-          <span className="shrink-0 font-medium">#{entry.link.number}</span>
+          <span
+            className={cn(
+              "shrink-0 font-medium",
+              muted && !highlightFailed && "text-muted-foreground",
+            )}
+          >
+            #{entry.link.number}
+          </span>
           {tagged ? (
             <span className="shrink-0 rounded-sm bg-info/10 px-1 text-info">
               <span className="@sm:hidden">{gt`here`}</span>
@@ -317,12 +379,7 @@ function LinkedCiRow({
           <span className="hidden min-w-0 flex-1 truncate text-muted-foreground @sm:inline">
             {title}
           </span>
-          <span
-            className={cn(
-              "ml-auto flex shrink-0 items-center gap-2 tabular-nums text-muted-foreground",
-              state === "failed" && "text-error",
-            )}
-          >
+          <span className="ml-auto flex shrink-0 items-center gap-2 tabular-nums text-muted-foreground">
             {state === "running" && percent != null ? (
               <>
                 <CiProgressBar percent={percent} compact />
@@ -333,33 +390,48 @@ function LinkedCiRow({
               <RunElapsed run={run} now={now} />
             ) : state === "failed" && failed > 0 ? (
               <>
-                <span>{gt`${{ failed }} of ${{ count: checks.length }} failed`}</span>
-                {elapsed === null ? null : (
-                  <span className="hidden @sm:inline">{elapsedLabel(elapsed, gt, true)}</span>
-                )}
+                <span className="text-error">
+                  {gt`${{ failed }} of ${{ count: checks.length }} failed`}
+                </span>
+                {repoLabel !== undefined || ageText !== null ? (
+                  <span className="hidden @sm:inline">
+                    {[repoLabel, ageText].filter((part) => part != null).join(" · ")}
+                  </span>
+                ) : null}
+              </>
+            ) : state === "passed" && ageText !== null ? (
+              <>
+                {repoLabel !== undefined ? (
+                  <span className="hidden @sm:inline">{repoLabel + " · " + ageText}</span>
+                ) : null}
+                <span className={repoLabel !== undefined ? "@sm:hidden" : undefined}>
+                  {ageText}
+                </span>
               </>
             ) : (
-              <span>{stateLabel(state, gt)}</span>
+              <>
+                {repoLabel !== undefined ? (
+                  <span className="hidden @sm:inline">{repoLabel + " · "}</span>
+                ) : null}
+                <span className={cn(state === "failed" && "text-error")}>
+                  {stateLabel(state, gt)}
+                </span>
+              </>
             )}
             <ChevronDownIcon aria-hidden className="size-3 group-open/ci-run:rotate-180" />
           </span>
         </summary>
-        <div className="mx-1 mb-1 border-l border-border py-1 pr-1 pl-3 ml-8 @sm:ml-12">
+        <div
+          className={cn(
+            "mx-1 mb-1 border-l border-border py-1 pr-1 pl-3",
+            tagged ? "ml-8 @sm:ml-12" : "ml-5",
+          )}
+        >
           <CiChecks checks={checks} now={checkNow} state={state} />
         </div>
       </details>
     </li>
   );
-}
-
-function finishedDuration(checks: ReadonlyArray<PullRequestCheck>) {
-  const starts = checks.flatMap((check) =>
-    check.startedAt === undefined ? [] : [Date.parse(check.startedAt)],
-  );
-  const ends = checks.flatMap((check) =>
-    check.completedAt === undefined ? [] : [Date.parse(check.completedAt)],
-  );
-  return starts.length === 0 || ends.length === 0 ? null : Math.max(...ends) - Math.min(...starts);
 }
 
 function UnlinkedCiRow({
@@ -412,9 +484,30 @@ export function ThreadCiProgress({
   links: ReadonlyArray<ThreadPullRequestLink>;
 }) {
   const gt = useGT();
+  const workingPullRequestKeys = useWorkingPullRequestKeys();
   const observations = useThreadCiObservations(environmentId, projectId, links);
-  const entries = observations.map(entryOf);
-  const checkLead = selectThreadCiLead(entries);
+  const entries = observations
+    .filter((observation) =>
+      isOpenThreadCiPullRequest({
+        link: observation.link,
+        resultState: observation.result?.state,
+        summaryState: observation.summary?.state,
+      }),
+    )
+    .map(entryOf);
+  const entriesObservedNow = entries.reduce(
+    (latest, entry) => Math.max(latest, entry.timing.observedAt),
+    0,
+  );
+  const checkLead = selectThreadCiLead(
+    entries.map((entry) => ({
+      link: entry.link,
+      state: entry.state,
+      lastResultAt: entry.lastResultAt,
+      recent: isWithinCiRecentWindow(entry.lastResultAt, entriesObservedNow),
+      entry,
+    })),
+  );
   const repositoryKey = checkLead === null ? "" : repoKey(checkLead.link);
   const repo = checkLead === null ? null : repoOf(checkLead.link);
   const repoAtom =
@@ -449,16 +542,21 @@ export function ThreadCiProgress({
     },
   );
 
-  const states = new Map(
-    entries.map((entry) => {
-      const runState = queue?.linkedStates.get(entry);
-      return [entry, entry.state === "running" ? entry.state : (runState ?? entry.state)] as const;
-    }),
-  );
-  const lead = selectThreadCiLead(
-    entries.map((entry) => ({ link: entry.link, state: states.get(entry) ?? entry.state, entry })),
-  );
+  const observedNow = Math.max(answer?.observedAt ?? 0, entriesObservedNow);
+  const resolvedEntries = entries.map((entry) => {
+    const runState = queue?.linkedStates.get(entry);
+    const state = entry.state === "running" ? entry.state : (runState ?? entry.state);
+    return {
+      link: entry.link,
+      state,
+      lastResultAt: entry.lastResultAt,
+      recent: isWithinCiRecentWindow(entry.lastResultAt, observedNow),
+      entry,
+    };
+  });
+  const lead = selectThreadCiLead(resolvedEntries);
   const [expanded, setExpanded] = useState(false);
+  const [showOlder, setShowOlder] = useState(false);
   const ticking =
     (lead !== null && isThreadCiProgressActive(lead.entry.checks, lead.entry.timing)) ||
     (expanded && (queue?.rows.length ?? 0) > 0);
@@ -502,8 +600,9 @@ export function ThreadCiProgress({
   );
   if (highWater !== storedHighWater) setHighWater(highWater);
 
+  const historyNow = Math.max(queueClock.now, clock.now, observedNow);
   const hideProgress =
-    entries.every((entry) => states.get(entry) === "passed") &&
+    resolvedEntries.every((item) => item.state === "passed") &&
     (entries.length > 1 || queue !== null);
   const percent = hideProgress
     ? null
@@ -527,10 +626,15 @@ export function ThreadCiProgress({
           : percent === null
             ? gt`Estimating…`
             : null;
-  const failed = entries.filter((entry) => states.get(entry) === "failed" && entry !== lead.entry);
+  const failed = selectHeaderFailedCiEntries(resolvedEntries, {
+    lead,
+    now: historyNow,
+    workingPullRequestKeys,
+    keyOf: threadPullRequestKeyOf,
+  });
   const waiting = state === "queued" ? (queue?.waiting(entry) ?? null) : null;
-  const linkedQueued = entries.filter(
-    (entry) => entry !== lead.entry && entry.state === "queued",
+  const linkedQueued = resolvedEntries.filter(
+    (item) => item !== lead && item.state === "queued",
   ).length;
   const queueSummary =
     queue === null
@@ -544,19 +648,21 @@ export function ThreadCiProgress({
           : gt`repo: ${{ running: queue.running }} running · ${{ queued: queue.queued }} queued`;
   const otherRuns =
     queue === null ? linkedQueued : queue.rows.length - Number(queue.linkedStates.has(entry));
-  const idle =
-    queue === null
-      ? []
-      : repoEntries.filter((entry) => entry.state === "passed" && !queue.linkedStates.has(entry));
-  const linkedOnly =
-    queue === null
-      ? entries
-      : entries.filter(
-          (entry) =>
-            !queue.linkedStates.has(entry) &&
-            !queue.finished.includes(entry) &&
-            (queue.rows.length === 0 || !idle.includes(entry)),
-        );
+  const inQueue = new Set(
+    queue === null ? [] : resolvedEntries.filter((item) => queue.linkedStates.has(item.entry)),
+  );
+  const history = partitionThreadCiHistory(resolvedEntries, {
+    inQueue,
+    now: historyNow,
+  });
+  const hasQueueRows = queue !== null && repo !== null && queue.rows.length > 0;
+  const hasActiveAboveHistory = hasQueueRows || history.active.length > 0;
+  const singleInlineChecks = queue === null && entries.length === 1;
+
+  const repoLabelFor = (target: ThreadPullRequestLink) =>
+    repoKey(target) === repositoryKey ? undefined : shortRepositoryName(target.repository);
+  const resultAgeFor = (lastResultAt: number | null) =>
+    historyNow > 0 && lastResultAt !== null ? Math.max(0, historyNow - lastResultAt) : null;
 
   return (
     <ComposerBanner.Root detached className="mb-1">
@@ -641,115 +747,150 @@ export function ThreadCiProgress({
           </ComposerBanner.Actions>
         </ComposerBanner.Row>
         {expanded ? (
-          <div className="max-h-48 overflow-y-auto border-t border-border px-2 py-1.5">
-            {queue !== null && repo !== null && queue.rows.length > 0 ? (
-              <>
-                <div className="mb-1 flex justify-between gap-2 px-1 text-muted-foreground">
-                  <span className="hidden truncate @sm:inline">
-                    {gt`CI queue · ${{ repository: repo.repository }}`}
-                  </span>
-                  <span className="truncate @sm:hidden">
-                    {gt`CI queue · ${{ repository: repo.repository.split("/").at(-1) ?? repo.repository }}`}
-                  </span>
-                  <span className="hidden shrink-0 @sm:inline">
-                    {gt`updated ${{ elapsed: elapsedLabel(queueClock.now - (answer?.observedAt ?? 0), gt) }} ago`}
-                  </span>
-                </div>
-                <ol className="space-y-0.5">
-                  {queue.rows.map(({ run, linked, label }, index) =>
-                    linked === null ? (
-                      <UnlinkedCiRow
-                        key={run.id}
-                        run={run}
-                        now={queueClock.now}
-                        label={label}
-                        position={index + 1}
-                        href={
-                          "https://" + repo.host + "/" + repo.repository + "/actions/runs/" + run.id
-                        }
-                      />
-                    ) : (
-                      <LinkedCiRow
-                        key={run.id}
-                        entry={linked}
-                        state={run.status}
-                        run={run}
-                        now={queueClock.now}
-                        position={index + 1}
-                        tagged
-                        percent={linked === entry ? percent : linked.estimate.percent}
-                      />
-                    ),
-                  )}
-                </ol>
-                {idle.length === 0 ? null : (
-                  <p className="mt-1.5 hidden truncate px-1 text-muted-foreground @sm:block">
-                    {gt`Linked but idle: ${{
-                      pullRequests: idle
-                        .map(({ link, checks }) => {
-                          const completion = Math.max(
-                            0,
-                            ...checks.map((check) => Date.parse(check.completedAt ?? "") || 0),
-                          );
-                          return (
-                            "#" +
-                            link.number +
-                            " (" +
-                            (completion === 0
-                              ? gt`passed`
-                              : gt`passed ${{ elapsed: elapsedLabel(queueClock.now - completion, gt) }} ago`) +
-                            ")"
-                          );
-                        })
-                        .join(", "),
-                    }}`}
-                  </p>
-                )}
-              </>
-            ) : null}
-            {queue !== null && queue.finished.length > 0 ? (
-              <>
-                <h3 className="mt-2 mb-1 px-1 text-muted-foreground">
-                  {gt`Finished · this thread`}
-                </h3>
-                <ul className="rounded-md bg-error/5">
-                  {queue.finished.map((entry) => (
-                    <LinkedCiRow
-                      key={threadPullRequestKeyOf(entry.link)}
-                      entry={entry}
-                      state="failed"
-                      tagged
-                      now={queueClock.now}
-                    />
-                  ))}
-                </ul>
-              </>
-            ) : null}
-            {queue === null && entries.length === 1 ? (
+          <div className="max-h-60 overflow-y-auto border-t border-border px-2 py-1.5">
+            {singleInlineChecks ? (
               <CiChecks checks={entry.checks} now={clock.now} state={state} />
-            ) : linkedOnly.length === 0 ? null : (
-              Object.entries(
-                groupBy(linkedOnly.toSorted(compareThreadCiEntries), ({ link }) => repoKey(link)),
-              ).map(([key, group]) => (
-                <div key={key}>
-                  {queue === null || key !== repositoryKey ? (
-                    <h3 className="mb-1 px-1 text-muted-foreground">
-                      {gt`Linked PRs · ${{ repository: group[0]!.link.repository }}`}
-                    </h3>
-                  ) : null}
-                  <ul className="space-y-0.5">
-                    {group.map((entry) => (
+            ) : (
+              <>
+                {hasQueueRows ? (
+                  <>
+                    <div className="mb-1 flex justify-between gap-2 px-1 text-muted-foreground">
+                      <span className="hidden truncate @sm:inline">
+                        {gt`CI queue · ${{ repository: repo.repository }}`}
+                      </span>
+                      <span className="truncate @sm:hidden">
+                        {gt`CI queue · ${{ repository: shortRepositoryName(repo.repository) }}`}
+                      </span>
+                      <span className="hidden shrink-0 @sm:inline">
+                        {gt`updated ${{ elapsed: elapsedLabel(queueClock.now - (answer?.observedAt ?? 0), gt) }} ago`}
+                      </span>
+                    </div>
+                    <ol className="space-y-0.5">
+                      {queue.rows.map(({ run, linked, label }, index) =>
+                        linked === null ? (
+                          <UnlinkedCiRow
+                            key={run.id}
+                            run={run}
+                            now={queueClock.now}
+                            label={label}
+                            position={index + 1}
+                            href={
+                              "https://" +
+                              repo.host +
+                              "/" +
+                              repo.repository +
+                              "/actions/runs/" +
+                              run.id
+                            }
+                          />
+                        ) : (
+                          <LinkedCiRow
+                            key={run.id}
+                            entry={linked}
+                            state={run.status}
+                            run={run}
+                            now={queueClock.now}
+                            position={index + 1}
+                            tagged
+                            percent={linked === entry ? percent : linked.estimate.percent}
+                          />
+                        ),
+                      )}
+                    </ol>
+                  </>
+                ) : null}
+                {history.active.length > 0 ? (
+                  <ul className={cn("space-y-0.5", hasQueueRows && "mt-1.5")}>
+                    {history.active.map((item) => (
                       <LinkedCiRow
-                        key={threadPullRequestKeyOf(entry.link)}
-                        entry={entry}
-                        state={states.get(entry) ?? entry.state}
-                        now={entry.timing.observedAt}
-                        percent={entry.estimate.percent}
+                        key={threadPullRequestKeyOf(item.link)}
+                        entry={item.entry}
+                        state={item.state}
+                        now={item.entry === entry ? clock.now : item.entry.timing.observedAt}
+                        percent={item.entry === entry ? percent : item.entry.estimate.percent}
+                        repoLabel={repoLabelFor(item.link)}
                       />
                     ))}
                   </ul>
-                </div>
-              ))
+                ) : null}
+                {history.recent.length > 0 ? (
+                  <>
+                    <h3
+                      className={cn(
+                        "mb-1 px-1 text-muted-foreground",
+                        hasActiveAboveHistory && "mt-2",
+                      )}
+                    >
+                      {gt`Last 24 hours`}
+                    </h3>
+                    <ul className="space-y-0.5">
+                      {history.recent.map((item) => (
+                        <LinkedCiRow
+                          key={threadPullRequestKeyOf(item.link)}
+                          entry={item.entry}
+                          state={item.state}
+                          now={historyNow}
+                          repoLabel={repoLabelFor(item.link)}
+                          resultAgeMs={resultAgeFor(item.lastResultAt)}
+                        />
+                      ))}
+                    </ul>
+                  </>
+                ) : null}
+                {history.older.length > 0 ? (
+                  showOlder ? (
+                    <>
+                      <h3
+                        className={cn(
+                          "mb-1 px-1 text-muted-foreground",
+                          (hasActiveAboveHistory || history.recent.length > 0) && "mt-2",
+                        )}
+                      >
+                        {gt`Older`}
+                      </h3>
+                      <ul className="space-y-0.5">
+                        {history.older.map((item) => (
+                          <LinkedCiRow
+                            key={threadPullRequestKeyOf(item.link)}
+                            entry={item.entry}
+                            state={item.state}
+                            now={historyNow}
+                            repoLabel={repoLabelFor(item.link)}
+                            resultAgeMs={resultAgeFor(item.lastResultAt)}
+                            muted
+                          />
+                        ))}
+                      </ul>
+                      <button
+                        type="button"
+                        aria-expanded
+                        onClick={() => setShowOlder(false)}
+                        className={cn(
+                          queueRow,
+                          "mt-1 w-full rounded-md text-left text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+                        )}
+                      >
+                        <ChevronDownIcon aria-hidden className="size-3 shrink-0 rotate-180" />
+                        <span>{gt`Show less`}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-expanded={false}
+                      onClick={() => setShowOlder(true)}
+                      className={cn(
+                        queueRow,
+                        "w-full rounded-md text-left text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+                        (hasActiveAboveHistory || history.recent.length > 0) && "mt-1",
+                      )}
+                    >
+                      <ChevronDownIcon aria-hidden className="size-3 shrink-0" />
+                      <span className="truncate">{olderToggleLabel(history.olderSummary, gt)}</span>
+                    </button>
+                  )
+                ) : null}
+              </>
             )}
           </div>
         ) : null}

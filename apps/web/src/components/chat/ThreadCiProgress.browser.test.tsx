@@ -20,6 +20,8 @@ const { queryResult } = vi.hoisted(() => ({
     headSha: "sha-1" as string | undefined,
     customChecks: null as ReadonlyArray<PullRequestCheck> | null,
     additionalChecks: new Map<number, ReadonlyArray<PullRequestCheck>>(),
+    prStates: new Map<number, "open" | "closed" | "merged">(),
+    workingPullRequestKeys: new Set<string>(),
     repoQueue: null as PullRequestRepoWorkflowRuns | null,
   },
 }));
@@ -31,12 +33,14 @@ function resetQueryResult() {
   queryResult.headSha = "sha-1";
   queryResult.customChecks = null;
   queryResult.additionalChecks.clear();
+  queryResult.prStates.clear();
+  queryResult.workingPullRequestKeys = new Set();
   queryResult.repoQueue = null;
 }
 
 function checksFor(number: number): PullRequestChecks {
   return {
-    state: "open",
+    state: queryResult.prStates.get(number) ?? "open",
     observedAt: queryResult.observedAt,
     ...(queryResult.headSha === undefined ? {} : { headSha: queryResult.headSha }),
     checks: queryResult.additionalChecks.get(number) ??
@@ -81,6 +85,7 @@ vi.mock(import("~/state/pullRequests"), async (original) => {
   const actual = await original();
   return {
     ...actual,
+    useWorkingPullRequestKeys: () => queryResult.workingPullRequestKeys,
     useThreadCiObservations: (environmentId, projectId, links) =>
       queryResult.settledNull
         ? []
@@ -173,7 +178,7 @@ it("opens the repo queue and keeps unlinked actions as links", async () => {
   await expect
     .element(screen.getByRole("link", { name: /main/ }))
     .toHaveAttribute("href", "https://github.com/owner/repo/actions/runs/44");
-  await expect.element(screen.getByText("Finished · this thread")).toBeVisible();
+  await expect.element(screen.getByText("Last 24 hours")).toBeVisible();
   await userEvent.click(screen.getByText("this thread").first());
   await expect.element(screen.getByRole("link", { name: "Integration tests" })).toBeVisible();
 
@@ -200,6 +205,115 @@ it("opens the repo queue and keeps unlinked actions as links", async () => {
   await expect.element(screen.getByText("3 PRs")).toBeVisible();
   await expect.element(screen.getByText("repo queue empty")).toBeVisible();
   await expect.element(screen.getByText("Linked PRs · Owner/Repo")).not.toBeInTheDocument();
+  resetQueryResult();
+});
+
+it("groups 24h history, folds older PRs, drops merged/closed PRs, and hides failed chip while a linked thread works", async () => {
+  resetQueryResult();
+  const hoursAgo = (hours: number) =>
+    new Date(DEFAULT_OBSERVED_AT - hours * 3_600_000).toISOString();
+  queryResult.additionalChecks.set(616, [
+    {
+      name: "Policy audit",
+      status: "failure",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(3),
+    },
+  ]);
+  queryResult.additionalChecks.set(60, [
+    {
+      name: "CI",
+      status: "success",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(5),
+    },
+  ]);
+  queryResult.additionalChecks.set(534, [
+    {
+      name: "Guest updater",
+      status: "failure",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(48),
+    },
+  ]);
+  queryResult.additionalChecks.set(561, [
+    {
+      name: "CI",
+      status: "success",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(93),
+    },
+  ]);
+  queryResult.additionalChecks.set(599, [
+    {
+      name: "CI",
+      status: "failure",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(1),
+    },
+  ]);
+  queryResult.prStates.set(599, "merged");
+  queryResult.repoQueue = {
+    observedAt: DEFAULT_OBSERVED_AT,
+    runs: [
+      {
+        id: 42,
+        status: "running",
+        name: "Check",
+        title: "Active PR",
+        branch: "feat/active",
+        event: "pull_request",
+        headSha: "sha-1",
+        queuedAt: DEFAULT_OBSERVED_AT - 370_000,
+        startedAt: DEFAULT_OBSERVED_AT - 360_000,
+        pullRequestNumbers: [7],
+      },
+    ],
+  };
+
+  const extraLinks: ReadonlyArray<ThreadPullRequestLink> = [
+    link(616, hoursAgo(4)),
+    {
+      ...link(60, hoursAgo(6)),
+      repository: "Owner/Gwgaming",
+      url: "https://github.com/owner/gwgaming/pull/60",
+    },
+    link(534, hoursAgo(50)),
+    link(561, hoursAgo(96)),
+    link(599, hoursAgo(2)),
+  ];
+
+  await using screen = await render(strip(null, hoursAgo(1), extraLinks));
+  await expect.element(screen.getByText("#616 failed")).toBeVisible();
+  await userEvent.click(screen.getByText("CI running"));
+  await expect.element(screen.getByText("Last 24 hours")).toBeVisible();
+  await expect.element(screen.getByText("#616")).toBeVisible();
+  await expect.element(screen.getByText("#60")).toBeVisible();
+  await expect.element(screen.getByText("#599")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("#534")).not.toBeInTheDocument();
+
+  const toggle = screen.getByRole("button", { name: "Show 2 older · 1 passed, 1 failed" });
+  await expect.element(toggle).toBeVisible();
+  await userEvent.click(toggle);
+  await expect.element(screen.getByText("Older")).toBeVisible();
+  await expect.element(screen.getByText("#534")).toBeVisible();
+  await expect.element(screen.getByText("#561")).toBeVisible();
+
+  await userEvent.click(screen.getByRole("button", { name: "Show less" }));
+  await expect.element(screen.getByText("#534")).not.toBeInTheDocument();
+
+  queryResult.workingPullRequestKeys = new Set(["github.com/owner/repo#616"]);
+  await screen.rerender(strip(null, hoursAgo(1), extraLinks));
+  await expect.element(screen.getByText("#616 failed")).not.toBeInTheDocument();
+
+  queryResult.workingPullRequestKeys = new Set();
+  await screen.rerender(strip(null, hoursAgo(1), extraLinks));
+  await expect.element(screen.getByText("#616 failed")).toBeVisible();
   resetQueryResult();
 });
 

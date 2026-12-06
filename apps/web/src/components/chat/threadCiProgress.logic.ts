@@ -3,32 +3,194 @@ import {
   isWaitingForFreshHeadChecks,
 } from "@t3tools/client-runtime/pull-request-checks";
 import {
+  resolveThreadListStatus,
+  type ThreadListStatusInput,
+} from "@t3tools/client-runtime/state/thread-status";
+import { visibleThreadPullRequests } from "@t3tools/client-runtime/thread-pull-requests";
+import {
   comparePullRequestRepoWorkflowRuns,
   type PullRequestCheck,
   type PullRequestRepoWorkflowRun,
+  type PullRequestState,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
+
+export const CI_RECENT_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
 export type ThreadCiState = ReturnType<typeof estimateThreadCiProgress>["state"];
 
 interface ThreadCiEntry {
   readonly link: ThreadPullRequestLink;
   readonly state: ThreadCiState;
+  readonly recent?: boolean | undefined;
+  readonly lastResultAt?: number | null | undefined;
 }
 
-const leadPriority: Partial<Record<ThreadCiState, number>> = { running: 3, queued: 2, failed: 1 };
+function parsePositiveTimestamp(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
 
-export function compareThreadCiEntries(left: ThreadCiEntry, right: ThreadCiEntry) {
+export function isOpenThreadCiPullRequest(input: {
+  readonly link: ThreadPullRequestLink;
+  readonly resultState?: PullRequestState | null | undefined;
+  readonly summaryState?: PullRequestState | null | undefined;
+}): boolean {
+  if (input.resultState != null && input.resultState !== "open") return false;
+  if (input.summaryState != null && input.summaryState !== "open") return false;
+  if (input.link.snapshot !== null && input.link.snapshot.state !== "open") return false;
+  return true;
+}
+
+export function lastCiResultAtMs(input: {
+  readonly checks: ReadonlyArray<PullRequestCheck>;
+  readonly resultUpdatedAt?: string | null | undefined;
+  readonly summaryUpdatedAt?: string | null | undefined;
+  readonly link: ThreadPullRequestLink;
+}): number | null {
+  let latestCheckAt: number | null = null;
+  for (const check of input.checks) {
+    const at = parsePositiveTimestamp(check.completedAt) ?? parsePositiveTimestamp(check.startedAt);
+    if (at !== null && (latestCheckAt === null || at > latestCheckAt)) {
+      latestCheckAt = at;
+    }
+  }
+  if (latestCheckAt !== null) return latestCheckAt;
   return (
-    (leadPriority[right.state] ?? 0) - (leadPriority[left.state] ?? 0) ||
-    Date.parse(right.link.linkedAt) - Date.parse(left.link.linkedAt)
+    parsePositiveTimestamp(input.resultUpdatedAt) ??
+    parsePositiveTimestamp(input.summaryUpdatedAt) ??
+    parsePositiveTimestamp(input.link.snapshot?.updatedAt) ??
+    parsePositiveTimestamp(input.link.linkedAt)
   );
+}
+
+export function isWithinCiRecentWindow(lastResultAt: number | null, now: number): boolean {
+  if (now <= 0 || !Number.isFinite(now) || lastResultAt === null) return true;
+  return now - lastResultAt <= CI_RECENT_WINDOW_MS;
+}
+
+function entryLeadPriority(entry: ThreadCiEntry): number {
+  if (entry.state === "running") return 4;
+  if (entry.state === "queued") return 3;
+  if (entry.recent === false) return 0;
+  return entry.state === "failed" ? 2 : 1;
+}
+
+function compareByLastResultDesc(left: ThreadCiEntry, right: ThreadCiEntry): number {
+  const leftAt = left.lastResultAt ?? parsePositiveTimestamp(left.link.linkedAt) ?? 0;
+  const rightAt = right.lastResultAt ?? parsePositiveTimestamp(right.link.linkedAt) ?? 0;
+  return (
+    rightAt - leftAt ||
+    (parsePositiveTimestamp(right.link.linkedAt) ?? 0) -
+      (parsePositiveTimestamp(left.link.linkedAt) ?? 0) ||
+    right.link.number - left.link.number
+  );
+}
+
+function compareThreadCiEntries(left: ThreadCiEntry, right: ThreadCiEntry) {
+  return entryLeadPriority(right) - entryLeadPriority(left) || compareByLastResultDesc(left, right);
 }
 
 export function selectThreadCiLead<A extends ThreadCiEntry>(entries: ReadonlyArray<A>): A | null {
   return entries.reduce<A | null>((lead, entry) => {
     return lead === null || compareThreadCiEntries(entry, lead) < 0 ? entry : lead;
   }, null);
+}
+
+export function partitionThreadCiHistory<
+  A extends {
+    readonly link: ThreadPullRequestLink;
+    readonly state: ThreadCiState;
+    readonly lastResultAt: number | null;
+  },
+>(
+  entries: ReadonlyArray<A>,
+  options: {
+    readonly inQueue: ReadonlySet<A>;
+    readonly now: number;
+  },
+) {
+  const active: Array<A> = [];
+  const recent: Array<A> = [];
+  const older: Array<A> = [];
+  for (const entry of entries) {
+    if (options.inQueue.has(entry)) continue;
+    if (entry.state === "running" || entry.state === "queued") {
+      active.push(entry);
+    } else if (isWithinCiRecentWindow(entry.lastResultAt, options.now)) {
+      recent.push(entry);
+    } else {
+      older.push(entry);
+    }
+  }
+  active.sort(compareThreadCiEntries);
+  recent.sort(compareByLastResultDesc);
+  older.sort(compareByLastResultDesc);
+  let passed = 0;
+  let failed = 0;
+  for (const entry of older) {
+    if (entry.state === "passed") passed++;
+    else if (entry.state === "failed") failed++;
+  }
+  return {
+    active,
+    recent,
+    older,
+    olderSummary: { total: older.length, passed, failed },
+  };
+}
+
+export function selectHeaderFailedCiEntries<
+  A extends {
+    readonly link: ThreadPullRequestLink;
+    readonly state: ThreadCiState;
+    readonly lastResultAt: number | null;
+  },
+>(
+  entries: ReadonlyArray<A>,
+  options: {
+    readonly lead: A;
+    readonly now: number;
+    readonly workingPullRequestKeys: ReadonlySet<string>;
+    readonly keyOf: (link: ThreadPullRequestLink) => string;
+  },
+): ReadonlyArray<A> {
+  return entries.filter(
+    (entry) =>
+      entry !== options.lead &&
+      entry.state === "failed" &&
+      isWithinCiRecentWindow(entry.lastResultAt, options.now) &&
+      !options.workingPullRequestKeys.has(options.keyOf(entry.link)),
+  );
+}
+
+export function collectWorkingPullRequestKeys(
+  threads: ReadonlyArray<
+    ThreadListStatusInput & {
+      readonly deletedAt: string | null;
+      readonly archivedAt: string | null;
+      readonly pullRequests: ReadonlyArray<ThreadPullRequestLink>;
+    }
+  >,
+  keyOf: (link: ThreadPullRequestLink) => string,
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const thread of threads) {
+    if (
+      thread.deletedAt !== null ||
+      thread.archivedAt !== null ||
+      thread.pullRequests.length === 0
+    ) {
+      continue;
+    }
+    const status = resolveThreadListStatus(thread);
+    if (status !== "working" && status !== "preparing") continue;
+    for (const link of visibleThreadPullRequests(thread.pullRequests)) {
+      keys.add(keyOf(link));
+    }
+  }
+  return keys;
 }
 
 export function actionsRunId(check: PullRequestCheck): number | null {

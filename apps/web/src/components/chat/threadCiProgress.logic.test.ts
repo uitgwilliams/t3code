@@ -5,10 +5,16 @@ import {
   advanceCiProgressClock,
   buildThreadCiQueue,
   CI_PROGRESS_TICK_INTERVAL_MS,
+  CI_RECENT_WINDOW_MS,
   clampCiProgressPercent,
+  collectWorkingPullRequestKeys,
   createCiProgressTicker,
   estimateThreadCiProgress,
+  isOpenThreadCiPullRequest,
   isThreadCiProgressActive,
+  lastCiResultAtMs,
+  partitionThreadCiHistory,
+  selectHeaderFailedCiEntries,
   selectThreadCiLead,
 } from "./threadCiProgress.logic";
 
@@ -76,6 +82,211 @@ it("orders active workflows and keeps finished linked PRs out of the runner queu
   ]);
   expect(model.finished).toEqual([failed]);
   expect(model.waiting(queued)).toEqual({ position: 3, behind: ["#249", "main", "#240"] });
+});
+
+it("drops merged and closed PRs across snapshot, summary, and check states", () => {
+  const openLink = pr(10, "2026-11-27T18:00:00Z");
+  expect(isOpenThreadCiPullRequest({ link: openLink })).toBe(true);
+  expect(
+    isOpenThreadCiPullRequest({ link: openLink, resultState: "open", summaryState: "merged" }),
+  ).toBe(false);
+  expect(
+    isOpenThreadCiPullRequest({ link: openLink, resultState: "closed", summaryState: "open" }),
+  ).toBe(false);
+  expect(
+    isOpenThreadCiPullRequest({
+      link: {
+        ...openLink,
+        snapshot: {
+          state: "merged",
+          title: "Merged",
+          headBranch: "a",
+          baseBranch: "main",
+          isDraft: false,
+          updatedAt: "2026-11-27T18:00:00Z",
+          syncedAt: "2026-11-27T18:00:00Z",
+        },
+      },
+    }),
+  ).toBe(false);
+});
+
+it("merges finished, idle, and other-repo PRs into a 24h window newest-first and folds older items", () => {
+  const hoursAgo = (hours: number) => new Date(now - hours * 3_600_000).toISOString();
+  const makeEntry = (
+    number: number,
+    state: "running" | "queued" | "passed" | "failed",
+    hoursOld: number,
+    repository = "tehss1/uit-router",
+  ) => {
+    const link: ThreadPullRequestLink = {
+      ...pr(number, hoursAgo(hoursOld + 1)),
+      repository,
+      url: `https://github.com/${repository}/pull/${number}`,
+    };
+    const checks: ReadonlyArray<PullRequestCheck> = [
+      {
+        name: "CI",
+        status: state === "passed" ? "success" : state === "failed" ? "failure" : "pending",
+        description: null,
+        url: null,
+        ...(state === "running" || state === "queued"
+          ? { startedAt: hoursAgo(hoursOld) }
+          : { completedAt: hoursAgo(hoursOld) }),
+      },
+    ];
+    return {
+      link,
+      state,
+      lastResultAt: lastCiResultAtMs({ checks, link }),
+    };
+  };
+
+  const inQueueRunning = makeEntry(720, "running", 0.1);
+  const otherRepoRunning = makeEntry(70, "running", 0.2, "tehss1/gwgaming");
+  const recentFailed = makeEntry(616, "failed", 3);
+  const recentOtherPassed = makeEntry(60, "passed", 5, "tehss1/gwgaming");
+  const edge24hPassed = {
+    link: pr(600, hoursAgo(24)),
+    state: "passed" as const,
+    lastResultAt: now - CI_RECENT_WINDOW_MS,
+  };
+  const olderFailed = makeEntry(534, "failed", 48);
+  const olderPassed1 = makeEntry(561, "passed", 93);
+  const olderPassed2 = makeEntry(553, "passed", 100);
+
+  const partitioned = partitionThreadCiHistory(
+    [
+      olderPassed2,
+      recentOtherPassed,
+      inQueueRunning,
+      olderFailed,
+      recentFailed,
+      otherRepoRunning,
+      olderPassed1,
+      edge24hPassed,
+    ],
+    { inQueue: new Set([inQueueRunning]), now },
+  );
+
+  expect(partitioned.active.map((entry) => entry.link.number)).toEqual([70]);
+  expect(partitioned.recent.map((entry) => entry.link.number)).toEqual([616, 60, 600]);
+  expect(partitioned.older.map((entry) => entry.link.number)).toEqual([534, 561, 553]);
+  expect(partitioned.olderSummary).toEqual({ total: 3, passed: 2, failed: 1 });
+
+  // A recent passing PR beats an older (>24h) failure as the header lead.
+  expect(
+    selectThreadCiLead([
+      { ...olderFailed, recent: false },
+      { ...recentOtherPassed, recent: true },
+    ]),
+  ).toMatchObject({ link: { number: 60 } });
+});
+
+it("counts only recent failed PRs and hides them while any linked thread is working", () => {
+  const keyOf = (link: ThreadPullRequestLink) =>
+    `${link.host.toLowerCase()}/${link.repository.toLowerCase()}#${link.number}`;
+  const lead = {
+    link: pr(720, "2026-11-27T18:55:00Z"),
+    state: "running" as const,
+    lastResultAt: now - 60_000,
+  };
+  const recentFailedA = {
+    link: pr(616, "2026-11-27T16:00:00Z"),
+    state: "failed" as const,
+    lastResultAt: now - 3 * 3_600_000,
+  };
+  const recentFailedB = {
+    link: pr(617, "2026-11-27T15:00:00Z"),
+    state: "failed" as const,
+    lastResultAt: now - 4 * 3_600_000,
+  };
+  const olderFailed = {
+    link: pr(534, "2026-11-25T18:00:00Z"),
+    state: "failed" as const,
+    lastResultAt: now - 48 * 3_600_000,
+  };
+
+  const baseThread = {
+    deletedAt: null,
+    archivedAt: null,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    pendingSubagentRequest: null,
+    pendingGuestMessageCount: 0,
+    blockedOnThreadWait: false,
+    connectionPhase: undefined,
+    remoteWorking: false,
+  };
+  const workingKeys = collectWorkingPullRequestKeys(
+    [
+      {
+        ...baseThread,
+        runtime: {
+          status: "running",
+          activeRunId: null,
+          providerInstanceId: "claude" as never,
+          providerName: null,
+          lastError: null,
+          lastErrorClass: null,
+          lastErrorCode: null,
+          usageLimitResetAt: null,
+          updatedAt: "2026-11-27T19:00:00Z",
+        },
+        pullRequests: [recentFailedA.link],
+      },
+      {
+        ...baseThread,
+        hasPendingUserInput: true,
+        runtime: {
+          status: "running",
+          activeRunId: null,
+          providerInstanceId: "claude" as never,
+          providerName: null,
+          lastError: null,
+          lastErrorClass: null,
+          lastErrorCode: null,
+          usageLimitResetAt: null,
+          updatedAt: "2026-11-27T19:00:00Z",
+        },
+        pullRequests: [recentFailedB.link],
+      },
+      {
+        ...baseThread,
+        runtime: {
+          status: "running",
+          activeRunId: null,
+          providerInstanceId: "claude" as never,
+          providerName: null,
+          lastError: null,
+          lastErrorClass: null,
+          lastErrorCode: null,
+          usageLimitResetAt: null,
+          updatedAt: "2026-11-27T19:00:00Z",
+        },
+        pullRequests: [{ ...recentFailedB.link, source: "stack-dismissed" }],
+      },
+    ],
+    keyOf,
+  );
+
+  expect(
+    selectHeaderFailedCiEntries([lead, recentFailedA, recentFailedB, olderFailed], {
+      lead,
+      now,
+      workingPullRequestKeys: workingKeys,
+      keyOf,
+    }).map((entry) => entry.link.number),
+  ).toEqual([617]);
+
+  expect(
+    selectHeaderFailedCiEntries([lead, recentFailedA, recentFailedB, olderFailed], {
+      lead,
+      now,
+      workingPullRequestKeys: new Set(),
+      keyOf,
+    }).map((entry) => entry.link.number),
+  ).toEqual([616, 617]);
 });
 
 describe("estimateThreadCiProgress", () => {
