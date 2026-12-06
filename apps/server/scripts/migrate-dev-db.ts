@@ -17,6 +17,10 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Command, Flag } from "effect/cli";
 
+import {
+  assertIsolatedDevState,
+  assertSafeDevState,
+} from "../../../scripts/lib/dev-state-guard.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import { rebuildMessageSearch } from "../src/orchestration-v2/messageSearchIndex.ts";
 import { runMigrations } from "../src/persistence/Migrations.ts";
@@ -217,6 +221,7 @@ const RECOVERY_KINDS = Object.keys(
 
 const CLEARED_TABLES: ReadonlyArray<string> = [
   "scheduled_tasks",
+  "scheduled_task_webhook_pending",
   "orchestration_v2_effect_outbox",
   "orchestration_v2_thread_launch_workflows",
   "orchestration_command_receipts",
@@ -347,9 +352,10 @@ export const resumableThreadIds = Effect.fn("resumableDevDbThreadIds")(function*
   );
   const failedOrRecovering = yield* sql<{ thread_id: string }>`
     SELECT r.thread_id FROM orchestration_v2_projection_runs r
-    WHERE r.status = 'failed' AND r.ordinal = (
-      SELECT MAX(latest.ordinal) FROM orchestration_v2_projection_runs latest
-      WHERE latest.thread_id = r.thread_id)
+    WHERE r.status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
+      OR (r.status = 'failed' AND r.ordinal = (
+        SELECT MAX(latest.ordinal) FROM orchestration_v2_projection_runs latest
+        WHERE latest.thread_id = r.thread_id))
     UNION
     SELECT thread_id FROM orchestration_v2_projection_threads
     WHERE json_extract(payload_json, '$.limitRecovery') IS NOT NULL`;
@@ -398,14 +404,18 @@ export const dropResumableFamilies = Effect.fn("dropResumableDevDbFamilies")(fun
     );
   const sharedHome = path.resolve(options.sharedHome ?? path.join(NodeOS.homedir(), ".t3"));
   const liveDatabase = path.join(sharedHome, "userdata", "statev2.sqlite");
-  const [target, live] = yield* Effect.all([resolve(databasePath), resolve(liveDatabase)]);
+  const liveFiles = [
+    liveDatabase,
+    `${liveDatabase}-wal`,
+    `${liveDatabase}-shm`,
+    path.join(sharedHome, "userdata", "state.sqlite"),
+  ];
+  const target = yield* resolve(databasePath);
+  const livePaths = yield* Effect.forEach(liveFiles, resolve);
   const targetIdentity = yield* identity(target);
-  const liveIdentities = yield* Effect.forEach(
-    [liveDatabase, `${liveDatabase}-wal`, `${liveDatabase}-shm`],
-    identity,
-  );
+  const liveIdentities = yield* Effect.forEach(liveFiles, identity);
   if (
-    comparable(target) === comparable(live) ||
+    livePaths.some((live) => comparable(target) === comparable(live)) ||
     (Option.isSome(targetIdentity) &&
       liveIdentities.some(
         (candidate) => Option.isSome(candidate) && candidate.value === targetIdentity.value,
@@ -561,6 +571,23 @@ const pruneSnapshot = Effect.fn("pruneDevDbSnapshot")(function* (input: RunMigra
       for (const table of CLEARED_TABLES) {
         yield* sql`DELETE FROM ${sql(table)}`;
       }
+      // Preserve historical session bindings while retiring the native runtime state.
+      yield* sql`UPDATE orchestration_v2_projection_provider_sessions
+        SET status = 'stopped',
+          payload_json = json_remove(json_set(payload_json, '$.status', 'stopped'),
+            '$.startupPhase', '$.startupPhaseThreadId', '$.extensionStatuses')
+        WHERE status NOT IN ('stopped', 'error')
+          OR (status = 'error' AND json_array_length(payload_json, '$.extensionStatuses') > 0)`;
+      yield* sql`DELETE FROM orchestration_v2_projection_provider_session_bindings
+        WHERE NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_sessions session
+          WHERE session.provider_session_id =
+            orchestration_v2_projection_provider_session_bindings.provider_session_id)`;
+      yield* sql`UPDATE orchestration_v2_projection_provider_threads
+        SET status = CASE WHEN status = 'active' THEN 'idle' ELSE status END,
+          payload_json = json_remove(
+            CASE WHEN status = 'active' THEN json_set(payload_json, '$.status', 'idle')
+              ELSE payload_json END, '$.pendingBackgroundTasks')
+        WHERE status = 'active' OR json_array_length(payload_json, '$.pendingBackgroundTasks') > 0`;
     }),
   );
 
@@ -660,6 +687,7 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
     }
   }
 
+  yield* assertIsolatedDevState(stateDir, sharedHome);
   yield* fs.makeDirectory(stateDir, { recursive: true });
   // Held until the seed exits so a second seed cannot delete this one's snapshot or destination.
   const seedLock = yield* Effect.acquireRelease(
@@ -686,6 +714,11 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
         ),
       );
 
+  const compactDir = yield* fs.makeTempDirectoryScoped({
+    directory: stateDir,
+    prefix: ".migrate-dev-db-",
+  });
+  const compactPath = path.join(compactDir, "statev2.sqlite");
   yield* removeDatabaseFiles(snapshotPath);
   const { executedMigrations, pruned } = yield* Effect.gen(function* () {
     yield* Console.log(`Copying visible threads from ${sourcePath} (read-only)...`);
@@ -726,28 +759,34 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
     );
 
     yield* Console.log(`Compacting into ${databasePath}...`);
-    // A server may have started during pruning; re-check before replacing its database.
-    yield* ensureNotInUse(databasePath);
-    yield* removeDatabaseFiles(databasePath);
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* sql`VACUUM INTO ${databasePath}`;
+      yield* sql`VACUUM INTO ${compactPath}`;
     }).pipe(
       Effect.provide(NodeSqliteClient.layer({ filename: snapshotPath })),
       wrapPhase("compact", databasePath),
     );
     return { executedMigrations: executed, pruned: result };
   }).pipe(Effect.ensuring(removeDatabaseFiles(snapshotPath)));
-  yield* fs.chmod(databasePath, 0o600);
+  yield* fs.chmod(compactPath, 0o600);
 
   yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     // VACUUM INTO loses WAL mode; restore the server boot setting.
     yield* sql.unsafe("PRAGMA journal_mode = WAL").unprepared;
   }).pipe(
-    Effect.provide(NodeSqliteClient.layer({ filename: databasePath })),
+    Effect.provide(NodeSqliteClient.layer({ filename: compactPath })),
     wrapPhase("compact", databasePath),
   );
+  yield* assertSafeDevState(compactDir, sharedHome);
+
+  // Validate before replacing the old database, and recheck for a server started during pruning.
+  yield* assertIsolatedDevState(stateDir, sharedHome);
+  yield* ensureNotInUse(databasePath);
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    yield* fs.remove(`${databasePath}${suffix}`, { force: true });
+  }
+  yield* fs.rename(compactPath, databasePath);
 
   const size = (yield* fs.stat(databasePath)).size;
   return {

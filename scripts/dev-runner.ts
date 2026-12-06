@@ -1,7 +1,5 @@
 #!/usr/bin/env node
 
-import * as NodeOS from "node:os";
-
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
@@ -23,6 +21,11 @@ import { ChildProcess } from "effect/process";
 import { defaultDevMemoryLimitBytes, enforceDevMemoryLimit } from "./lib/dev-memory-limit.ts";
 import { acquireDevRunnerLock } from "./lib/dev-runner-lock.ts";
 import { type DevShareError, shareDevServer, unshareDevServer } from "./lib/dev-share.ts";
+import {
+  assertIsolatedDevState,
+  assertSafeDevState,
+  DevRunnerUnsafeStateError,
+} from "./lib/dev-state-guard.ts";
 import { loadRepoEnv } from "./lib/public-config.ts";
 
 Object.assign(process.env, loadRepoEnv());
@@ -74,9 +77,10 @@ function backendLoopbackHost(host: string | undefined): string {
   return normalized === "::1" || normalized === "::" ? "[::1]" : "127.0.0.1";
 }
 
-export const DEFAULT_T3_HOME = Effect.map(Effect.service(Path.Path), (path) =>
-  path.join(NodeOS.homedir(), ".t3"),
-);
+export const DEFAULT_T3_HOME = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  return path.join(yield* HostProcess.HomeDirectory, ".t3");
+});
 
 const MODE_ARGS = {
   dev: [
@@ -847,11 +851,29 @@ export const runDevRunnerWithInput = Effect.fn("dev-runner.runDevRunnerWithInput
     return;
   }
 
-  // Same state directory as the server's deriveServerPaths, so `dev:web` (no server) skips it.
-  if (input.mode !== "dev:web") {
-    const path = yield* Path.Path;
+  // Mirrors the server's deriveServerPaths.
+  const path = yield* Path.Path;
+  const stateDir =
+    input.mode === "dev:web"
+      ? undefined
+      : env.T3CODE_HOME
+        ? path.join(env.T3CODE_HOME, "userdata")
+        : path.join(baseDir, "dev");
+  if (stateDir !== undefined) {
+    if (input.runArgs.some((arg) => arg === "--base-dir" || arg.startsWith("--base-dir="))) {
+      return yield* new DevRunnerUnsafeStateError({
+        path: stateDir,
+        findings: [
+          {
+            category: "forwarded --base-dir requires selecting dev state with --home-dir",
+            count: 1,
+          },
+        ],
+      });
+    }
+    yield* assertIsolatedDevState(stateDir);
     yield* acquireDevRunnerLock(
-      env.T3CODE_HOME ? path.join(env.T3CODE_HOME, "userdata") : path.join(baseDir, "dev"),
+      stateDir,
       `pid ${String(process.pid)}, ${input.mode}, server port ${String(env.T3CODE_PORT)}, web port ${String(env.PORT)}`,
     );
   }
@@ -947,6 +969,10 @@ export const runDevRunnerWithInput = Effect.fn("dev-runner.runDevRunnerWithInput
     worktreeHome: baseDir === worktreeHome ? worktreeHome : undefined,
     env,
   });
+
+  if (stateDir !== undefined) {
+    yield* assertSafeDevState(stateDir);
+  }
 
   const args = [...(built ? BUILT_DEV_ARGS : MODE_ARGS[input.mode]), ...input.runArgs];
   const spawnCommand = yield* resolveSpawnCommand("vp", args, { env });

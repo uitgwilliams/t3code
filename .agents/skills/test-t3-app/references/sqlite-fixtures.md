@@ -4,11 +4,13 @@ Load this reference only when inspecting or seeding local T3 state directly.
 
 ## Select the correct database
 
+Never start a dev server on a raw copy of `~/.t3/userdata/statev2.sqlite`. Live runs and sessions can resume agents with real credentials and push, merge, or install. Use synthetic fixtures in fresh isolated `.t3` state with `Replay (dev)` or use `vp run migrate-dev-db`. Follow the [isolated test state procedure](../../../../docs/operations/00_development.md#isolated-test-state) if you must sanitize a copy manually.
+
 When `--base-dir` or `--home-dir` is explicit, runtime state lives under `<base-dir>/userdata` and the database path is `<base-dir>/userdata/statev2.sqlite`. The `<base-dir>/dev` state directory is only the fallback for an implicit development home, preventing an ordinary `vp run dev` from touching production state.
 
 The server copies the V1 `state.sqlite` into `statev2.sqlite` only when `statev2.sqlite` is missing. After the first start, edits to `state.sqlite` change nothing.
 
-Start the target runtime once before seeding so all migrations have run. Use an isolated base directory. Stop the server before writes to avoid racing application state or an active projection.
+Start the target runtime once on fresh isolated state before writing synthetic fixtures so all migrations have run. Stop the server before writes to avoid racing application state or an active projection.
 
 ## Use the helper
 

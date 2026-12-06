@@ -16,10 +16,15 @@ Reuse this task's healthy dev server. Otherwise run `vp run dev` from the
 repository root and retain its terminal session. Use the worktree's ignored
 `.t3` state and read the actual ports and pairing URL from the dev-runner output.
 Never run against `~/.t3/userdata` or set `VITE_HTTP_URL` or `VITE_WS_URL`.
+Never start dev on a raw copy of `~/.t3/userdata/statev2.sqlite`. Copied runs
+and sessions can resume real agents with live credentials and push, merge, or
+install. Use fresh isolated state with synthetic fixtures and `Replay (dev)`,
+or use `vp run migrate-dev-db` to seed historical data.
 
 Test with meaningful project and thread data. Read
 [references/sqlite-fixtures.md](references/sqlite-fixtures.md) only when
-inspecting or seeding SQLite. Stop the test server before direct fixture writes.
+inspecting SQLite, writing fixtures, or preparing a manually sanitized copy.
+Stop the test server before direct fixture writes.
 
 ## Drive agent turns for free
 
