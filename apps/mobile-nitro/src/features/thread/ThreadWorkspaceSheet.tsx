@@ -248,7 +248,7 @@ export function ThreadWorkspaceSheet() {
             >
               <Icon name="folder" size={20} color={theme.iconMuted} />
               <Text fontSize={15} fontWeight="medium" color={theme.foreground} layout={{ flex: 1 }}>
-                {m(msg("No project"))}
+                {m(msg("General"))}
               </Text>
               <Icon
                 name={selection === "scratch" ? "checkmark.circle.fill" : "circle"}

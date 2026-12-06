@@ -10,6 +10,7 @@ import {
   formatLeadRoutedMessage,
   getProjectLeadUnlockToken,
   isExplicitDirectMessage,
+  isDeskProject,
   isProjectLeadSchedulesHolder,
   isProjectLeadUnlocked,
   isProjectLeadWorker,
@@ -23,6 +24,8 @@ import {
   subscribeProjectLeadUnlocks,
   workerDelegationParentRef,
 } from "./projectLead.ts";
+
+import { buildThreadListV2Items, buildThreadListV2ListItems } from "./threadListV2.ts";
 
 const envId = EnvironmentId.make("env-local");
 const remoteEnvId = EnvironmentId.make("env-remote");
@@ -50,6 +53,69 @@ const project: EnvironmentProject = {
 };
 
 describe("projectLead", () => {
+  it.each([
+    ["  dEsK ", "/workspace", true],
+    ["Dispatch", "/workspace/uit-desk/", true],
+    ["Dispatch", String.raw`C:\work\uit-desk`, true],
+    ["Desk Notes", "/workspace/uit-desk/notes", false],
+  ])(
+    "recognizes the Desk project title or workspace basename (%s, %s)",
+    (title, workspaceRoot, expected) => {
+      expect(isDeskProject({ title, workspaceRoot })).toBe(expected);
+    },
+  );
+
+  it("keeps the configured Desk thread first through pin changes and lead rotation", () => {
+    const deskProject = {
+      ...project,
+      id: ProjectId.make("desk-project"),
+      title: "Desk",
+    };
+    const oldDesk = {
+      ...lead,
+      id: ThreadId.make("old-desk"),
+      projectId: deskProject.id,
+      pinnedAt: null,
+    };
+    const newDesk = { ...oldDesk, id: ThreadId.make("new-desk") };
+    const pinned = {
+      ...lead,
+      id: ThreadId.make("pinned"),
+      pinnedAt: "2026-11-30T18:00:00.000Z",
+      pinOrderKey: "a",
+    };
+    const render = (desk: typeof oldDesk) => {
+      const layout = buildThreadListV2Items({
+        threads: [pinned, lead, newDesk, oldDesk],
+        projects: [project, { ...deskProject, leadThreadId: desk.id }],
+        environmentId: envId,
+        searchQuery: "",
+        now: "2026-11-30T19:12:00.000Z",
+      });
+      return buildThreadListV2ListItems({
+        items: layout.items,
+        pendingTasks: [],
+        showPinnedSections: true,
+      }).map((row) => (row.type === "v2-thread" ? row.item.thread.id : row.key));
+    };
+    expect(render(oldDesk)).toEqual([
+      "v2-pms",
+      oldDesk.id,
+      lead.id,
+      "v2-pinned",
+      pinned.id,
+      newDesk.id,
+    ]);
+    expect(render(newDesk)).toEqual([
+      "v2-pms",
+      newDesk.id,
+      lead.id,
+      "v2-pinned",
+      pinned.id,
+      oldDesk.id,
+    ]);
+  });
+
   it("carries createdBy onto presented thread shells", () => {
     expect(makeShell({ createdBy: "user" }).createdBy).toBe("user");
     expect(makeShell({ createdBy: "agent" }).createdBy).toBe("agent");

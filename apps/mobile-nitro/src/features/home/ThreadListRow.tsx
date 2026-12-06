@@ -449,7 +449,9 @@ function ThreadListRowView(props: ThreadRowData) {
       : null;
 
   const pr = variant === "card" ? threadPrBadge(thread) : null;
-  const providerInstance = variant === "card" ? context.providerInstance : null;
+  const leadKind = item.item.leadKind;
+  const providerInstance =
+    variant === "card" || leadKind !== undefined ? context.providerInstance : null;
   const providerIconUrl =
     providerInstance === null
       ? undefined
@@ -627,7 +629,8 @@ function ThreadListRowView(props: ThreadRowData) {
   };
 
   const canSwipe =
-    canOperate || (triageOnly && TRIAGE_ACTION_IDS.has(resolveSwipeActions().actions.primary));
+    leadKind === undefined &&
+    (canOperate || (triageOnly && TRIAGE_ACTION_IDS.has(resolveSwipeActions().actions.primary)));
   const swipeActionSpecs = (): SwipeActionSpec[] => {
     const { actions: swipeActions, snoozeGateNow } = resolveSwipeActions();
     const primary = PRIMARY_SWIPE[swipeActions.primary];
@@ -656,7 +659,7 @@ function ThreadListRowView(props: ThreadRowData) {
   };
 
   const hostPressure = useThreadHostPressureNote(thread.environmentId, thread.id);
-  const projectTitle = project?.title ?? "";
+  const projectTitle = project?.isScratch === true ? m(msg("General")) : (project?.title ?? "");
   const recedeOpacity = recede ? RECEDE_OPACITY : 1;
   const recedeStyle = recede ? OPACITY_DIM_STYLE : OPACITY_FULL_STYLE;
   const usesCustomLayout =
@@ -727,7 +730,58 @@ function ThreadListRowView(props: ThreadRowData) {
       </Pressable>
     ) : undefined;
   const body =
-    variant === "card" && usesCustomLayout ? (
+    leadKind !== undefined ? (
+      <View layout={{ ...ROW_CENTER_LAYOUT, minHeight: 36, paddingHorizontal: 12, gap: 8 }}>
+        <View layout={{ width: 17, height: 17, marginRight: 3 }}>
+          <Icon
+            name={leadKind === "desk" ? "desk" : "point.3.connected.trianglepath.dotted"}
+            size={17}
+            color={theme.foreground}
+          />
+          {providerInstance ? (
+            <View
+              layout={{
+                position: "absolute",
+                right: -4,
+                bottom: -4,
+                width: 12,
+                height: 12,
+                borderWidth: 1,
+                justifyContent: "center",
+                alignItems: "center",
+              }}
+              style={{
+                background: context.selected ? theme.splitSelection : theme.screen,
+                borderColor: theme.muted,
+                cornerRadius: 3,
+              }}
+            >
+              <ProviderIcon
+                driver={providerInstance.driverKind}
+                iconUrl={providerIconUrl}
+                size={10}
+              />
+            </View>
+          ) : null}
+        </View>
+        {context.machine !== undefined && context.environmentLabel !== null ? (
+          <Icon name={ENVIRONMENT_MACHINE_SYMBOLS[context.machine]} size={13} color={theme.muted} />
+        ) : null}
+        <Text
+          fontSize={14}
+          fontWeight={status === "ready" && !context.selected ? "regular" : "medium"}
+          color={status === "ready" && !context.selected ? theme.muted : theme.foreground}
+          numberOfLines={1}
+          layout={FLEX_ONE_LAYOUT}
+        >
+          {leadKind === "desk" ? m(msg("Desk")) : thread.title}
+        </Text>
+        {customStatusNode}
+        <Text fontSize={12} color={theme.muted}>
+          {item.snoozeWakeLabelText ?? item.timeLabel}
+        </Text>
+      </View>
+    ) : variant === "card" && usesCustomLayout ? (
       <View layout={CARD_CONTAINER_LAYOUT}>
         <ThreadRowLines
           layout={context.rowLayout}
@@ -1096,8 +1150,18 @@ function ThreadListRowView(props: ThreadRowData) {
     </Pressable>
   );
 
+  const deskLabel =
+    leadKind === "desk"
+      ? providerNameLabel === null
+        ? m(msg("Desk"))
+        : m(msg`Desk · ${{ provider: providerNameLabel }}`)
+      : undefined;
   const withMenu = (
-    <ContextMenu items={menuItems} onSelect={(id) => void handleAction(id)}>
+    <ContextMenu
+      items={menuItems}
+      onSelect={(id) => void handleAction(id)}
+      {...(deskLabel === undefined ? {} : { title: deskLabel })}
+    >
       {row}
     </ContextMenu>
   );

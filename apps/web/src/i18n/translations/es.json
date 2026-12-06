@@ -3372,7 +3372,7 @@
   "16fdda75ed209332": "El entorno no tiene sesión.",
   "73697a9ce78c8797": "El entorno de origen no está conectado.",
   "a4737907fab5726a": "La carpeta de hilos sin proyecto aún no ha llegado a este dispositivo. Inténtalo de nuevo.",
-  "6a34c0d17c259cc9": "Sin proyecto",
+  "236a3358c0e50ed0": "General",
   "c4b7304c1507325a": [
     [
       "count",
@@ -7938,6 +7938,7 @@
   ],
   "a23adc330fb9a3a3": "Mostrar menos",
   "b81a0782242b4583": "Proyectos",
+  "ebcd2fee1444e5c5": "PM",
   "1c8202dc72ed807c": "Fijados",
   "3b9253caa570fffe": "Activos",
   "abfca5724188e907": "En curso",
@@ -10993,7 +10994,7 @@
   "2df76011417604dd": "Este hilo continuará en una carpeta vacía. La conversación se queda aquí.",
   "9ed416604a3e6a5f": "La conversación sigue en el hilo. Los archivos se quedan en su carpeta actual.",
   "6837963e9a802a65": "Carpeta actual",
-  "cf13d3cec58613fb": "Sin proyecto",
+  "237ee24b10552041": "General",
   "7ac4455553fe632a": "Continuar",
   "dbdefddd97dbdbac": "Mover hilo",
   "2eb5dc55455e0d27": "(respuesta vacía)",
@@ -21078,7 +21079,6 @@
   "5145e5f0cbd6a98b": "Este checkout ya no está disponible en el proyecto y entorno seleccionados.",
   "a1b1741582304d10": "Este proyecto no tiene checkout en este entorno.",
   "0ece23c84a555473": "El entorno de este checkout ya no está disponible.",
-  "236a3358c0e50ed0": "General",
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs y pull requests",
   "6cc80e231e32f6d3": "Atajos de teclado",
@@ -21456,16 +21456,6 @@
   "3289313a9cc92802": "Hecho",
   "49765aff5820ce4a": "Mostrar u ocultar el grupo del hilo principal",
   "93377b092899bdb7": "Falta el hilo principal",
-  "d95855c349d15cb6": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " hilo"],
-        "other": [["count"], " hilos"]
-      }
-    ]
-  ],
   "e2d530b6975f1016": "Descartar aviso de actualización del proveedor",
   "3cef7762c22f5fb1": "Descartar hasta que cambie el estado del proveedor",
   "689aaab6a2ebc383": ["Nuevo hilo (", ["shortcut"], ")"],
@@ -21536,6 +21526,8 @@
   "900f49caecae46fd": "Subagente en proceso",
   "7be59a0cb77e6f86": "Subagente en proceso (sin hilo propio). Desaparece ~5 min después de terminar",
   "2e39e8c8279662d7": "Reactivar hilo ahora",
+  "53e877b0527d6e88": "Escritorio",
+  "97d5f4d69a5713bc": ["Escritorio · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Hilo principal",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],

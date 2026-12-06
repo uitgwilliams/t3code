@@ -66,6 +66,7 @@ function observeInbox(
  */
 export function useThreadListV2(input: {
   readonly threads: LayoutInput["threads"];
+  readonly projects?: NonNullable<LayoutInput["projects"]>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly environmentId: EnvironmentId | null;
   readonly projectRefs: LayoutInput["projectRefs"];
@@ -163,6 +164,7 @@ export function useThreadListV2(input: {
       buildThreadListV2Items({
         pendingOrder: input.pendingOrder,
         threads: threads.filter((thread) => thread.archivedAt === null),
+        ...(input.projects === undefined ? {} : { projects: input.projects }),
         environmentId: input.environmentId,
         projectRefs: input.projectRefs,
         searchQuery: input.searchQuery,
@@ -201,6 +203,7 @@ export function useThreadListV2(input: {
     [
       input.pendingOrder,
       threads,
+      input.projects,
       input.environmentId,
       input.projectRefs,
       input.searchQuery,
@@ -249,6 +252,7 @@ export function useThreadListV2(input: {
       buildThreadListV2ListItems({
         items: layout.items,
         pendingTasks,
+        showPinnedSections: input.searchQuery.trim().length === 0,
         workingCount: layout.workingCount,
         workingShelfExpanded: input.workingShelfExpanded,
         workingShelfHeaderIndex: layout.workingShelfHeaderIndex,
@@ -268,6 +272,7 @@ export function useThreadListV2(input: {
     [
       layout,
       pendingTasks,
+      input.searchQuery,
       input.workingShelfExpanded,
       input.snoozedShelfExpanded,
       input.settledShelfExpanded,

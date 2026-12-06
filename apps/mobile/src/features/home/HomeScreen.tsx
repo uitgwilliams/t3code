@@ -76,6 +76,7 @@ import { showMoreOlderSettled } from "../../state/olderSettledShelf";
 import { useThreadRowLayout } from "../threads/thread-row-layout";
 import {
   ThreadListV2PendingRow,
+  ThreadListV2SectionHeading,
   ThreadListV2Row,
   ThreadListV2SettledShelfHeader,
   ThreadListV2ShowMoreRow,
@@ -459,6 +460,7 @@ export function HomeScreen(props: HomeScreenProps) {
     contentOnlyThreadKeys,
     olderSettledShelf,
   } = useThreadListV2({
+    projects,
     threads: props.threads,
     pendingTasks: props.pendingTasks,
     environmentId: props.selectedEnvironmentId,
@@ -539,6 +541,9 @@ export function HomeScreen(props: HomeScreenProps) {
   const renderV2Item = ({ item }: { readonly item: HomeListItem }) => {
     if (item.type === "v2-shelf-spacer") {
       return <ThreadListV2ShelfSpacer store={shelfAnchor.store} />;
+    }
+    if (item.type === "v2-section") {
+      return <ThreadListV2SectionHeading pms={item.key === "v2-pms"} />;
     }
     if (item.type === "v2-pending") {
       const pendingScopeKey = scopedProjectKey(
@@ -621,6 +626,7 @@ export function HomeScreen(props: HomeScreenProps) {
         onNewThreadOnBranch={props.onNewThreadOnBranch}
         thread={thread}
         variant={item.item.variant}
+        leadKind={item.item.leadKind}
         hasQueuedMessages={item.hasQueuedMessages}
         snoozed={item.item.snoozed}
         pinned={item.item.pinned}

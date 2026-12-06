@@ -100,7 +100,13 @@ import {
   useHardwareKeyboardCommand,
 } from "../keyboard/hardwareKeyboardCommands.ts";
 import { PendingTaskRow } from "./PendingTaskRow.tsx";
-import { HomeEmptyState, ListEmptyCard, ShelfHeader, ShowMoreRow } from "./ThreadListParts.tsx";
+import {
+  HomeEmptyState,
+  ListEmptyCard,
+  ShelfHeader,
+  ShowMoreRow,
+  ThreadListSectionHeading,
+} from "./ThreadListParts.tsx";
 import {
   ThreadListRow,
   threadRowsEqual,
@@ -117,6 +123,7 @@ type Rows = {
   chips: { readonly groups: ReadonlyArray<FilterGroup> };
   thread: ThreadRowData;
   threadSlim: ThreadRowData;
+  section: { readonly pms: boolean };
   pending: {
     readonly task: PendingTask;
     readonly showDivider: boolean;
@@ -143,6 +150,7 @@ const renderers: ListRenderers<Rows> = {
   chips: ({ item }) => <MenuChips groups={item.data.groups} />,
   thread: ({ item }) => <ThreadListRow {...item.data} />,
   threadSlim: ({ item }) => <ThreadListRow {...item.data} />,
+  section: ({ item }) => <ThreadListSectionHeading pms={item.data.pms} />,
   pending: ({ item }) => (
     <PendingTaskRow
       task={item.data.task}
@@ -172,6 +180,7 @@ const rowContent: NonNullable<ListDataSourceConfig<Rows>["isContentEqualByType"]
   chips: (left, right) => left.key === right.key,
   thread: sameThreadRow,
   threadSlim: sameThreadRow,
+  section: (left, right) => left.data.pms === right.data.pms,
   pending: (left, right) =>
     left.data.task === right.data.task &&
     left.data.showDivider === right.data.showDivider &&
@@ -195,6 +204,10 @@ function sameListItem<Key extends keyof Rows & string>(
     previous.height === next.height &&
     rowContent[next.type]?.(previous, next) === true
   );
+}
+
+function sidebarMachineKind(machine: EnvironmentMachineKind | undefined) {
+  return machine === "server" ? undefined : machine;
 }
 
 const NO_MATCHES: ReadonlyMap<string, EnvironmentThreadSearchMatch> = new Map();
@@ -494,6 +507,7 @@ function ChatsContent() {
       buildThreadListV2Items({
         pendingOrder,
         threads: threads.filter((thread) => thread.archivedAt === null),
+        projects,
         environmentId: environmentFilter === "all" ? null : environmentFilter,
         projectRefs,
         searchQuery: query,
@@ -512,6 +526,7 @@ function ChatsContent() {
     [
       pendingOrder,
       threads,
+      projects,
       environmentFilter,
       projectRefs,
       query,
@@ -547,6 +562,7 @@ function ChatsContent() {
       buildThreadListV2ListItems({
         items: layout.items,
         pendingTasks,
+        showPinnedSections: query.length === 0,
         workingCount: layout.workingCount,
         workingShelfExpanded,
         workingShelfHeaderIndex: layout.workingShelfHeaderIndex,
@@ -564,6 +580,7 @@ function ChatsContent() {
     [
       layout,
       pendingTasks,
+      query,
       workingShelfExpanded,
       snoozedShelfExpanded,
       settledShelfExpanded,
@@ -611,7 +628,7 @@ function ChatsContent() {
         // Only rows from several environments name theirs.
         environmentLabel:
           environmentCount > 1 ? (labelByEnvironmentId.get(environmentId) ?? null) : null,
-        machine: listEnvironments.machineByEnvironmentId.get(environmentId),
+        machine: sidebarMachineKind(listEnvironments.machineByEnvironmentId.get(environmentId)),
         providers: listEnvironments.providersByEnvironmentId.get(environmentId),
         providerInstance: resolveProviderInstance(thread),
         settlementSupported: settlementEnvironmentIds.has(environmentId),
@@ -751,6 +768,8 @@ function ChatsContent() {
           key: entry.key,
           data: { item: entry, context: contextFor(entry) },
         });
+      } else if (entry.type === "v2-section") {
+        listRows.push({ type: "section", key: entry.key, data: { pms: entry.key === "v2-pms" } });
       } else if (entry.type === "v2-pending") {
         const environmentId = entry.pendingTask.environmentId;
         listRows.push({
@@ -761,7 +780,7 @@ function ChatsContent() {
             showDivider: entry.showPendingDivider,
             environmentLabel:
               environmentCount > 1 ? (labelByEnvironmentId.get(environmentId) ?? null) : null,
-            machine: machineByEnvironmentId.get(environmentId),
+            machine: sidebarMachineKind(machineByEnvironmentId.get(environmentId)),
           },
         });
       } else {

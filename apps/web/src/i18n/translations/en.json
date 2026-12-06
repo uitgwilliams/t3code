@@ -3291,7 +3291,7 @@
   "16fdda75ed209332": "The environment has no session.",
   "73697a9ce78c8797": "The source environment is not connected.",
   "a4737907fab5726a": "The folder for threads without a project has not reached this device yet. Try again.",
-  "6a34c0d17c259cc9": "No project",
+  "236a3358c0e50ed0": "General",
   "c4b7304c1507325a": [
     [
       "count",
@@ -7799,6 +7799,7 @@
   ],
   "a23adc330fb9a3a3": "Show less",
   "b81a0782242b4583": "Projects",
+  "ebcd2fee1444e5c5": "PMs",
   "1c8202dc72ed807c": "Pinned",
   "3b9253caa570fffe": "Active",
   "abfca5724188e907": "Working",
@@ -10836,7 +10837,7 @@
   "2df76011417604dd": "This thread will continue in an empty folder. Its conversation stays here.",
   "9ed416604a3e6a5f": "The conversation stays with the thread. Files stay in their current folder.",
   "6837963e9a802a65": "Current folder",
-  "cf13d3cec58613fb": "No project",
+  "237ee24b10552041": "General",
   "7ac4455553fe632a": "Continue",
   "dbdefddd97dbdbac": "Move thread",
   "2eb5dc55455e0d27": "(empty response)",
@@ -20832,7 +20833,6 @@
   "5145e5f0cbd6a98b": "This checkout is no longer available in the selected project and environment.",
   "a1b1741582304d10": "This project has no checkout on this environment.",
   "0ece23c84a555473": "This checkout's environment is no longer available.",
-  "236a3358c0e50ed0": "General",
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs & pull requests",
   "6cc80e231e32f6d3": "Keybindings",
@@ -21195,16 +21195,6 @@
   "3289313a9cc92802": "Done",
   "49765aff5820ce4a": "Toggle project lead group",
   "93377b092899bdb7": "Lead missing",
-  "d95855c349d15cb6": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " thread"],
-        "other": [["count"], " threads"]
-      }
-    ]
-  ],
   "e2d530b6975f1016": "Dismiss provider update notice",
   "3cef7762c22f5fb1": "Dismiss until provider status changes",
   "689aaab6a2ebc383": ["New thread (", ["shortcut"], ")"],
@@ -21275,6 +21265,8 @@
   "900f49caecae46fd": "In-process subagent",
   "7be59a0cb77e6f86": "In-process subagent (no thread). Drops ~5 min after finishing",
   "2e39e8c8279662d7": "Wake thread now",
+  "53e877b0527d6e88": "Desk",
+  "97d5f4d69a5713bc": ["Desk · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Project lead",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],

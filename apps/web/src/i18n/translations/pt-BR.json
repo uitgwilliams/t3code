@@ -3366,7 +3366,7 @@
   "16fdda75ed209332": "O ambiente não tem sessão.",
   "73697a9ce78c8797": "O ambiente de origem não está conectado.",
   "a4737907fab5726a": "A pasta das threads sem projeto ainda não chegou a este dispositivo. Tente novamente.",
-  "6a34c0d17c259cc9": "Nenhum projeto",
+  "236a3358c0e50ed0": "Geral",
   "c4b7304c1507325a": [
     [
       "count",
@@ -7938,6 +7938,7 @@
   ],
   "a23adc330fb9a3a3": "Mostrar menos",
   "b81a0782242b4583": "Projetos",
+  "ebcd2fee1444e5c5": "Gerentes de projeto",
   "1c8202dc72ed807c": "Fixadas",
   "3b9253caa570fffe": "Ativas",
   "abfca5724188e907": "Trabalhando",
@@ -11037,7 +11038,7 @@
   "2df76011417604dd": "Esta conversa continuará em uma pasta vazia. O histórico permanece aqui.",
   "9ed416604a3e6a5f": "O histórico da conversa é mantido. Os arquivos ficam na pasta atual.",
   "6837963e9a802a65": "Pasta atual",
-  "cf13d3cec58613fb": "Nenhum projeto",
+  "237ee24b10552041": "Geral",
   "7ac4455553fe632a": "Continuar",
   "dbdefddd97dbdbac": "Mover thread",
   "2eb5dc55455e0d27": "(resposta vazia)",
@@ -21116,7 +21117,6 @@
   "5145e5f0cbd6a98b": "Este checkout não está mais disponível no projeto e no ambiente selecionados.",
   "a1b1741582304d10": "Este projeto não tem checkout neste ambiente.",
   "0ece23c84a555473": "O ambiente deste checkout não está mais disponível.",
-  "236a3358c0e50ed0": "Geral",
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs e pull requests",
   "6cc80e231e32f6d3": "Atalhos de teclado",
@@ -21484,16 +21484,6 @@
   "3289313a9cc92802": "Pronta",
   "49765aff5820ce4a": "Expandir ou recolher o grupo do thread principal",
   "93377b092899bdb7": "Thread principal ausente",
-  "d95855c349d15cb6": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " thread"],
-        "other": [["count"], " threads"]
-      }
-    ]
-  ],
   "e2d530b6975f1016": "Dispensar aviso de atualização do provedor",
   "3cef7762c22f5fb1": "Dispensar até o status do provedor mudar",
   "689aaab6a2ebc383": ["Nova thread (", ["shortcut"], ")"],
@@ -21564,6 +21554,8 @@
   "900f49caecae46fd": "Subagente em processo",
   "7be59a0cb77e6f86": "Subagente em processo (sem thread própria). Some ~5 min após concluir",
   "2e39e8c8279662d7": "Despertar thread agora",
+  "53e877b0527d6e88": "Mesa",
+  "97d5f4d69a5713bc": ["Mesa · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Líder do projeto",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],

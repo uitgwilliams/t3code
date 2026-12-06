@@ -95,15 +95,17 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
           <ChevronDownIcon
             aria-hidden
             className={cn(
-              "size-3 shrink-0 text-sidebar-muted-foreground transition-transform",
+              "size-3 shrink-0 text-sidebar-muted-foreground transition-transform motion-reduce:transition-none",
               collapsed && "-rotate-90",
             )}
           />
-          <EnvironmentMachineIcon
-            kind={host.machineKind}
-            aria-hidden
-            className="size-3.5 shrink-0 text-sidebar-muted-foreground"
-          />
+          {host.machineKind !== "server" ? (
+            <EnvironmentMachineIcon
+              kind={host.machineKind}
+              aria-hidden
+              className="size-3.5 shrink-0 text-sidebar-muted-foreground"
+            />
+          ) : null}
           <span
             data-aggregate-title-slot
             className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
@@ -111,7 +113,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
             <span
               data-aggregate-title
               className={cn(
-                "min-w-0 truncate font-semibold",
+                "min-w-0 truncate text-sm font-medium",
                 host.online ? "text-sidebar-foreground" : "text-sidebar-muted-foreground",
               )}
             >

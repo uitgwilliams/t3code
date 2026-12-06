@@ -655,32 +655,32 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       )!;
 
     const idleRow = rowFor(idlePm.id);
-    const idleBg = getComputedStyle(idleRow).backgroundColor;
+    const idleBg = getComputedStyle(idleRow).backgroundImage;
     expect(idleRow.getAttribute("data-lead-attention")).toBeNull();
-    expect(idleRow.className).not.toContain("bg-warning-surface");
+    expect(idleRow.className).not.toContain("sidebar-row-attention");
     expect(idleRow.className).not.toContain("ring-warning/40");
 
     for (const thread of [approvalPm, inputPm, requestPm, limitedPm]) {
       const row = rowFor(thread.id);
       expect(row.getAttribute("data-lead-attention")).toBe("true");
-      expect(row.className).toContain("bg-warning-surface");
-      expect(row.className).toContain("ring-warning/40");
-      expect(getComputedStyle(row).backgroundColor).not.toBe(idleBg);
+      expect(row.className).toContain("sidebar-row-attention");
+      expect(row.className).not.toContain("ring-warning");
+      expect(getComputedStyle(row).backgroundImage).not.toBe(idleBg);
     }
 
     const rollupRow = rowFor(subagentRollupPm.id);
     expect(rollupRow.getAttribute("data-lead-attention")).toBeNull();
-    expect(rollupRow.className).not.toContain("bg-warning-surface");
+    expect(rollupRow.className).not.toContain("sidebar-row-attention");
     expect(rollupRow.className).not.toContain("ring-warning/40");
-    expect(getComputedStyle(rollupRow).backgroundColor).toBe(idleBg);
+    expect(getComputedStyle(rollupRow).backgroundImage).toBe(idleBg);
 
     const activeRow = rowFor(activeInputPm.id);
     expect(activeRow.getAttribute("data-lead-attention")).toBe("true");
-    expect(activeRow.className).toContain("bg-sidebar-row-active");
-    expect(activeRow.className).toContain("ring-warning/40");
+    expect(activeRow.className).toContain("sidebar-row-attention-selected");
+    expect(activeRow.className).not.toContain("ring-warning");
   });
 
-  it("renders the computed amber attention ring on active and selected PM rows in both light and dark themes", async () => {
+  it("renders distinct frosted surfaces for selected, attention, and selected attention in light and dark", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -774,23 +774,23 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     const activeAttentionRow = rowFor(activeAttentionPm.id);
     const selectedAttentionRow = rowFor(selectedAttentionPm.id);
 
-    // Light theme: amber ring must override light:ring-sidebar-border/70 on active and selected rows.
-    document.documentElement.classList.remove("dark");
-    const lightExpectedRing = getComputedStyle(inactiveAttentionRow).boxShadow;
-    const lightActiveIdleRing = getComputedStyle(activeIdleRow).boxShadow;
-    expect(lightExpectedRing).not.toBe("none");
-    expect(lightExpectedRing).not.toBe(lightActiveIdleRing);
-    expect(getComputedStyle(activeAttentionRow).boxShadow).toBe(lightExpectedRing);
-    expect(getComputedStyle(selectedAttentionRow).boxShadow).toBe(lightExpectedRing);
-
-    // Dark theme: amber ring still applies to active and selected rows.
-    document.documentElement.classList.add("dark");
-    const darkExpectedRing = getComputedStyle(inactiveAttentionRow).boxShadow;
-    const darkActiveIdleRing = getComputedStyle(activeIdleRow).boxShadow;
-    expect(darkExpectedRing).not.toBe("none");
-    expect(darkExpectedRing).not.toBe(darkActiveIdleRing);
-    expect(getComputedStyle(activeAttentionRow).boxShadow).toBe(darkExpectedRing);
-    expect(getComputedStyle(selectedAttentionRow).boxShadow).toBe(darkExpectedRing);
+    for (const dark of [false, true]) {
+      document.documentElement.classList.toggle("dark", dark);
+      const active = getComputedStyle(activeIdleRow);
+      const attention = getComputedStyle(inactiveAttentionRow);
+      const activeAttention = getComputedStyle(activeAttentionRow);
+      const selectedAttention = getComputedStyle(selectedAttentionRow);
+      expect(active.backgroundImage).toContain("linear-gradient");
+      expect(attention.backgroundImage).toContain("rgba(242, 184, 75");
+      expect(activeAttention.backgroundImage).not.toBe(attention.backgroundImage);
+      expect(activeAttention.backgroundImage).not.toBe(active.backgroundImage);
+      expect(selectedAttention.backgroundImage).toBe(activeAttention.backgroundImage);
+      expect(activeAttention.boxShadow).toContain("inset");
+      expect(activeAttention.boxShadow).not.toBe(attention.boxShadow);
+      expect(activeAttention.backdropFilter).toBe("none");
+      expect(activeAttention.animationName).toBe("none");
+      expect(activeAttentionRow.className).not.toContain("ring-warning");
+    }
   });
 
   it("skips usePrimaryEnvironmentId subscriptions when Sidebar resolves hideHostIcon explicitly", async () => {
@@ -1000,11 +1000,14 @@ describe("SidebarThreadRow project folder rows", () => {
         const titleRect = title.getBoundingClientRect();
         const rowRect = row.getBoundingClientRect();
 
-        // Dedicated slot before the title: zero overlap, same horizontal line, identical title x-offset as idle.
+        // The status uses the leading slot only when present on a General thread.
         expect(badgeRect.width).toBeGreaterThan(0);
         expect(titleRect.width).toBeGreaterThan(0);
         expect(badgeRect.right).toBeLessThanOrEqual(titleRect.left);
-        expect(Math.abs(titleRect.left - idleTitleLeft)).toBeLessThanOrEqual(0.5);
+        expect(titleRect.left - idleTitleLeft).toBeCloseTo(
+          folder === "General host" ? badgeRect.width + 6 : 0,
+          0,
+        );
         expect(Math.abs(centerY(badge) - centerY(title))).toBeLessThanOrEqual(4);
         expect(Math.abs(centerY(badge) - centerY(row))).toBeLessThanOrEqual(4);
         // No trailing vertical gap inside the li below the row.
@@ -1016,7 +1019,7 @@ describe("SidebarThreadRow project folder rows", () => {
       expect(idleRow.querySelector('[role="img"]')).toBeNull();
       expect(idleRow.querySelector("svg.lucide-message-circle")).toBeNull();
 
-      // Opening the unread Done thread clears its badge without shifting its title.
+      // Opening the unread Done thread clears its badge and closes the gap.
       await screen.rerender(
         renderRows({
           ...doneThread,
@@ -1166,15 +1169,15 @@ describe("SidebarThreadRow project folder rows", () => {
             <SidebarThreadRow
               {...makeRowProps(hiddenHostThread)}
               variant="folder"
-              environmentLabel="uit-gwserver"
-              environmentMachine="server"
+              environmentLabel="uit-gwmbp"
+              environmentMachine="laptop"
               hideHostIcon
             />
             <SidebarThreadRow
               {...makeRowProps(visibleHostThread)}
               variant="folder"
-              environmentLabel="uit-gwserver"
-              environmentMachine="server"
+              environmentLabel="uit-gwmbp"
+              environmentMachine="laptop"
             />
           </ul>
         </SharedTooltipProvider>
@@ -1188,11 +1191,11 @@ describe("SidebarThreadRow project folder rows", () => {
       `[data-thread-item$=":${visibleHostThread.id}"] [data-sidebar-row]`,
     )!;
 
-    expect(hiddenRow.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
-    expect(visibleRow.querySelector('[role="img"][aria-label="uit-gwserver"]')).not.toBeNull();
+    expect(hiddenRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
+    expect(visibleRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).not.toBeNull();
 
     await userEvent.hover(hiddenRow);
-    await expect.element(page.getByText("uit-gwserver", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("uit-gwmbp", { exact: true })).toBeVisible();
   });
 });
 
@@ -1338,7 +1341,7 @@ describe("SidebarThreadRow pin controls", () => {
       assertNoPinButtons(row);
       const beforeLeft = titleEl.getBoundingClientRect().left;
 
-      await userEvent.hover(row);
+      await userEvent.hover(row, { position: { x: 10, y: 5 } });
 
       assertNoPinButtons(row);
       const afterLeft = titleEl.getBoundingClientRect().left;
@@ -1673,15 +1676,7 @@ describe("SidebarThreadRow host icon placement and default host", () => {
     const macRow = screen.container.querySelector<HTMLElement>(
       `[data-thread-item$=":${macThread.id}"] [data-sidebar-row]`,
     )!;
-    // Configured default host (MacBook) shows no icon; Server now shows its icon before the title.
     expect(macRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
-    const serverHostIcon = serverRow.querySelector<HTMLElement>(
-      '[role="img"][aria-label="uit-gwserver"]',
-    )!;
-    expect(serverHostIcon).not.toBeNull();
-    const serverTitle = screen.getByText("Server thread", { exact: true }).element();
-    expect(serverHostIcon.getBoundingClientRect().right).toBeLessThanOrEqual(
-      serverTitle.getBoundingClientRect().left + 1,
-    );
+    expect(serverRow.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
   });
 });

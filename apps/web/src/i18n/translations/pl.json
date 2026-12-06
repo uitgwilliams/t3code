@@ -4029,7 +4029,7 @@
   "16fdda75ed209332": "Środowisko nie ma sesji.",
   "73697a9ce78c8797": "Środowisko źródłowe nie jest połączone.",
   "a4737907fab5726a": "Folder wątków bez projektu nie dotarł jeszcze na to urządzenie. Spróbuj ponownie.",
-  "6a34c0d17c259cc9": "Brak projektu",
+  "236a3358c0e50ed0": "Ogólne",
   "c4b7304c1507325a": [
     [
       "count",
@@ -8712,6 +8712,7 @@
   ],
   "a23adc330fb9a3a3": "Pokaż mniej",
   "b81a0782242b4583": "Projekty",
+  "ebcd2fee1444e5c5": "Kierownicy projektów",
   "1c8202dc72ed807c": "Przypięte",
   "3b9253caa570fffe": "Aktywne",
   "abfca5724188e907": "Pracujące",
@@ -12000,7 +12001,7 @@
   "2df76011417604dd": "Ten wątek będzie kontynuowany w pustym folderze. Historia rozmowy zostanie tutaj.",
   "9ed416604a3e6a5f": "Historia rozmowy zostanie w wątku. Pliki pozostaną w bieżącym folderze.",
   "6837963e9a802a65": "Bieżący folder",
-  "cf13d3cec58613fb": "Brak projektu",
+  "237ee24b10552041": "Ogólne",
   "7ac4455553fe632a": "Kontynuuj",
   "dbdefddd97dbdbac": "Przenieś wątek",
   "2eb5dc55455e0d27": "(pusta odpowiedź)",
@@ -22594,7 +22595,6 @@
   "5145e5f0cbd6a98b": "Ten checkout nie jest już dostępny w wybranym projekcie i środowisku.",
   "a1b1741582304d10": "Ten projekt nie ma checkoutu w tym środowisku.",
   "0ece23c84a555473": "Środowisko tego checkoutu nie jest już dostępne.",
-  "236a3358c0e50ed0": "Ogólne",
   "009cca2f3dd7fb4d": "Czat",
   "057b5e3a90013be0": "Diffy i pull requesty",
   "6cc80e231e32f6d3": "Skróty klawiszowe",
@@ -23028,18 +23028,6 @@
   "3289313a9cc92802": "Gotowe",
   "49765aff5820ce4a": "Rozwiń lub zwiń grupę wątku głównego",
   "93377b092899bdb7": "Brak wątku głównego",
-  "d95855c349d15cb6": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " wątek"],
-        "few": [["count"], " wątki"],
-        "many": [["count"], " wątków"],
-        "other": [["count"], " wątków"]
-      }
-    ]
-  ],
   "e2d530b6975f1016": "Ukryj powiadomienie o aktualizacji dostawcy",
   "3cef7762c22f5fb1": "Ukryj do zmiany stanu dostawcy",
   "689aaab6a2ebc383": ["Nowy wątek (", ["shortcut"], ")"],
@@ -23116,6 +23104,8 @@
   "900f49caecae46fd": "Subagent w procesie",
   "7be59a0cb77e6f86": "Subagent w procesie (bez własnego wątku). Znika ok. 5 min po zakończeniu",
   "2e39e8c8279662d7": "Obudź wątek teraz",
+  "53e877b0527d6e88": "Biurko",
+  "97d5f4d69a5713bc": ["Biurko · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Wątek główny projektu",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],

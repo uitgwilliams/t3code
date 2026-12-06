@@ -1,3 +1,4 @@
+import { isDeskProject } from "@t3tools/client-runtime/state/threads";
 import { useShallow } from "zustand/react/shallow";
 import {
   LeadMissingBadge,
@@ -539,6 +540,11 @@ function useSidebarProjectScope(
   };
 }
 
+function sidebarFolderSection(group: SidebarProjectSnapshot) {
+  if (group.pinned && !group.archived) return "pinned";
+  return isGeneralFolderGroup(group) ? "general" : "project";
+}
+
 function useSidebarThreads(input: {
   readonly projectScopeKey: string | null;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
@@ -644,7 +650,7 @@ function useSidebarThreads(input: {
     resolvedLeadProjectKeys,
     folderLeadKeys,
     folderProjectKeys,
-    unpinnedFolderLeads,
+    pmThreads,
     partition,
     folders,
     leadGroups,
@@ -775,9 +781,9 @@ function useSidebarThreads(input: {
         generalHosts: null,
       };
     }) ?? null;
-  const folderThreads = (general: boolean) =>
+  const folderThreads = (section: ReturnType<typeof sidebarFolderSection>) =>
     projectFolders?.flatMap((folder) =>
-      isGeneralFolderGroup(folder.group) === general ? folder.threads : [],
+      sidebarFolderSection(folder.group) === section ? folder.threads : [],
     ) ?? [];
   const leadDisplay = new Map(
     [...leadGroups.byLead].map(([key, group]) => {
@@ -801,17 +807,22 @@ function useSidebarThreads(input: {
       const display = leadDisplay.get(projectLeadThreadKey(thread));
       return display ? [thread, ...display.visibleThreads] : [thread];
     });
+  const topThreads = [
+    ...visibleRows(pmThreads),
+    ...visibleRows(pinnedThreads),
+    ...visibleRows(folderThreads("pinned")),
+  ];
+  const topThreadKeys = [...new Set(topThreads.map(threadShellKey))];
   const navigableThreads = [
     ...new Map(
       [
-        ...visibleRows(pinnedThreads),
+        ...topThreads,
         ...(projectFolders === null
           ? visibleRows(activeThreads)
           : [
-              ...visibleRows(unpinnedFolderLeads),
-              ...visibleRows(folderThreads(true)),
+              ...visibleRows(folderThreads("general")),
               ...visibleRows(unfolderedActiveThreads),
-              ...visibleRows(folderThreads(false)),
+              ...visibleRows(folderThreads("project")),
             ]),
         ...visibleRows(visibleWorkingThreads),
         ...visibleRows(visibleSnoozedThreads),
@@ -821,6 +832,7 @@ function useSidebarThreads(input: {
   ];
   const sectionByThreadKey = new Map<string, SidebarSection>();
   for (const [list, section] of [
+    [pmThreads, "active"],
     [pinnedThreads, "pinned"],
     [partition.activeThreads, "active"],
     [partition.workingThreads, "working"],
@@ -836,7 +848,8 @@ function useSidebarThreads(input: {
     settledThreads,
     configuredProjects,
     resolvedLeadProjectKeys,
-    unpinnedFolderLeads,
+    pmThreads,
+    topThreadKeys,
     unfolderedActiveThreads,
     leadGroups,
     leadDisplay,
@@ -862,6 +875,7 @@ function useSidebarThreads(input: {
     threads,
     workingShelfEnabled,
     searchableThreads: [
+      ...pmThreads,
       ...pinnedThreads,
       ...partition.activeThreads,
       ...partition.workingThreads,
@@ -966,7 +980,7 @@ function useSidebarThreadPlan(
     visibleCount: settledVisibleCount,
   });
   const { isListed } = olderSettledShelf;
-  const partition = partitionSidebarThreads({
+  const basePartition = partitionSidebarThreads({
     threads,
     projects,
     scopedProjectKeys,
@@ -979,7 +993,6 @@ function useSidebarThreadPlan(
     clockKey,
   });
 
-  const { pinnedThreads } = partition;
   const configuredProjects = projects.filter(
     (project): project is typeof project & { leadThreadId: ThreadId } =>
       project.leadThreadId != null &&
@@ -988,20 +1001,42 @@ function useSidebarThreadPlan(
   );
   const resolvedLeadEntries = configuredProjects.flatMap((project) => {
     const lead = resolveProjectLead(project, threads);
-    return lead === undefined ? [] : [[`${project.environmentId}:${project.id}`, lead] as const];
+    return lead === undefined ? [] : [[project, lead] as const];
   });
-  const resolvedLeads = resolvedLeadEntries.map(([, lead]) => lead);
-  const resolvedLeadProjectKeys = new Set(resolvedLeadEntries.map(([key]) => key));
-  const folderLeadRows = folderGroups === null ? EMPTY_THREADS : resolvedLeads;
-  const folderLeadKeys = new Set(folderLeadRows.map(projectLeadThreadKey));
-  const pinnedLeadKeys = new Set(pinnedThreads.map(projectLeadThreadKey));
-  const unpinnedFolderLeads = folderLeadRows.filter(
-    (lead) => !pinnedLeadKeys.has(projectLeadThreadKey(lead)),
+  const resolvedLeadProjectKeys = new Set(
+    resolvedLeadEntries.map(([project]) => `${project.environmentId}:${project.id}`),
   );
+  const folderLeadKeys = new Set(resolvedLeadEntries.map(([, lead]) => projectLeadThreadKey(lead)));
+  const deskKeys = new Set(
+    resolvedLeadEntries
+      .filter(([project]) => isDeskProject(project))
+      .map(([, lead]) => projectLeadThreadKey(lead)),
+  );
+  const pinnedLeadKeys = new Set(basePartition.pinnedThreads.map(projectLeadThreadKey));
+  const orderedLeads = [
+    ...basePartition.pinnedThreads.filter((thread) =>
+      folderLeadKeys.has(projectLeadThreadKey(thread)),
+    ),
+    ...resolvedLeadEntries
+      .map(([, lead]) => lead)
+      .filter((lead) => !pinnedLeadKeys.has(projectLeadThreadKey(lead))),
+  ];
+  const pmThreads = [
+    ...orderedLeads.filter((thread) => deskKeys.has(projectLeadThreadKey(thread))),
+    ...orderedLeads.filter((thread) => !deskKeys.has(projectLeadThreadKey(thread))),
+  ];
   const withoutFolderLeads = (rows: readonly EnvironmentThreadShell[]) =>
     folderLeadKeys.size === 0
       ? rows
       : rows.filter((row) => !folderLeadKeys.has(projectLeadThreadKey(row)));
+  const partition = {
+    ...basePartition,
+    pinnedThreads: withoutFolderLeads(basePartition.pinnedThreads),
+    activeThreads: withoutFolderLeads(basePartition.activeThreads),
+    draggableThreadKeys: new Set(
+      [...basePartition.draggableThreadKeys].filter((key) => !folderLeadKeys.has(key)),
+    ),
+  };
   const settledCandidates = withoutFolderLeads(partition.settledThreads);
   const workingCandidates = withoutFolderLeads(partition.workingThreads);
   const snoozedCandidates = withoutFolderLeads(partition.snoozedThreads);
@@ -1073,8 +1108,8 @@ function useSidebarThreadPlan(
     configuredProjects.length === 0
       ? []
       : [
-          ...pinnedThreads,
-          ...unpinnedFolderLeads,
+          ...partition.pinnedThreads,
+          ...pmThreads,
           ...(folders === null
             ? partition.activeThreads
             : folders.flatMap(({ sorted, retained, showAll, previewCount }) =>
@@ -1102,7 +1137,7 @@ function useSidebarThreadPlan(
     resolvedLeadProjectKeys,
     folderLeadKeys,
     folderProjectKeys,
-    unpinnedFolderLeads,
+    pmThreads,
     partition,
     folders,
     leadGroups,
@@ -1844,7 +1879,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     settledThreads,
     configuredProjects,
     resolvedLeadProjectKeys,
-    unpinnedFolderLeads,
+    pmThreads,
+    topThreadKeys,
     unfolderedActiveThreads,
     leadGroups,
     leadDisplay,
@@ -2098,11 +2134,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeDraftIdForRows,
     draftTerminalLabels,
   );
-  // Draft rows sit above the threads, so jumps and traversal reach them first.
-  // Search hides them, so they drop out while it is open.
+  // Drafts follow the pinned area. Search hides them from keyboard navigation.
   const listedDraftIds = isSearchingThreads ? EMPTY_DRAFT_IDS : draftIds;
   const draftIdByRowKey = new Map<string, DraftId>(listedDraftIds.map((id) => [`draft:${id}`, id]));
-  const orderedRowKeys = [...draftIdByRowKey.keys(), ...orderedThreadKeys];
+  const orderedRowKeys = [
+    ...topThreadKeys,
+    ...draftIdByRowKey.keys(),
+    ...orderedThreadKeys.slice(topThreadKeys.length),
+  ];
   const routeDraftRowKey = `draft:${routeDraftIdForRows}`;
   const visibleRouteThreadKey =
     routeThreadKey !== null && threadByKey.has(routeThreadKey)
@@ -2677,7 +2716,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     JSON.parse(confirmedMissingLeadProjectKeys) as readonly string[],
   );
 
-  const hasProjectFolders = projectFolders !== null && projectFolders.length > 0;
+  const hasProjectFolders =
+    projectFolders?.some(({ group }) => sidebarFolderSection(group) !== "pinned") ?? false;
+  const hasPinnedFolders =
+    projectFolders?.some(({ group }) => sidebarFolderSection(group) === "pinned") ?? false;
   const sidebarListItemsFresh = ((): readonly SidebarListItem[] => {
     const rowsOf = (
       list: readonly EnvironmentThreadShell[],
@@ -2690,7 +2732,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     // Boring mode keeps a pinned open project or one the user filtered to, so it can start a thread.
     if (
       !hasProjectFolders &&
-      unpinnedFolderLeads.length === 0 &&
+      !hasPinnedFolders &&
+      draftIds.length === 0 &&
+      pmThreads.length === 0 &&
       pinnedThreads.length +
         activeThreads.length +
         workingThreads.length +
@@ -2746,7 +2790,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Only order, section, or draft changes need layout reads and motion.
   const listMotionLayoutKey = [
     sidebarListItemsKey,
-    unpinnedFolderLeads.map(threadShellKey).join(","),
+    pmThreads.map(threadShellKey).join(","),
     unfolderedActiveThreads.map(threadShellKey).join(","),
     [...leadDisplay]
       .map(
@@ -2757,7 +2801,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     projectFolders
       ?.map(
         (folder) =>
-          `${folder.group.projectKey}:${folder.canShowLess}:${folder.threads.map(threadShellKey).join(",")}`,
+          `${folder.group.projectKey}:${sidebarFolderSection(folder.group)}:${folder.canShowLess}:${folder.threads.map(threadShellKey).join(",")}`,
       )
       .join("\n") ?? "",
     visibleDraftSessionCount,
@@ -2823,7 +2867,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     return createSidebarCollisionDetection(
       (id) => {
         const target = resolveSidebarDropTarget(sidebarListItems, draggedThreadKey, id);
-        if (target === null) return false;
+        if (target === null || (projectFolders !== null && target.section !== "pinned"))
+          return false;
         return (
           planSidebarThreadDrop({
             activeKey: draggedThreadKey,
@@ -2849,7 +2894,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     );
   })();
   const handleThreadDragEnd = (event: DragEndEvent) => {
-    if (projectFolders !== null) return;
     const activeKey = String(event.active.id);
     const activeSection = sectionByThreadKey.get(activeKey);
     const target =
@@ -2857,7 +2901,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         ? null
         : resolveSidebarDropTarget(sidebarListItems, activeKey, String(event.over.id));
     const activeThread = threadByKey.get(activeKey);
-    if (activeSection === undefined || target === null || activeThread === undefined) return;
+    if (
+      activeSection === undefined ||
+      target === null ||
+      activeThread === undefined ||
+      (projectFolders !== null && target.section !== "pinned")
+    )
+      return;
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     const plan = planSidebarThreadDrop({
       activeKey,
@@ -4199,7 +4249,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
           {!isSearchingThreads &&
           !hasProjectFolders &&
-          unpinnedFolderLeads.length === 0 &&
+          !hasPinnedFolders &&
+          pmThreads.length === 0 &&
           visibleDraftSessionCount === 0 &&
           pinnedThreads.length +
             activeThreads.length +
@@ -4314,7 +4365,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             sortableId={threadKey}
                             contextDrag={isContextDrag}
                             sortableDisabled={
-                              nested ||
+                              (nested && nestedHub?.kind !== "general_thread") ||
                               renamingThreadKey === threadKey ||
                               !draggableThreadKeys.has(threadKey) ||
                               optimisticDrop !== null
@@ -4431,22 +4482,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         );
                       };
                       const from = isContextDrag ? null : (dragState?.activeSection ?? null);
-                      const items: ReactNode[] = [
-                        <SidebarDraftBlock
-                          key="draft-sessions"
-                          draftIds={draftIds}
-                          routeDraftComposer={routeDraftComposer}
-                          terminalLabels={draftTerminalLabels}
-                          jumpLabelByDraftId={draftJumpLabelById}
-                          projectByKey={projectByKey}
-                          projectIconFallbacksByKey={projectIconFallbacksByKey}
-                          projectDisplayNameByKey={projectDisplayNameByKey}
-                          routeDraftId={routeDraftIdForRows}
-                          layout={rowLayout}
-                          onNavigateToDraft={navigateToDraft}
-                          onDraftContextMenu={handleDraftContextMenu}
-                        />,
-                      ];
+                      const items: ReactNode[] = [];
                       const { byLead, warnings } = leadGroups;
                       const renderLeadAwareRow = (
                         thread: EnvironmentThreadShell,
@@ -4538,9 +4574,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           />
                         );
                       };
-                      const renderFolders = (general: boolean) => {
+                      const renderFolders = (section: ReturnType<typeof sidebarFolderSection>) => {
                         for (const folder of projectFolders ?? []) {
-                          if (isGeneralFolderGroup(folder.group) !== general) continue;
+                          if (sidebarFolderSection(folder.group) !== section) continue;
+                          const general = isGeneralFolderGroup(folder.group);
                           const folderRow = sidebarFolderRowId(folder.group.projectKey);
                           const folderEnvironmentIds =
                             folder.generalHosts === null
@@ -4587,12 +4624,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               group={folder.group}
                               collapsed={folder.collapsed}
                               allThreads={folder.allThreads}
-                              hiddenThreads={folder.hiddenThreads}
                               hosts={hosts}
                               defaultEnvironmentId={defaultEnvironmentId}
                               showFolderIcon={general}
-                              hideSubtitle={general}
-                              hideCount={general}
                               leadMissing={folder.group.memberProjects.some((project) =>
                                 confirmedMissingLeadProjects.has(
                                   `${project.environmentId}:${project.id}`,
@@ -4812,24 +4846,44 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 key="projects-section-heading"
                                 className={cn(
                                   "list-none px-2 pb-1 text-xs font-medium text-sidebar-muted-foreground",
-                                  pinnedThreads.length + unpinnedFolderLeads.length > 0
-                                    ? "pt-2.5"
-                                    : "pt-1.5",
+                                  pinnedThreads.length + pmThreads.length > 0 ? "pt-2.5" : "pt-1.5",
                                 )}
                               >
                                 {gt({ context: "sidebar section" })`Projects`}
                               </li>,
                             );
                           }
-                          renderFolders(true);
+                          renderFolders("general");
                           for (const thread of unfolderedActiveThreads) {
                             items.push(renderLeadAwareRow(thread, "active"));
                           }
-                          renderFolders(false);
+                          renderFolders("project");
                           continue;
                         }
                         switch (item.marker) {
                           case "pinned-header":
+                            if (pmThreads.length > 0) {
+                              items.push(
+                                <li
+                                  key="pm-section-heading"
+                                  className="list-none px-2 pt-1.5 pb-1 text-xs font-medium text-sidebar-muted-foreground"
+                                >
+                                  {gt({ context: "sidebar section" })`PMs`}
+                                </li>,
+                              );
+                              for (const lead of pmThreads) {
+                                const key = threadShellKey(lead);
+                                const section =
+                                  lead.pinnedAt != null
+                                    ? "pinned"
+                                    : snoozedThreadKeys.has(key)
+                                      ? "snoozed"
+                                      : settledThreadKeys.has(key)
+                                        ? "settled"
+                                        : "active";
+                                items.push(renderLeadAwareRow(lead, section, undefined, false));
+                              }
+                            }
                             items.push(
                               <SidebarDragBoundary
                                 key="pinned-header"
@@ -4839,10 +4893,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 isDropTarget={dragTargetSection === "pinned"}
                               />,
                             );
-                            if (
-                              from === null &&
-                              (pinnedThreads.length > 0 || unpinnedFolderLeads.length > 0)
-                            ) {
+                            if (from === null && (pinnedThreads.length > 0 || hasPinnedFolders)) {
                               items.push(
                                 <li
                                   key="pinned-section-heading"
@@ -4854,15 +4905,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             }
                             break;
                           case "pinned-divider":
-                            for (const lead of unpinnedFolderLeads) {
-                              const key = threadShellKey(lead);
-                              const section = snoozedThreadKeys.has(key)
-                                ? "snoozed"
-                                : settledThreadKeys.has(key)
-                                  ? "settled"
-                                  : "active";
-                              items.push(renderLeadAwareRow(lead, section, undefined, false));
-                            }
+                            renderFolders("pinned");
+                            items.push(
+                              <SidebarDraftBlock
+                                key="draft-sessions"
+                                draftIds={draftIds}
+                                routeDraftComposer={routeDraftComposer}
+                                terminalLabels={draftTerminalLabels}
+                                jumpLabelByDraftId={draftJumpLabelById}
+                                projectByKey={projectByKey}
+                                projectIconFallbacksByKey={projectIconFallbacksByKey}
+                                projectDisplayNameByKey={projectDisplayNameByKey}
+                                routeDraftId={routeDraftIdForRows}
+                                layout={rowLayout}
+                                onNavigateToDraft={navigateToDraft}
+                                onDraftContextMenu={handleDraftContextMenu}
+                              />,
+                            );
                             items.push(
                               <SidebarDragBoundary
                                 key="pinned-divider"
