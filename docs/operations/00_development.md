@@ -45,6 +45,14 @@ With `origin` on the mirror, use `src` instead of `gh`. PRs into `main` still me
 - **Sharing:** `vp run dev --share` exposes the web port over Tailscale and prints a pairing URL. Add `--built` to serve `apps/web/dist` via `vp build --watch` (no HMR, faster over slow links). Never set `VITE_HTTP_URL` or `VITE_WS_URL` in dev—Vite proxies `/api` and `/ws` single-origin.
 - **Startup profiling:** `vp run profile:startup` captures the first 20 s of Node processes under `.t3/startup-profiles/<timestamp>`.
 
+### Isolated test state
+
+Never start a dev server on a raw copy of `~/.t3/userdata/statev2.sqlite` or link its SQLite files into a dev home. Copied runs and provider sessions can resume real agents with real credentials and push, merge, or install. For UI and behavior fixtures, start with fresh isolated `.t3` state and use `Replay (dev)`. To test with history, stop dev and run `vp run migrate-dev-db` from the worktree.
+
+If you need a manually sanitized copy, edit the isolated copy with dev stopped. Drop unfinished runs or make them terminal and remove startup recovery work, including usage-limit recovery, unread steering messages, and pending delegated results. Clear provider runtime state, retire live provider sessions and their bindings, and remove scheduled tasks, pending webhooks, effect outbox entries, launch workflows, PR watches, peer links, and project `runOnSettle` flags. Check for legacy `state.sqlite` if `statev2.sqlite` is absent.
+
+Start fixture servers with `HOME` and `T3CODE_HOME` pointing at isolated directories without real provider credentials. Verify that startup and the test flow spawn no real `claude`, `codex`, or `antigravity` child processes.
+
 ### Replay provider
 
 `vp run dev` registers `Replay (dev)` ([dev-replay-agent.ts](../../apps/server/scripts/dev-replay-agent.ts)), a local ACP agent that streams recorded transcripts without calling a paid model. Add scenarios under `SCENARIOS` pointing at a generic ACP fixture (`registry_transcript.ndjson`) or a file in `apps/server/scripts/dev-replay`.
