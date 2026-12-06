@@ -44,13 +44,13 @@ export function DefaultEnvironmentSetting({
 
   const statusLabelFor = (environment: EnvironmentPresentation): string | null => {
     if (environment.connection.phase === "unsupported") {
-      return gt("Client not supported");
+      return gt`Client not supported`;
     }
     if (environment.entry.enabled === false) {
-      return gt("Off", { $context: "environment switched off" });
+      return gt({ context: "environment switched off" })`Off`;
     }
     if (environment.connection.phase !== "connected") {
-      return gt("Offline");
+      return gt`Offline`;
     }
     return null;
   };
@@ -71,8 +71,8 @@ export function DefaultEnvironmentSetting({
           (environment) => environment.environmentId === fallbackEnvironmentId,
         ) ?? null);
   const autoLabel = fallbackEnvironment
-    ? gt("Automatic ({host})", { host: fallbackEnvironment.label })
-    : gt("Automatic", { $context: "default host setting" });
+    ? gt`Automatic (${{ host: fallbackEnvironment.label }})`
+    : gt({ context: "default host setting" })`Automatic`;
 
   const configuredPresent =
     configuredEnvironmentId !== null &&
@@ -95,9 +95,7 @@ export function DefaultEnvironmentSetting({
       <SettingsRow
         id={id}
         title={title}
-        description={gt(
-          "Used by default for new General threads. Threads on this host omit the host icon in the sidebar.",
-        )}
+        description={gt`Used by default for new General threads. Threads on this host omit the host icon in the sidebar.`}
         control={
           <Select
             items={items}

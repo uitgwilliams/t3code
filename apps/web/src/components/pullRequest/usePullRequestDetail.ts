@@ -107,7 +107,9 @@ export function usePullRequestDetail(
     checksQuery.data,
     checksQuery.dataUpdatedAt >= detailQuery.dataUpdatedAt,
   );
-  const observedSummary = useSharedPullRequestSummary(environmentId, reference);
+  const observedSummary = useSharedPullRequestSummary(environmentId, reference, {
+    restoreDetail: true,
+  });
   const liveChecks = liveDetail?.checks ?? [];
   const observedHeadSha = checksQuery.data?.headSha ?? liveDetail?.headSha;
   const [observedHead, setObservedHead] = useState<ObservedPullRequestHead>(() => ({

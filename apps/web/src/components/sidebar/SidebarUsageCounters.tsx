@@ -67,16 +67,8 @@ function Counter({
     (spent ? counter.window.usedPercent : counter.window.remainingPercent) / 100,
   );
   const label = spent
-    ? gt("{provider} · {window} · {percent} spent", {
-        provider,
-        window: usageWindowLabel(counter.window, m),
-        percent,
-      })
-    : gt("{provider} · {window} · {percent} remaining", {
-        provider,
-        window: usageWindowLabel(counter.window, m),
-        percent,
-      });
+    ? gt`${{ provider }} · ${{ window: usageWindowLabel(counter.window, m) }} · ${{ percent }} spent`
+    : gt`${{ provider }} · ${{ window: usageWindowLabel(counter.window, m) }} · ${{ percent }} remaining`;
   const nowMinute = useNowMinute();
   const reset = nextSidebarUsageReset(counter.window, Date.parse(`${nowMinute}Z`));
   const resetsAt = reset ? formatDateTimeTimestamp(reset, timestampFormat) : "";
@@ -160,7 +152,7 @@ export function SidebarUsageCounters({
         [
           {
             id: "auto-order",
-            label: gt("Auto-order by remaining"),
+            label: gt`Auto-order by remaining`,
             checked: preferences.autoOrder,
           },
         ],

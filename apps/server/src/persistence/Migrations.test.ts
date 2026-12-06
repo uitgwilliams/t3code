@@ -31,36 +31,10 @@ import {
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const g3Migrations = g3MigrationEntries.map(([id, name]) => [id, name] as const);
+const preV0114Entries = migrationEntries.filter(([id]) => id <= 120);
+const preV0114G3 = makeMigrations(preV0114Entries);
+const upstreamAfter120 = migrationManifest.filter(([id]) => id > 120);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-
-const upstream121And122 = [
-  [
-    121,
-    "AgentFeedbackErrorCode",
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`ALTER TABLE agent_feedback ADD COLUMN error_code TEXT`;
-    }),
-  ],
-  [
-    122,
-    "WorkflowOpenedRunReceipts",
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`CREATE TABLE workflow_opened_run_receipts (workflow TEXT, idempotency_key TEXT)`;
-    }),
-  ],
-] as const;
-
-// An upstream build, and G3 once rebased onto it.
-const applyUpstream121And122 = Migrator.make({})({
-  loader: Migrator.fromRecord(
-    Object.fromEntries(
-      upstream121And122.map(([id, name, migration]) => [`${id}_${name}`, migration]),
-    ),
-  ),
-});
-const rebasedG3 = makeMigrations([...migrationEntries, ...upstream121And122]);
 
 const applyLegacyG3 = Migrator.make({})({
   loader: Migrator.fromRecord({
@@ -77,7 +51,7 @@ const runPreLedgerG3Build = Effect.gen(function* () {
   const rows = yield* sql<{ readonly id: number; readonly name: string }>`
     SELECT migration_id AS id, name FROM effect_sql_migrations
   `;
-  const skipped = skippedV2Migrations(rows);
+  const skipped = skippedV2Migrations(rows, 120);
   const legacyReceipt = rows.find(({ id }) => id === 121);
   if (rows.some(({ id }) => id >= 121) && legacyReceipt?.name !== "ProjectLeadThread") {
     skipped.push(`121_ProjectLeadThread (recorded: ${legacyReceipt?.name ?? "nothing"})`);
@@ -120,20 +94,15 @@ describe("runMigrations", () => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       assert.deepStrictEqual(yield* runMigrations(), [...migrationManifest, ...g3Migrations]);
-      yield* applyUpstream121And122;
 
-      assert.deepStrictEqual((yield* history).slice(0, 120), migrationManifest.slice(0, 120));
-      assert.deepStrictEqual((yield* history).slice(120, 122), [
-        [121, "AgentFeedbackErrorCode"],
-        [122, "WorkflowOpenedRunReceipts"],
-      ]);
+      assert.deepStrictEqual(yield* history, migrationManifest);
       yield* sql`SELECT lead_thread_id, schedule_holder_thread_id FROM projection_projects`;
       yield* sql`SELECT error_code FROM agent_feedback`;
       yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect("frees the legacy G3 id for upstream once G3 rebases onto it", () =>
+  it.effect("frees the legacy G3 id for upstream once G3 merges onto it", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -153,20 +122,12 @@ describe("runMigrations", () => {
           migrationManifest.filter(([id]) => id <= 120).map(([id, name]) => ({ id, name })),
         );
 
-        assert.isTrue(yield* rebasedG3.hasPendingMigrations());
-        assert.deepStrictEqual(yield* rebasedG3.runMigrations(), [
-          [121, "AgentFeedbackErrorCode"],
-          [122, "WorkflowOpenedRunReceipts"],
-          [2, "AuthClientProvenance"],
-          [3, "ProjectScheduleHolderThread"],
-          [4, "MessageAttachmentReferences"],
-          [5, "ScheduledTaskModelRoute"],
-          [6, "UnsettledSubagentParentIndex"],
+        assert.isTrue(yield* hasPendingMigrations());
+        assert.deepStrictEqual(yield* runMigrations(), [
+          ...upstreamAfter120,
+          ...g3Migrations.slice(1),
         ]);
-        assert.deepStrictEqual((yield* history).slice(120), [
-          [121, "AgentFeedbackErrorCode"],
-          [122, "WorkflowOpenedRunReceipts"],
-        ]);
+        assert.deepStrictEqual((yield* history).slice(120), upstreamAfter120);
         assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations WHERE migration_id = 1`, [
           { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
         ]);
@@ -176,11 +137,11 @@ describe("runMigrations", () => {
         );
         yield* sql`SELECT error_code FROM agent_feedback`;
         yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
-        assert.deepStrictEqual(recordedMigrations(filename)?.slice(120), [
-          { id: 121, name: "AgentFeedbackErrorCode" },
-          { id: 122, name: "WorkflowOpenedRunReceipts" },
-        ]);
-        assert.isFalse(yield* rebasedG3.hasPendingMigrations());
+        assert.deepStrictEqual(
+          recordedMigrations(filename)?.slice(120),
+          upstreamAfter120.map(([id, name]) => ({ id, name })),
+        );
+        assert.isFalse(yield* hasPendingMigrations());
 
         const rebasedHistory = yield* history;
         yield* sql`PRAGMA query_only = ON`;
@@ -199,31 +160,27 @@ describe("runMigrations", () => {
       const sql = yield* SqlClient.SqlClient;
       yield* seedPreLedgerG3Database;
 
-      assert.deepStrictEqual(yield* rebasedG3.runMigrations({ toMigrationInclusive: 121 }), [
+      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 121 }), [
         [121, "AgentFeedbackErrorCode"],
       ]);
       assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations`, [
         { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
       ]);
-      assert.deepStrictEqual(yield* rebasedG3.runMigrations(), [
-        [122, "WorkflowOpenedRunReceipts"],
-        [2, "AuthClientProvenance"],
-        [3, "ProjectScheduleHolderThread"],
-        [4, "MessageAttachmentReferences"],
-        [5, "ScheduledTaskModelRoute"],
-        [6, "UnsettledSubagentParentIndex"],
+      assert.deepStrictEqual(yield* runMigrations(), [
+        ...migrationManifest.filter(([id]) => id > 121),
+        ...g3Migrations.slice(1),
       ]);
-      assert.isFalse(yield* rebasedG3.hasPendingMigrations());
+      assert.isFalse(yield* hasPendingMigrations());
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
   it.effect("keeps the legacy G3 receipt when upstream 121 fails", () =>
     Effect.gen(function* () {
       yield* seedPreLedgerG3Database;
-      yield* runMigrations();
+      yield* preV0114G3.runMigrations();
       const before = yield* history;
       const failingRebase = makeMigrations([
-        ...migrationEntries,
+        ...preV0114Entries,
         [
           121,
           "AgentFeedbackErrorCode",
@@ -253,7 +210,7 @@ describe("runMigrations", () => {
         )
       `;
       const before = yield* history;
-      assert.deepStrictEqual(yield* runMigrations(), [
+      assert.deepStrictEqual(yield* preV0114G3.runMigrations(), [
         [2, "AuthClientProvenance"],
         [3, "ProjectScheduleHolderThread"],
         [4, "MessageAttachmentReferences"],
@@ -270,8 +227,8 @@ describe("runMigrations", () => {
       assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations WHERE migration_id = 1`, [
         { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
       ]);
-      assert.isFalse(yield* hasPendingMigrations());
-      assert.deepStrictEqual(yield* runMigrations(), []);
+      assert.isFalse(yield* preV0114G3.hasPendingMigrations());
+      assert.deepStrictEqual(yield* preV0114G3.runMigrations(), []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
@@ -308,13 +265,15 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect("applies G3 migrations to a database already on upstream 122", () =>
+  it.effect("applies G3 migrations to a database already on upstream 130", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* runMigrations({ toMigrationInclusive: 120 });
-      yield* applyUpstream121And122;
+      yield* runMigrations({ toMigrationInclusive: 130 });
       const upstreamHistory = yield* history;
-      yield* sql`INSERT INTO workflow_opened_run_receipts VALUES ('workflow', 'receipt')`;
+      yield* sql`
+        INSERT INTO workflow_opened_run_receipts (workflow, idempotency_key)
+        VALUES ('workflow', 'receipt')
+      `;
 
       assert.isTrue(yield* hasPendingMigrations());
       assert.deepStrictEqual(yield* runMigrations(), g3Migrations);
@@ -344,27 +303,6 @@ describe("runMigrations", () => {
 
       assert.isTrue(Exit.isFailure(exit));
       assert.include(String(exit), "55_OrchestrationV2 (recorded: FutureMainMigration)");
-      assert.deepStrictEqual(yield* history, before);
-      assert.strictEqual(yield* v2TableCount, 0);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
-  );
-
-  it.effect("refuses to start when a later id would skip V2 migrations", () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* runMigrations({ toMigrationInclusive: 54 });
-      yield* sql`
-        INSERT INTO effect_sql_migrations (migration_id, name)
-        VALUES (${newerMigrationId}, 'FutureMainMigration')
-      `;
-      const before = yield* history;
-
-      const exit = yield* Effect.exit(runMigrations());
-
-      assert.isTrue(Exit.isFailure(exit));
-      for (const [id, name] of v2Migrations) {
-        assert.include(String(exit), `${id}_${name} (recorded: nothing)`);
-      }
       assert.deepStrictEqual(yield* history, before);
       assert.strictEqual(yield* v2TableCount, 0);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

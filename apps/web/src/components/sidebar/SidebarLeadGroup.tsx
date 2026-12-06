@@ -3,7 +3,7 @@ import { Fragment, useEffect } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, OrchestrationV2ShellSnapshot, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { T, useGT } from "gt-react";
+import { part, plural, T, useGT } from "gt-react";
 import {
   ChevronDownIcon,
   CircleCheckIcon,
@@ -42,7 +42,7 @@ export function LeadMissingBadge() {
       render={
         <span className="truncate rounded bg-warning/10 px-1.5 text-2xs text-warning-foreground" />
       }
-      label={gt("The configured lead thread could not be found.")}
+      label={gt`The configured lead thread could not be found.`}
     >
       <T>Lead missing</T>
     </SharedTooltipTrigger>
@@ -118,7 +118,7 @@ export function SidebarLeadGroup(props: {
       ? {
           key: "working",
           count: counts.working,
-          label: gt("{count} working", { count: counts.working }),
+          label: gt`${{ count: counts.working }} working`,
           Icon: CircleDashedIcon,
           iconClassName: "text-info-foreground",
         }
@@ -127,7 +127,7 @@ export function SidebarLeadGroup(props: {
       ? {
           key: "waiting",
           count: counts.waiting,
-          label: gt("{count} waiting", { count: counts.waiting }),
+          label: gt`${{ count: counts.waiting }} waiting`,
           Icon: CircleDotDashedIcon,
           iconClassName: "text-muted-foreground",
         }
@@ -136,7 +136,7 @@ export function SidebarLeadGroup(props: {
       ? {
           key: "finished",
           count: counts.finished,
-          label: gt("{count} done", { count: counts.finished }),
+          label: gt`${{ count: counts.finished }} done`,
           Icon: CircleCheckIcon,
           iconClassName: "text-success-foreground",
         }
@@ -145,10 +145,13 @@ export function SidebarLeadGroup(props: {
       ? {
           key: "project-threads",
           count: counts.projectThreads,
-          label: gt(
-            "{count, plural, one {{count} project thread} other {{count} project threads}}",
+          label: gt`${plural(
             { count: counts.projectThreads },
-          ),
+            {
+              one: part`${{ count: counts.projectThreads }} project thread`,
+              other: part`${{ count: counts.projectThreads }} project threads`,
+            },
+          )}`,
           Icon: MessageCircleIcon,
           iconClassName: "text-sidebar-muted-foreground",
         }
@@ -179,7 +182,7 @@ export function SidebarLeadGroup(props: {
     toggle: (
       <button
         type="button"
-        aria-label={gt("Toggle project lead group")}
+        aria-label={gt`Toggle project lead group`}
         aria-expanded={expanded}
         className="-my-1 -ms-1.5 -me-1.5 inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-sm text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         onPointerDown={(event) => event.stopPropagation()}
@@ -259,10 +262,14 @@ export function SidebarLeadGroup(props: {
               className={cn("size-3.5 shrink-0", !showMore && "rotate-180")}
             />
             {showMore
-              ? gt("{count, plural, one {Show {count} more} other {Show {count} more}}", {
-                  count: hiddenCount,
-                })
-              : gt("Show less")}
+              ? gt`${plural(
+                  { count: hiddenCount },
+                  {
+                    one: part`Show ${{ count: hiddenCount }} more`,
+                    other: part`Show ${{ count: hiddenCount }} more`,
+                  },
+                )}`
+              : gt`Show less`}
           </button>
         </li>
       ) : null}

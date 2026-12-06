@@ -17,7 +17,7 @@ import type {
 } from "@t3tools/contracts";
 import { ChevronDownIcon } from "lucide-react";
 import type { AsyncResult } from "effect/reactivity";
-import { useGT, useMessages } from "gt-react";
+import { ordinal, part, plural, useGT, useMessages } from "gt-react";
 import { useState, useSyncExternalStore } from "react";
 
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
@@ -78,33 +78,33 @@ type Entry = ReturnType<typeof entryOf>;
 function stateLabel(state: ThreadCiState, gt: Gt) {
   switch (state) {
     case "waiting":
-      return gt("Waiting for checks");
+      return gt`Waiting for checks`;
     case "none":
-      return gt("No checks reported");
+      return gt`No checks reported`;
     case "draft":
-      return gt("Draft: CI runs when ready");
+      return gt`Draft: CI runs when ready`;
     case "skipped":
-      return gt("Checks skipped");
+      return gt`Checks skipped`;
     case "queued":
-      return gt("CI queued");
+      return gt`CI queued`;
     case "failed":
-      return gt("CI failed");
+      return gt`CI failed`;
     case "passed":
-      return gt("CI passed");
+      return gt`CI passed`;
     case "blocked":
-      return gt("Awaiting approval");
+      return gt`Awaiting approval`;
     case "running":
-      return gt("CI running");
+      return gt`CI running`;
   }
 }
 
 function elapsedLabel(ms: number, gt: Gt, detail = false): string {
   const seconds = Math.max(0, Math.floor(ms / 1_000));
   const minutes = Math.floor(seconds / 60);
-  if (minutes >= 60) return gt("{hours}h", { hours: Math.floor(minutes / 60) });
-  if (minutes === 0) return gt("{seconds}s", { seconds });
-  if (detail) return gt("{minutes}m {seconds}s", { minutes, seconds: seconds % 60 });
-  return gt("{minutes}m", { minutes });
+  if (minutes >= 60) return gt`${{ hours: Math.floor(minutes / 60) }}h`;
+  if (minutes === 0) return gt`${{ seconds }}s`;
+  if (detail) return gt`${{ minutes }}m ${{ seconds: seconds % 60 }}s`;
+  return gt`${{ minutes }}m`;
 }
 
 function isPending(state: ThreadCiState) {
@@ -189,7 +189,7 @@ function CiProgressBar({ percent, compact = false }: { percent: number; compact?
         "h-1.5 shrink-0 overflow-hidden rounded-full border-0 bg-muted accent-info [&::-moz-progress-bar]:bg-info [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:bg-info",
         compact ? "hidden w-10 @sm:block" : "w-10 @sm:w-16",
       )}
-      aria-label={gt("Estimated CI progress")}
+      aria-label={gt`Estimated CI progress`}
       max={100}
       value={percent}
     />
@@ -265,7 +265,7 @@ function RunElapsed({ run, now }: { run: PullRequestRepoWorkflowRun; now: number
       <span className="@sm:hidden">{elapsedLabel(elapsed, gt)}</span>
       <span className="hidden @sm:inline">
         {run.status === "queued"
-          ? gt("waiting {elapsed}", { elapsed: elapsedLabel(elapsed, gt) })
+          ? gt`waiting ${{ elapsed: elapsedLabel(elapsed, gt) }}`
           : elapsedLabel(elapsed, gt, true)}
       </span>
     </>
@@ -310,8 +310,8 @@ function LinkedCiRow({
           <span className="shrink-0 font-medium">#{entry.link.number}</span>
           {tagged ? (
             <span className="shrink-0 rounded-sm bg-info/10 px-1 text-info">
-              <span className="@sm:hidden">{gt("here")}</span>
-              <span className="hidden @sm:inline">{gt("this thread")}</span>
+              <span className="@sm:hidden">{gt`here`}</span>
+              <span className="hidden @sm:inline">{gt`this thread`}</span>
             </span>
           ) : null}
           <span className="hidden min-w-0 flex-1 truncate text-muted-foreground @sm:inline">
@@ -333,7 +333,7 @@ function LinkedCiRow({
               <RunElapsed run={run} now={now} />
             ) : state === "failed" && failed > 0 ? (
               <>
-                <span>{gt("{failed} of {count} failed", { failed, count: checks.length })}</span>
+                <span>{gt`${{ failed }} of ${{ count: checks.length }} failed`}</span>
                 {elapsed === null ? null : (
                   <span className="hidden @sm:inline">{elapsedLabel(elapsed, gt, true)}</span>
                 )}
@@ -513,17 +513,19 @@ export function ThreadCiProgress({
   const timing = !estimating
     ? null
     : estimate.overrunMs > 0
-      ? gt("+{minutes} min over estimate", { minutes: Math.ceil(estimate.overrunMs / 60_000) })
+      ? gt`+${{ minutes: Math.ceil(estimate.overrunMs / 60_000) }} min over estimate`
       : estimate.remainingMs !== null
-        ? gt("~{minutes} min left", {
-            minutes: Math.max(1, Math.ceil(estimate.remainingMs / 60_000)),
-          })
+        ? gt`~${{ minutes: Math.max(1, Math.ceil(estimate.remainingMs / 60_000)) }} min left`
         : estimate.queuedCount > 0
-          ? gt("{count, plural, one {{count} job queued} other {{count} jobs queued}}", {
-              count: estimate.queuedCount,
-            })
+          ? gt`${plural(
+              { count: estimate.queuedCount },
+              {
+                one: part`${{ count: estimate.queuedCount }} job queued`,
+                other: part`${{ count: estimate.queuedCount }} jobs queued`,
+              },
+            )}`
           : percent === null
-            ? gt("Estimating…")
+            ? gt`Estimating…`
             : null;
   const failed = entries.filter((entry) => states.get(entry) === "failed" && entry !== lead.entry);
   const waiting = state === "queued" ? (queue?.waiting(entry) ?? null) : null;
@@ -533,16 +535,13 @@ export function ThreadCiProgress({
   const queueSummary =
     queue === null
       ? linkedQueued > 0
-        ? gt("+{count} queued", { count: linkedQueued })
+        ? gt`+${{ count: linkedQueued }} queued`
         : null
       : queue.rows.length === 0
-        ? gt("repo queue empty")
+        ? gt`repo queue empty`
         : failed.length > 0 && queue.running === 1 && queue.queued > 0 && state === "running"
-          ? gt("repo: {queued} queued", { queued: queue.queued })
-          : gt("repo: {running} running · {queued} queued", {
-              running: queue.running,
-              queued: queue.queued,
-            });
+          ? gt`repo: ${{ queued: queue.queued }} queued`
+          : gt`repo: ${{ running: queue.running }} running · ${{ queued: queue.queued }} queued`;
   const otherRuns =
     queue === null ? linkedQueued : queue.rows.length - Number(queue.linkedStates.has(entry));
   const idle =
@@ -579,7 +578,7 @@ export function ThreadCiProgress({
           <ComposerBanner.Content className="gap-1.5">
             <span className="shrink-0 font-medium">
               {hideProgress && entries.length > 1
-                ? gt("{count} PRs", { count: entries.length })
+                ? gt`${{ count: entries.length }} PRs`
                 : "#" + link.number}
             </span>
             <span className="truncate text-muted-foreground @sm:shrink-0">
@@ -588,14 +587,19 @@ export function ThreadCiProgress({
             {waiting === null ? null : (
               <span className="truncate text-muted-foreground">
                 {" · "}
-                {gt(
-                  "{position, selectordinal, one {{position}st} two {{position}nd} few {{position}rd} other {{position}th}} in line",
+                {gt`${ordinal(
                   { position: waiting.position },
-                )}
+                  {
+                    one: part`${{ position: waiting.position }}st`,
+                    two: part`${{ position: waiting.position }}nd`,
+                    few: part`${{ position: waiting.position }}rd`,
+                    other: part`${{ position: waiting.position }}th`,
+                  },
+                )} in line`}
                 {waiting.behind.length === 0 ? null : (
                   <span className="hidden @md:inline">
                     {" · "}
-                    {gt("behind {runs}", { runs: waiting.behind.join(", ") })}
+                    {gt`behind ${{ runs: waiting.behind.join(", ") }}`}
                   </span>
                 )}
               </span>
@@ -603,8 +607,8 @@ export function ThreadCiProgress({
             {failed.length === 0 ? null : (
               <span className="hidden shrink-0 rounded-full bg-error/10 px-1.5 text-error @sm:inline">
                 {failed.length === 1
-                  ? gt("#{number} failed", { number: failed[0]!.link.number })
-                  : gt("{count} failed", { count: failed.length })}
+                  ? gt`#${{ number: failed[0]!.link.number }} failed`
+                  : gt`${{ count: failed.length }} failed`}
               </span>
             )}
             {queueSummary === null ? null : (
@@ -642,17 +646,13 @@ export function ThreadCiProgress({
               <>
                 <div className="mb-1 flex justify-between gap-2 px-1 text-muted-foreground">
                   <span className="hidden truncate @sm:inline">
-                    {gt("CI queue · {repository}", { repository: repo.repository })}
+                    {gt`CI queue · ${{ repository: repo.repository }}`}
                   </span>
                   <span className="truncate @sm:hidden">
-                    {gt("CI queue · {repository}", {
-                      repository: repo.repository.split("/").at(-1) ?? repo.repository,
-                    })}
+                    {gt`CI queue · ${{ repository: repo.repository.split("/").at(-1) ?? repo.repository }}`}
                   </span>
                   <span className="hidden shrink-0 @sm:inline">
-                    {gt("updated {elapsed} ago", {
-                      elapsed: elapsedLabel(queueClock.now - (answer?.observedAt ?? 0), gt),
-                    })}
+                    {gt`updated ${{ elapsed: elapsedLabel(queueClock.now - (answer?.observedAt ?? 0), gt) }} ago`}
                   </span>
                 </div>
                 <ol className="space-y-0.5">
@@ -684,7 +684,7 @@ export function ThreadCiProgress({
                 </ol>
                 {idle.length === 0 ? null : (
                   <p className="mt-1.5 hidden truncate px-1 text-muted-foreground @sm:block">
-                    {gt("Linked but idle: {pullRequests}", {
+                    {gt`Linked but idle: ${{
                       pullRequests: idle
                         .map(({ link, checks }) => {
                           const completion = Math.max(
@@ -696,15 +696,13 @@ export function ThreadCiProgress({
                             link.number +
                             " (" +
                             (completion === 0
-                              ? gt("passed")
-                              : gt("passed {elapsed} ago", {
-                                  elapsed: elapsedLabel(queueClock.now - completion, gt),
-                                })) +
+                              ? gt`passed`
+                              : gt`passed ${{ elapsed: elapsedLabel(queueClock.now - completion, gt) }} ago`) +
                             ")"
                           );
                         })
                         .join(", "),
-                    })}
+                    }}`}
                   </p>
                 )}
               </>
@@ -712,7 +710,7 @@ export function ThreadCiProgress({
             {queue !== null && queue.finished.length > 0 ? (
               <>
                 <h3 className="mt-2 mb-1 px-1 text-muted-foreground">
-                  {gt("Finished · this thread")}
+                  {gt`Finished · this thread`}
                 </h3>
                 <ul className="rounded-md bg-error/5">
                   {queue.finished.map((entry) => (
@@ -736,7 +734,7 @@ export function ThreadCiProgress({
                 <div key={key}>
                   {queue === null || key !== repositoryKey ? (
                     <h3 className="mb-1 px-1 text-muted-foreground">
-                      {gt("Linked PRs · {repository}", { repository: group[0]!.link.repository })}
+                      {gt`Linked PRs · ${{ repository: group[0]!.link.repository }}`}
                     </h3>
                   ) : null}
                   <ul className="space-y-0.5">

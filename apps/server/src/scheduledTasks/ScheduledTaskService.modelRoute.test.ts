@@ -258,6 +258,10 @@ it.live("passes exact argv flags with and without --class and no shell", () =>
           ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(1),
             exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.succeed({
+              _tag: "Exited",
+              code: ChildProcessSpawner.ExitCode(0),
+            }),
             isRunning: Effect.succeed(false),
             kill: () => Effect.void,
             unref: Effect.die("unused"),
@@ -461,6 +465,7 @@ it.effect("falls back after the 20s resolver timeout without waiting on wall clo
             ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(42),
               exitCode: Effect.never,
+              exitStatus: Effect.never,
               isRunning: Effect.succeed(true),
               kill: () => Effect.void,
               unref: Effect.die("unused"),
@@ -715,6 +720,10 @@ it.live(
             ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(callCount),
               exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(ok ? 0 : 2)),
+              exitStatus: Effect.succeed({
+                _tag: "Exited",
+                code: ChildProcessSpawner.ExitCode(ok ? 0 : 2),
+              }),
               isRunning: Effect.succeed(false),
               kill: () => Effect.void,
               unref: Effect.die("unused"),
@@ -815,6 +824,7 @@ it.live(
                 return { threadId } as never;
               }),
             isNonGitProject: () => Effect.succeed(false),
+            childWorktreeRepositories: () => Effect.succeed([]),
             checkWorktreeBase: () => Effect.die("unused"),
             resolveClientWorkspaceStrategy: () => Effect.die("unused"),
             retryPreparation: () => Effect.die("unused"),
@@ -944,6 +954,10 @@ it.live("persists per-run model route history without overwriting previous fires
           ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(call),
             exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(ok ? 0 : 2)),
+            exitStatus: Effect.succeed({
+              _tag: "Exited",
+              code: ChildProcessSpawner.ExitCode(ok ? 0 : 2),
+            }),
             isRunning: Effect.succeed(false),
             kill: () => Effect.void,
             unref: Effect.die("unused"),

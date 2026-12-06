@@ -5,6 +5,7 @@ export interface PendingUserInputQuestion {
   readonly id: string;
   readonly options: ReadonlyArray<{ readonly label: string; readonly value?: string | undefined }>;
   readonly multiSelect?: boolean | undefined;
+  readonly minSelections?: number | undefined;
   readonly allowCustomAnswer?: boolean | undefined;
   readonly initialAnswer?: string | undefined;
   readonly required?: boolean | undefined;
@@ -75,8 +76,13 @@ export function resolvePendingUserInputAnswer(
   draft: PendingUserInputDraftAnswer | undefined,
 ): PendingUserInputAnswer | null {
   if (draft?.attachmentsBlocked) return null;
+  // Text or attachments cannot stand in for a required minimum of checked options.
+  const selectionsRequired =
+    question.multiSelect === true &&
+    question.required === true &&
+    question.minSelections !== undefined;
   const customAnswer = resolveCustomAnswer(question, draft);
-  if (customAnswer !== null && customAnswer.length > 0) {
+  if (customAnswer !== null && customAnswer.length > 0 && !selectionsRequired) {
     return customAnswer;
   }
   if (question.required === false && question.options.length === 0) {
@@ -89,9 +95,12 @@ export function resolvePendingUserInputAnswer(
     (question.allowCustomAnswer !== false && (draft?.attachmentCount ?? 0) > 0 ? "" : null);
   if (question.multiSelect) {
     // Checking nothing answers "none of these" unless the provider requires a choice.
-    return selectedOptionValues.length > 0
+    if (selectedOptionValues.length === 0) {
+      return selectionsRequired ? null : (fallback ?? (question.required ? null : []));
+    }
+    return selectedOptionValues.length >= (question.minSelections ?? 1)
       ? selectedOptionValues
-      : (fallback ?? (question.required ? null : []));
+      : null;
   }
   return selectedOptionValues[0] ?? fallback;
 }

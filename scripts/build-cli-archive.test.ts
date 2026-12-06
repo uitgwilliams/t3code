@@ -45,6 +45,10 @@ function stubSpawner(notary: (subcommand: string) => NotaryReply) {
       ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
         exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(reply.exitCode)),
+        exitStatus: Effect.succeed({
+          _tag: "Exited",
+          code: ChildProcessSpawner.ExitCode(reply.exitCode),
+        }),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
         unref: Effect.succeed(Effect.void),
@@ -351,9 +355,6 @@ importers:
       '@ff-labs/fff-bin-linux-x64-gnu':
         specifier: 0.11.0
         version: 0.11.0
-      '@ff-labs/fff-bin-linux-x64-musl':
-        specifier: 0.11.0
-        version: 0.11.0
       '@ff-labs/fff-node':
         specifier: 0.11.0
         version: 0.11.0
@@ -389,7 +390,8 @@ packages:
 
 snapshots:
   '@ff-labs/fff-bin-linux-x64-gnu@0.11.0': {}
-  '@ff-labs/fff-bin-linux-x64-musl@0.11.0': {}
+  '@ff-labs/fff-bin-linux-x64-musl@0.11.0':
+    optional: true
   '@ff-labs/fff-node@0.11.0':
     optionalDependencies:
       '@ff-labs/fff-bin-linux-x64-gnu': 0.11.0
@@ -461,6 +463,10 @@ const makeInstallSpawner = <E>(
           ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(1),
             exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.succeed({
+              _tag: "Exited",
+              code: ChildProcessSpawner.ExitCode(0),
+            }),
             isRunning: Effect.succeed(false),
             kill: () => Effect.void,
             unref: Effect.succeed(Effect.void),
@@ -506,7 +512,6 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
             const nodeModules = path.join(cwd, "node_modules");
             yield* writePackageManifest(nodeModules, "@ff-labs/fff-node", "0.11.0");
             yield* writePackageManifest(nodeModules, "@ff-labs/fff-bin-linux-x64-gnu", "0.11.0");
-            yield* writePackageManifest(nodeModules, "@ff-labs/fff-bin-linux-x64-musl", "0.11.0");
             const nodePtyDir = yield* writePackageManifest(
               nodeModules,
               "node-pty",
@@ -544,7 +549,6 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
         assert.deepStrictEqual(capturedPackageJson?.dependencies, {
           "@ff-labs/fff-node": "0.11.0",
           "@ff-labs/fff-bin-linux-x64-gnu": "0.11.0",
-          "@ff-labs/fff-bin-linux-x64-musl": "0.11.0",
           "node-pty": "1.2.0-beta.15",
           "transcribe-cpp": "0.4.1",
           zod: "4.6.7",
@@ -579,10 +583,12 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
           "1.2.0-beta.15(patch_hash=abc123)",
         );
         assert.equal(prunedLock?.snapshots?.["transcribe-cpp@0.4.1"]?.dependencies?.koffi, "3.3.6");
-        // Promoted direct fff binaries must not stay optional in the pruned lockfile.
+        // Promoted direct fff binaries must not stay optional in the pruned lockfile,
+        // while unpromoted musl binaries stay optional so glibc staging skips them.
         assert.isUndefined(
-          prunedLock?.snapshots?.["@ff-labs/fff-bin-linux-x64-musl@0.11.0"]?.optional,
+          prunedLock?.snapshots?.["@ff-labs/fff-bin-linux-x64-gnu@0.11.0"]?.optional,
         );
+        assert.isTrue(prunedLock?.snapshots?.["@ff-labs/fff-bin-linux-x64-musl@0.11.0"]?.optional);
         // Platform metadata on packages must be preserved for pnpm's platform filtering.
         assert.deepStrictEqual(prunedLock?.packages?.["@koromix/koffi-linux-x64@3.3.6"]?.os, [
           "linux",
@@ -615,7 +621,6 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
           const nodeModules = path.join(cwd, "node_modules");
           yield* writePackageManifest(nodeModules, "@ff-labs/fff-node", "0.11.0");
           yield* writePackageManifest(nodeModules, "@ff-labs/fff-bin-linux-x64-gnu", "0.11.0");
-          yield* writePackageManifest(nodeModules, "@ff-labs/fff-bin-linux-x64-musl", "0.11.0");
           yield* writePackageManifest(nodeModules, "node-pty", "1.2.0-beta.15");
           yield* writePackageManifest(nodeModules, "node-addon-api", "7.1.1");
           yield* writePackageManifest(nodeModules, "transcribe-cpp", "0.4.1");

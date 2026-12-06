@@ -14,8 +14,22 @@ declare module "vite-plus/test/browser" {
   }
 }
 
-// Clear persisted state before the next file's modules can hydrate from it.
+// Files in one browser session share an origin, so storage a previous file persisted (a collapsed
+// sidebar folder, say, or a cached server config) would seed this file's stores when they load.
+// Setup runs before those imports.
 localStorage.clear();
+sessionStorage.clear();
+await Promise.all(
+  (await indexedDB.databases()).map(
+    ({ name }) =>
+      new Promise<void>((resolve, reject) => {
+        if (name === undefined) return resolve();
+        const request = indexedDB.deleteDatabase(name);
+        request.onsuccess = () => resolve();
+        request.onerror = () => reject(request.error);
+      }),
+  ),
+);
 
 // Playwright's mouse outlives each test and each file, so whatever the next test mounts
 // under its last position starts hovered. Registered here rather than in render() so tests
@@ -27,4 +41,4 @@ beforeEach(async () => {
 });
 
 // The app initializes GT at startup; components using its hooks need the same here.
-initializeI18n(() => {});
+initializeI18n();
