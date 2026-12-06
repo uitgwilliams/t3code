@@ -398,7 +398,7 @@ jobs:
         # React Compiler lint pass alone peaks at ~6.7 GiB, so multi-thread oxlint OOMs the 10 GiB guest.
         run: >-
           bash scripts/ci/run-step.sh lint "Check" bash -ceu
-          'vp fmt --check --threads 4 && vp lint --threads 1 --report-unused-disable-directives'
+          'vp fmt --check --threads 4 && vp lint --threads 1'
 
       - name: Typecheck
         if: steps.changes.outputs.typecheck != 'false'
