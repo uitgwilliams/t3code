@@ -72,4 +72,32 @@ describe("DesktopEnvironment", () => {
       assert.equal(production.stateDir, "/Users/alice/.g3/userdata");
     }),
   );
+
+  it.effect(
+    "drops the stage suffix from packaged display names while preserving update channels",
+    () =>
+      Effect.gen(function* () {
+        const nightly = yield* makeEnvironment({
+          isPackaged: true,
+          appVersion: "0.1.14-nightly.20261206.1000029",
+        });
+        const release = yield* makeEnvironment({
+          isPackaged: true,
+          appVersion: "0.1.14",
+        });
+        const development = yield* makeEnvironment(
+          { isPackaged: false, appVersion: "0.1.14-nightly.20261206.1000029" },
+          { VITE_DEV_SERVER_URL: "http://localhost:5173" },
+        );
+
+        assert.equal(nightly.displayName, "G3 Code");
+        assert.equal(nightly.branding.stageLabel, "Nightly");
+        assert.equal(nightly.defaultDesktopSettings.updateChannel, "nightly");
+        assert.equal(release.displayName, "G3 Code");
+        assert.equal(release.branding.stageLabel, "Beta");
+        assert.equal(release.defaultDesktopSettings.updateChannel, "latest");
+        assert.equal(development.displayName, "G3 Code (Dev)");
+        assert.equal(development.branding.stageLabel, "Dev");
+      }),
+  );
 });

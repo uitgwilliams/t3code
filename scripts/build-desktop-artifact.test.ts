@@ -22,6 +22,7 @@ import {
   readWorkspaceConfig,
   createBuildConfig,
   DESKTOP_FILE_EXCLUSIONS,
+  MAC_LOCALIZED_BRANDING_EXTRA_RESOURCES,
   packWindowsServerAsar,
   renderMacPasskeyEntitlements,
   resolveMacFileExclusions,
@@ -389,6 +390,79 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         resetAdHocDarwinSignature: false,
       });
     }),
+  );
+
+  it.effect(
+    "keeps the nightly macOS bundle productName while localizing user-visible names to G3 Code",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const version = "0.1.14-nightly.20261206.1000029";
+        const macConfig = yield* createBuildConfig(
+          "mac",
+          "dmg",
+          version,
+          false,
+          false,
+          undefined,
+          undefined,
+          false,
+          "arm64",
+        );
+        const mac = macConfig.mac as { readonly extendInfo: Record<string, unknown> };
+        const dmg = macConfig.dmg as { readonly title: string };
+        const extraResources = macConfig.extraResources as ReadonlyArray<{
+          readonly from: string;
+          readonly to: string;
+        }>;
+
+        // Keep productName and unlocalized Info.plist CFBundleName/CFBundleDisplayName aligned for
+        // Squirrel.Mac in-place updates, Electron helper lookup, and Finder localization matching.
+        assert.equal(macConfig.productName, "G3 Code (Nightly)");
+        assert.equal(macConfig.appId, "com.uitgwilliams.g3code");
+        assert.equal(mac.extendInfo.CFBundleDevelopmentRegion, "en");
+        assert.equal(mac.extendInfo.LSHasLocalizedDisplayName, true);
+        assert.isUndefined(mac.extendInfo.CFBundleName);
+        assert.isUndefined(mac.extendInfo.CFBundleDisplayName);
+        assert.equal(dmg.title, `G3 Code ${version} Installer`);
+        assert.deepInclude(extraResources, MAC_LOCALIZED_BRANDING_EXTRA_RESOURCES[0]);
+
+        const stringsPath = path.join(
+          import.meta.dirname,
+          "..",
+          MAC_LOCALIZED_BRANDING_EXTRA_RESOURCES[0].from,
+        );
+        const stringsContent = yield* fs.readFileString(stringsPath);
+        assert.include(stringsContent, '"CFBundleName" = "G3 Code";');
+        assert.include(stringsContent, '"CFBundleDisplayName" = "G3 Code";');
+
+        const linuxConfig = yield* createBuildConfig(
+          "linux",
+          "AppImage",
+          version,
+          false,
+          false,
+          undefined,
+          undefined,
+        );
+        assert.equal(
+          (linuxConfig.linux as { readonly desktop: { readonly entry: { readonly Name: string } } })
+            .desktop.entry.Name,
+          "G3 Code",
+        );
+
+        const winConfig = yield* createBuildConfig(
+          "win",
+          "nsis",
+          version,
+          false,
+          false,
+          undefined,
+          undefined,
+        );
+        assert.equal((winConfig.nsis as { readonly shortcutName: string }).shortcutName, "G3 Code");
+      }),
   );
 
   it.effect("names updatable AppImages without a version and apart per channel", () =>

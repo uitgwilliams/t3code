@@ -13,7 +13,7 @@ const repoRoot = NodePath.resolve(desktopDir, "..", "..");
 const devBundleIdSuffix = NodePath.basename(repoRoot)
   .toLowerCase()
   .replaceAll(/[^a-z0-9]+/g, "");
-const APP_DISPLAY_NAME = isDevelopment ? "G3 Code (Dev)" : "G3 Code (Beta)";
+const APP_DISPLAY_NAME = isDevelopment ? "G3 Code (Dev)" : "G3 Code";
 const APP_BUNDLE_ID = isDevelopment
   ? `com.uitgwilliams.g3code.dev.${devBundleIdSuffix || "local"}`
   : "com.uitgwilliams.g3code.source";
