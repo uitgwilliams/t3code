@@ -21388,6 +21388,17 @@
   "a294d1740aa48375": "Pressione o atalho…",
   "9648647691fbd9e4": "Alterar atalho",
   "5d79960ab601b701": "Escolher atalho",
+  "5d4a9a79493eb94c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " needs input"],
+        "other": [["count"], " need input"]
+      }
+    ]
+  ],
+  "eea200a1bede92b3": [["count"], " aguardando"],
   "2fbd421139ce3c29": "Voltar",
   "c4828c33d09ed09c": "Avançar",
   "b924c7ceaa679b73": "Início do G3 Code",
@@ -21412,7 +21423,6 @@
   "975137f883225ea8": "Só pastas podem ser adicionadas como projetos",
   "b1334089f58d4000": "Solte arquivos em uma thread para anexá-los.",
   "ba96aa0a018ba351": "Solte pastas para adicionar projetos",
-  "eea200a1bede92b3": [["count"], " aguardando"],
   "c86c2e1f1692798a": "Offline · visto agora mesmo",
   "786515cdeeba1cb0": ["Offline · seen ", ["age"], " ago"],
   "48fd5559566d388a": "Dispensar aviso",
@@ -21450,22 +21460,17 @@
   "4845d80ee1fe19a3": "Até resolver",
   "8ecce321b138f497": "Por 1 hora",
   "ade891d044b9530c": "Até amanhã",
-  "0c37c82ff29dae90": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " project thread"],
-        "other": [["count"], " project threads"]
-      }
-    ]
-  ],
+  "9440a93941cd8f94": "Configurando",
+  "a64bf8a49e0b84ca": "Trabalhando",
+  "9842880493c5d4b3": "Aguardando",
+  "ab3eb29c2afd79f9": "Precisa de resposta",
+  "4e36ecfa529e06a6": "Aprovação",
+  "6a2627f2d443b9d1": "Pedido",
+  "f2c2d92538d121a6": "Falhou",
+  "4e2cda7e59c8b279": "Limitada",
+  "3289313a9cc92802": "Pronta",
   "49765aff5820ce4a": "Expandir ou recolher o grupo do thread principal",
   "93377b092899bdb7": "Thread principal ausente",
-  "7737f15cc36390b8": ", precisa de você",
-  "47b0ec14afc8d78e": ", falhou",
-  "d65c42826207b5ea": ", pronto",
-  "ed6d7d499e49f776": ", trabalhando",
   "d95855c349d15cb6": [
     [
       "count",
@@ -21517,16 +21522,8 @@
   "5b43574dce682f85": "Ocorreu um erro",
   "f923e3ed6cf7fd31": "Adiar thread",
   "615d2fdc0a93bb24": "Despertou",
-  "9440a93941cd8f94": "Configurando",
   "9d97a7f9e1151ede": "Meta",
-  "a64bf8a49e0b84ca": "Trabalhando",
-  "9842880493c5d4b3": "Aguardando",
-  "4e36ecfa529e06a6": "Aprovação",
   "853f8ef3cf7eddc8": "Resposta",
-  "6a2627f2d443b9d1": "Pedido",
-  "4e2cda7e59c8b279": "Limitada",
-  "f2c2d92538d121a6": "Falhou",
-  "3289313a9cc92802": "Pronta",
   "915c92ecde05b381": "Pendente",
   "231c9f85d96ddef0": ["Issue ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
@@ -21550,7 +21547,6 @@
     ]
   ],
   "4eee0e126aaba815": "Dispensar notificação de despertar",
-  "ab3eb29c2afd79f9": "Precisa de resposta",
   "7cc64119b09bf090": "Concluído, aguardando encerramento pelo thread principal",
   "900f49caecae46fd": "Subagente em processo",
   "7be59a0cb77e6f86": "Subagente em processo (sem thread própria). Some ~5 min após concluir",

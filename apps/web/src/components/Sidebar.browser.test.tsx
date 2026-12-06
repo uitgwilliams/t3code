@@ -1102,7 +1102,7 @@ it.each(["folder", "settled"] as const)(
         if (toggle.getAttribute("aria-expanded") !== "true") await userEvent.click(toggle);
       }
       await expect.element(screen.getByRole("button", { name: /^Done ·/ })).not.toBeInTheDocument();
-      await expect.element(screen.getByRole("button", { name: "Show 5 more" })).toBeInTheDocument();
+      await expect.element(screen.getByRole("button", { name: "Show 7 more" })).toBeInTheDocument();
       await expect
         .element(screen.getByText(olderWorker.title, { exact: true }))
         .toBeInTheDocument();
@@ -1112,23 +1112,23 @@ it.each(["folder", "settled"] as const)(
       expect(workerRow?.getAttribute("data-sidebar-parent")).toBe(
         scopedThreadKey(scopeThreadRef(olderLead.environmentId, olderLead.id)),
       );
-      await screen.getByRole("button", { name: "Show 5 more" }).click();
+      await screen.getByRole("button", { name: "Show 7 more" }).click();
       await expect.element(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
     } else {
       await screen.getByRole("button", { name: "Toggle project lead group" }).click();
       await expect
-        .element(screen.getByText(projectThreads[4]!.title, { exact: true }))
+        .element(screen.getByText(projectThreads[2]!.title, { exact: true }))
         .toBeInTheDocument();
       await expect
-        .element(screen.getByText(projectThreads[5]!.title, { exact: true }))
+        .element(screen.getByText(projectThreads[3]!.title, { exact: true }))
         .not.toBeInTheDocument();
-      await screen.getByRole("button", { name: "Show 2 more" }).click();
+      await screen.getByRole("button", { name: "Show 4 more" }).click();
       await expect
         .element(screen.getByText(projectThreads[6]!.title, { exact: true }))
         .toBeInTheDocument();
       await screen.getByRole("button", { name: "Show less" }).click();
       await expect
-        .element(screen.getByText(projectThreads[5]!.title, { exact: true }))
+        .element(screen.getByText(projectThreads[3]!.title, { exact: true }))
         .not.toBeInTheDocument();
     }
   },
@@ -1835,7 +1835,9 @@ describe("PM sidebar redesign", () => {
       await expect.element(screen.getByText("Server", { exact: true }).first()).toBeVisible();
       await expect.element(screen.getByRole("img", { name: "Project lead" })).toBeVisible();
       await expect.element(screen.getByRole("img", { name: "1 working" })).toBeVisible();
-      await expect.element(screen.getByRole("img", { name: "3 project threads" })).toBeVisible();
+      await expect
+        .element(screen.getByRole("img", { name: /project threads?/i }))
+        .not.toBeInTheDocument();
       await expect.element(screen.getByText(human.title, { exact: true })).not.toBeInTheDocument();
       await expect.element(screen.getByText("Fix CI", { exact: true })).not.toBeInTheDocument();
 
@@ -1852,6 +1854,7 @@ describe("PM sidebar redesign", () => {
         .element(screen.getByRole("button", { name: "Project threads · 3" }))
         .not.toBeInTheDocument();
       await expect.element(screen.getByText("Fix CI", { exact: true })).toBeVisible();
+      await screen.getByRole("button", { name: "Show 1 more" }).click();
       await expect.element(screen.getByText(human.title, { exact: true })).toBeVisible();
       await expect.element(screen.getByText(holder.title, { exact: true })).toBeVisible();
       await expect.element(screen.getByText(agentOther.title, { exact: true })).toBeVisible();
@@ -2222,21 +2225,24 @@ describe("PM sidebar hub", () => {
     await expect
       .element(screen.getByText(settledWorker.title, { exact: true }))
       .not.toBeInTheDocument();
-
-    // Retention: finished in-process subagent (3m ago) stays with dimmed check + BotIcon; 6m-ago one drops.
-    const recentRow = rowOf(recentInProcess);
-    expect(recentRow.getAttribute("data-dimmed")).toBe("true");
-    expect(recentRow.querySelector('[data-testid="in-process-subagent-bot-icon"]')).not.toBeNull();
+    await expect
+      .element(screen.getByText(recentInProcess.title, { exact: true }))
+      .not.toBeInTheDocument();
     await expect
       .element(screen.getByText(expiredInProcess.title, { exact: true }))
       .not.toBeInTheDocument();
 
+    // Top 3 rank-first rows: working l1 + newest 2 project threads (Project chat 1, G3 schedules).
     await expect.element(screen.getByText("Project chat 1", { exact: true })).toBeVisible();
-    await expect.element(screen.getByText("Project chat 6", { exact: true })).toBeVisible();
-    await expect.element(screen.getByText(projectThreadChild.title, { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("G3 schedules", { exact: true })).toBeVisible();
     await expect
       .element(screen.getByText("Project chat 5", { exact: true }))
       .not.toBeInTheDocument();
+
+    await screen.getByRole("button", { name: "Show 6 more" }).click();
+    await expect.element(screen.getByText("Project chat 5", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Project chat 6", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText(projectThreadChild.title, { exact: true })).toBeVisible();
 
     const olderParent = rowOf(projectThreads[5]!);
     const nestedUnderProjectThread = rowOf(projectThreadChild);
@@ -2248,8 +2254,10 @@ describe("PM sidebar hub", () => {
     await userEvent.keyboard("{ArrowDown}");
     expect(document.activeElement).toBe(nestedUnderProjectThread);
 
-    await screen.getByRole("button", { name: "Show 3 more" }).click();
-    await expect.element(screen.getByText("Project chat 5", { exact: true })).toBeVisible();
+    // Retention: finished in-process subagent (3m ago) stays at bottom with dimmed check + BotIcon; 6m-ago one drops.
+    const recentRow = rowOf(recentInProcess);
+    expect(recentRow.getAttribute("data-dimmed")).toBe("true");
+    expect(recentRow.querySelector('[data-testid="in-process-subagent-bot-icon"]')).not.toBeNull();
     const awaitingRow = rowOf(awaitingSettleWorker);
     expect(awaitingRow.getAttribute("data-dimmed")).toBe("true");
     expect(awaitingRow.querySelector('[data-testid="subagent-to-settle-chip"]')?.textContent).toBe(
@@ -2257,6 +2265,9 @@ describe("PM sidebar hub", () => {
     );
     await expect
       .element(screen.getByText(settledWorker.title, { exact: true }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(screen.getByText(expiredInProcess.title, { exact: true }))
       .not.toBeInTheDocument();
   });
 
@@ -3810,15 +3821,15 @@ describe("PM sidebar hub", () => {
     await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
     expect(familyRpcCalls).toBe(0);
 
-    // Expanding loads both omitted workers without double-counting (stays "2 done").
+    // Expanding loads both omitted workers and hides header aggregate count while expanded (#32).
     await toggle.click();
     await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
     await expect.poll(() => familyRpcCalls).toBe(1);
     await expect.element(screen.getByText("Omitted done worker A", { exact: true })).toBeVisible();
     await expect.element(screen.getByText("Omitted done worker B", { exact: true })).toBeVisible();
-    await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
+    await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
 
-    // Collapsing keeps "2 done" visible without issuing another read, and settling hides it.
+    // Collapsing restores "2 done" without double-counting or issuing another read, and settling hides it.
     await toggle.click();
     await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
     await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
@@ -3992,9 +4003,9 @@ describe("PM sidebar hub", () => {
     await expect
       .element(screen.getByText("Explore: recent in-process", { exact: true }))
       .toBeVisible();
-    await expect.element(screen.getByRole("img", { name: "2 done" })).toBeVisible();
+    await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
 
-    // Collapsing again drops the mount and hides the finished count without issuing another read.
+    // Collapsing again drops the mount and keeps the header clean without issuing another read.
     await toggle.click();
     await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
     await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
@@ -4109,7 +4120,7 @@ describe("PM sidebar hub", () => {
     await toggle.click();
     await expect.poll(() => familyRpcCalls).toBe(2);
     await expect.element(screen.getByText("Recovered stale worker", { exact: true })).toBeVisible();
-    await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
+    await expect.element(screen.getByRole("img", { name: "1 done" })).not.toBeInTheDocument();
   });
 
   it("renders PM hub corner provider icons without status dots across PM states", async () => {
@@ -5098,17 +5109,11 @@ describe("sidebar folder and General host nesting", () => {
     expect(serverHostLi.textContent).not.toContain("Online");
     expect(macHostLi.textContent).not.toContain("Online");
     expect(serverHostLi.querySelector(".bg-success")).toBeNull();
-    expect(serverHostLi.querySelector('[role="img"][aria-label="1 working"]')).not.toBeNull();
-    expect(serverHostLi.querySelector('[role="img"][aria-label="1 failed"]')).not.toBeNull();
-    const serverDoneSummary = serverHostLi.querySelector('[role="img"][aria-label="1 done"]');
-    expect(serverDoneSummary?.querySelector("svg.lucide-circle-check")).toBeInstanceOf(SVGElement);
-    expect(serverDoneSummary?.textContent).toBe("");
-    const macDoneSummary = macHostLi.querySelector('[role="img"][aria-label="2 done"]');
-    expect(macDoneSummary?.querySelector("svg.lucide-circle-check")).toBeInstanceOf(SVGElement);
-    expect(macDoneSummary?.textContent).toBe("2");
-    expect(macHostLi.querySelector('[role="img"][aria-label="1 waiting"]')).not.toBeNull();
+    // Expanded host headers hide aggregate summaries (#32).
+    expect(serverHostLi.querySelector('[data-testid="sidebar-general-host-summary"]')).toBeNull();
+    expect(macHostLi.querySelector('[data-testid="sidebar-general-host-summary"]')).toBeNull();
 
-    // Collapse uit-gwserver host: hides its threads, persists per-host, omits Online and per-host +, shows worst-status (failed) + count (3).
+    // Collapse uit-gwserver host: hides its threads, persists per-host, shows aggregate rings + count (3).
     await userEvent.click(serverToggle);
     expect(serverToggle.getAttribute("aria-expanded")).toBe("false");
     expect(useUiStateStore.getState().projectExpandedById[`general-host:${serverEnv}`]).toBe(false);
@@ -5120,34 +5125,42 @@ describe("sidebar folder and General host nesting", () => {
     await expect
       .element(screen.getByRole("button", { name: "New chat on uit-gwserver" }))
       .not.toBeInTheDocument();
-    expect(serverHostLi.querySelector('[data-host-status-dot="failed"]')).not.toBeNull();
+    expect(serverHostLi.querySelector('[role="img"][aria-label="1 working"]')).not.toBeNull();
+    expect(serverHostLi.querySelector('[role="img"][aria-label="1 failed"]')).not.toBeNull();
+    const serverDoneSummary = serverHostLi.querySelector('[role="img"][aria-label="1 done"]');
+    expect(serverDoneSummary?.querySelector("svg.lucide-circle-check")).toBeInstanceOf(SVGElement);
+    expect(serverDoneSummary?.textContent).toBe("");
     expect(
       serverHostLi.querySelector('[data-testid="sidebar-general-host-count"]')?.textContent,
     ).toBe("3");
 
-    // Collapse uit-gwmbp host: shows the attention dot and total thread count.
+    // Collapse uit-gwmbp host: shows aggregate rings (1 needs input, 2 overlapped done rings) and total count.
     await userEvent.click(macToggle);
     expect(macToggle.getAttribute("aria-expanded")).toBe("false");
     expect(useUiStateStore.getState().projectExpandedById[`general-host:${macEnv}`]).toBe(false);
     await expect
       .element(screen.getByText(macAttention.title, { exact: true }))
       .not.toBeInTheDocument();
-    expect(macHostLi.querySelector('[data-host-status-dot="attention"]')).not.toBeNull();
+    expect(macHostLi.querySelector('[role="img"][aria-label="1 needs input"]')).not.toBeNull();
+    const macDoneSummary = macHostLi.querySelector('[role="img"][aria-label="2 done"]');
+    expect(macDoneSummary?.querySelectorAll("svg.lucide-circle-check")).toHaveLength(2);
+    expect(macDoneSummary?.textContent).toBe("");
     expect(macHostLi.querySelector('[data-testid="sidebar-general-host-count"]')?.textContent).toBe(
       "4",
     );
 
-    // Re-expand uit-gwserver: restores its threads and clears collapsed count/dot.
+    // Re-expand uit-gwserver: restores its threads and clears collapsed count/summary.
     await userEvent.click(serverToggle);
     expect(serverToggle.getAttribute("aria-expanded")).toBe("true");
     expect(useUiStateStore.getState().projectExpandedById[`general-host:${serverEnv}`]).toBe(true);
     await expect.element(screen.getByText(serverWorking.title, { exact: true })).toBeVisible();
     expect(serverHostLi.querySelector('[data-testid="sidebar-general-host-count"]')).toBeNull();
+    expect(serverHostLi.querySelector('[data-testid="sidebar-general-host-summary"]')).toBeNull();
 
-    // Collapsing the General folder shows worst-status attention dot on the folder header.
+    // Collapsing the General folder shows aggregate rings on the folder header.
     await userEvent.click(generalToggle);
     expect(generalToggle.getAttribute("aria-expanded")).toBe("false");
-    expect(generalToggle.textContent).toContain(", needs you");
+    expect(generalToggle.querySelector('[role="img"][aria-label="1 needs input"]')).not.toBeNull();
   });
 
   it("uses configured defaultEnvironmentId for General compose routing, host header order, and off-default row icons", async () => {

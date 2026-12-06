@@ -1,23 +1,24 @@
 import type { ReactNode } from "react";
 import { Fragment, useEffect } from "react";
 import { useAtomValue } from "@effect/atom-react";
+import {
+  hasUnseenCompletion,
+  resolveThreadListRowStatus,
+} from "@t3tools/client-runtime/state/thread-status";
 import type { EnvironmentId, OrchestrationV2ShellSnapshot, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { part, plural, T, useGT } from "gt-react";
-import {
-  ChevronDownIcon,
-  CircleCheckIcon,
-  CircleDashedIcon,
-  CircleDotDashedIcon,
-  MessageCircleIcon,
-  NetworkIcon,
-} from "lucide-react";
+import { ChevronDownIcon, NetworkIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { environmentSnapshotAtom } from "../../state/shell";
 import { threadFamilies } from "../../state/threads";
+import { useUiStateStore } from "../../uiStateStore";
+import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { useProjectLeadFamilies } from "./useProjectLeadFamilies";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { SidebarAggregateRings } from "./SidebarAggregateRings";
+import type { AggregateRingCounts, AggregateRingStatusKind } from "./sidebarAggregateRings.logic";
 import {
   projectLeadThreadKey,
   type LeadProjectThreadItem,
@@ -33,6 +34,7 @@ export interface SidebarLeadRowDetails {
   onToggle: () => void;
   toggle: ReactNode;
   summary: ReactNode;
+  hasLiveSubthreads?: boolean;
 }
 
 export function LeadMissingBadge() {
@@ -92,7 +94,16 @@ export function SidebarLeadGroup(props: {
 }) {
   const gt = useGT();
   const { lead, leadRowKey, display } = props;
-  const { counts, visibleRows, hiddenCount, canShowLess, expanded } = display;
+  const {
+    counts,
+    hiddenLiveCounts,
+    hasUnsettledSubthreads,
+    visibleRows,
+    hiddenCount,
+    canShowLess,
+    expanded,
+  } = display;
+  const localLastVisitedAt = useUiStateStore((state) => state.threadLastVisitedAtById[leadRowKey]);
   const olderSettledCut = useAtomValue(
     olderSettledCutAtom(environmentSnapshotAtom(lead.environmentId)),
   );
@@ -113,72 +124,89 @@ export function SidebarLeadGroup(props: {
     return release;
   }, [expanded, lead.environmentId, lead.id, olderSettledCut]);
 
-  const countItems = [
-    counts.working > 0
-      ? {
-          key: "working",
-          count: counts.working,
-          label: gt`${{ count: counts.working }} working`,
-          Icon: CircleDashedIcon,
-          iconClassName: "text-info-foreground",
+  // Rule #31: show subthread aggregate when unsettled subthreads exist; otherwise show the PM's own status.
+  // Rule #32: hide aggregate count on the header while expanded; a PM with no open subthreads keeps its own icon.
+  let headerCounts: AggregateRingCounts = {};
+  let headerLabelOverrides: Partial<Record<AggregateRingStatusKind, string>> | undefined;
+  if (hasUnsettledSubthreads) {
+    if (!expanded) {
+      headerCounts = {
+        needsInput: counts.needsInput,
+        working: counts.working,
+        waiting: counts.waiting,
+        done: counts.finished,
+      };
+    }
+  } else {
+    const lastVisitedAt = resolveThreadLastVisitedAt(lead.lastVisitedAt, localLastVisitedAt);
+    const ownStatus = resolveThreadListRowStatus({
+      ...lead,
+      lastVisitedAt,
+      pendingSubagentRequest: null,
+    });
+    switch (ownStatus) {
+      case "preparing":
+        headerCounts = { working: 1 };
+        headerLabelOverrides = { working: gt`Setting up` };
+        break;
+      case "working":
+        headerCounts = { working: 1 };
+        headerLabelOverrides = { working: gt({ context: "thread status" })`Working` };
+        break;
+      case "waiting":
+        headerCounts = { waiting: 1 };
+        headerLabelOverrides = { waiting: gt({ context: "thread status" })`Waiting` };
+        break;
+      case "input":
+        headerCounts = { needsInput: 1 };
+        headerLabelOverrides = { needsInput: gt`Needs input` };
+        break;
+      case "approval":
+        headerCounts = { needsInput: 1 };
+        headerLabelOverrides = {
+          needsInput: gt({ context: "thread status: needs approval" })`Approval`,
+        };
+        break;
+      case "request":
+        headerCounts = { needsInput: 1 };
+        headerLabelOverrides = {
+          needsInput: gt({ context: "thread status: guest request" })`Request`,
+        };
+        break;
+      case "failed":
+        headerCounts = { failed: 1 };
+        headerLabelOverrides = { failed: gt({ context: "thread status" })`Failed` };
+        break;
+      case "limited":
+        headerCounts = { failed: 1 };
+        headerLabelOverrides = {
+          failed: gt({ context: "thread status: usage limited" })`Limited`,
+        };
+        break;
+      case "ready":
+        if (hasUnseenCompletion({ ...lead, lastVisitedAt })) {
+          headerCounts = { done: 1 };
+          headerLabelOverrides = { done: gt({ context: "thread status" })`Done` };
         }
-      : null,
-    counts.waiting > 0
-      ? {
-          key: "waiting",
-          count: counts.waiting,
-          label: gt`${{ count: counts.waiting }} waiting`,
-          Icon: CircleDotDashedIcon,
-          iconClassName: "text-muted-foreground",
-        }
-      : null,
-    counts.finished > 0
-      ? {
-          key: "finished",
-          count: counts.finished,
-          label: gt`${{ count: counts.finished }} done`,
-          Icon: CircleCheckIcon,
-          iconClassName: "text-success-foreground",
-        }
-      : null,
-    counts.projectThreads > 0
-      ? {
-          key: "project-threads",
-          count: counts.projectThreads,
-          label: gt`${plural(
-            { count: counts.projectThreads },
-            {
-              one: part`${{ count: counts.projectThreads }} project thread`,
-              other: part`${{ count: counts.projectThreads }} project threads`,
-            },
-          )}`,
-          Icon: MessageCircleIcon,
-          iconClassName: "text-sidebar-muted-foreground",
-        }
-      : null,
-  ].filter((item) => item !== null);
+        break;
+      default:
+        break;
+    }
+  }
 
   const summary =
-    countItems.length > 0 ? (
-      <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
-        {countItems.map(({ key, count, label, Icon, iconClassName }) => (
-          <SharedTooltipTrigger
-            key={key}
-            render={
-              <span role="img" aria-label={label} className="inline-flex items-center gap-0.75" />
-            }
-            label={label}
-          >
-            <Icon className={cn("size-3 shrink-0", iconClassName)} aria-hidden />
-            {count > 1 || key === "project-threads" ? <span>{count}</span> : null}
-          </SharedTooltipTrigger>
-        ))}
-      </span>
-    ) : null;
+    expanded && hasUnsettledSubthreads ? null : (
+      <SidebarAggregateRings
+        counts={headerCounts}
+        labelOverrides={headerLabelOverrides}
+        data-testid="sidebar-lead-summary"
+      />
+    );
 
   const leadRow = props.renderLead({
     expanded,
     onToggle: props.onToggle,
+    hasLiveSubthreads: counts.live > 0,
     toggle: (
       <button
         type="button"
@@ -252,6 +280,7 @@ export function SidebarLeadGroup(props: {
         <li className="ms-5.5 list-none border-s border-sidebar-border ps-1">
           <button
             type="button"
+            data-aggregate-row
             data-sidebar-row={`${leadRowKey}:more`}
             data-sidebar-parent={leadRowKey}
             onClick={props.onToggleShowAll}
@@ -261,15 +290,25 @@ export function SidebarLeadGroup(props: {
               aria-hidden
               className={cn("size-3.5 shrink-0", !showMore && "rotate-180")}
             />
-            {showMore
-              ? gt`${plural(
-                  { count: hiddenCount },
-                  {
-                    one: part`Show ${{ count: hiddenCount }} more`,
-                    other: part`Show ${{ count: hiddenCount }} more`,
-                  },
-                )}`
-              : gt`Show less`}
+            <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center">
+              <span data-aggregate-title className="min-w-0 truncate">
+                {showMore
+                  ? gt`${plural(
+                      { count: hiddenCount },
+                      {
+                        one: part`Show ${{ count: hiddenCount }} more`,
+                        other: part`Show ${{ count: hiddenCount }} more`,
+                      },
+                    )}`
+                  : gt`Show less`}
+              </span>
+            </span>
+            {showMore ? (
+              <SidebarAggregateRings
+                counts={hiddenLiveCounts}
+                data-testid="sidebar-lead-more-rings"
+              />
+            ) : null}
           </button>
         </li>
       ) : null}

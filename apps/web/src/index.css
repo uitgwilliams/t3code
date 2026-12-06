@@ -244,6 +244,14 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --animate-step-in: step-in 180ms ease-out;
   --animate-step-ping: step-ping 520ms ease-out;
   --animate-check-draw: check-draw 200ms ease-out;
+  /* One-shot sidebar aggregate ring transitions (#33); nothing moves at rest. */
+  --animate-aggregate-ring-spin-in: aggregate-ring-spin-in 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-aggregate-ring-pop: aggregate-ring-pop 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-aggregate-ring-pop-alt: aggregate-ring-pop-alt 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-aggregate-ring-finish-out: aggregate-ring-finish-out 450ms
+    cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  --animate-aggregate-ring-wiggle: aggregate-ring-wiggle 480ms ease-in-out;
+  --animate-aggregate-ring-wiggle-alt: aggregate-ring-wiggle-alt 480ms ease-in-out;
   --color-warning-foreground: var(--warning-foreground);
   --color-warning: var(--warning);
   --color-warning-surface: var(--warning-surface);
@@ -377,6 +385,97 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   @keyframes check-draw {
     from {
       stroke-dashoffset: 12;
+    }
+  }
+  @keyframes aggregate-ring-spin-in {
+    from {
+      opacity: 0;
+      transform: scale(0.45) rotate(-180deg);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) rotate(0deg);
+    }
+  }
+  @keyframes aggregate-ring-pop {
+    0% {
+      transform: scale(1);
+    }
+    40% {
+      transform: scale(1.28);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+  @keyframes aggregate-ring-pop-alt {
+    0% {
+      transform: scale(1);
+    }
+    40% {
+      transform: scale(1.28);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+  @keyframes aggregate-ring-finish-out {
+    0% {
+      opacity: 1;
+      transform: scale(1);
+      max-width: 1rem;
+    }
+    30% {
+      opacity: 1;
+      transform: scale(1.22);
+      max-width: 1rem;
+    }
+    65% {
+      opacity: 0.9;
+      transform: scale(1) translateY(0);
+      max-width: 1rem;
+    }
+    100% {
+      opacity: 0;
+      transform: scale(0.5) translateY(3px);
+      max-width: 0;
+      margin-inline-start: 0;
+    }
+  }
+  @keyframes aggregate-ring-wiggle {
+    0%,
+    100% {
+      transform: rotate(0deg) scale(1);
+    }
+    18% {
+      transform: rotate(-16deg) scale(1.12);
+    }
+    38% {
+      transform: rotate(15deg) scale(1.12);
+    }
+    58% {
+      transform: rotate(-12deg) scale(1.06);
+    }
+    78% {
+      transform: rotate(10deg) scale(1.04);
+    }
+  }
+  @keyframes aggregate-ring-wiggle-alt {
+    0%,
+    100% {
+      transform: rotate(0deg) scale(1);
+    }
+    18% {
+      transform: rotate(-16deg) scale(1.12);
+    }
+    38% {
+      transform: rotate(15deg) scale(1.12);
+    }
+    58% {
+      transform: rotate(-12deg) scale(1.06);
+    }
+    78% {
+      transform: rotate(10deg) scale(1.04);
     }
   }
   @keyframes status-ping {

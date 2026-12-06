@@ -177,10 +177,11 @@ function makeLeadSummary() {
   );
 }
 
-function makeLeadDetails() {
+function makeLeadDetails(overrides?: { hasLiveSubthreads?: boolean }) {
   return {
     expanded: false,
     onToggle: vi.fn(),
+    hasLiveSubthreads: overrides?.hasLiveSubthreads ?? true,
     toggle: (
       <button
         type="button"
@@ -308,6 +309,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     const age = idleRow.querySelector<HTMLElement>(".min-w-7.text-right")!;
 
     expect(title.className).toContain("font-semibold");
+    expect(idleRow.getAttribute("data-lead-idle")).toBeNull();
     expect(leadMarker.querySelector("[data-lead-status-dot]")).toBeNull();
     expect(providerBadge.querySelector("svg")).not.toBeNull();
     // Provider icon is not shown a second time on the right side of the PM row.
@@ -408,6 +410,78 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     for (const label of ["2 working", "1 waiting", "1 failed", "3 done", "4 project threads"]) {
       const countEl = summary.querySelector<HTMLElement>(`[role="img"][aria-label="${label}"]`)!;
       expect(countEl.getBoundingClientRect().width).toBeGreaterThan(0);
+    }
+  });
+
+  it("greys only the name on an idle PM row and keeps full colour when active, live, or needing input (#34)", async () => {
+    const idlePm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      id: ThreadId.make("pm-idle-grey"),
+      title: "Billing PM",
+      runtime: null,
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const inputPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      id: ThreadId.make("pm-input-bright"),
+      title: "Router PM",
+      runtime: null,
+      hasPendingUserInput: true,
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const waitingPm = makeThreadFixture({
+      environmentId: LOCAL_ENV,
+      id: ThreadId.make("pm-waiting-bright"),
+      title: "G3 PM",
+      runtime: {
+        status: "idle",
+        activeRunId: null,
+        providerInstanceId: CLAUDE_ID,
+        providerName: "Claude",
+        lastError: null,
+        updatedAt: "2026-11-30T19:00:00.000Z",
+      },
+      modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+
+    await using screen = await render(
+      <ul className="w-64">
+        <SidebarThreadRow
+          {...makeRowProps(idlePm)}
+          leadDetails={makeLeadDetails({ hasLiveSubthreads: false })}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps({ ...idlePm, id: ThreadId.make("pm-idle-active") })}
+          isActive
+          leadDetails={makeLeadDetails({ hasLiveSubthreads: false })}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps(inputPm)}
+          leadDetails={makeLeadDetails({ hasLiveSubthreads: false })}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps(waitingPm)}
+          leadDetails={makeLeadDetails({ hasLiveSubthreads: false })}
+          leadRelated
+        />
+      </ul>,
+    );
+
+    const rows = [...screen.container.querySelectorAll<HTMLElement>("[data-sidebar-row]")];
+    const titleOf = (row: HTMLElement) => row.querySelector<HTMLElement>("[data-aggregate-title]")!;
+
+    expect(rows[0]!.getAttribute("data-lead-idle")).toBe("true");
+    expect(titleOf(rows[0]!).className).toContain("text-muted-foreground");
+    expect(titleOf(rows[0]!).className).toContain("font-normal");
+
+    // Selected/active, needs-input, and waiting PMs keep full colour.
+    for (const brightRow of rows.slice(1)) {
+      expect(brightRow.getAttribute("data-lead-idle")).toBeNull();
+      expect(titleOf(brightRow).className).toContain("text-foreground");
+      expect(titleOf(brightRow).className).toContain("font-semibold");
     }
   });
 

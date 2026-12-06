@@ -21360,6 +21360,17 @@
   "a294d1740aa48375": "Pulsa el atajo…",
   "9648647691fbd9e4": "Cambiar atajo",
   "5d79960ab601b701": "Elegir atajo",
+  "5d4a9a79493eb94c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " needs input"],
+        "other": [["count"], " need input"]
+      }
+    ]
+  ],
+  "eea200a1bede92b3": [["count"], " en espera"],
   "2fbd421139ce3c29": "Atrás",
   "c4828c33d09ed09c": "Adelante",
   "b924c7ceaa679b73": "Inicio de G3 Code",
@@ -21384,7 +21395,6 @@
   "975137f883225ea8": "Solo se pueden añadir carpetas como proyectos",
   "b1334089f58d4000": "Suelta archivos en un hilo para adjuntarlos.",
   "ba96aa0a018ba351": "Suelta carpetas para añadir proyectos",
-  "eea200a1bede92b3": [["count"], " en espera"],
   "c86c2e1f1692798a": "Sin conexión · visto ahora mismo",
   "786515cdeeba1cb0": ["Offline · seen ", ["age"], " ago"],
   "48fd5559566d388a": "Descartar aviso",
@@ -21422,22 +21432,17 @@
   "4845d80ee1fe19a3": "Hasta que se resuelva",
   "8ecce321b138f497": "Durante 1 hora",
   "ade891d044b9530c": "Hasta mañana",
-  "0c37c82ff29dae90": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " project thread"],
-        "other": [["count"], " project threads"]
-      }
-    ]
-  ],
+  "9440a93941cd8f94": "Preparando",
+  "a64bf8a49e0b84ca": "Trabajando",
+  "9842880493c5d4b3": "Esperando",
+  "ab3eb29c2afd79f9": "Requiere intervención",
+  "4e36ecfa529e06a6": "Aprobación",
+  "6a2627f2d443b9d1": "Solicitud",
+  "f2c2d92538d121a6": "Falló",
+  "4e2cda7e59c8b279": "Limitado",
+  "3289313a9cc92802": "Hecho",
   "49765aff5820ce4a": "Mostrar u ocultar el grupo del hilo principal",
   "93377b092899bdb7": "Falta el hilo principal",
-  "7737f15cc36390b8": ", te necesita",
-  "47b0ec14afc8d78e": ", con errores",
-  "d65c42826207b5ea": ", terminado",
-  "ed6d7d499e49f776": ", en curso",
   "d95855c349d15cb6": [
     [
       "count",
@@ -21489,16 +21494,8 @@
   "5b43574dce682f85": "Se produjo un error",
   "f923e3ed6cf7fd31": "Posponer hilo",
   "615d2fdc0a93bb24": "Reactivado",
-  "9440a93941cd8f94": "Preparando",
   "9d97a7f9e1151ede": "Objetivo",
-  "a64bf8a49e0b84ca": "Trabajando",
-  "9842880493c5d4b3": "Esperando",
-  "4e36ecfa529e06a6": "Aprobación",
   "853f8ef3cf7eddc8": "Respuesta",
-  "6a2627f2d443b9d1": "Solicitud",
-  "4e2cda7e59c8b279": "Limitado",
-  "f2c2d92538d121a6": "Falló",
-  "3289313a9cc92802": "Hecho",
   "915c92ecde05b381": "Pendiente",
   "231c9f85d96ddef0": ["Incidencia ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
@@ -21522,7 +21519,6 @@
     ]
   ],
   "4eee0e126aaba815": "Descartar notificación de reactivación",
-  "ab3eb29c2afd79f9": "Requiere intervención",
   "7cc64119b09bf090": "Listo, pendiente de resolución por el hilo principal",
   "900f49caecae46fd": "Subagente en proceso",
   "7be59a0cb77e6f86": "Subagente en proceso (sin hilo propio). Desaparece ~5 min después de terminar",

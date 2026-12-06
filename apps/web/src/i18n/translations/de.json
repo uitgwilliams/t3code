@@ -21442,6 +21442,17 @@
   "a294d1740aa48375": "Tastenkürzel drücken…",
   "9648647691fbd9e4": "Tastenkürzel ändern",
   "5d79960ab601b701": "Tastenkürzel wählen",
+  "5d4a9a79493eb94c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " needs input"],
+        "other": [["count"], " need input"]
+      }
+    ]
+  ],
+  "eea200a1bede92b3": [["count"], " wartend"],
   "2fbd421139ce3c29": "Zurück",
   "c4828c33d09ed09c": "Vorwärts",
   "b924c7ceaa679b73": "G3-Code-Startseite",
@@ -21466,7 +21477,6 @@
   "975137f883225ea8": "Nur Ordner können als Projekte hinzugefügt werden",
   "b1334089f58d4000": "Lege Dateien auf einem Thread ab, um sie anzuhängen.",
   "ba96aa0a018ba351": "Ordner ablegen, um Projekte hinzuzufügen",
-  "eea200a1bede92b3": [["count"], " wartend"],
   "c86c2e1f1692798a": "Offline · gerade eben gesehen",
   "786515cdeeba1cb0": ["Offline · seen ", ["age"], " ago"],
   "48fd5559566d388a": "Hinweis ausblenden",
@@ -21504,22 +21514,17 @@
   "4845d80ee1fe19a3": "Bis es behoben ist",
   "8ecce321b138f497": "Für 1 Stunde",
   "ade891d044b9530c": "Bis morgen",
-  "0c37c82ff29dae90": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " project thread"],
-        "other": [["count"], " project threads"]
-      }
-    ]
-  ],
+  "9440a93941cd8f94": "Wird eingerichtet",
+  "a64bf8a49e0b84ca": "Arbeitet",
+  "9842880493c5d4b3": "Wartet",
+  "ab3eb29c2afd79f9": "Eingabe erforderlich",
+  "4e36ecfa529e06a6": "Genehmigung",
+  "6a2627f2d443b9d1": "Anfrage",
+  "f2c2d92538d121a6": "Fehlgeschlagen",
+  "4e2cda7e59c8b279": "Limitiert",
+  "3289313a9cc92802": "Fertig",
   "49765aff5820ce4a": "Gruppe des Leit-Threads ein- oder ausklappen",
   "93377b092899bdb7": "Leit-Thread fehlt",
-  "7737f15cc36390b8": ", braucht dich",
-  "47b0ec14afc8d78e": ", fehlgeschlagen",
-  "d65c42826207b5ea": ", fertig",
-  "ed6d7d499e49f776": ", arbeitet",
   "d95855c349d15cb6": [
     [
       "count",
@@ -21571,16 +21576,8 @@
   "5b43574dce682f85": "Fehler aufgetreten",
   "f923e3ed6cf7fd31": "Thread zurückstellen",
   "615d2fdc0a93bb24": "Aufgeweckt",
-  "9440a93941cd8f94": "Wird eingerichtet",
   "9d97a7f9e1151ede": "Ziel",
-  "a64bf8a49e0b84ca": "Arbeitet",
-  "9842880493c5d4b3": "Wartet",
-  "4e36ecfa529e06a6": "Genehmigung",
   "853f8ef3cf7eddc8": "Eingabe",
-  "6a2627f2d443b9d1": "Anfrage",
-  "4e2cda7e59c8b279": "Limitiert",
-  "f2c2d92538d121a6": "Fehlgeschlagen",
-  "3289313a9cc92802": "Fertig",
   "915c92ecde05b381": "Ausstehend",
   "231c9f85d96ddef0": ["Issue ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
@@ -21604,7 +21601,6 @@
     ]
   ],
   "4eee0e126aaba815": "Aufgeweckt-Hinweis schließen",
-  "ab3eb29c2afd79f9": "Eingabe erforderlich",
   "7cc64119b09bf090": "Fertig, wartet auf Erledigung durch den Leit-Thread",
   "900f49caecae46fd": "In-Process-Subagent",
   "7be59a0cb77e6f86": "In-Process-Subagent (kein eigener Thread). Verschwindet ca. 5 Min. nach Abschluss",
