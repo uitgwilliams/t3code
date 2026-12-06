@@ -17,17 +17,19 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import { collectLimitAccounts, collectLimitPools } from "@t3tools/shared/usageLimits";
-import { usageWindowLabel } from "@t3tools/shared/usageLimitsCopy";
+import {
+  collectLimitAccounts,
+  collectLimitPools,
+  type LimitPoolWindow,
+} from "@t3tools/shared/usageLimits";
+import { formatDuration, usageWindowLabel } from "@t3tools/shared/usageLimitsCopy";
 import { useGT, useLocale, useMessages } from "gt-react";
 import type { MouseEvent, ReactNode } from "react";
 
 import { contextMenuSourceOf, openContextMenuFromKeyboard } from "../../contextMenuSource";
 import { useNowMinute } from "../../hooks/useNowMinute";
-import { useClientSettings } from "../../hooks/useSettings";
 import { readLocalApi } from "../../localApi";
 import { environmentPresentations } from "../../state/presentation";
-import { formatDateTimeTimestamp } from "../../timestampFormat";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
 import { SidebarMenuItem } from "../ui/sidebar";
@@ -39,9 +41,25 @@ import {
   useSidebarUsagePreferences,
   visibleSidebarUsageCounters,
 } from "../usage/sidebarUsagePreferences";
-import { usageResetLabel } from "../usage/usageResetCopy";
 
 const DRAG_MODIFIERS = [restrictToHorizontalAxis];
+
+function CounterReset({ window }: { readonly window: LimitPoolWindow }) {
+  const gt = useGT();
+  const m = useMessages();
+  const now = Date.parse(`${useNowMinute()}Z`);
+  const reset = nextSidebarUsageReset(window, now);
+  if (!reset) return null;
+
+  const remaining = Date.parse(reset) - now;
+  return (
+    <div>
+      {remaining < 60_000
+        ? gt`Resets momentarily`
+        : gt`Resets in ${{ duration: formatDuration(remaining, m) }}`}
+    </div>
+  );
+}
 
 function Counter({
   counter,
@@ -61,7 +79,6 @@ function Counter({
     id: counter.id,
     disabled: autoOrder,
   });
-  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const provider = providerClients.get(counter.driver)?.label ?? counter.driver;
   const percent = new Intl.NumberFormat(locale, { style: "percent" }).format(
     (spent ? counter.window.usedPercent : counter.window.remainingPercent) / 100,
@@ -69,9 +86,6 @@ function Counter({
   const label = spent
     ? gt`${{ provider }} · ${{ window: usageWindowLabel(counter.window, m) }} · ${{ percent }} spent`
     : gt`${{ provider }} · ${{ window: usageWindowLabel(counter.window, m) }} · ${{ percent }} remaining`;
-  const nowMinute = useNowMinute();
-  const reset = nextSidebarUsageReset(counter.window, Date.parse(`${nowMinute}Z`));
-  const resetsAt = reset ? formatDateTimeTimestamp(reset, timestampFormat) : "";
   return (
     <Tooltip>
       <TooltipTrigger
@@ -106,7 +120,7 @@ function Counter({
       />
       <TooltipPopup side="top">
         <div>{label}</div>
-        {resetsAt && <div>{usageResetLabel(resetsAt, m)}</div>}
+        <CounterReset window={counter.window} />
       </TooltipPopup>
     </Tooltip>
   );

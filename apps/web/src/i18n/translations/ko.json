@@ -20588,6 +20588,7 @@
     },
     "의 변경 사항"
   ],
+  "e5e8ba5c8b18773d": [["duration"], " 후 초기화"],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " 사용"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · ", ["percent"], " 남음"],
   "7050cdcaffc2e4e1": "남은 사용량 기준으로 자동 정렬",

@@ -16,7 +16,7 @@ import {
   remainingPercent,
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
-import { resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
+import { formatResetsIn, resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
 import { msg } from "gt-i18n";
 import { type ReactNode, useState } from "react";
 import { useRoute } from "nitro-ui-navigation";
@@ -186,6 +186,7 @@ export function UsageAccountScreen() {
     .find((candidate) => candidate.driver === account?.driver)
     ?.windows.find((candidate) => candidate.id === windowId && candidate.kind === windowKind);
   const window = pool?.members.find((member) => member.account.key === accountKey)?.window;
+  const resetsIn = window ? formatResetsIn(window, now, m) : null;
   const evenPace = window ? paceRemainingPercent(window, now) : null;
   const reset = pool?.resets.find((candidate) => candidate.member.account.key === accountKey);
 
@@ -230,16 +231,9 @@ export function UsageAccountScreen() {
             <Text fontSize={30} fontWeight="bold" color={theme.foreground}>
               {m(msg`${{ remaining: remainingPercent(window) }}% left`)}
             </Text>
-            {window.resetsAt ? (
+            {resetsIn ? (
               <Text fontSize={14} color={theme.secondary}>
-                {m(
-                  msg`Resets ${{
-                    time: new Date(window.resetsAt).toLocaleString(undefined, {
-                      dateStyle: "medium",
-                      timeStyle: "short",
-                    }),
-                  }}`,
-                )}
+                {resetsIn}
               </Text>
             ) : null}
             {evenPace === null ? null : (

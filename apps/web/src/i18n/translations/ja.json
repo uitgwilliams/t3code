@@ -20733,6 +20733,7 @@
     },
     " の変更内容"
   ],
+  "e5e8ba5c8b18773d": [["duration"], "後にリセット"],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " 使用済み"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · 残り ", ["percent"]],
   "7050cdcaffc2e4e1": "残りの利用枠で自動並べ替え",

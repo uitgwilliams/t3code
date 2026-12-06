@@ -3929,7 +3929,6 @@
   "29178d667d6088bb": "Usar crédito",
   "b7a969be583e9bde": "Esta conexão não pode gerenciar contas de provedores.",
   "f4371ee0a9c00c07": "Esta conta não está mais informando limites nos ambientes selecionados.",
-  "48ccf4190b671dc7": ["Renova ", ["time"]],
   "5b31351313f09d8a": ["Ritmo constante: ", ["evenPace"], "% restante até agora"],
   "2de85d59e0eebe92": ["Restaura ", ["percent"], "% do pool"],
   "fb2fe827fc0ce688": "Conectado",
@@ -13247,14 +13246,6 @@
       "v": "v"
     },
     "% restante"
-  ],
-  "1d5449700a1a967e": [
-    "Redefine",
-    " ",
-    {
-      "i": 1,
-      "v": "v"
-    }
   ],
   "d0c561575b60fb4c": [
     "Ritmo uniforme: ",

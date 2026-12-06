@@ -21653,6 +21653,7 @@
       "v": "v"
     }
   ],
+  "e5e8ba5c8b18773d": ["Se restablece en ", ["duration"]],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " consumido"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · ", ["percent"], " restante"],
   "7050cdcaffc2e4e1": "Ordenar por cuota restante",

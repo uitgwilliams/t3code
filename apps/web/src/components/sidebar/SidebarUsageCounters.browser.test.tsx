@@ -3,7 +3,6 @@ import { expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../../test/render";
 import { useNowMinute } from "../../hooks/useNowMinute";
-import { formatDateTimeTimestamp } from "../../timestampFormat";
 import { SidebarUsageCounters } from "./SidebarUsageCounters";
 
 vi.mock("../../hooks/useNowMinute", { spy: true });
@@ -91,7 +90,7 @@ it("shows reset details, toggles auto-order, and preserves manual drag order", a
   expect(localStorage.getItem(key)).toBeNull();
 
   await codex.hover();
-  const resetLabel = page.getByText(`Resets ${formatDateTimeTimestamp(resetsAt, "locale")}`);
+  const resetLabel = page.getByText("Resets in 1h 0m");
   await expect.element(resetLabel).toBeVisible();
   await claude.hover();
   await expect.element(page.getByText("Claude · Weekly · 41% remaining")).toBeVisible();
