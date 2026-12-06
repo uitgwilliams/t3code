@@ -50,6 +50,7 @@ import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { loadSubscriberShellSnapshot } from "./ShellStream.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import {
   buildBoundedThreadProjection,
@@ -11316,6 +11317,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         for (const shell of yield* readParentShells) {
           assert.equal(shell?.unsettledFinishedSubagentCount, 1);
         }
+        const { snapshot: trimmed } = yield* loadSubscriberShellSnapshot({
+          sql,
+          listShellIndex: store.listActiveShellIndex(),
+          readThreads: (threadIds) =>
+            store.readShellSnapshot({ location: "active", ...(threadIds && { threadIds }) }),
+          listProjects: Effect.succeed([]),
+          latestSequence: Effect.succeed(seq),
+          options: { omitIdleSubagents: true, omitOlderSettled: false },
+        });
+        assert.isFalse(trimmed.threads.some((shell) => shell.id === childBId));
+        assert.deepEqual(
+          trimmed.threads.find((shell) => shell.id === parentId)?.unsettledSubagentOutcomes,
+          {
+            done: 0,
+            failed: 1,
+          },
+        );
+
         yield* store.apply({
           id: nextEventId("unsettle-a"),
           type: "thread.unsettled",
