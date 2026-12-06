@@ -177,10 +177,11 @@ function makeLeadSummary() {
   );
 }
 
-function makeLeadDetails() {
+function makeLeadDetails(overrides?: { hasLiveSubthreads?: boolean }) {
   return {
     expanded: false,
     onToggle: vi.fn(),
+    hasLiveSubthreads: overrides?.hasLiveSubthreads ?? true,
     toggle: (
       <button
         type="button"
@@ -308,6 +309,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     const age = idleRow.querySelector<HTMLElement>(".min-w-7.text-right")!;
 
     expect(title.className).toContain("font-semibold");
+    expect(idleRow.getAttribute("data-lead-idle")).toBeNull();
     expect(leadMarker.querySelector("[data-lead-status-dot]")).toBeNull();
     expect(providerBadge.querySelector("svg")).not.toBeNull();
     // Provider icon is not shown a second time on the right side of the PM row.

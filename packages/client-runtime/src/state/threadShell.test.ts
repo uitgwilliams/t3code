@@ -675,6 +675,68 @@ describe("v2 thread shell lists", () => {
       harness.registry.dispose();
     }
   });
+
+  it("recomputes quietThreadShellsAtom at most twice on a 500-row mount and stays quiet on streaming ticks", () => {
+    const harness = makeHarness();
+    const runId = RunId.make("streaming-500-run");
+    const root: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      id: ThreadId.make("lead-root"),
+      latestRunId: runId,
+      activeRunId: runId,
+      status: "running",
+      itemCount: 1,
+      visibleItemCount: 1,
+    };
+    harness.registry.set(harness.snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      snapshotSequence: 1,
+      threads: [root],
+    });
+
+    let evaluations = 0;
+    const observedAtom = Atom.make((get) => {
+      evaluations += 1;
+      return get(harness.threads.quietThreadShellsAtom);
+    });
+    const dispose = harness.registry.mount(observedAtom);
+    try {
+      expect(harness.registry.get(observedAtom)).toHaveLength(1);
+      evaluations = 0;
+
+      const mountedRows: OrchestrationV2ThreadShell[] = Array.from({ length: 500 }, (_, index) => ({
+        ...v2ThreadShell,
+        id: ThreadId.make(`family-worker-${index}`),
+        title: `Worker ${index}`,
+        lineage: {
+          rootThreadId: root.id,
+          parentThreadId: root.id,
+          relationshipToParent: "subagent" as const,
+        },
+      }));
+      harness.registry.set(harness.snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        snapshotSequence: 2,
+        threads: [root, ...mountedRows],
+      });
+
+      const afterMount = harness.registry.get(observedAtom);
+      expect(afterMount).toHaveLength(501);
+      expect(evaluations).toBeLessThanOrEqual(2);
+
+      // A streaming tick on the running thread leaves the quiet list untouched.
+      const at = DateTime.add(v2Now, { seconds: 5 });
+      harness.registry.set(harness.snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        snapshotSequence: 3,
+        threads: [{ ...root, updatedAt: at, itemCount: 8, visibleItemCount: 6 }, ...mountedRows],
+      });
+      expect(harness.registry.get(observedAtom)).toBe(afterMount);
+    } finally {
+      dispose();
+      harness.registry.dispose();
+    }
+  });
 });
 
 describe("filterVisibleThreadListThreads", () => {

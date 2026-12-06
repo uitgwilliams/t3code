@@ -22899,6 +22899,17 @@
   "a294d1740aa48375": "Naciśnij skrót…",
   "9648647691fbd9e4": "Zmień skrót",
   "5d79960ab601b701": "Wybierz skrót",
+  "5d4a9a79493eb94c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " needs input"],
+        "other": [["count"], " need input"]
+      }
+    ]
+  ],
+  "eea200a1bede92b3": [["count"], " oczekuje"],
   "2fbd421139ce3c29": "Wstecz",
   "c4828c33d09ed09c": "Do przodu",
   "b924c7ceaa679b73": "Strona główna G3 Code",
@@ -22925,7 +22936,6 @@
   "975137f883225ea8": "Tylko foldery można dodawać jako projekty",
   "b1334089f58d4000": "Upuść pliki na wątek, aby je załączyć.",
   "ba96aa0a018ba351": "Upuść foldery, aby dodać projekty",
-  "eea200a1bede92b3": [["count"], " oczekuje"],
   "c86c2e1f1692798a": "Offline · widziano przed chwilą",
   "786515cdeeba1cb0": ["Offline · seen ", ["age"], " ago"],
   "48fd5559566d388a": "Odrzuć powiadomienie",
@@ -23007,22 +23017,17 @@
   "4845d80ee1fe19a3": "Do ustąpienia problemu",
   "8ecce321b138f497": "Na 1 godzinę",
   "ade891d044b9530c": "Do jutra",
-  "0c37c82ff29dae90": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " project thread"],
-        "other": [["count"], " project threads"]
-      }
-    ]
-  ],
+  "9440a93941cd8f94": "Konfigurowanie",
+  "a64bf8a49e0b84ca": "Pracuje",
+  "9842880493c5d4b3": "Czeka",
+  "ab3eb29c2afd79f9": "Wymaga reakcji",
+  "4e36ecfa529e06a6": "Zatwierdzenie",
+  "6a2627f2d443b9d1": "Żądanie",
+  "f2c2d92538d121a6": "Niepowodzenie",
+  "4e2cda7e59c8b279": "Ograniczone",
+  "3289313a9cc92802": "Gotowe",
   "49765aff5820ce4a": "Rozwiń lub zwiń grupę wątku głównego",
   "93377b092899bdb7": "Brak wątku głównego",
-  "7737f15cc36390b8": ", potrzebuje Ciebie",
-  "47b0ec14afc8d78e": ", niepowodzenie",
-  "d65c42826207b5ea": ", gotowe",
-  "ed6d7d499e49f776": ", pracuje",
   "d95855c349d15cb6": [
     [
       "count",
@@ -23078,16 +23083,8 @@
   "5b43574dce682f85": "Wystąpił błąd",
   "f923e3ed6cf7fd31": "Uśpij wątek",
   "615d2fdc0a93bb24": "Obudzony",
-  "9440a93941cd8f94": "Konfigurowanie",
   "9d97a7f9e1151ede": "Cel",
-  "a64bf8a49e0b84ca": "Pracuje",
-  "9842880493c5d4b3": "Czeka",
-  "4e36ecfa529e06a6": "Zatwierdzenie",
   "853f8ef3cf7eddc8": "Wejście",
-  "6a2627f2d443b9d1": "Żądanie",
-  "4e2cda7e59c8b279": "Ograniczone",
-  "f2c2d92538d121a6": "Niepowodzenie",
-  "3289313a9cc92802": "Gotowe",
   "915c92ecde05b381": "Oczekujące",
   "231c9f85d96ddef0": ["Zgłoszenie ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
@@ -23115,7 +23112,6 @@
     ]
   ],
   "4eee0e126aaba815": "Ukryj powiadomienie o obudzeniu",
-  "ab3eb29c2afd79f9": "Wymaga reakcji",
   "7cc64119b09bf090": "Gotowe, czeka na zamknięcie przez wątek główny",
   "900f49caecae46fd": "Subagent w procesie",
   "7be59a0cb77e6f86": "Subagent w procesie (bez własnego wątku). Znika ok. 5 min po zakończeniu",

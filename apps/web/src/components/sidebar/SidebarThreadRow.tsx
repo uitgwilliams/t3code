@@ -2321,6 +2321,16 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       leadOwnStatus === "input" ||
       leadOwnStatus === "request" ||
       leadOwnStatus === "limited";
+    const leadOwnIsLive =
+      leadNeedsAttention ||
+      leadOwnStatus === "preparing" ||
+      leadOwnStatus === "working" ||
+      leadOwnStatus === "waiting";
+    const isIdleLead =
+      !props.isActive &&
+      !isSelected &&
+      !leadOwnIsLive &&
+      props.leadDetails.hasLiveSubthreads !== true;
     const leadMarkerLabel =
       providerEntry !== null
         ? gt`Project lead · ${{ provider: providerEntry.displayName }}`
@@ -2364,9 +2374,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     ) : (
       <span
         ref={isRegeneratingTitle ? observeVisibleAnimation : undefined}
+        data-aggregate-title
         className={cn(
-          "min-w-0 truncate text-start text-sm font-semibold text-foreground transition-opacity motion-reduce:transition-none",
-          isRegeneratingTitle && "relative text-muted-foreground",
+          "min-w-0 truncate text-start text-sm transition-opacity motion-reduce:transition-none",
+          isRegeneratingTitle
+            ? "relative font-semibold text-muted-foreground"
+            : isIdleLead
+              ? "font-normal text-muted-foreground"
+              : "font-semibold text-foreground",
         )}
         dir={textDirection(leadDisplayTitle)}
       >
@@ -2396,7 +2411,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               tabIndex={0}
               data-sidebar-row={props.navigationKey ?? threadKey}
               data-sidebar-parent={props.navigationParent}
+              data-aggregate-row
               data-lead-attention={leadNeedsAttention ? "true" : undefined}
+              data-lead-idle={isIdleLead ? "true" : undefined}
               aria-label={accessibility.label}
               aria-current={accessibility.current}
               data-testid={isCard ? "sidebar-row-card" : "sidebar-row-folder"}
@@ -2424,7 +2441,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         >
           {props.leadDetails.toggle}
           {leadMarkerIcon}
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          <div
+            data-aggregate-title-slot
+            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
+          >
             {!isRenaming ? inlineHostIcon : null}
             {pmTitleContent}
             {draftIndicator}
@@ -2435,11 +2455,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               <T>Regenerating title</T>
             </span>
           ) : null}
-          {props.leadDetails.summary ? (
-            <span className="inline-flex shrink-0 items-center text-xs text-sidebar-muted-foreground">
-              {props.leadDetails.summary}
-            </span>
-          ) : null}
+          {props.leadDetails.summary}
           {renderTopLevelRightSlot(isCard, false)}
         </ThreadHoverCardTrigger>
       </li>

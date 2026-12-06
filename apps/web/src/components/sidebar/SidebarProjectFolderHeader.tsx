@@ -1,10 +1,9 @@
 import { LeadMissingBadge } from "./SidebarLeadGroup";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import type { ContextMenuSource, EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
 import { ChevronDownIcon, FolderIcon, PlusIcon } from "lucide-react";
-import { plural, part, msg, T, useGT, useMessages, Var } from "gt-react";
+import { plural, part, T, useGT, useMessages, Var } from "gt-react";
 import { memo } from "react";
 
 import { cn } from "~/lib/utils";
@@ -20,25 +19,12 @@ import {
   usePrimaryEnvironmentId,
 } from "../../state/environments";
 import { useUiStateStore } from "../../uiStateStore";
-import { resolveSidebarFolderDot, resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { SidebarAggregateRings } from "./SidebarAggregateRings";
+import { countThreadStatusesForAggregate } from "./sidebarAggregateRings.logic";
 import { compactSidebarTimeLabel } from "./SidebarThreadRow";
-
-export const SIDEBAR_FOLDER_DOT_CLASS_NAME = {
-  attention: "bg-warning",
-  failed: "bg-error",
-  unread: "bg-success",
-  working: "bg-info",
-} as const;
-
-export const SIDEBAR_FOLDER_DOT_LABEL = {
-  attention: msg({ context: "project folder status, read after its name" })`, needs you`,
-  failed: msg({ context: "project folder status, read after its name" })`, failed`,
-  unread: msg({ context: "project folder status, read after its name" })`, done`,
-  working: msg({ context: "project folder status, read after its name" })`, working`,
-} as const;
 
 /** The folder's sidebar tree row; its thread rows name it as their parent. */
 export function sidebarFolderRowId(projectKey: string) {
@@ -75,7 +61,6 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   ) => void;
 }) {
   const gt = useGT();
-  const m = useMessages();
   const configuredDefaultEnvironmentId = useClientSettings(
     (settings) => settings.defaultEnvironmentId,
   );
@@ -92,22 +77,11 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           connectedEnvironmentIds,
           knownEnvironmentIds: identities.map((identity) => identity.environmentId),
         });
-  const { group, collapsed, allThreads, hiddenThreads } = props;
+  const { group, collapsed, allThreads } = props;
   const rowId = sidebarFolderRowId(group.projectKey);
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
-  const hasHiddenThreads = hiddenThreads.length > 0;
-  const dot = hasHiddenThreads
-    ? resolveSidebarFolderDot(
-        hiddenThreads.map((thread) => ({
-          ...thread,
-          lastVisitedAt: resolveThreadLastVisitedAt(
-            thread.lastVisitedAt,
-            localLastVisitedAtById[
-              scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))
-            ],
-          ),
-        })),
-      )
+  const collapsedAggregateCounts = collapsed
+    ? countThreadStatusesForAggregate(allThreads, { localLastVisitedAtById })
     : null;
   const totalCount = allThreads.length;
   const showCount = !props.hideCount && totalCount > 0;
@@ -163,6 +137,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
     >
       <button
         type="button"
+        data-aggregate-row
         data-sidebar-row={rowId}
         aria-expanded={!collapsed}
         onClick={() => props.onToggle(group)}
@@ -188,19 +163,21 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         ) : (
           <span aria-hidden className="size-3.5 shrink-0" />
         )}
-        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-1.5">
           {hostIcons}
-          <span className="min-w-0 truncate text-sm font-medium text-sidebar-foreground/90">
+          <span
+            data-aggregate-title
+            className="min-w-0 truncate text-sm font-medium text-sidebar-foreground/90"
+          >
             {group.displayName}
           </span>
         </span>
         {props.leadMissing ? <LeadMissingBadge /> : null}
-        {dot ? (
-          <span
-            className={cn("size-1.5 shrink-0 rounded-full", SIDEBAR_FOLDER_DOT_CLASS_NAME[dot])}
-          >
-            <span className="sr-only">{m(SIDEBAR_FOLDER_DOT_LABEL[dot])}</span>
-          </span>
+        {collapsedAggregateCounts !== null ? (
+          <SidebarAggregateRings
+            counts={collapsedAggregateCounts}
+            data-testid="sidebar-project-folder-summary"
+          />
         ) : null}
         {showCount && newestTimestamp !== null ? (
           <SharedTooltipTrigger

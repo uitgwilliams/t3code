@@ -868,16 +868,39 @@ export function createEnvironmentThreadShellAtoms(input: {
   }).pipe(Atom.withLabel("environment-visible-thread-shell-list"));
 
   // Lists that arrange threads read this, so a running thread's streaming
-  // ticks reach only what reads its live shell.
+  // ticks reach only what reads its live shell. Derived directly from each
+  // environment's snapshot with a per-key cache so mounting a large thread
+  // family recomputes once instead of once per added row.
   let previousQuietThreadShells: ReadonlyArray<EnvironmentThreadShell> = [];
+  let previousQuietByKey: ReadonlyMap<string, EnvironmentThreadShell> = new Map();
   const quietThreadShellsAtom = Atom.make((get) => {
     const next: EnvironmentThreadShell[] = [];
+    const nextByKey = new Map<string, EnvironmentThreadShell>();
     const hidden = get(hiddenThreadKeysAtom);
-    for (const ref of get(threadRefsAtom)) {
-      if (hidden.has(threadKey(ref))) continue;
-      const shell = get(quietThreadShellAtomFamily(threadKey(ref)));
-      if (shell !== null) next.push(shell);
+    const remote = get(remoteWorkAtom);
+    for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
+      const subagentRequests = get(pendingSubagentRequestsAtom(environmentId));
+      const connectionPhase = get(input.connectionPhaseAtom(environmentId));
+      for (const thread of get(environmentThreadsAtom(environmentId))) {
+        const key = threadKey({ environmentId, threadId: thread.id });
+        if (hidden.size > 0 && hidden.has(key)) continue;
+        const shell = scopedThread(
+          environmentId,
+          thread,
+          subagentRequests,
+          connectionPhase,
+          remote,
+        );
+        const held = previousQuietByKey.get(key);
+        const quiet =
+          held !== undefined && held !== shell && sameApartFromStreaming(held, shell)
+            ? held
+            : shell;
+        nextByKey.set(key, quiet);
+        next.push(quiet);
+      }
     }
+    previousQuietByKey = nextByKey;
     if (arrayElementsEqual(previousQuietThreadShells, next)) return previousQuietThreadShells;
     previousQuietThreadShells = next;
     return next;

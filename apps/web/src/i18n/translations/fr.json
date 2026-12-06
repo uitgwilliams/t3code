@@ -21493,6 +21493,17 @@
   "a294d1740aa48375": "Appuyez sur le raccourci…",
   "9648647691fbd9e4": "Changer le raccourci",
   "5d79960ab601b701": "Choisir un raccourci",
+  "5d4a9a79493eb94c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " needs input"],
+        "other": [["count"], " need input"]
+      }
+    ]
+  ],
+  "eea200a1bede92b3": [["count"], " en attente"],
   "2fbd421139ce3c29": "Revenir en arrière",
   "c4828c33d09ed09c": "Avancer",
   "b924c7ceaa679b73": "Accueil G3 Code",
@@ -21517,7 +21528,6 @@
   "975137f883225ea8": "Seuls des dossiers peuvent être ajoutés comme projets",
   "b1334089f58d4000": "Déposez des fichiers sur un fil pour les joindre.",
   "ba96aa0a018ba351": "Déposez des dossiers pour ajouter des projets",
-  "eea200a1bede92b3": [["count"], " en attente"],
   "c86c2e1f1692798a": "Hors ligne · vu à l’instant",
   "786515cdeeba1cb0": ["Offline · seen ", ["age"], " ago"],
   "48fd5559566d388a": "Masquer l’avis",
@@ -21555,22 +21565,17 @@
   "4845d80ee1fe19a3": "Jusqu’à résolution",
   "8ecce321b138f497": "Pendant 1 heure",
   "ade891d044b9530c": "Jusqu’à demain",
-  "0c37c82ff29dae90": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " project thread"],
-        "other": [["count"], " project threads"]
-      }
-    ]
-  ],
+  "9440a93941cd8f94": "Configuration",
+  "a64bf8a49e0b84ca": "En cours",
+  "9842880493c5d4b3": "En attente",
+  "ab3eb29c2afd79f9": "Intervention nécessaire",
+  "4e36ecfa529e06a6": "Approbation",
+  "6a2627f2d443b9d1": "Demande",
+  "f2c2d92538d121a6": "Échec",
+  "4e2cda7e59c8b279": "Limité",
+  "3289313a9cc92802": "Terminé",
   "49765aff5820ce4a": "Développer ou réduire le groupe du fil principal",
   "93377b092899bdb7": "Fil principal introuvable",
-  "7737f15cc36390b8": ", a besoin de vous",
-  "47b0ec14afc8d78e": ", en échec",
-  "d65c42826207b5ea": ", terminé",
-  "ed6d7d499e49f776": ", en cours",
   "d95855c349d15cb6": [
     [
       "count",
@@ -21622,16 +21627,8 @@
   "5b43574dce682f85": "Une erreur s’est produite",
   "f923e3ed6cf7fd31": "Reporter le fil",
   "615d2fdc0a93bb24": "Réveillé",
-  "9440a93941cd8f94": "Configuration",
   "9d97a7f9e1151ede": "Objectif",
-  "a64bf8a49e0b84ca": "En cours",
-  "9842880493c5d4b3": "En attente",
-  "4e36ecfa529e06a6": "Approbation",
   "853f8ef3cf7eddc8": "Réponse",
-  "6a2627f2d443b9d1": "Demande",
-  "4e2cda7e59c8b279": "Limité",
-  "f2c2d92538d121a6": "Échec",
-  "3289313a9cc92802": "Terminé",
   "915c92ecde05b381": "En attente",
   "231c9f85d96ddef0": ["Ticket ", ["key"], " : ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
@@ -21655,7 +21652,6 @@
     ]
   ],
   "4eee0e126aaba815": "Ignorer la notification Réveillé",
-  "ab3eb29c2afd79f9": "Intervention nécessaire",
   "7cc64119b09bf090": "Terminé, en attente de clôture par le fil principal",
   "900f49caecae46fd": "Sous-agent intégré",
   "7be59a0cb77e6f86": "Sous-agent intégré (sans fil propre). Disparaît ~5 min après la fin",

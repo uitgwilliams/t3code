@@ -278,11 +278,11 @@ describe("project lead hub groups", () => {
       now,
     });
     expect(visible.counts).toEqual({
-      working: 1,
+      needsInput: 0,
+      working: 5,
       waiting: 0,
       finished: 1,
-      live: 1,
-      projectThreads: 2,
+      live: 5,
     });
   });
 
@@ -335,12 +335,12 @@ describe("project lead hub groups", () => {
       showAll: false,
       now,
     });
-    expect(expanded.visibleRows).toHaveLength(LEAD_HUB_PREVIEW_COUNT + 1);
+    expect(expanded.visibleRows).toHaveLength(LEAD_HUB_PREVIEW_COUNT);
     expect(expanded.visibleThreads.slice(-2).map((thread) => thread.id)).toEqual([
       tailParent.id,
       tailChild.id,
     ]);
-    expect(expanded.hiddenCount).toBe(2);
+    expect(expanded.hiddenCount).toBe(3);
     expect(expanded.canShowLess).toBe(false);
 
     const expandedAll = visibleLeadHub(group, {
@@ -354,10 +354,19 @@ describe("project lead hub groups", () => {
     expect(expandedAll.canShowLess).toBe(true);
   });
 
-  it("keeps old live workers beyond the preview in newest-first order", () => {
-    const working = {
+  it("sorts expanded rows rank-first (needs-input → working → waiting → project thread → to-settle → settled) and keeps the viewed row within the 3-row cap", () => {
+    const runningRuntime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: worker.modelSelection.instanceId,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: now,
+    };
+    const workingOld = {
       ...worker,
       id: ThreadId.make("old-working"),
+      updatedAt: "2026-11-30T10:00:00.000Z",
       latestRun: {
         ...completed.latestRun,
         status: "running" as const,
@@ -365,30 +374,165 @@ describe("project lead hub groups", () => {
         startedAt: "2026-11-30T10:00:00.000Z",
         completedAt: null,
       },
+      runtime: runningRuntime,
+    };
+    const workingProject = makeThreadFixture({
+      id: ThreadId.make("working-project-thread"),
+      updatedAt: "2026-11-30T10:30:00.000Z",
+      runtime: runningRuntime,
+    });
+    const workingThird = {
+      ...worker,
+      id: ThreadId.make("third-working"),
+      updatedAt: "2026-11-30T10:45:00.000Z",
+      runtime: runningRuntime,
+    };
+    const needsInput = {
+      ...worker,
+      id: ThreadId.make("needs-input"),
+      updatedAt: "2026-11-30T11:00:00.000Z",
+      hasPendingUserInput: true,
+    };
+    const waiting = {
+      ...worker,
+      id: ThreadId.make("passive-waiting"),
+      updatedAt: "2026-11-30T12:00:00.000Z",
       runtime: {
-        status: "running" as const,
+        status: "idle" as const,
         activeRunId: null,
         providerInstanceId: worker.modelSelection.instanceId,
         providerName: "Claude",
         lastError: null,
-        updatedAt: now,
+        updatedAt: "2026-11-30T12:00:00.000Z",
       },
     };
-    const waiting = {
+    const idleProject = makeThreadFixture({
+      id: ThreadId.make("idle-project-thread"),
+      updatedAt: "2026-11-30T17:00:00.000Z",
+      runtime: null,
+    });
+    const toSettleNewest = {
       ...worker,
-      id: ThreadId.make("old-waiting"),
-      updatedAt: "2026-11-30T11:00:00.000Z",
-      hasPendingUserInput: true,
+      id: ThreadId.make("newest-to-settle"),
+      updatedAt: "2026-11-30T17:59:00.000Z",
+      runtime: null,
     };
-    const projectThreads = Array.from({ length: LEAD_HUB_PREVIEW_COUNT }, (_, index) =>
+    const settledViewed = {
+      ...worker,
+      id: ThreadId.make("settled-viewed"),
+      updatedAt: "2026-11-30T18:00:00.000Z",
+      settledOverride: "settled" as const,
+      settledAt: "2026-11-30T18:00:00.000Z",
+      runtime: null,
+    };
+    const group = planSidebarLeadGroups({
+      configuredProjects: [makeProject()],
+      threads: [
+        lead,
+        toSettleNewest,
+        idleProject,
+        waiting,
+        needsInput,
+        workingOld,
+        workingProject,
+        workingThird,
+        settledViewed,
+      ],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    }).byLead.get(projectLeadThreadKey(lead))!;
+
+    expect(LEAD_HUB_PREVIEW_COUNT).toBe(3);
+
+    // With 3 working threads + 1 needs-input thread, needs-input stays first inside the 3-row cap.
+    const withoutViewed = visibleLeadHub(group, {
+      currentThreadKey: null,
+      expanded: true,
+      showAll: false,
+      now,
+    });
+    expect(withoutViewed.visibleRows.map((row) => row.thread.id)).toEqual([
+      needsInput.id,
+      workingThird.id,
+      workingProject.id,
+    ]);
+    expect(withoutViewed.hiddenCount).toBe(4);
+    expect(withoutViewed.hiddenLiveCounts).toEqual({ needsInput: 0, working: 1, waiting: 1 });
+
+    // Viewing a 4th+ row replaces the last slot within the 3-row cap (still 3 rows, displaced row counted in hiddenLiveCounts).
+    const capped = visibleLeadHub(group, {
+      currentThreadKey: projectLeadThreadKey(settledViewed),
+      expanded: true,
+      showAll: false,
+      now,
+    });
+    expect(capped.visibleRows.map((row) => row.thread.id)).toEqual([
+      needsInput.id,
+      workingThird.id,
+      settledViewed.id,
+    ]);
+    expect(capped.hiddenCount).toBe(5);
+    expect(capped.hiddenLiveCounts).toEqual({ needsInput: 0, working: 2, waiting: 1 });
+    expect(capped.counts).toEqual({
+      needsInput: 1,
+      working: 3,
+      waiting: 1,
+      finished: 1,
+      live: 5,
+    });
+
+    // Show all reveals full rank-first order: needs-input -> working -> waiting -> project thread -> to-settle -> settled.
+    const all = visibleLeadHub(group, {
+      currentThreadKey: projectLeadThreadKey(settledViewed),
+      expanded: true,
+      showAll: true,
+      now,
+    });
+    expect(all.visibleRows.map((row) => row.thread.id)).toEqual([
+      needsInput.id,
+      workingThird.id,
+      workingProject.id,
+      workingOld.id,
+      waiting.id,
+      idleProject.id,
+      toSettleNewest.id,
+      settledViewed.id,
+    ]);
+    expect(all.hiddenCount).toBe(0);
+    expect(all.hiddenLiveCounts).toEqual({ needsInput: 0, working: 0, waiting: 0 });
+    expect(all.canShowLess).toBe(true);
+  });
+
+  it("counts live descendants under idle project threads in PM counts and hiddenLiveCounts", () => {
+    const runningRuntime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: worker.modelSelection.instanceId,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: now,
+    };
+    const idleProjects = Array.from({ length: 4 }, (_, index) =>
       makeThreadFixture({
-        id: ThreadId.make(`recent-project-${index}`),
+        id: ThreadId.make(`idle-proj-${index}`),
         updatedAt: `2026-11-30T17:0${4 - index}:00.000Z`,
+        runtime: null,
       }),
     );
+    const workingChildOfHiddenProject = {
+      ...worker,
+      id: ThreadId.make("working-child-under-hidden-project"),
+      delegatedFrom: {
+        environmentId: idleProjects[3]!.environmentId,
+        threadId: idleProjects[3]!.id,
+        title: idleProjects[3]!.title,
+      },
+      runtime: runningRuntime,
+    };
     const group = planSidebarLeadGroups({
       configuredProjects: [makeProject()],
-      threads: [lead, working, waiting, ...projectThreads],
+      threads: [lead, ...idleProjects, workingChildOfHiddenProject],
       renderedThreads: [lead],
       now,
       folderMode: true,
@@ -400,47 +544,40 @@ describe("project lead hub groups", () => {
       showAll: false,
       now,
     });
-    expect(visible.visibleThreads.map((thread) => thread.id)).toEqual([
-      ...projectThreads.map((thread) => thread.id),
-      waiting.id,
-      working.id,
-    ]);
-    expect(visible.hiddenCount).toBe(0);
-    expect(
-      countLeadHubStates(
-        visible.visibleRows.filter((row) => row.type === "subagent"),
-        projectThreads.length,
-      ),
-    ).toEqual(visible.counts);
-    expect(visible.counts).toMatchObject({ working: 1, waiting: 1, live: 2 });
+    expect(visible.counts).toEqual({
+      needsInput: 0,
+      working: 1,
+      waiting: 0,
+      finished: 0,
+      live: 1,
+    });
+    expect(visible.hasUnsettledSubthreads).toBe(true);
+    expect(visible.hiddenCount).toBe(1);
+    expect(visible.hiddenLiveCounts).toEqual({ needsInput: 0, working: 1, waiting: 0 });
   });
 
-  it.each(["subagent", "project thread"])("keeps a live descendant under an older %s", (kind) => {
-    const parent = {
-      ...(kind === "subagent" ? worker : unmanaged),
-      id: ThreadId.make("old-parent"),
-      updatedAt: "2026-11-30T10:00:00.000Z",
+  it("counts live project threads in working/waiting like subagents and ignores idle project threads", () => {
+    const runningRuntime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: worker.modelSelection.instanceId,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: now,
     };
-    const delegatedFrom = {
-      environmentId: parent.environmentId,
-      threadId: parent.id,
-      title: parent.title,
-    };
-    const child = {
-      ...worker,
-      id: ThreadId.make("live-child"),
-      delegatedFrom,
-      hasPendingApprovals: true,
-    };
-    const sibling = {
-      ...worker,
-      id: ThreadId.make("finished-sibling"),
-      delegatedFrom,
-    };
-    const newest = makeThreadFixture({ id: ThreadId.make("newest"), updatedAt: now });
+    const sub1 = { ...worker, id: ThreadId.make("sub-w-1"), runtime: runningRuntime };
+    const sub2 = { ...worker, id: ThreadId.make("sub-w-2"), runtime: runningRuntime };
+    const workingProjectThread = makeThreadFixture({
+      id: ThreadId.make("proj-w-1"),
+      runtime: runningRuntime,
+    });
+    const idleProjectThread = makeThreadFixture({
+      id: ThreadId.make("proj-idle-1"),
+      runtime: null,
+    });
     const group = planSidebarLeadGroups({
       configuredProjects: [makeProject()],
-      threads: [lead, parent, child, sibling, newest],
+      threads: [lead, sub1, sub2, workingProjectThread, idleProjectThread],
       renderedThreads: [lead],
       now,
       folderMode: true,
@@ -448,24 +585,90 @@ describe("project lead hub groups", () => {
 
     const visible = visibleLeadHub(group, {
       currentThreadKey: null,
+      expanded: false,
+      showAll: false,
+      now,
+    });
+    expect(visible.counts).toEqual({
+      needsInput: 0,
+      working: 3,
+      waiting: 0,
+      finished: 0,
+      live: 3,
+    });
+    expect(visible.hasUnsettledSubthreads).toBe(true);
+  });
+
+  it("reports hasUnsettledSubthreads false when a PM only has an idle project thread", () => {
+    const group = planSidebarLeadGroups({
+      configuredProjects: [makeProject()],
+      threads: [lead, { ...schedulesHolder, runtime: null }],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    }).byLead.get(projectLeadThreadKey(lead))!;
+
+    const visible = visibleLeadHub(group, {
+      currentThreadKey: null,
+      expanded: false,
+      showAll: false,
+      now,
+    });
+    expect(visible.counts).toEqual({
+      needsInput: 0,
+      working: 0,
+      waiting: 0,
+      finished: 0,
+      live: 0,
+    });
+    expect(visible.hasUnsettledSubthreads).toBe(false);
+  });
+
+  it("caps live rows at previewCount while still retaining the viewed row", () => {
+    const runningRuntime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: worker.modelSelection.instanceId,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: now,
+    };
+    const workers = Array.from({ length: 5 }, (_, index) => ({
+      ...worker,
+      id: ThreadId.make(`live-worker-${index}`),
+      updatedAt: `2026-11-30T17:0${5 - index}:00.000Z`,
+      runtime: runningRuntime,
+    }));
+    const group = planSidebarLeadGroups({
+      configuredProjects: [makeProject()],
+      threads: [lead, ...workers],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    }).byLead.get(projectLeadThreadKey(lead))!;
+
+    const visible = visibleLeadHub(group, {
+      currentThreadKey: projectLeadThreadKey(workers[4]!),
       expanded: true,
       showAll: false,
       now,
-      previewCount: 1,
     });
-    expect(visible.visibleRows.map((row) => row.thread.id)).toEqual([newest.id, parent.id]);
-    expect(visible.visibleThreads.map((thread) => thread.id)).toEqual([
-      newest.id,
-      parent.id,
-      child.id,
-      sibling.id,
+    expect(visible.visibleRows.map((row) => row.thread.id)).toEqual([
+      workers[0]!.id,
+      workers[1]!.id,
+      workers[4]!.id,
     ]);
-    expect(visible.hiddenCount).toBe(0);
+    expect(visible.hiddenCount).toBe(2);
+    expect(visible.hiddenLiveCounts).toEqual({ needsInput: 0, working: 2, waiting: 0 });
   });
 
-  it("keeps a subagent before a project thread with the same activity timestamp", () => {
-    const tiedWorker = { ...worker, updatedAt: now };
-    const projectThread = makeThreadFixture({ id: ThreadId.make("tied-project"), updatedAt: now });
+  it("places an idle project thread ahead of a finished to-settle subagent with the same activity timestamp", () => {
+    const tiedWorker = { ...worker, updatedAt: now, runtime: null };
+    const projectThread = makeThreadFixture({
+      id: ThreadId.make("tied-project"),
+      updatedAt: now,
+      runtime: null,
+    });
     const group = planSidebarLeadGroups({
       configuredProjects: [makeProject()],
       threads: [lead, projectThread, tiedWorker],
@@ -481,12 +684,12 @@ describe("project lead hub groups", () => {
       now,
     });
     expect(visible.visibleThreads.map((thread) => thread.id)).toEqual([
-      tiedWorker.id,
       projectThread.id,
+      tiedWorker.id,
     ]);
   });
 
-  it("sorts working before waiting before finished before settled, then latest first", () => {
+  it("sorts needs-input before working before waiting before finished before settled, then latest first", () => {
     const working = {
       ...worker,
       id: ThreadId.make("sort-working"),
@@ -500,10 +703,23 @@ describe("project lead hub groups", () => {
         updatedAt: "2026-11-30T10:00:00.000Z",
       },
     };
+    const needsInput = {
+      ...unmanaged,
+      id: ThreadId.make("sort-needs-input"),
+      hasPendingUserInput: true,
+      updatedAt: "2026-11-30T09:00:00.000Z",
+    };
     const waiting = {
       ...unmanaged,
       id: ThreadId.make("sort-waiting"),
-      hasPendingUserInput: true,
+      runtime: {
+        status: "idle" as const,
+        activeRunId: null,
+        providerInstanceId: unmanaged.modelSelection.instanceId,
+        providerName: "Claude",
+        lastError: null,
+        updatedAt: "2026-11-30T19:00:00.000Z",
+      },
       updatedAt: "2026-11-30T19:00:00.000Z",
     };
     const readyNewer = {
@@ -511,24 +727,27 @@ describe("project lead hub groups", () => {
       id: ThreadId.make("sort-ready-new"),
       latestRun: { ...completed.latestRun, completedAt: "2026-11-30T20:00:00.000Z" },
       updatedAt: "2026-11-30T20:00:00.000Z",
+      runtime: null,
     };
     const readyOlder = {
       ...completed,
       id: ThreadId.make("sort-ready-old"),
       latestRun: { ...completed.latestRun, completedAt: "2026-11-30T18:00:00.000Z" },
       updatedAt: "2026-11-30T18:00:00.000Z",
+      runtime: null,
     };
     const settled = {
       ...completed,
       id: ThreadId.make("sort-settled"),
       settledOverride: "settled" as const,
       settledAt: "2026-11-30T21:00:00.000Z",
+      runtime: null,
     };
     expect(
-      [readyOlder, settled, waiting, readyNewer, working]
+      [readyOlder, settled, waiting, readyNewer, working, needsInput]
         .toSorted(compareLeadMembers)
         .map((thread) => thread.id),
-    ).toEqual([working.id, waiting.id, readyNewer.id, readyOlder.id, settled.id]);
+    ).toEqual([needsInput.id, working.id, waiting.id, readyNewer.id, readyOlder.id, settled.id]);
   });
 
   it("reports stale projects when configured lead thread is missing", () => {
@@ -665,7 +884,7 @@ describe("project lead hub groups", () => {
     expect(
       countLeadHubStates(
         group.subagents.filter((node) => node.thread.settledOverride === "settled"),
-        0,
+        [],
         0,
       ).finished,
     ).toBe(0);
