@@ -582,6 +582,7 @@ const PARENT_COUNT_THREAD_EVENTS: ReadonlySet<string> = new Set<
   "thread.snoozed",
   "thread.unsnoozed",
   "thread.pull-request-synced",
+  "thread.guest-share-updated",
 ]);
 
 const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
@@ -610,23 +611,27 @@ export interface ParentSubagentCountTracker {
   readonly shouldAttachParent: (parentShell: OrchestrationV2ThreadShell) => boolean;
 }
 
-/** Tracks each parent's last sent unsettledFinishedSubagentCount so unchanged parents stay off the wire. */
+/** Tracks each parent's last sent terminal counts so unchanged parents stay off the wire. */
 export function createParentSubagentCountTracker(): ParentSubagentCountTracker {
   let hasFullBaseline = false;
-  const counts = new Map<ThreadId, number>();
-  const countOf = (shell: OrchestrationV2ThreadShell) => shell.unsettledFinishedSubagentCount ?? 0;
+  const counts = new Map<ThreadId, string>();
+  const countKey = (shell: OrchestrationV2ThreadShell) => {
+    const total = shell.unsettledFinishedSubagentCount ?? 0;
+    const outcomes = shell.unsettledSubagentOutcomes;
+    return total || outcomes ? `${total}:${outcomes?.done ?? 0}:${outcomes?.failed ?? 0}` : "";
+  };
   return {
     seedFromSnapshot(threads) {
       hasFullBaseline = true;
       counts.clear();
       for (const thread of threads) {
-        const count = countOf(thread);
-        if (count > 0) counts.set(thread.id, count);
+        const count = countKey(thread);
+        if (count !== "") counts.set(thread.id, count);
       }
     },
     observeThreadShell(shell) {
-      const count = countOf(shell);
-      if (count > 0 || !hasFullBaseline) {
+      const count = countKey(shell);
+      if (count !== "" || !hasFullBaseline) {
         counts.set(shell.id, count);
       } else {
         counts.delete(shell.id);
@@ -636,11 +641,11 @@ export function createParentSubagentCountTracker(): ParentSubagentCountTracker {
       counts.delete(threadId);
     },
     shouldAttachParent(parentShell) {
-      const next = countOf(parentShell);
+      const next = countKey(parentShell);
       const known = counts.get(parentShell.id);
       if (known === undefined) {
         if (hasFullBaseline) {
-          if (next === 0) return false;
+          if (next === "") return false;
           counts.set(parentShell.id, next);
           return true;
         }
@@ -649,7 +654,7 @@ export function createParentSubagentCountTracker(): ParentSubagentCountTracker {
         return true;
       }
       if (known === next) return false;
-      if (next === 0 && hasFullBaseline) counts.delete(parentShell.id);
+      if (next === "" && hasFullBaseline) counts.delete(parentShell.id);
       else counts.set(parentShell.id, next);
       return true;
     },

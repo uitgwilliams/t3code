@@ -23,7 +23,7 @@ import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { SidebarAggregateRings } from "./SidebarAggregateRings";
-import { countThreadStatusesForAggregate } from "./sidebarAggregateRings.logic";
+import { summarizeThreadStatusesForAggregate } from "./sidebarAggregateRings.logic";
 import { compactSidebarTimeLabel } from "./SidebarThreadRow";
 
 /** The folder's sidebar tree row; its thread rows name it as their parent. */
@@ -80,8 +80,8 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   const { group, collapsed, allThreads } = props;
   const rowId = sidebarFolderRowId(group.projectKey);
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
-  const collapsedAggregateCounts = collapsed
-    ? countThreadStatusesForAggregate(allThreads, { localLastVisitedAtById })
+  const collapsedAggregate = collapsed
+    ? summarizeThreadStatusesForAggregate(allThreads, { localLastVisitedAtById })
     : null;
   const totalCount = allThreads.length;
   const showCount = !props.hideCount && totalCount > 0;
@@ -173,9 +173,10 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           </span>
         </span>
         {props.leadMissing ? <LeadMissingBadge /> : null}
-        {collapsedAggregateCounts !== null ? (
+        {collapsedAggregate !== null ? (
           <SidebarAggregateRings
-            counts={collapsedAggregateCounts}
+            counts={collapsedAggregate.counts}
+            memberStates={collapsedAggregate.memberStates}
             data-testid="sidebar-project-folder-summary"
           />
         ) : null}

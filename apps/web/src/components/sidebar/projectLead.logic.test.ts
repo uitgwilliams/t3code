@@ -12,7 +12,6 @@ import {
   LEAD_IN_PROCESS_RETENTION_MS,
   LEAD_HUB_PREVIEW_COUNT,
   compareLeadMembers,
-  countLeadHubStates,
   displayProjectLeadTitle,
   displayWorkerTitle,
   isInProcessSubagent,
@@ -281,7 +280,8 @@ describe("project lead hub groups", () => {
       needsInput: 0,
       working: 5,
       waiting: 0,
-      finished: 1,
+      failed: 0,
+      finished: 0,
       live: 5,
     });
   });
@@ -414,6 +414,7 @@ describe("project lead hub groups", () => {
     const toSettleNewest = {
       ...worker,
       id: ThreadId.make("newest-to-settle"),
+      latestRun: completed.latestRun,
       updatedAt: "2026-11-30T17:59:00.000Z",
       runtime: null,
     };
@@ -478,6 +479,7 @@ describe("project lead hub groups", () => {
       needsInput: 1,
       working: 3,
       waiting: 1,
+      failed: 0,
       finished: 1,
       live: 5,
     });
@@ -548,6 +550,7 @@ describe("project lead hub groups", () => {
       needsInput: 0,
       working: 1,
       waiting: 0,
+      failed: 0,
       finished: 0,
       live: 1,
     });
@@ -593,6 +596,7 @@ describe("project lead hub groups", () => {
       needsInput: 0,
       working: 3,
       waiting: 0,
+      failed: 0,
       finished: 0,
       live: 3,
     });
@@ -618,6 +622,7 @@ describe("project lead hub groups", () => {
       needsInput: 0,
       working: 0,
       waiting: 0,
+      failed: 0,
       finished: 0,
       live: 0,
     });
@@ -763,7 +768,7 @@ describe("project lead hub groups", () => {
     expect(stale.warnings.has(projectLeadThreadKey(unmanaged))).toBe(true);
   });
 
-  it("combines server unsettledFinishedSubagentCount with in-memory workers without double-counting", () => {
+  it("counts typed same-host outcomes and distinct linked workers once", () => {
     const project = makeProject();
     const sameHostFinishedA = makeThreadFixture({
       id: ThreadId.make("same-host-done-a"),
@@ -779,6 +784,7 @@ describe("project lead hub groups", () => {
     });
     const crossHostFinished = makeThreadFixture({
       id: ThreadId.make("cross-host-done"),
+      latestRun: completed.latestRun,
       delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
       runtime: null,
     });
@@ -804,30 +810,36 @@ describe("project lead hub groups", () => {
     };
 
     // Collapsed with omitted same-host workers: server count drives finished count.
-    expect(planWith({ ...lead, unsettledFinishedSubagentCount: 2 }, [], false).finished).toBe(2);
+    expect(
+      planWith({ ...lead, unsettledSubagentOutcomes: { done: 2, failed: 0 } }, [], false).finished,
+    ).toBe(2);
 
     // Partial overlap (1 same-host worker in memory + 1 omitted, server says 2): no double-counting.
     expect(
-      planWith({ ...lead, unsettledFinishedSubagentCount: 2 }, [sameHostFinishedA], false).finished,
+      planWith(
+        { ...lead, unsettledSubagentOutcomes: { done: 2, failed: 0 } },
+        [sameHostFinishedA],
+        false,
+      ).finished,
     ).toBe(2);
 
     // Full overlap (expanded, both same-host workers loaded, server says 2): still 2.
     expect(
       planWith(
-        { ...lead, unsettledFinishedSubagentCount: 2 },
+        { ...lead, unsettledSubagentOutcomes: { done: 2, failed: 0 } },
         [sameHostFinishedA, sameHostFinishedB],
         true,
       ).finished,
     ).toBe(2);
 
-    // Cross-host delegated workers and recent in-process subagents add cleanly on top of server count.
+    // Linked workers add to the count. In-process subagents have no worker to settle.
     expect(
       planWith(
-        { ...lead, unsettledFinishedSubagentCount: 2 },
+        { ...lead, unsettledSubagentOutcomes: { done: 2, failed: 0 } },
         [sameHostFinishedA, crossHostFinished, inProcessSubagent],
         true,
       ).finished,
-    ).toBe(4);
+    ).toBe(3);
 
     // Older server or 0 same-host count (field omitted): falls back to in-memory workers only.
     expect(planWith(lead, [crossHostFinished], false).finished).toBe(1);
@@ -880,14 +892,6 @@ describe("project lead hub groups", () => {
       expect(visible.visibleRows.map((node) => node.thread.id)).toEqual([viewed.id]);
       expect(visible.counts.finished).toBe(0);
     }
-
-    expect(
-      countLeadHubStates(
-        group.subagents.filter((node) => node.thread.settledOverride === "settled"),
-        [],
-        0,
-      ).finished,
-    ).toBe(0);
   });
 });
 

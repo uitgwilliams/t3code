@@ -340,7 +340,7 @@ import {
   SidebarAggregateRings,
   SidebarMeasuredWidthProvider,
 } from "./sidebar/SidebarAggregateRings";
-import { countThreadStatusesForAggregate } from "./sidebar/sidebarAggregateRings.logic";
+import { summarizeThreadStatusesForAggregate } from "./sidebar/sidebarAggregateRings.logic";
 import {
   SidebarDragBoundary,
   SidebarSectionHeader,
@@ -4712,7 +4712,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                           </span>
                                           {showHostMore ? (
                                             <SidebarAggregateRings
-                                              counts={countThreadStatusesForAggregate(
+                                              {...summarizeThreadStatusesForAggregate(
                                                 host.hiddenThreads,
                                                 { liveOnly: true },
                                               )}
@@ -4785,11 +4785,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   </span>
                                   {showMore ? (
                                     <SidebarAggregateRings
-                                      counts={countThreadStatusesForAggregate(
+                                      {...summarizeThreadStatusesForAggregate(
                                         folder.hiddenThreads,
-                                        {
-                                          liveOnly: true,
-                                        },
+                                        { liveOnly: true },
                                       )}
                                       data-testid="sidebar-project-folder-more-rings"
                                     />

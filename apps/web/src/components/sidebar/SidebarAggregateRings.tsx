@@ -1,11 +1,13 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
+import { shallow } from "zustand/vanilla/shallow";
 import { part, plural, useGT } from "gt-react";
 import {
   CircleAlertIcon,
@@ -19,6 +21,7 @@ import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
+  AGGREGATE_RING_ORDER,
   aggregateRingCountsKey,
   fitAggregateRingGroups,
   hasAnyAggregateRingCounts,
@@ -26,6 +29,7 @@ import {
   planAggregateRingTransition,
   type AggregateRingCounts,
   type AggregateRingKindTransition,
+  type AggregateRingMemberStates,
   type AggregateRingStatusKind,
   type FittedAggregateRingGroup,
   type NormalizedAggregateRingCounts,
@@ -81,6 +85,8 @@ function useSidebarMeasuredWidth(): number | null {
   return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 }
 
+const FINISH_EXIT_DURATION_MS = 450;
+
 const RING_ICONS = {
   needsInput: MessageCircleQuestionIcon,
   working: CircleDashedIcon,
@@ -106,6 +112,7 @@ const EMPTY_TRANSITION: AggregateRingKindTransition = {
   enteringFromIndex: null,
   popOverflow: false,
   wiggle: false,
+  exitingFinishedCount: 0,
 };
 
 const EMPTY_TRANSITIONS: Readonly<Record<AggregateRingStatusKind, AggregateRingKindTransition>> = {
@@ -115,6 +122,13 @@ const EMPTY_TRANSITIONS: Readonly<Record<AggregateRingStatusKind, AggregateRingK
   failed: EMPTY_TRANSITION,
   done: EMPTY_TRANSITION,
 };
+
+interface ExitingFinishedGhost {
+  readonly id: number;
+  readonly kind: AggregateRingStatusKind;
+}
+
+const EMPTY_GHOSTS: readonly ExitingFinishedGhost[] = [];
 
 function prefersReducedMotion(): boolean {
   return (
@@ -175,6 +189,7 @@ function measureAvailableRingsWidth(ringsEl: HTMLElement): number | null {
 
 export function SidebarAggregateRings(props: {
   readonly counts: AggregateRingCounts;
+  readonly memberStates?: AggregateRingMemberStates | undefined;
   readonly labelOverrides?: Partial<Record<AggregateRingStatusKind, string>> | undefined;
   readonly className?: string | undefined;
   readonly "data-testid"?: string | undefined;
@@ -194,29 +209,35 @@ export function SidebarAggregateRings(props: {
   const [animState, setAnimState] = useState<{
     readonly countsKey: string;
     readonly counts: NormalizedAggregateRingCounts;
+    readonly memberStates: AggregateRingMemberStates | undefined;
     readonly shownKey: string;
     readonly shownByKind: Readonly<Record<AggregateRingStatusKind, number>>;
     readonly tick: number;
     readonly transitions: Readonly<Record<AggregateRingStatusKind, AggregateRingKindTransition>>;
+    readonly ghosts: readonly ExitingFinishedGhost[];
   }>(() => ({
     countsKey,
     counts: normalized,
+    memberStates: props.memberStates,
     shownKey: currentShownKey,
     shownByKind: currentShown,
     tick: 0,
     transitions: EMPTY_TRANSITIONS,
+    ghosts: EMPTY_GHOSTS,
   }));
 
-  if (animState.countsKey !== countsKey) {
+  if (animState.countsKey !== countsKey || !shallow(animState.memberStates, props.memberStates)) {
     const reduced = prefersReducedMotion();
     if (reduced) {
       setAnimState({
         countsKey,
         counts: normalized,
+        memberStates: props.memberStates,
         shownKey: currentShownKey,
         shownByKind: currentShown,
         tick: animState.tick,
         transitions: EMPTY_TRANSITIONS,
+        ghosts: EMPTY_GHOSTS,
       });
     } else {
       const transitions = planAggregateRingTransition({
@@ -224,15 +245,26 @@ export function SidebarAggregateRings(props: {
         nextCounts: normalized,
         prevShownByKind: animState.shownByKind,
         nextShownByKind: currentShown,
+        prevMembers: animState.memberStates,
+        nextMembers: props.memberStates,
       });
       const nextTick = animState.tick + 1;
+      const newGhosts: ExitingFinishedGhost[] = [];
+      for (const kind of AGGREGATE_RING_ORDER) {
+        const exitCount = transitions[kind].exitingFinishedCount;
+        if (exitCount > 0) {
+          newGhosts.push({ id: nextTick * 10 + newGhosts.length, kind });
+        }
+      }
       setAnimState({
         countsKey,
         counts: normalized,
+        memberStates: props.memberStates,
         shownKey: currentShownKey,
         shownByKind: currentShown,
         tick: nextTick,
         transitions,
+        ghosts: newGhosts.length > 0 ? newGhosts : animState.ghosts,
       });
     }
   } else if (animState.shownKey !== currentShownKey) {
@@ -255,7 +287,19 @@ export function SidebarAggregateRings(props: {
     }
   }, [sidebarWidth, countsKey]);
 
-  if (!hasAnyAggregateRingCounts(normalized)) return null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears temporary 450ms finished-ring exit ghosts once their one-shot animation completes
+  useEffect(() => {
+    if (animState.ghosts.length === 0) return;
+    const timer = window.setTimeout(() => {
+      setAnimState((current) =>
+        current.ghosts.length === 0 ? current : { ...current, ghosts: EMPTY_GHOSTS },
+      );
+    }, FINISH_EXIT_DURATION_MS);
+    return () => window.clearTimeout(timer);
+  }, [animState.ghosts]);
+
+  const hasVisible = hasAnyAggregateRingCounts(normalized) || animState.ghosts.length > 0;
+  if (!hasVisible) return null;
 
   const labelFor = (kind: AggregateRingStatusKind, count: number): string => {
     const override = props.labelOverrides?.[kind];
@@ -280,8 +324,11 @@ export function SidebarAggregateRings(props: {
     }
   };
 
+  const fittedByKind = new Map(fitted.map((group) => [group.kind, group] as const));
+  const ghostByKind = new Map(animState.ghosts.map((ghost) => [ghost.kind, ghost] as const));
   const useAltAnim = animState.tick % 2 === 1;
-  const isCollapsedEmpty = fitted.length === 0 && fittedLayout.overflowCount === 0;
+  const isCollapsedEmpty =
+    fitted.length === 0 && fittedLayout.overflowCount === 0 && animState.ghosts.length === 0;
   const foldedOverflowLabel =
     fittedLayout.overflowGroups.length > 0
       ? fittedLayout.overflowGroups.map((group) => labelFor(group.kind, group.count)).join(", ")
@@ -298,14 +345,33 @@ export function SidebarAggregateRings(props: {
         props.className,
       )}
     >
-      {fitted.map((group) => {
-        const { kind } = group;
+      {AGGREGATE_RING_ORDER.map((kind) => {
+        const group = fittedByKind.get(kind);
+        const ghost = ghostByKind.get(kind);
+        if (!group && !ghost) return null;
+
         const Icon = RING_ICONS[kind];
         const toneClassName = RING_TONE_CLASS_NAME[kind];
         const transition = animState.transitions[kind];
 
-        const label = labelFor(kind, group.count);
-        const totalSlots = group.shownRings;
+        if (!group && ghost) {
+          return (
+            <span
+              key={`${kind}-exit-${ghost.id}`}
+              aria-hidden
+              data-aggregate-exiting="true"
+              className="inline-flex items-center overflow-hidden"
+            >
+              <span className="inline-flex shrink-0 animate-aggregate-ring-finish-out motion-reduce:animate-none">
+                <CircleCheckIcon className="size-3.5 shrink-0 text-success-foreground" />
+              </span>
+            </span>
+          );
+        }
+
+        const activeGroup = group!;
+        const label = labelFor(kind, activeGroup.count);
+        const totalSlots = activeGroup.shownRings + (ghost ? 1 : 0);
 
         return (
           <SharedTooltipTrigger
@@ -321,7 +387,7 @@ export function SidebarAggregateRings(props: {
             label={label}
           >
             <span className="inline-flex items-center">
-              {Array.from({ length: group.shownRings }, (_, index) => {
+              {Array.from({ length: activeGroup.shownRings }, (_, index) => {
                 const hasNextRing = index + 1 < totalSlots;
                 const isEntering =
                   transition.enteringFromIndex !== null && index >= transition.enteringFromIndex;
@@ -347,8 +413,21 @@ export function SidebarAggregateRings(props: {
                   </span>
                 );
               })}
+              {ghost ? (
+                <span
+                  key={`ghost-${ghost.id}`}
+                  aria-hidden
+                  data-aggregate-exiting="true"
+                  className={cn(
+                    "inline-flex size-3.5 shrink-0 items-center justify-center overflow-hidden animate-aggregate-ring-finish-out motion-reduce:animate-none",
+                    activeGroup.shownRings > 0 && "-ml-1.5",
+                  )}
+                >
+                  <CircleCheckIcon className="size-3.5 shrink-0 text-success-foreground" />
+                </span>
+              ) : null}
             </span>
-            {group.overflowLabel !== null ? (
+            {activeGroup.overflowLabel !== null ? (
               <span
                 data-aggregate-overflow
                 className={cn(
@@ -359,7 +438,7 @@ export function SidebarAggregateRings(props: {
                       : "animate-aggregate-ring-pop motion-reduce:animate-none"),
                 )}
               >
-                {group.overflowLabel}
+                {activeGroup.overflowLabel}
               </span>
             ) : null}
           </SharedTooltipTrigger>
