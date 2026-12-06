@@ -308,6 +308,8 @@ jobs:
       - name: Test
         env:
           TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
+          # Cap workers per package so parallel Vitest runs stay within the 10 GiB bair-h1 guest.
+          VITEST_MAX_WORKERS: "4"
         run: |
           set -o pipefail
           filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web')
@@ -386,6 +388,9 @@ jobs:
           fi
 
       - name: Test
+        env:
+          # Cap Vitest unit/browser workers so runs stay within the 10 GiB bair-h1 guest.
+          VITEST_MAX_WORKERS: "4"
         run: vp run --filter @t3tools/web test --shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
   # apps/server sets `fileParallelism: false`, so its test files run strictly
