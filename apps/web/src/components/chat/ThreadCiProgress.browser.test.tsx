@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import { minuteTick } from "@t3tools/client-runtime/clock";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   EnvironmentId,
@@ -151,6 +152,7 @@ const strip = (
 
 it("opens the repo queue and keeps unlinked actions as links", async () => {
   resetQueryResult();
+  using _timers = fakeTimers({ now: DEFAULT_OBSERVED_AT });
   queryResult.additionalChecks.set(8, [
     { name: "Check", status: "pending", queued: true, description: null, url: null },
   ]);
@@ -251,6 +253,7 @@ function makeThreadShell(
 
 it("groups 24h history, folds older PRs, drops merged/closed workflows, keeps mixed active PRs active, and scopes working-thread subscription", async () => {
   resetQueryResult();
+  using _timers = fakeTimers({ now: DEFAULT_OBSERVED_AT });
   using threads = stubAppAtom(environmentThreadShells.threadShellsAtom, []);
   const hoursAgo = (hours: number) =>
     new Date(DEFAULT_OBSERVED_AT - hours * 3_600_000).toISOString();
@@ -471,6 +474,52 @@ it("ages idle failures past 24h without polling and folds a lone 48h external CI
   await userEvent.click(screen.getByRole("button", { name: "Show 1 older · 1 passed" }));
   await expect.element(screen.getByText("Older")).toBeVisible();
   await expect.element(screen.getByRole("button", { name: "Show less" })).toBeVisible();
+  resetQueryResult();
+});
+
+it("drops a 24h01m failure on remount with stale cached observedAt and skips minute clock when all PRs are closed", async () => {
+  resetQueryResult();
+  using _reset = { [Symbol.dispose]: resetQueryResult };
+  const staleObservedAt = DEFAULT_OBSERVED_AT;
+  const remountNow = staleObservedAt + 2 * 60_000;
+  using _timers = fakeTimers({ now: remountNow });
+  queryResult.observedAt = staleObservedAt;
+  queryResult.additionalChecks.set(7, [
+    {
+      name: "Check",
+      status: "pending",
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/42/job/43",
+      startedAt: new Date(staleObservedAt - 5 * 60_000).toISOString(),
+      estimatedDurationMs: 600_000,
+    },
+  ]);
+  queryResult.additionalChecks.set(8, [
+    {
+      name: "Build",
+      status: "failure",
+      description: null,
+      url: null,
+      completedAt: new Date(staleObservedAt - (23 * 60 + 59) * 60_000).toISOString(),
+    },
+  ]);
+
+  await using screen = await render(
+    strip(null, new Date(staleObservedAt - 10 * 60_000).toISOString(), [
+      link(8, new Date(staleObservedAt - 24 * 60 * 60_000).toISOString()),
+    ]),
+  );
+  await expect.element(screen.getByText("#8 failed")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByText("CI running"));
+  await expect
+    .element(screen.getByRole("button", { name: "Show 1 older · 1 failed" }))
+    .toBeVisible();
+  await screen.unmount();
+
+  queryResult.prStates.set(7, "closed");
+  using subscribeSpy = vi.spyOn(minuteTick, "subscribe");
+  await using _closedScreen = await render(strip());
+  expect(subscribeSpy).not.toHaveBeenCalled();
   resetQueryResult();
 });
 

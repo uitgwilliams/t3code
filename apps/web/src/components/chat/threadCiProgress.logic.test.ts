@@ -104,6 +104,41 @@ it("orders active workflows and keeps finished linked PRs out of the runner queu
   expect(withClosed.running).toBe(1);
   expect(withClosed.queued).toBe(2);
   expect(withClosed.waiting(queued)).toEqual({ position: 2, behind: ["#249", "main"] });
+
+  const openSharedSha = {
+    link: pr(253, "2026-11-27T18:56:00Z"),
+    state: "passed" as const,
+    headSha: "shared-sha",
+    checks: [],
+  };
+  const sharedShaQueue = buildThreadCiQueue(
+    [openSharedSha],
+    [
+      {
+        ...run(77, "running", 1),
+        event: "pull_request",
+        headSha: "shared-sha",
+      },
+    ],
+    {
+      excludedPullRequests: [
+        {
+          number: 601,
+          headSha: "shared-sha",
+          checks: [
+            {
+              name: "CI",
+              status: "pending",
+              description: null,
+              url: "https://github.com/tehss1/uit-router/actions/runs/77/job/1",
+            },
+          ],
+        },
+      ],
+    },
+  );
+  expect(sharedShaQueue.rows).toEqual([]);
+  expect(sharedShaQueue.linkedStates.size).toBe(0);
 });
 
 it("drops merged and closed PRs across snapshot, summary, and check states", () => {

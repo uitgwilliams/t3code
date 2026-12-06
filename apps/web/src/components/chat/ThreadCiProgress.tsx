@@ -1,3 +1,4 @@
+import { minuteTick, toServerClock } from "@t3tools/client-runtime/clock";
 import {
   PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
   pullRequestCheckDisplayName,
@@ -20,7 +21,6 @@ import { ordinal, part, plural, useGT, useMessages } from "gt-react";
 import { useState, useSyncExternalStore } from "react";
 
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
-import { useNowMinute } from "~/hooks/useNowMinute";
 import {
   linkedPullRequestDetailAtom,
   pullRequestEnvironment,
@@ -54,6 +54,7 @@ import {
 
 const never = () => () => {};
 const noTick = () => 0;
+const noMinute = () => "";
 const emptyChecks: ReadonlyArray<PullRequestCheck> = [];
 const ciProgressTick = createCiProgressTicker();
 const queueRow = "flex min-h-6 min-w-0 items-center gap-2 px-1";
@@ -485,12 +486,8 @@ export function ThreadCiProgress({
   links: ReadonlyArray<ThreadPullRequestLink>;
 }) {
   const gt = useGT();
-  const nowMinute = useNowMinute();
-  const minuteNowMs = Date.parse(nowMinute + ":00.000Z");
   const workingPullRequestKeys = useWorkingPullRequestKeys(links);
   const observations = useThreadCiObservations(environmentId, projectId, links);
-  const [historyAnchor, setHistoryAnchor] = useState<CiProgressClockAnchor | null>(null);
-  const historyScopeKey = environmentId + ":" + projectId;
   const openObservations: Array<Observation> = [];
   const closedObservations: Array<Observation> = [];
   for (const observation of observations) {
@@ -507,16 +504,21 @@ export function ThreadCiProgress({
     }
   }
   const entries = openObservations.map(entryOf);
+  const needsMinuteClock = entries.some(
+    (entry) => entry.state !== "running" && entry.state !== "queued",
+  );
+  const minuteNow = useSyncExternalStore(
+    needsMinuteClock ? minuteTick.subscribe : never,
+    needsMinuteClock ? minuteTick.getSnapshot : noMinute,
+    noMinute,
+  );
+  const serverNowMs =
+    minuteNow === "" ? 0 : toServerClock(environmentId, Date.parse(minuteNow + ":00.000Z"));
   const entriesObservedNow = entries.reduce(
     (latest, entry) => Math.max(latest, entry.timing.observedAt),
     0,
   );
-  const anchorElapsed =
-    historyAnchor !== null && historyAnchor.scopeKey === historyScopeKey
-      ? Math.max(0, minuteNowMs - historyAnchor.localAt)
-      : 0;
-  const checkObservedNow =
-    entriesObservedNow > 0 ? entriesObservedNow + anchorElapsed : minuteNowMs;
+  const checkObservedNow = Math.max(serverNowMs, entriesObservedNow);
   const checkLead = selectThreadCiLead(
     entries.map((entry) => ({
       link: entry.link,
@@ -590,14 +592,7 @@ export function ThreadCiProgress({
   );
 
   const observedNow = Math.max(answer?.observedAt ?? 0, entriesObservedNow);
-  const historyClock = advanceCiProgressClock(
-    historyAnchor,
-    historyScopeKey,
-    observedNow,
-    minuteNowMs,
-  );
-  if (historyClock.anchor !== historyAnchor) setHistoryAnchor(historyClock.anchor);
-  const baseHistoryNow = observedNow > 0 ? Math.max(historyClock.now, observedNow) : minuteNowMs;
+  const baseHistoryNow = Math.max(serverNowMs, observedNow);
   const resolvedEntries = entries.map((entry) => {
     const runState = queue?.linkedStates.get(entry);
     const state = entry.state === "running" ? entry.state : (runState ?? entry.state);

@@ -247,22 +247,23 @@ export function buildThreadCiQueue<
     readonly label: string;
   }> = [];
   for (const run of runs.toSorted(comparePullRequestRepoWorkflowRuns)) {
-    const linked =
+    const directLinked =
       run.pullRequestNumbers.map((number) => byNumber.get(number)).find(Boolean) ??
       byRun.get(run.id) ??
-      (run.pullRequestNumbers.length === 0 &&
-      ["pull_request", "pull_request_target"].includes(run.event)
-        ? byHead.get(run.headSha)
-        : null) ??
       null;
     if (
-      linked === null &&
-      (run.pullRequestNumbers.some((number) => excludedNumbers.has(number)) ||
-        excludedRunIds.has(run.id) ||
-        (run.pullRequestNumbers.length === 0 &&
-          ["pull_request", "pull_request_target"].includes(run.event) &&
-          excludedHeadShas.has(run.headSha)))
+      directLinked === null &&
+      (excludedRunIds.has(run.id) ||
+        run.pullRequestNumbers.some((number) => excludedNumbers.has(number)))
     ) {
+      continue;
+    }
+    const isPrEventWithoutNumber =
+      run.pullRequestNumbers.length === 0 &&
+      ["pull_request", "pull_request_target"].includes(run.event);
+    const linked =
+      directLinked ?? (isPrEventWithoutNumber ? (byHead.get(run.headSha) ?? null) : null);
+    if (linked === null && isPrEventWithoutNumber && excludedHeadShas.has(run.headSha)) {
       continue;
     }
     if (run.status === "running") running++;
