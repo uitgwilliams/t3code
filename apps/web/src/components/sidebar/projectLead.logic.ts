@@ -183,8 +183,8 @@ function leadMemberLiveState(thread: LeadThread): LeadMemberLiveState {
 function leadMemberSortRank(thread: LeadThread): number {
   if (thread.settledOverride === "settled") return 4;
   const liveState = leadMemberLiveState(thread);
-  if (liveState === "working") return 0;
-  if (liveState === "needs_input") return 1;
+  if (liveState === "needs_input") return 0;
+  if (liveState === "working") return 1;
   if (liveState === "waiting") return 2;
   return 3;
 }
@@ -192,8 +192,8 @@ function leadMemberSortRank(thread: LeadThread): number {
 function leadHubRowSortRank(row: LeadHubRow): number {
   if (row.thread.settledOverride === "settled") return 5;
   const liveState = leadMemberLiveState(row.thread);
-  if (liveState === "working") return 0;
-  if (liveState === "needs_input") return 1;
+  if (liveState === "needs_input") return 0;
+  if (liveState === "working") return 1;
   if (liveState === "waiting") return 2;
   return row.type === "project_thread" ? 3 : 4;
 }
@@ -342,6 +342,7 @@ function flattenSubagentNodes(nodes: readonly LeadSubagentNode[], out: LeadThrea
 
 function isCountedSameHostFinishedSubagent(node: LeadSubagentNode): boolean {
   return (
+    node.depth === 1 &&
     node.kind === "worker" &&
     node.thread.delegatedFrom == null &&
     node.thread.lineage.relationshipToParent === "subagent" &&
@@ -353,37 +354,47 @@ export function countLeadHubStates(
   subagents: readonly LeadSubagentNode[],
   projectThreads: readonly LeadProjectThreadItem[] = [],
   serverUnsettledFinishedSubagentCount?: number,
+  shouldCountSubagent: (thread: LeadThread) => boolean = () => true,
 ): LeadHubCounts {
   let needsInput = 0;
   let working = 0;
   let waiting = 0;
   let sameHostUnsettledFinished = 0;
   let otherFinished = 0;
-  for (const node of subagents) {
-    // Settled rows retained for active route navigation or nested children never count as done.
-    if (node.thread.settledOverride === "settled") continue;
-    if (node.finished) {
-      if (isCountedSameHostFinishedSubagent(node)) sameHostUnsettledFinished += 1;
-      else otherFinished += 1;
-      continue;
-    }
-    switch (leadMemberLiveState(node.thread)) {
-      case "working":
-        working += 1;
-        break;
-      case "needs_input":
-        needsInput += 1;
-        break;
-      case "waiting":
-        waiting += 1;
-        break;
-      default:
+
+  const visitSubagents = (nodes: readonly LeadSubagentNode[]) => {
+    for (const node of nodes) {
+      visitSubagents(node.children);
+      // Settled rows retained for active route navigation or nested children never count as done.
+      if (node.thread.settledOverride === "settled" || !shouldCountSubagent(node.thread)) {
+        continue;
+      }
+      if (node.finished) {
         if (isCountedSameHostFinishedSubagent(node)) sameHostUnsettledFinished += 1;
         else otherFinished += 1;
-        break;
+        continue;
+      }
+      switch (leadMemberLiveState(node.thread)) {
+        case "working":
+          working += 1;
+          break;
+        case "needs_input":
+          needsInput += 1;
+          break;
+        case "waiting":
+          waiting += 1;
+          break;
+        default:
+          if (isCountedSameHostFinishedSubagent(node)) sameHostUnsettledFinished += 1;
+          else otherFinished += 1;
+          break;
+      }
     }
-  }
+  };
+
+  visitSubagents(subagents);
   for (const item of projectThreads) {
+    visitSubagents(item.subagents);
     if (item.thread.settledOverride === "settled") continue;
     switch (leadMemberLiveState(item.thread)) {
       case "working":
@@ -418,8 +429,8 @@ function countHiddenLiveRows(rows: readonly LeadHubRow[]): LeadHubHiddenLiveCoun
   let needsInput = 0;
   let working = 0;
   let waiting = 0;
-  for (const row of rows) {
-    switch (leadMemberLiveState(row.thread)) {
+  const recordThread = (thread: LeadThread) => {
+    switch (leadMemberLiveState(thread)) {
       case "needs_input":
         needsInput += 1;
         break;
@@ -432,6 +443,16 @@ function countHiddenLiveRows(rows: readonly LeadHubRow[]): LeadHubHiddenLiveCoun
       default:
         break;
     }
+  };
+  const visitChildren = (nodes: readonly LeadSubagentNode[]) => {
+    for (const node of nodes) {
+      recordThread(node.thread);
+      visitChildren(node.children);
+    }
+  };
+  for (const row of rows) {
+    recordThread(row.thread);
+    visitChildren(row.type === "subagent" ? row.children : row.subagents);
   }
   return { needsInput, working, waiting };
 }
@@ -464,9 +485,10 @@ export function visibleLeadHub(
     subagents: filterSubagentTree(item.subagents, input.currentThreadKey, nowMs, retentionMs),
   }));
   const counts = countLeadHubStates(
-    retainedSubagents.filter((node) => shouldRetainSubagent(node.thread, nowMs, retentionMs)),
+    retainedSubagents,
     retainedProjectThreads,
     group.lead?.unsettledFinishedSubagentCount,
+    (thread) => shouldRetainSubagent(thread, nowMs, retentionMs),
   );
   const hasUnsettledSubthreads =
     counts.needsInput + counts.working + counts.waiting + counts.finished > 0;
@@ -488,31 +510,43 @@ export function visibleLeadHub(
       .map((row) => ({ row, rank: leadHubRowSortRank(row), activity: leadHubActivity(row.thread) }))
       .sort((a, b) => a.rank - b.rank || b.activity - a.activity)
       .map(({ row }) => row);
-    const tail = sorted.slice(previewCount);
-    const kept: LeadHubRow[] = [];
-    const omitted: LeadHubRow[] = [];
-    for (const row of tail) {
-      if (
+
+    if (sorted.length <= previewCount) {
+      visibleRows = sorted;
+    } else {
+      const routeIndex = sorted.findIndex((row) =>
         isRouteLeadRow(
           row.thread,
           row.type === "subagent" ? row.children : row.subagents,
           input.currentThreadKey,
-        )
-      ) {
-        kept.push(row);
+        ),
+      );
+      let cappedVisible: LeadHubRow[];
+      let omitted: LeadHubRow[];
+      if (routeIndex >= previewCount) {
+        if (previewCount > 0) {
+          cappedVisible = [...sorted.slice(0, previewCount - 1), sorted[routeIndex]!];
+          omitted = [
+            ...sorted.slice(previewCount - 1, routeIndex),
+            ...sorted.slice(routeIndex + 1),
+          ];
+        } else {
+          cappedVisible = [sorted[routeIndex]!];
+          omitted = [...sorted.slice(0, routeIndex), ...sorted.slice(routeIndex + 1)];
+        }
       } else {
-        omitted.push(row);
+        cappedVisible = sorted.slice(0, previewCount);
+        omitted = sorted.slice(previewCount);
       }
+      const omittedCount = omitted.length;
+      visibleRows = input.showAll || omittedCount === 0 ? sorted : cappedVisible;
+      hiddenCount = input.showAll ? 0 : omittedCount;
+      hiddenLiveCounts =
+        input.showAll || omittedCount === 0
+          ? { needsInput: 0, working: 0, waiting: 0 }
+          : countHiddenLiveRows(omitted);
+      canShowLess = input.showAll && omittedCount > 0;
     }
-    const omittedCount = omitted.length;
-    visibleRows =
-      input.showAll || omittedCount === 0 ? sorted : [...sorted.slice(0, previewCount), ...kept];
-    hiddenCount = input.showAll ? 0 : omittedCount;
-    hiddenLiveCounts =
-      input.showAll || omittedCount === 0
-        ? { needsInput: 0, working: 0, waiting: 0 }
-        : countHiddenLiveRows(omitted);
-    canShowLess = input.showAll && omittedCount > 0;
   } else {
     visibleRows = [
       ...retainSubagentRouteBranch(retainedSubagents, input.currentThreadKey).map((node) => ({

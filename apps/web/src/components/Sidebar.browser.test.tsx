@@ -2239,7 +2239,12 @@ describe("PM sidebar hub", () => {
       .element(screen.getByText("Project chat 5", { exact: true }))
       .not.toBeInTheDocument();
 
-    await screen.getByRole("button", { name: "Show 6 more" }).click();
+    const moreRings = screen.getByTestId("sidebar-lead-more-rings");
+    await expect.element(moreRings).toBeVisible();
+    expect(
+      moreRings.element().querySelector('[role="img"][aria-label="1 working"]'),
+    ).not.toBeNull();
+    await screen.getByRole("button", { name: /^Show 6 more/ }).click();
     await expect.element(screen.getByText("Project chat 5", { exact: true })).toBeVisible();
     await expect.element(screen.getByText("Project chat 6", { exact: true })).toBeVisible();
     await expect.element(screen.getByText(projectThreadChild.title, { exact: true })).toBeVisible();

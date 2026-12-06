@@ -182,7 +182,7 @@ function measureAvailableRingsWidth(ringsEl: HTMLElement): number | null {
     naturalChildrenWidth += gap * (visibleChildCount - 1);
   }
 
-  const freeSpace = ringsEl.offsetWidth + (titleSlot.clientWidth - naturalChildrenWidth) - 2;
+  const freeSpace = ringsEl.offsetWidth + (titleSlot.clientWidth - naturalChildrenWidth) - 4;
   return Math.max(0, Math.floor(freeSpace));
 }
 
@@ -199,7 +199,8 @@ export function SidebarAggregateRings(props: {
 
   const normalized = normalizeAggregateRingCounts(props.counts);
   const countsKey = aggregateRingCountsKey(normalized);
-  const fitted = fitAggregateRingGroups(normalized, availableWidthPx);
+  const fittedLayout = fitAggregateRingGroups(normalized, availableWidthPx);
+  const fitted = fittedLayout.groups;
   const currentShown = shownByKindFromFitted(fitted);
   const currentShownKey = shownByKindKey(currentShown);
 
@@ -318,12 +319,23 @@ export function SidebarAggregateRings(props: {
   const fittedByKind = new Map(fitted.map((group) => [group.kind, group] as const));
   const ghostByKind = new Map(animState.ghosts.map((ghost) => [ghost.kind, ghost] as const));
   const useAltAnim = animState.tick % 2 === 1;
+  const isCollapsedEmpty =
+    fitted.length === 0 && fittedLayout.overflowCount === 0 && animState.ghosts.length === 0;
+  const foldedOverflowLabel =
+    fittedLayout.overflowGroups.length > 0
+      ? fittedLayout.overflowGroups.map((group) => labelFor(group.kind, group.count)).join(", ")
+      : null;
 
   return (
     <span
       ref={containerRef}
       data-testid={props["data-testid"] ?? "sidebar-aggregate-rings"}
-      className={cn("inline-flex shrink-0 items-center gap-1.5 tabular-nums", props.className)}
+      aria-hidden={isCollapsedEmpty || undefined}
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1.5 tabular-nums",
+        isCollapsedEmpty && "-ml-1.5 w-0 overflow-hidden",
+        props.className,
+      )}
     >
       {AGGREGATE_RING_ORDER.map((kind) => {
         const group = fittedByKind.get(kind);
@@ -424,6 +436,21 @@ export function SidebarAggregateRings(props: {
           </SharedTooltipTrigger>
         );
       })}
+      {fittedLayout.overflowCount > 0 && foldedOverflowLabel !== null ? (
+        <SharedTooltipTrigger
+          render={
+            <span
+              role="img"
+              aria-label={foldedOverflowLabel}
+              data-aggregate-folded-overflow
+              className="text-2xs leading-none font-medium tabular-nums text-sidebar-muted-foreground"
+            />
+          }
+          label={foldedOverflowLabel}
+        >
+          {`+${fittedLayout.overflowCount}`}
+        </SharedTooltipTrigger>
+      ) : null}
     </span>
   );
 }

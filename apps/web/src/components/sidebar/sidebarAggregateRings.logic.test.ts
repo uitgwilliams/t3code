@@ -16,35 +16,65 @@ describe("fitAggregateRingGroups", () => {
       normalizeAggregateRingCounts({ needsInput: 1, working: 5, waiting: 2, done: 3 }),
       null,
     );
-    expect(fitted).toEqual([
+    expect(fitted.groups).toEqual([
       { kind: "needsInput", count: 1, shownRings: 1, overflowLabel: null },
       { kind: "working", count: 5, shownRings: 3, overflowLabel: "+2" },
       { kind: "waiting", count: 2, shownRings: 2, overflowLabel: null },
       { kind: "done", count: 3, shownRings: 3, overflowLabel: null },
     ]);
+    expect(fitted.overflowCount).toBe(0);
+    expect(fitted.overflowGroups).toEqual([]);
   });
 
-  it("shrinks largest group first down to 1 ring + N when space is tight", () => {
-    const counts = normalizeAggregateRingCounts({ working: 5, done: 3 });
-    const fullWidth = estimateAggregateGroupWidthPx(5, 3) + estimateAggregateGroupWidthPx(3, 3) + 6;
-    expect(fitAggregateRingGroups(counts, fullWidth)).toEqual([
+  it("shrinks largest group first and folds excess groups into +N so total width never exceeds budget", () => {
+    const counts = normalizeAggregateRingCounts({
+      needsInput: 1,
+      working: 5,
+      waiting: 1,
+      done: 2,
+    });
+    const fullWidth = fitAggregateRingGroups(counts, null).totalWidthPx;
+    expect(fitAggregateRingGroups(counts, fullWidth).groups).toEqual([
+      { kind: "needsInput", count: 1, shownRings: 1, overflowLabel: null },
       { kind: "working", count: 5, shownRings: 3, overflowLabel: "+2" },
-      { kind: "done", count: 3, shownRings: 3, overflowLabel: null },
+      { kind: "waiting", count: 1, shownRings: 1, overflowLabel: null },
+      { kind: "done", count: 2, shownRings: 2, overflowLabel: null },
     ]);
 
     // Slightly tighter: working (largest) shrinks first from 3+2 to 2+3.
     const oneShrinkWidth =
-      estimateAggregateGroupWidthPx(5, 2) + estimateAggregateGroupWidthPx(3, 3) + 6;
-    expect(fitAggregateRingGroups(counts, oneShrinkWidth)).toEqual([
+      estimateAggregateGroupWidthPx(1, 1) +
+      estimateAggregateGroupWidthPx(5, 2) +
+      estimateAggregateGroupWidthPx(1, 1) +
+      estimateAggregateGroupWidthPx(2, 2) +
+      18;
+    const oneShrink = fitAggregateRingGroups(counts, oneShrinkWidth);
+    expect(oneShrink.groups).toEqual([
+      { kind: "needsInput", count: 1, shownRings: 1, overflowLabel: null },
       { kind: "working", count: 5, shownRings: 2, overflowLabel: "+3" },
-      { kind: "done", count: 3, shownRings: 3, overflowLabel: null },
+      { kind: "waiting", count: 1, shownRings: 1, overflowLabel: null },
+      { kind: "done", count: 2, shownRings: 2, overflowLabel: null },
+    ]);
+    expect(oneShrink.overflowCount).toBe(0);
+    expect(oneShrink.totalWidthPx).toBeLessThanOrEqual(oneShrinkWidth);
+
+    // Narrower than all 4 minimum-sized groups (~75px): folds lowest-priority groups into "+3" so budget holds.
+    const narrow = fitAggregateRingGroups(counts, 75);
+    expect(narrow.totalWidthPx).toBeLessThanOrEqual(75);
+    expect(narrow.groups).toEqual([
+      { kind: "needsInput", count: 1, shownRings: 1, overflowLabel: null },
+      { kind: "working", count: 5, shownRings: 1, overflowLabel: "5" },
+    ]);
+    expect(narrow.overflowCount).toBe(3);
+    expect(narrow.overflowGroups).toEqual([
+      { kind: "waiting", count: 1 },
+      { kind: "done", count: 2 },
     ]);
 
-    // Tightest: both shrink to 1 ring + N (never making 3 rings wider with 2 + "+1").
-    expect(fitAggregateRingGroups(counts, 20)).toEqual([
-      { kind: "working", count: 5, shownRings: 1, overflowLabel: "5" },
-      { kind: "done", count: 3, shownRings: 1, overflowLabel: "3" },
-    ]);
+    // Invariant across every tight budget from 0 to fullWidth: totalWidthPx never exceeds budget.
+    for (let budget = 0; budget <= fullWidth; budget += 5) {
+      expect(fitAggregateRingGroups(counts, budget).totalWidthPx).toBeLessThanOrEqual(budget);
+    }
   });
 });
 
@@ -141,6 +171,33 @@ describe("planAggregateRingTransition", () => {
       wiggle: false,
       exitingFinishedCount: 0,
     });
+
+    // Worker pausing to ask for input must NOT emit a green completion check.
+    const pausedForInput = planAggregateRingTransition({
+      prevCounts: normalizeAggregateRingCounts({ working: 1 }),
+      nextCounts: normalizeAggregateRingCounts({ needsInput: 1 }),
+      prevShownByKind: { ...zeroShown, working: 1 },
+      nextShownByKind: { ...zeroShown, needsInput: 1 },
+    });
+    expect(pausedForInput.working.exitingFinishedCount).toBe(0);
+    expect(pausedForInput.needsInput.wiggle).toBe(true);
+
+    // Worker switching to waiting or failing must NOT emit a green completion check either.
+    const pausedWaiting = planAggregateRingTransition({
+      prevCounts: normalizeAggregateRingCounts({ working: 2 }),
+      nextCounts: normalizeAggregateRingCounts({ working: 1, waiting: 1 }),
+      prevShownByKind: { ...zeroShown, working: 2 },
+      nextShownByKind: { ...zeroShown, working: 1, waiting: 1 },
+    });
+    expect(pausedWaiting.working.exitingFinishedCount).toBe(0);
+
+    const failed = planAggregateRingTransition({
+      prevCounts: normalizeAggregateRingCounts({ working: 1 }),
+      nextCounts: normalizeAggregateRingCounts({ failed: 1 }),
+      prevShownByKind: { ...zeroShown, working: 1 },
+      nextShownByKind: { ...zeroShown, failed: 1 },
+    });
+    expect(failed.working.exitingFinishedCount).toBe(0);
   });
 });
 

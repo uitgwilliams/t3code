@@ -36,6 +36,17 @@ export interface FittedAggregateRingGroup {
   readonly overflowLabel: string | null;
 }
 
+export interface FittedAggregateRingLayout {
+  readonly groups: readonly FittedAggregateRingGroup[];
+  /** Lower-priority status groups folded into a trailing "+N" when minimum ring sizes still exceed budget. */
+  readonly overflowGroups: readonly {
+    readonly kind: AggregateRingStatusKind;
+    readonly count: number;
+  }[];
+  readonly overflowCount: number;
+  readonly totalWidthPx: number;
+}
+
 export interface AggregateRingKindTransition {
   /** Ring indices at or above this index spin in once (or wiggle for needsInput). */
   readonly enteringFromIndex: number | null;
@@ -52,7 +63,7 @@ const AGGREGATE_RING_OVERLAP_PX = 6;
 const RING_STEP_PX = AGGREGATE_RING_SIZE_PX - AGGREGATE_RING_OVERLAP_PX;
 const GROUP_GAP_PX = 6;
 const LABEL_GAP_PX = 2;
-const CHAR_WIDTH_PX = 6.5;
+const CHAR_WIDTH_PX = 7;
 
 export function normalizeAggregateRingCounts(
   counts: AggregateRingCounts,
@@ -95,6 +106,10 @@ export function estimateAggregateGroupWidthPx(count: number, shownRings: number)
   return ringsWidth + LABEL_GAP_PX + Math.ceil(label.length * CHAR_WIDTH_PX);
 }
 
+function estimateFoldedOverflowWidthPx(overflowCount: number): number {
+  return Math.ceil(`+${overflowCount}`.length * CHAR_WIDTH_PX);
+}
+
 /** Strictly-decreasing shownRings steps so shrinking never makes a group wider (e.g. 3 rings → 1 ring + "3"). */
 function shrinkStepsForCount(count: number): readonly number[] {
   if (count >= 4) return [3, 2, 1];
@@ -106,25 +121,35 @@ function shrinkStepsForCount(count: number): readonly number[] {
 export function fitAggregateRingGroups(
   counts: NormalizedAggregateRingCounts,
   availableWidthPx: number | null,
-): readonly FittedAggregateRingGroup[] {
+): FittedAggregateRingLayout {
   const entries = AGGREGATE_RING_ORDER.flatMap((kind) => {
     const count = counts[kind];
     if (count <= 0) return [];
     const steps = shrinkStepsForCount(count);
     return [{ kind, count, steps, stepIndex: 0 }];
   });
-  if (entries.length === 0) return [];
+  if (entries.length === 0) {
+    return { groups: [], overflowGroups: [], overflowCount: 0, totalWidthPx: 0 };
+  }
+
+  let overflowGroups: Array<{ readonly kind: AggregateRingStatusKind; readonly count: number }> =
+    [];
+  let overflowCount = 0;
 
   const totalWidth = () => {
-    let sum = (entries.length - 1) * GROUP_GAP_PX;
+    let sum = entries.length > 1 ? (entries.length - 1) * GROUP_GAP_PX : 0;
     for (const entry of entries) {
       sum += estimateAggregateGroupWidthPx(entry.count, entry.steps[entry.stepIndex]!);
+    }
+    if (overflowCount > 0) {
+      sum += (entries.length > 0 ? GROUP_GAP_PX : 0) + estimateFoldedOverflowWidthPx(overflowCount);
     }
     return sum;
   };
 
   if (availableWidthPx !== null && Number.isFinite(availableWidthPx)) {
     const budget = Math.max(0, availableWidthPx);
+    // Stage 1: shrink largest shrinkable group down toward 1 ring + N.
     while (totalWidth() > budget) {
       let bestIndex = -1;
       let bestWidth = -1;
@@ -142,9 +167,22 @@ export function fitAggregateRingGroups(
       if (bestIndex === -1) break;
       entries[bestIndex]!.stepIndex += 1;
     }
+
+    // Stage 2: fold lowest-priority (rightmost) groups into a trailing "+N" so rings never exceed budget.
+    while (entries.length > 0 && totalWidth() > budget) {
+      const dropped = entries.pop()!;
+      overflowGroups.unshift({ kind: dropped.kind, count: dropped.count });
+      overflowCount += dropped.count;
+    }
+
+    // Stage 3: if even the standalone "+N" badge cannot fit without truncating the name, omit it.
+    if (entries.length === 0 && overflowCount > 0 && totalWidth() > budget) {
+      overflowGroups = [];
+      overflowCount = 0;
+    }
   }
 
-  return entries.map((entry) => {
+  const groups = entries.map((entry) => {
     const shownRings = entry.steps[entry.stepIndex]!;
     return {
       kind: entry.kind,
@@ -153,6 +191,13 @@ export function fitAggregateRingGroups(
       overflowLabel: formatAggregateOverflowLabel(entry.count, shownRings),
     };
   });
+
+  return {
+    groups,
+    overflowGroups,
+    overflowCount,
+    totalWidthPx: totalWidth(),
+  };
 }
 
 export function planAggregateRingTransition(input: {
@@ -162,6 +207,11 @@ export function planAggregateRingTransition(input: {
   readonly nextShownByKind: Readonly<Record<AggregateRingStatusKind, number>>;
 }): Readonly<Record<AggregateRingStatusKind, AggregateRingKindTransition>> {
   const result = {} as Record<AggregateRingStatusKind, AggregateRingKindTransition>;
+  const needsInputIncrease = Math.max(0, input.nextCounts.needsInput - input.prevCounts.needsInput);
+  const failedIncrease = Math.max(0, input.nextCounts.failed - input.prevCounts.failed);
+  const workingIncrease = Math.max(0, input.nextCounts.working - input.prevCounts.working);
+  const waitingIncrease = Math.max(0, input.nextCounts.waiting - input.prevCounts.waiting);
+
   for (const kind of AGGREGATE_RING_ORDER) {
     const prevCount = input.prevCounts[kind];
     const nextCount = input.nextCounts[kind];
@@ -234,11 +284,18 @@ export function planAggregateRingTransition(input: {
           exitingFinishedCount: 0,
         };
       } else {
+        // A thread pausing for input, switching to waiting/working, or failing is not a completion.
+        const nonCompletionIncrease =
+          needsInputIncrease +
+          failedIncrease +
+          (kind === "working" ? waitingIncrease : workingIncrease);
+        const completedCount = Math.max(0, prevCount - nextCount - nonCompletionIncrease);
         result[kind] = {
           enteringFromIndex: null,
           popOverflow: false,
           wiggle: false,
-          exitingFinishedCount: Math.max(1, prevShown - nextShown),
+          exitingFinishedCount:
+            completedCount > 0 ? Math.min(completedCount, Math.max(1, prevShown - nextShown)) : 0,
         };
       }
       continue;

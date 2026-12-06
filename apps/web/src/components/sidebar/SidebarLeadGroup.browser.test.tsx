@@ -164,7 +164,8 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
   await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
 
-  // Expanding hides header aggregate counts (#32) and shows top 3 rank-first rows (#21/#23).
+  // Expanding hides header aggregate counts (#32) and shows top 3 rank-first rows (#21/#23),
+  // placing needs-input ahead of working so it is never hidden behind "Show more".
   await toggle.click();
   await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
   await expect.element(screen.getByTestId("sidebar-lead-summary")).not.toBeInTheDocument();
@@ -174,17 +175,16 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
       .elements()
       .slice(1, -1)
       .map((row) => row.textContent),
-  ).toEqual(["Open worker", "Second working worker", "Project thread 0"]);
-  await expect.element(screen.getByText("Needs input worker")).not.toBeInTheDocument();
+  ).toEqual(["Needs input worker", "Open worker", "Second working worker"]);
+  await expect.element(screen.getByText("Project thread 0")).not.toBeInTheDocument();
   await expect.element(screen.getByText("Finished worker")).not.toBeInTheDocument();
 
-  // "Show 5 more" row displays ONLY hidden live rings (1 needs input, 1 waiting), not hidden done/idle rows.
+  // "Show 5 more" row displays ONLY hidden live rings (1 working, 1 waiting), not hidden done/idle rows.
   const moreRings = screen.getByTestId("sidebar-lead-more-rings");
   await expect.element(moreRings).toBeVisible();
-  expect(
-    moreRings.element().querySelector('[role="img"][aria-label="1 needs input"]'),
-  ).not.toBeNull();
+  expect(moreRings.element().querySelector('[role="img"][aria-label="1 working"]')).not.toBeNull();
   expect(moreRings.element().querySelector('[role="img"][aria-label="1 waiting"]')).not.toBeNull();
+  expect(moreRings.element().querySelector('[role="img"][aria-label="1 needs input"]')).toBeNull();
   expect(moreRings.element().querySelector('[role="img"][aria-label="1 done"]')).toBeNull();
 
   await screen.getByRole("button", { name: /^Show 5 more/ }).click();
@@ -195,10 +195,10 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
       .slice(1, -1)
       .map((row) => row.textContent),
   ).toEqual([
+    "Needs input worker",
     "Open worker",
     "Second working worker",
     "Project thread 0",
-    "Needs input worker",
     "Waiting worker",
     "Project thread 1",
     "Project thread 2",
@@ -211,11 +211,11 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   (toggle.element() as HTMLElement).focus();
   await userEvent.keyboard("{ArrowLeft}");
   await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-  await expect.element(screen.getByText("Project thread 0")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Needs input worker")).not.toBeInTheDocument();
 
   await userEvent.keyboard("{ArrowRight}");
   await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
-  await expect.element(screen.getByText("Project thread 0")).toBeVisible();
+  await expect.element(screen.getByText("Needs input worker")).toBeVisible();
 });
 
 it("shows the PM's own status icon when it has no unsettled subthreads and hides it when subthreads exist (#31)", async () => {
