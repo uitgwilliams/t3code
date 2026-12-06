@@ -160,9 +160,31 @@ describe("DesktopAppIdentity", () => {
     ),
   );
 
-  it.effect.each([{ stage: "Beta", environment: {} }])(
-    "uses a valid native User-Agent product name for $stage",
-    ({ stage, environment }) => {
+  it.effect.each([
+    {
+      label: "packaged nightly",
+      environment: { appVersion: "0.1.14-nightly.20261206.1000029" },
+      expectedRuntimeName: "G3 Code",
+      expectedAboutName: "G3 Code",
+    },
+    {
+      label: "packaged release",
+      environment: { appVersion: "1.2.3" },
+      expectedRuntimeName: "G3 Code",
+      expectedAboutName: "G3 Code",
+    },
+    {
+      label: "development",
+      environment: {
+        isPackaged: false,
+        env: { VITE_DEV_SERVER_URL: "http://localhost:5173" },
+      },
+      expectedRuntimeName: "G3 Code Dev",
+      expectedAboutName: "G3 Code (Dev)",
+    },
+  ])(
+    "uses a valid native User-Agent product name and About name for $label",
+    ({ environment, expectedRuntimeName, expectedAboutName }) => {
       const calls: ElectronAppCalls = {
         setAboutPanelOptions: [],
         setDockIcon: [],
@@ -176,9 +198,9 @@ describe("DesktopAppIdentity", () => {
 
           const runtimeName = calls.setName[0];
           assert.isDefined(runtimeName);
-          assert.equal(runtimeName, `G3 Code ${stage}`);
+          assert.equal(runtimeName, expectedRuntimeName);
           assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
-          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `G3 Code (${stage})`);
+          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, expectedAboutName);
         }),
         { calls, environment },
       );
