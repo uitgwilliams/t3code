@@ -198,12 +198,24 @@ export function actionsRunId(check: PullRequestCheck): number | null {
   return id === undefined ? null : Number(id);
 }
 
+export interface ExcludedThreadCiPullRequest {
+  readonly number: number;
+  readonly headSha?: string | undefined;
+  readonly checks?: ReadonlyArray<PullRequestCheck> | undefined;
+}
+
 export function buildThreadCiQueue<
   A extends ThreadCiEntry & {
     readonly checks: ReadonlyArray<PullRequestCheck>;
     readonly headSha?: string | undefined;
   },
->(entries: ReadonlyArray<A>, runs: ReadonlyArray<PullRequestRepoWorkflowRun>) {
+>(
+  entries: ReadonlyArray<A>,
+  runs: ReadonlyArray<PullRequestRepoWorkflowRun>,
+  options: {
+    readonly excludedPullRequests?: ReadonlyArray<ExcludedThreadCiPullRequest> | undefined;
+  } = {},
+) {
   const byNumber = new Map(entries.map((entry) => [entry.link.number, entry]));
   const byRun = new Map<number, A>();
   const byHead = new Map<string, A | null>();
@@ -216,9 +228,25 @@ export function buildThreadCiQueue<
       if (id !== null) byRun.set(id, entry);
     }
   }
+  const excludedNumbers = new Set<number>();
+  const excludedRunIds = new Set<number>();
+  const excludedHeadShas = new Set<string>();
+  for (const excluded of options.excludedPullRequests ?? []) {
+    excludedNumbers.add(excluded.number);
+    if (excluded.headSha !== undefined) excludedHeadShas.add(excluded.headSha);
+    for (const check of excluded.checks ?? []) {
+      const id = actionsRunId(check);
+      if (id !== null) excludedRunIds.add(id);
+    }
+  }
   const linkedStates = new Map<A, "running" | "queued">();
   let running = 0;
-  const rows = runs.toSorted(comparePullRequestRepoWorkflowRuns).map((run) => {
+  const rows: Array<{
+    readonly run: PullRequestRepoWorkflowRun;
+    readonly linked: A | null;
+    readonly label: string;
+  }> = [];
+  for (const run of runs.toSorted(comparePullRequestRepoWorkflowRuns)) {
     const linked =
       run.pullRequestNumbers.map((number) => byNumber.get(number)).find(Boolean) ??
       byRun.get(run.id) ??
@@ -227,11 +255,25 @@ export function buildThreadCiQueue<
         ? byHead.get(run.headSha)
         : null) ??
       null;
+    if (
+      linked === null &&
+      (run.pullRequestNumbers.some((number) => excludedNumbers.has(number)) ||
+        excludedRunIds.has(run.id) ||
+        (run.pullRequestNumbers.length === 0 &&
+          ["pull_request", "pull_request_target"].includes(run.event) &&
+          excludedHeadShas.has(run.headSha)))
+    ) {
+      continue;
+    }
     if (run.status === "running") running++;
     if (linked !== null && !linkedStates.has(linked)) linkedStates.set(linked, run.status);
     const number = linked?.link.number ?? run.pullRequestNumbers[0];
-    return { run, linked, label: number === undefined ? run.branch || run.name : `#${number}` };
-  });
+    rows.push({
+      run,
+      linked,
+      label: number === undefined ? run.branch || run.name : `#${number}`,
+    });
+  }
   const finished = entries.filter((entry) => entry.state === "failed" && !linkedStates.has(entry));
   return {
     rows,
@@ -290,10 +332,10 @@ function hasEstimatedCiDuration(checks: ReadonlyArray<PullRequestCheck>): boolea
 
 export function isThreadCiProgressActive(
   checks: ReadonlyArray<PullRequestCheck>,
-  options: { readonly isDraft?: boolean | undefined } = {},
+  _options: { readonly isDraft?: boolean | undefined } = {},
 ): boolean {
   return (
-    classifyPullRequestChecks(checks, { isDraft: options.isDraft }) === "pending" &&
+    checks.some((check) => check.status === "pending" && check.placeholder !== true) &&
     !checks.some((check) => check.status === "action-required") &&
     hasEstimatedCiDuration(checks)
   );
@@ -461,24 +503,29 @@ export function estimateThreadCiProgress(
     observedAt: now,
     headUpdatedAt: options.headUpdatedAt,
   });
+  const activePending = pending.filter((check) => check.placeholder !== true);
   const state =
-    classification === "failing"
-      ? "failed"
-      : classification === "pending"
-        ? blocked
-          ? "blocked"
-          : pending.every((check) => check.queued === true)
-            ? "queued"
-            : "running"
-        : classification === "passing"
-          ? "passed"
-          : classification === "draft"
-            ? "draft"
-            : classification === "skipped"
-              ? "skipped"
-              : waitingForFreshHead
-                ? "waiting"
-                : "none";
+    activePending.length > 0 && !blocked
+      ? activePending.every((check) => check.queued === true)
+        ? "queued"
+        : "running"
+      : classification === "failing"
+        ? "failed"
+        : classification === "pending"
+          ? blocked
+            ? "blocked"
+            : pending.every((check) => check.queued === true)
+              ? "queued"
+              : "running"
+          : classification === "passing"
+            ? "passed"
+            : classification === "draft"
+              ? "draft"
+              : classification === "skipped"
+                ? "skipped"
+                : waitingForFreshHead
+                  ? "waiting"
+                  : "none";
 
   const timings = pending.flatMap((check) => estimateCiJob(check, now) ?? []);
   const longest = timings.reduce<(typeof timings)[number] | null>(

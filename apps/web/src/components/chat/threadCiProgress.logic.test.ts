@@ -82,6 +82,28 @@ it("orders active workflows and keeps finished linked PRs out of the runner queu
   ]);
   expect(model.finished).toEqual([failed]);
   expect(model.waiting(queued)).toEqual({ position: 3, behind: ["#249", "main", "#240"] });
+
+  const withClosed = buildThreadCiQueue(
+    [failed, queued],
+    [
+      run(4, "queued", 3, 252),
+      run(5, "running", 2, 599),
+      {
+        ...run(6, "running", 2),
+        event: "pull_request",
+        headSha: "closed-sha",
+      },
+      run(2, "queued", 5),
+      run(1, "running", 1, 249),
+    ],
+    {
+      excludedPullRequests: [{ number: 599 }, { number: 600, headSha: "closed-sha" }],
+    },
+  );
+  expect(withClosed.rows.map(({ run }) => run.id)).toEqual([1, 2, 4]);
+  expect(withClosed.running).toBe(1);
+  expect(withClosed.queued).toBe(2);
+  expect(withClosed.waiting(queued)).toEqual({ position: 2, behind: ["#249", "main"] });
 });
 
 it("drops merged and closed PRs across snapshot, summary, and check states", () => {
@@ -384,6 +406,34 @@ describe("estimateThreadCiProgress", () => {
         now,
       ),
     ).toMatchObject({ state: "running", percent: null, queuedCount: 1 });
+  });
+
+  it("keeps running or queued state when another check on the same PR already failed", () => {
+    const failedCheck: PullRequestCheck = {
+      name: "Lint",
+      status: "failure",
+      description: null,
+      url: null,
+      estimatedDurationMs: 200_000,
+    };
+    const queuedCheck: PullRequestCheck = {
+      ...running,
+      name: "Build",
+      startedAt: undefined,
+      queued: true,
+    };
+    expect(estimateThreadCiProgress([failedCheck, running], now)).toMatchObject({
+      state: "running",
+      percent: 70,
+    });
+    expect(estimateThreadCiProgress([failedCheck, queuedCheck], now)).toMatchObject({
+      state: "queued",
+      percent: 25,
+    });
+    expect(isThreadCiProgressActive([failedCheck, running])).toBe(true);
+    expect(
+      estimateThreadCiProgress([failedCheck, { ...queuedCheck, placeholder: true }], now),
+    ).toMatchObject({ state: "failed", percent: null });
   });
 
   it("holds below 100 percent when a job runs long", () => {

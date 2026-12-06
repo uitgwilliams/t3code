@@ -20,6 +20,7 @@ import { ordinal, part, plural, useGT, useMessages } from "gt-react";
 import { useState, useSyncExternalStore } from "react";
 
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
+import { useNowMinute } from "~/hooks/useNowMinute";
 import {
   linkedPullRequestDetailAtom,
   pullRequestEnvironment,
@@ -484,27 +485,44 @@ export function ThreadCiProgress({
   links: ReadonlyArray<ThreadPullRequestLink>;
 }) {
   const gt = useGT();
-  const workingPullRequestKeys = useWorkingPullRequestKeys();
+  const nowMinute = useNowMinute();
+  const minuteNowMs = Date.parse(nowMinute + ":00.000Z");
+  const workingPullRequestKeys = useWorkingPullRequestKeys(links);
   const observations = useThreadCiObservations(environmentId, projectId, links);
-  const entries = observations
-    .filter((observation) =>
+  const [historyAnchor, setHistoryAnchor] = useState<CiProgressClockAnchor | null>(null);
+  const historyScopeKey = environmentId + ":" + projectId;
+  const openObservations: Array<Observation> = [];
+  const closedObservations: Array<Observation> = [];
+  for (const observation of observations) {
+    if (
       isOpenThreadCiPullRequest({
         link: observation.link,
         resultState: observation.result?.state,
         summaryState: observation.summary?.state,
-      }),
-    )
-    .map(entryOf);
+      })
+    ) {
+      openObservations.push(observation);
+    } else {
+      closedObservations.push(observation);
+    }
+  }
+  const entries = openObservations.map(entryOf);
   const entriesObservedNow = entries.reduce(
     (latest, entry) => Math.max(latest, entry.timing.observedAt),
     0,
   );
+  const anchorElapsed =
+    historyAnchor !== null && historyAnchor.scopeKey === historyScopeKey
+      ? Math.max(0, minuteNowMs - historyAnchor.localAt)
+      : 0;
+  const checkObservedNow =
+    entriesObservedNow > 0 ? entriesObservedNow + anchorElapsed : minuteNowMs;
   const checkLead = selectThreadCiLead(
     entries.map((entry) => ({
       link: entry.link,
       state: entry.state,
       lastResultAt: entry.lastResultAt,
-      recent: isWithinCiRecentWindow(entry.lastResultAt, entriesObservedNow),
+      recent: isWithinCiRecentWindow(entry.lastResultAt, checkObservedNow),
       entry,
     })),
   );
@@ -515,8 +533,37 @@ export function ThreadCiProgress({
   const answer = useEnvironmentQuerySelector(repoAtom, selectRepoQueue);
   const repoQuery = useEnvironmentQueryRefresh(repoAtom);
   const repoEntries = entries.filter((entry) => repoKey(entry.link) === repositoryKey);
+  const closedRepoPullRequests = [
+    ...links
+      .filter(
+        (link) =>
+          repoKey(link) === repositoryKey &&
+          link.snapshot !== null &&
+          link.snapshot.state !== "open",
+      )
+      .map((link) => ({
+        number: link.number,
+        headSha: link.watch?.headSha ?? undefined,
+      })),
+    ...closedObservations
+      .filter((observation) => repoKey(observation.link) === repositoryKey)
+      .map((observation) => ({
+        number: observation.link.number,
+        headSha:
+          observation.result?.headSha ??
+          observation.summary?.headSha ??
+          observation.link.watch?.headSha ??
+          undefined,
+        checks: observation.result?.checks,
+      })),
+  ];
   const pendingChecks = repoEntries.some(({ state }) => isPending(state));
-  const repoQueue = answer == null ? null : buildThreadCiQueue(repoEntries, answer.runs);
+  const repoQueue =
+    answer == null
+      ? null
+      : buildThreadCiQueue(repoEntries, answer.runs, {
+          excludedPullRequests: closedRepoPullRequests,
+        });
   const externalChecks =
     repoQueue !== null &&
     repoQueue.linkedStates.size === 0 &&
@@ -543,6 +590,14 @@ export function ThreadCiProgress({
   );
 
   const observedNow = Math.max(answer?.observedAt ?? 0, entriesObservedNow);
+  const historyClock = advanceCiProgressClock(
+    historyAnchor,
+    historyScopeKey,
+    observedNow,
+    minuteNowMs,
+  );
+  if (historyClock.anchor !== historyAnchor) setHistoryAnchor(historyClock.anchor);
+  const baseHistoryNow = observedNow > 0 ? Math.max(historyClock.now, observedNow) : minuteNowMs;
   const resolvedEntries = entries.map((entry) => {
     const runState = queue?.linkedStates.get(entry);
     const state = entry.state === "running" ? entry.state : (runState ?? entry.state);
@@ -550,7 +605,7 @@ export function ThreadCiProgress({
       link: entry.link,
       state,
       lastResultAt: entry.lastResultAt,
-      recent: isWithinCiRecentWindow(entry.lastResultAt, observedNow),
+      recent: isWithinCiRecentWindow(entry.lastResultAt, baseHistoryNow),
       entry,
     };
   });
@@ -600,7 +655,7 @@ export function ThreadCiProgress({
   );
   if (highWater !== storedHighWater) setHighWater(highWater);
 
-  const historyNow = Math.max(queueClock.now, clock.now, observedNow);
+  const historyNow = Math.max(baseHistoryNow, queueClock.now, clock.now);
   const hideProgress =
     resolvedEntries.every((item) => item.state === "passed") &&
     (entries.length > 1 || queue !== null);
@@ -657,7 +712,11 @@ export function ThreadCiProgress({
   });
   const hasQueueRows = queue !== null && repo !== null && queue.rows.length > 0;
   const hasActiveAboveHistory = hasQueueRows || history.active.length > 0;
-  const singleInlineChecks = queue === null && entries.length === 1;
+  const singleInlineChecks =
+    queue === null &&
+    entries.length === 1 &&
+    history.recent.length === 0 &&
+    history.older.length === 0;
 
   const repoLabelFor = (target: ThreadPullRequestLink) =>
     repoKey(target) === repositoryKey ? undefined : shortRepositoryName(target.repository);

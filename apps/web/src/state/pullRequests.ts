@@ -797,7 +797,6 @@ export function useThreadCiObservations(
       const answer = get(atom);
       if (answer._tag === "Success" && answer.value === null) return [];
       const result = AsyncResult.getOrElse(answer, () => null);
-      if (result !== null && result.state !== "open") return [];
       const key = pullRequestSummaryKey(environmentId, reference);
       const observed = observedPullRequestSummary(get(pullRequestObservationsAtom(key)));
       const saved = get(savedPullRequestSummaryAtom(savedPullRequestKey(environmentId, reference)));
@@ -807,7 +806,6 @@ export function useThreadCiObservations(
         newestPullRequestSummary(saved, observed),
         edits,
       );
-      if (summary !== null && summary.state !== "open") return [];
       return [{ atom, link, reference, result, summary }];
     }),
   );
@@ -822,6 +820,8 @@ function setsEqual(left: ReadonlySet<string>, right: ReadonlySet<string>): boole
   return true;
 }
 
+const emptyWorkingPullRequestKeysAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
+
 const workingPullRequestKeysAtom = Atom.make((get) =>
   collectWorkingPullRequestKeys(
     get(environmentThreadShells.threadShellsAtom),
@@ -829,8 +829,31 @@ const workingPullRequestKeysAtom = Atom.make((get) =>
   ),
 ).pipe(Atom.withEquality(setsEqual));
 
-export function useWorkingPullRequestKeys(): ReadonlySet<string> {
-  return useAtomValue(workingPullRequestKeysAtom);
+const workingPullRequestKeysForAtom = Atom.family((key: string) => {
+  const watchedKeys = JSON.parse(key) as ReadonlyArray<string>;
+  return Atom.make((get): ReadonlySet<string> => {
+    const allWorking = get(workingPullRequestKeysAtom);
+    const matched = new Set<string>();
+    for (const candidate of watchedKeys) {
+      if (allWorking.has(candidate)) matched.add(candidate);
+    }
+    return matched;
+  }).pipe(
+    Atom.withEquality(setsEqual),
+    Atom.setIdleTTL(5 * 60_000),
+    Atom.withLabel(`web-pull-requests:working-keys:${key}`),
+  );
+});
+
+export function useWorkingPullRequestKeys(
+  links: ReadonlyArray<Pick<ThreadPullRequestLink, "host" | "repository" | "number">>,
+): ReadonlySet<string> {
+  const keys = Array.from(new Set(links.map(threadPullRequestKeyOf))).toSorted();
+  return useAtomValue(
+    keys.length === 0
+      ? emptyWorkingPullRequestKeysAtom
+      : workingPullRequestKeysForAtom(JSON.stringify(keys)),
+  );
 }
 
 export function useLinkedThreadPullRequestSummary(
