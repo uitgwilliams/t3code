@@ -122,7 +122,9 @@ interface PinnedRuntimeInstallInput {
   readonly githubToken?: string | undefined;
   /** Reuse a cached runtime only while the release source still lists it, as a policy mirror does. */
   readonly requirePublishedRelease?: boolean;
+  readonly preflightAlreadyPassed?: boolean;
   readonly onProgress?: (progress: PinnedRuntimeProgress) => void;
+  readonly onDownloadPercent?: (percent: number) => Effect.Effect<void>;
 }
 
 // GitHub release downloads intermittently answer 5xx during incidents; a retry usually lands.
@@ -232,10 +234,12 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
   resume: boolean,
   onProgress?: (progress: PinnedRuntimeProgress) => void,
   headers?: Readonly<Record<string, string>>,
+  onDownloadPercent?: (percent: number) => Effect.Effect<void>,
 ) {
   // Bytes from earlier attempts outlive the retry so a stalled download resumes with Range.
   let chunks: Array<Uint8Array> = [];
   let received = 0;
+  let reportedPercent = 0;
   // Bound stalls while holding the install lock, but allow transfers that keep
   // receiving bytes to finish regardless of their total duration.
   return yield* Effect.suspend(() => {
@@ -293,10 +297,15 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
             orElse: () => Stream.fail(new Cause.TimeoutError()),
           }),
           Stream.runForEach((chunk) =>
-            Effect.sync(() => {
+            Effect.suspend(() => {
               chunks.push(chunk);
               received += chunk.byteLength;
               onProgress?.({ stage: "download", received, total });
+              if (onDownloadPercent === undefined || total === undefined) return Effect.void;
+              const percent = Math.min(100, Math.floor((received / total) * 10) * 10);
+              if (percent <= reportedPercent) return Effect.void;
+              reportedPercent = percent;
+              return onDownloadPercent(percent);
             }),
           ),
         );
@@ -369,6 +378,7 @@ const fetchNamedReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_named_relea
         resume,
         onProgress,
         headers,
+        resume ? input.onDownloadPercent : undefined,
       );
     }
     return yield* fetchReleaseAsset(
@@ -377,6 +387,8 @@ const fetchNamedReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_named_relea
       step,
       resume,
       onProgress,
+      undefined,
+      resume ? input.onDownloadPercent : undefined,
     );
   },
 );
@@ -538,7 +550,7 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
       yield* publishedArchive(input, platformKey);
     }
     input.onProgress?.({ stage: "cached" });
-    yield* input.validate(paths);
+    if (input.preflightAlreadyPassed !== true) yield* input.validate(paths);
     return paths;
   }
   if (versionDirExists) {

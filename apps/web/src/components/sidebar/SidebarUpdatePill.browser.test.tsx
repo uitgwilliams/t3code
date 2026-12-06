@@ -240,3 +240,78 @@ it("offers a desktop update check and retries the rejected server version while 
     targetVersion: "0.0.40",
   });
 });
+
+describe("Sidebar background download", () => {
+  const appRow = {
+    environmentId: null,
+    label: "This app",
+    app: "this-app",
+    skipped: null,
+    providers: [],
+  } as const;
+  const serverRow = {
+    environmentId: EnvironmentId.make("remote"),
+    label: "gwserver",
+    app: "server",
+    skipped: null,
+    providers: [],
+  } as const;
+  it("keeps the refresh icon while downloading and shows progress on hover", async () => {
+    setup(null, {
+      hasUpdates: true,
+      rows: [
+        { ...serverRow, readiness: { version: "0.1.15", status: "downloading", percent: 40 } },
+      ],
+    });
+    await using screen = await render(<SidebarUpdatePill />);
+    await userEvent.hover(screen.getByRole("button", { name: "Check for updates" }));
+    await expect.element(page.getByText("Downloading… 40%", { exact: true })).toBeVisible();
+  });
+
+  it("uses the ready capsule and Install & restart for prepared machines", async () => {
+    const ready = { version: "0.1.15", status: "ready" } as const;
+    setup(null, {
+      hasUpdates: true,
+      rows: [
+        { ...appRow, readiness: ready },
+        { ...serverRow, readiness: ready },
+      ],
+    });
+    await using screen = await render(<SidebarUpdatePill />);
+    await userEvent.click(screen.getByRole("button", { name: "Ready to install" }));
+    await expect.element(page.getByRole("columnheader", { name: "Status" })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Install & restart", exact: true }))
+      .toBeVisible();
+  });
+
+  it("counts mirror waits in the footer and allows the ready machines to install", async () => {
+    setup(null, {
+      hasUpdates: true,
+      rows: [
+        { ...appRow, readiness: { version: "0.1.15", status: "ready" } },
+        { ...serverRow, app: null, readiness: "mirror", skipped: "Waiting for mirror" },
+      ],
+    });
+    await using screen = await render(<SidebarUpdatePill />);
+    await userEvent.click(screen.getByRole("button", { name: "1 of 2 ready" }));
+    await expect.element(page.getByRole("cell", { name: "Waiting for mirror" })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Install & restart", exact: true }))
+      .toBeVisible();
+  });
+
+  it("offers a manual retry with the background download failure", async () => {
+    setup(null, {
+      hasUpdates: true,
+      rows: [
+        { ...serverRow, readiness: { version: "0.1.15", status: "failed", message: "HTTP 503" } },
+      ],
+    });
+    await using screen = await render(<SidebarUpdatePill />);
+    await userEvent.hover(screen.getByRole("button", { name: "Download failed" }));
+    await expect.element(page.getByText("HTTP 503", { exact: true })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Retry now" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Update…", exact: true })).toBeVisible();
+  });
+});

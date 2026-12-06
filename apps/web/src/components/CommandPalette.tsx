@@ -1,3 +1,5 @@
+import { RefreshCwIcon } from "lucide-react";
+import { openUpdateEverythingDialog } from "./sidebar/updateEverythingRun";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
@@ -1949,6 +1951,17 @@ function OpenCommandPaletteDialog(props: {
     icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
       await navigate({ to: "/settings" });
+    },
+  });
+
+  actionItems.push({
+    kind: "action",
+    value: "action:update-everything",
+    title: gt`Update everything`,
+    searchTerms: ["updates", "release", "install", "restart"],
+    icon: <RefreshCwIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      openUpdateEverythingDialog();
     },
   });
 

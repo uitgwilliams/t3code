@@ -1,7 +1,7 @@
 import { msg, useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionErrorText } from "@t3tools/client-runtime/connection";
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
+import { type StagedUpdate, PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
 import { cliReleaseChannelOf, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { Atom } from "effect/reactivity";
@@ -66,6 +66,7 @@ export function useUpdateEverything(
   localUpdateVersion: string | null,
   channelSwitch?: ChannelSwitchRelease,
   lookUpNewest = false,
+  localStagedUpdate?: StagedUpdate,
 ) {
   const { environments } = useEnvironments();
   const resolve = useMessages();
@@ -88,6 +89,7 @@ export function useUpdateEverything(
   // mirror that trails the registry, so it keeps the version this app found.
   const registry = useAtomValue(
     lookUpNewest &&
+      localStagedUpdate === undefined &&
       localUpdateVersion !== null &&
       cliReleaseChannelOf(APP_VERSION) !== "preview" &&
       machines.every((machine) => machine.serverConfig?.managedPolicy === undefined)
@@ -100,7 +102,7 @@ export function useUpdateEverything(
   );
   const { targets: servers, skipped } = channelSwitch
     ? collectChannelSwitchTargets(machines, channelSwitch, resolve)
-    : collectServerUpdateTargets(machines, targetVersion, resolve);
+    : collectServerUpdateTargets(machines, targetVersion, resolve, !isElectron);
   // Track-only hosts save a setting and restart nothing, so they are neither listed nor counted.
   const moving = servers.filter((server) => server.trackOnly !== true);
   const restarts = collectRestartingMachines(machines, moving, localUpdateVersion !== null);
@@ -115,6 +117,7 @@ export function useUpdateEverything(
   const view = describeUpdateEverything(
     {
       localVersion: localUpdateVersion,
+      localStagedUpdate,
       requestedVersion: channelSwitch?.version ?? targetVersion,
       localMachines: machines.filter((machine) => machine.hostedByThisApp),
       servers: moving,
@@ -230,6 +233,7 @@ export function useUpdateEverything(
                     servers
                       .filter(
                         (server) =>
+                          server.stagedUpdate?.status !== "ready" &&
                           machines.find((machine) => machine.environmentId === server.environmentId)
                             ?.serverConfig?.environment.capabilities.serverUpdateStaging === true,
                       )

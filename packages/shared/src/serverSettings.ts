@@ -739,3 +739,14 @@ export function modelPreferencesMigrationPatch(
         },
       };
 }
+
+const decodeBackgroundUpdatePreference = Schema.decodeUnknownOption(
+  fromLenientJson(Schema.Struct({ backgroundUpdateDownload: Schema.optionalKey(Schema.Boolean) })),
+);
+
+export function readBackgroundUpdatePreference(raw: string | undefined): boolean {
+  return (
+    (raw === undefined ? undefined : Option.getOrUndefined(decodeBackgroundUpdatePreference(raw)))
+      ?.backgroundUpdateDownload ?? true
+  );
+}

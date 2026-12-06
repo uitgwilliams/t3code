@@ -1,3 +1,4 @@
+import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import { supportsSharedSettingsSync } from "@t3tools/client-runtime/state/shared-settings";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
@@ -891,6 +892,7 @@ function MaintenanceSections(props: {
   readonly targets: ReadonlyArray<SettingsTarget>;
   readonly toggle: (
     key:
+      | "backgroundUpdateDownload"
       | "enableProviderUpdateChecks"
       | "continueThreadsAfterServerUpdate"
       | "keepAwakeWhileAgentsWork",
@@ -917,6 +919,24 @@ function MaintenanceSections(props: {
         </GroupedSection>
       )}
       <GroupedSection title={m(msg("Updates"))}>
+        {!props.projectSelected &&
+        props.targets.length > 0 &&
+        props.targets.every(
+          ({ serverConfig }) =>
+            managedUpdatesDenial(serverConfig.managedPolicy, m) === undefined &&
+            (serverConfig.environment.capabilities.serverUpdateStaging === true ||
+              serverConfig.environment.capabilities.serverSelfUpdate === "desktop-managed"),
+        )
+          ? props.toggle(
+              "backgroundUpdateDownload",
+              m(msg("Download updates in the background")),
+              m(
+                msg(
+                  "Prepare updates before you install them. The machine restarts when you choose to install.",
+                ),
+              ),
+            )
+          : null}
         {props.toggle(
           "enableProviderUpdateChecks",
           m(msg("Check provider updates")),

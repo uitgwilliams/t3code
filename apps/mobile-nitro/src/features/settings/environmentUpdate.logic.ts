@@ -1,3 +1,8 @@
+import {
+  resolveServerUpdateOffer,
+  type ServerUpdateState,
+} from "@t3tools/client-runtime/state/server";
+import type { ServerConfig } from "@t3tools/contracts";
 import { cliReleaseChannelOf, newestCliReleaseVersion } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Schema from "effect/Schema";
@@ -24,4 +29,16 @@ export function newerRelease(
   const version = newestCliReleaseVersion(releases, cliReleaseChannelOf(currentVersion));
   if (version === undefined) return undefined;
   return compareSemverVersions(version, currentVersion) > 0 ? version : null;
+}
+
+export function environmentUpdateOffer(
+  config: Pick<ServerConfig, "environment" | "updateMirror" | "stagedUpdate"> | null,
+  checkedVersion: string | null | undefined,
+  state: ServerUpdateState,
+) {
+  if (config === null) return null;
+  const target =
+    checkedVersion ?? config.stagedUpdate?.version ?? config.updateMirror?.newestVersion;
+  if (target === undefined && config.updateMirror === undefined) return null;
+  return resolveServerUpdateOffer(config, target ?? config.environment.serverVersion, state);
 }

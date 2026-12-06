@@ -63,7 +63,7 @@ export function useAutoBalanceUpdateBanner(
       : null;
     const targetVersion =
       state.status === "idle"
-        ? offer?.status === "available"
+        ? offer !== null && offer.status !== "waiting-for-mirror"
           ? offer.targetVersion
           : null
         : state.targetVersion;

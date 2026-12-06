@@ -11,6 +11,7 @@ import { msg } from "gt-i18n";
 
 import { connectionAtomRuntime } from "../../connection/runtime.ts";
 import { m } from "../../i18n/messages.ts";
+export { environmentUpdateOffer } from "./environmentUpdate.logic.ts";
 import { newerRelease, Release, releasesFromFeed } from "./environmentUpdate.logic.ts";
 
 export class ReleaseNotFoundError extends Schema.TaggedError<ReleaseNotFoundError>()(

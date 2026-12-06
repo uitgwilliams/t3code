@@ -1,7 +1,6 @@
 import {
   DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
   ServerSelfUpdateError,
-  type ServerSelfUpdateCapability,
   type ServerSelfUpdateInput,
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateProgressStage,
@@ -11,6 +10,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Semaphore from "effect/Semaphore";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as FileSystem from "effect/FileSystem";
@@ -23,6 +24,7 @@ import { HttpClient } from "effect/http";
 import {
   CLI_RELEASE_BASE_URL_ENV,
   cliReleaseChannelOf,
+  desktopUpdateChannelOf,
   crossesReleaseTrack,
 } from "@t3tools/shared/cliRelease";
 
@@ -44,18 +46,15 @@ import {
   pinnedRuntimePaths,
   prunePinnedRuntimes,
 } from "./pinnedRuntime.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { resolveServerSelfUpdateCapability } from "./backgroundStaging.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { startBackgroundStaging } from "./backgroundStaging.ts";
+import * as NpmRelease from "./npmRelease.ts";
 import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
-
-export function resolveServerSelfUpdateCapability(input: {
-  readonly desktopManaged: boolean;
-  readonly launcherManaged: boolean;
-}): ServerSelfUpdateCapability | null {
-  if (input.desktopManaged) return "desktop-managed" as const;
-  return input.launcherManaged ? ("boot-service" as const) : null;
-}
 
 export class ServerSelfUpdate extends Context.Service<
   ServerSelfUpdate,
@@ -80,7 +79,11 @@ export class ServerSelfUpdate extends Context.Service<
  * install script's `t3` start this home's pinned runtime directly, without one.
  */
 export const pruneRuntimesOnStart = Effect.fn("cloud.server_self_update.prune_on_start")(
-  function* (input: { readonly baseDir: string; readonly managed: boolean }) {
+  function* (input: {
+    readonly baseDir: string;
+    readonly managed: boolean;
+    readonly keepVersion?: string;
+  }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const platform = yield* HostProcess.Platform;
@@ -107,7 +110,7 @@ export const pruneRuntimesOnStart = Effect.fn("cloud.server_self_update.prune_on
         ];
     const removed = yield* prunePinnedRuntimes({
       baseDir: input.baseDir,
-      keep: [packageJson.version],
+      keep: [packageJson.version, ...(input.keepVersion === undefined ? [] : [input.keepVersion])],
       references,
     });
     if (removed.length > 0) {
@@ -137,7 +140,12 @@ export function trackSwitchBlockReason(input: {
     : null;
 }
 
-export const make = Effect.fn("cloud.server_self_update.make")(function* () {
+export const make = Effect.fn("cloud.server_self_update.make")(function* (background?: {
+  readonly state: NonNullable<ServerEnvironment.ServerEnvironment["Service"]["stagedUpdate"]>;
+  readonly settings: ServerSettings.ServerSettingsService["Service"]["getSettings"];
+  readonly recheck?: Stream.Stream<void>;
+  readonly npmRelease: NpmRelease.NpmRelease["Service"];
+}) {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const desktopAppUpdate = yield* DesktopAppUpdate.DesktopAppUpdate;
   const policy = yield* ManagedPolicy.ManagedPolicy;
@@ -153,13 +161,27 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     mirror?.feedUrl ??
     Option.getOrUndefined(yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option));
   const inFlight = yield* Ref.make(false);
+  const scope = yield* Effect.scope;
+  const admission = yield* Semaphore.make(1);
+  let staged:
+    | {
+        version: string;
+        background: boolean;
+        fiber: Fiber.Fiber<ReturnType<typeof pinnedRuntimePaths>, ServerSelfUpdateError>;
+      }
+    | undefined;
+  let retryBackground:
+    | ((version: string) => Effect.Effect<boolean, ServerSelfUpdateError>)
+    | undefined;
 
   yield* pruneRuntimesOnStart({ baseDir: serverConfig.baseDir, managed: launcher.managed }).pipe(
     Effect.forkScoped,
   );
 
-  const capability: ServerSelfUpdateCapability | null =
-    serverConfig.mode === "desktop" ? "desktop-managed" : launcher.managed ? "boot-service" : null;
+  const capability = resolveServerSelfUpdateCapability({
+    desktopManaged: serverConfig.mode === "desktop",
+    launcherManaged: launcher.managed,
+  });
   const failWith = (reason: string, cause?: unknown) =>
     cause === undefined
       ? new ServerSelfUpdateError({ reason })
@@ -173,9 +195,76 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       databaseMigration: () => databaseMigrationHead(serverConfig.dbPath),
     });
 
-  const update: ServerSelfUpdate["Service"]["update"] = Effect.fn(
-    "cloud.server_self_update.update",
-  )(function* (input, reportProgress = () => Effect.void, onHandoffAccepted = () => Effect.void) {
+  const prepareRuntime = Effect.fn("ServerSelfUpdate.prepareRuntime")(function* (
+    targetVersion: string,
+    launcherProtocol: NonNullable<typeof launcher.protocol>,
+    progress?: (percent: number) => Effect.Effect<void>,
+    preflightAlreadyPassed = false,
+  ) {
+    return yield* ensurePinnedRuntimeInstalled({
+      baseDir: serverConfig.baseDir,
+      version: targetVersion,
+      fs,
+      path,
+      runner,
+      httpClient,
+      platform,
+      arch,
+      releaseBaseUrl,
+      requirePublishedRelease: mirror !== undefined,
+      preflightAlreadyPassed,
+      ...(progress === undefined ? {} : { onDownloadPercent: progress }),
+      validate: (runtime) =>
+        runStagedServicePreflight({
+          runner,
+          runtime,
+          targetVersion,
+          databasePath: serverConfig.dbPath,
+          launcherProtocol,
+        }),
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          if (error._tag === "PinnedRuntimePreflightBlockedError") {
+            return yield* failWith(error.reason, error);
+          }
+          if (mirror !== undefined && isUnpublishedRelease(error)) {
+            const mirrorStatus = yield* readUpdateMirror(
+              mirror,
+              cliReleaseChannelOf(packageJson.version),
+            ).pipe(
+              Effect.provideService(HttpClient.HttpClient, httpClient),
+              Effect.provideService(HostProcess.Platform, platform),
+              Effect.provideService(HostProcess.Architecture, arch),
+            );
+            return yield* new ServerSelfUpdateError({
+              reason: `${mirror.organization}'s update mirror has no t3@${targetVersion} for this machine.`,
+              mirrorMissingVersion: mirrorStatus,
+            });
+          }
+          const downloadFailure = [
+            error.httpStatus === undefined ? undefined : `HTTP ${error.httpStatus}`,
+            error.downloadHost === undefined ? undefined : `from ${error.downloadHost}`,
+          ]
+            .filter((part) => part !== undefined)
+            .join(" ");
+          return yield* failWith(
+            `Could not prepare t3@${targetVersion} while ${error.step}${downloadFailure ? ` (${downloadFailure})` : ""}.`,
+            error,
+          );
+        }),
+      ),
+    );
+  });
+
+  const update = Effect.fn("cloud.server_self_update.update")(function* (
+    input: ServerSelfUpdateInput,
+    reportProgress: (
+      stage: ServerSelfUpdateProgressStage,
+    ) => Effect.Effect<void, ServerSelfUpdateError> = () => Effect.void,
+    onHandoffAccepted: () => Effect.Effect<void> = () => Effect.void,
+    backgroundProgress?: (percent: number) => Effect.Effect<void>,
+  ): Effect.fn.Return<ServerSelfUpdateResult, ServerSelfUpdateError> {
     const policyRefusal = managedUpdateRefusal(
       policy.document,
       capability === "boot-service" ? cliReleaseChannelOf(input.targetVersion.trim()) : undefined,
@@ -184,6 +273,8 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       return yield* failWith(policyRefusal);
     }
     if (capability === "desktop-managed") {
+      if (input.stageOnly === true)
+        return yield* failWith("This server updates with its desktop app.");
       const unsafeCrossing = input.channel === undefined ? null : crossesTrackUnsafely(input);
       if (unsafeCrossing !== null) return yield* failWith(unsafeCrossing);
       if (desktopAppUpdate.available) {
@@ -212,99 +303,179 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     if (!isExactServiceVersion(targetVersion)) {
       return yield* failWith(`'${targetVersion}' is not an exact t3 version.`);
     }
-    if (yield* Ref.getAndSet(inFlight, true)) {
-      return yield* failWith("A server update is already in progress.");
+    if (input.stageOnly === true && crossesReleaseTrack(packageJson.version, targetVersion)) {
+      return yield* failWith("This server cannot stage an update for another release track.");
+    }
+    if (input.stageOnly === true && input.retryBackground === true) {
+      if (retryBackground === undefined || !(yield* retryBackground(targetVersion))) {
+        return yield* failWith("This background download is no longer waiting to retry.");
+      }
+      return { targetVersion, method: "boot-service" };
     }
 
-    return yield* Effect.gen(function* () {
-      yield* reportProgress("downloading");
-      const paths = yield* ensurePinnedRuntimeInstalled({
-        baseDir: serverConfig.baseDir,
-        version: targetVersion,
-        fs,
-        path,
-        runner,
-        httpClient,
-        platform,
-        arch,
-        releaseBaseUrl,
-        requirePublishedRelease: mirror !== undefined,
-        validate: (runtime) =>
-          runStagedServicePreflight({
-            runner,
-            runtime,
+    if (input.stageOnly === true) {
+      const fiber = yield* admission.withPermit(
+        Effect.gen(function* () {
+          if (yield* Ref.get(inFlight)) {
+            return yield* failWith("A server update is already in progress.");
+          }
+          if (staged !== undefined && staged.fiber.pollUnsafe() === undefined) {
+            if (staged.version === targetVersion) return staged.fiber;
+            if (!staged.background)
+              return yield* failWith("A server update is already in progress.");
+            yield* Fiber.interrupt(staged.fiber);
+          }
+          const fiber = yield* prepareRuntime(
             targetVersion,
-            databasePath: serverConfig.dbPath,
             launcherProtocol,
-          }),
-      }).pipe(
-        Effect.catch((error) =>
+            backgroundProgress,
+          ).pipe(Effect.forkIn(scope));
+          staged = { version: targetVersion, background: backgroundProgress !== undefined, fiber };
+          return fiber;
+        }),
+      );
+      yield* reportProgress("downloading");
+      yield* Fiber.join(fiber);
+      return { targetVersion, method: "boot-service" };
+    }
+
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const existing = yield* admission.withPermit(
           Effect.gen(function* () {
-            if (error._tag === "PinnedRuntimePreflightBlockedError") {
-              return yield* failWith(error.reason, error);
+            if (yield* Ref.getAndSet(inFlight, true)) {
+              return yield* failWith("A server update is already in progress.");
             }
-            if (mirror !== undefined && isUnpublishedRelease(error)) {
-              const mirrorStatus = yield* readUpdateMirror(
-                mirror,
-                cliReleaseChannelOf(packageJson.version),
-              ).pipe(
-                Effect.provideService(HttpClient.HttpClient, httpClient),
-                Effect.provideService(HostProcess.Platform, platform),
-                Effect.provideService(HostProcess.Architecture, arch),
-              );
-              return yield* new ServerSelfUpdateError({
-                reason: `${mirror.organization}'s update mirror has no t3@${targetVersion} for this machine.`,
-                mirrorMissingVersion: mirrorStatus,
-              });
+            return staged;
+          }),
+        );
+
+        return yield* restore(
+          Effect.gen(function* () {
+            yield* reportProgress("downloading");
+            if (existing !== undefined && existing.version !== targetVersion) {
+              yield* Fiber.interrupt(existing.fiber);
             }
-            const downloadFailure = [
-              error.httpStatus === undefined ? undefined : `HTTP ${error.httpStatus}`,
-              error.downloadHost === undefined ? undefined : `from ${error.downloadHost}`,
-            ]
-              .filter((part) => part !== undefined)
-              .join(" ");
-            return yield* failWith(
-              `Could not prepare t3@${targetVersion} while ${error.step}${downloadFailure ? ` (${downloadFailure})` : ""}.`,
-              error,
+            // A failed background fetch is retried inline by an explicit update.
+            const matching = existing?.version === targetVersion ? existing : undefined;
+            const completed = matching?.fiber.pollUnsafe();
+            const joined =
+              matching !== undefined && completed === undefined
+                ? yield* Fiber.await(matching.fiber)
+                : undefined;
+            const paths =
+              joined?._tag === "Success"
+                ? joined.value
+                : yield* prepareRuntime(
+                    targetVersion,
+                    launcherProtocol,
+                    undefined,
+                    matching?.background === true && completed?._tag === "Success",
+                  );
+            yield* reportProgress("installing");
+            const updateId = yield* Effect.uninterruptible(
+              launcher.requestUpdate({ targetVersion, dbPath: serverConfig.dbPath }).pipe(
+                Effect.mapError((error) =>
+                  failWith(
+                    error._tag === "ServiceLauncherRejectedError"
+                      ? error.reason
+                      : "Could not ask the service launcher to activate the prepared update.",
+                    error,
+                  ),
+                ),
+                // The launcher stops this server next; one from before its serving lock holds nothing
+                // until the new server starts, so this marker is what an SSH launch waits on.
+                Effect.tap(() =>
+                  DesktopUpdateMarker.publish(
+                    path.join(
+                      serverConfig.baseDir,
+                      "runtime",
+                      DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
+                    ),
+                  ).pipe(
+                    Effect.provideService(FileSystem.FileSystem, fs),
+                    Effect.ignore({ log: true }),
+                  ),
+                ),
+                Effect.tap(() => onHandoffAccepted()),
+              ),
+            );
+
+            yield* Effect.logInfo("Server update prepared; handing off to the service launcher.", {
+              updateId,
+              targetVersion,
+              runtimePath: paths.entryPath,
+            });
+            return { targetVersion, method: "boot-service" as const, updateId };
+          }),
+        ).pipe(Effect.onError(() => Ref.set(inFlight, false)));
+      }),
+    );
+  });
+
+  if (
+    background !== undefined &&
+    capability === "boot-service" &&
+    launcher.protocol !== undefined
+  ) {
+    const channel = cliReleaseChannelOf(packageJson.version);
+    retryBackground = yield* startBackgroundStaging({
+      currentVersion: packageJson.version,
+      state: background.state,
+      recheck: background.recheck ?? Stream.empty,
+      enabled:
+        managedUpdateRefusal(policy.document, channel) !== undefined || channel === "preview"
+          ? Effect.succeed(false)
+          : background.settings.pipe(
+              Effect.map((settings) => settings.backgroundUpdateDownload),
+              Effect.orElseSucceed(() => false),
+            ),
+      newestVersion:
+        mirror === undefined
+          ? background.npmRelease.get({ spec: desktopUpdateChannelOf(packageJson.version) }).pipe(
+              Effect.map((release) => release?.version),
+              Effect.orElseSucceed(() => undefined),
+            )
+          : readUpdateMirror(mirror, channel).pipe(
+              Effect.provideService(HttpClient.HttpClient, httpClient),
+              Effect.provideService(HostProcess.Platform, platform),
+              Effect.provideService(HostProcess.Architecture, arch),
+              Effect.map((release) => release.newestVersion),
+            ),
+      prepare: (version, progress) =>
+        update({ targetVersion: version, stageOnly: true }, undefined, undefined, progress).pipe(
+          Effect.asVoid,
+        ),
+      cancel: (version) =>
+        admission.withPermit(
+          Effect.gen(function* () {
+            if (staged?.version === version && staged.background && !(yield* Ref.get(inFlight))) {
+              yield* Fiber.interrupt(staged.fiber);
+            }
+          }),
+        ),
+      prune: (keepVersion) =>
+        admission.withPermit(
+          Effect.gen(function* () {
+            if (yield* Ref.get(inFlight)) return;
+            yield* pruneRuntimesOnStart({
+              baseDir: serverConfig.baseDir,
+              managed: true,
+              ...(keepVersion === undefined ? {} : { keepVersion }),
+            }).pipe(
+              Effect.ignore({ log: true }),
+              Effect.provideService(ProcessRunner.ProcessRunner, runner),
+              Effect.provideService(Path.Path, path),
+              Effect.provideService(FileSystem.FileSystem, fs),
             );
           }),
         ),
-      );
-
-      if (input.stageOnly === true) {
-        yield* Ref.set(inFlight, false);
-        return { targetVersion, method: "boot-service" as const };
-      }
-      yield* reportProgress("installing");
-      const updateId = yield* Effect.uninterruptible(
-        launcher.requestUpdate({ targetVersion, dbPath: serverConfig.dbPath }).pipe(
-          Effect.mapError((error) =>
-            failWith(
-              error._tag === "ServiceLauncherRejectedError"
-                ? error.reason
-                : "Could not ask the service launcher to activate the prepared update.",
-              error,
-            ),
-          ),
-          // The launcher stops this server next; one from before its serving lock holds nothing
-          // until the new server starts, so this marker is what an SSH launch waits on.
-          Effect.tap(() =>
-            DesktopUpdateMarker.publish(
-              path.join(serverConfig.baseDir, "runtime", DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE),
-            ).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.ignore({ log: true })),
-          ),
-          Effect.tap(() => onHandoffAccepted()),
-        ),
-      );
-
-      yield* Effect.logInfo("Server update prepared; handing off to the service launcher.", {
-        updateId,
-        targetVersion,
-        runtimePath: paths.entryPath,
-      });
-      return { targetVersion, method: "boot-service" as const, updateId };
-    }).pipe(Effect.onError(() => Ref.set(inFlight, false)));
-  });
+      cached: (version) =>
+        fs
+          .exists(pinnedRuntimePaths(path, serverConfig.baseDir, version, platform).entryPath)
+          .pipe(Effect.orElseSucceed(() => false)),
+    });
+  }
 
   return ServerSelfUpdate.of({
     update,
@@ -316,9 +487,32 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   });
 });
 
-export const layer = Layer.effect(ServerSelfUpdate, make()).pipe(
-  Layer.provide(ProcessRunner.layer),
-);
+export const layer = Layer.effect(
+  ServerSelfUpdate,
+  Effect.gen(function* () {
+    const { stagedUpdate, updateMirrorChanges } = yield* ServerEnvironment.ServerEnvironment;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const npmRelease = yield* NpmRelease.NpmRelease;
+    return yield* make(
+      stagedUpdate === undefined
+        ? undefined
+        : {
+            state: stagedUpdate,
+            settings: settings.getSettings,
+            recheck: Stream.merge(
+              settings.streamChanges.pipe(
+                Stream.map((change) => change.backgroundUpdateDownload),
+                Stream.changes,
+              ),
+              (updateMirrorChanges ?? Stream.empty).pipe(
+                Stream.filter((mirror) => mirror.newestVersion !== undefined),
+              ),
+            ).pipe(Stream.map(() => undefined)),
+            npmRelease,
+          },
+    );
+  }),
+).pipe(Layer.provide(ProcessRunner.layer));
 
 // The update outlives client sockets; progress offers to a closed queue are ignored.
 export const updateProgressStream = (

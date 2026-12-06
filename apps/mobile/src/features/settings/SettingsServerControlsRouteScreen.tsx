@@ -1,3 +1,4 @@
+import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import { msg, T, useGT, useMessages, Var, type Msg } from "gt-react-native";
 import { useNavigation } from "@react-navigation/native";
 import { SettingsRow } from "./components/SettingsRow";
@@ -543,6 +544,24 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                   </SettingsSection>
                 ) : null}
                 <SettingsSection title={gt`Updates`}>
+                  {!projectSelected &&
+                  targets.length > 0 &&
+                  targets.every(
+                    ({ environment: { serverConfig } }) =>
+                      managedUpdatesDenial(serverConfig.managedPolicy, m) === undefined &&
+                      (serverConfig.environment.capabilities.serverUpdateStaging === true ||
+                        serverConfig.environment.capabilities.serverSelfUpdate ===
+                          "desktop-managed"),
+                  ) ? (
+                    <SettingsSwitchRow
+                      icon="arrow.down.circle"
+                      label={gt`Download updates in the background`}
+                      subtitle={gt`Prepare updates before you install them. The machine restarts when you choose to install.`}
+                      value={uniform("backgroundUpdateDownload")}
+                      disabled={disabledFor("backgroundUpdateDownload")}
+                      onValueChange={(value) => write({ backgroundUpdateDownload: value })}
+                    />
+                  ) : null}
                   <SettingsSwitchRow
                     icon="arrow.clockwise"
                     label={gt`Check provider updates`}

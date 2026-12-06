@@ -4,6 +4,7 @@ import {
   UPDATE_MIRROR_CHECK_INTERVAL_MS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   type EnvironmentUpdateMirror,
+  type StagedUpdate,
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
 import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
@@ -26,7 +27,7 @@ import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { resolveServerInstallation } from "../cli/invocation.ts";
 import { readAgentActivityPublishingActive } from "../cloud/config.ts";
-import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
+import { resolveServerSelfUpdateCapability } from "../cloud/backgroundStaging.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
@@ -34,7 +35,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { managedUpdateMirror, readUpdateMirror } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
-import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
+import { isWsl, resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
 
 export class ServerEnvironmentIdPersistenceError extends Schema.TaggedError<ServerEnvironmentIdPersistenceError>()(
@@ -60,6 +61,7 @@ export class ServerEnvironment extends Context.Service<
     readonly getDescriptor: Effect.Effect<ExecutionEnvironmentDescriptor>;
     readonly getUpdateMirror?: Effect.Effect<EnvironmentUpdateMirror>;
     readonly updateMirrorChanges?: Stream.Stream<EnvironmentUpdateMirror>;
+    readonly stagedUpdate?: SubscriptionRef.SubscriptionRef<StagedUpdate | undefined>;
   }
 >()("t3/environment/ServerEnvironment") {}
 
@@ -213,6 +215,10 @@ export const make = Effect.gen(function* () {
     desktopManaged: serverConfig.mode === "desktop",
     launcherManaged: launcher.managed,
   });
+  const stagedUpdate =
+    serverSelfUpdate === "boot-service" && !(yield* isWsl())
+      ? yield* SubscriptionRef.make<StagedUpdate | undefined>(undefined)
+      : undefined;
   const serverInstallation = serverSelfUpdate === null ? yield* resolveServerInstallation : null;
   // The desktop reports whether it can install updates; requests travel over its control fd.
   const desktopAppUpdate =
@@ -382,6 +388,7 @@ export const make = Effect.gen(function* () {
 
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
+    ...(stagedUpdate === undefined ? {} : { stagedUpdate }),
     ...(updateMirror === undefined
       ? {}
       : {

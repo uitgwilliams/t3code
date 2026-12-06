@@ -1,6 +1,7 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   resolveServerUpdateOffer,
+  stagedUpdateLabel,
   serverUpdateFailureText,
   serverUpdateMirrorVersionLabel,
   serverUpdateMirrorWaitingLabel,
@@ -80,6 +81,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const outdated =
     useAtomValue(environmentPresentations.presentationAtom(environmentId))?.entry
       .serverUpdateRequired === true;
+  const retryStage = useAtomCommand(serverEnvironment.stageServerUpdate, { reportFailure: false });
   const updateServer = useAtomCommand(serverEnvironment.updateServer, { reportFailure: false });
   const updateProvider = useAtomCommand(serverEnvironment.updateProvider);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders);
@@ -115,22 +117,20 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const version = config?.environment.serverVersion;
   const checkedRelease = release?.fromVersion === version ? release : null;
   const mirror = config?.updateMirror;
-  const mirrorOffer =
-    config &&
-    (mirror !== undefined ||
-      (updateState.status === "failed" && updateState.mirrorMissingVersion !== undefined))
+  const requestedVersion =
+    checkedRelease?.targetVersion ?? config?.stagedUpdate?.version ?? mirror?.newestVersion;
+  const offer =
+    config && (requestedVersion !== undefined || mirror !== undefined)
       ? resolveServerUpdateOffer(
           config,
-          mirror?.newestVersion ?? config.environment.serverVersion,
+          requestedVersion ?? config.environment.serverVersion,
           updateState,
         )
       : null;
   const availableVersion =
-    mirrorOffer === null
-      ? checkedRelease?.targetVersion
-      : mirrorOffer.status === "available"
-        ? mirrorOffer.targetVersion
-        : null;
+    offer !== null && offer.status !== "waiting-for-mirror" ? offer.targetVersion : null;
+  const stage =
+    offer !== null && offer.status !== "waiting-for-mirror" ? offer.stagedUpdate : undefined;
   const appVersion = Constants.expoConfig?.version;
   const capabilities = config?.environment.capabilities;
   const managedPolicy = config?.managedPolicy;
@@ -174,7 +174,10 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
       [
         { text: gt`Cancel`, style: "cancel" },
         {
-          text: gt({ context: "verb, install an update" })`Update`,
+          text:
+            offer?.status === "ready"
+              ? gt`Install & restart`
+              : gt({ context: "verb, install an update" })`Update`,
           onPress: () =>
             void run("server", async () => {
               if (
@@ -321,19 +324,13 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                           ? gt`Restarting and reconnecting…`
                           : gt`Downloading update…`}
                       </Text>
-                    ) : mirrorOffer?.status === "waiting-for-mirror" && !updatesDenial ? (
+                    ) : offer?.status === "waiting-for-mirror" && !updatesDenial ? (
                       <>
                         <Text className="text-sm text-foreground-muted">
-                          {serverUpdateMirrorWaitingLabel(
-                            mirrorOffer.mirror.organization,
-                            messages,
-                          )}
+                          {serverUpdateMirrorWaitingLabel(offer.mirror.organization, messages)}
                         </Text>
                         <Text className="text-sm text-foreground-muted">
-                          {serverUpdateMirrorVersionLabel(
-                            mirrorOffer.mirror.newestVersion,
-                            messages,
-                          )}
+                          {serverUpdateMirrorVersionLabel(offer.mirror.newestVersion, messages)}
                         </Text>
                         {appVersion ? (
                           <Text className="text-sm text-foreground-muted">
@@ -346,13 +343,20 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                         {serverUpdateFailureText(updateState, messages)}
                       </Text>
                     ) : null}
-                    {(availableVersion || (mirrorOffer === null && checkedRelease)) &&
-                    !updatesDenial ? (
+                    {(availableVersion || (offer === null && checkedRelease)) && !updatesDenial ? (
                       <Text className="text-sm text-foreground-muted">
                         {availableVersion
                           ? gt`Version ${{ version: availableVersion }} is available.`
                           : gt`You are up to date.`}
                       </Text>
+                    ) : null}
+                    {availableVersion && !updatesDenial && !running ? (
+                      <Text className="text-sm text-foreground-muted">
+                        {stagedUpdateLabel(stage, messages)}
+                      </Text>
+                    ) : null}
+                    {stage?.status === "failed" && !updatesDenial ? (
+                      <Text className="text-sm text-foreground-muted">{stage.message}</Text>
                     ) : null}
                     {availableVersion &&
                     !updatesDenial &&
@@ -371,7 +375,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       onPress={() => void tryOpenExternalUrl(supportUrl)}
                     />
                   ) : null}
-                  {updatesDenial || mirrorOffer !== null ? null : (
+                  {updatesDenial || mirror !== undefined ? null : (
                     <SettingsActionRow
                       icon="arrow.clockwise"
                       label={gt`Check for updates`}
@@ -388,7 +392,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       }}
                     />
                   )}
-                  {mirrorOffer?.status === "waiting-for-mirror" &&
+                  {offer?.status === "waiting-for-mirror" &&
                   updateState.status === "failed" &&
                   updateState.mirrorMissingVersion !== undefined &&
                   !updatesDenial &&
@@ -400,12 +404,32 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       onPress={() => requestServerUpdate(updateState.targetVersion)}
                     />
                   ) : null}
+                  {stage?.status === "failed" && !updatesDenial ? (
+                    <SettingsActionRow
+                      icon="arrow.clockwise"
+                      label={gt`Retry now`}
+                      disabled={disabled}
+                      onPress={() =>
+                        void run("stage", async () => {
+                          const result = await retryStage({
+                            environmentId,
+                            input: {
+                              targetVersion: stage.version,
+                              stageOnly: true,
+                              retryBackground: true,
+                            },
+                          });
+                          if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
+                        })
+                      }
+                    />
+                  ) : null}
                   {availableVersion &&
                   !updatesDenial &&
                   supportsEnvironmentUpdate(config.environment.capabilities) ? (
                     <SettingsActionRow
                       icon="arrow.up.circle"
-                      label={gt`Update to ${{ version: availableVersion }}`}
+                      label={offer?.status === "ready" ? gt`Install & restart` : gt`Update`}
                       disabled={disabled}
                       loading={pending === "server" || running}
                       onPress={() => requestServerUpdate(availableVersion)}

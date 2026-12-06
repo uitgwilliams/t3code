@@ -164,3 +164,6 @@ export function npmReleaseDatabaseMigration(manifest: unknown): number | undefin
   return Option.getOrUndefined(decodeNpmReleaseMigrationManifest(manifest))?.t3code
     .databaseMigration;
 }
+
+export const updateDownloadRetryDelayMs = (attempt: number) =>
+  Math.min(60, 5 * 2 ** Math.max(0, attempt - 1)) * 60_000;

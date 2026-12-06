@@ -272,7 +272,8 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
             : serverUpdateStageLabel(serverUpdateState.stage, messages),
         actions: !updateFailed ? (
           disconnectAction
-        ) : updateOffer?.status !== "available" ||
+        ) : updateOffer === null ||
+          updateOffer.status === "waiting-for-mirror" ||
           (versionMismatchSelfUpdate === "desktop-managed" &&
             !versionMismatchDesktopAppUpdate) ? undefined : (
           <ServerUpdateAction

@@ -1,3 +1,4 @@
+import { stagedUpdateLabel } from "@t3tools/client-runtime/state/server";
 import { APP_BASE_NAME } from "../../branding";
 import { useAtomValue } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts";
@@ -20,7 +21,11 @@ import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { ScrollArea } from "../ui/scroll-area";
-import type { RestartingMachine, UpdateEverythingRow } from "./updateEverything.logic";
+import {
+  updateEverythingReadiness,
+  type RestartingMachine,
+  type UpdateEverythingRow,
+} from "./updateEverything.logic";
 
 const isRunning = (status: string) =>
   status === "preparing" || status === "starting" || status === "running";
@@ -132,9 +137,23 @@ function UpdateEverythingDialogContent({
   const running = stopped + continuing;
   const restarting = new Set(restarts.map((machine) => machine.environmentId));
   const updating = rows.filter((row) => row.app !== null || row.providers.length > 0);
-  const skipped = rows.filter((row) => row.skipped !== null);
+  const skipped = rows.filter((row) => row.skipped !== null && row.readiness !== "mirror");
+  const mirrorRows = rows.filter((row) => row.readiness === "mirror");
+  const visibleRows = [...updating, ...mirrorRows.filter((row) => !updating.includes(row))];
+  const { allReady } = updateEverythingReadiness(rows);
+  const downloads = updating.filter(
+    (row) =>
+      row.app !== null && (typeof row.readiness !== "object" || row.readiness.status !== "ready"),
+  );
+  const downloadNote =
+    downloads.length === 0 || title !== undefined
+      ? null
+      : downloads.some((row) => row.app !== "this-app") &&
+          updating.some((row) => row.app === "this-app")
+        ? gt`Some machines download first. This app restarts last.`
+        : gt`Updates that are still preparing finish downloading before they install.`;
   const hasNothingToUpdate = title === undefined && updating.length === 0;
-  const hasBody = notes.length > 0 || updating.length > 0 || skipped.length > 0;
+  const hasBody = notes.length > 0 || visibleRows.length > 0 || skipped.length > 0;
 
   return (
     <>
@@ -195,7 +214,7 @@ function UpdateEverythingDialogContent({
               </p>
             ))}
             {/* Machine names truncate first. Provider lists wrap between names, never inside one. */}
-            {updating.length > 0 ? (
+            {visibleRows.length > 0 ? (
               <div
                 role="table"
                 className="grid grid-cols-[minmax(4rem,max-content)_max-content_minmax(min-content,1fr)_max-content] gap-x-4 text-sm"
@@ -211,9 +230,11 @@ function UpdateEverythingDialogContent({
                   <span role="columnheader">
                     <T>Providers</T>
                   </span>
-                  <span role="columnheader" />
+                  <span role="columnheader" className="text-right">
+                    <T>Status</T>
+                  </span>
                 </div>
-                {updating.map((row) => (
+                {visibleRows.map((row) => (
                   <div
                     key={row.environmentId ?? "this-app"}
                     role="row"
@@ -229,7 +250,7 @@ function UpdateEverythingDialogContent({
                         : row.app !== null
                           ? m(APP_LABELS[row.app])
                           : null}
-                      {row.app === null && row.skipped !== null ? (
+                      {row.app === null && row.skipped !== null && row.readiness !== "mirror" ? (
                         <span className="text-muted-foreground">
                           <T>Skipped</T>
                         </span>
@@ -249,8 +270,19 @@ function UpdateEverythingDialogContent({
                       ))}
                     </span>
                     <span role="cell" className="text-right">
+                      {row.app !== null || row.readiness === "mirror" ? (
+                        <span
+                          className={
+                            row.readiness === "mirror" ? "text-warning" : "text-muted-foreground"
+                          }
+                        >
+                          {stagedUpdateLabel(row.readiness, m)}
+                        </span>
+                      ) : null}
                       {row.environmentId !== null && restarting.has(row.environmentId) ? (
-                        <RunningThreads environmentId={row.environmentId} />
+                        <div>
+                          <RunningThreads environmentId={row.environmentId} />
+                        </div>
                       ) : null}
                     </span>
                   </div>
@@ -291,37 +323,40 @@ function UpdateEverythingDialogContent({
           <p className="self-center text-sm max-sm:order-1 max-sm:text-center sm:flex-1">
             {disabledReason}
           </p>
-        ) : running > 0 ? (
+        ) : running > 0 || downloadNote !== null ? (
           <p className="self-center text-muted-foreground text-sm max-sm:order-1 max-sm:text-center sm:flex-1">
-            {stopped === 0
-              ? gt`${plural(
-                  { count: running },
-                  {
-                    one: part`${{ count: running }} running thread will be interrupted and can resume after the restart.`,
-                    other: part`${{ count: running }} running threads will be interrupted and can resume after the restart.`,
-                  },
-                )}`
-              : continuing === 0
+            {downloadNote !== null ? <span className="block">{downloadNote}</span> : null}
+            {running === 0
+              ? null
+              : stopped === 0
                 ? gt`${plural(
                     { count: running },
                     {
-                      one: part`${{ count: running }} running thread will be interrupted.`,
-                      other: part`${{ count: running }} running threads will be interrupted.`,
+                      one: part`${{ count: running }} running thread will be interrupted and can resume after the restart.`,
+                      other: part`${{ count: running }} running threads will be interrupted and can resume after the restart.`,
                     },
                   )}`
-                : `${gt`${plural(
-                    { count: running },
-                    {
-                      one: part`${{ count: running }} running thread will be interrupted.`,
-                      other: part`${{ count: running }} running threads will be interrupted.`,
-                    },
-                  )}`} ${gt`${plural(
-                    { count: continuing },
-                    {
-                      one: part`${{ count: continuing }} can resume after the restart.`,
-                      other: part`${{ count: continuing }} can resume after the restart.`,
-                    },
-                  )}`}`}
+                : continuing === 0
+                  ? gt`${plural(
+                      { count: running },
+                      {
+                        one: part`${{ count: running }} running thread will be interrupted.`,
+                        other: part`${{ count: running }} running threads will be interrupted.`,
+                      },
+                    )}`
+                  : `${gt`${plural(
+                      { count: running },
+                      {
+                        one: part`${{ count: running }} running thread will be interrupted.`,
+                        other: part`${{ count: running }} running threads will be interrupted.`,
+                      },
+                    )}`} ${gt`${plural(
+                      { count: continuing },
+                      {
+                        one: part`${{ count: continuing }} can resume after the restart.`,
+                        other: part`${{ count: continuing }} can resume after the restart.`,
+                      },
+                    )}`}`}
           </p>
         ) : null}
         <AlertDialogClose ref={cancelRef} render={<Button variant="outline" disabled={busy} />}>
@@ -331,7 +366,10 @@ function UpdateEverythingDialogContent({
           disabled={disabledReason !== null || busy || hasNothingToUpdate}
           onClick={onConfirm}
         >
-          {confirmLabel ?? gt({ context: "verb, confirms the update" })`Update`}
+          {confirmLabel ??
+            (allReady
+              ? gt`Install & restart`
+              : gt({ context: "verb, confirms the update" })`Update`)}
         </Button>
       </AlertDialogFooter>
     </>

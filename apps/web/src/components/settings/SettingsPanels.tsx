@@ -1,3 +1,6 @@
+import { AuthSettingsWriteScope } from "@t3tools/contracts";
+import { useEnvironmentScope } from "~/state/session";
+import { useAtomCommand } from "~/state/use-atom-command";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
@@ -96,7 +99,7 @@ import {
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "../../state/environments";
-import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
+import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
 import { Input } from "../ui/input";
@@ -862,6 +865,44 @@ function AutoSettleDaysInput({
   );
 }
 
+function BackgroundUpdateSettingsRow() {
+  const gt = useGT();
+  const m = useMessages();
+  const setting = useSearchableSetting();
+  const environmentId = usePrimaryEnvironmentId();
+  const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
+  const canWrite = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
+  const update = useAtomCommand(serverEnvironment.updateSettings);
+  if (
+    environmentId === null ||
+    config === null ||
+    managedUpdatesDenial(config.managedPolicy, m) !== undefined ||
+    (config.environment.capabilities.serverUpdateStaging !== true && !isElectron)
+  )
+    return null;
+  return (
+    <SettingsSection id="updates" title={gt`Updates`}>
+      <SettingsRow
+        {...setting("background-update-download")}
+        description={gt`Prepare updates before you install them. The machine restarts when you choose to install.`}
+        control={
+          <Switch
+            aria-label={gt`Download updates in the background`}
+            checked={config.settings.backgroundUpdateDownload}
+            disabled={!canWrite}
+            onCheckedChange={(checked) => {
+              void update({
+                environmentId,
+                input: { patch: { backgroundUpdateDownload: checked } },
+              });
+            }}
+          />
+        }
+      />
+    </SettingsSection>
+  );
+}
+
 export function GeneralSettingsPanel() {
   const gt = useGT();
   const m = useMessages();
@@ -877,6 +918,7 @@ export function GeneralSettingsPanel() {
 
   return (
     <SettingsPageContainer>
+      <BackgroundUpdateSettingsRow />
       <SettingsSection id="notifications" title={gt`Notifications`}>
         <NotificationSettings />
         <SettingsRow

@@ -7,6 +7,7 @@ const DOWNLOAD_PROGRESS_CIRCUMFERENCE = 2 * Math.PI * DOWNLOAD_PROGRESS_RADIUS;
 
 export type DesktopUpdateStatusIconState =
   | "idle"
+  | "background-failed"
   | "checking"
   | "available"
   | "downloading"
@@ -114,6 +115,14 @@ export function DesktopUpdateStatusIcon({
   readonly onCheckAnimationIteration?: AnimationEventHandler<SVGSVGElement>;
   readonly status: DesktopUpdateStatusIconState;
 }) {
+  if (status === "background-failed") {
+    return (
+      <span className="relative grid size-4 place-items-center">
+        <RefreshIcon className="size-4" />
+        <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-warning ring-2 ring-sidebar" />
+      </span>
+    );
+  }
   if (status === "available") return <DesktopUpdateAvailableIcon />;
   if (status === "downloading") {
     return <DesktopUpdateDownloadingIcon percent={downloadPercent ?? null} />;
