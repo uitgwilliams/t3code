@@ -3,10 +3,7 @@ import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
-import {
-  effectiveSnoozed,
-  hasUnseenRunFailure,
-} from "@t3tools/client-runtime/state/thread-settled";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import {
   resolveSettledThreadTimestamp,
   resolveThreadActivityTimestamp,
@@ -19,11 +16,7 @@ import {
   resolveProjectLead,
   workerDelegationParentRef,
 } from "@t3tools/client-runtime/state/threads";
-import { resolveSidebarRowStatus, resolveSidebarThreadStatus } from "../Sidebar.logic";
-import type {
-  AggregateRingMemberState,
-  AggregateRingMemberStates,
-} from "./sidebarAggregateRings.logic";
+import { resolveSidebarThreadStatus } from "../Sidebar.logic";
 
 export type LeadThread = EnvironmentThreadShell;
 
@@ -60,7 +53,6 @@ export interface LeadHubCounts {
   readonly needsInput: number;
   readonly working: number;
   readonly waiting: number;
-  readonly failed: number;
   readonly finished: number;
   readonly live: number;
 }
@@ -77,9 +69,7 @@ type LeadHubRow =
 
 export interface VisibleLeadHub {
   readonly counts: LeadHubCounts;
-  readonly memberStates: AggregateRingMemberStates;
   readonly hiddenLiveCounts: LeadHubHiddenLiveCounts;
-  readonly hiddenMemberStates: AggregateRingMemberStates;
   readonly hasUnsettledSubthreads: boolean;
   readonly visibleRows: readonly LeadHubRow[];
   readonly hiddenCount: number;
@@ -360,128 +350,59 @@ function isCountedSameHostFinishedSubagent(node: LeadSubagentNode): boolean {
   );
 }
 
-function isLeadMemberFailed(thread: LeadThread): boolean {
-  if (thread.settledOverride === "settled") return false;
-  const status = resolveSidebarThreadStatus(thread);
-  return status === "failed" || status === "limited" || thread.latestRun?.status === "failed";
-}
-
-function classifyLeadSubagentState(node: LeadSubagentNode): AggregateRingMemberState {
-  if (node.thread.settledOverride === "settled") return "idle";
-  switch (leadMemberLiveState(node.thread)) {
-    case "working":
-      return "working";
-    case "needs_input":
-      return "needsInput";
-    case "waiting":
-      return "waiting";
-    default:
-      break;
-  }
-  if (isLeadMemberFailed(node.thread)) return "failed";
-  const runStatus = node.thread.latestRun?.status;
-  if (runStatus === "interrupted" || runStatus === "cancelled" || runStatus === "rolled_back") {
-    return "idle";
-  }
-  return "done";
-}
-
-function classifyLeadProjectThreadState(thread: LeadThread): AggregateRingMemberState {
-  if (thread.settledOverride === "settled") return "idle";
-  switch (leadMemberLiveState(thread)) {
-    case "working":
-      return "working";
-    case "needs_input":
-      return "needsInput";
-    case "waiting":
-      return "waiting";
-    default:
-      break;
-  }
-  const rowStatus = resolveSidebarRowStatus(thread);
-  if (
-    rowStatus === "failed" ||
-    rowStatus === "limited" ||
-    hasUnseenRunFailure(thread) ||
-    thread.latestRun?.status === "failed"
-  ) {
-    return "failed";
-  }
-  if (thread.latestRun?.status === "completed") return "completed";
-  return "idle";
-}
-
-function summarizeLeadHubStates(
+export function countLeadHubStates(
   subagents: readonly LeadSubagentNode[],
   projectThreads: readonly LeadProjectThreadItem[] = [],
   serverUnsettledFinishedSubagentCount?: number,
   shouldCountSubagent: (thread: LeadThread) => boolean = () => true,
-): { readonly counts: LeadHubCounts; readonly memberStates: AggregateRingMemberStates } {
+): LeadHubCounts {
   let needsInput = 0;
   let working = 0;
   let waiting = 0;
-  let sameHostUnsettledDone = 0;
-  let sameHostUnsettledFailed = 0;
-  let otherDone = 0;
-  let otherFailed = 0;
-  const memberStates: Record<string, AggregateRingMemberState> = {};
+  let sameHostUnsettledFinished = 0;
+  let otherFinished = 0;
 
-  const visitSubagents = (nodes: readonly LeadSubagentNode[]) => {
+  const visitSubagents = (nodes: readonly LeadSubagentNode[], direct = false) => {
     for (const node of nodes) {
       visitSubagents(node.children);
       // Settled rows retained for active route navigation or nested children never count as done.
       if (node.thread.settledOverride === "settled" || !shouldCountSubagent(node.thread)) {
         continue;
       }
-      const key = projectLeadThreadKey(node.thread);
-      const state = classifyLeadSubagentState(node);
-      memberStates[key] = state;
-      switch (state) {
+      switch (leadMemberLiveState(node.thread)) {
         case "working":
           working += 1;
           break;
-        case "needsInput":
+        case "needs_input":
           needsInput += 1;
           break;
         case "waiting":
           waiting += 1;
           break;
-        case "failed":
-          if (isCountedSameHostFinishedSubagent(node)) sameHostUnsettledFailed += 1;
-          else otherFailed += 1;
-          break;
         default:
-          if (isCountedSameHostFinishedSubagent(node)) sameHostUnsettledDone += 1;
-          else otherDone += 1;
+          if (direct) {
+            if (isCountedSameHostFinishedSubagent(node)) sameHostUnsettledFinished += 1;
+            else otherFinished += 1;
+          }
           break;
       }
     }
   };
 
-  visitSubagents(subagents);
+  visitSubagents(subagents, true);
   for (const item of projectThreads) {
     visitSubagents(item.subagents);
     if (item.thread.settledOverride === "settled") continue;
-    const key = projectLeadThreadKey(item.thread);
-    const state = classifyLeadProjectThreadState(item.thread);
-    memberStates[key] = state;
-    switch (state) {
+    switch (leadMemberLiveState(item.thread)) {
       case "working":
         working += 1;
         break;
-      case "needsInput":
+      case "needs_input":
         needsInput += 1;
         break;
       case "waiting":
         waiting += 1;
         break;
-      case "failed": {
-        const rowStatus = resolveSidebarRowStatus(item.thread);
-        if (rowStatus === "failed" || rowStatus === "limited" || hasUnseenRunFailure(item.thread)) {
-          otherFailed += 1;
-        }
-        break;
-      }
       default:
         break;
     }
@@ -491,72 +412,46 @@ function summarizeLeadHubStates(
     Number.isFinite(serverUnsettledFinishedSubagentCount)
       ? Math.max(0, Math.floor(serverUnsettledFinishedSubagentCount))
       : 0;
-  // Server unsettledFinishedSubagentCount includes failed same-host subagents; subtract in-memory
-  // failed workers so failed children are never double-counted as done.
-  const omittedSameHostFinished = Math.max(
-    0,
-    serverCount - sameHostUnsettledDone - sameHostUnsettledFailed,
-  );
-  const failed = sameHostUnsettledFailed + otherFailed;
-  const finished = sameHostUnsettledDone + otherDone + omittedSameHostFinished;
+  const finished = Math.max(sameHostUnsettledFinished, serverCount) + otherFinished;
   return {
-    counts: {
-      needsInput,
-      working,
-      waiting,
-      failed,
-      finished,
-      live: needsInput + working + waiting,
-    },
-    memberStates,
+    needsInput,
+    working,
+    waiting,
+    finished,
+    live: needsInput + working + waiting,
   };
 }
 
-export function countLeadHubStates(
-  subagents: readonly LeadSubagentNode[],
-  projectThreads: readonly LeadProjectThreadItem[] = [],
-  serverUnsettledFinishedSubagentCount?: number,
-  shouldCountSubagent: (thread: LeadThread) => boolean = () => true,
-): LeadHubCounts {
-  return summarizeLeadHubStates(
-    subagents,
-    projectThreads,
-    serverUnsettledFinishedSubagentCount,
-    shouldCountSubagent,
-  ).counts;
-}
-
-function summarizeHiddenLiveRows(rows: readonly LeadHubRow[]): {
-  readonly counts: LeadHubHiddenLiveCounts;
-  readonly memberStates: AggregateRingMemberStates;
-} {
+function countHiddenLiveRows(rows: readonly LeadHubRow[]): LeadHubHiddenLiveCounts {
   let needsInput = 0;
   let working = 0;
   let waiting = 0;
-  const memberStates: Record<string, AggregateRingMemberState> = {};
-
-  const recordState = (key: string, state: AggregateRingMemberState) => {
-    memberStates[key] = state;
-    if (state === "needsInput") needsInput += 1;
-    else if (state === "working") working += 1;
-    else if (state === "waiting") waiting += 1;
+  const recordThread = (thread: LeadThread) => {
+    switch (leadMemberLiveState(thread)) {
+      case "needs_input":
+        needsInput += 1;
+        break;
+      case "working":
+        working += 1;
+        break;
+      case "waiting":
+        waiting += 1;
+        break;
+      default:
+        break;
+    }
   };
   const visitChildren = (nodes: readonly LeadSubagentNode[]) => {
     for (const node of nodes) {
-      recordState(projectLeadThreadKey(node.thread), classifyLeadSubagentState(node));
+      recordThread(node.thread);
       visitChildren(node.children);
     }
   };
   for (const row of rows) {
-    if (row.type === "subagent") {
-      recordState(projectLeadThreadKey(row.thread), classifyLeadSubagentState(row));
-      visitChildren(row.children);
-    } else {
-      recordState(projectLeadThreadKey(row.thread), classifyLeadProjectThreadState(row.thread));
-      visitChildren(row.subagents);
-    }
+    recordThread(row.thread);
+    visitChildren(row.type === "subagent" ? row.children : row.subagents);
   }
-  return { counts: { needsInput, working, waiting }, memberStates };
+  return { needsInput, working, waiting };
 }
 
 export function visibleLeadHub(
@@ -586,14 +481,14 @@ export function visibleLeadHub(
     ...item,
     subagents: filterSubagentTree(item.subagents, input.currentThreadKey, nowMs, retentionMs),
   }));
-  const { counts, memberStates } = summarizeLeadHubStates(
+  const counts = countLeadHubStates(
     retainedSubagents,
     retainedProjectThreads,
     group.lead?.unsettledFinishedSubagentCount,
     (thread) => shouldRetainSubagent(thread, nowMs, retentionMs),
   );
   const hasUnsettledSubthreads =
-    counts.needsInput + counts.working + counts.waiting + counts.failed + counts.finished > 0;
+    counts.needsInput + counts.working + counts.waiting + counts.finished > 0;
   const projectItemRetained = (item: LeadProjectThreadItem) =>
     projectLeadThreadKey(item.thread) === input.currentThreadKey ||
     subagentTreeContainsKey(item.subagents, input.currentThreadKey);
@@ -601,7 +496,6 @@ export function visibleLeadHub(
   let visibleRows: LeadHubRow[];
   let hiddenCount = 0;
   let hiddenLiveCounts: LeadHubHiddenLiveCounts = { needsInput: 0, working: 0, waiting: 0 };
-  let hiddenMemberStates: AggregateRingMemberStates = {};
   let canShowLess = false;
 
   if (input.expanded) {
@@ -644,11 +538,10 @@ export function visibleLeadHub(
       const omittedCount = omitted.length;
       visibleRows = input.showAll || omittedCount === 0 ? sorted : cappedVisible;
       hiddenCount = input.showAll ? 0 : omittedCount;
-      if (!input.showAll && omittedCount > 0) {
-        const hiddenSummary = summarizeHiddenLiveRows(omitted);
-        hiddenLiveCounts = hiddenSummary.counts;
-        hiddenMemberStates = hiddenSummary.memberStates;
-      }
+      hiddenLiveCounts =
+        input.showAll || omittedCount === 0
+          ? { needsInput: 0, working: 0, waiting: 0 }
+          : countHiddenLiveRows(omitted);
       canShowLess = input.showAll && omittedCount > 0;
     }
   } else {
@@ -673,9 +566,7 @@ export function visibleLeadHub(
 
   return {
     counts,
-    memberStates,
     hiddenLiveCounts,
-    hiddenMemberStates,
     hasUnsettledSubthreads,
     visibleRows,
     hiddenCount,

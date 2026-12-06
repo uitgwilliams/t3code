@@ -281,7 +281,6 @@ describe("project lead hub groups", () => {
       needsInput: 0,
       working: 5,
       waiting: 0,
-      failed: 0,
       finished: 1,
       live: 5,
     });
@@ -479,7 +478,6 @@ describe("project lead hub groups", () => {
       needsInput: 1,
       working: 3,
       waiting: 1,
-      failed: 0,
       finished: 1,
       live: 5,
     });
@@ -550,7 +548,6 @@ describe("project lead hub groups", () => {
       needsInput: 0,
       working: 1,
       waiting: 0,
-      failed: 0,
       finished: 0,
       live: 1,
     });
@@ -596,7 +593,6 @@ describe("project lead hub groups", () => {
       needsInput: 0,
       working: 3,
       waiting: 0,
-      failed: 0,
       finished: 0,
       live: 3,
     });
@@ -622,7 +618,6 @@ describe("project lead hub groups", () => {
       needsInput: 0,
       working: 0,
       waiting: 0,
-      failed: 0,
       finished: 0,
       live: 0,
     });
@@ -893,64 +888,6 @@ describe("project lead hub groups", () => {
         0,
       ).finished,
     ).toBe(0);
-  });
-
-  it("counts failed subagents under failed and never under finished/done even when server count includes them", () => {
-    const failedLead = {
-      ...lead,
-      unsettledFinishedSubagentCount: 1,
-    };
-    const failedWorker = makeThreadFixture({
-      projectId: failedLead.projectId,
-      environmentId: failedLead.environmentId,
-      id: ThreadId.make("worker-failed"),
-      title: "Failed worker",
-      createdBy: "agent",
-      lineage: {
-        rootThreadId: failedLead.id,
-        parentThreadId: failedLead.id,
-        relationshipToParent: "subagent",
-      },
-      runtime: {
-        status: "failed",
-        activeRunId: null,
-        providerInstanceId: "claudeAgent" as never,
-        providerName: "Claude",
-        lastError: "boom",
-        updatedAt: "2026-11-30T19:00:00.000Z",
-      },
-      latestRun: {
-        runId: "run-failed" as never,
-        status: "failed",
-        requestedAt: "2026-11-30T18:59:00.000Z",
-        startedAt: "2026-11-30T18:59:00.000Z",
-        completedAt: "2026-11-30T19:00:00.000Z",
-        assistantMessageId: null,
-      },
-    });
-    const group = planSidebarLeadGroups({
-      configuredProjects: [makeProject()],
-      threads: [failedLead, failedWorker],
-      renderedThreads: [failedLead, failedWorker],
-      now: "2026-11-30T19:00:00.000Z",
-      folderMode: true,
-    }).byLead.get(projectLeadThreadKey(failedLead))!;
-
-    const visible = visibleLeadHub(group, {
-      currentThreadKey: null,
-      expanded: false,
-      showAll: false,
-      now: "2026-11-30T19:00:00.000Z",
-    });
-    expect(visible.counts).toEqual({
-      needsInput: 0,
-      working: 0,
-      waiting: 0,
-      failed: 1,
-      finished: 0,
-      live: 0,
-    });
-    expect(visible.hasUnsettledSubthreads).toBe(true);
   });
 });
 

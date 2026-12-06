@@ -11,7 +11,7 @@ import { useUiStateStore } from "../../uiStateStore";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { type GeneralHostSection } from "./generalFolder.logic";
 import { SidebarAggregateRings } from "./SidebarAggregateRings";
-import { summarizeThreadStatusesForAggregate } from "./sidebarAggregateRings.logic";
+import { countThreadStatusesForAggregate } from "./sidebarAggregateRings.logic";
 import { compactSidebarTimeLabel } from "./SidebarThreadRow";
 
 export {
@@ -43,8 +43,8 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
   const nowMinute = useNowMinute();
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const { host, collapsed } = props;
-  const collapsedAggregate = collapsed
-    ? summarizeThreadStatusesForAggregate(host.allThreads, { localLastVisitedAtById })
+  const collapsedAggregateCounts = collapsed
+    ? countThreadStatusesForAggregate(host.allThreads, { localLastVisitedAtById })
     : null;
 
   const connectionPhase = useAtomValue(
@@ -123,10 +123,9 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
               </span>
             ) : null}
           </span>
-          {collapsedAggregate !== null ? (
+          {collapsedAggregateCounts !== null ? (
             <SidebarAggregateRings
-              counts={collapsedAggregate.counts}
-              memberStates={collapsedAggregate.memberStates}
+              counts={collapsedAggregateCounts}
               data-testid="sidebar-general-host-summary"
             />
           ) : null}

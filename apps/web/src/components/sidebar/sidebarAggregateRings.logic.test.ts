@@ -3,11 +3,11 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { makeThreadFixture } from "../../test-fixtures";
 import {
+  countThreadStatusesForAggregate,
   estimateAggregateGroupWidthPx,
   fitAggregateRingGroups,
   normalizeAggregateRingCounts,
   planAggregateRingTransition,
-  summarizeThreadStatusesForAggregate,
 } from "./sidebarAggregateRings.logic";
 
 describe("fitAggregateRingGroups", () => {
@@ -93,12 +93,11 @@ describe("planAggregateRingTransition", () => {
       enteringFromIndex: null,
       popOverflow: false,
       wiggle: false,
-      exitingFinishedCount: 0,
     });
     expect(plan.needsInput.wiggle).toBe(false);
   });
 
-  it("spins in new rings, pops only overflow when landing in overflow, drops finished ring to green check, and removes needsInput silently", () => {
+  it("spins in new rings, pops only overflow when landing in overflow, and removes needsInput silently", () => {
     // 0 -> 1 working: first ring scales/spins in from nothing.
     const first = planAggregateRingTransition({
       prevCounts: normalizeAggregateRingCounts({}),
@@ -110,7 +109,6 @@ describe("planAggregateRingTransition", () => {
       enteringFromIndex: 0,
       popOverflow: false,
       wiggle: false,
-      exitingFinishedCount: 0,
     });
 
     // 4 -> 5 working (3 rings shown before and after): only "+N" pops.
@@ -124,7 +122,6 @@ describe("planAggregateRingTransition", () => {
       enteringFromIndex: null,
       popOverflow: true,
       wiggle: false,
-      exitingFinishedCount: 0,
     });
 
     // 5 -> 4 working (finished in overflow): only "+N" counts down with a pop.
@@ -138,19 +135,7 @@ describe("planAggregateRingTransition", () => {
       enteringFromIndex: null,
       popOverflow: true,
       wiggle: false,
-      exitingFinishedCount: 0,
     });
-
-    // 2 -> 1 working (visible ring finished): turns into exiting green check when that worker completed.
-    const visibleFinish = planAggregateRingTransition({
-      prevCounts: normalizeAggregateRingCounts({ working: 2 }),
-      nextCounts: normalizeAggregateRingCounts({ working: 1, done: 1 }),
-      prevShownByKind: { ...zeroShown, working: 2 },
-      nextShownByKind: { ...zeroShown, working: 1, done: 1 },
-      prevMembers: { a: "working", b: "working" },
-      nextMembers: { a: "done", b: "working" },
-    });
-    expect(visibleFinish.working.exitingFinishedCount).toBe(1);
 
     // 0 -> 1 needsInput wiggles; 1 -> 0 removes silently.
     const ask = planAggregateRingTransition({
@@ -158,8 +143,6 @@ describe("planAggregateRingTransition", () => {
       nextCounts: normalizeAggregateRingCounts({ needsInput: 1 }),
       prevShownByKind: zeroShown,
       nextShownByKind: { ...zeroShown, needsInput: 1 },
-      prevMembers: { a: "idle" },
-      nextMembers: { a: "needsInput" },
     });
     expect(ask.needsInput.wiggle).toBe(true);
 
@@ -168,86 +151,17 @@ describe("planAggregateRingTransition", () => {
       nextCounts: normalizeAggregateRingCounts({}),
       prevShownByKind: { ...zeroShown, needsInput: 1 },
       nextShownByKind: zeroShown,
-      prevMembers: { a: "needsInput" },
-      nextMembers: { a: "idle" },
     });
     expect(answered.needsInput).toEqual({
       enteringFromIndex: null,
       popOverflow: false,
       wiggle: false,
-      exitingFinishedCount: 0,
     });
-
-    // Worker pausing to ask for input must NOT emit a green completion check.
-    const pausedForInput = planAggregateRingTransition({
-      prevCounts: normalizeAggregateRingCounts({ working: 1 }),
-      nextCounts: normalizeAggregateRingCounts({ needsInput: 1 }),
-      prevShownByKind: { ...zeroShown, working: 1 },
-      nextShownByKind: { ...zeroShown, needsInput: 1 },
-      prevMembers: { a: "working" },
-      nextMembers: { a: "needsInput" },
-    });
-    expect(pausedForInput.working.exitingFinishedCount).toBe(0);
-    expect(pausedForInput.needsInput.wiggle).toBe(true);
-
-    // Simultaneous swap: worker A pauses for input in the same render worker B's request clears.
-    // Net needsInput stays flat (1 -> 1), yet worker A must NOT flash a green completion check.
-    const simultaneousSwap = planAggregateRingTransition({
-      prevCounts: normalizeAggregateRingCounts({ needsInput: 1, working: 1 }),
-      nextCounts: normalizeAggregateRingCounts({ needsInput: 1, working: 0, done: 1 }),
-      prevShownByKind: { ...zeroShown, needsInput: 1, working: 1 },
-      nextShownByKind: { ...zeroShown, needsInput: 1, done: 1 },
-      prevMembers: { a: "working", b: "needsInput" },
-      nextMembers: { a: "needsInput", b: "done" },
-    });
-    expect(simultaneousSwap.working.exitingFinishedCount).toBe(0);
-    expect(simultaneousSwap.needsInput.wiggle).toBe(true);
-
-    // Partial completion: A completes while B pauses for input and C clears -> only 1 green check (for A).
-    const partialCompletion = planAggregateRingTransition({
-      prevCounts: normalizeAggregateRingCounts({ needsInput: 1, working: 2 }),
-      nextCounts: normalizeAggregateRingCounts({ needsInput: 1, working: 0, done: 1 }),
-      prevShownByKind: { ...zeroShown, needsInput: 1, working: 2 },
-      nextShownByKind: { ...zeroShown, needsInput: 1, done: 1 },
-      prevMembers: { a: "working", b: "working", c: "needsInput" },
-      nextMembers: { a: "done", b: "needsInput", c: "idle" },
-    });
-    expect(partialCompletion.working.exitingFinishedCount).toBe(1);
-
-    // Worker switching to waiting, failing, or disappearing without completing never flashes green.
-    const pausedWaiting = planAggregateRingTransition({
-      prevCounts: normalizeAggregateRingCounts({ working: 2 }),
-      nextCounts: normalizeAggregateRingCounts({ working: 1, waiting: 1 }),
-      prevShownByKind: { ...zeroShown, working: 2 },
-      nextShownByKind: { ...zeroShown, working: 1, waiting: 1 },
-      prevMembers: { a: "working", b: "working" },
-      nextMembers: { a: "waiting", b: "working" },
-    });
-    expect(pausedWaiting.working.exitingFinishedCount).toBe(0);
-
-    const failed = planAggregateRingTransition({
-      prevCounts: normalizeAggregateRingCounts({ working: 1 }),
-      nextCounts: normalizeAggregateRingCounts({ failed: 1 }),
-      prevShownByKind: { ...zeroShown, working: 1 },
-      nextShownByKind: { ...zeroShown, failed: 1 },
-      prevMembers: { a: "working" },
-      nextMembers: { a: "failed" },
-    });
-    expect(failed.working.exitingFinishedCount).toBe(0);
-
-    // Without per-member state transitions, net count drops never guess a green completion check.
-    const withoutMembers = planAggregateRingTransition({
-      prevCounts: normalizeAggregateRingCounts({ working: 2 }),
-      nextCounts: normalizeAggregateRingCounts({ working: 1 }),
-      prevShownByKind: { ...zeroShown, working: 2 },
-      nextShownByKind: { ...zeroShown, working: 1 },
-    });
-    expect(withoutMembers.working.exitingFinishedCount).toBe(0);
   });
 });
 
-describe("summarizeThreadStatusesForAggregate", () => {
-  it("counts live-only hidden threads separately from done/failed statuses and records per-thread states", () => {
+describe("countThreadStatusesForAggregate", () => {
+  it("counts live-only hidden threads separately from done/failed statuses", () => {
     const working = makeThreadFixture({
       id: ThreadId.make("agg-work"),
       runtime: {
@@ -275,17 +189,6 @@ describe("summarizeThreadStatusesForAggregate", () => {
         updatedAt: "2026-12-06T12:00:00.000Z",
       },
     });
-    const failed = makeThreadFixture({
-      id: ThreadId.make("agg-fail"),
-      runtime: {
-        status: "failed",
-        activeRunId: null,
-        providerInstanceId: "claudeAgent" as never,
-        providerName: "Claude",
-        lastError: "boom",
-        updatedAt: "2026-12-06T12:00:00.000Z",
-      },
-    });
     const done = makeThreadFixture({
       id: ThreadId.make("agg-done"),
       runtime: null,
@@ -300,38 +203,21 @@ describe("summarizeThreadStatusesForAggregate", () => {
       },
     });
 
-    const full = summarizeThreadStatusesForAggregate([working, input, waiting, failed, done]);
-    expect(full.counts).toEqual({
+    expect(countThreadStatusesForAggregate([working, input, waiting, done])).toEqual({
       needsInput: 1,
       working: 1,
       waiting: 1,
-      failed: 1,
+      failed: 0,
       done: 1,
     });
-    expect(Object.values(full.memberStates).toSorted()).toEqual([
-      "done",
-      "failed",
-      "needsInput",
-      "waiting",
-      "working",
-    ]);
-
-    const liveOnly = summarizeThreadStatusesForAggregate([working, input, waiting, failed, done], {
-      liveOnly: true,
-    });
-    expect(liveOnly.counts).toEqual({
+    expect(
+      countThreadStatusesForAggregate([working, input, waiting, done], { liveOnly: true }),
+    ).toEqual({
       needsInput: 1,
       working: 1,
       waiting: 1,
       failed: 0,
       done: 0,
     });
-    expect(Object.values(liveOnly.memberStates).toSorted()).toEqual([
-      "done",
-      "failed",
-      "needsInput",
-      "waiting",
-      "working",
-    ]);
   });
 });

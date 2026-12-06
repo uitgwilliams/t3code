@@ -340,7 +340,7 @@ import {
   SidebarAggregateRings,
   SidebarMeasuredWidthProvider,
 } from "./sidebar/SidebarAggregateRings";
-import { summarizeThreadStatusesForAggregate } from "./sidebar/sidebarAggregateRings.logic";
+import { countThreadStatusesForAggregate } from "./sidebar/sidebarAggregateRings.logic";
 import {
   SidebarDragBoundary,
   SidebarSectionHeader,
@@ -4484,10 +4484,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             key={key}
                             lead={lead}
                             leadRowKey={leadRowKey}
-                            shellOmitsIdleSubagents={
-                              !serverConfigs.has(lead.environmentId) ||
-                              serverConfigs.get(lead.environmentId)?.shellThreadFamilies === true
-                            }
                             display={leadDisplay.get(key)!}
                             onToggle={() => toggleLeadGroup(key)}
                             onToggleShowAll={() => toggleLeadShowAll(key)}
@@ -4714,21 +4710,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                                 : gt`Show less`}
                                             </span>
                                           </span>
-                                          {showHostMore
-                                            ? (() => {
-                                                const summary = summarizeThreadStatusesForAggregate(
-                                                  host.hiddenThreads,
-                                                  { liveOnly: true },
-                                                );
-                                                return (
-                                                  <SidebarAggregateRings
-                                                    counts={summary.counts}
-                                                    memberStates={summary.memberStates}
-                                                    data-testid="sidebar-general-host-more-rings"
-                                                  />
-                                                );
-                                              })()
-                                            : null}
+                                          {showHostMore ? (
+                                            <SidebarAggregateRings
+                                              counts={countThreadStatusesForAggregate(
+                                                host.hiddenThreads,
+                                                { liveOnly: true },
+                                              )}
+                                              data-testid="sidebar-general-host-more-rings"
+                                            />
+                                          ) : null}
                                         </button>
                                       </div>
                                     </li>,
@@ -4793,21 +4783,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                         : gt`Show less`}
                                     </span>
                                   </span>
-                                  {showMore
-                                    ? (() => {
-                                        const summary = summarizeThreadStatusesForAggregate(
-                                          folder.hiddenThreads,
-                                          { liveOnly: true },
-                                        );
-                                        return (
-                                          <SidebarAggregateRings
-                                            counts={summary.counts}
-                                            memberStates={summary.memberStates}
-                                            data-testid="sidebar-project-folder-more-rings"
-                                          />
-                                        );
-                                      })()
-                                    : null}
+                                  {showMore ? (
+                                    <SidebarAggregateRings
+                                      counts={countThreadStatusesForAggregate(
+                                        folder.hiddenThreads,
+                                        {
+                                          liveOnly: true,
+                                        },
+                                      )}
+                                      data-testid="sidebar-project-folder-more-rings"
+                                    />
+                                  ) : null}
                                 </button>
                               </li>,
                             );

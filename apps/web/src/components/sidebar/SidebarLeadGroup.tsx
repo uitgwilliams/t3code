@@ -18,12 +18,7 @@ import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { useProjectLeadFamilies } from "./useProjectLeadFamilies";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { SidebarAggregateRings } from "./SidebarAggregateRings";
-import type {
-  AggregateRingCounts,
-  AggregateRingMemberState,
-  AggregateRingMemberStates,
-  AggregateRingStatusKind,
-} from "./sidebarAggregateRings.logic";
+import type { AggregateRingCounts, AggregateRingStatusKind } from "./sidebarAggregateRings.logic";
 import {
   projectLeadThreadKey,
   type LeadProjectThreadItem,
@@ -89,7 +84,6 @@ function olderSettledCutAtom(snapshotAtom: Atom.Atom<OrchestrationV2ShellSnapsho
 export function SidebarLeadGroup(props: {
   lead: LeadThread;
   leadRowKey: string;
-  shellOmitsIdleSubagents?: boolean;
   display: VisibleLeadHub & { expanded: boolean };
   onToggle: () => void;
   onToggleShowAll: () => void;
@@ -101,9 +95,7 @@ export function SidebarLeadGroup(props: {
   const { lead, leadRowKey, display } = props;
   const {
     counts,
-    memberStates,
     hiddenLiveCounts,
-    hiddenMemberStates,
     hasUnsettledSubthreads,
     visibleRows,
     hiddenCount,
@@ -134,7 +126,6 @@ export function SidebarLeadGroup(props: {
   // Rule #31: show subthread aggregate when unsettled subthreads exist; otherwise show the PM's own status.
   // Rule #32: hide aggregate count on the header while expanded; a PM with no open subthreads keeps its own icon.
   let headerCounts: AggregateRingCounts = {};
-  let headerMemberStates: AggregateRingMemberStates = {};
   let headerLabelOverrides: Partial<Record<AggregateRingStatusKind, string>> | undefined;
   if (hasUnsettledSubthreads) {
     if (!expanded) {
@@ -142,10 +133,8 @@ export function SidebarLeadGroup(props: {
         needsInput: counts.needsInput,
         working: counts.working,
         waiting: counts.waiting,
-        failed: counts.failed,
         done: counts.finished,
       };
-      headerMemberStates = memberStates;
     }
   } else {
     const lastVisitedAt = resolveThreadLastVisitedAt(lead.lastVisitedAt, localLastVisitedAt);
@@ -154,76 +143,60 @@ export function SidebarLeadGroup(props: {
       lastVisitedAt,
       pendingSubagentRequest: null,
     });
-    let ownMemberState: AggregateRingMemberState = "idle";
     switch (ownStatus) {
       case "preparing":
         headerCounts = { working: 1 };
         headerLabelOverrides = { working: gt`Setting up` };
-        ownMemberState = "working";
         break;
       case "working":
         headerCounts = { working: 1 };
         headerLabelOverrides = { working: gt({ context: "thread status" })`Working` };
-        ownMemberState = "working";
         break;
       case "waiting":
         headerCounts = { waiting: 1 };
         headerLabelOverrides = { waiting: gt({ context: "thread status" })`Waiting` };
-        ownMemberState = "waiting";
         break;
       case "input":
         headerCounts = { needsInput: 1 };
         headerLabelOverrides = { needsInput: gt`Needs input` };
-        ownMemberState = "needsInput";
         break;
       case "approval":
         headerCounts = { needsInput: 1 };
         headerLabelOverrides = {
           needsInput: gt({ context: "thread status: needs approval" })`Approval`,
         };
-        ownMemberState = "needsInput";
         break;
       case "request":
         headerCounts = { needsInput: 1 };
         headerLabelOverrides = {
           needsInput: gt({ context: "thread status: guest request" })`Request`,
         };
-        ownMemberState = "needsInput";
         break;
       case "failed":
         headerCounts = { failed: 1 };
         headerLabelOverrides = { failed: gt({ context: "thread status" })`Failed` };
-        ownMemberState = "failed";
         break;
       case "limited":
         headerCounts = { failed: 1 };
         headerLabelOverrides = {
           failed: gt({ context: "thread status: usage limited" })`Limited`,
         };
-        ownMemberState = "failed";
         break;
       case "ready":
         if (hasUnseenCompletion({ ...lead, lastVisitedAt })) {
           headerCounts = { done: 1 };
           headerLabelOverrides = { done: gt({ context: "thread status" })`Done` };
-          ownMemberState = "done";
-        } else if (lead.latestRun?.status === "failed") {
-          ownMemberState = "failed";
-        } else if (lead.latestRun?.status === "completed") {
-          ownMemberState = "completed";
         }
         break;
       default:
         break;
     }
-    headerMemberStates = { [leadRowKey]: ownMemberState };
   }
 
   const summary =
     expanded && hasUnsettledSubthreads ? null : (
       <SidebarAggregateRings
         counts={headerCounts}
-        memberStates={headerMemberStates}
         labelOverrides={headerLabelOverrides}
         data-testid="sidebar-lead-summary"
       />
@@ -332,7 +305,6 @@ export function SidebarLeadGroup(props: {
             {showMore ? (
               <SidebarAggregateRings
                 counts={hiddenLiveCounts}
-                memberStates={hiddenMemberStates}
                 data-testid="sidebar-lead-more-rings"
               />
             ) : null}
