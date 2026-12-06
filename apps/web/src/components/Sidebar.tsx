@@ -340,7 +340,7 @@ import {
   SidebarAggregateRings,
   SidebarMeasuredWidthProvider,
 } from "./sidebar/SidebarAggregateRings";
-import { countThreadStatusesForAggregate } from "./sidebar/sidebarAggregateRings.logic";
+import { summarizeThreadStatusesForAggregate } from "./sidebar/sidebarAggregateRings.logic";
 import {
   SidebarDragBoundary,
   SidebarSectionHeader,
@@ -4714,15 +4714,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                                 : gt`Show less`}
                                             </span>
                                           </span>
-                                          {showHostMore ? (
-                                            <SidebarAggregateRings
-                                              counts={countThreadStatusesForAggregate(
-                                                host.hiddenThreads,
-                                                { liveOnly: true },
-                                              )}
-                                              data-testid="sidebar-general-host-more-rings"
-                                            />
-                                          ) : null}
+                                          {showHostMore
+                                            ? (() => {
+                                                const summary = summarizeThreadStatusesForAggregate(
+                                                  host.hiddenThreads,
+                                                  { liveOnly: true },
+                                                );
+                                                return (
+                                                  <SidebarAggregateRings
+                                                    counts={summary.counts}
+                                                    memberStates={summary.memberStates}
+                                                    data-testid="sidebar-general-host-more-rings"
+                                                  />
+                                                );
+                                              })()
+                                            : null}
                                         </button>
                                       </div>
                                     </li>,
@@ -4787,17 +4793,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                         : gt`Show less`}
                                     </span>
                                   </span>
-                                  {showMore ? (
-                                    <SidebarAggregateRings
-                                      counts={countThreadStatusesForAggregate(
-                                        folder.hiddenThreads,
-                                        {
-                                          liveOnly: true,
-                                        },
-                                      )}
-                                      data-testid="sidebar-project-folder-more-rings"
-                                    />
-                                  ) : null}
+                                  {showMore
+                                    ? (() => {
+                                        const summary = summarizeThreadStatusesForAggregate(
+                                          folder.hiddenThreads,
+                                          { liveOnly: true },
+                                        );
+                                        return (
+                                          <SidebarAggregateRings
+                                            counts={summary.counts}
+                                            memberStates={summary.memberStates}
+                                            data-testid="sidebar-project-folder-more-rings"
+                                          />
+                                        );
+                                      })()
+                                    : null}
                                 </button>
                               </li>,
                             );

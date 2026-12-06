@@ -13,6 +13,14 @@ export const AGGREGATE_RING_ORDER = ["needsInput", "working", "waiting", "failed
 
 export type AggregateRingStatusKind = (typeof AGGREGATE_RING_ORDER)[number];
 
+/**
+ * Per-member state used to derive ring transitions (especially completion checks) from actual
+ * per-thread state changes rather than net aggregate count deltas.
+ */
+export type AggregateRingMemberState = AggregateRingStatusKind | "completed" | "idle";
+
+export type AggregateRingMemberStates = Readonly<Record<string, AggregateRingMemberState>>;
+
 export interface AggregateRingCounts {
   readonly needsInput?: number | undefined;
   readonly working?: number | undefined;
@@ -81,6 +89,16 @@ export function normalizeAggregateRingCounts(
 
 export function aggregateRingCountsKey(counts: NormalizedAggregateRingCounts): string {
   return `${counts.needsInput}:${counts.working}:${counts.waiting}:${counts.failed}:${counts.done}`;
+}
+
+export function aggregateRingMemberStatesKey(
+  memberStates: AggregateRingMemberStates | undefined,
+): string {
+  if (!memberStates) return "";
+  const entries = Object.entries(memberStates);
+  if (entries.length === 0) return "";
+  entries.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  return entries.map(([id, state]) => `${id}=${state}`).join(",");
 }
 
 export function hasAnyAggregateRingCounts(counts: NormalizedAggregateRingCounts): boolean {
@@ -205,12 +223,27 @@ export function planAggregateRingTransition(input: {
   readonly nextCounts: NormalizedAggregateRingCounts;
   readonly prevShownByKind: Readonly<Record<AggregateRingStatusKind, number>>;
   readonly nextShownByKind: Readonly<Record<AggregateRingStatusKind, number>>;
+  readonly prevMembers?: AggregateRingMemberStates | undefined;
+  readonly nextMembers?: AggregateRingMemberStates | undefined;
 }): Readonly<Record<AggregateRingStatusKind, AggregateRingKindTransition>> {
   const result = {} as Record<AggregateRingStatusKind, AggregateRingKindTransition>;
-  const needsInputIncrease = Math.max(0, input.nextCounts.needsInput - input.prevCounts.needsInput);
-  const failedIncrease = Math.max(0, input.nextCounts.failed - input.prevCounts.failed);
-  const workingIncrease = Math.max(0, input.nextCounts.working - input.prevCounts.working);
-  const waitingIncrease = Math.max(0, input.nextCounts.waiting - input.prevCounts.waiting);
+  const { prevMembers, nextMembers } = input;
+
+  let hasNewNeedsInput = false;
+  let completedWorking = 0;
+  let completedWaiting = 0;
+  if (prevMembers && nextMembers) {
+    for (const [id, nextState] of Object.entries(nextMembers)) {
+      if (nextState === "needsInput" && prevMembers[id] !== "needsInput") {
+        hasNewNeedsInput = true;
+      }
+      if (nextState === "done" || nextState === "completed") {
+        const prevState = prevMembers[id];
+        if (prevState === "working") completedWorking += 1;
+        else if (prevState === "waiting") completedWaiting += 1;
+      }
+    }
+  }
 
   for (const kind of AGGREGATE_RING_ORDER) {
     const prevCount = input.prevCounts[kind];
@@ -222,7 +255,7 @@ export function planAggregateRingTransition(input: {
       result[kind] = {
         enteringFromIndex: null,
         popOverflow: false,
-        wiggle: false,
+        wiggle: kind === "needsInput" && nextCount > 0 && hasNewNeedsInput,
         exitingFinishedCount: 0,
       };
       continue;
@@ -264,11 +297,11 @@ export function planAggregateRingTransition(input: {
 
     // Count decreased.
     if (kind === "needsInput") {
-      // Answering removes needs-input silently.
+      // Answering removes needs-input silently unless another thread newly asked in the same render.
       result[kind] = {
         enteringFromIndex: null,
         popOverflow: false,
-        wiggle: false,
+        wiggle: nextCount > 0 && hasNewNeedsInput,
         exitingFinishedCount: 0,
       };
       continue;
@@ -284,18 +317,15 @@ export function planAggregateRingTransition(input: {
           exitingFinishedCount: 0,
         };
       } else {
-        // A thread pausing for input, switching to waiting/working, or failing is not a completion.
-        const nonCompletionIncrease =
-          needsInputIncrease +
-          failedIncrease +
-          (kind === "working" ? waitingIncrease : workingIncrease);
-        const completedCount = Math.max(0, prevCount - nextCount - nonCompletionIncrease);
+        // Only threads explicitly observed transitioning from working/waiting to done/completed
+        // emit the green completion check; net count drops alone never trigger it.
+        const completedCount = kind === "working" ? completedWorking : completedWaiting;
         result[kind] = {
           enteringFromIndex: null,
           popOverflow: false,
           wiggle: false,
           exitingFinishedCount:
-            completedCount > 0 ? Math.min(completedCount, Math.max(1, prevShown - nextShown)) : 0,
+            completedCount > 0 ? Math.min(completedCount, Math.max(0, prevShown - nextShown)) : 0,
         };
       }
       continue;
@@ -312,13 +342,18 @@ export function planAggregateRingTransition(input: {
   return result;
 }
 
-export function countThreadStatusesForAggregate(
+export interface ThreadAggregateSummary {
+  readonly counts: NormalizedAggregateRingCounts;
+  readonly memberStates: AggregateRingMemberStates;
+}
+
+export function summarizeThreadStatusesForAggregate(
   threads: readonly EnvironmentThreadShell[],
   options?: {
     readonly localLastVisitedAtById?: Readonly<Record<string, string | undefined>>;
     readonly liveOnly?: boolean;
   },
-): NormalizedAggregateRingCounts {
+): ThreadAggregateSummary {
   const localVisits = options?.localLastVisitedAtById;
   const liveOnly = options?.liveOnly === true;
   let needsInput = 0;
@@ -326,31 +361,40 @@ export function countThreadStatusesForAggregate(
   let waiting = 0;
   let failed = 0;
   let done = 0;
+  const memberStates: Record<string, AggregateRingMemberState> = {};
 
   for (const thread of threads) {
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
     const withVisited = {
       ...thread,
-      lastVisitedAt: resolveThreadLastVisitedAt(
-        thread.lastVisitedAt,
-        localVisits?.[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))],
-      ),
+      lastVisitedAt: resolveThreadLastVisitedAt(thread.lastVisitedAt, localVisits?.[key]),
     };
+    const isFailedRun =
+      hasUnseenRunFailure(withVisited) || withVisited.latestRun?.status === "failed";
     switch (resolveSidebarRowStatus(withVisited)) {
       case "preparing":
       case "working":
         working += 1;
+        memberStates[key] = "working";
         break;
       case "approval":
       case "input":
       case "request":
         needsInput += 1;
+        memberStates[key] = "needsInput";
         break;
       case "limited":
-        if (!liveOnly) failed += 1;
-        else needsInput += 1;
+        if (!liveOnly) {
+          failed += 1;
+          memberStates[key] = "failed";
+        } else {
+          needsInput += 1;
+          memberStates[key] = "needsInput";
+        }
         break;
       case "failed":
         if (!liveOnly) failed += 1;
+        memberStates[key] = "failed";
         break;
       case "waiting":
         if (
@@ -358,23 +402,40 @@ export function countThreadStatusesForAggregate(
           backgroundWorkHoldsCompletion(withVisited.pendingBackgroundTasks ?? [])
         ) {
           waiting += 1;
-        } else if (!liveOnly && hasUnseenRunFailure(withVisited)) {
-          failed += 1;
-        } else if (!liveOnly && hasUnseenCompletion(withVisited)) {
-          done += 1;
+          memberStates[key] = "waiting";
+        } else if (isFailedRun) {
+          if (!liveOnly && hasUnseenRunFailure(withVisited)) failed += 1;
+          memberStates[key] = "failed";
+        } else if (hasUnseenCompletion(withVisited)) {
+          if (!liveOnly) done += 1;
+          memberStates[key] = "done";
+        } else if (withVisited.latestRun?.status === "completed") {
+          memberStates[key] = "completed";
+        } else {
+          memberStates[key] = "idle";
         }
         break;
       case "ready":
-        if (!liveOnly && hasUnseenRunFailure(withVisited)) {
-          failed += 1;
-        } else if (!liveOnly && hasUnseenCompletion(withVisited)) {
-          done += 1;
+        if (isFailedRun) {
+          if (!liveOnly && hasUnseenRunFailure(withVisited)) failed += 1;
+          memberStates[key] = "failed";
+        } else if (hasUnseenCompletion(withVisited)) {
+          if (!liveOnly) done += 1;
+          memberStates[key] = "done";
+        } else if (withVisited.latestRun?.status === "completed") {
+          memberStates[key] = "completed";
+        } else {
+          memberStates[key] = "idle";
         }
         break;
       default:
+        memberStates[key] = "idle";
         break;
     }
   }
 
-  return { needsInput, working, waiting, failed, done };
+  return {
+    counts: { needsInput, working, waiting, failed, done },
+    memberStates,
+  };
 }

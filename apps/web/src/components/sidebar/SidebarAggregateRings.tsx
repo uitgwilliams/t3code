@@ -22,12 +22,14 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   AGGREGATE_RING_ORDER,
   aggregateRingCountsKey,
+  aggregateRingMemberStatesKey,
   fitAggregateRingGroups,
   hasAnyAggregateRingCounts,
   normalizeAggregateRingCounts,
   planAggregateRingTransition,
   type AggregateRingCounts,
   type AggregateRingKindTransition,
+  type AggregateRingMemberStates,
   type AggregateRingStatusKind,
   type FittedAggregateRingGroup,
   type NormalizedAggregateRingCounts,
@@ -188,6 +190,7 @@ function measureAvailableRingsWidth(ringsEl: HTMLElement): number | null {
 
 export function SidebarAggregateRings(props: {
   readonly counts: AggregateRingCounts;
+  readonly memberStates?: AggregateRingMemberStates | undefined;
   readonly labelOverrides?: Partial<Record<AggregateRingStatusKind, string>> | undefined;
   readonly className?: string | undefined;
   readonly "data-testid"?: string | undefined;
@@ -199,6 +202,7 @@ export function SidebarAggregateRings(props: {
 
   const normalized = normalizeAggregateRingCounts(props.counts);
   const countsKey = aggregateRingCountsKey(normalized);
+  const membersKey = aggregateRingMemberStatesKey(props.memberStates);
   const fittedLayout = fitAggregateRingGroups(normalized, availableWidthPx);
   const fitted = fittedLayout.groups;
   const currentShown = shownByKindFromFitted(fitted);
@@ -207,6 +211,8 @@ export function SidebarAggregateRings(props: {
   const [animState, setAnimState] = useState<{
     readonly countsKey: string;
     readonly counts: NormalizedAggregateRingCounts;
+    readonly membersKey: string;
+    readonly memberStates: AggregateRingMemberStates | undefined;
     readonly shownKey: string;
     readonly shownByKind: Readonly<Record<AggregateRingStatusKind, number>>;
     readonly tick: number;
@@ -215,6 +221,8 @@ export function SidebarAggregateRings(props: {
   }>(() => ({
     countsKey,
     counts: normalized,
+    membersKey,
+    memberStates: props.memberStates,
     shownKey: currentShownKey,
     shownByKind: currentShown,
     tick: 0,
@@ -228,6 +236,8 @@ export function SidebarAggregateRings(props: {
       setAnimState({
         countsKey,
         counts: normalized,
+        membersKey,
+        memberStates: props.memberStates,
         shownKey: currentShownKey,
         shownByKind: currentShown,
         tick: animState.tick,
@@ -240,6 +250,8 @@ export function SidebarAggregateRings(props: {
         nextCounts: normalized,
         prevShownByKind: animState.shownByKind,
         nextShownByKind: currentShown,
+        prevMembers: animState.memberStates,
+        nextMembers: props.memberStates,
       });
       const nextTick = animState.tick + 1;
       const newGhosts: ExitingFinishedGhost[] = [];
@@ -252,6 +264,8 @@ export function SidebarAggregateRings(props: {
       setAnimState({
         countsKey,
         counts: normalized,
+        membersKey,
+        memberStates: props.memberStates,
         shownKey: currentShownKey,
         shownByKind: currentShown,
         tick: nextTick,
@@ -259,6 +273,29 @@ export function SidebarAggregateRings(props: {
         ghosts: newGhosts.length > 0 ? newGhosts : animState.ghosts,
       });
     }
+  } else if (animState.membersKey !== membersKey) {
+    // Keep per-member state fresh even when net counts stay flat (e.g. simultaneous input swap).
+    const reduced = prefersReducedMotion();
+    const transitions = reduced
+      ? EMPTY_TRANSITIONS
+      : planAggregateRingTransition({
+          prevCounts: animState.counts,
+          nextCounts: normalized,
+          prevShownByKind: animState.shownByKind,
+          nextShownByKind: currentShown,
+          prevMembers: animState.memberStates,
+          nextMembers: props.memberStates,
+        });
+    const shouldAnimate = !reduced && transitions.needsInput.wiggle;
+    setAnimState({
+      ...animState,
+      membersKey,
+      memberStates: props.memberStates,
+      shownKey: currentShownKey,
+      shownByKind: currentShown,
+      tick: shouldAnimate ? animState.tick + 1 : animState.tick,
+      transitions: shouldAnimate ? transitions : EMPTY_TRANSITIONS,
+    });
   } else if (animState.shownKey !== currentShownKey) {
     // Resize re-fitting updates shown counts without animating.
     setAnimState({
