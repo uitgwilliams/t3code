@@ -407,13 +407,45 @@ it.layer(NodeServices.layer)("server self update", (it) => {
 
   const awaitStaged = (
     staged: SubscriptionRef.SubscriptionRef<StagedUpdate | undefined>,
-    status: StagedUpdate["status"],
+    status: StagedUpdate["status"] | undefined,
   ) =>
     SubscriptionRef.changes(staged).pipe(
       Stream.filter((event) => event?.status === status),
       Stream.runHead,
       Effect.map((result) => (result._tag === "Some" ? result.value : undefined)),
     );
+
+  it.effect("clears background readiness after a defect and stages again on recheck", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const defect = yield* Deferred.make<void>();
+      const rechecks = yield* Queue.unbounded<void>();
+      let attempts = 0;
+      const { stagedUpdate, order } = yield* makeHarness({
+        background: { recheck: Stream.fromQueue(rechecks) },
+        beforeDownload: Effect.suspend(() => {
+          attempts += 1;
+          return attempts === 1
+            ? Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(defect)),
+                Effect.andThen(Effect.die(new Error("fixture download defect"))),
+              )
+            : Effect.void;
+        }),
+      });
+      yield* Deferred.await(started);
+      expect(yield* SubscriptionRef.get(stagedUpdate)).toMatchObject({ status: "downloading" });
+      yield* Deferred.succeed(defect, undefined);
+      yield* awaitStaged(stagedUpdate, undefined);
+
+      yield* Queue.offer(rechecks, undefined);
+      expect(yield* awaitStaged(stagedUpdate, "ready")).toEqual({
+        version: "1.1.0",
+        status: "ready",
+      });
+      expect(order).toEqual(["download", "extract", "preflight"]);
+    }),
+  );
 
   it.effect("attaches a user update to background preparation and restarts only on request", () =>
     Effect.gen(function* () {

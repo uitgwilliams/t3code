@@ -331,7 +331,9 @@ export function SidebarStagedUpdateCapsule({
                     <span
                       className={cn(
                         "text-right tabular-nums",
-                        row.readiness === "mirror" ? "text-warning" : "text-muted-foreground",
+                        row.readiness === "mirror"
+                          ? "text-warning-foreground"
+                          : "text-muted-foreground",
                       )}
                     >
                       {stagedUpdateLabel(row.readiness, m)}
@@ -364,7 +366,7 @@ export function SidebarStagedUpdateCapsule({
             {canUpdate ? (
               <div className="flex justify-end">
                 <Button size="xs" onClick={onUpdate}>
-                  {allReady ? gt`Install & restart…` : gt`Update…`}
+                  {complete ? gt`Install & restart…` : gt`Update…`}
                 </Button>
               </div>
             ) : null}

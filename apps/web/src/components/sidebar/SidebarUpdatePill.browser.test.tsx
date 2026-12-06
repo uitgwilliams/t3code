@@ -294,11 +294,80 @@ describe("Sidebar background download", () => {
       ],
     });
     await using screen = await render(<SidebarUpdatePill />);
-    await userEvent.click(screen.getByRole("button", { name: "1 of 2 ready" }));
+    const capsule = screen.getByRole("button", { name: "1 of 2 ready" });
+    await userEvent.hover(capsule);
+    await expect.element(page.getByRole("button", { name: "Update…", exact: true })).toBeVisible();
+    await userEvent.click(capsule);
     await expect.element(page.getByRole("cell", { name: "Waiting for mirror" })).toBeVisible();
     await expect
       .element(page.getByRole("button", { name: "Install & restart", exact: true }))
       .toBeVisible();
+  });
+
+  it("shows complete machine names and statuses without horizontal scrolling at 390px", async () => {
+    const { innerWidth, innerHeight } = window;
+    await page.viewport(390, 844);
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(innerWidth, innerHeight),
+    };
+    const laptop = EnvironmentId.make("laptop");
+    const mirror = EnvironmentId.make("mirror-wait");
+    setup(null, {
+      hasUpdates: true,
+      rows: [
+        {
+          ...serverRow,
+          targetVersion: "0.1.15",
+          providers: ["Claude Code", "Codex"],
+          readiness: { version: "0.1.15", status: "ready" },
+        },
+        {
+          ...serverRow,
+          environmentId: laptop,
+          label: "linux-laptop",
+          targetVersion: "0.1.15",
+          providers: ["OpenCode"],
+          readiness: { version: "0.1.15", status: "downloading", percent: 60 },
+        },
+        {
+          ...serverRow,
+          environmentId: mirror,
+          label: "Mirror host",
+          app: null,
+          readiness: "mirror",
+          skipped: "Waiting for mirror",
+        },
+      ],
+    });
+    await using screen = await render(<SidebarUpdatePill />);
+    await userEvent.click(screen.getByRole("button", { name: "1 of 3 ready" }));
+
+    const dialog = page.getByRole("alertdialog");
+    const table = dialog.getByRole("table");
+    await expect.element(table.getByRole("columnheader", { name: "Status" })).toBeInTheDocument();
+    const viewport = dialog
+      .element()
+      .querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    const grid = table.element();
+    expect(viewport.scrollWidth).toBeLessThanOrEqual(viewport.clientWidth);
+    expect(grid.scrollWidth).toBeLessThanOrEqual(grid.clientWidth);
+
+    for (const label of ["gwserver", "linux-laptop"]) {
+      const machine = table.getByRole("cell", { name: label, exact: true });
+      const visibleName = machine.element().querySelector<HTMLElement>("[title]")!;
+      expect(visibleName.textContent).toBe(label);
+      for (const part of visibleName.querySelectorAll("span")) {
+        expect(part.scrollWidth).toBeLessThanOrEqual(part.clientWidth);
+      }
+    }
+    for (const status of ["Ready to install", "Downloading… 60%", "Waiting for mirror"]) {
+      const cell = table.getByRole("cell", { name: status, exact: true });
+      await expect.element(cell).toBeVisible();
+      const rect = cell.element().getBoundingClientRect();
+      const bounds = grid.getBoundingClientRect();
+      expect(rect.left).toBe(bounds.left);
+      expect(rect.right).toBe(bounds.right);
+    }
   });
 
   it("offers a manual retry with the background download failure", async () => {

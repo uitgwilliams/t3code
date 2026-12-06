@@ -12,6 +12,7 @@ import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Semaphore from "effect/Semaphore";
 import * as Schedule from "effect/Schedule";
@@ -64,7 +65,12 @@ export const startBackgroundStaging = Effect.fn("BackgroundStaging.start")(funct
 
   const start = Effect.fn("BackgroundStaging.prepare")(function* (version: string) {
     const previous = yield* SubscriptionRef.get(input.state);
-    if (job?.version === version && job.fiber.pollUnsafe() === undefined) return job.fiber;
+    if (
+      previous?.status === "downloading" &&
+      job?.version === version &&
+      job.fiber.pollUnsafe() === undefined
+    )
+      return job.fiber;
     if (job !== undefined && job.version !== version) yield* input.cancel(job.version);
     attempt = previous?.version === version ? attempt + 1 : 1;
     const currentAttempt = attempt;
@@ -78,27 +84,28 @@ export const startBackgroundStaging = Effect.fn("BackgroundStaging.start")(funct
           ? next
           : current,
       );
-    const fiber = yield* input
-      .prepare(version, (percent) => publish({ version, status: "downloading", percent }))
-      .pipe(
-        Effect.tap(() => publish({ version, status: "ready" })),
-        Effect.onInterrupt(() => publish(undefined)),
-        Effect.tapError((error) =>
-          Clock.currentTimeMillis.pipe(
-            Effect.flatMap((now) =>
-              publish({
-                version,
-                status: "failed",
-                message: error.message,
-                retryAt: DateTime.formatIso(
-                  DateTime.makeUnsafe(now + updateDownloadRetryDelayMs(currentAttempt)),
-                ),
-              }),
-            ),
+    const fiber = yield* Effect.suspend(() =>
+      input.prepare(version, (percent) => publish({ version, status: "downloading", percent })),
+    ).pipe(
+      Effect.tap(() => publish({ version, status: "ready" })),
+      Effect.onInterrupt(() => publish(undefined)),
+      Effect.onExit((exit) => (Exit.hasDies(exit) ? publish(undefined) : Effect.void)),
+      Effect.tapError((error) =>
+        Clock.currentTimeMillis.pipe(
+          Effect.flatMap((now) =>
+            publish({
+              version,
+              status: "failed",
+              message: error.message,
+              retryAt: DateTime.formatIso(
+                DateTime.makeUnsafe(now + updateDownloadRetryDelayMs(currentAttempt)),
+              ),
+            }),
           ),
         ),
-        Effect.forkIn(scope),
-      );
+      ),
+      Effect.forkIn(scope),
+    );
     job = { version, fiber };
     return fiber;
   });

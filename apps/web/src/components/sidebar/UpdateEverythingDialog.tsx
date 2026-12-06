@@ -217,7 +217,7 @@ function UpdateEverythingDialogContent({
             {visibleRows.length > 0 ? (
               <div
                 role="table"
-                className="grid grid-cols-[minmax(4rem,max-content)_max-content_minmax(min-content,1fr)_max-content] gap-x-4 text-sm"
+                className="grid grid-cols-[minmax(4rem,max-content)_max-content_minmax(min-content,1fr)] gap-x-3 text-sm sm:grid-cols-[minmax(4rem,max-content)_max-content_minmax(min-content,1fr)_max-content] sm:gap-x-4"
               >
                 <div
                   role="row"
@@ -230,7 +230,7 @@ function UpdateEverythingDialogContent({
                   <span role="columnheader">
                     <T>Providers</T>
                   </span>
-                  <span role="columnheader" className="text-right">
+                  <span role="columnheader" className="text-right max-sm:sr-only">
                     <T>Status</T>
                   </span>
                 </div>
@@ -269,11 +269,16 @@ function UpdateEverythingDialogContent({
                         </Fragment>
                       ))}
                     </span>
-                    <span role="cell" className="text-right">
+                    <span
+                      role="cell"
+                      className="text-right max-sm:col-span-full max-sm:mt-0.5 max-sm:flex max-sm:flex-wrap max-sm:items-baseline max-sm:gap-x-2 max-sm:text-left max-sm:text-xs max-sm:empty:hidden"
+                    >
                       {row.app !== null || row.readiness === "mirror" ? (
                         <span
                           className={
-                            row.readiness === "mirror" ? "text-warning" : "text-muted-foreground"
+                            row.readiness === "mirror"
+                              ? "text-warning-foreground"
+                              : "text-muted-foreground"
                           }
                         >
                           {stagedUpdateLabel(row.readiness, m)}
@@ -380,7 +385,7 @@ function RunningThreads({ environmentId }: { readonly environmentId: Environment
   const count = useAtomValue(runningThreadCountAtom(environmentId));
   const gt = useGT();
   return count > 0 ? (
-    <span className="whitespace-nowrap text-warning">
+    <span className="whitespace-nowrap text-warning-foreground">
       {gt`${plural(
         { count: count },
         {
