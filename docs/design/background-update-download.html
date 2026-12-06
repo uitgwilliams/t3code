@@ -1,156 +1,711 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Background Update Download</title>
-<style>
-:root{
-  --page:#f4f4f5; --ink:#18181b; --muted:#71717a; --rule:#e4e4e7; --accent:#2563eb;
-}
-@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--page:#0b0b0d;--ink:#e4e4e7;--muted:#a1a1aa;--rule:#27272a;--accent:#60a5fa}}
-:root[data-theme="dark"]{--page:#0b0b0d;--ink:#e4e4e7;--muted:#a1a1aa;--rule:#27272a;--accent:#60a5fa}
-*{box-sizing:border-box}
-body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1320px;margin:0 auto;padding:24px 16px 64px}
-h1{font-size:22px;margin:0 0 4px} h2{font-size:17px;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--rule)} h3{font-size:14px;margin:18px 0 6px}
-p,li{color:var(--ink)} .muted{color:var(--muted)} code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:color-mix(in srgb,var(--muted) 14%,transparent);padding:1px 4px;border-radius:4px}
-.tag{display:inline-block;font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;border:1px solid var(--rule);margin-right:6px}
-.tagA{background:#2563eb22;border-color:#2563eb66}.tagB{background:#a855f722;border-color:#a855f766}.rec{background:#16a34a22;border-color:#16a34a66}
-.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
-table.matrix{border-collapse:separate;border-spacing:10px 8px;min-width:1100px}
-table.matrix th{font-size:12px;text-align:left;color:var(--muted);font-weight:600;vertical-align:bottom}
-table.matrix td{vertical-align:top}
-.stateName{font-weight:600;font-size:13px;width:150px}
-.stateName small{display:block;font-weight:400;color:var(--muted);font-size:11.5px}
-.cap{font-size:11px;color:var(--muted);margin-top:4px;max-width:300px}
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Background Update Download</title>
+    <style>
+      :root {
+        --page: #f4f4f5;
+        --ink: #18181b;
+        --muted: #71717a;
+        --rule: #e4e4e7;
+        --accent: #2563eb;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --page: #0b0b0d;
+          --ink: #e4e4e7;
+          --muted: #a1a1aa;
+          --rule: #27272a;
+          --accent: #60a5fa;
+        }
+      }
+      :root[data-theme="dark"] {
+        --page: #0b0b0d;
+        --ink: #e4e4e7;
+        --muted: #a1a1aa;
+        --rule: #27272a;
+        --accent: #60a5fa;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--page);
+        color: var(--ink);
+        font:
+          14px/1.45 ui-sans-serif,
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+      }
+      main {
+        max-width: 1320px;
+        margin: 0 auto;
+        padding: 24px 16px 64px;
+      }
+      h1 {
+        font-size: 22px;
+        margin: 0 0 4px;
+      }
+      h2 {
+        font-size: 17px;
+        margin: 36px 0 8px;
+        padding-top: 12px;
+        border-top: 1px solid var(--rule);
+      }
+      h3 {
+        font-size: 14px;
+        margin: 18px 0 6px;
+      }
+      p,
+      li {
+        color: var(--ink);
+      }
+      .muted {
+        color: var(--muted);
+      }
+      code {
+        font:
+          12px ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
+        background: color-mix(in srgb, var(--muted) 14%, transparent);
+        padding: 1px 4px;
+        border-radius: 4px;
+      }
+      .tag {
+        display: inline-block;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 1px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--rule);
+        margin-right: 6px;
+      }
+      .tagA {
+        background: #2563eb22;
+        border-color: #2563eb66;
+      }
+      .tagB {
+        background: #a855f722;
+        border-color: #a855f766;
+      }
+      .rec {
+        background: #16a34a22;
+        border-color: #16a34a66;
+      }
+      .scroll {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+      table.matrix {
+        border-collapse: separate;
+        border-spacing: 10px 8px;
+        min-width: 1100px;
+      }
+      table.matrix th {
+        font-size: 12px;
+        text-align: left;
+        color: var(--muted);
+        font-weight: 600;
+        vertical-align: bottom;
+      }
+      table.matrix td {
+        vertical-align: top;
+      }
+      .stateName {
+        font-weight: 600;
+        font-size: 13px;
+        width: 150px;
+      }
+      .stateName small {
+        display: block;
+        font-weight: 400;
+        color: var(--muted);
+        font-size: 11.5px;
+      }
+      .cap {
+        font-size: 11px;
+        color: var(--muted);
+        margin-top: 4px;
+        max-width: 300px;
+      }
 
-/* ---------- app themes (scoped, so dark+light render side by side) ---------- */
-.t-light{--bg:#fafafa;--fg:#18181b;--mfg:#71717a;--surf:#f4f4f5;--hover:#e4e4e7;--line:#e4e4e7;--warn:#d97706;--err:#dc2626;--ok:#16a34a;--card:#ffffff;--btn:#18181b;--btnfg:#fafafa}
-.t-dark{--bg:#111113;--fg:#e4e4e7;--mfg:#a1a1aa;--surf:#232326;--hover:#2e2e32;--line:#2a2a2e;--warn:#f59e0b;--err:#f87171;--ok:#4ade80;--card:#18181b;--btn:#e4e4e7;--btnfg:#18181b}
-.footer{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:10px;height:48px;display:flex;align-items:center;gap:6px;padding:0 8px;position:relative}
-.w300{width:300px}.w240{width:240px}
-.ib{width:32px;height:32px;border-radius:999px;display:grid;place-items:center;color:var(--mfg);flex:none;position:relative}
-.ib svg,.capsule svg{width:16px;height:16px}
-.who{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--mfg);min-width:0}
-.who .av{width:20px;height:20px;border-radius:999px;background:var(--surf);border:1px solid var(--line);flex:none}
-.capsule{margin-left:auto;height:32px;border-radius:999px;background:var(--surf);display:flex;align-items:center;gap:6px;padding-left:12px;font-size:12px;min-width:0;flex:1 1 auto;max-width:190px;color:var(--fg)}
-.w240 .capsule{max-width:130px}
-.capsule .lbl{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.capsule .ic{width:32px;height:32px;display:grid;place-items:center;flex:none;position:relative}
-.capsule.warn{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--warn) 45%,transparent)}
-.capsule.fail{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--err) 45%,transparent)}
-.capsule .act{font-size:12px;text-decoration:underline;text-decoration-color:var(--mfg);text-underline-offset:3px;padding-right:2px}
-.dot{position:absolute;width:6px;height:6px;border-radius:999px;top:7px;right:7px;box-shadow:0 0 0 2px var(--bg)}
-.badge{position:absolute;right:5px;bottom:5px;width:10px;height:10px;border-radius:999px;display:grid;place-items:center;background:var(--fg);color:var(--bg)}
-.badge svg{width:7px;height:7px}
-.ml{margin-left:auto}
-.tabnum{font-variant-numeric:tabular-nums}
-.pop{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:12px;width:280px;margin-top:6px;box-shadow:0 6px 20px #0002}
-.pop .row{display:flex;justify-content:space-between;gap:10px;padding:2px 0}
-.pop .row span:last-child{color:var(--mfg);text-align:right}
-.pop .hint{color:var(--mfg);margin-top:4px}
-.pop .btns{display:flex;justify-content:flex-end;gap:6px;margin-top:8px}
-.b{font:inherit;font-size:12px;border-radius:7px;padding:3px 9px;border:1px solid var(--line);background:transparent;color:var(--fg)}
-.b.primary{background:var(--btn);color:var(--btnfg);border-color:var(--btn)}
-.ok{color:var(--ok)!important}.wn{color:var(--warn)!important}.er{color:var(--err)!important}
+      /* ---------- app themes (scoped, so dark+light render side by side) ---------- */
+      .t-light {
+        --bg: #fafafa;
+        --fg: #18181b;
+        --mfg: #71717a;
+        --surf: #f4f4f5;
+        --hover: #e4e4e7;
+        --line: #e4e4e7;
+        --warn: #d97706;
+        --err: #dc2626;
+        --ok: #16a34a;
+        --card: #ffffff;
+        --btn: #18181b;
+        --btnfg: #fafafa;
+      }
+      .t-dark {
+        --bg: #111113;
+        --fg: #e4e4e7;
+        --mfg: #a1a1aa;
+        --surf: #232326;
+        --hover: #2e2e32;
+        --line: #2a2a2e;
+        --warn: #f59e0b;
+        --err: #f87171;
+        --ok: #4ade80;
+        --card: #18181b;
+        --btn: #e4e4e7;
+        --btnfg: #18181b;
+      }
+      .footer {
+        background: var(--bg);
+        color: var(--fg);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        height: 48px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 0 8px;
+        position: relative;
+      }
+      .w300 {
+        width: 300px;
+      }
+      .w240 {
+        width: 240px;
+      }
+      .ib {
+        width: 32px;
+        height: 32px;
+        border-radius: 999px;
+        display: grid;
+        place-items: center;
+        color: var(--mfg);
+        flex: none;
+        position: relative;
+      }
+      .ib svg,
+      .capsule svg {
+        width: 16px;
+        height: 16px;
+      }
+      .who {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        color: var(--mfg);
+        min-width: 0;
+      }
+      .who .av {
+        width: 20px;
+        height: 20px;
+        border-radius: 999px;
+        background: var(--surf);
+        border: 1px solid var(--line);
+        flex: none;
+      }
+      .capsule {
+        margin-left: auto;
+        height: 32px;
+        border-radius: 999px;
+        background: var(--surf);
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding-left: 12px;
+        font-size: 12px;
+        min-width: 0;
+        flex: 1 1 auto;
+        max-width: 190px;
+        color: var(--fg);
+      }
+      .w240 .capsule {
+        max-width: 130px;
+      }
+      .capsule .lbl {
+        flex: 1;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .capsule .ic {
+        width: 32px;
+        height: 32px;
+        display: grid;
+        place-items: center;
+        flex: none;
+        position: relative;
+      }
+      .capsule.warn {
+        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 45%, transparent);
+      }
+      .capsule.fail {
+        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--err) 45%, transparent);
+      }
+      .capsule .act {
+        font-size: 12px;
+        text-decoration: underline;
+        text-decoration-color: var(--mfg);
+        text-underline-offset: 3px;
+        padding-right: 2px;
+      }
+      .dot {
+        position: absolute;
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        top: 7px;
+        right: 7px;
+        box-shadow: 0 0 0 2px var(--bg);
+      }
+      .badge {
+        position: absolute;
+        right: 5px;
+        bottom: 5px;
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        display: grid;
+        place-items: center;
+        background: var(--fg);
+        color: var(--bg);
+      }
+      .badge svg {
+        width: 7px;
+        height: 7px;
+      }
+      .ml {
+        margin-left: auto;
+      }
+      .tabnum {
+        font-variant-numeric: tabular-nums;
+      }
+      .pop {
+        background: var(--card);
+        color: var(--fg);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 12px;
+        width: 280px;
+        margin-top: 6px;
+        box-shadow: 0 6px 20px #0002;
+      }
+      .pop .row {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 2px 0;
+      }
+      .pop .row span:last-child {
+        color: var(--mfg);
+        text-align: right;
+      }
+      .pop .hint {
+        color: var(--mfg);
+        margin-top: 4px;
+      }
+      .pop .btns {
+        display: flex;
+        justify-content: flex-end;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .b {
+        font: inherit;
+        font-size: 12px;
+        border-radius: 7px;
+        padding: 3px 9px;
+        border: 1px solid var(--line);
+        background: transparent;
+        color: var(--fg);
+      }
+      .b.primary {
+        background: var(--btn);
+        color: var(--btnfg);
+        border-color: var(--btn);
+      }
+      .ok {
+        color: var(--ok) !important;
+      }
+      .wn {
+        color: var(--warn) !important;
+      }
+      .er {
+        color: var(--err) !important;
+      }
 
-/* dialog */
-.dlg{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:14px;width:560px;max-width:100%;box-shadow:0 14px 40px #0003}
-.dlg header{padding:18px 22px 6px}.dlg header b{font-size:16px}.dlg header div{color:var(--mfg);font-size:13px;margin-top:2px}
-.dlg .tbl{display:grid;grid-template-columns:minmax(4rem,max-content) max-content 1fr max-content;column-gap:16px;padding:6px 22px 12px;font-size:13px}
-.dlg .tbl>div{padding:6px 0;border-bottom:1px solid color-mix(in srgb,var(--line) 70%,transparent)}
-.dlg .tbl .h{color:var(--mfg);font-size:11.5px;padding-bottom:5px;border-bottom:1px solid var(--line)}
-.dlg .sub{display:block;color:var(--mfg);font-size:11.5px}
-.dlg .pill{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;white-space:nowrap}
-.dlg .pill svg{width:12px;height:12px}
-.dlg footer{display:flex;gap:8px;align-items:center;padding:12px 22px 16px;border-top:1px solid var(--line)}
-.dlg footer p{flex:1;margin:0;font-size:12.5px;color:var(--mfg)}
-.dlg .skipped{padding:0 22px 10px;font-size:12px;color:var(--mfg)}
+      /* dialog */
+      .dlg {
+        background: var(--card);
+        color: var(--fg);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        width: 560px;
+        max-width: 100%;
+        box-shadow: 0 14px 40px #0003;
+      }
+      .dlg header {
+        padding: 18px 22px 6px;
+      }
+      .dlg header b {
+        font-size: 16px;
+      }
+      .dlg header div {
+        color: var(--mfg);
+        font-size: 13px;
+        margin-top: 2px;
+      }
+      .dlg .tbl {
+        display: grid;
+        grid-template-columns: minmax(4rem, max-content) max-content 1fr max-content;
+        column-gap: 16px;
+        padding: 6px 22px 12px;
+        font-size: 13px;
+      }
+      .dlg .tbl > div {
+        padding: 6px 0;
+        border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+      }
+      .dlg .tbl .h {
+        color: var(--mfg);
+        font-size: 11.5px;
+        padding-bottom: 5px;
+        border-bottom: 1px solid var(--line);
+      }
+      .dlg .sub {
+        display: block;
+        color: var(--mfg);
+        font-size: 11.5px;
+      }
+      .dlg .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 11.5px;
+        white-space: nowrap;
+      }
+      .dlg .pill svg {
+        width: 12px;
+        height: 12px;
+      }
+      .dlg footer {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        padding: 12px 22px 16px;
+        border-top: 1px solid var(--line);
+      }
+      .dlg footer p {
+        flex: 1;
+        margin: 0;
+        font-size: 12.5px;
+        color: var(--mfg);
+      }
+      .dlg .skipped {
+        padding: 0 22px 10px;
+        font-size: 12px;
+        color: var(--mfg);
+      }
 
-.pair{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start}
-.pair>div{flex:1 1 520px;min-width:0}
-.legend{font-size:12px;color:var(--muted);margin:4px 0 0}
-.spec{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
-.card{border:1px solid var(--rule);border-radius:10px;padding:12px 14px;background:color-mix(in srgb,var(--page) 85%,var(--ink) 3%)}
-.card h3{margin-top:0}
-table.cmp{border-collapse:collapse;width:100%;font-size:13px}
-table.cmp th,table.cmp td{border-bottom:1px solid var(--rule);padding:7px 8px;text-align:left;vertical-align:top}
-table.cmp th{color:var(--muted);font-weight:600}
-pre{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:color-mix(in srgb,var(--muted) 10%,transparent);border:1px solid var(--rule);border-radius:8px;padding:10px 12px;overflow-x:auto}
-.phone{width:300px;border:1px solid var(--line);border-radius:22px;background:var(--bg);color:var(--fg);padding:14px 12px;font-size:13px}
-.phone .sec{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mfg);margin:6px 4px}
-.phone .grp{background:var(--card);border:1px solid var(--line);border-radius:12px}
-.phone .it{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line)}
-.phone .it:last-child{border-bottom:0}
-.phone .it div{flex:1;min-width:0}.phone .it small{display:block;color:var(--mfg);font-size:11.5px}
-@media (max-width:640px){h1{font-size:19px}}
-</style>
-</head>
-<body>
-<main>
-<h1>Background update download — sidebar &amp; dialog mock</h1>
-<p class="muted">Task t-5d091930 · design only · static, no animation anywhere on this page (all progress values are snapshots; real UI updates them in coarse steps only on state change).</p>
-<p>
-<span class="tag tagA">Option A · Quiet until ready</span> footer looks exactly like today while machines download in the background; it only changes once something is installable (or a download failed).
-<br><span class="tag tagB">Option B · Visible preparation</span> footer shows a “Preparing update” capsule with a static, step-updated ring while downloading.
-<br><span class="tag rec">Recommended: A</span> (reasoning at the bottom).
-</p>
+      .pair {
+        display: flex;
+        gap: 16px;
+        flex-wrap: wrap;
+        align-items: flex-start;
+      }
+      .pair > div {
+        flex: 1 1 520px;
+        min-width: 0;
+      }
+      .legend {
+        font-size: 12px;
+        color: var(--muted);
+        margin: 4px 0 0;
+      }
+      .spec {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 16px;
+      }
+      .card {
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 12px 14px;
+        background: color-mix(in srgb, var(--page) 85%, var(--ink) 3%);
+      }
+      .card h3 {
+        margin-top: 0;
+      }
+      table.cmp {
+        border-collapse: collapse;
+        width: 100%;
+        font-size: 13px;
+      }
+      table.cmp th,
+      table.cmp td {
+        border-bottom: 1px solid var(--rule);
+        padding: 7px 8px;
+        text-align: left;
+        vertical-align: top;
+      }
+      table.cmp th {
+        color: var(--muted);
+        font-weight: 600;
+      }
+      pre {
+        font:
+          12px/1.5 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
+        background: color-mix(in srgb, var(--muted) 10%, transparent);
+        border: 1px solid var(--rule);
+        border-radius: 8px;
+        padding: 10px 12px;
+        overflow-x: auto;
+      }
+      .phone {
+        width: 300px;
+        border: 1px solid var(--line);
+        border-radius: 22px;
+        background: var(--bg);
+        color: var(--fg);
+        padding: 14px 12px;
+        font-size: 13px;
+      }
+      .phone .sec {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--mfg);
+        margin: 6px 4px;
+      }
+      .phone .grp {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+      }
+      .phone .it {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      .phone .it:last-child {
+        border-bottom: 0;
+      }
+      .phone .it div {
+        flex: 1;
+        min-width: 0;
+      }
+      .phone .it small {
+        display: block;
+        color: var(--mfg);
+        font-size: 11.5px;
+      }
+      @media (max-width: 640px) {
+        h1 {
+          font-size: 19px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Background update download — sidebar &amp; dialog mock</h1>
+      <p class="muted">
+        Task t-5d091930 · design only · static, no animation anywhere on this page (all progress
+        values are snapshots; real UI updates them in coarse steps only on state change).
+      </p>
+      <p>
+        <span class="tag tagA">Option A · Quiet until ready</span> footer looks exactly like today
+        while machines download in the background; it only changes once something is installable (or
+        a download failed). <br /><span class="tag tagB">Option B · Visible preparation</span>
+        footer shows a “Preparing update” capsule with a static, step-updated ring while
+        downloading. <br /><span class="tag rec">Recommended: A</span> (reasoning at the bottom).
+      </p>
 
-<h2>1 · Sidebar footer states</h2>
-<p class="legend">Columns: theme × width (desktop 300px, narrow 240px). Each cell shows A on top, B below. The popover under a cell is the hover/click detail that both options share.</p>
-<div id="matrix"></div>
+      <h2>1 · Sidebar footer states</h2>
+      <p class="legend">
+        Columns: theme × width (desktop 300px, narrow 240px). Each cell shows A on top, B below. The
+        popover under a cell is the hover/click detail that both options share.
+      </p>
+      <div id="matrix"></div>
 
-<h2>2 · “Update N machines?” dialog — per-machine staged readiness</h2>
-<p class="legend">Mixed fleet: this Mac’s app is staged, gwserver is mid-download, a mini is on uit-gwserver’s private mirror that hasn’t published yet, and a Linux laptop runs a server too old to pre-stage.</p>
-<div id="dialogs"></div>
+      <h2>2 · “Update N machines?” dialog — per-machine staged readiness</h2>
+      <p class="legend">
+        Mixed fleet: this Mac’s app is staged, gwserver is mid-download, a mini is on uit-gwserver’s
+        private mirror that hasn’t published yet, and a Linux laptop runs a server too old to
+        pre-stage.
+      </p>
+      <div id="dialogs"></div>
 
-<h2>3 · Mobile &amp; Settings parity</h2>
-<div class="pair" id="mobile"></div>
+      <h2>3 · Mobile &amp; Settings parity</h2>
+      <div class="pair" id="mobile"></div>
 
-<h2>4 · Spec</h2>
-<div class="spec">
-  <div class="card"><h3>Behaviour (both options)</h3>
-  <ul>
-    <li><b>When:</b> after any update check that finds a newer release <i>on the machine’s own track</i> (never Stable↔Nightly, never past the app’s fleet target), and after a mirror newly publishes it.</li>
-    <li><b>Desktop app:</b> <code>DesktopUpdates.ts</code> starts the existing download itself (<code>autoDownload</code>), verifies, holds at <code>downloaded</code>. Never calls <code>quitAndInstall</code> on its own.</li>
-    <li><b>Boot-service servers:</b> run <code>selfUpdate</code> with <code>stageOnly: true</code> (download + verify + pinned runtime preflight), resolve via managed mirror when <code>updateMirror</code> is set. Never hands off to the launcher on its own.</li>
-    <li><b>Desktop-managed &amp; manual servers:</b> not pre-staged; their row says “Downloads on update” (desktop-managed rides the host app’s own stage).</li>
-    <li><b>Failure:</b> retried with backoff (next check); the error is shown only as a static dot + popover line. Clicking Update still works and downloads inline, exactly as today.</li>
-    <li><b>Superseded:</b> a newer release on the same track replaces the staged one; staged archives of older versions are deleted.</li>
-    <li><b>Opt-out:</b> one setting, “Download updates in the background” (default on), in Settings → General next to the update track. Managed policy that denies updates also disables staging.</li>
-  </ul></div>
-  <div class="card"><h3>Labels &amp; CTA</h3>
-  <ul>
-    <li>Per-machine readiness (dialog, popover, Settings, mobile): <b>Ready to install</b> · <b>Downloading… 42%</b> · <b>Waiting for mirror</b> · <b>Downloads on update</b> · <b>Download failed — retries 3:40 PM</b>.</li>
-    <li>Footer capsule (all staged): <b>Ready to install</b> (narrow: icon only, label in tooltip).</li>
-    <li>Footer capsule (partially staged): <b>1 of 2 ready</b>.</li>
-    <li>Dialog CTA: <b>Install &amp; restart</b> when every included row is staged; otherwise <b>Update</b> (some rows still download first). Same rule on mobile and in Settings.</li>
-    <li>Dialog footer adds one line when not all staged: “gwserver downloads first; this app restarts last.”</li>
-  </ul></div>
-  <div class="card"><h3>GPU / performance</h3>
-  <ul>
-    <li>No spinners, no indeterminate bars, no pulsing. Option B’s ring advances in 10% steps with the existing 300 ms <code>stroke-dashoffset</code> transition, i.e. ≤10 short transitions per download, then idle.</li>
-    <li>Background progress is <b>not</b> pushed per-chunk over the websocket: servers publish staged-state changes only (started / 10% step / ready / failed), well inside wire budgets.</li>
-    <li>Option A never renders background progress in the footer at all; percent is read only when the popover/dialog is open.</li>
-  </ul></div>
-</div>
+      <h2>4 · Spec</h2>
+      <div class="spec">
+        <div class="card">
+          <h3>Behaviour (both options)</h3>
+          <ul>
+            <li>
+              <b>When:</b> after any update check that finds a newer release
+              <i>on the machine’s own track</i> (never Stable↔Nightly, never past the app’s fleet
+              target), and after a mirror newly publishes it.
+            </li>
+            <li>
+              <b>Desktop app:</b> <code>DesktopUpdates.ts</code> starts the existing download itself
+              (<code>autoDownload</code>), verifies, holds at <code>downloaded</code>. Never calls
+              <code>quitAndInstall</code> on its own.
+            </li>
+            <li>
+              <b>Boot-service servers:</b> run <code>selfUpdate</code> with
+              <code>stageOnly: true</code> (download + verify + pinned runtime preflight), resolve
+              via managed mirror when <code>updateMirror</code> is set. Never hands off to the
+              launcher on its own.
+            </li>
+            <li>
+              <b>Desktop-managed &amp; manual servers:</b> not pre-staged; their row says “Downloads
+              on update” (desktop-managed rides the host app’s own stage).
+            </li>
+            <li>
+              <b>Failure:</b> retried with backoff (next check); the error is shown only as a static
+              dot + popover line. Clicking Update still works and downloads inline, exactly as
+              today.
+            </li>
+            <li>
+              <b>Superseded:</b> a newer release on the same track replaces the staged one; staged
+              archives of older versions are deleted.
+            </li>
+            <li>
+              <b>Opt-out:</b> one setting, “Download updates in the background” (default on), in
+              Settings → General next to the update track. Managed policy that denies updates also
+              disables staging.
+            </li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Labels &amp; CTA</h3>
+          <ul>
+            <li>
+              Per-machine readiness (dialog, popover, Settings, mobile): <b>Ready to install</b> ·
+              <b>Downloading… 42%</b> · <b>Waiting for mirror</b> · <b>Downloads on update</b> ·
+              <b>Download failed — retries 3:40 PM</b>.
+            </li>
+            <li>
+              Footer capsule (all staged): <b>Ready to install</b> (narrow: icon only, label in
+              tooltip).
+            </li>
+            <li>Footer capsule (partially staged): <b>1 of 2 ready</b>.</li>
+            <li>
+              Dialog CTA: <b>Install &amp; restart</b> when every included row is staged; otherwise
+              <b>Update</b> (some rows still download first). Same rule on mobile and in Settings.
+            </li>
+            <li>
+              Dialog footer adds one line when not all staged: “gwserver downloads first; this app
+              restarts last.”
+            </li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>GPU / performance</h3>
+          <ul>
+            <li>
+              No spinners, no indeterminate bars, no pulsing. Option B’s ring advances in 10% steps
+              with the existing 300 ms <code>stroke-dashoffset</code> transition, i.e. ≤10 short
+              transitions per download, then idle.
+            </li>
+            <li>
+              Background progress is <b>not</b> pushed per-chunk over the websocket: servers publish
+              staged-state changes only (started / 10% step / ready / failed), well inside wire
+              budgets.
+            </li>
+            <li>
+              Option A never renders background progress in the footer at all; percent is read only
+              when the popover/dialog is open.
+            </li>
+          </ul>
+        </div>
+      </div>
 
-<h2>5 · Option A vs Option B</h2>
-<div class="scroll"><table class="cmp">
-<tr><th></th><th>A · Quiet until ready</th><th>B · Visible preparation</th></tr>
-<tr><td>Footer while downloading</td><td>Unchanged (refresh icon). Hover shows “Preparing 0.1.15 in the background”.</td><td>Capsule “Preparing update 40%” + static ring; narrow = ring only.</td></tr>
-<tr><td>Attention cost</td><td>Zero until actionable — matches “silently download”.</td><td>A new 2–10 min visible state on every release, on every client.</td></tr>
-<tr><td>Partially ready</td><td>Capsule “1 of 2 ready”; Update installs ready rows and downloads the rest inline.</td><td>Same label, plus ring for the remainder.</td></tr>
-<tr><td>Failure</td><td>Static warning dot on the idle icon; popover has Retry now.</td><td>Red-ringed capsule “Download failed · Retry”.</td></tr>
-<tr><td>Repaint risk</td><td>None.</td><td>Low (stepped), but one more progress surface to audit.</td></tr>
-<tr><td>Upstream-shared diff</td><td>Smallest: reuses existing <code>downloaded</code> icon/capsule paths; new label strings only.</td><td>Adds a new capsule mode to <code>SidebarUpdateCapsule</code> + progress plumbing to the footer.</td></tr>
-<tr><td>“Is it doing anything?”</td><td>Answered by popover/dialog/Settings (all show per-machine %).</td><td>Answered at a glance.</td></tr>
-</table></div>
-<p><span class="tag rec">Recommendation</span> <b>Option A.</b> The goal is that Update becomes “install &amp; restart” without anyone watching a download; a visible preparing state re-creates the waiting feeling the feature removes, adds GPU/wire surface, and grows the diff in upstream-shared sidebar files. A still exposes progress wherever someone looks for it (popover, dialog, Settings, mobile), and failures stay visible via a static dot. Take one piece from B: the narrow-width “1 of 2 ready” label for mixed fleets.</p>
+      <h2>5 · Option A vs Option B</h2>
+      <div class="scroll">
+        <table class="cmp">
+          <tr>
+            <th></th>
+            <th>A · Quiet until ready</th>
+            <th>B · Visible preparation</th>
+          </tr>
+          <tr>
+            <td>Footer while downloading</td>
+            <td>Unchanged (refresh icon). Hover shows “Preparing 0.1.15 in the background”.</td>
+            <td>Capsule “Preparing update 40%” + static ring; narrow = ring only.</td>
+          </tr>
+          <tr>
+            <td>Attention cost</td>
+            <td>Zero until actionable — matches “silently download”.</td>
+            <td>A new 2–10 min visible state on every release, on every client.</td>
+          </tr>
+          <tr>
+            <td>Partially ready</td>
+            <td>
+              Capsule “1 of 2 ready”; Update installs ready rows and downloads the rest inline.
+            </td>
+            <td>Same label, plus ring for the remainder.</td>
+          </tr>
+          <tr>
+            <td>Failure</td>
+            <td>Static warning dot on the idle icon; popover has Retry now.</td>
+            <td>Red-ringed capsule “Download failed · Retry”.</td>
+          </tr>
+          <tr>
+            <td>Repaint risk</td>
+            <td>None.</td>
+            <td>Low (stepped), but one more progress surface to audit.</td>
+          </tr>
+          <tr>
+            <td>Upstream-shared diff</td>
+            <td>
+              Smallest: reuses existing <code>downloaded</code> icon/capsule paths; new label
+              strings only.
+            </td>
+            <td>
+              Adds a new capsule mode to <code>SidebarUpdateCapsule</code> + progress plumbing to
+              the footer.
+            </td>
+          </tr>
+          <tr>
+            <td>“Is it doing anything?”</td>
+            <td>Answered by popover/dialog/Settings (all show per-machine %).</td>
+            <td>Answered at a glance.</td>
+          </tr>
+        </table>
+      </div>
+      <p>
+        <span class="tag rec">Recommendation</span> <b>Option A.</b> The goal is that Update becomes
+        “install &amp; restart” without anyone watching a download; a visible preparing state
+        re-creates the waiting feeling the feature removes, adds GPU/wire surface, and grows the
+        diff in upstream-shared sidebar files. A still exposes progress wherever someone looks for
+        it (popover, dialog, Settings, mobile), and failures stay visible via a static dot. Take one
+        piece from B: the narrow-width “1 of 2 ready” label for mixed fleets.
+      </p>
 
-<h2>6 · Minimal contract / state delta</h2>
-<pre>// packages/contracts — ONE new G3-owned module, re-exported by one line each in ipc.ts / server.ts
+      <h2>6 · Minimal contract / state delta</h2>
+      <pre>
+// packages/contracts — ONE new G3-owned module, re-exported by one line each in ipc.ts / server.ts
 export const StagedUpdate = Schema.Struct({
   version:  TrimmedNonEmptyString,
   status:   Schema.Literals(["downloading", "ready", "failed"]),
@@ -168,117 +723,227 @@ background?: boolean                                    // true when the downloa
 // client-runtime: resolveServerUpdateOffer() → add "ready" readiness from config.stagedUpdate
 // web: updateEverything.logic.ts → per-row readiness + confirmLabel rule (Install &amp; restart vs Update)
 // settings: +1 boolean in G3 settings slice: backgroundUpdateDownload (default true)</pre>
-<p class="muted">No new RPCs: <code>stageOnly</code> already exists server-side; the staged state rides the existing server-config stream. Server “Install” reuses today’s update RPC — <code>selfUpdate</code> sees a verified staged archive for the target version and skips straight to <code>launcher.requestUpdate</code>. Keep the logic in G3-owned files (<code>stagedUpdate.ts</code>, a small <code>backgroundStaging.ts</code> service) so upstream stable rebases touch only the one-line imports and the optional keys.</p>
+      <p class="muted">
+        No new RPCs: <code>stageOnly</code> already exists server-side; the staged state rides the
+        existing server-config stream. Server “Install” reuses today’s update RPC —
+        <code>selfUpdate</code> sees a verified staged archive for the target version and skips
+        straight to <code>launcher.requestUpdate</code>. Keep the logic in G3-owned files
+        (<code>stagedUpdate.ts</code>, a small <code>backgroundStaging.ts</code> service) so
+        upstream stable rebases touch only the one-line imports and the optional keys.
+      </p>
 
-<h2>7 · Scope notes</h2>
-<ul>
-<li>Out of scope: auto-restart, cross-track staging, staging desktop-managed or WSL servers, per-chunk progress over the wire, mobile app binary self-update (stores own that).</li>
-<li>Entry points that must follow: sidebar footer + popover, Update-everything dialog, Settings → Connections rows, Settings → General (toggle), command palette “Update everything” (same dialog), mobile + mobile-nitro environment update rows.</li>
-<li>Provider updates are unchanged (they’re not pre-staged); a row with only provider updates keeps today’s “Update” wording.</li>
-<li>i18n: ~8 new strings (labels above) in web + mobile translations.</li>
-</ul>
-</main>
+      <h2>7 · Scope notes</h2>
+      <ul>
+        <li>
+          Out of scope: auto-restart, cross-track staging, staging desktop-managed or WSL servers,
+          per-chunk progress over the wire, mobile app binary self-update (stores own that).
+        </li>
+        <li>
+          Entry points that must follow: sidebar footer + popover, Update-everything dialog,
+          Settings → Connections rows, Settings → General (toggle), command palette “Update
+          everything” (same dialog), mobile + mobile-nitro environment update rows.
+        </li>
+        <li>
+          Provider updates are unchanged (they’re not pre-staged); a row with only provider updates
+          keeps today’s “Update” wording.
+        </li>
+        <li>i18n: ~8 new strings (labels above) in web + mobile translations.</li>
+      </ul>
+    </main>
 
-<script>
-const I = {
-  refresh:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>',
-  dl:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>',
-  rot:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.5 0 4.8 1 6.5 2.6L21 8"/><path d="M21 3v5h-5"/></svg>',
-  check:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>',
-  clock:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
-  gear:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
-  warn:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3 2 20h20L12 3z"/><path d="M12 10v4M12 17h.01"/></svg>',
-};
-const ring = (pct, color='currentColor') => {
-  const c = 2*Math.PI*14, off = c*(1-pct/100);
-  return `<svg viewBox="0 0 32 32" style="position:absolute;inset:0;width:32px;height:32px;transform:rotate(-90deg)"><circle cx="16" cy="16" r="14" fill="none" stroke="currentColor" stroke-opacity=".22" stroke-width="2"/><circle cx="16" cy="16" r="14" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-dasharray="${c}" stroke-dashoffset="${off}"/></svg>`;
-};
-const readyIc = `<span class="ic">${I.rot}<span class="badge">${I.check}</span></span>`;
-const left = `<span class="ib">${I.gear}</span><span class="who"><span class="av"></span><span>graham</span></span>`;
-const iconBtn = (inner, extra='') => `<span class="ib ml" style="color:var(--fg)">${inner}${extra}</span>`;
-const cap = (label, ic, cls='', act='') => `<span class="capsule ${cls}"><span class="lbl">${label}</span>${act?`<span class="act">${act}</span>`:''}${ic}</span>`;
-const ringIc = (p, color) => `<span class="ic">${ring(p,color)}${I.dl}</span>`;
+    <script>
+      const I = {
+        refresh:
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>',
+        dl: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>',
+        rot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.5 0 4.8 1 6.5 2.6L21 8"/><path d="M21 3v5h-5"/></svg>',
+        check:
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>',
+        clock:
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+        gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
+        warn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3 2 20h20L12 3z"/><path d="M12 10v4M12 17h.01"/></svg>',
+      };
+      const ring = (pct, color = "currentColor") => {
+        const c = 2 * Math.PI * 14,
+          off = c * (1 - pct / 100);
+        return `<svg viewBox="0 0 32 32" style="position:absolute;inset:0;width:32px;height:32px;transform:rotate(-90deg)"><circle cx="16" cy="16" r="14" fill="none" stroke="currentColor" stroke-opacity=".22" stroke-width="2"/><circle cx="16" cy="16" r="14" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-dasharray="${c}" stroke-dashoffset="${off}"/></svg>`;
+      };
+      const readyIc = `<span class="ic">${I.rot}<span class="badge">${I.check}</span></span>`;
+      const left = `<span class="ib">${I.gear}</span><span class="who"><span class="av"></span><span>graham</span></span>`;
+      const iconBtn = (inner, extra = "") =>
+        `<span class="ib ml" style="color:var(--fg)">${inner}${extra}</span>`;
+      const cap = (label, ic, cls = "", act = "") =>
+        `<span class="capsule ${cls}"><span class="lbl">${label}</span>${act ? `<span class="act">${act}</span>` : ""}${ic}</span>`;
+      const ringIc = (p, color) => `<span class="ic">${ring(p, color)}${I.dl}</span>`;
 
-// footer renderers: (narrow) => html
-const states = [
- { name:'Idle', sub:'up to date',
-   A: n => iconBtn(I.refresh), B: n => iconBtn(I.refresh),
-   pop: `<div class="row"><span>This app</span><span>0.1.14 · up to date</span></div><div class="row"><span>gwserver</span><span>0.1.14 · up to date</span></div>`,
-   note:'Identical in A and B — today’s check-for-updates icon.' },
- { name:'Background downloading', sub:'0.1.15 found; both machines staging',
-   A: n => iconBtn(I.refresh),
-   B: n => n ? iconBtn(ring(40)+I.dl) : cap('Preparing update <span class="tabnum">40%</span>', ringIc(40)),
-   pop: `<div class="row"><span>This app</span><span class="tabnum">Downloading… 40%</span></div><div class="row"><span>gwserver</span><span class="tabnum">Downloading… 60%</span></div><div class="hint">Preparing 0.1.15 in the background. Nothing restarts until you choose Update.</div>`,
-   note:'A: no visible change (tooltip only). B: static ring, advances in 10% steps.' },
- { name:'All ready to install', sub:'every machine staged',
-   A: n => n ? iconBtn(I.rot, `<span class="badge">${I.check}</span>`) : cap('Ready to install', readyIc),
-   B: n => n ? iconBtn(I.rot, `<span class="badge">${I.check}</span>`) : cap('Ready to install', readyIc),
-   pop: `<div class="row"><span>This app</span><span class="ok">Ready to install</span></div><div class="row"><span>gwserver</span><span class="ok">Ready to install</span></div><div class="btns"><button class="b primary">Install &amp; restart…</button></div>`,
-   note:'Same in both. Narrow: icon only, label in tooltip. Click opens the dialog.' },
- { name:'Mixed — partly ready', sub:'app ready, gwserver downloading',
-   A: n => cap(n?'1 of 2':'1 of 2 ready', readyIc),
-   B: n => cap(n?'1 of 2':'1 of 2 ready', ringIc(60)),
-   pop: `<div class="row"><span>This app</span><span class="ok">Ready to install</span></div><div class="row"><span>gwserver</span><span class="tabnum">Downloading… 60%</span></div><div class="btns"><button class="b primary">Update…</button></div>`,
-   note:'A keeps the “ready” icon; B shows the remaining download ring.' },
- { name:'Mixed — mirror', sub:'app ready, mini waits on uit-gwserver mirror',
-   A: n => cap(n?'1 of 2':'1 of 2 ready', `<span class="ic">${I.rot}<span class="badge">${I.check}</span></span>`, 'warn'),
-   B: n => cap(n?'1 of 2':'1 of 2 ready', `<span class="ic">${I.clock}</span>`, 'warn'),
-   pop: `<div class="row"><span>This app</span><span class="ok">Ready to install</span></div><div class="row"><span>mini</span><span class="wn">Waiting for mirror</span></div><div class="hint">Waiting for uit-gwserver’s update mirror · mirror has 0.1.14. It downloads automatically once 0.1.15 is published.</div><div class="btns"><button class="b primary">Update…</button></div>`,
-   note:'Amber hairline (existing “slow” tone). Mirror wait never blocks installing the ready machine.' },
- { name:'Download failed', sub:'recoverable; retries on next check',
-   A: n => iconBtn(I.refresh, `<span class="dot" style="background:var(--warn)"></span>`),
-   B: n => n ? iconBtn(I.warn.replace('<svg','<svg style="color:var(--err)"')) : cap('<span class="er">Failed</span>', `<span class="ic" style="color:var(--err)">${I.warn}</span>`, 'fail', 'Retry'),
-   pop: `<div class="row"><span>This app</span><span class="ok">Ready to install</span></div><div class="row"><span>gwserver</span><span class="er">Download failed</span></div><div class="hint">Could not prepare t3@0.1.15 while downloading (HTTP 503 from github.com). Retries at 3:40 PM.</div><div class="btns"><button class="b">Retry now</button><button class="b primary">Update…</button></div>`,
-   note:'A: static amber dot only. B: red capsule. Update still works (downloads inline like today).' },
-];
+      // footer renderers: (narrow) => html
+      const states = [
+        {
+          name: "Idle",
+          sub: "up to date",
+          A: (n) => iconBtn(I.refresh),
+          B: (n) => iconBtn(I.refresh),
+          pop: `<div class="row"><span>This app</span><span>0.1.14 · up to date</span></div><div class="row"><span>gwserver</span><span>0.1.14 · up to date</span></div>`,
+          note: "Identical in A and B — today’s check-for-updates icon.",
+        },
+        {
+          name: "Background downloading",
+          sub: "0.1.15 found; both machines staging",
+          A: (n) => iconBtn(I.refresh),
+          B: (n) =>
+            n
+              ? iconBtn(ring(40) + I.dl)
+              : cap('Preparing update <span class="tabnum">40%</span>', ringIc(40)),
+          pop: `<div class="row"><span>This app</span><span class="tabnum">Downloading… 40%</span></div><div class="row"><span>gwserver</span><span class="tabnum">Downloading… 60%</span></div><div class="hint">Preparing 0.1.15 in the background. Nothing restarts until you choose Update.</div>`,
+          note: "A: no visible change (tooltip only). B: static ring, advances in 10% steps.",
+        },
+        {
+          name: "All ready to install",
+          sub: "every machine staged",
+          A: (n) =>
+            n
+              ? iconBtn(I.rot, `<span class="badge">${I.check}</span>`)
+              : cap("Ready to install", readyIc),
+          B: (n) =>
+            n
+              ? iconBtn(I.rot, `<span class="badge">${I.check}</span>`)
+              : cap("Ready to install", readyIc),
+          pop: `<div class="row"><span>This app</span><span class="ok">Ready to install</span></div><div class="row"><span>gwserver</span><span class="ok">Ready to install</span></div><div class="btns"><button class="b primary">Install &amp; restart…</button></div>`,
+          note: "Same in both. Narrow: icon only, label in tooltip. Click opens the dialog.",
+        },
+        {
+          name: "Mixed — partly ready",
+          sub: "app ready, gwserver downloading",
+          A: (n) => cap(n ? "1 of 2" : "1 of 2 ready", readyIc),
+          B: (n) => cap(n ? "1 of 2" : "1 of 2 ready", ringIc(60)),
+          pop: `<div class="row"><span>This app</span><span class="ok">Ready to install</span></div><div class="row"><span>gwserver</span><span class="tabnum">Downloading… 60%</span></div><div class="btns"><button class="b primary">Update…</button></div>`,
+          note: "A keeps the “ready” icon; B shows the remaining download ring.",
+        },
+        {
+          name: "Mixed — mirror",
+          sub: "app ready, mini waits on uit-gwserver mirror",
+          A: (n) =>
+            cap(
+              n ? "1 of 2" : "1 of 2 ready",
+              `<span class="ic">${I.rot}<span class="badge">${I.check}</span></span>`,
+              "warn",
+            ),
+          B: (n) =>
+            cap(n ? "1 of 2" : "1 of 2 ready", `<span class="ic">${I.clock}</span>`, "warn"),
+          pop: `<div class="row"><span>This app</span><span class="ok">Ready to install</span></div><div class="row"><span>mini</span><span class="wn">Waiting for mirror</span></div><div class="hint">Waiting for uit-gwserver’s update mirror · mirror has 0.1.14. It downloads automatically once 0.1.15 is published.</div><div class="btns"><button class="b primary">Update…</button></div>`,
+          note: "Amber hairline (existing “slow” tone). Mirror wait never blocks installing the ready machine.",
+        },
+        {
+          name: "Download failed",
+          sub: "recoverable; retries on next check",
+          A: (n) => iconBtn(I.refresh, `<span class="dot" style="background:var(--warn)"></span>`),
+          B: (n) =>
+            n
+              ? iconBtn(I.warn.replace("<svg", '<svg style="color:var(--err)"'))
+              : cap(
+                  '<span class="er">Failed</span>',
+                  `<span class="ic" style="color:var(--err)">${I.warn}</span>`,
+                  "fail",
+                  "Retry",
+                ),
+          pop: `<div class="row"><span>This app</span><span class="ok">Ready to install</span></div><div class="row"><span>gwserver</span><span class="er">Download failed</span></div><div class="hint">Could not prepare t3@0.1.15 while downloading (HTTP 503 from github.com). Retries at 3:40 PM.</div><div class="btns"><button class="b">Retry now</button><button class="b primary">Update…</button></div>`,
+          note: "A: static amber dot only. B: red capsule. Update still works (downloads inline like today).",
+        },
+      ];
 
-const footer = (theme, w, html) => `<div class="${theme}"><div class="footer ${w}">${left}${html}</div></div>`;
-let m = `<div class="scroll"><table class="matrix"><tr><th></th><th>Dark · 300px</th><th>Dark · 240px</th><th>Light · 300px</th><th>Light · 240px</th></tr>`;
-for (const s of states) {
-  m += `<tr><td class="stateName">${s.name}<small>${s.sub}</small></td>`;
-  const cells = [['t-dark','w300',false],['t-dark','w240',true],['t-light','w300',false],['t-light','w240',true]];
-  cells.forEach(([t,w,n],i) => {
-    m += `<td><div style="font-size:11px;margin-bottom:2px"><span class="tag tagA">A</span></div>${footer(t,w,s.A(n))}
-      <div style="font-size:11px;margin:6px 0 2px"><span class="tag tagB">B</span></div>${footer(t,w,s.B(n))}
-      ${i===0||i===2 ? `<div class="${t}"><div class="pop">${s.pop}</div></div>` : ''}
-      ${i===0 ? `<div class="cap">${s.note}</div>` : ''}</td>`;
-  });
-  m += `</tr>`;
-}
-m += `</table></div>`;
-document.getElementById('matrix').innerHTML = m;
+      const footer = (theme, w, html) =>
+        `<div class="${theme}"><div class="footer ${w}">${left}${html}</div></div>`;
+      let m = `<div class="scroll"><table class="matrix"><tr><th></th><th>Dark · 300px</th><th>Dark · 240px</th><th>Light · 300px</th><th>Light · 240px</th></tr>`;
+      for (const s of states) {
+        m += `<tr><td class="stateName">${s.name}<small>${s.sub}</small></td>`;
+        const cells = [
+          ["t-dark", "w300", false],
+          ["t-dark", "w240", true],
+          ["t-light", "w300", false],
+          ["t-light", "w240", true],
+        ];
+        cells.forEach(([t, w, n], i) => {
+          m += `<td><div style="font-size:11px;margin-bottom:2px"><span class="tag tagA">A</span></div>${footer(t, w, s.A(n))}
+      <div style="font-size:11px;margin:6px 0 2px"><span class="tag tagB">B</span></div>${footer(t, w, s.B(n))}
+      ${i === 0 || i === 2 ? `<div class="${t}"><div class="pop">${s.pop}</div></div>` : ""}
+      ${i === 0 ? `<div class="cap">${s.note}</div>` : ""}</td>`;
+        });
+        m += `</tr>`;
+      }
+      m += `</table></div>`;
+      document.getElementById("matrix").innerHTML = m;
 
-// dialogs
-const pill = (cls, icon, text) => `<span class="pill ${cls}">${icon}${text}</span>`;
-const rowsMixed = [
-  ['This app','Update to 0.1.15<span class="sub">restarts last</span>','', pill('ok',I.check,'Ready to install'),''],
-  ['gwserver','Update to 0.1.15','Codex', pill('', I.dl,'<span class="tabnum">Downloading… 60%</span>'),'<span class="wn">2 running</span>'],
-  ['mini','Update to 0.1.15','', pill('wn',I.clock,'Waiting for mirror'),''],
-  ['linux-laptop','Update to 0.1.15','Claude', pill('', '', '<span style="color:var(--mfg)">Downloads on update</span>'),''],
-];
-const rowsReady = [
-  ['This app','Update to 0.1.15<span class="sub">restarts last</span>','', pill('ok',I.check,'Ready to install'),''],
-  ['gwserver','Update to 0.1.15','', pill('ok',I.check,'Ready to install'),'<span class="wn">2 running</span>'],
-];
-const dialog = (theme, title, desc, rows, cta, foot, skipped='') => `<div class="${theme}"><div class="dlg">
+      // dialogs
+      const pill = (cls, icon, text) => `<span class="pill ${cls}">${icon}${text}</span>`;
+      const rowsMixed = [
+        [
+          "This app",
+          'Update to 0.1.15<span class="sub">restarts last</span>',
+          "",
+          pill("ok", I.check, "Ready to install"),
+          "",
+        ],
+        [
+          "gwserver",
+          "Update to 0.1.15",
+          "Codex",
+          pill("", I.dl, '<span class="tabnum">Downloading… 60%</span>'),
+          '<span class="wn">2 running</span>',
+        ],
+        ["mini", "Update to 0.1.15", "", pill("wn", I.clock, "Waiting for mirror"), ""],
+        [
+          "linux-laptop",
+          "Update to 0.1.15",
+          "Claude",
+          pill("", "", '<span style="color:var(--mfg)">Downloads on update</span>'),
+          "",
+        ],
+      ];
+      const rowsReady = [
+        [
+          "This app",
+          'Update to 0.1.15<span class="sub">restarts last</span>',
+          "",
+          pill("ok", I.check, "Ready to install"),
+          "",
+        ],
+        [
+          "gwserver",
+          "Update to 0.1.15",
+          "",
+          pill("ok", I.check, "Ready to install"),
+          '<span class="wn">2 running</span>',
+        ],
+      ];
+      const dialog = (
+        theme,
+        title,
+        desc,
+        rows,
+        cta,
+        foot,
+        skipped = "",
+      ) => `<div class="${theme}"><div class="dlg">
   <header><b>${title}</b><div>${desc}</div></header>
   <div class="tbl"><div class="h">Machine</div><div class="h">G3 Code</div><div class="h">Providers</div><div class="h">Status</div>
-  ${rows.map(r=>`<div>${r[0]}</div><div>${r[1]}</div><div>${r[2]}</div><div style="text-align:right">${r[3]}${r[4]?`<span class="sub">${r[4]}</span>`:''}</div>`).join('')}</div>
+  ${rows.map((r) => `<div>${r[0]}</div><div>${r[1]}</div><div>${r[2]}</div><div style="text-align:right">${r[3]}${r[4] ? `<span class="sub">${r[4]}</span>` : ""}</div>`).join("")}</div>
   ${skipped}
   <footer><p>${foot}</p><button class="b">Cancel</button><button class="b primary">${cta}</button></footer></div></div>`;
-const footMixed = 'gwserver and linux-laptop download first; mini installs once the mirror publishes. 2 running threads will be interrupted.';
-document.getElementById('dialogs').innerHTML = `
+      const footMixed =
+        "gwserver and linux-laptop download first; mini installs once the mirror publishes. 2 running threads will be interrupted.";
+      document.getElementById("dialogs").innerHTML = `
 <h3><span class="tag tagA">A</span><span class="tag tagB">B</span> Mixed fleet (identical in both options) — dark</h3>
-${dialog('t-dark','Update 4 machines?','G3 Code <code>0.1.15</code> · 2 provider updates · 1 of 4 ready to install', rowsMixed,'Update', footMixed)}
+${dialog("t-dark", "Update 4 machines?", "G3 Code <code>0.1.15</code> · 2 provider updates · 1 of 4 ready to install", rowsMixed, "Update", footMixed)}
 <h3>Mixed fleet — light</h3>
-${dialog('t-light','Update 4 machines?','G3 Code <code>0.1.15</code> · 2 provider updates · 1 of 4 ready to install', rowsMixed,'Update', footMixed)}
+${dialog("t-light", "Update 4 machines?", "G3 Code <code>0.1.15</code> · 2 provider updates · 1 of 4 ready to install", rowsMixed, "Update", footMixed)}
 <h3>All staged — CTA becomes “Install &amp; restart” (dark / light)</h3>
-<div class="pair"><div>${dialog('t-dark','Update 2 machines?','G3 Code <code>0.1.15</code> · ready to install', rowsReady,'Install &amp; restart','2 running threads will be interrupted and can resume after the restart.')}</div>
-<div>${dialog('t-light','Update 2 machines?','G3 Code <code>0.1.15</code> · ready to install', rowsReady,'Install &amp; restart','2 running threads will be interrupted and can resume after the restart.')}</div></div>
+<div class="pair"><div>${dialog("t-dark", "Update 2 machines?", "G3 Code <code>0.1.15</code> · ready to install", rowsReady, "Install &amp; restart", "2 running threads will be interrupted and can resume after the restart.")}</div>
+<div>${dialog("t-light", "Update 2 machines?", "G3 Code <code>0.1.15</code> · ready to install", rowsReady, "Install &amp; restart", "2 running threads will be interrupted and can resume after the restart.")}</div></div>
 <p class="legend">The Status column is the only structural change to <code>UpdateEverythingDialog</code>; it replaces the empty trailing cell, which moves “2 running” beneath the status. Skipped machines keep today’s collapsible list. While the dialog is open the status values refresh on state change only.</p>`;
 
-// mobile
-const phone = (theme) => `<div class="${theme}"><div class="phone">
+      // mobile
+      const phone = (theme) => `<div class="${theme}"><div class="phone">
   <div class="sec">Connections</div>
   <div class="grp">
    <div class="it"><div>This Mac<small class="ok">0.1.15 ready to install</small></div><button class="b primary">Install &amp; restart</button></div>
@@ -288,13 +953,14 @@ const phone = (theme) => `<div class="${theme}"><div class="phone">
   <div class="sec" style="margin-top:14px">Updates</div>
   <div class="grp"><div class="it"><div>Download updates in the background<small>Machines prepare new releases so Update only installs. Never restarts on its own.</small></div><span style="width:34px;height:20px;border-radius:999px;background:var(--ok);flex:none"></span></div></div>
 </div></div>`;
-document.getElementById('mobile').innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap">${phone('t-dark')}${phone('t-light')}</div>
+      document.getElementById("mobile").innerHTML =
+        `<div style="display:flex;gap:16px;flex-wrap:wrap">${phone("t-dark")}${phone("t-light")}</div>
 <div><p><b>Parity (both options identical here):</b></p><ul>
 <li><b>Mobile</b> (<code>apps/mobile</code> <code>OutdatedServerUpdateSection</code>, <code>apps/mobile-nitro</code> <code>environmentUpdate.ts</code>): each environment row shows the same readiness line and the same CTA rule (Install &amp; restart when staged, else Update). No footer equivalent — mobile has no persistent update control, so A vs B makes no difference there.</li>
 <li><b>Web Settings → Connections</b> (<code>ConnectionsSettings.tsx</code> / <code>ServerUpdateAction</code>): same per-row readiness string under the version; button label follows the CTA rule.</li>
 <li><b>Settings → General</b>: “Download updates in the background” toggle, per machine (it is a server/app setting, shown on the machine’s settings page). Hidden when managed policy denies updates.</li>
 <li><b>Remote / tunnel clients</b> (app.t3.codes, relay): read readiness from server config; they never trigger staging themselves.</li>
 </ul></div>`;
-</script>
-</body>
+    </script>
+  </body>
 </html>
