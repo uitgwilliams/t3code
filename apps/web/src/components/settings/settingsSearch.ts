@@ -823,6 +823,12 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("notification toast popup completion input approval failure")],
   },
   {
+    id: "background-update-download",
+    title: msg("Download updates in the background"),
+    to: "/settings/general",
+    searchTerms: [msg("update release download install restart")],
+  },
+  {
     id: "language",
     title: msg("Language"),
     to: "/settings/general",

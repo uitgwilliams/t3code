@@ -1,3 +1,6 @@
+import { stagedUpdateLabel } from "@t3tools/client-runtime/state/server";
+import { DesktopUpdateStatusIcon } from "./DesktopUpdateStatusIcon";
+import { SidebarMenuItem } from "../ui/sidebar";
 import { useAtomValue } from "@effect/atom-react";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { type ReactNode, useSyncExternalStore } from "react";
@@ -11,6 +14,8 @@ import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import {
   describeUpdateCapsule,
+  updateEverythingReadiness,
+  type UpdateEverythingRow,
   formatUpdateElapsed,
   isUpdateRunMachineActive,
   RUN_STATUS_LABELS,
@@ -240,5 +245,134 @@ export function SidebarUpdateCapsule({
         </div>
       </PopoverPopup>
     </Popover>
+  );
+}
+
+export function SidebarStagedUpdateCapsule({
+  rows,
+  canUpdate,
+  onUpdate,
+  onRetry,
+}: {
+  readonly rows: ReadonlyArray<UpdateEverythingRow>;
+  readonly canUpdate: boolean;
+  readonly onUpdate: () => void;
+  readonly onRetry: (row: UpdateEverythingRow) => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const { ready, total, allReady, waiting } = updateEverythingReadiness(rows);
+  const complete = allReady && waiting === 0;
+  const failed = rows.some(
+    (row) => typeof row.readiness === "object" && row.readiness.status === "failed",
+  );
+  const showReady = ready > 0 && !failed;
+  const preparing = rows.find(
+    (row) => typeof row.readiness === "object" && row.readiness.status === "downloading",
+  )?.readiness;
+  const label = failed
+    ? gt`Download failed`
+    : complete
+      ? gt`Ready to install`
+      : ready > 0
+        ? gt`${{ ready }} of ${{ total }} ready`
+        : gt`Check for updates`;
+  return (
+    <SidebarMenuItem className="@container/sidebar-update ml-auto flex min-w-8 flex-1">
+      <Popover
+        onOpenChange={(open, details) => {
+          if (open && showReady && details.reason === "trigger-press") details.cancel();
+        }}
+      >
+        <PopoverTrigger
+          openOnHover
+          closeDelay={150}
+          render={
+            <button
+              type="button"
+              aria-label={label}
+              className={cn(
+                "ml-auto flex h-8 min-w-8 items-center justify-end rounded-full text-sidebar-foreground hover:bg-sidebar-row-hover",
+                showReady && "gap-2 bg-sidebar-control-surface",
+                showReady && waiting > 0 && "ring-1 ring-inset ring-warning/45",
+              )}
+              onClick={showReady && canUpdate ? onUpdate : undefined}
+            >
+              {showReady ? (
+                complete ? (
+                  <span className="hidden pl-3 text-xs @min-[10rem]/sidebar-update:inline">
+                    {label}
+                  </span>
+                ) : (
+                  <>
+                    <span className="pl-3 text-xs @min-[10rem]/sidebar-update:hidden">{gt`${{ ready }} of ${{ total }}`}</span>
+                    <span className="hidden pl-3 text-xs @min-[10rem]/sidebar-update:inline">
+                      {label}
+                    </span>
+                  </>
+                )
+              ) : null}
+              <span className="grid size-8 shrink-0 place-items-center">
+                <DesktopUpdateStatusIcon
+                  status={showReady ? "downloaded" : failed ? "background-failed" : "idle"}
+                />
+              </span>
+            </button>
+          }
+        />
+        <PopoverPopup side="top" align="end" padding="compact" width="sm" aria-label={label}>
+          <div className="space-y-2 text-xs">
+            {rows
+              .filter((row) => row.app !== null || row.readiness === "mirror")
+              .map((row) => (
+                <div key={row.environmentId ?? "this-app"}>
+                  <div className="flex justify-between gap-2">
+                    <span className="min-w-0 truncate">{row.label}</span>
+                    <span
+                      className={cn(
+                        "text-right tabular-nums",
+                        row.readiness === "mirror"
+                          ? "text-warning-foreground"
+                          : "text-muted-foreground",
+                      )}
+                    >
+                      {stagedUpdateLabel(row.readiness, m)}
+                    </span>
+                  </div>
+                  {row.readiness === "mirror" ? (
+                    <div className="text-muted-foreground">{row.skipped}</div>
+                  ) : row.readiness?.status === "failed" ? (
+                    <>
+                      <div className="mt-1 break-words text-muted-foreground">
+                        {row.readiness.message}
+                      </div>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="mt-1"
+                        onClick={() => onRetry(row)}
+                      >
+                        <T>Retry now</T>
+                      </Button>
+                    </>
+                  ) : null}
+                </div>
+              ))}
+            {typeof preparing === "object" ? (
+              <p className="text-muted-foreground">
+                {gt`Preparing ${{ version: preparing.version }} in the background. Nothing restarts until you choose Update.`}
+              </p>
+            ) : null}
+            {canUpdate ? (
+              <div className="flex justify-end">
+                <Button size="xs" onClick={onUpdate}>
+                  {complete ? gt`Install & restart…` : gt`Update…`}
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        </PopoverPopup>
+      </Popover>
+    </SidebarMenuItem>
   );
 }

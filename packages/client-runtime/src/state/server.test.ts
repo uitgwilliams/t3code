@@ -1105,6 +1105,32 @@ describe("launcher update resume", () => {
       }),
   );
 
+  it.effect("only offers the exact staged version and respects the mirror", () =>
+    Effect.sync(() => {
+      const stagedUpdate = { version: "0.0.31", status: "ready" } as const;
+      const config = { ...UPDATE_CONFIG, stagedUpdate };
+      expect(resolveServerUpdateOffer(config, "0.0.31")).toEqual({
+        status: "ready",
+        targetVersion: "0.0.31",
+        stagedUpdate,
+      });
+      expect(resolveServerUpdateOffer(config, "0.0.32")).toEqual({
+        status: "available",
+        targetVersion: "0.0.32",
+      });
+      expect(
+        resolveServerUpdateOffer({ ...config, updateMirror: { organization: "Example" } }, "0.0.31")
+          .status,
+      ).toBe("waiting-for-mirror");
+      expect(
+        resolveServerUpdateOffer(
+          { ...config, updateMirror: { organization: "Example", newestVersion: "0.0.31" } },
+          "0.0.32",
+        ).status,
+      ).toBe("ready");
+    }),
+  );
+
   it.effect("fails promptly when a server the launcher did not start comes back", () =>
     Effect.gen(function* () {
       const update = yield* launchUpdate({

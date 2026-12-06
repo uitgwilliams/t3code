@@ -238,6 +238,35 @@ it.effect("refreshes mirror metadata in live server config when the feed changes
   }),
 );
 
+it.effect("publishes staged runtime transitions and clears stale readiness", () =>
+  Effect.gen(function* () {
+    const config = snapshotConfig({});
+    const started = { status: "downloading", version: "1.2.0" } as const;
+    const progress = { ...started, percent: 10 };
+    const ready = { ...started, status: "ready" } as const;
+    const events = yield* withLateConfigDiscovery(
+      config,
+      Stream.empty,
+      {
+        resolveAvailableEditors: () => Effect.succeed([]),
+        resolveFileManagerRevealKind: () => Effect.undefined,
+      },
+      { resolveTargets: () => Effect.succeed([]) },
+      { resolve: () => Effect.succeed([]) },
+      Stream.empty,
+      Stream.fromIterable([undefined, started, progress, progress, ready, undefined]),
+    ).pipe(Stream.runCollect);
+    assert.deepEqual(Array.from(events), [
+      ...[started, progress, ready].map((stagedUpdate) => ({
+        version: 1 as const,
+        type: "snapshot" as const,
+        config: snapshotConfig({ stagedUpdate }),
+      })),
+      { version: 1 as const, type: "snapshot" as const, config },
+    ]);
+  }),
+);
+
 const ReplayTestLayer = OrchestrationEventStore.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
 );

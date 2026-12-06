@@ -8,6 +8,8 @@ import {
 } from "../errors/translatable.ts";
 import {
   type DesktopUpdateChannel,
+  type DesktopUpdateState,
+  type StagedUpdate,
   type EnvironmentId,
   type EnvironmentUpdateMirror,
   type ProviderInstanceId,
@@ -116,7 +118,11 @@ export type ServerUpdateState =
     };
 
 export type ServerUpdateOffer =
-  | { readonly status: "available"; readonly targetVersion: string }
+  | {
+      readonly status: "available" | "ready";
+      readonly targetVersion: string;
+      readonly stagedUpdate?: StagedUpdate;
+    }
   | { readonly status: "waiting-for-mirror"; readonly mirror: EnvironmentUpdateMirror };
 
 function isCurrentMirrorRejection(
@@ -131,7 +137,7 @@ function isCurrentMirrorRejection(
 }
 
 export function resolveServerUpdateOffer(
-  config: Pick<ServerConfig, "environment" | "updateMirror">,
+  config: Pick<ServerConfig, "environment" | "updateMirror" | "stagedUpdate">,
   requestedVersion: string,
   state?: ServerUpdateState,
 ): ServerUpdateOffer {
@@ -140,17 +146,66 @@ export function resolveServerUpdateOffer(
   if (rejected !== undefined && isCurrentMirrorRejection(mirror, rejected)) {
     return { status: "waiting-for-mirror", mirror: rejected };
   }
-  if (mirror === undefined) return { status: "available", targetVersion: requestedVersion };
 
-  const newest = mirror.newestVersion;
-  if (newest === undefined || compareSemverVersions(newest, environment.serverVersion) <= 0) {
-    return { status: "waiting-for-mirror", mirror };
+  let targetVersion = requestedVersion;
+  if (mirror !== undefined) {
+    const newest = mirror.newestVersion;
+    if (newest === undefined || compareSemverVersions(newest, environment.serverVersion) <= 0) {
+      return { status: "waiting-for-mirror", mirror };
+    }
+    if (compareSemverVersions(newest, requestedVersion) < 0) targetVersion = newest;
   }
-
+  const stagedUpdate =
+    config.stagedUpdate?.version === targetVersion ? config.stagedUpdate : undefined;
   return {
-    status: "available",
-    targetVersion: compareSemverVersions(newest, requestedVersion) < 0 ? newest : requestedVersion,
+    status: stagedUpdate?.status === "ready" ? "ready" : "available",
+    targetVersion,
+    ...(stagedUpdate === undefined ? {} : { stagedUpdate }),
   };
+}
+
+export function desktopStagedUpdate(state: DesktopUpdateState | null): StagedUpdate | undefined {
+  const version = state?.availableVersion;
+  if (state === null || version == null) return undefined;
+  if (state.status === "downloaded" && state.downloadedVersion === version)
+    return { version, status: "ready" };
+  if (state.background !== true) return undefined;
+  if (state.status === "downloading") {
+    return {
+      version,
+      status: "downloading",
+      ...(state.downloadPercent === null ? {} : { percent: state.downloadPercent }),
+    };
+  }
+  if (state.errorContext === "download" && state.retryAt !== undefined) {
+    return {
+      version,
+      status: "failed",
+      retryAt: state.retryAt,
+      ...(state.message === null ? {} : { message: state.message }),
+    };
+  }
+  return undefined;
+}
+
+export function stagedUpdateLabel(
+  stage: StagedUpdate | "mirror" | undefined,
+  resolve: M = mFallback,
+): string {
+  if (stage === undefined) return resolve(msg("Downloads on update"));
+  if (stage === "mirror") return resolve(msg("Waiting for mirror"));
+  if (stage.status === "ready") return resolve(msg("Ready to install"));
+  if (stage.status === "downloading") {
+    return stage.percent === undefined
+      ? resolve(msg("Downloading…"))
+      : resolve(msg`Downloading… ${{ percent: stage.percent }}%`);
+  }
+  const retryAt = stage.retryAt === undefined ? NaN : Date.parse(stage.retryAt);
+  return Number.isFinite(retryAt)
+    ? resolve(
+        msg`Download failed · retries at ${{ time: new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(retryAt) }}`,
+      )
+    : resolve(msg("Download failed"));
 }
 
 export function serverUpdateMirrorWaitingLabel(

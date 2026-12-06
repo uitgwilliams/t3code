@@ -1,5 +1,6 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
+import { useAtomValue } from "@effect/atom-react";
 import { type DesktopBridge, type DesktopUpdateState } from "@t3tools/contracts";
 import { ClockIcon, TriangleAlertIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
@@ -7,6 +8,7 @@ import { type ComponentProps, type ReactNode, useId, useRef, useState } from "re
 import { flushSync } from "react-dom";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
+  desktopStagedUpdate,
   resolveServerUpdateOffer,
   serverUpdateMirrorVersionLabel,
   serverUpdateMirrorWaitingLabel,
@@ -21,6 +23,8 @@ import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
 import { ensureLocalApi } from "../../localApi";
 import { useDesktopUpdateState } from "../../state/desktopUpdate";
+import { useAtomCommand } from "~/state/use-atom-command";
+import { serverEnvironment } from "~/state/server";
 import { usePrimaryManagedPolicy } from "../../state/managedPolicy";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
@@ -50,12 +54,13 @@ import {
   shouldShowDesktopUpdateCheckIcon,
 } from "./DesktopUpdateStatusIcon";
 import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";
-import { SidebarUpdateCapsule } from "./SidebarUpdateCapsule";
+import { SidebarStagedUpdateCapsule, SidebarUpdateCapsule } from "./SidebarUpdateCapsule";
 import { UpdateEverythingDialog } from "./UpdateEverythingDialog";
 import type { UpdateEverythingRun, UpdateRunLocalState } from "./updateEverything.logic";
 import {
   clearSavedUpdateEverythingResult,
   saveUpdateEverythingResult,
+  updateEverythingDialogRequestAtom,
   useUpdateEverythingRun,
 } from "./updateEverythingRun";
 import { type ReportLocalUpdateError, useUpdateEverything } from "./useUpdateEverything";
@@ -219,7 +224,13 @@ function SidebarUpdateControl() {
   const [isActionPending, setIsActionPending] = useState(false);
   const [providerCheck, setProviderCheck] = useState<"button" | "dialog" | null>(null);
   const isCheckingProviders = providerCheck === "button";
+  const dialogRequest = useAtomValue(updateEverythingDialogRequestAtom);
+  const [seenDialogRequest, setSeenDialogRequest] = useState(dialogRequest);
   const [isConfirmingEverything, setIsConfirmingEverything] = useState(false);
+  if (dialogRequest !== seenDialogRequest) {
+    setSeenDialogRequest(dialogRequest);
+    setIsConfirmingEverything(true);
+  }
   const [checkAnimationKey, setCheckAnimationKey] = useState(0);
   const [releaseNotesPopoverHandle] = useState(() => PopoverCreateHandle());
   const suppressReleaseNotesFocusOpen = useRef(false);
@@ -244,11 +255,23 @@ function SidebarUpdateControl() {
     }
   }
 
-  const action = state ? resolveDesktopUpdateButtonAction(state) : "none";
-  const isDownloading = state?.status === "downloading";
+  const localStage = desktopStagedUpdate(state);
+  const action =
+    localStage?.status === "downloading"
+      ? "download"
+      : state
+        ? resolveDesktopUpdateButtonAction(state)
+        : "none";
+  const isDownloading = state?.status === "downloading" && state.background !== true;
   const localUpdateVersion =
     state && action !== "none" ? getDesktopUpdateDownloadedVersion(state) : null;
-  const everything = useUpdateEverything(localUpdateVersion, undefined, isConfirmingEverything);
+  const everything = useUpdateEverything(
+    localUpdateVersion,
+    undefined,
+    isConfirmingEverything,
+    localStage,
+  );
+  const retryStaging = useAtomCommand(serverEnvironment.stageServerUpdate);
   const checkProviderUpdates = useCheckProviderUpdates();
   const updateServer = useServerUpdate();
   const waitingForMirror = everything.machines.flatMap((machine) => {
@@ -484,6 +507,32 @@ function SidebarUpdateControl() {
     />
   );
 
+  const stagingRows = everything.rows;
+  const showStaging = stagingRows.some((row) => typeof row.readiness === "object");
+  if (run === null && !isDownloading && !showCheckIcon && showStaging) {
+    return (
+      <>
+        <SidebarStagedUpdateCapsule
+          rows={stagingRows}
+          canUpdate={everything.hasUpdates || localUpdateVersion !== null}
+          onUpdate={() => setIsConfirmingEverything(true)}
+          onRetry={(row) => {
+            if (typeof row.readiness !== "object") return;
+            const version = row.readiness.version;
+            if (row.app === "this-app" && window.desktopBridge) {
+              void downloadLocalUpdate(window.desktopBridge, { notifyDownloaded: false });
+            } else if (row.environmentId !== null) {
+              void retryStaging({
+                environmentId: row.environmentId,
+                input: { targetVersion: version, stageOnly: true, retryBackground: true },
+              });
+            }
+          }}
+        />
+        {confirmDialog}
+      </>
+    );
+  }
   let control: ReactNode = null;
   if (isElectron || runsEverything || isRunningEverything) {
     const statusIcon = (

@@ -13,9 +13,11 @@ import type {
   EnvironmentId,
   ServerInstallation,
   ServerSelfUpdateCapability,
+  StagedUpdate,
 } from "@t3tools/contracts";
 import {
   resolveServerUpdateOffer,
+  stagedUpdateLabel,
   serverUpdateFailureText,
   serverUpdateMissingMirror,
   serverUpdateMirrorVersionLabel,
@@ -101,6 +103,7 @@ function updateFailureMessage(error: unknown): string {
 }
 
 export interface ServerUpdateTarget {
+  readonly stagedUpdate?: StagedUpdate;
   readonly environmentId: EnvironmentId;
   readonly serverLabel: string;
   readonly selfUpdate: ServerSelfUpdateCapability | null;
@@ -318,7 +321,10 @@ export function ServerUpdateAction({
     config === undefined || channel !== undefined
       ? null
       : resolveServerUpdateOffer(config, requestedVersion, state);
-  const targetVersion = offer?.status === "available" ? offer.targetVersion : requestedVersion;
+  const targetVersion =
+    offer !== null && offer.status !== "waiting-for-mirror"
+      ? offer.targetVersion
+      : requestedVersion;
   const serverVersion = environment?.serverVersion;
   const sessionStateAtom = environmentSession.sessionStateAtom(environmentId);
   const canUpdate = useAtomValue(sessionStateAtom, canUpdateServer);
@@ -422,9 +428,11 @@ export function ServerUpdateAction({
       ? updatesInstall
         ? gt`Copy update command`
         : gt`Copy relaunch command`
-      : targetVersion !== requestedVersion
-        ? gt`Update to ${{ version: targetVersion }}`
-        : (label ?? gt({ context: "verb, updates the server" })`Update`);
+      : offer?.status === "ready"
+        ? gt`Install & restart`
+        : targetVersion !== requestedVersion
+          ? gt`Update to ${{ version: targetVersion }}`
+          : (label ?? gt({ context: "verb, updates the server" })`Update`);
   const onClick =
     manualCommand !== null
       ? () => copyToClipboard(manualCommand, { command: manualCommand })
@@ -451,15 +459,22 @@ export function ServerUpdateAction({
   }
 
   return (
-    <Button
-      size={size}
-      variant={variant}
-      className={className}
-      disabled={manualCommand === null && !canUpdate}
-      onClick={onClick}
-    >
-      {actionLabel}
-    </Button>
+    <div className="flex flex-col items-end gap-1">
+      <Button
+        size={size}
+        variant={variant}
+        className={className}
+        disabled={manualCommand === null && !canUpdate}
+        onClick={onClick}
+      >
+        {actionLabel}
+      </Button>
+      {selfUpdate !== null && channel === undefined ? (
+        <span className="text-muted-foreground text-xs">
+          {stagedUpdateLabel(offer?.stagedUpdate, messages)}
+        </span>
+      ) : null}
+    </div>
   );
 }
 

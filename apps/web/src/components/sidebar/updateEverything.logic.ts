@@ -13,6 +13,7 @@ import {
   type EnvironmentId,
   type ServerConfig,
   type ServerSelfUpdateCapability,
+  type StagedUpdate,
 } from "@t3tools/contracts";
 import { cliReleaseChannelOf, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
@@ -30,7 +31,7 @@ export interface UpdateEverythingMachine {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly serverConfig:
-    | (Pick<ServerConfig, "environment" | "managedPolicy" | "updateMirror"> & {
+    | (Pick<ServerConfig, "environment" | "managedPolicy" | "updateMirror" | "stagedUpdate"> & {
         readonly settings: Pick<ServerConfig["settings"], "continueThreadsAfterServerUpdate">;
       })
     | null;
@@ -77,6 +78,7 @@ export interface SkippedMachine {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly reason: string;
+  readonly mirror?: true;
 }
 
 // Desktop servers without the desktop control fd (older apps, WSL backends: wsl.exe cannot pass
@@ -101,8 +103,9 @@ export function resolveFleetTargetVersion(
  * release before it restarts, so no registry precheck runs here. */
 export function collectServerUpdateTargets(
   machines: ReadonlyArray<UpdateEverythingMachine>,
-  targetVersion: string,
+  fleetVersion: string,
   resolve: MessageResolver = m,
+  allowServerRelease = false,
 ): {
   readonly targets: ServerUpdateTarget[];
   readonly skipped: SkippedMachine[];
@@ -111,6 +114,9 @@ export function collectServerUpdateTargets(
   const skipped: SkippedMachine[] = [];
   for (const machine of machines) {
     const config = machine.serverConfig;
+    const targetVersion = allowServerRelease
+      ? resolveFleetTargetVersion(fleetVersion, config?.stagedUpdate?.version ?? null)
+      : fleetVersion;
     if (machine.hostedByThisApp) continue;
     if (
       config !== null &&
@@ -118,8 +124,13 @@ export function collectServerUpdateTargets(
     ) {
       continue;
     }
-    const skip = (reason: string) =>
-      skipped.push({ environmentId: machine.environmentId, label: machine.label, reason });
+    const skip = (reason: string, mirror?: true) =>
+      skipped.push({
+        environmentId: machine.environmentId,
+        label: machine.label,
+        reason,
+        ...(mirror === undefined ? {} : { mirror }),
+      });
     const unavailable = unavailableReason(machine, resolve);
     if (config === null || unavailable !== null) {
       skip(unavailable ?? resolve(msg("not connected")));
@@ -158,6 +169,7 @@ export function collectServerUpdateTargets(
     if (offer.status === "waiting-for-mirror") {
       skip(
         `${serverUpdateMirrorWaitingLabel(offer.mirror.organization, resolve)} · ${serverUpdateMirrorVersionLabel(offer.mirror.newestVersion, resolve)}`,
+        true,
       );
       continue;
     }
@@ -168,6 +180,7 @@ export function collectServerUpdateTargets(
       installation: config.environment.capabilities.serverInstallation,
       desktopAppUpdate,
       targetVersion: offer.targetVersion,
+      ...(offer.stagedUpdate === undefined ? {} : { stagedUpdate: offer.stagedUpdate }),
     };
     targets.push(target);
   }
@@ -788,13 +801,17 @@ export function getUpdateEverythingToastView(
 export interface UpdateEverythingPlan {
   readonly localVersion: string | null;
   readonly requestedVersion?: string;
+  readonly localStagedUpdate?: StagedUpdate | undefined;
   /** Machines whose servers this app hosts; this app's update restarts them. */
   readonly localMachines: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly label: string;
   }>;
   readonly servers: ReadonlyArray<
-    Pick<ServerUpdateTarget, "environmentId" | "serverLabel" | "selfUpdate" | "targetVersion">
+    Pick<
+      ServerUpdateTarget,
+      "environmentId" | "serverLabel" | "selfUpdate" | "targetVersion" | "stagedUpdate"
+    >
   >;
   readonly providerMachines: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
@@ -810,6 +827,7 @@ export interface UpdateEverythingRow {
   readonly app: "this-app" | "server" | "desktop-app" | null;
   readonly targetVersion?: string;
   readonly skipped: string | null;
+  readonly readiness?: StagedUpdate | "mirror" | undefined;
   readonly providers: ReadonlyArray<string>;
 }
 
@@ -1029,15 +1047,22 @@ export function describeUpdateEverything(
   };
   if (plan.localVersion) {
     if (plan.localMachines.length === 0) {
-      update(null, resolve(msg("This app")), { app: "this-app" });
+      update(null, resolve(msg("This app")), {
+        app: "this-app",
+        readiness: plan.localStagedUpdate,
+      });
     }
     for (const machine of plan.localMachines) {
-      update(machine.environmentId, machine.label, { app: "this-app" });
+      update(machine.environmentId, machine.label, {
+        app: "this-app",
+        readiness: plan.localStagedUpdate,
+      });
     }
   }
   for (const server of plan.servers) {
     update(server.environmentId, server.serverLabel, {
       app: server.selfUpdate === "desktop-managed" ? "desktop-app" : "server",
+      ...(server.stagedUpdate === undefined ? {} : { readiness: server.stagedUpdate }),
       ...(server.selfUpdate !== "desktop-managed" &&
       server.targetVersion !== (plan.requestedVersion ?? version)
         ? { targetVersion: server.targetVersion }
@@ -1048,7 +1073,10 @@ export function describeUpdateEverything(
     update(machine.environmentId, machine.label, { providers: machine.providers });
   }
   for (const machine of plan.skipped) {
-    update(machine.environmentId, machine.label, { skipped: machine.reason });
+    update(machine.environmentId, machine.label, {
+      skipped: machine.reason,
+      ...(machine.mirror === true ? { readiness: "mirror" as const } : {}),
+    });
   }
 
   return {
@@ -1056,5 +1084,19 @@ export function describeUpdateEverything(
     version,
     providerCount,
     rows: Array.from(rows.values()),
+  };
+}
+
+export function updateEverythingReadiness(rows: ReadonlyArray<UpdateEverythingRow>) {
+  const included = rows.filter((row) => row.app !== null || row.providers.length > 0);
+  const ready = included.filter(
+    (row) => typeof row.readiness === "object" && row.readiness.status === "ready",
+  ).length;
+  const waiting = rows.filter((row) => row.readiness === "mirror").length;
+  return {
+    ready,
+    total: included.length + waiting,
+    allReady: ready > 0 && ready === included.length,
+    waiting,
   };
 }

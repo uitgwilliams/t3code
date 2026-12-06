@@ -1,6 +1,10 @@
 import { useGT, useMessages } from "gt-react-native";
 import { useAtom, useAtomValue } from "@effect/atom-react";
-import { serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
+import {
+  resolveServerUpdateOffer,
+  serverUpdateFailureText,
+  stagedUpdateLabel,
+} from "@t3tools/client-runtime/state/server";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
@@ -34,9 +38,16 @@ export function OutdatedServerUpdateSection({
   const messages = useMessages();
   const describe = useAtomCommand(describeOutdatedServer, { reportFailure: false });
   const update = useAtomCommand(updateOutdatedServer, { reportFailure: false });
+  const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const state = useAtomValue(serverEnvironment.updateStateAtom(environmentId));
   const [checkResult, startCheck] = useAtom(environmentReleaseCheckAtom(environmentId));
   const release = releaseCheckValue(checkResult);
+  const offer =
+    config && release?.targetVersion && config.environment.serverVersion === release.fromVersion
+      ? resolveServerUpdateOffer(config, release.targetVersion, state)
+      : null;
+  const stage =
+    offer !== null && offer.status !== "waiting-for-mirror" ? offer.stagedUpdate : undefined;
   const checking = checkResult.waiting;
   // Starting an update replaces a failed check's message with the update's own state.
   const [checkErrorDismissed, setCheckErrorDismissed] = useState(false);
@@ -54,7 +65,12 @@ export function OutdatedServerUpdateSection({
   }
 
   function requestUpdate() {
-    const targetVersion = release?.targetVersion;
+    const targetVersion =
+      offer === null
+        ? release?.targetVersion
+        : offer.status === "waiting-for-mirror"
+          ? null
+          : offer.targetVersion;
     if (busy || !release || !targetVersion) return;
     Dialog.alert(
       gt`Update ${{ environment: label }}?`,
@@ -62,7 +78,10 @@ export function OutdatedServerUpdateSection({
       [
         { text: gt`Cancel`, style: "cancel" },
         {
-          text: gt({ context: "verb, install an update" })`Update`,
+          text:
+            offer?.status === "ready"
+              ? gt`Install & restart`
+              : gt({ context: "verb, install an update" })`Update`,
           onPress: () => {
             setCheckErrorDismissed(true);
             void update({
@@ -95,6 +114,11 @@ export function OutdatedServerUpdateSection({
                 : gt`No newer version is available yet.`
               : gt`This app needs a newer version of ${{ product: "T3 Code" }} on this machine.`}
         </Text>
+        {release?.targetVersion && state.status !== "running" ? (
+          <Text className="text-sm text-foreground-muted">
+            {stagedUpdateLabel(offer?.status === "waiting-for-mirror" ? "mirror" : stage, messages)}
+          </Text>
+        ) : null}
         {error || state.status === "failed" ? (
           <Text selectable accessibilityRole="alert" className="text-sm text-danger-foreground">
             {error ?? (state.status === "failed" ? serverUpdateFailureText(state, messages) : null)}
@@ -108,13 +132,15 @@ export function OutdatedServerUpdateSection({
         loading={checking}
         onPress={check}
       />
-      {release?.targetVersion ? (
+      {release?.targetVersion && offer?.status !== "waiting-for-mirror" ? (
         <SettingsActionRow
           icon="arrow.up.circle"
           label={
             state.status === "failed"
               ? gt`Retry update`
-              : gt`Update to ${{ version: release.targetVersion }}`
+              : offer?.status === "ready"
+                ? gt`Install & restart`
+                : gt`Update`
           }
           disabled={busy}
           loading={state.status === "running"}

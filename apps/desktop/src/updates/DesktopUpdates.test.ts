@@ -60,6 +60,123 @@ describe("DesktopUpdates", () => {
     }),
   );
 
+  it.effect("stages a same-track offer by default and lets Update join the download", () =>
+    Effect.gen(function* () {
+      const downloading = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        backgroundUpdateDownload: "default",
+        checkForUpdates: Effect.sync(() => harness.emit("update-available", { version: "1.2.4" })),
+        downloadUpdate: Deferred.succeed(downloading, undefined).pipe(
+          Effect.andThen(Deferred.await(finish)),
+          Effect.andThen(
+            Effect.sync(() => harness.emit("update-downloaded", { version: "1.2.4" })),
+          ),
+        ),
+      });
+      yield* Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        yield* updates.check("manual");
+        yield* Deferred.await(downloading);
+        const state = yield* updates.getState;
+        assert.equal(state.status, "downloading");
+        assert.isTrue(state.background);
+        assert.equal(harness.quitAndInstalls(), 0);
+        const download = yield* Effect.forkChild(updates.download, { startImmediately: true });
+        yield* Deferred.succeed(finish, undefined);
+        assert.isTrue((yield* Fiber.join(download)).completed);
+        assert.equal(harness.downloadCount(), 1);
+        assert.equal((yield* updates.getState).downloadedVersion, "1.2.4");
+        assert.equal(harness.quitAndInstalls(), 0);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("backs off after a background failure and can retry the same release inline", () =>
+    Effect.gen(function* () {
+      let failed = true;
+      const harness = makeHarness({
+        backgroundUpdateDownload: true,
+        checkForUpdates: Effect.sync(() => harness.emit("update-available", { version: "1.2.4" })),
+        downloadUpdate: Effect.suspend(() =>
+          failed
+            ? Effect.fail(
+                new ElectronUpdater.ElectronUpdaterDownloadUpdateError({
+                  channel: "latest",
+                  cause: new Error("download offline"),
+                }),
+              )
+            : Effect.sync(() => harness.emit("update-downloaded", { version: "1.2.4" })),
+        ),
+      });
+      yield* Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        const { changes } = yield* updates.subscribe;
+        const wait = yield* changes.pipe(
+          Stream.filter((state) => state.retryAt !== undefined),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* updates.check("manual");
+        yield* Fiber.join(wait);
+        yield* updates.check("manual");
+        assert.equal(harness.downloadCount(), 1);
+        failed = false;
+        assert.isTrue((yield* updates.download).completed);
+        assert.equal(harness.downloadCount(), 2);
+        assert.isUndefined((yield* updates.getState).retryAt);
+        assert.equal(harness.quitAndInstalls(), 0);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("leaves the release available for manual download after opting out", () => {
+    const harness = makeHarness({
+      backgroundUpdateDownload: false,
+      checkForUpdates: Effect.sync(() => harness.emit("update-available", { version: "1.2.4" })),
+    });
+    return Effect.gen(function* () {
+      const updates = yield* DesktopUpdates.DesktopUpdates;
+      yield* updates.configure;
+      yield* updates.check("manual");
+      assert.equal((yield* updates.getState).status, "available");
+      assert.equal(harness.downloadCount(), 0);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("replaces an older staged desktop release and recovers a removed archive", () => {
+    let published = "1.2.4";
+    const harness = makeHarness({
+      backgroundUpdateDownload: true,
+      checkForUpdates: Effect.sync(() => harness.emit("update-available", { version: published })),
+      downloadUpdate: Effect.sync(() => {
+        const downloadedFile = `/cache/${published}`;
+        harness.deletedFiles.delete(downloadedFile);
+        harness.emit("update-downloaded", { version: published, downloadedFile });
+      }),
+    });
+    return Effect.gen(function* () {
+      const updates = yield* DesktopUpdates.DesktopUpdates;
+      yield* updates.configure;
+      yield* updates.check("manual");
+      assert.isTrue((yield* updates.download).completed);
+      published = "1.2.5";
+      yield* updates.check("manual");
+      const replacement = yield* updates.download;
+      assert.equal(replacement.state.downloadedVersion, "1.2.5");
+      assert.equal(harness.downloadCount(), 2);
+      assert.equal(harness.quitAndInstalls(), 0);
+
+      harness.deletedFiles.add("/cache/1.2.5");
+      const result = yield* updates.install;
+      assert.isTrue(result.accepted);
+      assert.equal(harness.downloadCount(), 3);
+      assert.equal(harness.quitAndInstalls(), 1);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
   it.effect("re-checks an offered update without announcing it again", () => {
     const harness = makeHarness();
 

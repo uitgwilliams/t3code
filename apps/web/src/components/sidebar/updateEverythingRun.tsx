@@ -457,3 +457,13 @@ export function startDesktopUpdateLaunchNotice(): () => void {
     { immediate: true },
   );
 }
+
+export const updateEverythingDialogRequestAtom = Atom.make(0).pipe(
+  Atom.withLabel("update-everything-dialog"),
+);
+
+export function openUpdateEverythingDialog(): void {
+  if (appAtomRegistry.get(updateEverythingRunAtom) === null) {
+    appAtomRegistry.update(updateEverythingDialogRequestAtom, (request) => request + 1);
+  }
+}

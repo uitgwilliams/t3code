@@ -14,7 +14,7 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
-import { serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
+import { serverUpdateFailureText, stagedUpdateLabel } from "@t3tools/client-runtime/state/server";
 import {
   AuthEnvironmentMaintainScope,
   AuthOrchestrationReadScope,
@@ -43,7 +43,7 @@ import { Icon } from "../../ui/Icon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { ActionRow, ConfirmRow, Note, TextBlock } from "./controls.tsx";
-import { checkEnvironmentUpdate } from "./environmentUpdate.ts";
+import { checkEnvironmentUpdate, environmentUpdateOffer } from "./environmentUpdate.ts";
 
 function failureText(
   result: AtomCommandResult<unknown, unknown>,
@@ -186,6 +186,15 @@ export function ServerUpdateSection(props: {
   const updatesDenial = managedUpdatesDenial(managedPolicy, m);
   const running = state.status === "running";
   const release = check !== null && check.fromVersion === version ? check : null;
+  const offer = environmentUpdateOffer(config, release?.targetVersion, state);
+  const target =
+    offer === null
+      ? release?.targetVersion
+      : offer.status === "waiting-for-mirror"
+        ? null
+        : offer.targetVersion;
+  const stage =
+    offer === null || offer.status === "waiting-for-mirror" ? undefined : offer.stagedUpdate;
   const canUpdate = props.outdated
     ? true
     : props.connected &&
@@ -260,7 +269,12 @@ export function ServerUpdateSection(props: {
             ? undefined
             : m(msg`Managed by ${{ organization: managedPolicy.organization }}.`),
           updatesDenial,
-          updatesDenial === undefined ? status : undefined,
+          updatesDenial === undefined && !running && (offer !== null || target != null)
+            ? stagedUpdateLabel(offer?.status === "waiting-for-mirror" ? "mirror" : stage, m)
+            : updatesDenial === undefined
+              ? status
+              : undefined,
+          stage?.status === "failed" ? stage.message : undefined,
           notice,
           capabilities?.serverSelfUpdate === "desktop-managed"
             ? m(msg("The desktop app on this machine closes and relaunches to update."))
@@ -280,7 +294,7 @@ export function ServerUpdateSection(props: {
           tone="danger"
         />
       ) : null}
-      {updatesDenial !== undefined ? null : (
+      {updatesDenial !== undefined || config?.updateMirror !== undefined ? null : (
         <ActionRow
           icon="arrow.clockwise"
           title={m(msg("Check for updates"))}
@@ -290,19 +304,38 @@ export function ServerUpdateSection(props: {
           onPress={() => void runCheck()}
         />
       )}
-      {release?.targetVersion != null && canUpdate && updatesDenial === undefined ? (
+      {stage?.status === "failed" && canUpdate && updatesDenial === undefined ? (
+        <ActionRow
+          icon="arrow.clockwise"
+          title={m(msg("Retry now"))}
+          disabled={busy !== null || running}
+          onPress={() => {
+            setBusy("check");
+            void runAtomCommand(appAtomRegistry, serverEnvironment.stageServerUpdate, {
+              environmentId: props.environmentId,
+              input: { targetVersion: stage.version, stageOnly: true, retryBackground: true },
+            }).then((result) => {
+              setBusy(null);
+              setError(failureText(result, mNow));
+            });
+          }}
+        />
+      ) : null}
+      {target != null && version !== null && canUpdate && updatesDenial === undefined ? (
         <ConfirmRow
           icon="arrow.up.circle"
           title={
-            state.status === "failed"
-              ? m(msg("Retry update"))
-              : m(msg`Update to ${{ version: release.targetVersion }}`)
+            offer?.status === "ready"
+              ? m(msg("Install & restart"))
+              : state.status === "failed"
+                ? m(msg("Retry update"))
+                : m(msg("Update"))
           }
           confirmTitle={m(
             msg("Tap again to update and restart. Running threads may be interrupted."),
           )}
           disabled={busy !== null || running}
-          onConfirm={() => void runUpdate(release.targetVersion!, release.fromVersion)}
+          onConfirm={() => void runUpdate(target, version)}
         />
       ) : null}
     </GroupedSection>

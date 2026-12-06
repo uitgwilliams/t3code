@@ -1,3 +1,5 @@
+import { resolveServerUpdateOffer, stagedUpdateLabel } from "@t3tools/client-runtime/state/server";
+import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { SessionPermissions } from "./SessionPermissions";
 import {
@@ -200,6 +202,16 @@ export function SavedBackendListRow({
   const { copyToClipboard: copyMcpUrl } = useCopyMcpUrl();
   const versionMismatch = resolveServerConfigVersionMismatch(environment.serverConfig, messages);
   const serverUpdateState = useAtomValue(serverEnvironment.updateStateAtom(environmentId));
+  const config = environment.serverConfig;
+  const requestedUpdate =
+    versionMismatch?.clientVersion ??
+    (window.desktopBridge ? undefined : config?.stagedUpdate?.version);
+  const offer =
+    config &&
+    requestedUpdate !== undefined &&
+    managedUpdatesDenial(config.managedPolicy, messages) === undefined
+      ? resolveServerUpdateOffer(config, requestedUpdate, serverUpdateState)
+      : undefined;
   const resumingServerUpdate =
     serverUpdateState.status === "running" && serverUpdateState.stage === "resuming";
   const status = savedBackendStatus(environment, messages);
@@ -246,7 +258,13 @@ export function SavedBackendListRow({
     environmentTransportLabel(environment, connectedTarget, messages),
     // The headline below names the failure in full.
     diagnosis ? null : resumingServerUpdate ? gt`Restarting` : status.text,
-    enabled && versionMismatch ? serverVersion : null,
+    enabled && (versionMismatch || offer) ? serverVersion : null,
+    enabled && offer !== undefined
+      ? stagedUpdateLabel(
+          offer.status === "waiting-for-mirror" ? "mirror" : offer.stagedUpdate,
+          messages,
+        )
+      : null,
   ]
     .filter((value): value is string => value !== null)
     .join(" · ");
@@ -254,7 +272,7 @@ export function SavedBackendListRow({
   const showUpdateAction =
     enabled &&
     isConnected &&
-    versionMismatch !== null &&
+    requestedUpdate !== undefined &&
     (serverUpdateState.status === "idle" || serverUpdateState.status === "failed");
 
   const statusTooltip = `${
@@ -419,7 +437,7 @@ export function SavedBackendListRow({
           selfUpdate={resolveServerSelfUpdateCapability(environment.serverConfig)}
           installation={environment.serverConfig?.environment.capabilities.serverInstallation}
           desktopAppUpdate={supportsDesktopAppUpdate(environment.serverConfig)}
-          targetVersion={versionMismatch.clientVersion}
+          targetVersion={requestedUpdate}
           label={serverUpdateState.status === "failed" ? gt`Retry update` : gt`Update`}
           appearance="icon"
         />

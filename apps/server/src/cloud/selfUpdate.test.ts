@@ -1,6 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import type { ManagedPolicyDocument } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  type ManagedPolicyDocument,
+  type StagedUpdate,
+} from "@t3tools/contracts";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -9,6 +14,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -28,6 +34,7 @@ interface HarnessOptions {
   readonly managed?: boolean;
   readonly launcherProtocol?: 3 | typeof SERVICE_LAUNCHER_PROTOCOL;
   readonly preflight?: "ready" | "blocked";
+  readonly preflightVersion?: string;
   readonly preflightDuration?: Duration.Input;
   readonly preflightStarted?: Deferred.Deferred<void>;
   readonly beforeDownload?: Effect.Effect<void>;
@@ -35,10 +42,20 @@ interface HarnessOptions {
   readonly requestUpdate?: ServiceLauncherClient.ServiceLauncherClient["Service"]["requestUpdate"];
   readonly desktopAppUpdate?: DesktopAppUpdate.DesktopAppUpdate["Service"];
   readonly policy?: ManagedPolicyDocument;
+  readonly background?: {
+    readonly enabled?: () => boolean;
+    readonly newestVersion?: () => string | undefined;
+    readonly recheck?: Stream.Stream<void>;
+  };
 }
 
 const archiveBytes = new TextEncoder().encode("not really a tarball");
-const releaseHttpClient = (order: string[], urls: string[], beforeDownload?: Effect.Effect<void>) =>
+const releaseHttpClient = (
+  order: string[],
+  urls: string[],
+  beforeDownload?: Effect.Effect<void>,
+  newerVersion?: string,
+) =>
   HttpClient.make((request) =>
     Effect.gen(function* () {
       urls.push(request.url);
@@ -50,9 +67,11 @@ const releaseHttpClient = (order: string[], urls: string[], beforeDownload?: Eff
         const hex = Array.from(new Uint8Array(digest), (byte) =>
           byte.toString(16).padStart(2, "0"),
         ).join("");
+        const requestedVersion = request.url.split("/").at(-2)?.slice(1);
+        const version = requestedVersion === newerVersion ? (newerVersion ?? "1.1.0") : "1.1.0";
         return HttpClientResponse.fromWeb(
           request,
-          new Response(`${hex}  t3-1.1.0-linux-x64.tar.gz\n`),
+          new Response(`${hex}  t3-${version}-linux-x64.tar.gz\n`),
         );
       }
       if (beforeDownload) yield* beforeDownload;
@@ -121,10 +140,11 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
         // Like a release, report back the launcher protocol the server named.
         const named = input.args[input.args.indexOf("--launcher-protocol") + 1];
         preflightProtocols.push(named);
+        const version = options.preflightVersion ?? "1.1.0";
         const result =
           options.preflight === "blocked"
-            ? { status: "blocked", version: "1.1.0", reason: "local update required" }
-            : { status: "ready", version: "1.1.0", launcherProtocol: Number(named) };
+            ? { status: "blocked", version, reason: "local update required" }
+            : { status: "ready", version, launcherProtocol: Number(named) };
         return {
           stdout: JSON.stringify(result),
           stderr: "",
@@ -153,7 +173,37 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   const config = yield* ServerConfig.ServerConfig.pipe(
     Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
   );
-  const selfUpdate = yield* ServerSelfUpdate.make().pipe(
+  const runtimeContext = yield* Layer.build(
+    Layer.merge(
+      ServerConfig.layer({ ...config, mode: options.mode ?? "web" }),
+      ManagedPolicy.layerTest(options.policy),
+    ),
+  );
+  const stagedUpdate = yield* SubscriptionRef.make<StagedUpdate | undefined>(undefined);
+  const selfUpdate = yield* ServerSelfUpdate.make(
+    options.background === undefined
+      ? undefined
+      : {
+          state: stagedUpdate,
+          ...(options.background.recheck === undefined
+            ? {}
+            : { recheck: options.background.recheck }),
+          settings: Effect.sync(() => ({
+            ...DEFAULT_SERVER_SETTINGS,
+            backgroundUpdateDownload: options.background?.enabled?.() ?? true,
+          })),
+          npmRelease: {
+            get: () =>
+              Effect.sync(() => {
+                const version =
+                  options.background?.newestVersion === undefined
+                    ? "1.1.0"
+                    : options.background.newestVersion();
+                return version === undefined ? null : { version };
+              }),
+          },
+        },
+  ).pipe(
     Effect.provideService(ProcessRunner.ProcessRunner, runner),
     Effect.provideService(ServiceLauncherClient.ServiceLauncherClient, launcher),
     Effect.provideService(
@@ -165,18 +215,14 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
     ),
     Effect.provideService(
       HttpClient.HttpClient,
-      options.httpClient ?? releaseHttpClient(order, urls, options.beforeDownload),
+      options.httpClient ??
+        releaseHttpClient(order, urls, options.beforeDownload, options.preflightVersion),
     ),
     Effect.provideService(HostProcess.Platform, "linux"),
     Effect.provideService(HostProcess.Architecture, "x64"),
-    Effect.provide(
-      Layer.merge(
-        ServerConfig.layer({ ...config, mode: options.mode ?? "web" }),
-        ManagedPolicy.layerTest(options.policy),
-      ),
-    ),
+    Effect.provide(runtimeContext),
   );
-  return { selfUpdate, order, urls, baseDir, preflightProtocols };
+  return { selfUpdate, order, urls, baseDir, preflightProtocols, stagedUpdate };
 });
 
 it.layer(NodeServices.layer)("server self update", (it) => {
@@ -356,6 +402,230 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       expect(order).toEqual(["download", "extract", "preflight"]);
       expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
       expect(order).toEqual(["download", "extract", "preflight", "preflight", "accept"]);
+    }),
+  );
+
+  const awaitStaged = (
+    staged: SubscriptionRef.SubscriptionRef<StagedUpdate | undefined>,
+    status: StagedUpdate["status"] | undefined,
+  ) =>
+    SubscriptionRef.changes(staged).pipe(
+      Stream.filter((event) => event?.status === status),
+      Stream.runHead,
+      Effect.map((result) => (result._tag === "Some" ? result.value : undefined)),
+    );
+
+  it.effect("clears background readiness after a defect and stages again on recheck", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const defect = yield* Deferred.make<void>();
+      const rechecks = yield* Queue.unbounded<void>();
+      let attempts = 0;
+      const { stagedUpdate, order } = yield* makeHarness({
+        background: { recheck: Stream.fromQueue(rechecks) },
+        beforeDownload: Effect.suspend(() => {
+          attempts += 1;
+          return attempts === 1
+            ? Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(defect)),
+                Effect.andThen(Effect.die(new Error("fixture download defect"))),
+              )
+            : Effect.void;
+        }),
+      });
+      yield* Deferred.await(started);
+      expect(yield* SubscriptionRef.get(stagedUpdate)).toMatchObject({ status: "downloading" });
+      yield* Deferred.succeed(defect, undefined);
+      yield* awaitStaged(stagedUpdate, undefined);
+
+      yield* Queue.offer(rechecks, undefined);
+      expect(yield* awaitStaged(stagedUpdate, "ready")).toEqual({
+        version: "1.1.0",
+        status: "ready",
+      });
+      expect(order).toEqual(["download", "extract", "preflight"]);
+    }),
+  );
+
+  it.effect("attaches a user update to background preparation and restarts only on request", () =>
+    Effect.gen(function* () {
+      const downloadStarted = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const { selfUpdate, order, stagedUpdate } = yield* makeHarness({
+        background: {},
+        beforeDownload: Deferred.succeed(downloadStarted, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        ),
+      });
+      yield* Deferred.await(downloadStarted);
+      expect(yield* SubscriptionRef.get(stagedUpdate)).toMatchObject({
+        version: "1.1.0",
+        status: "downloading",
+      });
+      expect(order).toEqual([]);
+      const update = yield* selfUpdate.update({ targetVersion: "1.1.0" }).pipe(Effect.forkScoped);
+      yield* Deferred.succeed(release, undefined);
+      expect((yield* Fiber.join(update)).updateId).toBe("launcher-id");
+      expect(order).toEqual(["download", "extract", "preflight", "accept"]);
+    }),
+  );
+
+  it.effect(
+    "cancels preparation for an older target when the user updates to a newer release",
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const stopped = yield* Deferred.make<void>();
+        let attempts = 0;
+        const { selfUpdate, order } = yield* makeHarness({
+          background: {},
+          preflightVersion: "1.1.1",
+          beforeDownload: Effect.suspend(() => {
+            attempts += 1;
+            return attempts === 1
+              ? Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),
+                )
+              : Effect.void;
+          }),
+        });
+        yield* Deferred.await(started);
+        expect((yield* selfUpdate.update({ targetVersion: "1.1.1" })).updateId).toBe("launcher-id");
+        expect(yield* Deferred.isDone(stopped)).toBe(true);
+        expect(attempts).toBe(2);
+        expect(order).toEqual(["download", "extract", "preflight", "accept"]);
+      }),
+  );
+
+  it.effect(
+    "installs the verified background runtime without repeating preflight or downloading",
+    () =>
+      Effect.gen(function* () {
+        const { selfUpdate, order, stagedUpdate } = yield* makeHarness({ background: {} });
+        yield* awaitStaged(stagedUpdate, "ready");
+        expect(order).toEqual(["download", "extract", "preflight"]);
+        expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
+        expect(order).toEqual(["download", "extract", "preflight", "accept"]);
+      }),
+  );
+
+  it.effect.each([
+    "opted out",
+    "managed off",
+    "cross-track",
+    "manual host",
+    "desktop-managed",
+  ] as const)("skips background preparation when %s", (condition) =>
+    Effect.gen(function* () {
+      const { urls, stagedUpdate } = yield* makeHarness({
+        background: {
+          enabled: () => condition !== "opted out",
+          newestVersion: () => (condition === "cross-track" ? "2.0.0-nightly.20261206.1" : "1.1.0"),
+        },
+        mode: condition === "desktop-managed" ? "desktop" : "web",
+        managed: condition !== "manual host",
+        ...(condition === "managed off"
+          ? {
+              policy: {
+                schemaVersion: 1,
+                organization: "UIT",
+                limits: { updates: { mode: "off" } },
+              } satisfies ManagedPolicyDocument,
+            }
+          : {}),
+      });
+      yield* TestClock.adjust("10 minutes");
+      expect(yield* SubscriptionRef.get(stagedUpdate)).toBeUndefined();
+      expect(urls).toEqual([]);
+    }),
+  );
+
+  it.effect("waits for the configured mirror and stages after it publishes", () =>
+    Effect.gen(function* () {
+      const read = yield* Deferred.make<void>();
+      const mirrorChanges = yield* Queue.unbounded<void>();
+      const urls: string[] = [];
+      let mirrorVersion: string | undefined;
+      const client = releaseHttpClient([], urls).pipe(
+        HttpClient.transform((response, request) => {
+          if (!request.url.includes(".yml")) return response;
+          urls.push(request.url);
+          return Deferred.succeed(read, undefined).pipe(
+            Effect.as(
+              HttpClientResponse.fromWeb(
+                request,
+                new Response(mirrorVersion === undefined ? "" : `version: ${mirrorVersion}`),
+              ),
+            ),
+          );
+        }),
+      );
+      const { stagedUpdate } = yield* makeHarness({
+        background: {
+          recheck: Stream.fromQueue(mirrorChanges),
+          newestVersion: () => {
+            throw new Error("unexpected public lookup");
+          },
+        },
+        httpClient: client,
+        policy: {
+          schemaVersion: 1,
+          organization: "UIT",
+          limits: { updates: { mode: "auto", feedUrl: "https://mirror.example/feed" } },
+        },
+      });
+      yield* Deferred.await(read);
+      expect(
+        urls.every((url) => url.startsWith("https://mirror.example/feed/") && url.includes(".yml")),
+      ).toBe(true);
+      expect(yield* SubscriptionRef.get(stagedUpdate)).toBeUndefined();
+      mirrorVersion = "1.1.0";
+      yield* Queue.offer(mirrorChanges, undefined);
+      expect(yield* awaitStaged(stagedUpdate, "ready")).toEqual({
+        version: "1.1.0",
+        status: "ready",
+      });
+      expect(urls.some((url) => url.endsWith(".tar.gz"))).toBe(true);
+      expect(urls.every((url) => url.startsWith("https://mirror.example/feed/"))).toBe(true);
+    }),
+  );
+
+  it.effect("backs off after a failed download and allows Retry now without a restart", () =>
+    Effect.gen(function* () {
+      const order: string[] = [];
+      let unavailable = true;
+      let downloads = 0;
+      const client = releaseHttpClient(order, []).pipe(
+        HttpClient.transform((response, request) => {
+          if (!request.url.endsWith(".tar.gz")) return response;
+          downloads += 1;
+          return unavailable
+            ? Effect.succeed(HttpClientResponse.fromWeb(request, new Response("", { status: 403 })))
+            : response;
+        }),
+      );
+      const harness = yield* makeHarness({ background: {}, httpClient: client });
+      expect(yield* awaitStaged(harness.stagedUpdate, "failed")).toMatchObject({
+        version: "1.1.0",
+        status: "failed",
+        message: expect.stringContaining("HTTP 403"),
+        retryAt: expect.any(String),
+      });
+      yield* TestClock.adjust("4 minutes");
+      expect(downloads).toBe(1);
+      unavailable = false;
+      yield* harness.selfUpdate.update({
+        targetVersion: "1.1.0",
+        stageOnly: true,
+        retryBackground: true,
+      });
+      expect(yield* SubscriptionRef.get(harness.stagedUpdate)).toEqual({
+        version: "1.1.0",
+        status: "ready",
+      });
+      expect(downloads).toBe(2);
+      expect(harness.order).toEqual(["extract", "preflight"]);
     }),
   );
 

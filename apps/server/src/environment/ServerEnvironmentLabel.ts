@@ -182,7 +182,7 @@ const resolveFriendlyHostLabel = Effect.fn("resolveFriendlyHostLabel")(function*
   return null;
 });
 
-const isWsl = Effect.fn("isWsl")(function* () {
+export const isWsl = Effect.fn("isWsl")(function* () {
   if ((yield* HostProcess.Platform) !== "linux") {
     return false;
   }

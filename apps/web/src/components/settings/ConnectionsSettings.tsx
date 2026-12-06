@@ -313,11 +313,13 @@ function ConnectionsSettingsContent({
     ({ environment, updateState }): ServerUpdateTarget[] => {
       const config = environment.serverConfig;
       const mismatch = resolveServerConfigVersionMismatch(config, m);
+      const requestedVersion =
+        mismatch?.clientVersion ?? (desktopBridge ? undefined : config?.stagedUpdate?.version);
       const selfUpdate = resolveServerSelfUpdateCapability(environment.serverConfig);
       const desktopAppUpdate = supportsDesktopAppUpdate(environment.serverConfig);
       if (
         !config ||
-        !mismatch ||
+        requestedVersion === undefined ||
         updateState.status === "running" ||
         !environment.entry.enabled ||
         environment.connection.phase !== "connected" ||
@@ -327,7 +329,7 @@ function ConnectionsSettingsContent({
       ) {
         return [];
       }
-      const offer = resolveServerUpdateOffer(config, mismatch.clientVersion, updateState);
+      const offer = resolveServerUpdateOffer(config, requestedVersion, updateState);
       if (offer.status === "waiting-for-mirror") return [];
       return [
         {
@@ -433,6 +435,9 @@ function ConnectionsSettingsContent({
     m,
   );
   const primaryVersionMismatch = resolveServerConfigVersionMismatch(primaryServerConfig, m);
+  const primaryTargetVersion =
+    primaryVersionMismatch?.clientVersion ??
+    (desktopBridge ? undefined : primaryServerConfig?.stagedUpdate?.version);
   const primaryServerUpdateState = useAtomValue(
     serverEnvironment.updateStateAtom(primaryEnvironmentId),
   );
@@ -1361,7 +1366,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                   )
                 }
                 control={
-                  primaryVersionMismatch &&
+                  primaryTargetVersion !== undefined &&
                   primaryEnvironmentId !== null &&
                   primaryServerUpdateState.status !== "running" ? (
                     <ServerUpdateAction
@@ -1377,11 +1382,11 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                         primaryServerConfig?.environment.capabilities.serverInstallation
                       }
                       desktopAppUpdate={supportsDesktopAppUpdate(primaryServerConfig)}
-                      targetVersion={primaryVersionMismatch.clientVersion}
+                      targetVersion={primaryTargetVersion}
                       label={
                         primaryServerUpdateState.status === "failed"
                           ? gt`Retry update`
-                          : gt`Update to ${{ version: primaryVersionMismatch.clientVersion }}`
+                          : gt`Update to ${{ version: primaryTargetVersion }}`
                       }
                     />
                   ) : primaryServerUpdateState.status === "idle" && primaryServerConfig ? (

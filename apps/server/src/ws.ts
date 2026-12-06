@@ -1,3 +1,4 @@
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import {
   AgentToolsListError,
   GitCommandError,
@@ -376,6 +377,7 @@ export const withLateConfigDiscovery = <E, R>(
   remoteOpenTargets: Pick<RemoteOpenTargets.RemoteOpenTargets["Service"], "resolveTargets">,
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
   updateMirrorChanges: ServerEnvironment.ServerEnvironment["Service"]["updateMirrorChanges"] = Stream.empty,
+  stagedUpdateChanges: Stream.Stream<ClientServerConfig["stagedUpdate"]> = Stream.empty,
 ) => {
   const lateEditorConfig = Stream.fromEffect(launcher.resolveAvailableEditors()).pipe(
     Stream.filter(
@@ -415,7 +417,13 @@ export const withLateConfigDiscovery = <E, R>(
   const mirrorUpdates = updateMirrorChanges.pipe(
     Stream.map((updateMirror) => ({ type: "updateMirrorResolved" as const, updateMirror })),
   );
-  return Stream.merge(liveUpdates, Stream.merge(discoveries, mirrorUpdates)).pipe(
+  const stagingUpdates = stagedUpdateChanges.pipe(
+    Stream.map((stagedUpdate) => ({ type: "stagingResolved" as const, stagedUpdate })),
+  );
+  return Stream.merge(
+    liveUpdates,
+    Stream.merge(Stream.merge(discoveries, mirrorUpdates), stagingUpdates),
+  ).pipe(
     Stream.mapAccum(
       (): ClientServerConfig => config,
       (current, event): readonly [ClientServerConfig, ReadonlyArray<ServerConfigStreamEvent>] => {
@@ -439,6 +447,17 @@ export const withLateConfigDiscovery = <E, R>(
               return [current, []];
             }
             const next = { ...current, directEndpoints: event.endpoints };
+            return [next, [{ version: 1, type: "snapshot", config: next }]];
+          }
+          case "stagingResolved": {
+            if (JSON.stringify(current.stagedUpdate) === JSON.stringify(event.stagedUpdate)) {
+              return [current, []];
+            }
+            const { stagedUpdate: _previous, ...rest } = current;
+            const next =
+              event.stagedUpdate === undefined
+                ? rest
+                : { ...rest, stagedUpdate: event.stagedUpdate };
             return [next, [{ version: 1, type: "snapshot", config: next }]];
           }
           case "updateMirrorResolved": {
@@ -2096,6 +2115,7 @@ export const layerWsRpc = (
           currentSettings,
           environment,
           updateMirror,
+          stagedUpdate,
           auth,
           scratchWorkspaceRoot,
           lastEventLoopStall,
@@ -2108,6 +2128,10 @@ export const layerWsRpc = (
             currentSettings: serverSettings.getSettings,
             environment: serverEnvironment.getDescriptor,
             updateMirror: serverEnvironment.getUpdateMirror ?? Effect.undefined,
+            stagedUpdate:
+              serverEnvironment.stagedUpdate === undefined
+                ? Effect.undefined
+                : SubscriptionRef.get(serverEnvironment.stagedUpdate),
             auth: serverAuth.getDescriptor(),
             scratchWorkspaceRoot: managedFolders.scratchRoot,
             lastEventLoopStall: eventLoopMonitor.latestNoticeableStall,
@@ -2188,6 +2212,7 @@ export const layerWsRpc = (
             ? {}
             : { managedPolicy: serverSettings.managedPolicy }),
           ...(updateMirror === undefined ? {} : { updateMirror }),
+          ...(stagedUpdate === undefined ? {} : { stagedUpdate }),
           shellResumeCompletionMarker: true,
           shellThreadFamilies: true,
           threadLinkMetadata: true,
@@ -4084,6 +4109,9 @@ export const layerWsRpc = (
                 { resolveTargets: () => remoteOpenTargets.resolveSettledTargets() },
                 { resolve: () => Fiber.join(directResult) },
                 serverEnvironment.updateMirrorChanges,
+                serverEnvironment.stagedUpdate === undefined
+                  ? Stream.empty
+                  : SubscriptionRef.changes(serverEnvironment.stagedUpdate),
               );
               const events = Stream.concat(
                 rpcInitialItems([

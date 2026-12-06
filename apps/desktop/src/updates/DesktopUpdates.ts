@@ -11,11 +11,13 @@ import {
 } from "@t3tools/contracts";
 import { errorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -45,7 +47,13 @@ import {
   normalizeDesktopUpdateReleaseNotes,
   releaseNotesOfOfferedVersion,
 } from "./releaseNotes.ts";
-import { desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
+import {
+  cliReleaseChannelOf,
+  crossesReleaseTrack,
+  desktopUpdateChannelOf,
+  updateDownloadRetryDelayMs,
+} from "@t3tools/shared/cliRelease";
+import { readBackgroundUpdatePreference } from "@t3tools/shared/serverSettings";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import {
   createInitialDesktopUpdateState,
@@ -345,7 +353,7 @@ function shouldBroadcastDownloadProgress(
 
   const previousStep = Math.floor(currentPercent / 10);
   const nextStep = Math.floor(nextPercent / 10);
-  return nextStep !== previousStep || nextPercent === 100;
+  return nextStep !== previousStep || (nextPercent === 100 && currentPercent !== 100);
 }
 
 function getAutoUpdateDisabledReason(args: {
@@ -400,6 +408,13 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
   const policy = yield* DesktopUpdatePolicy.DesktopUpdatePolicy;
+  const scope = yield* Effect.scope;
+  let backgroundDownload: Fiber.Fiber<{ accepted: boolean; completed: boolean }> | undefined;
+  let backgroundAttempts = 0;
+  const backgroundEnabled = fileSystem.readFileString(environment.serverSettingsPath).pipe(
+    Effect.map(readBackgroundUpdatePreference),
+    Effect.orElseSucceed(() => true),
+  );
   // Any user can set the mock flag, so it never replaces an administrator's update source.
   const mockUpdates = config.mockUpdates && policy.message === null;
 
@@ -615,7 +630,7 @@ export const make = Effect.gen(function* () {
     if (yield* Ref.get(desktopState.quitting)) return false;
     if (!(yield* Ref.get(updaterConfiguredRef))) return false;
 
-    const state = yield* Ref.get(updateStateRef);
+    let state = yield* Ref.get(updateStateRef);
     // A configured updater is disabled only by a channel the managed policy blocks.
     if (state.status === "disabled") return false;
     if (state.status === "downloading") {
@@ -632,6 +647,9 @@ export const make = Effect.gen(function* () {
     }
 
     const check = Effect.gen(function* () {
+      if (state.downloadedVersion !== null && (yield* downloadedFileMissing)) {
+        state = yield* updateState(reduceDesktopUpdateStateOnDownloadLost);
+      }
       // An offer stays on screen while re-checking, so finding it again changes nothing.
       if (!isOffered(state)) {
         yield* setState(reduceDesktopUpdateStateOnCheckStart(state, yield* currentIsoTimestamp));
@@ -664,12 +682,15 @@ export const make = Effect.gen(function* () {
       );
     });
 
-    return yield* actionReservation === "held"
-      ? check
-      : check.pipe(
-          Effect.onInterrupt(() => setState(state)),
-          Effect.ensuring(finishUpdateAction("check")),
-        );
+    if (actionReservation === "held") return yield* check;
+    const checked = yield* check.pipe(
+      Effect.onInterrupt(() => setState(state)),
+      Effect.ensuring(finishUpdateAction("check")),
+    );
+    if (reason !== "install" && !(yield* Ref.get(lastCheckFailedRef))) {
+      yield* startBackgroundDownload();
+    }
+    return checked;
   });
 
   const failDownload = Effect.fn("desktop.updates.failDownload")(function* (message: string) {
@@ -681,7 +702,23 @@ export const make = Effect.gen(function* () {
   const downloadAvailableUpdate = Effect.fn("desktop.updates.downloadAvailableUpdate")(function* (
     refresh: boolean,
     minimumVersion?: string,
+    background = false,
   ) {
+    if (
+      !background &&
+      backgroundDownload !== undefined &&
+      backgroundDownload.pollUnsafe() === undefined
+    ) {
+      const joined = yield* Fiber.join(backgroundDownload);
+      if (joined.completed) return joined;
+    }
+    if (
+      !background &&
+      minimumVersion === undefined &&
+      (yield* Ref.get(updateStateRef)).status === "downloaded"
+    ) {
+      return { accepted: true, completed: true };
+    }
     const admission = yield* Effect.scoped(
       admitAfterCheck(
         Effect.gen(function* () {
@@ -743,7 +780,11 @@ export const make = Effect.gen(function* () {
       if (state.status !== "available") {
         return { accepted: true, completed: false };
       }
-      yield* setState(reduceDesktopUpdateStateOnDownloadStart(state));
+      const { background: _background, retryAt: _retryAt, ...offer } = state;
+      yield* setState({
+        ...reduceDesktopUpdateStateOnDownloadStart(offer),
+        ...(background ? { background: true } : {}),
+      });
       yield* electronUpdater.setDisableDifferentialDownload(
         isArm64HostRunningIntelBuild(environment.runtimeInfo),
       );
@@ -755,9 +796,17 @@ export const make = Effect.gen(function* () {
         ElectronUpdaterDownloadUpdateError: Effect.fn("desktop.updates.handleDownloadFailure")(
           function* (error) {
             const cause = describeUpdateErrorCause(error.cause);
-            yield* updateState((current) =>
-              reduceDesktopUpdateStateOnDownloadFailure(current, `${error.message} ${cause}`),
-            );
+            const now = yield* Clock.currentTimeMillis;
+            yield* updateState((current) => ({
+              ...reduceDesktopUpdateStateOnDownloadFailure(current, `${error.message} ${cause}`),
+              ...(background
+                ? {
+                    retryAt: DateTime.formatIso(
+                      DateTime.makeUnsafe(now + updateDownloadRetryDelayMs(backgroundAttempts)),
+                    ),
+                  }
+                : {}),
+            }));
             yield* logUpdaterError(error.message, {
               errorTag: error._tag,
               cause,
@@ -792,6 +841,33 @@ export const make = Effect.gen(function* () {
       Effect.ensuring(finishUpdateAction("download")),
     );
   });
+
+  const startBackgroundDownload = Effect.fn("desktop.updates.startBackgroundDownload")(
+    function* () {
+      if (backgroundDownload !== undefined && backgroundDownload.pollUnsafe() === undefined) return;
+      const state = yield* Ref.get(updateStateRef);
+      const version = state.availableVersion;
+      if (
+        !state.enabled ||
+        state.status !== "available" ||
+        version === null ||
+        cliReleaseChannelOf(environment.appVersion) === "preview" ||
+        cliReleaseChannelOf(version) !== cliReleaseChannelOf(environment.appVersion) ||
+        crossesReleaseTrack(environment.appVersion, version) ||
+        compareSemverVersions(version, environment.appVersion) <= 0 ||
+        (state.retryAt !== undefined &&
+          Date.parse(state.retryAt) > (yield* Clock.currentTimeMillis)) ||
+        !(yield* backgroundEnabled)
+      )
+        return;
+      backgroundAttempts = state.retryAt === undefined ? 1 : backgroundAttempts + 1;
+      // Reserve the check's offer before a user action can start a competing download.
+      if (backgroundDownload !== undefined && backgroundDownload.pollUnsafe() === undefined) return;
+      backgroundDownload = yield* downloadAvailableUpdate(false, undefined, true).pipe(
+        Effect.forkIn(scope),
+      );
+    },
+  );
 
   const updateRestartMarkerDir = environment.path.join(environment.baseDir, "runtime");
   const updateRestartMarkerPath = environment.path.join(
@@ -1059,6 +1135,9 @@ export const make = Effect.gen(function* () {
         state: yield* Ref.get(updateStateRef),
       };
     }
+    if (backgroundDownload !== undefined && backgroundDownload.pollUnsafe() === undefined) {
+      yield* downloadAvailableUpdate(true);
+    }
     let installVersion = expectedVersion;
     const retained = yield* Ref.get(updateStateRef);
     const retainedVersion = retained.downloadedVersion;
@@ -1201,9 +1280,16 @@ export const make = Effect.gen(function* () {
             state.channel,
             info.releaseDate,
           );
+          if (
+            state.availableVersion !== null &&
+            cliReleaseChannelOf(state.availableVersion) === cliReleaseChannelOf(info.version) &&
+            compareSemverVersions(info.version, state.availableVersion) < 0
+          )
+            return;
+          const { retryAt: _retryAt, background: _background, ...previous } = state;
           yield* setState(
             reduceDesktopUpdateStateOnUpdateAvailable(
-              state,
+              previous,
               info.version,
               checkedAt,
               releaseNotes,
@@ -1289,8 +1375,11 @@ export const make = Effect.gen(function* () {
         Effect.fn("desktop.updates.applyDownloadProgress")(function* (progress) {
           const state = yield* Ref.get(updateStateRef);
           const percent = Math.floor(progress.percent);
-          if (shouldBroadcastDownloadProgress(state, progress.percent) || state.message !== null) {
-            yield* setState(reduceDesktopUpdateStateOnDownloadProgress(state, progress.percent));
+          const publishedPercent = state.background
+            ? Math.floor(percent / 10) * 10
+            : progress.percent;
+          if (shouldBroadcastDownloadProgress(state, publishedPercent) || state.message !== null) {
+            yield* setState(reduceDesktopUpdateStateOnDownloadProgress(state, publishedPercent));
           }
           const milestone = percent - (percent % 10);
           const lastLoggedMilestone = yield* Ref.get(lastLoggedDownloadMilestoneRef);
@@ -1321,6 +1410,12 @@ export const make = Effect.gen(function* () {
       Effect.flatMap(
         Effect.fn("desktop.updates.applyUpdateDownloaded")(function* (info) {
           const state = yield* Ref.get(updateStateRef);
+          if (
+            state.availableVersion !== null &&
+            cliReleaseChannelOf(state.availableVersion) === cliReleaseChannelOf(info.version) &&
+            compareSemverVersions(info.version, state.availableVersion) < 0
+          )
+            return;
           // A download can finish after its track switch moved on; never offer that build.
           if (!(yield* offerable(info.version, state))) {
             yield* logUpdaterInfo("ignoring download outside the selected channel or its floor", {
@@ -1336,7 +1431,8 @@ export const make = Effect.gen(function* () {
             return;
           }
           yield* Ref.set(downloadedFileRef, Option.fromNullishOr(info.downloadedFile));
-          yield* setState(reduceDesktopUpdateStateOnDownloadComplete(state, info.version));
+          const { retryAt: _retryAt, ...completed } = state;
+          yield* setState(reduceDesktopUpdateStateOnDownloadComplete(completed, info.version));
           yield* logUpdaterInfo("update downloaded", { version: info.version });
         }),
       ),
