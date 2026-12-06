@@ -21503,6 +21503,8 @@
   "ba96aa0a018ba351": "Ordner ablegen, um Projekte hinzuzufügen",
   "c86c2e1f1692798a": "Offline · gerade eben gesehen",
   "786515cdeeba1cb0": ["Offline · seen ", ["age"], " ago"],
+  "4905f8df9b530e7e": ["Neuer Thread auf ", ["host"]],
+  "d5202d5078c3018c": [["host"], " ist offline"],
   "48fd5559566d388a": "Hinweis ausblenden",
   "8331636ba4228be0": [["agent"], " (geteilt)"],
   "c153f5c952ec25fd": [["count"], " Rechner brauchen Aufmerksamkeit"],

@@ -4,7 +4,13 @@ import {
   createEnvironmentPresentationAtoms,
   createEnvironmentSummaryAtoms,
 } from "@t3tools/client-runtime/state/presentation";
-import type { EnvironmentId, HostPressure, ServerConfig } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  type EnvironmentMachineKind,
+  type HostPressure,
+  type ServerConfig,
+  resolveEnvironmentMachineKind,
+} from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import { shallow } from "zustand/shallow";
@@ -28,6 +34,15 @@ export const environmentPresentations = createEnvironmentPresentationAtoms({
   stateAtom: environmentCatalog.stateAtom,
   serverConfigValueAtom: presentationConfigAtom,
 });
+
+export const knownEnvironmentMachineKindsAtom = Atom.make((get) => {
+  const next = new Map<EnvironmentId, EnvironmentMachineKind>();
+  for (const [environmentId, config] of get(environmentPresentations.serverConfigsAtom)) {
+    next.set(environmentId, resolveEnvironmentMachineKind(config));
+  }
+  const previous = Option.getOrNull(get.self<ReadonlyMap<EnvironmentId, EnvironmentMachineKind>>());
+  return previous !== null && shallow(previous, next) ? previous : next;
+}).pipe(Atom.withLabel("web-known-environment-machine-kinds"));
 
 // Host telemetry replaces the config on every sample. Only pressure widgets read the samples.
 export const environmentHostPressureAtom = Atom.make((get) => {

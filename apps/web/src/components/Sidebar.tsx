@@ -174,9 +174,11 @@ import { registerSettleAndAdvance } from "../settleAndAdvance";
 import { resolveThreadActionProjectRef } from "../lib/chatThreadActions";
 import {
   startGeneralNewThread,
+  startGeneralNewThreadOnEnvironment,
   startNewThreadFromContext,
   startNewThreadInProject,
   useCanStartGeneralNewThread,
+  useCanStartGeneralNewThreadOnEnvironment,
 } from "../lib/generalNewThread";
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
@@ -187,6 +189,7 @@ import {
   useEnvironmentIdentities,
   useConnectedEnvironmentIds,
   useEnvironmentMachines,
+  useKnownEnvironmentMachineKinds,
   useLocalEnvironmentId,
   usePrimaryEnvironmentId,
 } from "../state/environments";
@@ -1636,6 +1639,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const { handleNewThread } = newThreadContext;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const localEnvironmentId = useLocalEnvironmentId();
+  const machineKindByEnvironmentId = useKnownEnvironmentMachineKinds();
   const configuredDefaultEnvironmentId = useClientSettings((s) => s.defaultEnvironmentId);
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
   const toggleThreadSelection = useThreadSelectionStore((s) => s.toggleThread);
@@ -1912,6 +1916,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     configuredEnvironmentId: configuredDefaultEnvironmentId,
     localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
     connectedEnvironmentIds,
+    machineKindByEnvironmentId,
     knownEnvironmentIds: environments.map((environment) => environment.environmentId),
   });
   const {
@@ -1988,6 +1993,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     keepEmptyFolders: scopedProjectGroups.length > 0,
   });
   const canStartGeneralThread = useCanStartGeneralNewThread(boringSidebarEnabled);
+  const canStartGeneralNewThreadOnEnvironment =
+    useCanStartGeneralNewThreadOnEnvironment(boringSidebarEnabled);
+  const startThreadInGeneralHost = useStableCallback((environmentId: EnvironmentId) => {
+    if (isMobile) setOpenMobile(false);
+    void startGeneralNewThreadOnEnvironment(environmentId, handleNewThread);
+  });
   const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
     if (isMobile) setOpenMobile(false);
     if (isGeneralFolderGroup(group)) {
@@ -4790,6 +4801,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     parentRowId={folderRow}
                                     host={host}
                                     collapsed={host.collapsed}
+                                    canStartNewThread={canStartGeneralNewThreadOnEnvironment(
+                                      host.environmentId,
+                                    )}
+                                    onNewThread={startThreadInGeneralHost}
                                     onToggle={() => toggleGeneralHost(host.environmentId)}
                                   />,
                                 );

@@ -7,7 +7,7 @@ import appCss from "../../index.css?inline";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
-import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useEnvironmentIdentities, usePrimaryEnvironmentId } from "../../state/environments";
 import { makeThreadFixture } from "../../test-fixtures";
 import { SidebarProjectFolderHeader } from "./SidebarProjectFolderHeader";
 
@@ -199,6 +199,11 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     stack.defer(() => vi.mocked(useNowMinute).mockRestore());
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
     stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: LOCAL_ENV, label: "uit-gwserver" },
+      { environmentId: REMOTE_ENV, label: "uit-gwmbp" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
 
     const group = makeGroup({
       environmentId: LOCAL_ENV,

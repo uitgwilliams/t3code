@@ -21421,6 +21421,8 @@
   "ba96aa0a018ba351": "Suelta carpetas para añadir proyectos",
   "c86c2e1f1692798a": "Sin conexión · visto ahora mismo",
   "786515cdeeba1cb0": ["Offline · seen ", ["age"], " ago"],
+  "4905f8df9b530e7e": ["Nuevo hilo en ", ["host"]],
+  "d5202d5078c3018c": [["host"], " está sin conexión"],
   "48fd5559566d388a": "Descartar aviso",
   "8331636ba4228be0": [["agent"], " (compartido)"],
   "c153f5c952ec25fd": [["count"], " máquinas necesitan atención"],

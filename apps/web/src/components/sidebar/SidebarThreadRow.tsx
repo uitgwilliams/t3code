@@ -109,6 +109,7 @@ import {
   resolveDefaultEnvironmentId,
   useConnectedEnvironmentIds,
   useEnvironmentIdentities,
+  useKnownEnvironmentMachineKinds,
   useLocalEnvironmentId,
   usePrimaryEnvironmentId,
 } from "../../state/environments";
@@ -958,12 +959,14 @@ function SidebarRowDefaultAwareHostIcon(props: {
   const configuredEnvironmentId = useClientSettings((settings) => settings.defaultEnvironmentId);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const localEnvironmentId = useLocalEnvironmentId();
+  const machineKindByEnvironmentId = useKnownEnvironmentMachineKinds();
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const identities = useEnvironmentIdentities();
   const defaultEnvironmentId = resolveDefaultEnvironmentId({
     configuredEnvironmentId,
     localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
     connectedEnvironmentIds,
+    machineKindByEnvironmentId,
     knownEnvironmentIds: identities.map((identity) => identity.environmentId),
   });
   if (defaultEnvironmentId !== null && props.environmentId === defaultEnvironmentId) {

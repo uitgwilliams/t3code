@@ -13,6 +13,7 @@ import {
   resolveDefaultEnvironmentId,
   useConnectedEnvironmentIds,
   useEnvironmentIdentities,
+  useKnownEnvironmentMachineKinds,
   useLocalEnvironmentId,
   usePrimaryEnvironmentId,
 } from "../../state/environments";
@@ -54,6 +55,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   );
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const localEnvironmentId = useLocalEnvironmentId();
+  const machineKindByEnvironmentId = useKnownEnvironmentMachineKinds();
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const identities = useEnvironmentIdentities();
   const effectiveDefaultEnvironmentId =
@@ -63,6 +65,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           configuredEnvironmentId: configuredDefaultEnvironmentId,
           localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
           connectedEnvironmentIds,
+          machineKindByEnvironmentId,
           knownEnvironmentIds: identities.map((identity) => identity.environmentId),
         });
   const { group, collapsed, allThreads } = props;

@@ -23,7 +23,7 @@ import appCss from "../../index.css?inline";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import { useOpenPrLink } from "../../lib/openPullRequestLink";
-import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useEnvironmentIdentities, usePrimaryEnvironmentId } from "../../state/environments";
 import {
   readEnvironmentScope,
   useEnvironmentScope,
@@ -1509,6 +1509,7 @@ describe("SidebarThreadRow pin controls", () => {
         expect(Math.abs(titleEl.getBoundingClientRect().left - initialLeft)).toBeLessThanOrEqual(
           0.5,
         );
+        await userEvent.unhover(row);
       }
     },
   );
@@ -1631,6 +1632,11 @@ describe("SidebarThreadRow host icon placement and default host", () => {
     stack.defer(() => vi.mocked(useOpenPrLink).mockRestore());
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
     stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: LOCAL_ENV, label: "uit-gwserver" },
+      { environmentId: REMOTE_ENV, label: "uit-gwmbp" },
+    ]);
+    stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
 
     const projectId = ProjectId.make("project-custom-default");
     const serverThread = makeThreadFixture({

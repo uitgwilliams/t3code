@@ -21541,6 +21541,8 @@
   "ba96aa0a018ba351": "Déposez des dossiers pour ajouter des projets",
   "c86c2e1f1692798a": "Hors ligne · vu à l’instant",
   "786515cdeeba1cb0": ["Offline · seen ", ["age"], " ago"],
+  "4905f8df9b530e7e": ["Nouvelle discussion sur ", ["host"]],
+  "d5202d5078c3018c": [["host"], " est hors ligne"],
   "48fd5559566d388a": "Masquer l’avis",
   "8331636ba4228be0": [["agent"], " (partagé)"],
   "c153f5c952ec25fd": [["count"], " machines demandent votre attention"],

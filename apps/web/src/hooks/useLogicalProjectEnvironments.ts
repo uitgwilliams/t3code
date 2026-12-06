@@ -19,6 +19,7 @@ import {
   type EnvironmentPresentation,
   resolveDefaultEnvironmentId,
   useEnvironments,
+  useKnownEnvironmentMachineKinds,
   useLocalEnvironmentId,
   usePrimaryEnvironmentId,
 } from "../state/environments";
@@ -120,6 +121,7 @@ export function useLogicalProjectEnvironments(
   const allProjects = useProjects();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const localEnvironmentId = useLocalEnvironmentId();
+  const machineKindByEnvironmentId = useKnownEnvironmentMachineKinds();
   const configuredDefaultEnvironmentId = useClientSettings(
     (settings) => settings.defaultEnvironmentId,
   );
@@ -130,6 +132,7 @@ export function useLogicalProjectEnvironments(
     connectedEnvironmentIds: environments
       .filter((environment) => environment.connection.phase === "connected")
       .map((environment) => environment.environmentId),
+    machineKindByEnvironmentId,
     knownEnvironmentIds: environments.map((environment) => environment.environmentId),
   });
   return resolveLogicalProjectEnvironments({

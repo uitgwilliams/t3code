@@ -5,7 +5,7 @@ import {
   type EnvironmentPresentation as BaseEnvironmentPresentation,
 } from "@t3tools/client-runtime/connection";
 import { Discovery } from "@t3tools/client-runtime/relay";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { type EnvironmentId, type EnvironmentMachineKind } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { useState } from "react";
 
@@ -13,6 +13,7 @@ import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   environmentPresentations,
+  knownEnvironmentMachineKindsAtom,
   environmentSummaries,
   useEnvironmentPresentation,
 } from "./presentation";
@@ -85,23 +86,33 @@ export function resolveDefaultEnvironmentId(input: {
   readonly localEnvironmentId: EnvironmentId | null;
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
   readonly knownEnvironmentIds?: readonly EnvironmentId[];
+  readonly machineKindByEnvironmentId?: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
 }): EnvironmentId | null {
   const {
     configuredEnvironmentId,
     localEnvironmentId,
     connectedEnvironmentIds,
     knownEnvironmentIds,
+    machineKindByEnvironmentId,
   } = input;
   if (
     configuredEnvironmentId !== null &&
-    (knownEnvironmentIds === undefined ||
-      knownEnvironmentIds.length === 0 ||
-      knownEnvironmentIds.includes(configuredEnvironmentId))
+    (knownEnvironmentIds === undefined || knownEnvironmentIds.includes(configuredEnvironmentId))
   ) {
     return configuredEnvironmentId;
   }
-  if (localEnvironmentId !== null) return localEnvironmentId;
-  return connectedEnvironmentIds[0] ?? null;
+  if (
+    localEnvironmentId !== null &&
+    (connectedEnvironmentIds.length === 0 ||
+      connectedEnvironmentIds.includes(localEnvironmentId)) &&
+    machineKindByEnvironmentId?.get(localEnvironmentId) === "server"
+  ) {
+    return localEnvironmentId;
+  }
+  const connectedServer = connectedEnvironmentIds.find(
+    (id) => machineKindByEnvironmentId?.get(id) === "server",
+  );
+  return connectedServer ?? localEnvironmentId ?? connectedEnvironmentIds[0] ?? null;
 }
 
 /** Takes the setting from callers so `state/environments` never creates a cycle with `hooks/useSettings`. */
@@ -118,6 +129,7 @@ export function readDefaultEnvironmentId(
     localEnvironmentId,
     connectedEnvironmentIds,
     knownEnvironmentIds: identities.map((identity) => identity.environmentId),
+    machineKindByEnvironmentId: appAtomRegistry.get(knownEnvironmentMachineKindsAtom),
   });
 }
 
@@ -177,6 +189,10 @@ export function useIssuesSupported() {
 
 export function useEnvironmentMachines() {
   return useAtomValue(environmentSummaries.machineByIdAtom);
+}
+
+export function useKnownEnvironmentMachineKinds() {
+  return useAtomValue(knownEnvironmentMachineKindsAtom);
 }
 
 export function useConnectedEnvironmentIds() {

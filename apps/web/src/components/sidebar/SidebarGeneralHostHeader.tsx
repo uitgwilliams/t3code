@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import { msg, useGT, useMessages } from "gt-react";
 import { memo } from "react";
 
@@ -9,6 +9,8 @@ import { useNowMinute } from "../../hooks/useNowMinute";
 import { environmentPresentations } from "../../state/presentation";
 import { useUiStateStore } from "../../uiStateStore";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+import { Button } from "../ui/button";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { type GeneralHostSection } from "./generalFolder.logic";
 import { SidebarAggregateRings } from "./SidebarAggregateRings";
 import { summarizeThreadStatusesForAggregate } from "./sidebarAggregateRings.logic";
@@ -37,6 +39,8 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
   host: GeneralHostSection;
   collapsed: boolean;
   onToggle: () => void;
+  canStartNewThread: boolean;
+  onNewThread: (environmentId: EnvironmentId) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -75,6 +79,24 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
     return gt`Offline · seen ${{ age }} ago`;
   })();
 
+  const composeLabel = host.online
+    ? gt`New thread on ${{ host: host.label }}`
+    : gt`${{ host: host.label }} is offline`;
+  const composeDisabled = !host.online || !props.canStartNewThread;
+  const composeButton = (
+    <Button
+      size="icon-xs"
+      variant="ghost-muted"
+      data-sidebar-action-for={props.rowId}
+      data-testid="sidebar-general-host-new-thread"
+      aria-label={composeLabel}
+      disabled={composeDisabled}
+      onClick={() => props.onNewThread(host.environmentId)}
+    >
+      <PlusIcon aria-hidden />
+    </Button>
+  );
+
   return (
     <li
       data-testid="sidebar-general-host-header"
@@ -82,7 +104,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
       data-offline={connectionState === "offline" ? "true" : undefined}
       className="ms-5.5 list-none border-s border-sidebar-border ps-1 pt-1 first:pt-0"
     >
-      <div className="flex h-7 items-center gap-1 text-xs">
+      <div className="group/general-host relative flex h-7 items-center gap-1 text-xs">
         <button
           type="button"
           data-aggregate-row
@@ -140,7 +162,16 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
               {host.allThreads.length}
             </span>
           ) : null}
+          <span aria-hidden className="w-6 shrink-0" />
         </button>
+        <span className="pointer-events-none absolute inset-y-0 right-1 flex items-center opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/general-host:pointer-events-auto group-hover/general-host:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100">
+          <SharedTooltipTrigger
+            render={
+              composeDisabled ? <span className="inline-flex">{composeButton}</span> : composeButton
+            }
+            label={composeLabel}
+          />
+        </span>
       </div>
     </li>
   );

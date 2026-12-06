@@ -210,19 +210,37 @@ describe("resolveNewTaskScratchOption", () => {
   const environmentId = EnvironmentId.make("environment");
   const otherId = EnvironmentId.make("other");
 
-  it("keeps the selected environment when every offering environment is connected", () => {
-    expect(
-      resolveNewTaskScratchOption({
-        environments: [
-          { environmentId: otherId, connectionState: "connected" },
-          { environmentId, connectionState: "connected" },
-        ],
-        serverConfigs: new Map([
-          [environmentId, { scratchWorkspaceRoot: "/scratch" }],
-          [otherId, { scratchWorkspaceRoot: "/other-scratch" }],
-        ]),
-        selectedEnvironmentId: environmentId,
-      }),
-    ).toEqual({ environmentId, ready: true });
-  });
+  it.each([
+    { selectedEnvironmentId: otherId, expected: otherId },
+    { selectedEnvironmentId: null, expected: environmentId },
+  ])(
+    "selects $expected when the explicitly selected environment is $selectedEnvironmentId",
+    ({ selectedEnvironmentId, expected }) => {
+      expect(
+        resolveNewTaskScratchOption({
+          environments: [
+            { environmentId: otherId, connectionState: "connected" },
+            { environmentId, connectionState: "connected" },
+          ],
+          serverConfigs: new Map([
+            [
+              environmentId,
+              {
+                scratchWorkspaceRoot: "/scratch",
+                environment: { platform: { os: "linux", arch: "x64", machine: "server" } },
+              },
+            ],
+            [
+              otherId,
+              {
+                scratchWorkspaceRoot: "/other-scratch",
+                environment: { platform: { os: "darwin", arch: "arm64", machine: "laptop" } },
+              },
+            ],
+          ]),
+          selectedEnvironmentId,
+        }),
+      ).toEqual({ environmentId: expected, ready: true });
+    },
+  );
 });

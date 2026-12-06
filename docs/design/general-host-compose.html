@@ -1,0 +1,725 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>General Host Compose</title>
+    <style>
+      html,
+      body {
+        background: transparent;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        font-family: var(--font-sans, ui-sans-serif, system-ui, sans-serif);
+        color: var(--foreground);
+        -webkit-font-smoothing: antialiased;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      svg {
+        display: block;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+
+      .wrap {
+        background: transparent;
+        margin: 0;
+        padding: 0;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+      }
+      @media (max-width: 540px) {
+        .wrap {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .col {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .opt-head {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .opt-head h2 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .pill {
+        font-size: 11px;
+        padding: 1px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        color: var(--muted-foreground);
+      }
+      .pill.rec {
+        color: var(--success);
+        border-color: color-mix(in srgb, var(--success) 45%, transparent);
+      }
+      .opt-sub {
+        margin: 2px 0 0;
+        font-size: 12px;
+        color: var(--muted-foreground);
+        line-height: 1.4;
+      }
+      .opt-sub code,
+      .notes code {
+        font-family: var(--font-mono, ui-monospace, monospace);
+        font-size: 11px;
+      }
+
+      /* Sidebar slice: inner box, 16px padding + radius */
+      .slice {
+        --sb-fg: var(--foreground);
+        --sb-muted: var(--muted-foreground);
+        --sb-hover: color-mix(in srgb, var(--foreground) 7%, transparent);
+        --sb-border: var(--border);
+        --sb-accent: color-mix(in srgb, var(--foreground) 11%, transparent);
+        background: var(--card);
+        color: var(--sb-fg);
+        border: 1px solid var(--border);
+        border-radius: var(--radius, 10px);
+        padding: 16px;
+      }
+      /* Static light preview: scoped overrides inside an inner box only */
+      .slice.light {
+        --sb-fg: #18181b;
+        --sb-muted: #71717a;
+        --sb-hover: rgba(0, 0, 0, 0.05);
+        --sb-border: #e4e4e7;
+        --sb-accent: rgba(0, 0, 0, 0.08);
+        background: #fafafa;
+        border-color: #e4e4e7;
+        color: #18181b;
+      }
+      .scn {
+        font-size: 10.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--sb-muted);
+        margin: 0 0 6px;
+      }
+      .scn + .tree {
+        margin-bottom: 0;
+      }
+      .gap {
+        height: 14px;
+      }
+      .tree {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+
+      /* General folder row (h-8) */
+      .folder {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        height: 32px;
+        padding: 0 8px;
+        border-radius: 6px;
+        font-size: 14px;
+        font-weight: 500;
+        color: color-mix(in srgb, var(--sb-fg) 90%, transparent);
+      }
+      .ic3 {
+        width: 12px;
+        height: 12px;
+        flex-shrink: 0;
+        color: var(--sb-muted);
+      }
+      .ic35 {
+        width: 14px;
+        height: 14px;
+        flex-shrink: 0;
+        color: var(--sb-muted);
+      }
+      .rot {
+        transform: rotate(-90deg);
+      }
+
+      /* Host header li: ms-5.5 border-s ps-1 pt-1 */
+      .host {
+        margin-left: 22px;
+        border-left: 1px solid var(--sb-border);
+        padding-left: 4px;
+        padding-top: 4px;
+        position: relative;
+      }
+      .host:first-child {
+        padding-top: 0;
+      }
+      .hrow {
+        position: relative;
+        display: flex;
+        align-items: center;
+        height: 28px;
+      }
+      .hbtn {
+        flex: 1;
+        min-width: 0;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 0 8px;
+        border-radius: 4px;
+      }
+      .hbtn.hover {
+        background: var(--sb-hover);
+      }
+      .title-slot {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        overflow: hidden;
+      }
+      .htitle {
+        font-size: 14px;
+        font-weight: 500;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+      .htitle.off {
+        color: var(--sb-muted);
+      }
+      .status {
+        font-size: 11px;
+        color: var(--sb-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+        flex-shrink: 1;
+      }
+      .spacer {
+        width: 24px;
+        flex-shrink: 0;
+      }
+      .spacer.show {
+        outline: 1px dashed color-mix(in srgb, var(--ring) 70%, transparent);
+        outline-offset: -2px;
+        border-radius: 4px;
+        height: 20px;
+      }
+
+      .rings {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        flex-shrink: 0;
+      }
+      .rings .w {
+        color: var(--warning);
+      }
+      .rings .s {
+        color: var(--success);
+      }
+      .rings svg {
+        width: 14px;
+        height: 14px;
+      }
+      .count {
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        color: var(--sb-muted);
+        flex-shrink: 0;
+      }
+
+      /* Right-edge action: absolute inset-y-0 right-1, icon-xs (24px), ghost-muted */
+      .act {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        right: 4px;
+        display: flex;
+        align-items: center;
+      }
+      .ibtn {
+        width: 24px;
+        height: 24px;
+        display: grid;
+        place-items: center;
+        border-radius: 6px;
+        color: var(--sb-muted);
+      }
+      .ibtn svg {
+        width: 14px;
+        height: 14px;
+      }
+      .ibtn.hot {
+        background: var(--sb-accent);
+        color: var(--sb-fg);
+      }
+      .ibtn.dis {
+        opacity: 0.4;
+      }
+      .tip {
+        position: absolute;
+        bottom: calc(100% + 4px);
+        right: -2px;
+        white-space: nowrap;
+        font-size: 12px;
+        line-height: 1;
+        padding: 6px 8px;
+        border-radius: 6px;
+        background: var(--popover, var(--secondary));
+        color: var(--popover-foreground, var(--secondary-foreground));
+        border: 1px solid var(--border);
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+        z-index: 2;
+      }
+      .tip b {
+        font-weight: 600;
+      }
+      .slice.light .tip {
+        background: #fff;
+        color: #18181b;
+        border-color: #e4e4e7;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
+      }
+      .cursor {
+        position: absolute;
+        width: 11px;
+        height: 14px;
+        right: 4px;
+        bottom: -6px;
+        pointer-events: none;
+        color: var(--sb-fg);
+      }
+      .cursor svg {
+        fill: currentColor;
+        stroke: var(--card);
+        stroke-width: 1.2;
+        width: 11px;
+        height: 14px;
+      }
+
+      /* Thread rows */
+      .threads {
+        list-style: none;
+        margin: 0 0 0 14px;
+        padding: 0 0 0 4px;
+        border-left: 1px solid var(--sb-border);
+      }
+      .trow {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        height: 28px;
+        padding: 0 4px 0 8px;
+        font-size: 13px;
+      }
+      .trow .t {
+        flex: 1;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .trow .t.dim {
+        color: var(--sb-muted);
+      }
+      .kbd {
+        font-family: var(--font-mono, ui-monospace, monospace);
+        font-size: 10.5px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: var(--sb-accent);
+        color: var(--sb-muted);
+        flex-shrink: 0;
+      }
+      .trow .ok {
+        color: var(--success);
+        width: 14px;
+        height: 14px;
+      }
+
+      .cap {
+        margin: 6px 0 0;
+        font-size: 11px;
+        line-height: 1.4;
+        color: var(--sb-muted);
+      }
+      .tipspace {
+        padding-top: 26px;
+      }
+
+      .notes {
+        grid-column: 1 / -1;
+        border: 1px solid var(--border);
+        border-radius: var(--radius, 10px);
+        padding: 16px;
+        background: var(--card);
+        color: var(--card-foreground);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      .notes h3 {
+        margin: 0 0 6px;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .notes ul {
+        margin: 0;
+        padding-left: 18px;
+      }
+      .notes li {
+        margin: 2px 0;
+      }
+      .notes .m {
+        color: var(--muted-foreground);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <!-- SVG sprite -->
+      <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+        <symbol id="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+        <symbol id="folder" viewBox="0 0 24 24">
+          <path
+            d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+          />
+        </symbol>
+        <symbol id="plus" viewBox="0 0 24 24">
+          <path d="M5 12h14" />
+          <path d="M12 5v14" />
+        </symbol>
+        <symbol id="pen" viewBox="0 0 24 24">
+          <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+          <path
+            d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"
+          />
+        </symbol>
+        <symbol id="laptop" viewBox="0 0 24 24">
+          <path
+            d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"
+          />
+          <path d="M20.054 15.987H3.973" />
+        </symbol>
+        <symbol id="check" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="10" />
+          <path d="m9 12 2 2 4-4" />
+        </symbol>
+        <symbol id="dotdash" viewBox="0 0 24 24">
+          <path d="M10.1 2.18a9.93 9.93 0 0 1 3.8 0" />
+          <path d="M17.6 3.71a9.95 9.95 0 0 1 2.69 2.7" />
+          <path d="M21.82 10.1a9.93 9.93 0 0 1 0 3.8" />
+          <path d="M20.29 17.6a9.95 9.95 0 0 1-2.7 2.69" />
+          <path d="M13.9 21.82a9.94 9.94 0 0 1-3.8 0" />
+          <path d="M6.4 20.29a9.95 9.95 0 0 1-2.69-2.7" />
+          <path d="M2.18 13.9a9.93 9.93 0 0 1 0-3.8" />
+          <path d="M3.71 6.4a9.95 9.95 0 0 1 2.7-2.69" />
+          <circle cx="12" cy="12" r="1" />
+        </symbol>
+        <symbol id="arrow" viewBox="0 0 11 14"><path d="M1 1v11l3-3 2 4 2-1-2-4h4z" /></symbol>
+      </svg>
+
+      <!-- ===================== OPTION A ===================== -->
+      <section class="col" aria-label="Option A">
+        <div>
+          <div class="opt-head">
+            <h2>Option A · <code style="font-size: 12px">+</code> PlusIcon</h2>
+            <span class="pill rec">Recommended</span>
+          </div>
+          <p class="opt-sub">
+            Same glyph as <code>General</code> and project folder <code>+</code>. Reads as "new
+            thread here", one level deeper.
+          </p>
+        </div>
+
+        <div class="slice">
+          <p class="scn">1 · Expanded, hovering uit-gwserver</p>
+          <ul class="tree tipspace">
+            <li class="folder">
+              <svg class="ic3"><use href="#chev" /></svg
+              ><svg class="ic35"><use href="#folder" /></svg><span>General</span>
+            </li>
+            <li class="host">
+              <div class="hrow">
+                <div class="hbtn hover">
+                  <svg class="ic3"><use href="#chev" /></svg>
+                  <span class="title-slot"><span class="htitle">uit-gwserver</span></span>
+                  <span class="spacer"></span>
+                </div>
+                <span class="act">
+                  <span class="ibtn hot"
+                    ><svg><use href="#plus" /></svg
+                  ></span>
+                  <span class="tip">New thread on <b>uit-gwserver</b></span>
+                  <span class="cursor"
+                    ><svg><use href="#arrow" /></svg
+                  ></span>
+                </span>
+              </div>
+              <ul class="threads">
+                <li class="trow">
+                  <span class="t dim">Using a Gemini Subscription for GPT…</span
+                  ><span class="kbd">⌘8</span>
+                </li>
+                <li class="trow">
+                  <svg class="ok"><use href="#check" /></svg><span class="t">Isgen 343408</span
+                  ><span class="kbd">⌘9</span>
+                </li>
+              </ul>
+            </li>
+          </ul>
+
+          <div class="gap"></div>
+          <p class="scn">2 · Collapsed + hover — rings clear the button</p>
+          <ul class="tree">
+            <li class="host" style="padding-top: 0">
+              <div class="hrow">
+                <div class="hbtn hover">
+                  <svg class="ic3 rot"><use href="#chev" /></svg>
+                  <span class="title-slot"><span class="htitle">uit-gwserver</span></span>
+                  <span class="rings"
+                    ><svg class="w"><use href="#dotdash" /></svg
+                    ><svg class="s"><use href="#check" /></svg
+                  ></span>
+                  <span class="count">2</span>
+                  <span class="spacer show"></span>
+                </div>
+                <span class="act"
+                  ><span class="ibtn"
+                    ><svg><use href="#plus" /></svg></span
+                ></span>
+              </div>
+            </li>
+          </ul>
+          <p class="cap">
+            Dashed box = always-reserved <code>w-6</code> spacer; rings + count never shift on
+            hover.
+          </p>
+
+          <div class="gap"></div>
+          <p class="scn">3 · Offline host — disabled</p>
+          <ul class="tree">
+            <li class="host" style="padding-top: 0">
+              <div class="hrow">
+                <div class="hbtn hover">
+                  <svg class="ic3 rot"><use href="#chev" /></svg>
+                  <svg class="ic35"><use href="#laptop" /></svg>
+                  <span class="title-slot"
+                    ><span class="htitle off">uit-gwmbp</span
+                    ><span class="status">Offline · seen 5m ago</span></span
+                  >
+                  <span class="spacer"></span>
+                </div>
+                <span class="act"
+                  ><span class="ibtn dis"
+                    ><svg><use href="#plus" /></svg></span
+                ></span>
+              </div>
+            </li>
+          </ul>
+          <p class="cap">40% opacity, no hover fill; tooltip: "uit-gwmbp is offline".</p>
+        </div>
+
+        <div class="slice light">
+          <p class="scn">Light · hover</p>
+          <ul class="tree tipspace" style="padding-top: 22px">
+            <li class="host" style="padding-top: 0">
+              <div class="hrow">
+                <div class="hbtn hover">
+                  <svg class="ic3 rot"><use href="#chev" /></svg>
+                  <span class="title-slot"><span class="htitle">uit-gwserver</span></span>
+                  <span class="rings"
+                    ><svg class="w"><use href="#dotdash" /></svg
+                    ><svg class="s"><use href="#check" /></svg
+                  ></span>
+                  <span class="count">2</span>
+                  <span class="spacer"></span>
+                </div>
+                <span class="act"
+                  ><span class="ibtn hot"
+                    ><svg><use href="#plus" /></svg></span
+                  ><span class="tip">New thread on <b>uit-gwserver</b></span></span
+                >
+              </div>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- ===================== OPTION B ===================== -->
+      <section class="col" aria-label="Option B">
+        <div>
+          <div class="opt-head">
+            <h2>Option B · SquarePen</h2>
+            <span class="pill">Alternative</span>
+          </div>
+          <p class="opt-sub">
+            Same glyph as the top sidebar compose button. Visually separates "per-host compose" from
+            the parent <code>General</code> <code>+</code>.
+          </p>
+        </div>
+
+        <div class="slice">
+          <p class="scn">1 · Expanded, hovering uit-gwserver</p>
+          <ul class="tree tipspace">
+            <li class="folder">
+              <svg class="ic3"><use href="#chev" /></svg
+              ><svg class="ic35"><use href="#folder" /></svg><span>General</span>
+            </li>
+            <li class="host">
+              <div class="hrow">
+                <div class="hbtn hover">
+                  <svg class="ic3"><use href="#chev" /></svg>
+                  <span class="title-slot"><span class="htitle">uit-gwserver</span></span>
+                  <span class="spacer"></span>
+                </div>
+                <span class="act">
+                  <span class="ibtn hot"
+                    ><svg><use href="#pen" /></svg
+                  ></span>
+                  <span class="tip">New thread on <b>uit-gwserver</b></span>
+                  <span class="cursor"
+                    ><svg><use href="#arrow" /></svg
+                  ></span>
+                </span>
+              </div>
+              <ul class="threads">
+                <li class="trow">
+                  <span class="t dim">Using a Gemini Subscription for GPT…</span
+                  ><span class="kbd">⌘8</span>
+                </li>
+                <li class="trow">
+                  <svg class="ok"><use href="#check" /></svg><span class="t">Isgen 343408</span
+                  ><span class="kbd">⌘9</span>
+                </li>
+              </ul>
+            </li>
+          </ul>
+
+          <div class="gap"></div>
+          <p class="scn">2 · Collapsed + hover — rings clear the button</p>
+          <ul class="tree">
+            <li class="host" style="padding-top: 0">
+              <div class="hrow">
+                <div class="hbtn hover">
+                  <svg class="ic3 rot"><use href="#chev" /></svg>
+                  <span class="title-slot"><span class="htitle">uit-gwserver</span></span>
+                  <span class="rings"
+                    ><svg class="w"><use href="#dotdash" /></svg
+                    ><svg class="s"><use href="#check" /></svg
+                  ></span>
+                  <span class="count">2</span>
+                  <span class="spacer show"></span>
+                </div>
+                <span class="act"
+                  ><span class="ibtn"
+                    ><svg><use href="#pen" /></svg></span
+                ></span>
+              </div>
+            </li>
+          </ul>
+          <p class="cap">
+            Same <code>w-6</code> reservation; SquarePen is slightly heavier at 14px.
+          </p>
+
+          <div class="gap"></div>
+          <p class="scn">3 · Offline host — disabled</p>
+          <ul class="tree">
+            <li class="host" style="padding-top: 0">
+              <div class="hrow">
+                <div class="hbtn hover">
+                  <svg class="ic3 rot"><use href="#chev" /></svg>
+                  <svg class="ic35"><use href="#laptop" /></svg>
+                  <span class="title-slot"
+                    ><span class="htitle off">uit-gwmbp</span
+                    ><span class="status">Offline · seen 5m ago</span></span
+                  >
+                  <span class="spacer"></span>
+                </div>
+                <span class="act"
+                  ><span class="ibtn dis"
+                    ><svg><use href="#pen" /></svg></span
+                ></span>
+              </div>
+            </li>
+          </ul>
+          <p class="cap">Identical disabled treatment and offline tooltip.</p>
+        </div>
+
+        <div class="slice light">
+          <p class="scn">Light · hover</p>
+          <ul class="tree tipspace" style="padding-top: 22px">
+            <li class="host" style="padding-top: 0">
+              <div class="hrow">
+                <div class="hbtn hover">
+                  <svg class="ic3 rot"><use href="#chev" /></svg>
+                  <span class="title-slot"><span class="htitle">uit-gwserver</span></span>
+                  <span class="rings"
+                    ><svg class="w"><use href="#dotdash" /></svg
+                    ><svg class="s"><use href="#check" /></svg
+                  ></span>
+                  <span class="count">2</span>
+                  <span class="spacer"></span>
+                </div>
+                <span class="act"
+                  ><span class="ibtn hot"
+                    ><svg><use href="#pen" /></svg></span
+                  ><span class="tip">New thread on <b>uit-gwserver</b></span></span
+                >
+              </div>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <div class="notes">
+        <h3>Shared behavior (both options)</h3>
+        <ul>
+          <li>
+            <b>Placement:</b> host <code>&lt;li&gt;</code> gets
+            <code>group/general-host relative</code>; the action sits in an
+            <code>absolute inset-y-0 right-1</code> span outside the toggle button (no nested
+            buttons), copied from <code>SidebarProjectFolderHeader</code>.
+          </li>
+          <li>
+            <b>Reveal:</b> <code>opacity-0</code> → visible on <code>group-hover</code> /
+            <code>focus-within</code>; <code>pointer-coarse</code> always visible (touch / mobile
+            web).
+          </li>
+          <li>
+            <b>Clearance:</b> toggle button always ends with
+            <code>&lt;span aria-hidden class="w-6 shrink-0"/&gt;</code>, so rings + count sit left
+            of the button at rest and on hover.
+          </li>
+          <li>
+            <b>Button:</b> <code>size="icon-xs" variant="ghost-muted"</code>,
+            <code>aria-label</code>/tooltip "New thread on &lt;host&gt;"; <code>disabled</code> when
+            the host is offline / connecting.
+          </li>
+          <li class="m">
+            Trade-off: A keeps one "new thread" glyph across all folder-level rows; B makes the host
+            row read differently from <code>General +</code> but reuses the top-bar meaning (which
+            opens on the <i>default</i> host).
+          </li>
+        </ul>
+      </div>
+    </div>
+  </body>
+</html>

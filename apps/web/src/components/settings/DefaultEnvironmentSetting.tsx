@@ -62,7 +62,11 @@ export function DefaultEnvironmentSetting({
     configuredEnvironmentId: null,
     localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
     connectedEnvironmentIds,
-    knownEnvironmentIds: visibleEnvironments.map((environment) => environment.environmentId),
+    machineKindByEnvironmentId: new Map(
+      visibleEnvironments.flatMap(({ environmentId, serverConfig }) =>
+        serverConfig == null ? [] : [[environmentId, resolveEnvironmentMachineKind(serverConfig)]],
+      ),
+    ),
   });
   const fallbackEnvironment =
     fallbackEnvironmentId === null

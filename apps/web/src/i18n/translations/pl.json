@@ -22949,6 +22949,8 @@
   "ba96aa0a018ba351": "Upuść foldery, aby dodać projekty",
   "c86c2e1f1692798a": "Offline · widziano przed chwilą",
   "786515cdeeba1cb0": ["Offline · seen ", ["age"], " ago"],
+  "4905f8df9b530e7e": ["Nowy wątek na ", ["host"]],
+  "d5202d5078c3018c": [["host"], " jest offline"],
   "48fd5559566d388a": "Odrzuć powiadomienie",
   "8331636ba4228be0": [["agent"], " (współdzielony)"],
   "c153f5c952ec25fd": [
