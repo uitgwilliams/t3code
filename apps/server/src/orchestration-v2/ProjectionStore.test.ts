@@ -11161,7 +11161,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           threadId: ThreadId,
           runId: RunId,
           ordinal: number,
-          status: "running" | "completed" | "failed",
+          status: "running" | "completed" | "failed" | "interrupted",
           create: boolean,
         ) =>
           store.apply({
@@ -11230,11 +11230,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           assert.equal(shell?.unsettledFinishedSubagentCount, 1);
         }
 
+        for (const [status, done, failed] of [
+          ["interrupted", 0, 0],
+          ["failed", 0, 1],
+          ["completed", 1, 0],
+        ] as const) {
+          yield* upsertRun(childAId, runA1, 1, status, false);
+          for (const shell of yield* readParentShells) {
+            assert.equal(shell?.unsettledFinishedSubagentCount, 1);
+            assert.deepEqual(shell?.unsettledSubagentOutcomes, { done, failed });
+          }
+        }
+
         // Finishing childB (failed terminal run) raises the count to 2.
         const runB1 = RunId.make("run:ufsc:b1");
         yield* upsertRun(childBId, runB1, 1, "failed", true);
         for (const shell of yield* readParentShells) {
           assert.equal(shell?.unsettledFinishedSubagentCount, 2);
+          assert.deepEqual(shell?.unsettledSubagentOutcomes, { done: 1, failed: 1 });
         }
 
         // A pending runtime request makes childB live again until resolved.

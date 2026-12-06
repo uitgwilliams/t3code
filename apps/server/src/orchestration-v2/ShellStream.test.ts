@@ -715,6 +715,11 @@ describe("parent subagent count deltas", () => {
     expect(tracker.shouldAttachParent(parent())).toBe(true);
     expect(tracker.shouldAttachParent(parent())).toBe(false);
 
+    tracker.seedFromSnapshot([{ ...parent(1), unsettledSubagentOutcomes: { done: 1, failed: 0 } }]);
+    const failed = { ...parent(1), unsettledSubagentOutcomes: { done: 0, failed: 1 } };
+    expect(tracker.shouldAttachParent(failed)).toBe(true);
+    expect(tracker.shouldAttachParent(failed)).toBe(false);
+
     // Resumed stream without a snapshot baseline attaches once so a 1 -> 0 drop reaches the client.
     const resumed = createParentSubagentCountTracker();
     expect(resumed.shouldAttachParent(parent())).toBe(true);

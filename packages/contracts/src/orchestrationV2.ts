@@ -2631,6 +2631,9 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   activeSubagents: Schema.optional(Schema.Array(OrchestrationV2ShellActiveSubagent)),
   /** Direct same-host non-provider subagent children that finished and are not settled; omitted when 0. */
   unsettledFinishedSubagentCount: Schema.optional(NonNegativeInt),
+  unsettledSubagentOutcomes: Schema.optional(
+    Schema.Struct({ done: NonNegativeInt, failed: NonNegativeInt }),
+  ),
   goal: Schema.optional(Schema.NullOr(OrchestrationV2ProviderGoal)),
   itemCount: NonNegativeInt,
   visibleItemCount: NonNegativeInt,

@@ -1,7 +1,6 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { hasUnseenRunFailure } from "@t3tools/client-runtime/state/thread-settled";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 import {
   hasUnseenCompletion,
@@ -9,9 +8,21 @@ import {
   resolveThreadLastVisitedAt,
 } from "../Sidebar.logic";
 
-const AGGREGATE_RING_ORDER = ["needsInput", "working", "waiting", "failed", "done"] as const;
+export const AGGREGATE_RING_ORDER = ["needsInput", "working", "waiting", "failed", "done"] as const;
 
 export type AggregateRingStatusKind = (typeof AGGREGATE_RING_ORDER)[number];
+
+/**
+ * Per-member state used to derive ring transitions (especially completion checks) from actual
+ * per-thread state changes rather than net aggregate count deltas.
+ */
+export type AggregateRingMemberState =
+  | AggregateRingStatusKind
+  | "completed"
+  | "disconnected"
+  | "idle";
+
+export type AggregateRingMemberStates = Readonly<Record<string, AggregateRingMemberState>>;
 
 export interface AggregateRingCounts {
   readonly needsInput?: number | undefined;
@@ -54,6 +65,8 @@ export interface AggregateRingKindTransition {
   readonly popOverflow: boolean;
   /** Whether the needs-input bubble wiggles twice. */
   readonly wiggle: boolean;
+  /** Number of visible rings that finished and should turn into a green ✓ and drop out. */
+  readonly exitingFinishedCount: number;
 }
 
 const AGGREGATE_RING_SIZE_PX = 14;
@@ -203,8 +216,27 @@ export function planAggregateRingTransition(input: {
   readonly nextCounts: NormalizedAggregateRingCounts;
   readonly prevShownByKind: Readonly<Record<AggregateRingStatusKind, number>>;
   readonly nextShownByKind: Readonly<Record<AggregateRingStatusKind, number>>;
+  readonly prevMembers?: AggregateRingMemberStates | undefined;
+  readonly nextMembers?: AggregateRingMemberStates | undefined;
 }): Readonly<Record<AggregateRingStatusKind, AggregateRingKindTransition>> {
   const result = {} as Record<AggregateRingStatusKind, AggregateRingKindTransition>;
+  const { prevMembers, nextMembers } = input;
+
+  let hasNewNeedsInput = false;
+  let completedWorking = 0;
+  let completedWaiting = 0;
+  if (prevMembers && nextMembers) {
+    for (const [id, nextState] of Object.entries(nextMembers)) {
+      if (nextState === "needsInput" && prevMembers[id] !== "needsInput") {
+        hasNewNeedsInput = true;
+      }
+      if (nextState === "done" || nextState === "completed") {
+        const prevState = prevMembers[id];
+        if (prevState === "working") completedWorking += 1;
+        else if (prevState === "waiting") completedWaiting += 1;
+      }
+    }
+  }
 
   for (const kind of AGGREGATE_RING_ORDER) {
     const prevCount = input.prevCounts[kind];
@@ -212,11 +244,16 @@ export function planAggregateRingTransition(input: {
     const prevShown = input.prevShownByKind[kind];
     const nextShown = input.nextShownByKind[kind];
 
+    const completed =
+      kind === "working" ? completedWorking : kind === "waiting" ? completedWaiting : 0;
+    const exitingFinishedCount =
+      prevShown < prevCount && nextCount >= prevShown ? 0 : Math.min(prevShown, completed);
     if (prevCount === nextCount) {
       result[kind] = {
         enteringFromIndex: null,
         popOverflow: false,
-        wiggle: false,
+        wiggle: kind === "needsInput" && nextCount > 0 && hasNewNeedsInput,
+        exitingFinishedCount,
       };
       continue;
     }
@@ -227,18 +264,21 @@ export function planAggregateRingTransition(input: {
           enteringFromIndex: prevCount === 0 ? 0 : nextShown > prevShown ? prevShown : null,
           popOverflow: prevCount > 0 && nextShown === prevShown && nextCount > nextShown,
           wiggle: true,
+          exitingFinishedCount,
         };
       } else if (prevCount === 0) {
         result[kind] = {
           enteringFromIndex: 0,
           popOverflow: nextCount > nextShown,
           wiggle: false,
+          exitingFinishedCount,
         };
       } else if (nextShown > prevShown) {
         result[kind] = {
           enteringFromIndex: prevShown,
           popOverflow: nextCount > nextShown,
           wiggle: false,
+          exitingFinishedCount,
         };
       } else {
         // Landed in the overflow: only "+N" / "N" pops.
@@ -246,81 +286,129 @@ export function planAggregateRingTransition(input: {
           enteringFromIndex: null,
           popOverflow: true,
           wiggle: false,
+          exitingFinishedCount,
         };
       }
       continue;
     }
 
+    // Count decreased.
+    if (kind === "needsInput") {
+      // Answering removes needs-input silently unless another thread newly asked in the same render.
+      result[kind] = {
+        enteringFromIndex: null,
+        popOverflow: false,
+        wiggle: nextCount > 0 && hasNewNeedsInput,
+        exitingFinishedCount,
+      };
+      continue;
+    }
+
+    if (kind === "working" || kind === "waiting") {
+      const wasInOverflow = prevCount > prevShown && nextShown === prevShown && nextCount > 0;
+      if (wasInOverflow) {
+        result[kind] = {
+          enteringFromIndex: null,
+          popOverflow: true,
+          wiggle: false,
+          exitingFinishedCount,
+        };
+      } else {
+        result[kind] = {
+          enteringFromIndex: null,
+          popOverflow: false,
+          wiggle: false,
+          exitingFinishedCount,
+        };
+      }
+      continue;
+    }
+
+    // Done or failed count decreased (e.g., settled or viewed).
     result[kind] = {
       enteringFromIndex: null,
-      popOverflow:
-        kind !== "needsInput" && prevCount > prevShown && nextShown === prevShown && nextCount > 0,
+      popOverflow: prevCount > prevShown && nextShown === prevShown && nextCount > 0,
       wiggle: false,
+      exitingFinishedCount,
     };
   }
   return result;
 }
 
-export function countThreadStatusesForAggregate(
+export interface ThreadAggregateSummary {
+  readonly counts: NormalizedAggregateRingCounts;
+  readonly memberStates: AggregateRingMemberStates;
+}
+
+export function aggregateMemberState(
+  thread: EnvironmentThreadShell,
+  status = resolveSidebarRowStatus(thread),
+): AggregateRingMemberState {
+  switch (status) {
+    case "preparing":
+    case "working":
+      return "working";
+    case "waiting":
+      return "waiting";
+    case "approval":
+    case "input":
+    case "request":
+      return "needsInput";
+    case "limited":
+    case "failed":
+      return "failed";
+    case "connecting":
+    case "reconnecting":
+    case "offline":
+      return "disconnected";
+    case "ready":
+      if (thread.latestRun?.status === "failed") return "failed";
+      if (thread.connectionPhase && thread.connectionPhase !== "connected") return "idle";
+      if (thread.pullRequests.some((pr) => pr.watch != null)) return "waiting";
+      return thread.latestRun?.status === "completed" ? "completed" : "idle";
+    default:
+      return "idle";
+  }
+}
+
+export function summarizeThreadStatusesForAggregate(
   threads: readonly EnvironmentThreadShell[],
   options?: {
     readonly localLastVisitedAtById?: Readonly<Record<string, string | undefined>>;
     readonly liveOnly?: boolean;
   },
-): NormalizedAggregateRingCounts {
-  const localVisits = options?.localLastVisitedAtById;
-  const liveOnly = options?.liveOnly === true;
-  let needsInput = 0;
-  let working = 0;
-  let waiting = 0;
-  let failed = 0;
-  let done = 0;
-
+): ThreadAggregateSummary {
+  const counts = { needsInput: 0, working: 0, waiting: 0, failed: 0, done: 0 };
+  const memberStates: Record<string, AggregateRingMemberState> = {};
   for (const thread of threads) {
-    const withVisited = {
-      ...thread,
-      lastVisitedAt: resolveThreadLastVisitedAt(
-        thread.lastVisitedAt,
-        localVisits?.[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))],
-      ),
-    };
-    switch (resolveSidebarRowStatus(withVisited)) {
-      case "preparing":
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    const state = aggregateMemberState(thread);
+    memberStates[key] = state;
+    switch (state) {
       case "working":
-        working += 1;
-        break;
-      case "approval":
-      case "input":
-      case "request":
-      case "limited":
-        needsInput += 1;
+      case "waiting":
+      case "needsInput":
+        counts[state] += 1;
         break;
       case "failed":
-        if (!liveOnly) failed += 1;
-        break;
-      case "waiting":
+      case "completed": {
+        if (options?.liveOnly) break;
+        const visited = {
+          ...thread,
+          lastVisitedAt: resolveThreadLastVisitedAt(
+            thread.lastVisitedAt,
+            options?.localLastVisitedAtById?.[key],
+          ),
+        };
+        if (state === "completed" && hasUnseenCompletion(visited)) counts.done += 1;
         if (
-          (withVisited.runtime?.status === "running" && withVisited.blockedOnThreadWait === true) ||
-          backgroundWorkHoldsCompletion(withVisited.pendingBackgroundTasks ?? [])
-        ) {
-          waiting += 1;
-        } else if (!liveOnly && hasUnseenRunFailure(withVisited)) {
-          failed += 1;
-        } else if (!liveOnly && hasUnseenCompletion(withVisited)) {
-          done += 1;
-        }
+          state === "failed" &&
+          (thread.latestRun?.status !== "failed" || hasUnseenRunFailure(visited))
+        )
+          counts.failed += 1;
         break;
-      case "ready":
-        if (!liveOnly && hasUnseenRunFailure(withVisited)) {
-          failed += 1;
-        } else if (!liveOnly && hasUnseenCompletion(withVisited)) {
-          done += 1;
-        }
-        break;
-      default:
-        break;
+      }
     }
   }
-
-  return { needsInput, working, waiting, failed, done };
+  return { counts, memberStates };
 }

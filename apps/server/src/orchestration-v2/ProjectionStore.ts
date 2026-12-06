@@ -1359,7 +1359,7 @@ type ShellThreadRow = {
   readonly latest_user_message_at: string | null;
   readonly latest_user_authored_message_at: string | null;
   readonly has_actionable_proposed_plan: number;
-  readonly unsettled_finished_subagent_count: number;
+  readonly unsettled_finished_subagent_counts: string | null;
 };
 
 type ShellRunRow = {
@@ -2259,7 +2259,7 @@ type ShellThreadState = {
   readonly hasActionableProposedPlan: boolean;
   readonly pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"];
   readonly activeSubagents: ReadonlyArray<OrchestrationV2ShellActiveSubagent>;
-  readonly unsettledFinishedSubagentCount: number;
+  readonly unsettledSubagentCounts: SubagentOutcomeCounts | null;
   readonly providerInstanceHistory: OrchestrationV2ThreadShell["providerInstanceHistory"];
   readonly goal: OrchestrationV2ThreadShell["goal"];
   readonly itemCount: number;
@@ -2382,8 +2382,23 @@ const optionalActiveSubagents = (
   activeSubagents: ReadonlyArray<OrchestrationV2ShellActiveSubagent>,
 ) => (activeSubagents.length === 0 ? {} : { activeSubagents: [...activeSubagents] });
 
-const optionalUnsettledFinishedSubagentCount = (count: number) =>
-  count > 0 ? { unsettledFinishedSubagentCount: count } : {};
+const SubagentOutcomeCounts = Schema.Struct({
+  total: Schema.Number,
+  done: Schema.Number,
+  failed: Schema.Number,
+});
+type SubagentOutcomeCounts = typeof SubagentOutcomeCounts.Type;
+const decodeSubagentOutcomeCounts = Schema.decodeEffect(
+  Schema.fromJsonString(SubagentOutcomeCounts),
+);
+
+const optionalSubagentCounts = (counts: SubagentOutcomeCounts | null) =>
+  counts === null
+    ? {}
+    : {
+        ...(counts.total > 0 ? { unsettledFinishedSubagentCount: counts.total } : {}),
+        unsettledSubagentOutcomes: { done: counts.done, failed: counts.failed },
+      };
 
 function shellFromState(input: {
   readonly state: ShellThreadState;
@@ -2451,7 +2466,7 @@ function shellFromState(input: {
     hasActionableProposedPlan: input.state.hasActionableProposedPlan,
     pendingBackgroundTasks: input.state.pendingBackgroundTasks,
     ...optionalActiveSubagents(input.state.activeSubagents),
-    ...optionalUnsettledFinishedSubagentCount(input.state.unsettledFinishedSubagentCount),
+    ...optionalSubagentCounts(input.state.unsettledSubagentCounts),
     providerInstanceHistory: input.state.providerInstanceHistory,
     goal: input.state.goal,
     itemCount: input.state.itemCount,
@@ -9312,6 +9327,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       `;
     };
 
+    const noPendingGuestMessage = sql`NOT EXISTS (
+      SELECT 1 FROM json_each(c.payload_json, '$.guestShare.messages') message
+      WHERE json_extract(message.value, '$.status') = 'pending'
+    )`;
+    const subagentOutcomeCountsSql = sql`json_object(
+      'total', COUNT(outcome.run_id),
+      'done', COUNT(*) FILTER (WHERE outcome.status = 'completed' AND ${noPendingGuestMessage}),
+      'failed', COUNT(*) FILTER (WHERE outcome.status = 'failed' AND ${noPendingGuestMessage})
+    )`;
+    const joinSubagentOutcome = sql`LEFT JOIN orchestration_v2_projection_runs outcome
+      ON outcome.run_id = CASE WHEN ${isFinishedUnsettledSubagentChild("c")}
+        THEN ${presentedShellRunId(sql.literal("c.thread_id"))} END`;
     const selectShellThreadRows = (
       threadId?: ThreadId,
       {
@@ -9498,16 +9525,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ) AS has_actionable_proposed_plan,
               ${
                 unsettledFinishedSubagentNowIso === undefined
-                  ? sql`0`
+                  ? sql`NULL`
                   : sql`(
-                      SELECT COUNT(*)
+                      SELECT ${subagentOutcomeCountsSql}
                       FROM orchestration_v2_projection_threads c
                         INDEXED BY orchestration_v2_projection_threads_unsettled_subagent_parent_idx
+                      ${joinSubagentOutcome}
                       WHERE ${isEligibleUnsettledSubagentChild("c", unsettledFinishedSubagentNowIso)}
                         AND ${indexedSubagentParentThreadId("c")} = t.thread_id
-                        AND ${isFinishedUnsettledSubagentChild("c")}
+                      HAVING COUNT(*) > 0
                     )`
-              } AS unsettled_finished_subagent_count
+              } AS unsettled_finished_subagent_counts
             FROM orchestration_v2_projection_threads t
             LEFT JOIN orchestration_v2_projection_runs active ON active.run_id = (
               SELECT r.run_id
@@ -9712,32 +9740,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       `;
     };
 
-    const selectShellUnsettledFinishedSubagentParentIds = (
+    const selectShellUnsettledSubagentOutcomes = (
       candidateThreadIds: ReadonlyArray<ThreadId>,
-    ) => sql<{ readonly parent_thread_id: string }>`
+    ) => sql<{ readonly parent_thread_id: string; readonly outcome_counts: string }>`
       SELECT
-        ${indexedThreadField("c", "$.lineage.parentThreadId")} AS parent_thread_id
+        ${indexedThreadField("c", "$.lineage.parentThreadId")} AS parent_thread_id,
+        ${subagentOutcomeCountsSql} AS outcome_counts
       FROM orchestration_v2_projection_threads c
+      ${joinSubagentOutcome}
       WHERE c.thread_id IN (SELECT value FROM json_each(${encodeIdList(candidateThreadIds)}))
-        AND ${isFinishedUnsettledSubagentChild("c")}
+      GROUP BY parent_thread_id
     `;
 
     const readShellUnsettledFinishedSubagentCounts = Effect.fn(
       "ProjectionStore.readShellUnsettledFinishedSubagentCounts",
     )(function* (parentThreadIds: ReadonlyArray<ThreadId>, nowIso: string) {
-      const counts = new Map<ThreadId, number>();
+      const counts = new Map<ThreadId, SubagentOutcomeCounts>();
       if (parentThreadIds.length === 0) return counts;
       const candidateRows = yield* selectShellUnsettledSubagentCandidateIds(
         parentThreadIds,
         nowIso,
       );
       if (candidateRows.length === 0) return counts;
-      const parentRows = yield* selectShellUnsettledFinishedSubagentParentIds(
+      const parentRows = yield* selectShellUnsettledSubagentOutcomes(
         candidateRows.map((row) => ThreadId.make(row.thread_id)),
       );
       for (const row of parentRows) {
         const parentThreadId = ThreadId.make(row.parent_thread_id);
-        counts.set(parentThreadId, (counts.get(parentThreadId) ?? 0) + 1);
+        counts.set(parentThreadId, yield* decodeSubagentOutcomeCounts(row.outcome_counts));
       }
       return counts;
     });
@@ -10216,7 +10246,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ThreadId,
           ReadonlyArray<OrchestrationV2ShellActiveSubagent>
         >;
-        readonly unsettledFinishedSubagentCountsByThreadId?: ReadonlyMap<ThreadId, number>;
+        readonly unsettledFinishedSubagentCountsByThreadId?: ReadonlyMap<
+          ThreadId,
+          SubagentOutcomeCounts
+        >;
       }) {
         const {
           row,
@@ -10378,9 +10411,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           hasActionableProposedPlan: row.has_actionable_proposed_plan === 1,
           pendingBackgroundTasks,
           activeSubagents: activeSubagentsByThreadId.get(thread.id) ?? [],
-          unsettledFinishedSubagentCount:
+          unsettledSubagentCounts:
             unsettledFinishedSubagentCountsByThreadId?.get(thread.id) ??
-            row.unsettled_finished_subagent_count,
+            (row.unsettled_finished_subagent_counts === null
+              ? null
+              : yield* decodeSubagentOutcomeCounts(row.unsettled_finished_subagent_counts)),
           providerInstanceHistory: providerInstanceHistoryForShell({
             threadId: thread.id,
             providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],

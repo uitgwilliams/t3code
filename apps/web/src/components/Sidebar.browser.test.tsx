@@ -3573,16 +3573,16 @@ describe("PM sidebar hub", () => {
       return (merged?.threads ?? []).flatMap((raw) => {
         const shell = shellsById.get(raw.id);
         if (!shell) return [];
-        if (raw.unsettledFinishedSubagentCount === shell.unsettledFinishedSubagentCount) {
+        if (raw.unsettledSubagentOutcomes === shell.unsettledSubagentOutcomes) {
           return [shell];
         }
-        const { unsettledFinishedSubagentCount: _previous, ...rest } = shell;
+        const { unsettledSubagentOutcomes: _previous, ...rest } = shell;
         return [
           {
             ...rest,
-            ...(raw.unsettledFinishedSubagentCount === undefined
+            ...(raw.unsettledSubagentOutcomes === undefined
               ? {}
-              : { unsettledFinishedSubagentCount: raw.unsettledFinishedSubagentCount }),
+              : { unsettledSubagentOutcomes: raw.unsettledSubagentOutcomes }),
             source: raw,
           },
         ];
@@ -3619,6 +3619,14 @@ describe("PM sidebar hub", () => {
     const crossHostFinishedWorker = {
       ...threadShell(pmProject.id, 467),
       title: "Cross-host finished worker",
+      latestRun: {
+        runId: RunId.make("linked-completion"),
+        status: "completed" as const,
+        requestedAt: "2026-11-30T18:58:00.000Z",
+        startedAt: "2026-11-30T18:58:00.000Z",
+        completedAt: "2026-11-30T19:00:00.000Z",
+        assistantMessageId: null,
+      },
       delegatedFrom: { environmentId: pm.environmentId, threadId: pm.id, title: pm.title },
       runtime: null,
     };
@@ -3701,7 +3709,7 @@ describe("PM sidebar hub", () => {
     await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
   });
 
-  it("shows server unsettledFinishedSubagentCount while collapsed, avoids double-counting on expand, and hides once settled", async () => {
+  it("shows server worker outcomes while collapsed, avoids double-counting on expand, and hides once settled", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     const { projectExpandedById } = useUiStateStore.getState();
@@ -3716,8 +3724,8 @@ describe("PM sidebar hub", () => {
     const pmWithTwoDone: EnvironmentThreadShell = {
       ...pmBase,
       title: "G3 PM",
-      unsettledFinishedSubagentCount: 2,
-      source: { ...pmBase.source, unsettledFinishedSubagentCount: 2 },
+      unsettledSubagentOutcomes: { done: 2, failed: 0 },
+      source: { ...pmBase.source, unsettledSubagentOutcomes: { done: 2, failed: 0 } },
     };
     const pmSettled: EnvironmentThreadShell = {
       ...pmBase,
@@ -4998,6 +5006,7 @@ describe("sidebar folder and General host nesting", () => {
       environmentId: serverEnv,
       projectId: serverGeneral.id,
       title: "Server done chat",
+      runtime: null,
       latestRun: {
         runId: RunId.make("run-gen-nest-srv-done"),
         status: "completed",

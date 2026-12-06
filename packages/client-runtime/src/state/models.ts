@@ -227,6 +227,7 @@ export interface EnvironmentThreadShell {
   >;
   /** Direct same-host non-provider subagent children that finished and are not settled; omitted when 0 or on older servers. */
   readonly unsettledFinishedSubagentCount?: number;
+  readonly unsettledSubagentOutcomes?: OrchestrationV2ThreadShell["unsettledSubagentOutcomes"];
   readonly providerInstanceHistory: ReadonlyArray<ProviderInstanceId>;
   readonly goal: OrchestrationV2ProviderGoal | null;
   readonly itemCount: number;
@@ -399,6 +400,9 @@ export function presentThreadShell(
     hasActionableProposedPlan: thread.hasActionableProposedPlan,
     pendingBackgroundTasks: thread.pendingBackgroundTasks ?? [],
     activeSubagents: thread.activeSubagents ?? [],
+    ...(thread.unsettledSubagentOutcomes === undefined
+      ? {}
+      : { unsettledSubagentOutcomes: thread.unsettledSubagentOutcomes }),
     ...(thread.unsettledFinishedSubagentCount === undefined
       ? {}
       : { unsettledFinishedSubagentCount: thread.unsettledFinishedSubagentCount }),

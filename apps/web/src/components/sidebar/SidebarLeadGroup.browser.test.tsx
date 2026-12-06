@@ -1,12 +1,17 @@
 import { useState } from "react";
-import { ThreadId } from "@t3tools/contracts";
+import { RunId, ThreadId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import { makeThreadFixture } from "../../test-fixtures";
 import { LeadMissingBadge, SidebarLeadGroup } from "./SidebarLeadGroup";
-import { planSidebarLeadGroups, projectLeadThreadKey, visibleLeadHub } from "./projectLead.logic";
+import {
+  type LeadThread,
+  planSidebarLeadGroups,
+  projectLeadThreadKey,
+  visibleLeadHub,
+} from "./projectLead.logic";
 
 const NOW = "2026-11-30T19:00:00.000Z";
 
@@ -59,6 +64,7 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   const finishedWorker = makeThreadFixture({
     id: ThreadId.make("test-worker-done"),
     title: "Finished worker",
+    latestRun: success,
     delegatedFrom: { environmentId: lead.environmentId, threadId: lead.id, title: lead.title },
     runtime: null,
     updatedAt: "2026-11-30T18:58:00.000Z",
@@ -287,11 +293,11 @@ it("renders the missing project lead warning", async () => {
   await expect.element(screen.getByText("Lead missing")).toBeVisible();
 });
 
-it("keeps collapsed PM done count visible from server unsettledFinishedSubagentCount until settled", async () => {
+it("keeps collapsed PM done count visible from typed server outcomes until settled", async () => {
   const baseLead = makeThreadFixture({
     id: ThreadId.make("test-lead-server-count"),
     title: "G3 PM",
-    unsettledFinishedSubagentCount: 2,
+    unsettledSubagentOutcomes: { done: 2, failed: 0 },
   });
   const leadRowKey = projectLeadThreadKey(baseLead);
   const project = {
@@ -308,8 +314,11 @@ it("keeps collapsed PM done count visible from server unsettledFinishedSubagentC
 
   function Group() {
     const [count, setCount] = useState<number | undefined>(2);
-    const { unsettledFinishedSubagentCount: _prev, ...rest } = baseLead;
-    const lead = count === undefined ? rest : { ...rest, unsettledFinishedSubagentCount: count };
+    const { unsettledSubagentOutcomes: _prev, ...rest } = baseLead;
+    const lead =
+      count === undefined
+        ? rest
+        : { ...rest, unsettledSubagentOutcomes: { done: count, failed: 0 } };
     const group = planSidebarLeadGroups({
       configuredProjects: [project],
       threads: [lead],
@@ -359,4 +368,145 @@ it("keeps collapsed PM done count visible from server unsettledFinishedSubagentC
   expect(summary.element().textContent).toBe("");
   await screen.getByRole("button", { name: "Settle all" }).click();
   await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
+});
+
+const pm = makeThreadFixture({ id: ThreadId.make("completion-pm"), runtime: null });
+const child = makeThreadFixture({
+  id: ThreadId.make("completion-child"),
+  runtime: {
+    status: "running",
+    activeRunId: RunId.make("completion-run"),
+    providerInstanceId: pm.modelSelection.instanceId,
+    providerName: "Codex",
+    lastError: null,
+    updatedAt: NOW,
+  },
+  lineage: { parentThreadId: pm.id, rootThreadId: pm.id, relationshipToParent: "subagent" },
+  createdBy: "agent",
+});
+const success = {
+  runId: RunId.make("completion-run"),
+  status: "completed" as const,
+  requestedAt: NOW,
+  startedAt: NOW,
+  completedAt: NOW,
+  assistantMessageId: null,
+};
+
+function collapsedHeader(members: readonly LeadThread[], lead: LeadThread = pm) {
+  const key = projectLeadThreadKey(lead);
+  const threads = [lead, ...members];
+  const group = planSidebarLeadGroups({
+    configuredProjects: [
+      {
+        id: lead.projectId,
+        environmentId: lead.environmentId,
+        leadThreadId: lead.id,
+        title: "test",
+        workspaceRoot: "/test",
+        defaultModelSelection: lead.modelSelection,
+        scripts: [],
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    threads,
+    renderedThreads: threads,
+    now: NOW,
+    folderMode: true,
+  }).byLead.get(key)!;
+  return (
+    <SidebarLeadGroup
+      lead={lead}
+      leadRowKey={key}
+      display={{
+        expanded: false,
+        ...visibleLeadHub(group, {
+          currentThreadKey: null,
+          expanded: false,
+          showAll: false,
+          now: NOW,
+        }),
+      }}
+      onToggle={() => {}}
+      onToggleShowAll={() => {}}
+      renderLead={({ summary }) => <div>{summary}</div>}
+      renderProjectThread={() => null}
+      renderSubagent={() => null}
+    />
+  );
+}
+
+it("drops a disconnected running worker without reporting completion", async () => {
+  const lead = { ...pm, latestRun: success, lastVisitedAt: "2026-11-29T19:00:00.000Z" };
+  await using screen = await render(collapsedHeader([child], lead));
+  await expect.element(screen.getByRole("img", { name: "1 working" })).toBeVisible();
+  await screen.rerender(collapsedHeader([{ ...child, connectionPhase: "offline" }], lead));
+  expect(screen.container.querySelector('[data-aggregate-kind="done"]')).toBeNull();
+  expect(
+    screen.container.querySelector('[aria-label="1 done"], [data-aggregate-exiting]'),
+  ).toBeNull();
+});
+
+it("flashes the sole project thread's completion under an idle PM", async () => {
+  const projectThread = makeThreadFixture({
+    id: ThreadId.make("project-work"),
+    runtime: child.runtime,
+  });
+  await using screen = await render(collapsedHeader([projectThread]));
+  await expect.element(screen.getByRole("img", { name: "1 working" })).toBeVisible();
+  await screen.rerender(collapsedHeader([{ ...projectThread, runtime: null, latestRun: success }]));
+  expect(screen.container.querySelector("[data-aggregate-exiting]")).not.toBeNull();
+});
+
+it.each(["interrupted", "cancelled", "rolled_back"] as const)(
+  "clears working without a completion for a %s run",
+  async (status) => {
+    await using screen = await render(collapsedHeader([child]));
+    await screen.rerender(
+      collapsedHeader([{ ...child, runtime: null, latestRun: { ...success, status } }]),
+    );
+    expect(
+      screen.container.querySelector('[aria-label="1 done"], [data-aggregate-exiting]'),
+    ).toBeNull();
+  },
+);
+
+it("shows the same failure on reload when the shell omits the direct worker", async () => {
+  const lead = {
+    ...pm,
+    unsettledFinishedSubagentCount: 1,
+    unsettledSubagentOutcomes: { done: 0, failed: 1 },
+  };
+  await using screen = await render(collapsedHeader([], lead));
+  await expect.element(screen.getByRole("img", { name: "1 failed" })).toBeVisible();
+  expect(
+    screen.container.querySelector('[aria-label="1 done"], [data-aggregate-exiting]'),
+  ).toBeNull();
+});
+
+it("keeps a failed worker out of the done count", async () => {
+  await using screen = await render(collapsedHeader([child]));
+  await screen.rerender(
+    collapsedHeader([{ ...child, runtime: null, latestRun: { ...success, status: "failed" } }]),
+  );
+  await expect.element(screen.getByRole("img", { name: "1 failed" })).toBeVisible();
+  expect(
+    screen.container.querySelector('[aria-label="1 done"], [data-aggregate-exiting]'),
+  ).toBeNull();
+});
+
+it("flashes only for the worker that completes while the needs-input role swaps", async () => {
+  const other = { ...child, id: ThreadId.make("other-child"), hasPendingUserInput: true };
+  await using screen = await render(collapsedHeader([child, other]));
+  await screen.rerender(
+    collapsedHeader([
+      { ...child, hasPendingUserInput: true },
+      { ...other, hasPendingUserInput: false, runtime: null, latestRun: success },
+    ]),
+  );
+  expect(screen.container.querySelector("[data-aggregate-exiting]")).toBeNull();
+  await screen.rerender(collapsedHeader([child, other]));
+  await screen.rerender(collapsedHeader([{ ...child, runtime: null, latestRun: success }, other]));
+  expect(screen.container.querySelector("[data-aggregate-exiting]")).not.toBeNull();
 });
