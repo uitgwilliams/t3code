@@ -1,3 +1,5 @@
+import { sidebarInputSignatures } from "./sidebarInputFlash.logic";
+import { useSidebarInputFlash } from "./useSidebarInputFlash";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { DeskIcon, LeadIcon, type SidebarLeadRowDetails } from "./SidebarLeadGroup";
 import {
@@ -1368,6 +1370,18 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     leadOwnStatus === "input" ||
     leadOwnStatus === "request" ||
     leadOwnStatus === "limited";
+  const canFlash = !props.nested && !props.preview;
+  const inputSignatures = !canFlash
+    ? []
+    : [...sidebarInputSignatures(thread), ...(props.leadDetails?.inputSignatures ?? [])];
+  const inputFlash = useSidebarInputFlash(
+    threadKey,
+    inputSignatures,
+    canFlash,
+    props.isRouteThread,
+  );
+  const needsAttention = inputSignatures.length > 0 || leadNeedsAttention;
+  const inputFlashAttribute = inputFlash ? "true" : undefined;
   const rowSurfaceClassName = cn(
     "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
     variantAction === "unsettle" &&
@@ -1375,7 +1389,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       !props.nested &&
       !props.leadDetails &&
       "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-secondary-label",
-    leadNeedsAttention && !isFileDragOver && !props.sortable?.isDragging
+    needsAttention && !isFileDragOver && !props.sortable?.isDragging
       ? hasSelectedSurface
         ? "sidebar-row-attention-selected text-sidebar-foreground"
         : "sidebar-row-attention text-sidebar-foreground"
@@ -2429,9 +2443,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               role="button"
               tabIndex={0}
               data-sidebar-row={props.navigationKey ?? threadKey}
+              data-input-flash={inputFlashAttribute}
               data-sidebar-parent={props.navigationParent}
               data-aggregate-row
-              data-lead-attention={leadNeedsAttention ? "true" : undefined}
+              data-lead-attention={needsAttention ? "true" : undefined}
               data-lead-idle={isIdleLead ? "true" : undefined}
               aria-label={accessibility.label}
               aria-current={accessibility.current}
@@ -2727,6 +2742,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               role="button"
               tabIndex={0}
               data-sidebar-row={props.navigationKey ?? threadKey}
+              data-input-flash={inputFlashAttribute}
               data-sidebar-parent={props.navigationParent}
               aria-label={accessibility.label}
               aria-current={accessibility.current}
@@ -2800,6 +2816,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               role="button"
               tabIndex={0}
               data-sidebar-row={props.navigationKey ?? threadKey}
+              data-input-flash={inputFlashAttribute}
               data-sidebar-parent={props.navigationParent}
               data-dimmed={isDimmedRow ? "true" : undefined}
               aria-label={accessibility.label}
@@ -3073,6 +3090,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             role="button"
             tabIndex={0}
             data-sidebar-row={props.navigationKey ?? threadKey}
+            data-input-flash={inputFlashAttribute}
             data-sidebar-parent={props.navigationParent}
             aria-label={accessibility.label}
             aria-current={accessibility.current}

@@ -1,5 +1,6 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import * as Effect from "effect/Effect";
+import * as Cause from "effect/Cause";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
@@ -45,7 +46,7 @@ import {
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { createThreadFamilyAtoms } from "@t3tools/client-runtime/state/threads";
 import * as shelfHooks from "../state/olderSettledShelf";
-import { threadFamilies } from "../state/threads";
+import { threadEnvironment, threadFamilies } from "../state/threads";
 import { useUiStateStore } from "../uiStateStore";
 import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
 import {
@@ -97,7 +98,11 @@ import {
   useEnvironmentMachines,
   usePrimaryEnvironmentId,
 } from "../state/environments";
-import { readEnvironmentScope, useEnvironmentsWithScope } from "../state/session";
+import {
+  readEnvironmentScope,
+  useEnvironmentScope,
+  useEnvironmentsWithScope,
+} from "../state/session";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
@@ -3569,6 +3574,169 @@ describe("PM sidebar hub", () => {
       );
     }
     expect(runCommand).not.toHaveBeenCalled();
+  });
+
+  it("holds a dragged PM group and its shortcut until the pin order lands, and rolls back a rejected move", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const previousSettings = getClientSettings();
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      __setClientSettingsForTests(previousSettings);
+      useUiStateStore.setState({ projectExpandedById });
+    });
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const deskProject = { ...project("reorder-desk"), workspaceRoot: "/work/uit-desk" };
+    const firstProject = project("reorder-alpha");
+    const secondProject = project("reorder-beta");
+    const plainProject = project("reorder-plain");
+    const pinnedAt = "2026-11-30T18:00:00.000Z";
+    const desk = { ...threadShell(deskProject.id, 470), pinnedAt, pinOrderKey: "z" };
+    const first = { ...threadShell(firstProject.id, 471), pinnedAt, pinOrderKey: "b" };
+    const second = { ...threadShell(secondProject.id, 472), pinnedAt, pinOrderKey: "d" };
+    const worker = {
+      ...threadShell(secondProject.id, 473),
+      delegatedFrom: {
+        environmentId: second.environmentId,
+        threadId: second.id,
+        title: second.title,
+      },
+    };
+    const plain = { ...threadShell(plainProject.id, 474), pinnedAt, pinOrderKey: "f" };
+    const keyOf = (thread: EnvironmentThreadShell) =>
+      scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    const fixtureProjects = [
+      { ...deskProject, leadThreadId: desk.id },
+      { ...firstProject, leadThreadId: first.id },
+      { ...secondProject, leadThreadId: second.id },
+      plainProject,
+    ];
+    const active = threadShell(plainProject.id, 475);
+    const settled = {
+      ...threadShell(plainProject.id, 476),
+      settledOverride: "settled" as const,
+      settledAt: pinnedAt,
+    };
+    const original = [desk, first, second, worker, plain, active, settled];
+    vi.mocked(useProjects).mockReturnValue(fixtureProjects);
+    vi.mocked(useQuietThreadShells).mockReturnValue(original);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([desk.environmentId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [desk.environmentId, { environment: { capabilities: {} } } as EnvironmentServerConfig],
+      ]),
+    );
+    vi.mocked(readEnvironmentScope).mockReturnValue(true);
+    vi.mocked(useEnvironmentScope).mockReturnValue(true);
+    vi.mocked(readEnvironmentServerConfigLoaded).mockReturnValue(true);
+    stack.defer(() => {
+      vi.mocked(useProjects).mockRestore();
+      vi.mocked(useQuietThreadShells).mockRestore();
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(readEnvironmentScope).mockRestore();
+      vi.mocked(useEnvironmentScope).mockRestore();
+      vi.mocked(readEnvironmentServerConfigLoaded).mockRestore();
+      vi.mocked(useOrchestrationCommand).mockRestore();
+    });
+
+    const accepted = Promise.withResolvers<ReturnType<typeof AsyncResult.success<void>>>();
+    const reorder = vi
+      .fn()
+      .mockReturnValueOnce(accepted.promise)
+      .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Order rejected"))));
+    const otherCommand = vi.fn();
+    vi.mocked(useOrchestrationCommand).mockImplementation((command) =>
+      command === threadEnvironment.reorderPin ? reorder : otherCommand,
+    );
+    useUiStateStore.getState().setProjectExpanded(`lead:${keyOf(second)}`, true);
+    const content = () => (
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    );
+    await using screen = await render(content());
+    const row = (thread: EnvironmentThreadShell) =>
+      screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${keyOf(thread)}"]`)!;
+    const order = () =>
+      [...screen.container.querySelectorAll<HTMLElement>("[data-sidebar-pm-group]")].map(
+        (group) => group.dataset.sidebarPmGroup,
+      );
+    const drag = async (source: HTMLElement, target: HTMLElement) => {
+      const from = source.getBoundingClientRect();
+      const to = target.getBoundingClientRect();
+      const x = from.left + from.width / 2;
+      const y = from.top + from.height / 2;
+      const destinationY = to.top + to.height / 2;
+      const pointer = (type: string, clientY: number) =>
+        new PointerEvent(type, {
+          bubbles: true,
+          isPrimary: true,
+          pointerId: 1,
+          pointerType: "mouse",
+          clientX: x,
+          clientY,
+          buttons: type === "pointerup" ? 0 : 1,
+        });
+      await act(() => source.dispatchEvent(pointer("pointerdown", y)));
+      await act(() =>
+        document.dispatchEvent(pointer("pointermove", y + Math.sign(destinationY - y) * 7)),
+      );
+      await act(() => document.dispatchEvent(pointer("pointermove", destinationY)));
+      await act(() => document.dispatchEvent(pointer("pointerup", destinationY)));
+    };
+    expect(order()).toEqual([desk, first, second].map(keyOf));
+    await drag(row(desk), row(first));
+    await drag(row(first), row(desk));
+    await drag(row(second), row(plain));
+    await drag(row(second), screen.getByText("Projects", { exact: true }).element() as HTMLElement);
+    await drag(
+      row(second),
+      screen.container.querySelector<HTMLElement>('[data-sidebar-row="shelf:settled"]')!,
+    );
+    await drag(row(plain), row(first));
+    expect(reorder).not.toHaveBeenCalled();
+    expect(otherCommand).not.toHaveBeenCalled();
+
+    await drag(row(second), row(first));
+    expect(reorder).toHaveBeenCalledExactlyOnceWith({
+      environmentId: second.environmentId,
+      input: { threadId: second.id, orderKey: expect.any(String) },
+    });
+    const orderKey = reorder.mock.calls[0]![0].input.orderKey as string;
+    expect(orderKey < first.pinOrderKey).toBe(true);
+    expect(order()).toEqual([desk, second, first].map(keyOf));
+    expect(row(worker).closest("[data-sidebar-pm-group]")).toBe(
+      row(second).closest("[data-sidebar-pm-group]"),
+    );
+    using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+    const modifier = isMacPlatform(navigator.platform) ? "Meta" : "Control";
+    await userEvent.keyboard(`{${modifier}>}2{/${modifier}}`);
+    expect(navigate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: expect.objectContaining({ threadId: second.id }) }),
+    );
+
+    await act(() => accepted.resolve(AsyncResult.success(undefined)));
+    expect(order()).toEqual([desk, second, first].map(keyOf));
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      desk,
+      first,
+      { ...second, pinOrderKey: orderKey },
+      worker,
+      plain,
+      active,
+      settled,
+    ]);
+    await screen.rerender(content());
+    expect(order()).toEqual([desk, second, first].map(keyOf));
+
+    await drag(row(first), row(second));
+    expect(reorder).toHaveBeenCalledTimes(2);
+    expect(order()).toEqual([desk, second, first].map(keyOf));
   });
 
   function setupRealThreadFamilyHarness(input: {

@@ -1,3 +1,5 @@
+import { SidebarPmList, SidebarPmSortable } from "./sidebar/SidebarPmSortable";
+import { planSidebarPmDrop } from "./sidebar/sidebarPmOrder.logic";
 import { isDeskProject } from "@t3tools/client-runtime/state/threads";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -420,14 +422,18 @@ const inboxReturns = createInboxReturnTracker();
 
 type SidebarOptimisticDrop = {
   readonly key: string;
-  readonly sourceSection: SidebarSection;
-  readonly section: "pinned" | "active" | "settled";
-  readonly occurredAt: string;
-  readonly clearsSnooze: boolean;
-  readonly order: readonly string[] | null;
   readonly keysAtDrop: ReadonlyMap<string, string | null>;
   readonly assignedKeys: ReadonlyMap<string, string>;
-};
+} & (
+  | {
+      readonly sourceSection: SidebarSection;
+      readonly section: "pinned" | "active" | "settled";
+      readonly occurredAt: string;
+      readonly clearsSnooze: boolean;
+      readonly order: readonly string[] | null;
+    }
+  | { readonly section: "pms"; readonly order: readonly string[] }
+);
 
 interface SidebarThreadPartitionInput {
   readonly projects: ReturnType<typeof useProjects>;
@@ -651,6 +657,8 @@ function useSidebarThreads(input: {
     folderLeadKeys,
     folderProjectKeys,
     pmThreads,
+    deskKeys,
+    pmWritableKeys,
     partition,
     folders,
     leadGroups,
@@ -849,6 +857,8 @@ function useSidebarThreads(input: {
     configuredProjects,
     resolvedLeadProjectKeys,
     pmThreads,
+    deskKeys,
+    pmWritableKeys,
     topThreadKeys,
     unfolderedActiveThreads,
     leadGroups,
@@ -1021,10 +1031,23 @@ function useSidebarThreadPlan(
       .map(([, lead]) => lead)
       .filter((lead) => !pinnedLeadKeys.has(projectLeadThreadKey(lead))),
   ];
-  const pmThreads = [
+  const canonicalPmThreads = [
     ...orderedLeads.filter((thread) => deskKeys.has(projectLeadThreadKey(thread))),
     ...orderedLeads.filter((thread) => !deskKeys.has(projectLeadThreadKey(thread))),
   ];
+  const pmThreads =
+    optimisticDrop?.section === "pms"
+      ? orderItemsByPreferredIds({
+          items: canonicalPmThreads,
+          preferredIds: optimisticDrop.order,
+          getId: threadShellKey,
+        })
+      : canonicalPmThreads;
+  const { draggableThreadKeys: pmWritableKeys } = resolveSidebarReorderableThreadKeys({
+    threads: pmThreads,
+    serverConfigs,
+    connectedEnvironmentIds,
+  });
   const withoutFolderLeads = (rows: readonly EnvironmentThreadShell[]) =>
     folderLeadKeys.size === 0
       ? rows
@@ -1138,6 +1161,8 @@ function useSidebarThreadPlan(
     folderLeadKeys,
     folderProjectKeys,
     pmThreads,
+    deskKeys,
+    pmWritableKeys,
     partition,
     folders,
     leadGroups,
@@ -1244,7 +1269,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     isWorking: inboxObservation.isWorking,
     inboxReturnAt: inboxObservation.returnedAt,
     overrideThread:
-      optimisticDrop === null
+      optimisticDrop === null || optimisticDrop.section === "pms"
         ? undefined
         : (thread, threadKey) => {
             if (optimisticDrop.key !== threadKey) return null;
@@ -1307,6 +1332,7 @@ function isOptimisticDropReleased(input: {
   readonly threads: readonly EnvironmentThreadShell[];
   readonly pinnedKeys: readonly string[];
   readonly activeKeys: readonly string[];
+  readonly pmKeys: readonly string[];
   readonly now: string;
 }): boolean {
   const { optimisticDrop, threads, pinnedKeys, activeKeys, now } = input;
@@ -1319,6 +1345,26 @@ function isOptimisticDropReleased(input: {
   const thread = canonicalByKey.get(optimisticDrop.key);
   if (thread === undefined || thread.archivedAt !== null) {
     return true;
+  }
+  if (optimisticDrop.section === "pms") {
+    const pmKeys = new Set(input.pmKeys);
+    if (
+      pmKeys.size !== optimisticDrop.order.length ||
+      optimisticDrop.order.some((key) => !pmKeys.has(key))
+    ) {
+      return true;
+    }
+    let allAssignmentsLanded = true;
+    for (const key of pmKeys) {
+      const row = canonicalByKey.get(key);
+      const current = row?.pinOrderKey ?? null;
+      const assigned = optimisticDrop.assignedKeys.get(key);
+      if (current !== optimisticDrop.keysAtDrop.get(key) && current !== assigned) return true;
+      if (assigned !== undefined && (row?.pinnedAt == null || current !== assigned)) {
+        allAssignmentsLanded = false;
+      }
+    }
+    return allAssignmentsLanded;
   }
   const canonicalSection = effectiveSnoozed(thread, { now })
     ? "snoozed"
@@ -1880,6 +1926,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     configuredProjects,
     resolvedLeadProjectKeys,
     pmThreads,
+    deskKeys,
+    pmWritableKeys,
     topThreadKeys,
     unfolderedActiveThreads,
     leadGroups,
@@ -2153,9 +2201,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     ? routeDraftRowKey
     : visibleRouteThreadKey;
 
+  const shortcutRowKeys =
+    pmThreads.length === 0
+      ? orderedRowKeys
+      : [
+          ...new Set([
+            ...pmThreads.map(threadShellKey),
+            ...pinnedThreads.map(threadShellKey),
+            ...orderedRowKeys,
+          ]),
+        ];
   const jumpLabelByKey = (() => {
     const mapping = new Map<string, string>();
-    for (const [index, rowKey] of orderedRowKeys.entries()) {
+    for (const [index, rowKey] of shortcutRowKeys.entries()) {
       const jumpCommand = threadJumpCommandForIndex(index);
       if (!jumpCommand) break;
       const label = shortcutLabelForCommand(keybindings, jumpCommand);
@@ -2637,6 +2695,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       threads,
       pinnedKeys,
       activeKeys,
+      pmKeys: pmThreads.map(threadShellKey),
       now: snoozeNow,
     })
   ) {
@@ -2864,7 +2923,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       return createSidebarCollisionDetection(() => true);
     const source = threadByKey.get(draggedThreadKey);
     if (source === undefined) return createSidebarCollisionDetection(() => false);
-    return createSidebarCollisionDetection(
+    const detect = createSidebarCollisionDetection(
       (id) => {
         const target = resolveSidebarDropTarget(sidebarListItems, draggedThreadKey, id);
         if (target === null || (projectFolders !== null && target.section !== "pinned"))
@@ -2892,7 +2951,78 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         activationY: dragActivationY ?? null,
       },
     );
+    return (args: Parameters<typeof detect>[0]) => {
+      const point = args.pointerCoordinates;
+      const pms =
+        point &&
+        threadListRef.current?.querySelector("[data-sidebar-pm-list]")?.getBoundingClientRect();
+      if (point && pms && point.y >= pms.top && point.y <= pms.bottom) return [];
+      return detect(args);
+    };
   })();
+  const runDropOperation = async (
+    drop: SidebarOptimisticDrop,
+    operation: Promise<AtomCommandResult<unknown, unknown>>,
+    title: string,
+  ) => {
+    const result = await operation;
+    if (result._tag === "Success") return true;
+    setOptimisticDrop((current) => (current === drop ? null : current));
+    if (!isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title,
+          description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
+        }),
+      );
+    }
+    return false;
+  };
+  const handlePmReorder = async (activeId: string, overId: string) => {
+    if (optimisticDrop !== null) return;
+    const keysAtDrop = new Map(
+      threads.map((thread) => [threadShellKey(thread), thread.pinOrderKey ?? null]),
+    );
+    const plan = planSidebarPmDrop({
+      pms: pmThreads.map((thread) => ({ id: threadShellKey(thread), pinnedAt: thread.pinnedAt })),
+      deskKeys,
+      writableKeys: pmWritableKeys,
+      keysById: keysAtDrop,
+      activeId,
+      overId,
+    });
+    if (plan === null) return;
+    const writes = plan.assignments.flatMap((assignment) => {
+      const thread = threadByKey.get(assignment.id);
+      return thread === undefined ? [] : [{ ...assignment, thread }];
+    });
+    if (
+      writes.length !== plan.assignments.length ||
+      !checkThreadOperations(writes.map(({ thread }) => thread))
+    )
+      return;
+    const drop: SidebarOptimisticDrop = {
+      key: activeId,
+      section: "pms",
+      order: plan.order,
+      keysAtDrop,
+      assignedKeys: new Map(plan.assignments.map(({ id, orderKey }) => [id, orderKey])),
+    };
+    setOptimisticDrop(drop);
+    for (const { thread, pin, orderKey } of writes) {
+      const ref = scopeThreadRef(thread.environmentId, thread.id);
+      if (
+        !(await runDropOperation(
+          drop,
+          pin ? pinThread(ref, { orderKey }) : reorderPinnedThread(ref, orderKey),
+          gt`Failed to reorder pinned threads`,
+        ))
+      )
+        return;
+    }
+  };
   const handleThreadDragEnd = (event: DragEndEvent) => {
     const activeKey = String(event.active.id);
     const activeSection = sectionByThreadKey.get(activeKey);
@@ -2963,25 +3093,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     };
     setOptimisticDrop(drop);
     void (async () => {
-      const run = async (
-        operation: Promise<AtomCommandResult<unknown, unknown>>,
-        title: string,
-      ) => {
-        const result = await operation;
-        if (result._tag === "Success") return true;
-        setOptimisticDrop((current) => (current === drop ? null : current));
-        if (!isAtomCommandInterrupted(result)) {
-          const error = squashAtomCommandFailure(result);
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title,
-              description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
-            }),
-          );
-        }
-        return false;
-      };
+      const run = (operation: Promise<AtomCommandResult<unknown, unknown>>, title: string) =>
+        runDropOperation(drop, operation, title);
       switch (plan.kind) {
         case "settle": {
           settlingThreadKeysRef.current.add(activeKey);
@@ -3809,7 +3922,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         return;
       }
       if (jumpIndex === null) return;
-      navigateToRowKey(orderedRowKeys[jumpIndex] ?? null);
+      navigateToRowKey(shortcutRowKeys[jumpIndex] ?? null);
     };
     const onCaptureKeyDown = (event: KeyboardEvent) => onWindowKeyDown(event, true);
     const onBubbleKeyDown = (event: KeyboardEvent) => onWindowKeyDown(event, false);
@@ -3825,6 +3938,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     navigateToDraft,
     navigateToThread,
     orderedRowKeys,
+    shortcutRowKeys,
     routeRowKey,
     routeThreadRef,
     threadByKey,
@@ -4864,25 +4978,43 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           case "pinned-header":
                             if (pmThreads.length > 0) {
                               items.push(
-                                <li
-                                  key="pm-section-heading"
-                                  className="list-none px-2 pt-1.5 pb-1 text-xs font-medium text-sidebar-muted-foreground"
+                                <SidebarPmList
+                                  key="pm-list"
+                                  heading={gt({ context: "sidebar section" })`PMs`}
+                                  order={pmThreads.map(threadShellKey)}
+                                  distance={SIDEBAR_DRAG_DISTANCE}
+                                  onReorder={handlePmReorder}
                                 >
-                                  {gt({ context: "sidebar section" })`PMs`}
-                                </li>,
+                                  {pmThreads.map((lead) => {
+                                    const key = threadShellKey(lead);
+                                    const section =
+                                      lead.pinnedAt != null
+                                        ? "pinned"
+                                        : snoozedThreadKeys.has(key)
+                                          ? "snoozed"
+                                          : settledThreadKeys.has(key)
+                                            ? "settled"
+                                            : "active";
+                                    const locked = deskKeys.has(key);
+                                    return (
+                                      <SidebarPmSortable
+                                        key={key}
+                                        id={key}
+                                        environmentId={lead.environmentId}
+                                        locked={locked}
+                                        sortableDisabled={
+                                          locked ||
+                                          renamingThreadKey === key ||
+                                          !pmWritableKeys.has(key) ||
+                                          optimisticDrop !== null
+                                        }
+                                      >
+                                        {renderLeadAwareRow(lead, section, undefined, false)}
+                                      </SidebarPmSortable>
+                                    );
+                                  })}
+                                </SidebarPmList>,
                               );
-                              for (const lead of pmThreads) {
-                                const key = threadShellKey(lead);
-                                const section =
-                                  lead.pinnedAt != null
-                                    ? "pinned"
-                                    : snoozedThreadKeys.has(key)
-                                      ? "snoozed"
-                                      : settledThreadKeys.has(key)
-                                        ? "settled"
-                                        : "active";
-                                items.push(renderLeadAwareRow(lead, section, undefined, false));
-                              }
                             }
                             items.push(
                               <SidebarDragBoundary

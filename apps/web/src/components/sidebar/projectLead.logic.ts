@@ -16,6 +16,7 @@ import {
   resolveProjectLead,
   workerDelegationParentRef,
 } from "@t3tools/client-runtime/state/threads";
+import { sidebarInputSignatures } from "./sidebarInputFlash.logic";
 import { resolveSidebarThreadStatus } from "../Sidebar.logic";
 import {
   aggregateMemberState,
@@ -79,6 +80,7 @@ export interface VisibleLeadHub {
   readonly hiddenLiveCounts: LeadHubHiddenLiveCounts;
   readonly hiddenMemberStates: AggregateRingMemberStates;
   readonly hasUnsettledSubthreads: boolean;
+  readonly inputSignatures: readonly string[];
   readonly visibleRows: readonly LeadHubRow[];
   readonly hiddenCount: number;
   readonly canShowLess: boolean;
@@ -356,8 +358,10 @@ function summarizeLeadHubStates(
 ) {
   const counts = { needsInput: 0, working: 0, waiting: 0, failed: 0, finished: 0, live: 0 };
   const memberStates: Record<string, AggregateRingMemberState> = {};
+  const inputSignatures: string[] = [];
   function visit(thread: LeadThread, countTerminal: boolean, projectThread = false) {
     if (thread.settledOverride === "settled") return;
+    inputSignatures.push(...sidebarInputSignatures(thread));
     const state = aggregateMemberState(thread);
     memberStates[projectLeadThreadKey(thread)] = state;
     switch (state) {
@@ -400,7 +404,7 @@ function summarizeLeadHubStates(
     visitChildren(item.subagents, item.thread.unsettledSubagentOutcomes);
     visit(item.thread, true, true);
   }
-  return { counts, memberStates };
+  return { counts, memberStates, inputSignatures };
 }
 
 function summarizeHiddenLiveRows(rows: readonly LeadHubRow[]): {
@@ -460,7 +464,7 @@ export function visibleLeadHub(
     ...item,
     subagents: filterSubagentTree(item.subagents, input.currentThreadKey, nowMs, retentionMs),
   }));
-  const { counts, memberStates } = summarizeLeadHubStates(
+  const { counts, memberStates, inputSignatures } = summarizeLeadHubStates(
     group.subagents,
     group.projectThreads,
     group.lead?.unsettledSubagentOutcomes,
@@ -552,6 +556,7 @@ export function visibleLeadHub(
     hiddenLiveCounts,
     hiddenMemberStates,
     hasUnsettledSubthreads,
+    inputSignatures,
     visibleRows,
     hiddenCount,
     canShowLess,

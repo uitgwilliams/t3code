@@ -545,6 +545,29 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
+/* Graham approved the repeating input pulse until the Desk workflow replaces it. */
+[data-input-flash="true"]::after {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: rgb(242 184 75 / 22%);
+  content: "";
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-input-flash="true"]::after {
+    animation: sidebar-input-pulse 2s ease-in-out infinite;
+  }
+}
+
+@keyframes sidebar-input-pulse {
+  50% {
+    opacity: 1;
+  }
+}
+
 @utility sidebar-glass {
   background-color: var(--sidebar);
   background-color: rgb(from var(--sidebar) r g b / 1);

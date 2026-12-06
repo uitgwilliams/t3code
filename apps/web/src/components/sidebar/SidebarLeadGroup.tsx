@@ -44,6 +44,7 @@ export interface SidebarLeadRowDetails {
   toggle: ReactNode;
   summary: ReactNode;
   hasLiveSubthreads?: boolean;
+  inputSignatures?: readonly string[];
 }
 
 export function LeadMissingBadge() {
@@ -223,6 +224,7 @@ export function SidebarLeadGroup(props: {
     expanded,
     onToggle: props.onToggle,
     hasLiveSubthreads: counts.live > 0,
+    inputSignatures: display.inputSignatures,
     toggle: (
       <button
         type="button"

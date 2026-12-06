@@ -16,7 +16,7 @@ import {
   MessageCircleIcon,
 } from "lucide-react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import appCss from "../../index.css?inline";
@@ -39,6 +39,7 @@ import {
   DEFAULT_THREAD_CARD_LAYOUT,
   resolveSidebarRowLayout,
 } from "./sidebarRowLayout";
+import { sidebarInputSignatures } from "./sidebarInputFlash.logic";
 import { SidebarThreadRow, type SidebarProviderEntry } from "./SidebarThreadRow";
 
 vi.mock("../../hooks/useNowMinute", { spy: true });
@@ -1679,4 +1680,85 @@ describe("SidebarThreadRow host icon placement and default host", () => {
     expect(macRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
     expect(serverRow.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
   });
+});
+
+it("acknowledges a PM's child request on open and restarts for a new request", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const lead = makeThreadFixture({ id: ThreadId.make("attention-lead"), title: "Attention PM" });
+  const standalone = {
+    ...makeThreadFixture({ id: ThreadId.make("attention-standalone"), title: "Standalone input" }),
+    hasPendingApprovals: true,
+  };
+  const child = {
+    ...makeThreadFixture({ id: ThreadId.make("attention-child"), title: "Nested input" }),
+    hasPendingUserInput: true,
+    pendingUserInputAt: "2026-11-30T19:00:00.000Z",
+  };
+  const renderRows = (viewing: boolean, questionAt: string) => (
+    <TooltipProvider>
+      <SharedTooltipProvider>
+        <ul>
+          <SidebarThreadRow
+            {...makeRowProps(lead)}
+            isActive={viewing}
+            isRouteThread={viewing}
+            leadDetails={{
+              ...makeLeadDetails(),
+              inputSignatures: sidebarInputSignatures({ ...child, pendingUserInputAt: questionAt }),
+            }}
+          />
+          <SidebarThreadRow {...makeRowProps(child)} variant="folder" nested />
+          <SidebarThreadRow {...makeRowProps(standalone)} />
+        </ul>
+      </SharedTooltipProvider>
+    </TooltipProvider>
+  );
+  const first = "2026-11-30T19:00:00.000Z";
+  const second = "2026-11-30T19:01:00.000Z";
+  await using screen = await render(renderRows(false, first));
+  const pm = screen.getByRole("button", { name: /Attention PM/ });
+  const standaloneRow = screen.getByRole("button", { name: /Standalone input/ });
+  const childRow = screen.getByRole("button", { name: /Nested input/ });
+  await expect.element(pm).toHaveAttribute("data-input-flash", "true");
+  await expect.element(standaloneRow).toHaveAttribute("data-input-flash", "true");
+  await expect.element(childRow).not.toHaveAttribute("data-input-flash");
+
+  await screen.rerender(renderRows(true, first));
+  await expect.element(pm).not.toHaveAttribute("data-input-flash");
+  await expect.element(pm).toHaveAttribute("data-lead-attention", "true");
+  await expect.element(pm).toHaveClass("sidebar-row-attention-selected");
+  const themeRoot = document.documentElement;
+  const wasDark = themeRoot.classList.contains("dark");
+  stack.defer(() => themeRoot.classList.toggle("dark", wasDark));
+  themeRoot.classList.remove("dark");
+  const light = getComputedStyle(pm.element()).backgroundImage;
+  themeRoot.classList.add("dark");
+  const dark = getComputedStyle(pm.element()).backgroundImage;
+  expect(light).toContain("linear-gradient");
+  expect(dark).toContain("linear-gradient");
+  expect(dark).not.toBe(light);
+  themeRoot.classList.toggle("dark", wasDark);
+  await screen.rerender(renderRows(false, first));
+  await expect.element(pm).not.toHaveAttribute("data-input-flash");
+  await screen.rerender(renderRows(false, second));
+  await expect.element(pm).toHaveAttribute("data-input-flash", "true");
+
+  const session = cdp();
+  try {
+    await session.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+    expect(getComputedStyle(pm.element(), "::after").animationName).toBe("sidebar-input-pulse");
+    await session.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    expect(getComputedStyle(pm.element(), "::after").animationName).toBe("none");
+    expect(getComputedStyle(pm.element()).backgroundImage).toContain("linear-gradient");
+  } finally {
+    await session.send("Emulation.setEmulatedMedia", { features: [] });
+  }
 });
