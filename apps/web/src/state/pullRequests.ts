@@ -59,6 +59,7 @@ import {
   writePullRequestDetailSnapshot,
 } from "../components/pullRequest/pullRequestDetail.logic";
 import { pullRequestChecksState } from "../components/pullRequest/pullRequestPresentation";
+import { collectWorkingPullRequestKeys } from "../components/chat/threadCiProgress.logic";
 import { useGuideRunStore } from "../components/pullRequest/guide/guideRunStore";
 import { formatEnvironmentQueryError } from "./query";
 import { environmentProjects } from "./projects";
@@ -796,7 +797,6 @@ export function useThreadCiObservations(
       const answer = get(atom);
       if (answer._tag === "Success" && answer.value === null) return [];
       const result = AsyncResult.getOrElse(answer, () => null);
-      if (result !== null && result.state !== "open") return [];
       const key = pullRequestSummaryKey(environmentId, reference);
       const observed = observedPullRequestSummary(get(pullRequestObservationsAtom(key)));
       const saved = get(savedPullRequestSummaryAtom(savedPullRequestKey(environmentId, reference)));
@@ -810,6 +810,50 @@ export function useThreadCiObservations(
     }),
   );
   return useAtomValue(observations);
+}
+
+function setsEqual(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  if (left.size !== right.size) return false;
+  for (const item of left) {
+    if (!right.has(item)) return false;
+  }
+  return true;
+}
+
+const emptyWorkingPullRequestKeysAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
+
+const workingPullRequestKeysAtom = Atom.make((get) =>
+  collectWorkingPullRequestKeys(
+    get(environmentThreadShells.threadShellsAtom),
+    threadPullRequestKeyOf,
+  ),
+).pipe(Atom.withEquality(setsEqual));
+
+const workingPullRequestKeysForAtom = Atom.family((key: string) => {
+  const watchedKeys = JSON.parse(key) as ReadonlyArray<string>;
+  return Atom.make((get): ReadonlySet<string> => {
+    const allWorking = get(workingPullRequestKeysAtom);
+    const matched = new Set<string>();
+    for (const candidate of watchedKeys) {
+      if (allWorking.has(candidate)) matched.add(candidate);
+    }
+    return matched;
+  }).pipe(
+    Atom.withEquality(setsEqual),
+    Atom.setIdleTTL(5 * 60_000),
+    Atom.withLabel(`web-pull-requests:working-keys:${key}`),
+  );
+});
+
+export function useWorkingPullRequestKeys(
+  links: ReadonlyArray<Pick<ThreadPullRequestLink, "host" | "repository" | "number">>,
+): ReadonlySet<string> {
+  const keys = Array.from(new Set(links.map(threadPullRequestKeyOf))).toSorted();
+  return useAtomValue(
+    keys.length === 0
+      ? emptyWorkingPullRequestKeysAtom
+      : workingPullRequestKeysForAtom(JSON.stringify(keys)),
+  );
 }
 
 export function useLinkedThreadPullRequestSummary(

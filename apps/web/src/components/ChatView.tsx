@@ -4180,6 +4180,10 @@ export default function ChatView(props: ChatViewProps) {
                             activeThreadRef !== null &&
                             activeProject !== null &&
                             visiblePullRequestCount > 0 &&
+                            !(
+                              activePendingUserInput !== null &&
+                              !heldApprovalRequestIds.has(activePendingUserInput.requestId)
+                            ) &&
                             serverConfig?.environment.capabilities.pullRequestChecks === true ? (
                               <ThreadCiProgress
                                 environmentId={activeThreadRef.environmentId}

@@ -1,6 +1,10 @@
+import { RegistryContext } from "@effect/atom-react";
+import { minuteTick } from "@t3tools/client-runtime/clock";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   EnvironmentId,
   ProjectId,
+  ThreadId,
   type PullRequestCheck,
   type PullRequestChecks,
   type PullRequestRepoWorkflowRuns,
@@ -20,6 +24,7 @@ const { queryResult } = vi.hoisted(() => ({
     headSha: "sha-1" as string | undefined,
     customChecks: null as ReadonlyArray<PullRequestCheck> | null,
     additionalChecks: new Map<number, ReadonlyArray<PullRequestCheck>>(),
+    prStates: new Map<number, "open" | "closed" | "merged">(),
     repoQueue: null as PullRequestRepoWorkflowRuns | null,
   },
 }));
@@ -31,12 +36,13 @@ function resetQueryResult() {
   queryResult.headSha = "sha-1";
   queryResult.customChecks = null;
   queryResult.additionalChecks.clear();
+  queryResult.prStates.clear();
   queryResult.repoQueue = null;
 }
 
 function checksFor(number: number): PullRequestChecks {
   return {
-    state: "open",
+    state: queryResult.prStates.get(number) ?? "open",
     observedAt: queryResult.observedAt,
     ...(queryResult.headSha === undefined ? {} : { headSha: queryResult.headSha }),
     checks: queryResult.additionalChecks.get(number) ??
@@ -109,7 +115,11 @@ vi.mock(import("~/state/query"), async (original) => ({
   useEnvironmentQueryRefresh: () => ({ refresh: vi.fn(), isPending: () => false }),
 }));
 
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { useWorkingPullRequestKeys } from "~/state/pullRequests";
+import { environmentThreadShells } from "~/state/threads";
 import { act, fakeTimers, render } from "../../../test/render";
+import { stubAppAtom } from "../../../test/stubAppAtom";
 import { ThreadCiProgress } from "./ThreadCiProgress";
 import { CI_PROGRESS_TICK_INTERVAL_MS } from "./threadCiProgress.logic";
 
@@ -142,6 +152,7 @@ const strip = (
 
 it("opens the repo queue and keeps unlinked actions as links", async () => {
   resetQueryResult();
+  using _timers = fakeTimers({ now: DEFAULT_OBSERVED_AT });
   queryResult.additionalChecks.set(8, [
     { name: "Check", status: "pending", queued: true, description: null, url: null },
   ]);
@@ -173,7 +184,7 @@ it("opens the repo queue and keeps unlinked actions as links", async () => {
   await expect
     .element(screen.getByRole("link", { name: /main/ }))
     .toHaveAttribute("href", "https://github.com/owner/repo/actions/runs/44");
-  await expect.element(screen.getByText("Finished · this thread")).toBeVisible();
+  await expect.element(screen.getByText("Last 24 hours")).toBeVisible();
   await userEvent.click(screen.getByText("this thread").first());
   await expect.element(screen.getByRole("link", { name: "Integration tests" })).toBeVisible();
 
@@ -200,6 +211,315 @@ it("opens the repo queue and keeps unlinked actions as links", async () => {
   await expect.element(screen.getByText("3 PRs")).toBeVisible();
   await expect.element(screen.getByText("repo queue empty")).toBeVisible();
   await expect.element(screen.getByText("Linked PRs · Owner/Repo")).not.toBeInTheDocument();
+  resetQueryResult();
+});
+
+function makeThreadShell(
+  id: string,
+  status: "running" | "ready",
+  pullRequests: ReadonlyArray<ThreadPullRequestLink>,
+): EnvironmentThreadShell {
+  return {
+    environmentId: EnvironmentId.make("environment"),
+    id: ThreadId.make(id),
+    projectId: ProjectId.make("project"),
+    title: id,
+    deletedAt: null,
+    archivedAt: null,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    pendingSubagentRequest: null,
+    pendingGuestMessageCount: 0,
+    blockedOnThreadWait: false,
+    connectionPhase: undefined,
+    remoteWorking: false,
+    runtime:
+      status === "running"
+        ? {
+            status: "running",
+            activeRunId: null,
+            providerInstanceId: "claude" as never,
+            providerName: null,
+            lastError: null,
+            lastErrorClass: null,
+            lastErrorCode: null,
+            usageLimitResetAt: null,
+            updatedAt: "2026-11-27T19:00:00Z",
+          }
+        : null,
+    pullRequests,
+  } as unknown as EnvironmentThreadShell;
+}
+
+it("groups 24h history, folds older PRs, drops merged/closed workflows, keeps mixed active PRs active, and scopes working-thread subscription", async () => {
+  resetQueryResult();
+  using _timers = fakeTimers({ now: DEFAULT_OBSERVED_AT });
+  using threads = stubAppAtom(environmentThreadShells.threadShellsAtom, []);
+  const hoursAgo = (hours: number) =>
+    new Date(DEFAULT_OBSERVED_AT - hours * 3_600_000).toISOString();
+  queryResult.additionalChecks.set(616, [
+    {
+      name: "Policy audit",
+      status: "failure",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(3),
+    },
+  ]);
+  queryResult.additionalChecks.set(60, [
+    {
+      name: "CI",
+      status: "success",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(5),
+    },
+  ]);
+  queryResult.additionalChecks.set(61, [
+    {
+      name: "Lint",
+      status: "failure",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(48),
+    },
+    {
+      name: "Tests",
+      status: "pending",
+      description: null,
+      url: null,
+      startedAt: hoursAgo(0.1),
+      estimatedDurationMs: 600_000,
+    },
+  ]);
+  queryResult.additionalChecks.set(534, [
+    {
+      name: "Guest updater",
+      status: "failure",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(48),
+    },
+  ]);
+  queryResult.additionalChecks.set(561, [
+    {
+      name: "CI",
+      status: "success",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(93),
+    },
+  ]);
+  queryResult.additionalChecks.set(599, [
+    {
+      name: "CI",
+      status: "failure",
+      description: null,
+      url: null,
+      completedAt: hoursAgo(1),
+    },
+  ]);
+  queryResult.prStates.set(599, "merged");
+  queryResult.repoQueue = {
+    observedAt: DEFAULT_OBSERVED_AT,
+    runs: [
+      {
+        id: 42,
+        status: "running",
+        name: "Check",
+        title: "Active PR",
+        branch: "feat/active",
+        event: "pull_request",
+        headSha: "sha-1",
+        queuedAt: DEFAULT_OBSERVED_AT - 370_000,
+        startedAt: DEFAULT_OBSERVED_AT - 360_000,
+        pullRequestNumbers: [7],
+      },
+      {
+        id: 99,
+        status: "running",
+        name: "Check",
+        title: "Merged PR trailing run",
+        branch: "feat/merged",
+        event: "pull_request",
+        headSha: "sha-merged",
+        queuedAt: DEFAULT_OBSERVED_AT - 200_000,
+        startedAt: DEFAULT_OBSERVED_AT - 180_000,
+        pullRequestNumbers: [599],
+      },
+    ],
+  };
+
+  const link616 = link(616, hoursAgo(4));
+  const extraLinks: ReadonlyArray<ThreadPullRequestLink> = [
+    link616,
+    {
+      ...link(60, hoursAgo(6)),
+      repository: "Owner/Gwgaming",
+      url: "https://github.com/owner/gwgaming/pull/60",
+    },
+    {
+      ...link(61, hoursAgo(50)),
+      repository: "Owner/Gwgaming",
+      url: "https://github.com/owner/gwgaming/pull/61",
+    },
+    link(534, hoursAgo(50)),
+    link(561, hoursAgo(96)),
+    link(599, hoursAgo(2)),
+  ];
+
+  let scopedRenders = 0;
+  function ScopedWorkingProbe({
+    probeLinks,
+  }: {
+    probeLinks: ReadonlyArray<ThreadPullRequestLink>;
+  }) {
+    scopedRenders++;
+    const keys = useWorkingPullRequestKeys(probeLinks);
+    return <span data-testid="working-probe">{keys.size}</span>;
+  }
+
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      {strip(null, hoursAgo(1), extraLinks)}
+      <ScopedWorkingProbe probeLinks={[link616]} />
+    </RegistryContext.Provider>,
+  );
+  await expect.element(screen.getByText("#616 failed")).toBeVisible();
+  await expect.element(screen.getByText("repo: 1 running · 0 queued")).toBeVisible();
+  await userEvent.click(screen.getByText("CI running"));
+  await expect.element(screen.getByText("Last 24 hours")).toBeVisible();
+  await expect.element(screen.getByText("#616")).toBeVisible();
+  await expect.element(screen.getByText("#60")).toBeVisible();
+  await expect.element(screen.getByText("#61")).toBeVisible();
+  await expect.element(screen.getByText("#599")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("#534")).not.toBeInTheDocument();
+
+  const toggle = screen.getByRole("button", { name: "Show 2 older · 1 passed, 1 failed" });
+  await expect.element(toggle).toBeVisible();
+  await userEvent.click(toggle);
+  await expect.element(screen.getByText("Older")).toBeVisible();
+  await expect.element(screen.getByText("#534")).toBeVisible();
+  await expect.element(screen.getByText("#561")).toBeVisible();
+
+  await userEvent.click(screen.getByRole("button", { name: "Show less" }));
+  await expect.element(screen.getByText("#534")).not.toBeInTheDocument();
+
+  const rendersBeforeUnrelated = scopedRenders;
+  await act(() => {
+    threads.set([makeThreadShell("other-worker", "running", [link(999, hoursAgo(1))])]);
+  });
+  expect(scopedRenders).toBe(rendersBeforeUnrelated);
+  await expect.element(screen.getByText("#616 failed")).toBeVisible();
+
+  await act(() => {
+    threads.set([makeThreadShell("fix-worker", "running", [link616])]);
+  });
+  await expect.element(screen.getByText("#616 failed")).not.toBeInTheDocument();
+
+  await act(() => {
+    threads.set([makeThreadShell("fix-worker", "ready", [link616])]);
+  });
+  await expect.element(screen.getByText("#616 failed")).toBeVisible();
+  resetQueryResult();
+});
+
+it("ages idle failures past 24h without polling and folds a lone 48h external CI result", async () => {
+  resetQueryResult();
+  using _timers = fakeTimers({ now: DEFAULT_OBSERVED_AT });
+  const minutesAgo = (minutes: number) =>
+    new Date(DEFAULT_OBSERVED_AT - minutes * 60_000).toISOString();
+  queryResult.additionalChecks.set(7, [
+    {
+      name: "External CI",
+      status: "success",
+      description: null,
+      url: null,
+      completedAt: minutesAgo(60),
+    },
+  ]);
+  queryResult.additionalChecks.set(8, [
+    {
+      name: "External CI",
+      status: "failure",
+      description: null,
+      url: null,
+      completedAt: minutesAgo(23 * 60 + 55),
+    },
+  ]);
+
+  await using screen = await render(strip(null, minutesAgo(60), [link(8, minutesAgo(24 * 60))]));
+  await expect.element(screen.getByText("CI failed")).toBeVisible();
+
+  await act(() => vi.advanceTimersByTime(10 * 60_000));
+  await expect.element(screen.getByText("CI passed")).toBeVisible();
+  await userEvent.click(screen.getByText("CI passed"));
+  await expect
+    .element(screen.getByRole("button", { name: "Show 1 older · 1 failed" }))
+    .toBeVisible();
+
+  queryResult.additionalChecks.set(7, [
+    {
+      name: "External CI",
+      status: "success",
+      description: null,
+      url: null,
+      completedAt: minutesAgo(48 * 60),
+    },
+  ]);
+  await screen.rerender(strip(null, minutesAgo(48 * 60)));
+  await expect
+    .element(screen.getByRole("button", { name: "Show 1 older · 1 passed" }))
+    .toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Show 1 older · 1 passed" }));
+  await expect.element(screen.getByText("Older")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Show less" })).toBeVisible();
+  resetQueryResult();
+});
+
+it("drops a 24h01m failure on remount with stale cached observedAt and skips minute clock when all PRs are closed", async () => {
+  resetQueryResult();
+  using _reset = { [Symbol.dispose]: resetQueryResult };
+  const staleObservedAt = DEFAULT_OBSERVED_AT;
+  const remountNow = staleObservedAt + 2 * 60_000;
+  using _timers = fakeTimers({ now: remountNow });
+  queryResult.observedAt = staleObservedAt;
+  queryResult.additionalChecks.set(7, [
+    {
+      name: "Check",
+      status: "pending",
+      description: null,
+      url: "https://github.com/owner/repo/actions/runs/42/job/43",
+      startedAt: new Date(staleObservedAt - 5 * 60_000).toISOString(),
+      estimatedDurationMs: 600_000,
+    },
+  ]);
+  queryResult.additionalChecks.set(8, [
+    {
+      name: "Build",
+      status: "failure",
+      description: null,
+      url: null,
+      completedAt: new Date(staleObservedAt - (23 * 60 + 59) * 60_000).toISOString(),
+    },
+  ]);
+
+  await using screen = await render(
+    strip(null, new Date(staleObservedAt - 10 * 60_000).toISOString(), [
+      link(8, new Date(staleObservedAt - 24 * 60 * 60_000).toISOString()),
+    ]),
+  );
+  await expect.element(screen.getByText("#8 failed")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByText("CI running"));
+  await expect
+    .element(screen.getByRole("button", { name: "Show 1 older · 1 failed" }))
+    .toBeVisible();
+  await screen.unmount();
+
+  queryResult.prStates.set(7, "closed");
+  using subscribeSpy = vi.spyOn(minuteTick, "subscribe");
+  await using _closedScreen = await render(strip());
+  expect(subscribeSpy).not.toHaveBeenCalled();
   resetQueryResult();
 });
 
