@@ -1,3 +1,4 @@
+import { splitThreadListV2LeadThreads } from "@t3tools/client-runtime/state/thread-list";
 import { resolveOlderSettledScopes } from "@t3tools/client-runtime/state/thread-list";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
@@ -108,6 +109,11 @@ export function useThreadListV2(input: {
   );
   // Compute move availability per section; per-row planning is quadratic.
   const moveAvailability = useMemo(() => {
+    const { ordinaryThreads } = splitThreadListV2LeadThreads({
+      projects: input.projects,
+      threads,
+      now: layoutTime,
+    });
     const sectionAvailability = (section: "pinned" | "active") =>
       computeThreadMoveAvailability({
         allThreads: threads,
@@ -116,7 +122,7 @@ export function useThreadListV2(input: {
         reorderableEnvironmentIds:
           section === "pinned" ? input.pinReorderEnvironmentIds : input.activeReorderEnvironmentIds,
         ordered: getThreadListV2OrderedSection({
-          threads,
+          threads: ordinaryThreads,
           section,
           pendingOrder: input.pendingOrder,
           now: layoutTime,
@@ -130,6 +136,7 @@ export function useThreadListV2(input: {
       ...(workingShelfEnabled ? [] : sectionAvailability("active")),
     ]);
   }, [
+    input.projects,
     threads,
     input.pendingOrder,
     input.pinReorderEnvironmentIds,

@@ -2,7 +2,10 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { getThreadListV2OrderedSection } from "@t3tools/client-runtime/state/thread-list";
+import {
+  getThreadListV2OrderedSection,
+  splitThreadListV2LeadThreads,
+} from "@t3tools/client-runtime/state/thread-list";
 import {
   createPendingThreadOrder,
   createThreadMovePlanner,
@@ -30,7 +33,11 @@ import {
   getPendingThreadOrder,
   threadDropBusyAtom,
 } from "../../state/threadOrder.ts";
-import { environmentThreadShells, threadEnvironment } from "../../state/threads.ts";
+import {
+  environmentProjects,
+  environmentThreadShells,
+  threadEnvironment,
+} from "../../state/threads.ts";
 import { alert, chooseOption, confirm, impactHaptic, pickDate, prompt } from "../../ui/uikit.ts";
 import { showThreadUndoNotice } from "./threadUndoNotice.ts";
 
@@ -691,8 +698,14 @@ export async function moveThread(input: Thread, direction: ThreadMoveDestination
   const shells = appAtomRegistry.get(environmentThreadShells.threadShellsAtom);
   const loaded = new Set(configs.keys());
   const nowIso = new Date().toISOString();
-  const ordered = getThreadListV2OrderedSection({
+  const { pms, ordinaryThreads } = splitThreadListV2LeadThreads({
+    projects: appAtomRegistry.get(environmentProjects.projectsAtom),
     threads: appAtomRegistry.get(environmentThreadShells.navigationThreadShellsAtom),
+    now: nowIso,
+  });
+  if (pms.some((pm) => threadKey(pm) === threadKey(thread))) return false;
+  const ordered = getThreadListV2OrderedSection({
+    threads: ordinaryThreads,
     section,
     now: nowIso,
     settlementEnvironmentIds: loaded,

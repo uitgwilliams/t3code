@@ -1,3 +1,5 @@
+import { splitThreadListV2LeadThreads } from "@t3tools/client-runtime/state/thread-list";
+import { useProjects } from "../../state/entities";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { SheetHeader } from "../../components/ui/SheetHeader";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -49,7 +51,7 @@ import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-pref
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 
 const keyOf = (thread: EnvironmentThreadShell) => scopedThreadKey(thread.environmentId, thread.id);
-type Section = "pinned" | "active" | "snoozed" | "settled";
+type Section = "pms" | "pinned" | "active" | "snoozed" | "settled";
 type Destination = Exclude<ThreadMoveDestination, string>;
 type Row = {
   key: string;
@@ -62,7 +64,7 @@ type Row = {
 };
 type Drag = {
   orderVersion: string;
-  sourceSection: Section;
+  sourceSection: Exclude<Section, "pms">;
   thread: EnvironmentThreadShell;
   startY: number;
   translation: number;
@@ -70,6 +72,7 @@ type Drag = {
 };
 
 const SECTION_LABELS = {
+  pms: msg({ context: "sidebar section" })`PMs`,
   pinned: msg({ context: "thread list section" })`Pinned`,
   active: msg({ context: "thread list section" })`Active`,
   snoozed: msg({ context: "thread list section" })`Snoozed`,
@@ -187,6 +190,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   });
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
   const configs = useAtomValue(environmentServerConfigsAtom);
+  const projects = useProjects();
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const queuedThreadKeys = useAtomValue(queuedThreadKeysAtom);
   const pendingOrder = useAtomValue(pendingThreadOrderAtom);
@@ -206,8 +210,9 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     visibleCount: settledVisibleCount,
   });
   const sections = useMemo(() => {
+    const { pms, ordinaryThreads } = splitThreadListV2LeadThreads({ projects, threads, now });
     const shared = {
-      threads,
+      threads: ordinaryThreads,
       now,
       queuedThreadKeys,
       pendingOrder,
@@ -217,10 +222,11 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     const pinned = getThreadListV2OrderedSection({ ...shared, section: "pinned" });
     const active = getThreadListV2OrderedSection({ ...shared, section: "active" });
     const visible = new Set([...pinned, ...active].map(keyOf));
-    const parked = threads.filter(
+    const parked = ordinaryThreads.filter(
       (thread) => thread.archivedAt === null && !visible.has(keyOf(thread)),
     );
     return {
+      pms,
       pinned,
       active: workingShelfEnabled
         ? sortInboxThreadsByReturn(active, threadListInboxReturns.returnedAt)
@@ -228,7 +234,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       snoozed: parked.filter((thread) => effectiveSnoozed(thread, { now })),
       settled: sortSettledThreads(parked.filter((thread) => !effectiveSnoozed(thread, { now }))),
     };
-  }, [threads, configs, now, queuedThreadKeys, pendingOrder, workingShelfEnabled]);
+  }, [threads, projects, configs, now, queuedThreadKeys, pendingOrder, workingShelfEnabled]);
   const listedSettled = sections.settled.filter(olderSettledShelf.isListed);
   useOlderSettledShelfGrowth(olderSettledShelf, listedSettled);
   const visibleSettled = listedSettled.slice(0, settledVisibleCount);
@@ -251,8 +257,8 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const rows = useMemo(() => {
     const result: Row[] = [];
     let offset = 0;
-    for (const section of ["pinned", "active", "snoozed", "settled"] as const) {
-      if (section === "snoozed" && sections[section].length === 0) continue;
+    for (const section of ["pms", "pinned", "active", "snoozed", "settled"] as const) {
+      if ((section === "pms" || section === "snoozed") && sections[section].length === 0) continue;
       result.push({ key: section, section, offset, height: headerHeight });
       offset += headerHeight;
       if ((section === "snoozed" || section === "settled") && !expanded[section]) continue;
@@ -341,7 +347,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     }
   }
   function start(row: Row) {
-    if (!row.thread || preview !== null) return;
+    if (!row.thread || row.section === "pms" || preview !== null) return;
     drag.current = {
       orderVersion,
       sourceSection: row.section,
@@ -454,31 +460,36 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                         ? planners[item.section]
                         : null;
                     const configLoaded = thread ? configs.has(thread.environmentId) : false;
-                    const sectionActions = thread
-                      ? (["pinned", "active", "settled"] as const).flatMap<{
-                          name: "pinned" | "active" | "settled";
-                          label: string;
-                        }>((section) => {
-                          if (section === item.section) return [];
-                          const label = threadDragAction(item.section, section, m);
-                          if (!label) return [];
-                          if (section === "settled")
-                            return configLoaded ? [{ name: section, label }] : [];
-                          if (
-                            ((section === "pinned" || thread.pinnedAt != null) && !configLoaded) ||
-                            (section === "active" && item.section === "settled" && !configLoaded) ||
-                            (section === "active" && item.section === "snoozed" && !configLoaded)
-                          )
-                            return [];
-                          return planners[section](item.key, {
-                            section,
-                            targetId: null,
-                            placement: "before",
+                    const sourceSection = item.section;
+                    const sectionActions =
+                      thread && sourceSection !== "pms"
+                        ? (["pinned", "active", "settled"] as const).flatMap<{
+                            name: "pinned" | "active" | "settled";
+                            label: string;
+                          }>((section) => {
+                            if (section === item.section) return [];
+                            const label = threadDragAction(sourceSection, section, m);
+                            if (!label) return [];
+                            if (section === "settled")
+                              return configLoaded ? [{ name: section, label }] : [];
+                            if (
+                              ((section === "pinned" || thread.pinnedAt != null) &&
+                                !configLoaded) ||
+                              (section === "active" &&
+                                item.section === "settled" &&
+                                !configLoaded) ||
+                              (section === "active" && item.section === "snoozed" && !configLoaded)
+                            )
+                              return [];
+                            return planners[section](item.key, {
+                              section,
+                              targetId: null,
+                              placement: "before",
+                            })
+                              ? [{ name: section, label }]
+                              : [];
                           })
-                            ? [{ name: section, label }]
-                            : [];
-                        })
-                      : [];
+                        : [];
                     return (
                       <ArrangementRow
                         height={item.height}
@@ -500,46 +511,50 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                             <Text numberOfLines={2} className="flex-1 text-base">
                               {thread.title}
                             </Text>
-                            <DragHandle
-                              title={thread.title}
-                              disabled={
-                                dropBusy ||
-                                pendingOrder !== null ||
-                                holdingRows ||
-                                (!listEnvironments.pinReorderEnvironmentIds.has(
-                                  thread.environmentId,
-                                ) &&
-                                  !listEnvironments.activeReorderEnvironmentIds.has(
+                            {item.section !== "pms" ? (
+                              <DragHandle
+                                title={thread.title}
+                                disabled={
+                                  dropBusy ||
+                                  pendingOrder !== null ||
+                                  holdingRows ||
+                                  (!listEnvironments.pinReorderEnvironmentIds.has(
                                     thread.environmentId,
-                                  ))
-                              }
-                              sectionActions={sectionActions}
-                              onSectionMove={(section) => {
-                                void moveThread(thread, {
-                                  section,
-                                  targetId: null,
-                                  placement: "before",
-                                });
-                              }}
-                              canMoveUp={planner?.(item.key, "up") != null}
-                              canMoveDown={planner?.(item.key, "down") != null}
-                              onStep={(direction) => {
-                                void moveThread(thread, direction);
-                              }}
-                              onStart={() => start(item)}
-                              onMove={update}
-                              onEnd={(cancelled) => {
-                                const current = drag.current;
-                                if (cancelled || !current?.destination) {
-                                  stop();
-                                  return;
+                                  ) &&
+                                    !listEnvironments.activeReorderEnvironmentIds.has(
+                                      thread.environmentId,
+                                    ))
                                 }
-                                if (frame.current !== null) cancelAnimationFrame(frame.current);
-                                frame.current = null;
-                                drag.current = null;
-                                void moveThread(current.thread, current.destination).finally(stop);
-                              }}
-                            />
+                                sectionActions={sectionActions}
+                                onSectionMove={(section) => {
+                                  void moveThread(thread, {
+                                    section,
+                                    targetId: null,
+                                    placement: "before",
+                                  });
+                                }}
+                                canMoveUp={planner?.(item.key, "up") != null}
+                                canMoveDown={planner?.(item.key, "down") != null}
+                                onStep={(direction) => {
+                                  void moveThread(thread, direction);
+                                }}
+                                onStart={() => start(item)}
+                                onMove={update}
+                                onEnd={(cancelled) => {
+                                  const current = drag.current;
+                                  if (cancelled || !current?.destination) {
+                                    stop();
+                                    return;
+                                  }
+                                  if (frame.current !== null) cancelAnimationFrame(frame.current);
+                                  frame.current = null;
+                                  drag.current = null;
+                                  void moveThread(current.thread, current.destination).finally(
+                                    stop,
+                                  );
+                                }}
+                              />
+                            ) : null}
                           </>
                         ) : item.more ? (
                           <Pressable
@@ -569,7 +584,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                           </Pressable>
                         ) : (
                           <Pressable
-                            disabled={item.section === "pinned" || item.section === "active"}
+                            disabled={item.section !== "snoozed" && item.section !== "settled"}
                             className="flex-1 justify-center self-stretch"
                             onPress={() => {
                               const section = item.section;

@@ -492,6 +492,24 @@ export function buildThreadListV2LeadItems(input: {
   ];
 }
 
+export function splitThreadListV2LeadThreads(input: {
+  readonly projects: readonly EnvironmentProject[] | undefined;
+  readonly threads: readonly EnvironmentThreadShell[];
+  readonly now: string;
+}) {
+  const pms = buildThreadListV2LeadItems({
+    ...input,
+    threads: input.threads.filter((thread) => thread.archivedAt === null),
+    snoozed: new Set(),
+    settled: new Set(),
+  }).map(({ thread }) => thread);
+  const leads = new Set(pms);
+  const ordinaryThreads = leads.size
+    ? input.threads.filter((thread) => !leads.has(thread))
+    : input.threads;
+  return { pms, ordinaryThreads };
+}
+
 export interface ThreadListV2Layout {
   readonly items: ThreadListV2Item[];
   readonly hiddenSettledCount: number;
@@ -828,6 +846,11 @@ export function buildThreadListV2Items(input: {
           input.pendingOrder,
           getThreadListV2OrderedSection({
             ...input,
+            threads: splitThreadListV2LeadThreads({
+              projects: input.projects,
+              threads: input.threads,
+              now,
+            }).ordinaryThreads,
             section: input.pendingOrder.section,
             pendingOrder: null,
           }),

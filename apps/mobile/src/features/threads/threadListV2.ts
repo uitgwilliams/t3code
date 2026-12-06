@@ -21,6 +21,7 @@ import { foldSearchQuery } from "@t3tools/shared/paletteSearch";
 import { createInboxReturnTracker } from "@t3tools/client-runtime/state/thread-inbox";
 import {
   buildThreadListV2LeadItems,
+  splitThreadListV2LeadThreads,
   buildThreadListV2ListItems as buildSharedItems,
   type ThreadListV2Item,
   type ThreadListV2ListItem as SharedListItem,
@@ -450,6 +451,11 @@ export function buildThreadListV2Items(input: {
           input.pendingOrder,
           getThreadListV2OrderedSection({
             ...input,
+            threads: splitThreadListV2LeadThreads({
+              projects: input.projects,
+              threads: input.threads,
+              now,
+            }).ordinaryThreads,
             section: input.pendingOrder.section,
             pendingOrder: null,
           }),

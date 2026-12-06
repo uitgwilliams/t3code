@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { sortInboxThreadsByReturn } from "@t3tools/client-runtime/state/thread-inbox";
 import {
+  splitThreadListV2LeadThreads,
   getThreadListV2OrderedSection,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
@@ -37,7 +38,7 @@ import {
   useThreadListNow,
 } from "../../state/threadList.ts";
 import { pendingThreadOrderAtom, threadDropBusyAtom } from "../../state/threadOrder.ts";
-import { environmentThreadShells } from "../../state/threads.ts";
+import { environmentProjects, environmentThreadShells } from "../../state/threads.ts";
 import { ContextMenu, type MenuEntry } from "../../ui/ContextMenu.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
@@ -52,7 +53,7 @@ const ROW_HEIGHT = 60;
 const HEADER_HEIGHT = 44;
 
 const keyOf = (thread: EnvironmentThreadShell) => `${thread.environmentId}:${thread.id}`;
-type Section = "pinned" | "active" | "snoozed" | "settled";
+type Section = "pms" | "pinned" | "active" | "snoozed" | "settled";
 type Destination = Exclude<ThreadMoveDestination, string>;
 
 type Row = {
@@ -66,13 +67,14 @@ type Row = {
 
 type Drag = {
   readonly orderVersion: string;
-  readonly sourceSection: Section;
+  readonly sourceSection: Exclude<Section, "pms">;
   readonly thread: EnvironmentThreadShell;
   readonly startY: number;
   destination: Destination | null;
 };
 
 const SECTION_LABELS = {
+  pms: msg({ context: "sidebar section" })`PMs`,
   pinned: msg({ context: "thread list section" })`Pinned`,
   active: msg({ context: "thread list section" })`Active`,
   snoozed: msg({ context: "thread list section" })`Snoozed`,
@@ -187,7 +189,7 @@ function DragHandle(props: {
 
 /**
  * apps/mobile's ThreadArrangementSheet: drag-and-drop thread arrangement across Pinned, Active,
- * Snoozed, and Settled sections.
+ * Snoozed, and Settled sections, with a read-only PMs section.
  */
 export function ThreadArrangementSheet() {
   const theme = useTheme();
@@ -196,6 +198,7 @@ export function ThreadArrangementSheet() {
   const insets = useSafeArea("top", "bottom", "left", "right");
   const threads = useAtomValue(environmentThreadShells.navigationThreadShellsAtom);
   const configs = useAtomValue(environmentServerConfigsAtom);
+  const projects = useAtomValue(environmentProjects.projectsAtom);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const pendingOrder = useAtomValue(pendingThreadOrderAtom);
   const dropBusy = useAtomValue(threadDropBusyAtom);
@@ -207,8 +210,9 @@ export function ThreadArrangementSheet() {
   );
 
   const sections = useMemo(() => {
+    const { pms, ordinaryThreads } = splitThreadListV2LeadThreads({ projects, threads, now });
     const shared = {
-      threads,
+      threads: ordinaryThreads,
       now,
       pendingOrder,
       settlementEnvironmentIds: new Set(configs.keys()),
@@ -217,10 +221,11 @@ export function ThreadArrangementSheet() {
     const pinned = getThreadListV2OrderedSection({ ...shared, section: "pinned" });
     const active = getThreadListV2OrderedSection({ ...shared, section: "active" });
     const visible = new Set([...pinned, ...active].map(keyOf));
-    const parked = threads.filter(
+    const parked = ordinaryThreads.filter(
       (thread) => thread.archivedAt === null && !visible.has(keyOf(thread)),
     );
     return {
+      pms,
       pinned,
       active: workingShelfEnabled
         ? sortInboxThreadsByReturn(active, threadListInboxReturns.returnedAt)
@@ -228,7 +233,7 @@ export function ThreadArrangementSheet() {
       snoozed: parked.filter((thread) => effectiveSnoozed(thread, { now })),
       settled: sortSettledThreads(parked.filter((thread) => !effectiveSnoozed(thread, { now }))),
     };
-  }, [threads, configs, now, pendingOrder, workingShelfEnabled]);
+  }, [threads, projects, configs, now, pendingOrder, workingShelfEnabled]);
 
   const visibleSettled = sections.settled.slice(0, settledVisibleCount);
   const settledCount = sections.settled.length;
@@ -252,8 +257,8 @@ export function ThreadArrangementSheet() {
   const rows = useMemo(() => {
     const result: Row[] = [];
     let offset = 0;
-    for (const section of ["pinned", "active", "snoozed", "settled"] as const) {
-      if (section === "snoozed" && sections[section].length === 0) continue;
+    for (const section of ["pms", "pinned", "active", "snoozed", "settled"] as const) {
+      if ((section === "pms" || section === "snoozed") && sections[section].length === 0) continue;
       result.push({ key: section, section, offset, height: HEADER_HEIGHT });
       offset += HEADER_HEIGHT;
       if ((section === "snoozed" || section === "settled") && !expanded[section]) continue;
@@ -352,7 +357,7 @@ export function ThreadArrangementSheet() {
   };
 
   const start = (row: Row) => {
-    if (!row.thread || drag.current !== null) return;
+    if (!row.thread || row.section === "pms" || drag.current !== null) return;
     impactHaptic();
     const { scrollOffset } = currentGeometry();
     drag.current = {
@@ -438,7 +443,7 @@ export function ThreadArrangementSheet() {
               const canMoveUp = thread ? planner?.(item.key, "up") != null : false;
               const canMoveDown = thread ? planner?.(item.key, "down") != null : false;
               const menuItems: MenuEntry[] = [];
-              if (thread) {
+              if (thread && item.section !== "pms") {
                 if (canMoveUp) {
                   menuItems.push({
                     id: "up",
@@ -525,29 +530,31 @@ export function ThreadArrangementSheet() {
                       >
                         {thread.title}
                       </Text>
-                      <DragHandle
-                        disabled={handleDisabled}
-                        containerRef={containerRef}
-                        onStart={() => start(item)}
-                        onMove={update}
-                        onEnd={finish}
-                        menuItems={menuItems}
-                        onMenuSelect={(id) => {
-                          if (id === "up") void moveThread(thread, "up");
-                          else if (id === "down") void moveThread(thread, "down");
-                          else if (id.startsWith("section:")) {
-                            const targetSection = id.slice("section:".length) as
-                              | "pinned"
-                              | "active"
-                              | "settled";
-                            void moveThread(thread, {
-                              section: targetSection,
-                              targetId: null,
-                              placement: "before",
-                            });
-                          }
-                        }}
-                      />
+                      {item.section !== "pms" ? (
+                        <DragHandle
+                          disabled={handleDisabled}
+                          containerRef={containerRef}
+                          onStart={() => start(item)}
+                          onMove={update}
+                          onEnd={finish}
+                          menuItems={menuItems}
+                          onMenuSelect={(id) => {
+                            if (id === "up") void moveThread(thread, "up");
+                            else if (id === "down") void moveThread(thread, "down");
+                            else if (id.startsWith("section:")) {
+                              const targetSection = id.slice("section:".length) as
+                                | "pinned"
+                                | "active"
+                                | "settled";
+                              void moveThread(thread, {
+                                section: targetSection,
+                                targetId: null,
+                                placement: "before",
+                              });
+                            }
+                          }}
+                        />
+                      ) : null}
                     </>
                   ) : item.more ? (
                     <Pressable

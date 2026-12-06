@@ -506,6 +506,43 @@ describe("project lead hub groups", () => {
     expect(all.canShowLess).toBe(true);
   });
 
+  it("tracks hidden requests by identity and drops settled children from PM attention", () => {
+    const question = { ...worker, hasPendingUserInput: true, pendingUserInputAt: now };
+    const guest = { ...unmanaged, pendingGuestMessageCount: 1 };
+    const settled = {
+      ...localSubagentWorker,
+      settledOverride: "settled" as const,
+      hasPendingApprovals: true,
+    };
+    const summarize = (
+      questionAt: string,
+      expanded: boolean,
+      currentThreadKey: string | null = null,
+    ) => {
+      const group = planSidebarLeadGroups({
+        configuredProjects: [makeProject()],
+        threads: [lead, { ...question, pendingUserInputAt: questionAt }, guest, settled],
+        renderedThreads: [lead],
+        now,
+        folderMode: true,
+      }).byLead.get(projectLeadThreadKey(lead))!;
+      return visibleLeadHub(group, { currentThreadKey, expanded, showAll: false, now });
+    };
+    const collapsed = summarize(now, false);
+    expect(collapsed.visibleThreads).toEqual([]);
+    expect(collapsed.inputSignatures).toHaveLength(2);
+    expect(summarize(now, true).inputSignatures).toEqual(collapsed.inputSignatures);
+    const viewingChild = summarize(now, true, projectLeadThreadKey(question));
+    expect(viewingChild.viewedChildSignatures).toHaveLength(1);
+    expect(viewingChild.inputSignatures).toContain(viewingChild.viewedChildSignatures[0]);
+    const nextQuestion = summarize("2026-11-30T18:01:00.000Z", false);
+    expect(
+      nextQuestion.inputSignatures.filter(
+        (signature) => !collapsed.inputSignatures.includes(signature),
+      ),
+    ).toHaveLength(1);
+  });
+
   it("counts live descendants under idle project threads in PM counts and hiddenLiveCounts", () => {
     const runningRuntime = {
       status: "running" as const,
