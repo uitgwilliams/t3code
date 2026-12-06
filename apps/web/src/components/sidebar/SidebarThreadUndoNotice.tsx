@@ -72,7 +72,7 @@ export function SidebarThreadUndoNotice() {
 
   return (
     <SidebarMenuItem
-      className="@container flex min-w-0 flex-1"
+      className="@container flex min-w-4 flex-1"
       aria-hidden={!summary}
       inert={!summary}
     >

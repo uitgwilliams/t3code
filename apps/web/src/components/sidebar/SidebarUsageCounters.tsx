@@ -168,7 +168,7 @@ export function SidebarUsageCounters({
   if (visible.length === 0) return fallback;
   return (
     <SidebarMenuItem
-      className="min-w-0 flex-1 overflow-x-auto"
+      className="mr-auto min-w-0 flex-initial overflow-x-auto"
       onContextMenu={(event) => void handleContextMenu(event)}
     >
       <DndContext
