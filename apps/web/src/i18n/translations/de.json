@@ -21743,6 +21743,7 @@
       "v": "v"
     }
   ],
+  "e5e8ba5c8b18773d": ["Wird in ", ["duration"], " zurückgesetzt"],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " verbraucht"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · ", ["percent"], " verfügbar"],
   "7050cdcaffc2e4e1": "Nach verbleibendem Kontingent sortieren",
