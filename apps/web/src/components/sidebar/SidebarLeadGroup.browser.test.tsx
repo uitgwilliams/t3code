@@ -560,3 +560,14 @@ it("hides the header while expanded when an idle PM has unsettled subthreads", a
   await expect.element(screen.getByRole("img", { name: "1 working" })).not.toBeInTheDocument();
   expect(screen.container.querySelector('[data-testid="sidebar-lead-summary"]')).toBeNull();
 });
+
+it("drops a worker's completion exit ring when expanding a failed PM", async () => {
+  const finishedChild = { ...child, runtime: null, latestRun: success };
+  await using screen = await render(collapsedHeader([child], visitedFailedPm));
+  await screen.rerender(collapsedHeader([finishedChild], visitedFailedPm));
+  expect(screen.container.querySelector("[data-aggregate-exiting]")).not.toBeNull();
+
+  await screen.rerender(collapsedHeader([finishedChild], visitedFailedPm, true));
+  await expect.element(screen.getByRole("img", { name: "Failed" })).toBeVisible();
+  expect(screen.container.querySelector("[data-aggregate-exiting]")).toBeNull();
+});

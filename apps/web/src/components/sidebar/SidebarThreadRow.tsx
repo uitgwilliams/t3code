@@ -1066,10 +1066,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     : null;
 
   const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
-  const status =
-    props.leadDetails !== undefined
-      ? resolveLeadThreadListStatus(thread)
-      : resolveThreadListRowStatus({ ...thread, lastVisitedAt });
+  // PM and subagent rows keep a failed run visible after a visit, like PM urgency does.
+  const keepsFailedRun =
+    props.leadDetails !== undefined ||
+    (props.nested &&
+      props.nestedHub?.kind !== "project_thread" &&
+      props.nestedHub?.kind !== "general_thread");
+  const status = keepsFailedRun
+    ? resolveLeadThreadListStatus(thread)
+    : resolveThreadListRowStatus({ ...thread, lastVisitedAt });
   const lastVisitedDate = lastVisitedAt === undefined ? null : parseTimestampDate(lastVisitedAt);
   const wokeAtDate = props.wokeAt === null ? null : parseTimestampDate(props.wokeAt);
   const isWoke =
@@ -2006,7 +2011,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         label: topStatus?.label ?? gt({ context: "thread status: usage limited" })`Limited`,
       };
     }
-    if (status === "failed" || thread.latestRun?.status === "failed") {
+    if (
+      status === "failed" ||
+      (thread.settledOverride === "settled" && thread.latestRun?.status === "failed")
+    ) {
       return {
         icon: "failed" as const,
         className: "text-error-foreground",

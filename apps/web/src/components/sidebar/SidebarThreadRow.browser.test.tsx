@@ -1127,31 +1127,44 @@ describe("SidebarThreadRow project folder rows", () => {
       }),
     );
     const failedSubagent = { ...threads[0]!, id: ThreadId.make("subagent-failed") };
+    const unreadCachedFailedSubagent = {
+      ...threads[0]!,
+      id: ThreadId.make("subagent-failed-unread"),
+      runtime: null,
+      lastVisitedAt: "2026-11-30T18:50:00.000Z",
+    };
+    const failedSubagents = [failedSubagent, unreadCachedFailedSubagent];
     await using screen = await render(
       <RegistryContext.Provider value={registry}>
         <ul>
           {threads.map((thread, index) => (
             <Fragment key={thread.id}>
               <SidebarThreadRow {...makeRowProps(thread)} variant="folder" />
-              {index === 0 ? (
-                <SidebarThreadRow
-                  {...makeRowProps(failedSubagent)}
-                  variant="folder"
-                  nested
-                  nestedHub={{ kind: "subagent", depth: 1 }}
-                  leadRelated
-                />
-              ) : null}
+              {index === 0
+                ? failedSubagents.map((subagent) => (
+                    <SidebarThreadRow
+                      key={subagent.id}
+                      {...makeRowProps(subagent)}
+                      variant="folder"
+                      nested
+                      nestedHub={{ kind: "subagent", depth: 1 }}
+                      leadRelated
+                    />
+                  ))
+                : null}
             </Fragment>
           ))}
         </ul>
       </RegistryContext.Provider>,
     );
-    const subagentRow = screen.container.querySelector(
-      `li[data-thread-item$=":${failedSubagent.id}"]`,
-    );
-    expect(subagentRow?.querySelector('[role="img"][aria-label="Failed"]')).not.toBeNull();
-    expect(subagentRow?.querySelector('[role="img"][aria-label="Done"]')).toBeNull();
+    for (const subagent of failedSubagents) {
+      const subagentRow = screen.container.querySelector(`li[data-thread-item$=":${subagent.id}"]`);
+      expect(subagentRow?.querySelector('[role="img"][aria-label="Failed"]')).not.toBeNull();
+      expect(subagentRow?.querySelector('[role="img"][aria-label="Done"]')).toBeNull();
+      const subagentButton = subagentRow?.querySelector('[role="button"][aria-label]');
+      expect(subagentButton).toHaveAccessibleName(/Failed/);
+      expect(subagentButton).not.toHaveAccessibleName(/Done/);
+    }
 
     for (const thread of threads) {
       const row = screen.container.querySelector(

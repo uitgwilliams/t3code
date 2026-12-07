@@ -226,9 +226,12 @@ export function SidebarLeadGroup(props: {
     headerMemberStates = { ...memberStates, [leadRowKey]: ownMemberState };
   }
 
+  const showsOwnStatusOnly = expanded && hasUnsettledSubthreads;
   const summary =
-    expanded && hasUnsettledSubthreads && !ownIsFailed && !ownNeedsInput ? null : (
+    showsOwnStatusOnly && !ownIsFailed && !ownNeedsInput ? null : (
+      // Remount when switching to the PM's own status so subthread exit ghosts don't linger.
       <SidebarAggregateRings
+        key={showsOwnStatusOnly ? "own" : "aggregate"}
         counts={headerCounts}
         memberStates={headerMemberStates}
         labelOverrides={headerLabelOverrides}
