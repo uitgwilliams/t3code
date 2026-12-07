@@ -341,6 +341,7 @@ function makeMockRuntime(input: {
     | ((runtimeOrdinal: number) => Readonly<Record<string, string>>);
   readonly protocolEvents?: Queue.Queue<EffectAcpProtocol.AcpProtocolLogEvent>;
   readonly cancelBehavior?: AcpSessionRuntime.AcpSessionRuntimeOptions["cancelBehavior"];
+  readonly cancelTimeout?: Duration.Input;
   // Also opts into replay-idle readiness, which runtimes leave off by default.
   readonly sessionLoadReplayIdleGap?: Duration.Input;
   readonly ownDescendantProcessGroups?: boolean;
@@ -382,6 +383,7 @@ function makeMockRuntime(input: {
       const context = yield* Layer.build(
         AcpSessionRuntime.layer({
           ...runtimeInput,
+          ...(input.cancelTimeout === undefined ? {} : { cancelTimeout: input.cancelTimeout }),
           ...(input.cancelBehavior === undefined ? {} : { cancelBehavior: input.cancelBehavior }),
           ...(input.sessionLoadReplayIdleGap === undefined
             ? {}
@@ -7229,6 +7231,89 @@ describe("AcpAdapterV2", () => {
         ),
       );
       assert.equal(terminal.type, "turn.terminal");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("retires an agent that never got its answer so the next turn starts", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* bundledMockAgentPath;
+      const responseWritten = yield* Deferred.make<void>();
+      const instanceId = ProviderInstanceId.make("acp-lost-answer");
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner,
+            mockAgentPath,
+            cancelBehavior: "wait-for-prompt",
+            cancelTimeout: Duration.zero,
+            // The first agent asks for an edit, then never finishes its prompt, even on cancel.
+            environment: (ordinal) =>
+              ordinal === 1 ? { T3_ACP_EMIT_EDIT_UPDATES_THEN_REQUEST: "[]" } : {},
+            // The answer is written, but its acknowledgement never reaches the adapter.
+            wrapOutgoingResponse: () => () =>
+              Deferred.succeed(responseWritten, undefined).pipe(Effect.asVoid),
+          }),
+        },
+        selfInvocation,
+      });
+      const threadId = ThreadId.make("thread-acp-lost-answer");
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-lost-answer"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      const nextTerminal = runtime.events.pipe(
+        Stream.filter((event) => event.type === "turn.terminal"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+
+      yield* runtime.startTurn(
+        makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now }),
+      );
+      const pending = Option.getOrThrow(
+        yield* runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+          ),
+          Stream.runHead,
+        ),
+      );
+      if (pending.type !== "runtime_request.updated") return assert.fail("expected a request");
+      const response = yield* runtime
+        .respondToRuntimeRequest({ requestId: pending.runtimeRequest.id, decision: "accept" })
+        .pipe(Effect.flip, Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(responseWritten);
+      yield* TestClock.adjust("2 seconds");
+      const responded = yield* Fiber.join(response);
+      assert.equal(responded._tag, "ProviderAdapterRuntimeRequestResponseError");
+      const failed = yield* nextTerminal;
+      assert.equal(failed.type === "turn.terminal" && failed.status, "failed");
+
+      yield* runtime.startTurn(
+        makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal: 2 }),
+      );
+      const completed = yield* nextTerminal;
+      assert.equal(completed.type === "turn.terminal" && completed.status, "completed");
     }).pipe(Effect.provide(layerTest)),
   );
 

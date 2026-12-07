@@ -13,6 +13,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  type ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -48,7 +49,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import { type AcpAdapterV2Flavor, makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
 import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
@@ -1654,6 +1655,14 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     readonly skipInitialReply?: boolean;
     readonly skipInitialUsage?: boolean;
     readonly runtimeMode?: "full-access" | "approval-required";
+    /** Ends the first prompt in place of its end_turn answer. */
+    readonly firstPromptEnd?: Effect.Effect<
+      EffectAcpSchema.PromptResponse,
+      EffectAcpErrors.AcpError
+    >;
+    readonly cancel?: Effect.Effect<void, EffectAcpErrors.AcpError>;
+    readonly afterPendingRequestsCancelled?: () => Effect.Effect<void>;
+    readonly watchPromptOutcome?: AcpAdapterV2Flavor["watchPromptOutcome"];
     readonly hasPendingReply?: () => Effect.Effect<boolean>;
     readonly onSteerPrompt?: (input: {
       readonly attempt: number;
@@ -1700,6 +1709,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     rawInput: { CommandLine: "node fetch_throughput.mjs", ...commandInput },
   } as const;
   let cancels = 0;
+  let runtimeStarts = 0;
   const prompts: Array<{
     readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
     readonly released: Deferred.Deferred<void> | undefined;
@@ -1707,6 +1717,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   const steered = yield* Deferred.make<void>();
   const releaseSteer = yield* Deferred.make<void>();
   let terminate: AntigravityAdapterV2RuntimeInput["onTermination"];
+  let respondedOnWire: AntigravityAdapterV2RuntimeInput["onOutgoingResponse"];
   const usage = { sessionUpdate: "usage_update", used: 9000, size: 1048576 } as const;
   const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
   const scheduledFinalizes = yield* Queue.unbounded<Duration.Input>();
@@ -1721,6 +1732,8 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     continuationRequests: { offer: (request) => Effect.sync(() => void offers.push(request)) },
     makeRuntime: (input) => {
       terminate = input.onTermination;
+      respondedOnWire = input.onOutgoingResponse;
+      runtimeStarts += 1;
       return makeAntigravityAcpRuntime({
         ...input,
         childProcessSpawner,
@@ -1739,7 +1752,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
           ...runtime,
           cancel: Effect.sync(() => {
             cancels += 1;
-          }),
+          }).pipe(Effect.andThen(options?.cancel ?? Effect.void)),
           handleSessionUpdate: (handler) =>
             Effect.sync(() => {
               sessionUpdate = handler;
@@ -1797,6 +1810,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
               }
               if (options?.skipInitialUsage !== true) yield* send(usage);
               if (steering?.holdsFirstPrompt === true) yield* Deferred.await(steered);
+              if (options?.firstPromptEnd !== undefined) return yield* options.firstPromptEnd;
               return { stopReason: "end_turn" as const };
             }),
         })),
@@ -1825,6 +1839,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
           instanceId,
           flavor: {
             ...baseFlavor,
+            ...(options?.watchPromptOutcome && { watchPromptOutcome: options.watchPromptOutcome }),
             ...(options?.hasPendingReply === undefined
               ? {}
               : { hasPendingReply: () => options.hasPendingReply!() }),
@@ -1883,6 +1898,9 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
             ? {}
             : { continuationRequests: adapterOptions.continuationRequests }),
           testHooks: {
+            ...(options?.afterPendingRequestsCancelled && {
+              afterPendingRequestsCancelled: options.afterPendingRequestsCancelled,
+            }),
             onDeferredFinalizeScheduled: (debounce) => Queue.offer(scheduledFinalizes, debounce),
             afterPromptSettledWithBackgroundWork: () =>
               Queue.offer(promptSettledWithBackgroundWork, undefined),
@@ -1990,6 +2008,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         ? Effect.die("the adapter must handle permission requests")
         : requestPermission(...args),
     cancels: () => cancels,
+    runtimeStarts: () => runtimeStarts,
+    /** The transport wrote the adapter's response to this agent request. */
+    respondedOnWire: (requestId: string) =>
+      Effect.suspend(() => respondedOnWire?.(requestId) ?? Effect.void),
     prompts,
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
     runtimeDies: Effect.suspend(
@@ -3839,6 +3861,380 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         assert.equal(terminal?.type === "turn.terminal" && terminal.status, status);
         assert.equal(opened.cancels(), cancels);
       }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 prompts while the agent waits on an answer", () => {
+  const blockedPromptError = new EffectAcpErrors.AcpRequestError({
+    code: -32603,
+    errorMessage:
+      "Can't add this prompt to session mock-session-1: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
+  });
+  const askToDeploy = (opened: Effect.Success<ReturnType<typeof openSessionWithRunningCommand>>) =>
+    opened
+      .requestPermission(
+        {
+          sessionId: "mock-session-1",
+          toolCall: {
+            toolCallId: "call_deploy",
+            kind: "execute",
+            title: "./deploy.sh",
+            status: "pending",
+          },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+        { requestId: "permission-1", method: "session/request_permission" },
+      )
+      .pipe(
+        Effect.tap(() => opened.respondedOnWire("permission-1")),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+  const steer = (
+    opened: Effect.Success<ReturnType<typeof openSessionWithRunningCommand>>,
+    providerTurnId: ProviderTurnId,
+  ) =>
+    opened.session.steerTurn({
+      threadId: opened.threadId,
+      runId: RunId.make("run-antigravity-wake-1"),
+      providerThread: opened.providerThread,
+      providerTurnId,
+      message: {
+        messageId: MessageId.make("message-antigravity-wake-update"),
+        text: "PR #42 merged",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "provider",
+      },
+    });
+  const pendingRequest = (
+    opened: Effect.Success<ReturnType<typeof openSessionWithRunningCommand>>,
+  ) =>
+    opened
+      .until(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      )
+      .pipe(
+        Effect.map((seen) => {
+          const last = seen.at(-1);
+          if (last?.type !== "runtime_request.updated") throw new Error("no pending request");
+          return last.runtimeRequest;
+        }),
+      );
+
+  it.effect("declines a steer while a permission is open and keeps the run going", () =>
+    Effect.gen(function* () {
+      const answered = yield* Deferred.make<void>();
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {
+          runtimeMode: "approval-required",
+          initialToolCalls: [],
+          firstPromptEnd: Deferred.await(answered).pipe(
+            Effect.as({ stopReason: "end_turn" as const }),
+          ),
+        },
+      );
+      yield* opened.startTurn(1, false);
+      const permission = yield* askToDeploy(opened);
+      const request = yield* pendingRequest(opened);
+
+      if (request.providerTurnId === null)
+        return assert.fail("the request must belong to the turn");
+      const declined = yield* steer(opened, request.providerTurnId).pipe(Effect.flip);
+      assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+      assert.lengthOf(opened.prompts, 1, "a declined steer sends no session/prompt");
+      assert.equal(opened.cancels(), 0);
+
+      yield* opened.session.respondToRuntimeRequest({ requestId: request.id, decision: "accept" });
+      assert.deepEqual(yield* Fiber.join(permission), {
+        outcome: { outcome: "selected", optionId: "allow" },
+      });
+      yield* Deferred.succeed(answered, undefined);
+      const terminal = yield* opened.throughTerminal.pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      const status = (yield* Fiber.join(terminal)).at(-1);
+      assert.equal(status?.type === "turn.terminal" && status.status, "completed");
+      assert.equal(opened.runtimeStarts(), 1);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.each([
+    { cancel: "succeeds", runtimeStarts: 1 },
+    { cancel: "fails", runtimeStarts: 2 },
+  ] as const)(
+    "releases the agent from an open permission when its prompt fails and session/cancel $cancel",
+    ({ cancel, runtimeStarts }) =>
+      Effect.gen(function* () {
+        const failPrompt = yield* Deferred.make<void>();
+        const opened = yield* openSessionWithRunningCommand({}, undefined, undefined, {
+          runtimeMode: "approval-required",
+          initialToolCalls: [],
+          firstPromptEnd: Deferred.await(failPrompt).pipe(
+            Effect.andThen(
+              Effect.fail(
+                new EffectAcpErrors.AcpRequestError({ code: -32603, errorMessage: "overloaded" }),
+              ),
+            ),
+          ),
+          ...(cancel === "fails"
+            ? {
+                cancel: Effect.fail(
+                  new EffectAcpErrors.AcpTransportError({ detail: "pipe closed", cause: "test" }),
+                ),
+              }
+            : {}),
+        });
+        yield* opened.startTurn(1, false);
+        const permission = yield* askToDeploy(opened);
+        const request = yield* pendingRequest(opened);
+        yield* Deferred.succeed(failPrompt, undefined);
+
+        const run = yield* opened.throughTerminal;
+        const failed = run.at(-1);
+        assert.equal(failed?.type === "turn.terminal" && failed.status, "failed");
+        assert.isTrue(
+          run.some(
+            (event) =>
+              event.type === "runtime_request.updated" &&
+              event.runtimeRequest.id === request.id &&
+              event.runtimeRequest.status === "cancelled",
+          ),
+        );
+        assert.deepEqual(yield* Fiber.join(permission), { outcome: { outcome: "cancelled" } });
+        assert.equal(opened.cancels(), 1);
+
+        yield* opened.startTurn(2, false);
+        assert.equal(opened.runtimeStarts(), runtimeStarts);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("replaces an agent that refuses a steer for a request the run does not hold", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {
+          initialToolCalls: [],
+          firstPromptEnd: Effect.never,
+          onSteerPrompt: ({ attempt }) =>
+            attempt <= 2
+              ? Effect.fail(blockedPromptError)
+              : Effect.succeed({ stopReason: "end_turn" as const }),
+        },
+      );
+      yield* opened.startTurn(1, false);
+      const started = yield* opened.until((event) => event.type === "provider_turn.updated");
+      const turn = started.at(-1);
+      if (turn?.type !== "provider_turn.updated") return assert.fail("the turn must start");
+
+      yield* steer(opened, turn.providerTurn.id);
+      const run = yield* opened.throughTerminal.pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.lengthOf(opened.prompts, 3, "the steer is retried once before the agent is replaced");
+      const failed = (yield* Fiber.join(run)).at(-1);
+      assert.equal(failed?.type === "turn.terminal" && failed.status, "failed");
+      assert.equal(opened.cancels(), 1, "the agent is told to drop its blocked prompt");
+
+      yield* opened.startTurn(2, false);
+      assert.equal(opened.runtimeStarts(), 2, "the next turn runs on a fresh agent");
+      const next = yield* opened.throughTerminal.pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      const completed = (yield* Fiber.join(next)).at(-1);
+      assert.equal(completed?.type === "turn.terminal" && completed.status, "completed");
+    }).pipe(Effect.provide(layerSession)),
+  );
+  it.effect("keeps the run and its request when a permission opens as a steer is sent", () =>
+    Effect.gen(function* () {
+      const answered = yield* Deferred.make<void>();
+      const refuse = yield* Deferred.make<void>();
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {
+          runtimeMode: "approval-required",
+          initialToolCalls: [],
+          firstPromptEnd: Deferred.await(answered).pipe(
+            Effect.as({ stopReason: "end_turn" as const }),
+          ),
+          onSteerPrompt: ({ attempt }) =>
+            attempt === 1
+              ? Deferred.await(refuse).pipe(Effect.andThen(Effect.fail(blockedPromptError)))
+              : Effect.succeed({ stopReason: "end_turn" as const }),
+        },
+      );
+      yield* opened.startTurn(1, false);
+      const started = yield* opened.until((event) => event.type === "provider_turn.updated");
+      const turn = started.at(-1);
+      if (turn?.type !== "provider_turn.updated") return assert.fail("the turn must start");
+
+      yield* steer(opened, turn.providerTurn.id);
+      const permission = yield* askToDeploy(opened);
+      const request = yield* pendingRequest(opened);
+      yield* Deferred.succeed(refuse, undefined);
+      yield* TestClock.adjust("5 seconds");
+      assert.lengthOf(opened.prompts, 2, "the refused steer waits for the answer");
+      assert.equal(opened.cancels(), 0);
+
+      yield* opened.session.respondToRuntimeRequest({ requestId: request.id, decision: "accept" });
+      assert.deepEqual(yield* Fiber.join(permission), {
+        outcome: { outcome: "selected", optionId: "allow" },
+      });
+      yield* TestClock.adjust("1 second");
+      assert.lengthOf(opened.prompts, 3, "the steer is sent again once the request is answered");
+      yield* Deferred.succeed(answered, undefined);
+      const terminal = yield* opened.throughTerminal.pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      const status = (yield* Fiber.join(terminal)).at(-1);
+      assert.equal(status?.type === "turn.terminal" && status.status, "completed");
+      assert.equal(opened.cancels(), 0);
+      assert.equal(opened.runtimeStarts(), 1);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("admits a steer after interrupting prompt recovery during request cancellation", () =>
+    Effect.gen(function* () {
+      const failPrompt = yield* Deferred.make<void>();
+      const cancellingRequests = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+      const finishCancellation = yield* Deferred.make<void>();
+      let cancellationFinished = false;
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {
+          runtimeMode: "approval-required",
+          initialToolCalls: [],
+          firstPromptEnd: Deferred.await(failPrompt).pipe(
+            Effect.andThen(
+              Effect.fail(
+                new EffectAcpErrors.AcpRequestError({ code: -32603, errorMessage: "overloaded" }),
+              ),
+            ),
+          ),
+          afterPendingRequestsCancelled: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(cancellingRequests, yield* Effect.fiber);
+              yield* Deferred.await(finishCancellation);
+              cancellationFinished = true;
+            }),
+          onSteerPrompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
+        },
+      );
+      yield* opened.startTurn(1, false);
+      const permission = yield* askToDeploy(opened);
+      const request = yield* pendingRequest(opened);
+      if (request.providerTurnId === null)
+        return assert.fail("the request must belong to the turn");
+      yield* Deferred.succeed(failPrompt, undefined);
+
+      const recovery = yield* Deferred.await(cancellingRequests);
+      const interrupt = yield* Fiber.interrupt(recovery).pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(finishCancellation, undefined);
+      yield* Fiber.join(interrupt);
+      assert.isTrue(cancellationFinished, "acquisition finishes before the interrupt takes effect");
+      assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(recovery)));
+      assert.deepEqual(yield* Fiber.join(permission), { outcome: { outcome: "cancelled" } });
+
+      yield* steer(opened, request.providerTurnId);
+      const terminal = yield* opened.throughTerminal.pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      const completed = (yield* Fiber.join(terminal)).at(-1);
+      assert.equal(completed?.type === "turn.terminal" && completed.status, "completed");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("holds new prompts while a blocked agent is released and spares a newer agent", () =>
+    Effect.gen(function* () {
+      const failPrompt = yield* Deferred.make<void>();
+      const watchingSteer = yield* Deferred.make<void>();
+      const finishWatching = yield* Deferred.make<void>();
+      const cancelReached = yield* Deferred.make<void>();
+      const cancelFails = yield* Deferred.make<void>();
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {
+          initialToolCalls: [],
+          watchPromptOutcome: (_sessionId, turnStart) =>
+            turnStart === undefined
+              ? Effect.succeed(() => Effect.undefined)
+              : Deferred.succeed(watchingSteer, undefined).pipe(
+                  Effect.andThen(Deferred.await(finishWatching)),
+                  Effect.as(turnStart),
+                ),
+          firstPromptEnd: Deferred.await(failPrompt).pipe(
+            Effect.andThen(Effect.fail(blockedPromptError)),
+          ),
+          cancel: Deferred.succeed(cancelReached, undefined).pipe(
+            Effect.andThen(Deferred.await(cancelFails)),
+            Effect.andThen(
+              Effect.fail(
+                new EffectAcpErrors.AcpTransportError({ detail: "pipe closed", cause: "test" }),
+              ),
+            ),
+          ),
+          onSteerPrompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
+        },
+      );
+      yield* opened.startTurn(1, false);
+      const started = yield* opened.until((event) => event.type === "provider_turn.updated");
+      const turn = started.at(-1);
+      if (turn?.type !== "provider_turn.updated") return assert.fail("the turn must start");
+      const pendingSteer = yield* steer(opened, turn.providerTurn.id).pipe(
+        Effect.result,
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(watchingSteer);
+      yield* Deferred.succeed(failPrompt, undefined);
+      yield* Deferred.await(cancelReached);
+
+      yield* Deferred.succeed(finishWatching, undefined);
+      const steerResult = yield* Fiber.join(pendingSteer);
+      assert.lengthOf(opened.prompts, 1, "the steer sends no session/prompt during cancellation");
+      assert.equal(
+        steerResult._tag === "Failure" && steerResult.failure._tag,
+        "ProviderAdapterSteerDeclinedError",
+      );
+      const declined = yield* steer(opened, turn.providerTurn.id).pipe(Effect.flip);
+      assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+      // A snapshot read replaces the agent while the old one's cancel is still out.
+      yield* opened.session.readThreadSnapshot({ providerThread: opened.providerThread });
+      assert.equal(opened.runtimeStarts(), 2);
+      const next = yield* opened
+        .startTurn(2, false)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.isUndefined(next.pollUnsafe(), "the next turn waits for the release");
+
+      yield* Deferred.succeed(cancelFails, undefined);
+      yield* Fiber.join(next);
+      assert.equal(opened.runtimeStarts(), 2, "the stale release leaves the newer agent running");
+      const failed = (yield* opened.throughTerminal).at(-1);
+      assert.equal(failed?.type === "turn.terminal" && failed.status, "failed");
+      const run = yield* opened.throughTerminal.pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* TestClock.adjust("10 seconds");
+      const completed = (yield* Fiber.join(run)).at(-1);
+      assert.equal(completed?.type === "turn.terminal" && completed.status, "completed");
+    }).pipe(Effect.provide(layerSession)),
   );
 });
 
