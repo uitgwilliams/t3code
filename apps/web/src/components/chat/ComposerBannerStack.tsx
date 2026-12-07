@@ -15,6 +15,7 @@ export type ComposerBannerGroup = "environment" | "attention";
 
 export interface ComposerBannerStackItem {
   readonly id: string;
+  readonly kind?: "server-update";
   readonly variant: ComposerBannerVariant;
   readonly group?: ComposerBannerGroup;
   readonly icon: ReactNode;

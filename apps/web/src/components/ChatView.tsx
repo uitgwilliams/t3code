@@ -1951,6 +1951,8 @@ export default function ChatView(props: ChatViewProps) {
     backgroundSubmissionPending,
     hasWorktreeSetupCard: worktreeSetup !== null,
   });
+  const showingUpdateBanner =
+    !isDraftHeroState && systemComposerBannerItems.some((item) => item.kind === "server-update");
   const {
     transitionGroupRef: draftHeroTransitionGroupRef,
     composerAnchorRef: draftHeroComposerAnchorRef,
@@ -4180,6 +4182,7 @@ export default function ChatView(props: ChatViewProps) {
                             activeThreadRef !== null &&
                             activeProject !== null &&
                             visiblePullRequestCount > 0 &&
+                            !showingUpdateBanner &&
                             !(
                               activePendingUserInput !== null &&
                               !heldApprovalRequestIds.has(activePendingUserInput.requestId)

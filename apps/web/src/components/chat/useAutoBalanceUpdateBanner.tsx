@@ -127,6 +127,7 @@ export function useAutoBalanceUpdateBanner(
         )}`;
   return {
     id: `auto-balance-server-updates-${dismissedNotices.size}`,
+    kind: "server-update",
     variant: failed ? "error" : "default",
     group: "environment",
     icon: <ComposerServerUpdateIcon status={status} />,
