@@ -39,6 +39,7 @@ export const DeskIcon = createLucideIcon("desk", [
 ]);
 
 export interface SidebarLeadRowDetails {
+  readonly pmInactive?: boolean;
   expanded: boolean;
   onToggle?: (() => void) | undefined;
   toggle: ReactNode;

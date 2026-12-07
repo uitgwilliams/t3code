@@ -427,6 +427,8 @@ export function HomeScreen(props: HomeScreenProps) {
     setSettledVisibleCount((count) => count + THREAD_LIST_V2_SETTLED_PAGE_COUNT);
   const {
     loaded: shelfPreferencesLoaded,
+    sidebarPmSortOrder,
+    sidebarPmKeepInactiveAtBottom,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,
@@ -480,6 +482,8 @@ export function HomeScreen(props: HomeScreenProps) {
     now,
     pendingOrder,
     shelfPreferencesLoaded,
+    sidebarPmSortOrder,
+    sidebarPmKeepInactiveAtBottom,
     workingShelfEnabled,
     workingShelfExpanded,
     snoozedShelfExpanded,

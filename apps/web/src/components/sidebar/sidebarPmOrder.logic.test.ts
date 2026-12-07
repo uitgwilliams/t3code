@@ -1,4 +1,7 @@
-import { sortPinnedThreadsByOrderKey } from "@t3tools/client-runtime/state/thread-sort";
+import {
+  pinOrderKeyBetween,
+  sortPinnedThreadsByOrderKey,
+} from "@t3tools/client-runtime/state/thread-sort";
 import { describe, expect, it } from "vite-plus/test";
 import { planSidebarPmDrop } from "./sidebarPmOrder.logic";
 
@@ -54,3 +57,119 @@ describe("PM drop planning", () => {
     expect(planSidebarPmDrop({ ...input, activeId, overId })).toBeNull();
   });
 });
+
+it.each([
+  ["beta", "alpha", true],
+  ["gamma", "alpha", false],
+  ["alpha", "gamma", false],
+] as const)(
+  "switches to Manual when moving %s over %s",
+  (activeId, overId, keepInactiveAtBottom) => {
+    const plan = planSidebarPmDrop({
+      ...input,
+      activeId,
+      overId,
+      inactiveKeys: new Set(["gamma", "delta"]),
+      preferences: { sidebarPmSortOrder: "attention", sidebarPmKeepInactiveAtBottom: true },
+    });
+    expect(plan?.preferences).toEqual({
+      sidebarPmSortOrder: "manual",
+      sidebarPmKeepInactiveAtBottom: keepInactiveAtBottom,
+    });
+  },
+);
+
+it("persists the displayed order even when the rest of the pinned prefix and unpinned tail have been sorted", () => {
+  const manual = ["desk", "alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+  const allPms = [
+    ...pms,
+    { id: "epsilon", createdAt: time, pinnedAt: null, pinOrderKey: null },
+    { id: "zeta", createdAt: time, pinnedAt: null, pinOrderKey: null },
+  ];
+  const displayed = ["desk", "beta", "alpha", "delta", "zeta", "epsilon", "gamma"];
+  const plan = planSidebarPmDrop({
+    ...input,
+    pms: displayed.map((id) => allPms.find((pm) => pm.id === id)!),
+    writableKeys: new Set(manual),
+    manualOrder: manual,
+    activeId: "delta",
+    overId: "alpha",
+  });
+  const written = allPms.slice(1).map((pm) => {
+    const write = plan?.assignments.find(({ id }) => id === pm.id);
+    return write ? { ...pm, pinnedAt: time, pinOrderKey: write.orderKey } : pm;
+  });
+  expect([
+    "desk",
+    ...sortPinnedThreadsByOrderKey(written.filter((pm) => pm.pinnedAt !== null)).map(
+      ({ id }) => id,
+    ),
+    ...written.filter((pm) => pm.pinnedAt === null).map(({ id }) => id),
+  ]).toEqual(["desk", "beta", "delta", "alpha", "zeta", "epsilon", "gamma"]);
+});
+
+it("switches to Manual when the moved PM already has the midpoint key", () => {
+  const pms = ["first", "last", "middle"].map((id) => ({ id, pinnedAt: time }));
+  const preferences = {
+    sidebarPmSortOrder: "newest",
+    sidebarPmKeepInactiveAtBottom: true,
+  } as const;
+  const input = {
+    pms,
+    deskKeys: new Set<string>(),
+    writableKeys: new Set(pms.map(({ id }) => id)),
+    keysById: new Map([
+      ["first", "b"],
+      ["middle", pinOrderKeyBetween("b", "f")],
+      ["last", "f"],
+    ]),
+    activeId: "middle",
+    overId: "last",
+    placement: "before",
+  } as const;
+  expect(planSidebarPmDrop({ ...input, preferences })).toEqual({
+    order: ["first", "middle", "last"],
+    assignments: [],
+    preferences: { ...preferences, sidebarPmSortOrder: "manual" },
+  });
+  expect(
+    planSidebarPmDrop({
+      ...input,
+      preferences: { ...preferences, sidebarPmSortOrder: "manual" },
+    }),
+  ).toBeNull();
+  expect(
+    planSidebarPmDrop({
+      ...input,
+      inactiveKeys: new Set(["middle"]),
+      preferences: { ...preferences, sidebarPmSortOrder: "manual" },
+    }),
+  ).toEqual({
+    order: ["first", "middle", "last"],
+    assignments: [],
+    preferences: { sidebarPmSortOrder: "manual", sidebarPmKeepInactiveAtBottom: false },
+  });
+});
+
+it.each([
+  ["alpha", "gamma", "before", true],
+  ["alpha", "gamma", "after", false],
+  ["delta", "beta", "after", true],
+  ["delta", "beta", "before", false],
+] as const)(
+  "handles dropping %s on %s with %s placement (keep inactive: %s)",
+  (activeId, overId, placement, keepInactiveAtBottom) => {
+    const plan = planSidebarPmDrop({
+      ...input,
+      activeId,
+      overId,
+      placement,
+      inactiveKeys: new Set(["desk", "gamma", "delta"]),
+      preferences: { sidebarPmSortOrder: "newest", sidebarPmKeepInactiveAtBottom: true },
+    });
+    expect(plan?.preferences).toEqual({
+      sidebarPmSortOrder: "manual",
+      sidebarPmKeepInactiveAtBottom: keepInactiveAtBottom,
+    });
+  },
+);

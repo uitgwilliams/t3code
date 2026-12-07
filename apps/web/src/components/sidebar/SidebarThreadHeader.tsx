@@ -1,5 +1,14 @@
-import { useGT } from "gt-react";
-import { HistoryIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
+import { SidebarPmSortOrder } from "@t3tools/contracts/settings";
+import { PM_SORT_LABELS, type PmSortPreferences } from "@t3tools/client-runtime/state/pm-sort";
+import { T, useGT, useMessages } from "gt-react";
+import {
+  ArrowUpDownIcon,
+  HistoryIcon,
+  LockKeyholeIcon,
+  SearchIcon,
+  SquarePenIcon,
+  XIcon,
+} from "lucide-react";
 import {
   type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -12,12 +21,27 @@ import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { SidebarInput, SidebarMenuButton } from "../ui/sidebar";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { Menu, MenuTrigger, MenuPopup, MenuItem, MenuItemLabel, MenuSeparator } from "../ui/menu";
+import {
+  Menu,
+  MenuCheckboxItem,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuTrigger,
+  MenuPopup,
+  MenuItem,
+  MenuItemLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuRadioItemIndicator,
+  MenuSeparator,
+} from "../ui/menu";
 import { useSearchQueryHistoryStore } from "../../searchQueryHistoryStore";
 
 export interface SidebarThreadHeaderProps {
   hasProjects: boolean;
   projectScope: ReactNode;
+  pmSort: PmSortPreferences | undefined;
+  onPmSortChange: (patch: Partial<PmSortPreferences>) => void;
   onNewThread: (event: ReactMouseEvent) => void;
   newThreadDisabled: boolean;
   newThreadShortcutLabel: string | null | undefined;
@@ -36,6 +60,8 @@ export interface SidebarThreadHeaderProps {
 export function SidebarThreadHeader({
   hasProjects,
   projectScope,
+  pmSort,
+  onPmSortChange,
   onNewThread,
   newThreadDisabled,
   newThreadShortcutLabel,
@@ -128,6 +154,7 @@ export function SidebarThreadHeader({
       </div>
       <div className="flex shrink-0 items-center">
         {hasProjects ? projectScope : null}
+        {pmSort ? <SidebarPmSortMenu preferences={pmSort} onChange={onPmSortChange} /> : null}
         <SidebarHeaderIconButton
           label={gt`New thread`}
           tooltip={
@@ -151,6 +178,68 @@ export function SidebarThreadHeader({
         </SidebarHeaderIconButton>
       </div>
     </div>
+  );
+}
+
+function SidebarPmSortMenu({
+  preferences,
+  onChange,
+}: {
+  preferences: PmSortPreferences;
+  onChange: (patch: Partial<PmSortPreferences>) => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const { sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom } = preferences;
+  const modeLabel = m(PM_SORT_LABELS[sidebarPmSortOrder]);
+  const label = gt`Sort PMs · ${{ mode: modeLabel }}`;
+  return (
+    <Menu>
+      <MenuTrigger render={<SidebarHeaderIconButton label={label} />}>
+        <ArrowUpDownIcon />
+        {sidebarPmSortOrder !== "newest" ? (
+          <span aria-hidden className="absolute top-1 right-1 size-1.5 rounded-full bg-primary" />
+        ) : null}
+      </MenuTrigger>
+      <MenuPopup align="end" width="content">
+        <MenuGroup>
+          <MenuGroupLabel>
+            <T>Sort PMs</T>
+          </MenuGroupLabel>
+          <MenuRadioGroup
+            value={sidebarPmSortOrder}
+            onValueChange={(value) => {
+              const mode = SidebarPmSortOrder.literals.find((mode) => mode === value);
+              if (mode !== undefined) onChange({ sidebarPmSortOrder: mode });
+            }}
+          >
+            {SidebarPmSortOrder.literals.map((mode) => (
+              <MenuRadioItem key={mode} value={mode} closeOnClick>
+                <span className="flex items-center gap-2">
+                  <span className="w-4">
+                    <MenuRadioItemIndicator />
+                  </span>
+                  {m(PM_SORT_LABELS[mode])}
+                </span>
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+        </MenuGroup>
+        <MenuSeparator />
+        <MenuCheckboxItem
+          variant="switch"
+          checked={sidebarPmKeepInactiveAtBottom}
+          onCheckedChange={(checked) => onChange({ sidebarPmKeepInactiveAtBottom: checked })}
+        >
+          <T>Keep inactive at bottom</T>
+        </MenuCheckboxItem>
+        <MenuSeparator />
+        <p className="flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground">
+          <LockKeyholeIcon aria-hidden className="size-3 shrink-0" />
+          <T>Desk stays first · drag switches to Manual</T>
+        </p>
+      </MenuPopup>
+    </Menu>
   );
 }
 

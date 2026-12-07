@@ -1,0 +1,108 @@
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+import { presentThreadShell } from "./models.ts";
+import { v2Project, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
+import { buildThreadListV2LeadItems } from "./threadListV2.ts";
+import { PM_URGENCY, sortPmEntries, type PmUrgency } from "./pmSort.ts";
+
+const time = "2026-11-30T18:00:00.000Z";
+const pm = (title: string, urgency: PmUrgency, activity: number, pinOrderKey?: string) => ({
+  desk: title === "Desk",
+  urgency,
+  activity,
+  thread: {
+    title,
+    id: ThreadId.make(title),
+    environmentId: EnvironmentId.make("local"),
+    createdAt: time,
+    pinnedAt: pinOrderKey === undefined ? null : time,
+    pinOrderKey: pinOrderKey ?? null,
+  },
+});
+const entries = [
+  pm("PM 10", PM_URGENCY.working, 5, "b"),
+  pm("PM 2", PM_URGENCY.failed, 2),
+  pm("Desk", PM_URGENCY.idle, 0),
+  pm("PM 5", PM_URGENCY.needsInput, 3),
+  pm("PM 1", PM_URGENCY.waiting, 8, "c"),
+  pm("PM 3", PM_URGENCY.working, 1, "a"),
+  pm("PM 4", PM_URGENCY.idle, 9),
+];
+const names = (rows: ReturnType<typeof sortPmEntries>) => rows.map(({ thread }) => thread.title);
+
+describe("PM sorting", () => {
+  it.each([
+    ["newest", ["PM 4", "PM 1", "PM 10", "PM 5", "PM 2", "PM 3"]],
+    ["attention", ["PM 5", "PM 2", "PM 10", "PM 3", "PM 1", "PM 4"]],
+    ["manual", ["PM 3", "PM 10", "PM 1", "PM 2", "PM 5", "PM 4"]],
+    ["name", ["PM 1", "PM 2", "PM 3", "PM 4", "PM 5", "PM 10"]],
+  ] as const)("sorts by %s and locks Desk first", (sidebarPmSortOrder, order) => {
+    expect(
+      names(
+        sortPmEntries(entries, {
+          sidebarPmSortOrder,
+          sidebarPmKeepInactiveAtBottom: false,
+        }),
+      ),
+    ).toEqual(["Desk", ...order]);
+  });
+
+  it("keeps idle PMs at the bottom in the selected order and uses pin order for activity ties", () => {
+    const idle = pm("PM 6", PM_URGENCY.idle, 10, "aa");
+    const tied = pm("PM 7", PM_URGENCY.working, 5, "ab");
+    const unpinnedTie = pm("PM 8", PM_URGENCY.working, 2);
+    expect(names(sortPmEntries([unpinnedTie, ...entries, idle, tied]))).toEqual([
+      "Desk",
+      "PM 1",
+      "PM 7",
+      "PM 10",
+      "PM 5",
+      "PM 2",
+      "PM 8",
+      "PM 3",
+      "PM 6",
+      "PM 4",
+    ]);
+  });
+});
+
+it("orders mobile PMs by their unsettled subthreads' activity", () => {
+  const environmentId = EnvironmentId.make("local");
+  const newerProjectId = ProjectId.make("newer-project");
+  const older = presentThreadShell(environmentId, { ...v2ThreadShell, title: "Older PM" });
+  const newer = presentThreadShell(environmentId, {
+    ...v2ThreadShell,
+    id: ThreadId.make("newer"),
+    projectId: newerProjectId,
+    title: "Newer PM",
+    latestUserMessageAt: DateTime.makeUnsafe("2026-11-30T18:00:00.000Z"),
+  });
+  const worker = presentThreadShell(environmentId, {
+    ...v2ThreadShell,
+    id: ThreadId.make("worker"),
+    latestUserMessageAt: DateTime.makeUnsafe("2026-11-30T19:00:00.000Z"),
+    lineage: {
+      rootThreadId: older.id,
+      parentThreadId: older.id,
+      relationshipToParent: "subagent",
+    },
+  });
+  const input = {
+    projects: [
+      { ...v2Project, environmentId, leadThreadId: older.id },
+      { ...v2Project, id: newerProjectId, environmentId, leadThreadId: newer.id },
+    ],
+    threads: [older, newer],
+    snoozed: new Set<typeof older>(),
+    settled: new Set<typeof older>(),
+    now: "2026-11-30T20:00:00.000Z",
+  };
+  const order = (member: typeof worker) =>
+    buildThreadListV2LeadItems({ ...input, relatedThreads: [member] }).map(
+      ({ thread }) => thread.id,
+    );
+
+  expect(order(worker)).toEqual([older.id, newer.id]);
+  expect(order({ ...worker, settledOverride: "settled" })).toEqual([newer.id, older.id]);
+});

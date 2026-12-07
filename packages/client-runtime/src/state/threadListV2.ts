@@ -10,7 +10,14 @@ import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
 } from "./models.ts";
-import { isDeskProject } from "./projectLead.ts";
+import { isDeskProject, workerDelegationParentRef } from "./projectLead.ts";
+import {
+  PM_URGENCY,
+  pmThreadActivity,
+  pmThreadUrgency,
+  sortPmEntries,
+  type PmSortPreferences,
+} from "./pmSort.ts";
 import {
   createInboxReturnTracker,
   isThreadWorking,
@@ -443,6 +450,7 @@ export type ThreadListV2LeadKind = "desk" | "pm";
 
 export interface ThreadListV2Item {
   readonly leadKind?: ThreadListV2LeadKind;
+  readonly pmInactive?: boolean;
   readonly thread: EnvironmentThreadShell;
   readonly variant: "card" | "slim";
   readonly snoozed: boolean;
@@ -457,6 +465,8 @@ export function buildThreadListV2LeadItems(input: {
   readonly snoozed: ReadonlySet<EnvironmentThreadShell>;
   readonly settled: ReadonlySet<EnvironmentThreadShell>;
   readonly now: string;
+  readonly pmSort?: Partial<PmSortPreferences> | undefined;
+  readonly relatedThreads?: readonly EnvironmentThreadShell[];
 }): ThreadListV2Item[] {
   if (!input.projects?.some((project) => project.leadThreadId != null)) return [];
   const liveThreads = new Map(
@@ -464,50 +474,103 @@ export function buildThreadListV2LeadItems(input: {
       .filter((thread) => thread.deletedAt === null)
       .map((thread) => [`${thread.environmentId}:${thread.id}`, thread] as const),
   );
-  const desk: ThreadListV2Item[] = [];
-  const pms: ThreadListV2Item[] = [];
-  for (const project of input.projects) {
-    if (project.leadThreadId == null) continue;
+  const relatedByParent = new Map<string, EnvironmentThreadShell[]>();
+  const relatedByProject = new Map<string, EnvironmentThreadShell[]>();
+  for (const thread of input.relatedThreads ?? input.threads) {
+    if (
+      thread.deletedAt !== null ||
+      thread.archivedAt !== null ||
+      thread.pinnedAt != null ||
+      effectiveSnoozed(thread, { now: input.now })
+    )
+      continue;
+    const parent = workerDelegationParentRef(thread);
+    const index = parent === null ? relatedByProject : relatedByParent;
+    const key =
+      parent === null
+        ? `${thread.environmentId}:${thread.projectId}`
+        : `${parent.environmentId}:${parent.threadId}`;
+    const siblings = index.get(key);
+    if (siblings === undefined) index.set(key, [thread]);
+    else siblings.push(thread);
+  }
+  const leadKeys = new Set(
+    input.projects.map((project) => `${project.environmentId}:${project.leadThreadId}`),
+  );
+  const entries = input.projects.flatMap((project) => {
+    if (project.leadThreadId == null) return [];
     const thread = liveThreads.get(`${project.environmentId}:${project.leadThreadId}`);
-    if (thread === undefined || thread.projectId !== project.id) continue;
-    const isDesk = isDeskProject(project);
+    if (thread === undefined || thread.projectId !== project.id) return [];
+    const desk = isDeskProject(project);
+    let urgency = pmThreadUrgency(thread);
+    let activity = pmThreadActivity(thread);
+    const visited = new Set<string>();
+    function visit(member: EnvironmentThreadShell) {
+      const key = `${member.environmentId}:${member.id}`;
+      if (visited.has(key) || (member !== thread && leadKeys.has(key))) return;
+      visited.add(key);
+      if (member === thread || member.settledOverride !== "settled") {
+        activity = Math.max(activity, pmThreadActivity(member));
+        const memberUrgency = pmThreadUrgency(member);
+        if (memberUrgency < urgency) urgency = memberUrgency;
+        if ((member.unsettledSubagentOutcomes?.failed ?? 0) > 0 && urgency > PM_URGENCY.failed) {
+          urgency = PM_URGENCY.failed;
+        }
+      }
+      for (const child of relatedByParent.get(key) ?? []) visit(child);
+    }
+    if (!desk) {
+      visit(thread);
+      for (const member of relatedByProject.get(`${project.environmentId}:${project.id}`) ?? []) {
+        if (isListedThreadLineage(member.lineage) && member.settledOverride !== "settled")
+          visit(member);
+      }
+    }
+    return [{ thread, desk, urgency, activity }];
+  });
+  return sortPmEntries(entries, input.pmSort).map(({ thread, desk, urgency }) => {
     const snoozed = input.snoozed.has(thread);
-    (isDesk ? desk : pms).push({
+    return {
       thread,
       variant: snoozed || input.settled.has(thread) ? "slim" : "card",
-      leadKind: isDesk ? "desk" : "pm",
+      leadKind: desk ? "desk" : "pm",
+      pmInactive: urgency === PM_URGENCY.idle,
       snoozed,
       pinned: thread.pinnedAt != null,
       wokeAt: resolveThreadListV2WokeAt(thread, { now: input.now }),
       isLast: false,
-    });
-  }
-  const rowByThread = new Map(pms.map((row) => [row.thread, row] as const));
-  return [
-    ...desk,
-    ...sortPinnedThreadsByOrderKey(pms.filter((row) => row.pinned).map((row) => row.thread)).map(
-      (thread) => rowByThread.get(thread)!,
-    ),
-    ...pms.filter((row) => !row.pinned),
-  ];
+    };
+  });
 }
 
 export function splitThreadListV2LeadThreads(input: {
   readonly projects: readonly EnvironmentProject[] | undefined;
   readonly threads: readonly EnvironmentThreadShell[];
   readonly now: string;
+  readonly pmSort?: Partial<PmSortPreferences>;
 }) {
-  const pms = buildThreadListV2LeadItems({
+  const rows = buildThreadListV2LeadItems({
     ...input,
     threads: input.threads.filter((thread) => thread.archivedAt === null),
     snoozed: new Set(),
     settled: new Set(),
-  }).map(({ thread }) => thread);
+  });
+  const pms = rows.map(({ thread }) => thread);
   const leads = new Set(pms);
   const ordinaryThreads = leads.size
     ? input.threads.filter((thread) => !leads.has(thread))
     : input.threads;
-  return { pms, ordinaryThreads };
+  const keyOf = (thread: EnvironmentThreadShell) => `${thread.environmentId}:${thread.id}`;
+  return {
+    pms,
+    ordinaryThreads,
+    deskKeys: new Set(
+      rows.filter((row) => row.leadKind === "desk").map(({ thread }) => keyOf(thread)),
+    ),
+    inactivePmKeys: new Set(
+      rows.filter((row) => row.pmInactive).map(({ thread }) => keyOf(thread)),
+    ),
+  };
 }
 
 export interface ThreadListV2Layout {
@@ -825,6 +888,7 @@ export function buildThreadListV2Items(input: {
   readonly snoozeEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly settledLimit?: number;
   readonly now: string;
+  readonly pmSort?: Partial<PmSortPreferences> | undefined;
   readonly workingShelfEnabled?: boolean;
   readonly workingShelfExpanded?: boolean;
   readonly isWorking?: (thread: EnvironmentThreadShell) => boolean;
@@ -972,6 +1036,8 @@ export function buildThreadListV2Items(input: {
   const leadItems = buildThreadListV2LeadItems({
     projects: input.projects,
     threads: listedThreads,
+    relatedThreads: input.threads,
+    pmSort: input.pmSort,
     snoozed: new Set(snoozed),
     settled: new Set(settled),
     now,

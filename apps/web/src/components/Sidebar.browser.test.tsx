@@ -75,7 +75,7 @@ import { useState } from "react";
 import { act, fakeTimers, render, stubGlobal } from "../../test/render";
 import { stubAppAtom } from "../../test/stubAppAtom";
 import { openCommandPalette } from "../commandPaletteBus";
-import { readLocalApi } from "../localApi";
+import { ensureLocalApi, readLocalApi } from "../localApi";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { makeThreadFixture } from "../test-fixtures";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
@@ -1413,6 +1413,71 @@ it.each([
 );
 
 describe("PM sidebar redesign", () => {
+  it("shows the PM sort menu for two sortable PMs and persists its mode and toggle", async () => {
+    using stack = new DisposableStack();
+    const previous = getClientSettings();
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    stack.defer(() => {
+      __setClientSettingsForTests(previous);
+      vi.mocked(useProjects).mockRestore();
+      vi.mocked(useQuietThreadShells).mockRestore();
+    });
+    const deskProject = { ...project("sort-desk"), workspaceRoot: "/work/uit-desk" };
+    const firstProject = project("sort-zulu");
+    const secondProject = project("sort-alpha");
+    const desk = threadShell(deskProject.id, 900);
+    const first = {
+      ...threadShell(firstProject.id, 901),
+      title: "Zulu",
+      hasPendingApprovals: true,
+    };
+    const second = { ...threadShell(secondProject.id, 902), title: "Alpha" };
+    const projects = [
+      { ...deskProject, leadThreadId: desk.id },
+      { ...firstProject, leadThreadId: first.id },
+      { ...secondProject, leadThreadId: second.id },
+    ];
+    vi.mocked(useProjects).mockReturnValue(projects.slice(0, 2));
+    vi.mocked(useQuietThreadShells).mockReturnValue([desk, first]);
+    const content = () => (
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    );
+    await using screen = await render(content());
+    const newest = screen.getByRole("button", { name: "Sort PMs · Newest" });
+    expect(newest.query()).toBeNull();
+
+    vi.mocked(useProjects).mockReturnValue(projects);
+    vi.mocked(useQuietThreadShells).mockReturnValue([desk, first, second]);
+    await screen.rerender(content());
+    const dot = (el: Element) => el.querySelector("span.rounded-full.bg-primary");
+    expect(dot(newest.element())).toBeNull();
+    await newest.click();
+    await expect
+      .element(page.getByRole("menuitemradio", { name: "Newest" }))
+      .toHaveAttribute("aria-checked", "true");
+    await page.getByRole("menuitemradio", { name: "Name (A–Z)" }).click();
+    const nameSort = screen.getByRole("button", { name: "Sort PMs · Name (A–Z)" });
+    await expect.element(nameSort).toBeVisible();
+    expect(dot(nameSort.element())).not.toBeNull();
+
+    await expect.element(page.getByRole("menu", { name: /Sort PMs/ })).not.toBeInTheDocument();
+    await nameSort.click();
+    const inactive = page.getByRole("menuitemcheckbox", { name: "Keep inactive at bottom" });
+    await expect.element(inactive).toHaveAttribute("aria-checked", "true");
+    await inactive.click();
+    expect(getClientSettings().sidebarPmKeepInactiveAtBottom).toBe(false);
+    const pmOrder = [...screen.container.querySelectorAll("[data-sidebar-pm-group]")].map((group) =>
+      group.getAttribute("data-sidebar-pm-group"),
+    );
+    expect(pmOrder).toEqual(
+      [desk, second, first].map((thread) =>
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+      ),
+    );
+  });
+
   const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
 
   it("removes resolved PM projects from Projects and renders leaderless projects on one line without folder icons", async () => {
@@ -3618,7 +3683,12 @@ describe("PM sidebar hub", () => {
     const plainProject = project("reorder-plain");
     const pinnedAt = "2026-11-30T18:00:00.000Z";
     const desk = { ...threadShell(deskProject.id, 470), pinnedAt, pinOrderKey: "z" };
-    const first = { ...threadShell(firstProject.id, 471), pinnedAt, pinOrderKey: "b" };
+    const first = {
+      ...threadShell(firstProject.id, 471),
+      pinnedAt,
+      pinOrderKey: "b",
+      hasPendingApprovals: true,
+    };
     const second = {
       ...threadShell(secondProject.id, 472),
       pinnedAt,
@@ -3748,8 +3818,10 @@ describe("PM sidebar hub", () => {
       expect.objectContaining({ params: expect.objectContaining({ threadId: second.id }) }),
     );
 
-    await act(() => accepted.resolve(AsyncResult.success(undefined)));
-    expect(order()).toEqual([desk, second, first].map(keyOf));
+    const settingsSave = Promise.withResolvers<void>();
+    using persistSettings = vi
+      .spyOn(ensureLocalApi().persistence, "setClientSettings")
+      .mockReturnValue(settingsSave.promise);
     vi.mocked(useQuietThreadShells).mockReturnValue([
       desk,
       first,
@@ -3760,6 +3832,13 @@ describe("PM sidebar hub", () => {
       settled,
     ]);
     await screen.rerender(content());
+    await act(() => accepted.resolve(AsyncResult.success(undefined)));
+    expect(persistSettings).toHaveBeenCalledOnce();
+    expect(getClientSettings().sidebarPmSortOrder).toBe("newest");
+    expect(order()).toEqual([desk, second, first].map(keyOf));
+    await act(() => settingsSave.resolve());
+    await expect.element(screen.getByRole("button", { name: "Sort PMs · Manual" })).toBeVisible();
+    expect(getClientSettings().sidebarPmKeepInactiveAtBottom).toBe(false);
     expect(order()).toEqual([desk, second, first].map(keyOf));
 
     await drag(row(first), row(second));

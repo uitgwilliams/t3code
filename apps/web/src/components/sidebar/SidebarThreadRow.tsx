@@ -2315,8 +2315,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     const isIdleLead =
       !props.isActive &&
       !isSelected &&
-      !leadOwnIsLive &&
-      props.leadDetails.hasLiveSubthreads !== true;
+      (props.leadDetails.pmInactive ??
+        (!leadOwnIsLive && props.leadDetails.hasLiveSubthreads !== true));
     const leadMarkerLabel = isDesk
       ? providerEntry !== null
         ? gt`Desk · ${{ provider: providerEntry.displayName }}`

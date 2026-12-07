@@ -618,6 +618,7 @@
   "f2c2d92538d121a6": "Échec",
   "886e14ffa9ebceea": "Envoi à la reconnexion",
   "a71dbfe78544267d": ["Supprimer ", ["title"]],
+  "ebcd2fee1444e5c5": "Responsables",
   "f633934087f0e639": "Épinglés",
   "ea787f86d6102a07": "Actifs",
   "0cf13c0cce4c25bc": "Reportés",
@@ -637,7 +638,6 @@
     ]
   ],
   "1f2a2df3d9d79339": [["section"], " (", ["count"], ")"],
-  "ebcd2fee1444e5c5": "Responsables",
   "1c8202dc72ed807c": "Épinglés",
   "d5b0e09ba936e07b": "En cours",
   "eb9aaa1c6dc69dd7": [["label"], " (", ["count"], ")"],
@@ -2503,6 +2503,8 @@
   "6274c9c302ffafc6": "Barre latérale",
   "b7b0662e634f2b0f": "Regroupe les fils en cours et en surveillance dans une section En cours. Ils reviennent en haut de la liste quand ils ont besoin de vous. Tant que l’option est activée, les fils actifs sont triés par date et ne peuvent pas être déplacés.",
   "557a6e22489fb58d": "Section En cours",
+  "74a668e1dce01033": "Trier les responsables",
+  "1c90503acbe71609": "Laisser les responsables inactifs en bas",
   "bd96d1be6b0a3e4e": "Nouveaux fils",
   "9b342b6e545956b2": "Utiliser le dernier projet",
   "79f104850584367f": "Démarre les nouveaux fils dans le dernier projet utilisé sur cet appareil.",
@@ -7769,6 +7771,10 @@
   "87bf9917a9349f91": [["hours"], " h ", ["minutes"], " min"],
   "16fdda75ed209332": "L’environnement n’a pas de session.",
   "73697a9ce78c8797": "L’environnement source n’est pas connecté.",
+  "c1b811c0d252c23e": "Les plus récents",
+  "7b79d961477d4e6b": "Priorité",
+  "a0d235e2e38f9a13": "Manuel",
+  "cb954bcbfb5ca4fe": "Nom (A–Z)",
   "a4737907fab5726a": "Le dossier des fils sans projet n’est pas encore arrivé sur cet appareil. Réessayez.",
   "c4b7304c1507325a": [
     [

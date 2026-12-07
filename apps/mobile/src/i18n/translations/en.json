@@ -606,6 +606,7 @@
   "f2c2d92538d121a6": "Failed",
   "886e14ffa9ebceea": "Sends on reconnect",
   "a71dbfe78544267d": ["Delete ", ["title"]],
+  "ebcd2fee1444e5c5": "PMs",
   "f633934087f0e639": "Pinned",
   "ea787f86d6102a07": "Active",
   "0cf13c0cce4c25bc": "Snoozed",
@@ -625,7 +626,6 @@
     ]
   ],
   "1f2a2df3d9d79339": [["section"], " (", ["count"], ")"],
-  "ebcd2fee1444e5c5": "PMs",
   "1c8202dc72ed807c": "Pinned",
   "d5b0e09ba936e07b": "Working",
   "eb9aaa1c6dc69dd7": [["label"], " (", ["count"], ")"],
@@ -2451,6 +2451,8 @@
   "6274c9c302ffafc6": "Sidebar",
   "b7b0662e634f2b0f": "Fold working and monitoring threads into a Working section. They return to the top of the list when they need you. While this is on, active threads are ordered by time and cannot be moved.",
   "557a6e22489fb58d": "Working section",
+  "74a668e1dce01033": "Sort PMs",
+  "1c90503acbe71609": "Keep inactive at bottom",
   "bd96d1be6b0a3e4e": "New threads",
   "9b342b6e545956b2": "Use last project",
   "79f104850584367f": "Start new threads in the last project you used on this device.",
@@ -7577,6 +7579,10 @@
   "87bf9917a9349f91": [["hours"], "h ", ["minutes"], "m"],
   "16fdda75ed209332": "The environment has no session.",
   "73697a9ce78c8797": "The source environment is not connected.",
+  "c1b811c0d252c23e": "Newest",
+  "7b79d961477d4e6b": "Attention",
+  "a0d235e2e38f9a13": "Manual",
+  "cb954bcbfb5ca4fe": "Name (A–Z)",
   "a4737907fab5726a": "The folder for threads without a project has not reached this device yet. Try again.",
   "c4b7304c1507325a": [
     [

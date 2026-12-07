@@ -675,6 +675,7 @@
   "f2c2d92538d121a6": "Niepowodzenie",
   "886e14ffa9ebceea": "Wyśle po ponownym połączeniu",
   "a71dbfe78544267d": ["Usuń ", ["title"]],
+  "ebcd2fee1444e5c5": "Kierownicy projektów",
   "f633934087f0e639": "Przypięte",
   "ea787f86d6102a07": "Aktywne",
   "0cf13c0cce4c25bc": "Uśpione",
@@ -696,7 +697,6 @@
     ]
   ],
   "1f2a2df3d9d79339": [["section"], " (", ["count"], ")"],
-  "ebcd2fee1444e5c5": "Kierownicy projektów",
   "1c8202dc72ed807c": "Przypięte",
   "d5b0e09ba936e07b": "Działające",
   "eb9aaa1c6dc69dd7": [["label"], " (", ["count"], ")"],
@@ -2580,6 +2580,8 @@
   "6274c9c302ffafc6": "Pasek boczny",
   "b7b0662e634f2b0f": "Składaj wątki robocze i monitorujące do Sekcji roboczej. Wracają na górę listy, gdy Cię potrzebują. Gdy to jest włączone, aktywne wątki są uporządkowane według czasu i nie można ich przenosić.",
   "557a6e22489fb58d": "Sekcja robocza",
+  "74a668e1dce01033": "Sortuj kierowników projektów",
+  "1c90503acbe71609": "Nieaktywni kierownicy projektów na końcu",
   "bd96d1be6b0a3e4e": "Nowe wątki",
   "9b342b6e545956b2": "Używaj ostatniego projektu",
   "79f104850584367f": "Rozpoczynaj nowe wątki w ostatnim projekcie, którego użyłeś na tym urządzeniu.",
@@ -8433,6 +8435,10 @@
   "87bf9917a9349f91": [["hours"], " godz. ", ["minutes"], " min"],
   "16fdda75ed209332": "Środowisko nie ma sesji.",
   "73697a9ce78c8797": "Środowisko źródłowe nie jest połączone.",
+  "c1b811c0d252c23e": "Najnowsze",
+  "7b79d961477d4e6b": "Priorytet",
+  "a0d235e2e38f9a13": "Ręcznie",
+  "cb954bcbfb5ca4fe": "Nazwa (A–Z)",
   "a4737907fab5726a": "Folder dla wątków bez projektu nie dotarł jeszcze na to urządzenie. Spróbuj ponownie.",
   "c4b7304c1507325a": [
     [
