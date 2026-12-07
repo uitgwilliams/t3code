@@ -14,6 +14,7 @@ import {
   leadWorkersWithOwnSection,
   projectLeadThreadKey,
   planSidebarLeadGroups,
+  sidebarPmActivity,
 } from "./sidebar/projectLead.logic";
 import { projectLeadAction, useUpdateProjectLead } from "./sidebar/projectLeadActions";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -68,11 +69,7 @@ import {
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
 } from "@t3tools/client-runtime/state/thread-list";
-import {
-  activeThreadSortKey,
-  sortPinnedThreadsByOrderKey,
-  sortSettledThreads,
-} from "@t3tools/client-runtime/state/thread-sort";
+import { activeThreadSortKey, sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
   filterSearchableThreads,
   groupProjectIdsByEnvironment,
@@ -180,7 +177,12 @@ import {
   useCanStartGeneralNewThread,
   useCanStartGeneralNewThreadOnEnvironment,
 } from "../lib/generalNewThread";
-import { useClientSettings } from "../hooks/useSettings";
+import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
+import {
+  PM_URGENCY,
+  sortPmEntries,
+  type PmSortPreferences,
+} from "@t3tools/client-runtime/state/pm-sort";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useNowMinute } from "../hooks/useNowMinute";
@@ -560,6 +562,7 @@ function sidebarFolderSection(group: SidebarProjectSnapshot) {
 
 function useSidebarThreads(input: {
   readonly projectScopeKey: string | null;
+  readonly pmSort: PmSortPreferences;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
@@ -663,9 +666,8 @@ function useSidebarThreads(input: {
     resolvedLeadProjectKeys,
     folderLeadKeys,
     folderProjectKeys,
-    pmThreads,
+    resolvedLeads,
     deskKeys,
-    pmWritableKeys,
     partition,
     folders,
     leadGroups,
@@ -696,6 +698,16 @@ function useSidebarThreads(input: {
     settledVisibleCount,
     snoozedShelfExpanded,
     workingShelfExpanded,
+  });
+
+  const { pmThreads, inactivePmKeys, manualPmOrder, pmWritableKeys } = planSidebarPmSort({
+    resolvedLeads,
+    leadGroups,
+    deskKeys,
+    pmSort: input.pmSort,
+    optimisticDrop,
+    serverConfigs,
+    connectedEnvironmentIds,
   });
 
   const { pinnedThreads } = partition;
@@ -865,6 +877,8 @@ function useSidebarThreads(input: {
     configuredProjects,
     resolvedLeadProjectKeys,
     pmThreads,
+    inactivePmKeys,
+    manualPmOrder,
     deskKeys,
     pmWritableKeys,
     topThreadKeys,
@@ -1031,27 +1045,6 @@ function useSidebarThreadPlan(
       .map(([, lead]) => projectLeadThreadKey(lead)),
   );
   const resolvedLeads = resolvedLeadEntries.map(([, lead]) => lead);
-  const orderedLeads = [
-    ...sortPinnedThreadsByOrderKey(resolvedLeads.filter((lead) => lead.pinnedAt != null)),
-    ...resolvedLeads.filter((lead) => lead.pinnedAt == null),
-  ];
-  const canonicalPmThreads = [
-    ...orderedLeads.filter((thread) => deskKeys.has(projectLeadThreadKey(thread))),
-    ...orderedLeads.filter((thread) => !deskKeys.has(projectLeadThreadKey(thread))),
-  ];
-  const pmThreads =
-    optimisticDrop?.section === "pms"
-      ? orderItemsByPreferredIds({
-          items: canonicalPmThreads,
-          preferredIds: optimisticDrop.order,
-          getId: threadShellKey,
-        })
-      : canonicalPmThreads;
-  const { draggableThreadKeys: pmWritableKeys } = resolveSidebarReorderableThreadKeys({
-    threads: pmThreads,
-    serverConfigs,
-    connectedEnvironmentIds,
-  });
   const withoutFolderLeads = (rows: readonly EnvironmentThreadShell[]) =>
     folderLeadKeys.size === 0
       ? rows
@@ -1136,7 +1129,7 @@ function useSidebarThreadPlan(
       ? []
       : [
           ...partition.pinnedThreads,
-          ...pmThreads,
+          ...resolvedLeads,
           ...(folders === null
             ? partition.activeThreads
             : folders.flatMap(({ sorted, retained, showAll, previewCount }) =>
@@ -1164,9 +1157,8 @@ function useSidebarThreadPlan(
     resolvedLeadProjectKeys,
     folderLeadKeys,
     folderProjectKeys,
-    pmThreads,
+    resolvedLeads,
     deskKeys,
-    pmWritableKeys,
     partition,
     folders,
     leadGroups,
@@ -1178,6 +1170,55 @@ function useSidebarThreadPlan(
     listedSettled,
     olderSettledShelf,
   };
+}
+
+function planSidebarPmSort({
+  resolvedLeads,
+  leadGroups,
+  deskKeys,
+  pmSort,
+  optimisticDrop,
+  serverConfigs,
+  connectedEnvironmentIds,
+}: Pick<ReturnType<typeof useSidebarThreadPlan>, "resolvedLeads" | "leadGroups" | "deskKeys"> &
+  Pick<
+    SidebarThreadPartitionInput,
+    "optimisticDrop" | "serverConfigs" | "connectedEnvironmentIds"
+  > & {
+    readonly pmSort: PmSortPreferences;
+  }) {
+  const pmEntries = resolvedLeads.map((thread) => ({
+    thread,
+    desk: deskKeys.has(threadShellKey(thread)),
+    ...sidebarPmActivity(leadGroups.byLead.get(threadShellKey(thread))!),
+  }));
+  const inactivePmKeys = new Set(
+    pmEntries
+      .filter(({ urgency }) => urgency === PM_URGENCY.idle)
+      .map(({ thread }) => threadShellKey(thread)),
+  );
+  const manualPmOrder = sortPmEntries(pmEntries, {
+    sidebarPmSortOrder: "manual",
+    sidebarPmKeepInactiveAtBottom: false,
+  }).map(({ thread }) => threadShellKey(thread));
+  const sorted = sortPmEntries(pmEntries, pmSort).map(({ thread }) => thread);
+  const pmThreads =
+    optimisticDrop?.section === "pms"
+      ? [
+          ...sorted.filter((thread) => deskKeys.has(threadShellKey(thread))),
+          ...orderItemsByPreferredIds({
+            items: sorted.filter((thread) => !deskKeys.has(threadShellKey(thread))),
+            preferredIds: optimisticDrop.order,
+            getId: threadShellKey,
+          }),
+        ]
+      : sorted;
+  const { draggableThreadKeys: pmWritableKeys } = resolveSidebarReorderableThreadKeys({
+    threads: pmThreads,
+    serverConfigs,
+    connectedEnvironmentIds,
+  });
+  return { pmThreads, inactivePmKeys, manualPmOrder, pmWritableKeys };
 }
 
 const confirmedMissingLeadProjectsAtom = Atom.family((key: string) =>
@@ -1635,6 +1676,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const boringSidebarEnabled = useClientSettings((settings) => settings.boringSidebarEnabled);
   const folderRowsMultiline = useClientSettings((settings) => settings.boringSidebarMultilineRows);
   const storedRowLayout = useClientSettings((settings) => settings.sidebarRowLayout);
+  const sidebarPmSortOrder = useClientSettings((settings) => settings.sidebarPmSortOrder);
+  const sidebarPmKeepInactiveAtBottom = useClientSettings(
+    (settings) => settings.sidebarPmKeepInactiveAtBottom,
+  );
+  const pmSort = { sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom };
   const newThreadContext = useHandleNewThread();
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const { handleNewThread } = newThreadContext;
@@ -1932,6 +1978,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     configuredProjects,
     resolvedLeadProjectKeys,
     pmThreads,
+    inactivePmKeys,
+    manualPmOrder,
     deskKeys,
     pmWritableKeys,
     topThreadKeys,
@@ -1972,6 +2020,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     activeKeysById,
   } = useSidebarThreads({
     projectScopeKey,
+    pmSort,
     scopedProjectKeys,
     serverConfigs,
     connectedEnvironmentIds,
@@ -3002,6 +3051,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       deskKeys,
       writableKeys: pmWritableKeys,
       keysById: keysAtDrop,
+      inactiveKeys: inactivePmKeys,
+      preferences: pmSort,
+      manualOrder: manualPmOrder,
       activeId,
       overId,
     });
@@ -3033,6 +3085,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         ))
       )
         return;
+    }
+    if (
+      plan.preferences &&
+      (sidebarPmSortOrder !== plan.preferences.sidebarPmSortOrder ||
+        sidebarPmKeepInactiveAtBottom !== plan.preferences.sidebarPmKeepInactiveAtBottom)
+    ) {
+      void updateClientSettings(plan.preferences);
     }
   };
   const handleThreadDragEnd = (event: DragEndEvent) => {
@@ -4021,6 +4080,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           <SidebarGroup className="z-[1]">
             <SidebarThreadHeader
               hasProjects={projectGroups.length > 0}
+              pmSort={pmThreads.length - deskKeys.size >= 2 ? pmSort : undefined}
+              onPmSortChange={updateClientSettings}
               projectScope={
                 <Combobox
                   items={projectScopeItems}
@@ -4656,7 +4717,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 folderRow,
                                 undefined,
                                 undefined,
-                                details,
+                                { ...details, pmInactive: inactivePmKeys.has(key) },
                                 true,
                                 undefined,
                                 false,

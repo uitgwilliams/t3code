@@ -24,7 +24,7 @@ import {
   PullRequestMergeMethod,
   type SidebarProjectGroupingMode,
 } from "@t3tools/contracts";
-import { ToolCallVisibility } from "@t3tools/contracts/settings";
+import { SidebarPmSortOrder, ToolCallVisibility } from "@t3tools/contracts/settings";
 import type { AndroidNavigationStyle } from "../lib/androidNavigationStyle";
 import type { MobileFontId, MobileMonoFontId } from "../lib/fontFamilies";
 import type { ComposerEnterBehavior } from "../lib/composerEnterBehavior";
@@ -34,6 +34,8 @@ import { MOBILE_THEME_IDS, type MobileThemeId, type MobileThemeMode } from "../l
 import * as MobileDatabase from "./mobile-database";
 import * as MobileSecureStorage from "./mobile-secure-storage";
 import { MobileStorageDecodeError, MobileStorageEncodeError } from "./mobile-storage";
+
+const isSidebarPmSortOrder = Schema.is(SidebarPmSortOrder);
 
 const PREFERENCES_KEY = "t3code.preferences";
 const PREFERENCES_FALLBACK_KEY = "t3code.preferences.fallback";
@@ -171,6 +173,8 @@ export interface Preferences {
   /** Thread list card layout, stored like the web client's `sidebarRowLayout`. */
   readonly threadRowLayout?: Readonly<Record<string, ReadonlyArray<string>>>;
   readonly workingShelfEnabled?: boolean;
+  readonly sidebarPmSortOrder?: SidebarPmSortOrder;
+  readonly sidebarPmKeepInactiveAtBottom?: boolean;
   /** The kind of question the Workflows tab's Needs you list was last narrowed to. */
   readonly workflowQuestionKind?: string;
   readonly useLastProjectForNewThreads?: boolean;
@@ -271,6 +275,8 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     toolCallVisibility?: ToolCallVisibility;
     threadRowLayout?: Readonly<Record<string, ReadonlyArray<string>>>;
     workingShelfEnabled?: boolean;
+    sidebarPmSortOrder?: SidebarPmSortOrder;
+    sidebarPmKeepInactiveAtBottom?: boolean;
     workflowQuestionKind?: string;
     useLastProjectForNewThreads?: boolean;
     lastThreadProject?: typeof ThreadProject.Type;
@@ -436,6 +442,12 @@ function sanitizePreferences(parsed: Preferences): Preferences {
         Array.isArray(ids) ? [[line, ids.filter((id) => typeof id === "string")]] : [],
       ),
     );
+  }
+  if (isSidebarPmSortOrder(parsed.sidebarPmSortOrder)) {
+    preferences.sidebarPmSortOrder = parsed.sidebarPmSortOrder;
+  }
+  if (typeof parsed.sidebarPmKeepInactiveAtBottom === "boolean") {
+    preferences.sidebarPmKeepInactiveAtBottom = parsed.sidebarPmKeepInactiveAtBottom;
   }
   if (typeof parsed.workingShelfEnabled === "boolean") {
     preferences.workingShelfEnabled = parsed.workingShelfEnabled;

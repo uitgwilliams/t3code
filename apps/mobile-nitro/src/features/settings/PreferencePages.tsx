@@ -1,3 +1,5 @@
+import { SidebarPmSortOrder } from "@t3tools/contracts/settings";
+import { PM_SORT_LABELS } from "@t3tools/client-runtime/state/pm-sort";
 import { useAtomValue } from "@effect/atom-react";
 import { nativeLanguageName, SYSTEM_LANGUAGE } from "@t3tools/client-runtime/locales";
 import type { SidebarProjectGroupingMode } from "@t3tools/contracts";
@@ -141,6 +143,23 @@ export function GeneralScreen() {
           title={m(msg("Working section"))}
           value={preferences.workingShelfEnabled}
           onChange={(workingShelfEnabled) => void savePreferences({ workingShelfEnabled })}
+        />
+      </GroupedSection>
+      <GroupedSection title={m(msg("Sort PMs"))}>
+        {SidebarPmSortOrder.literals.map((mode) => (
+          <ChoiceRow
+            key={mode}
+            title={m(PM_SORT_LABELS[mode])}
+            selected={preferences.sidebarPmSortOrder === mode}
+            onPress={() => void savePreferences({ sidebarPmSortOrder: mode })}
+          />
+        ))}
+        <ToggleRow
+          title={m(msg("Keep inactive at bottom"))}
+          value={preferences.sidebarPmKeepInactiveAtBottom}
+          onChange={(sidebarPmKeepInactiveAtBottom) =>
+            void savePreferences({ sidebarPmKeepInactiveAtBottom })
+          }
         />
       </GroupedSection>
       <GroupedSection title={m(msg("New threads"))}>

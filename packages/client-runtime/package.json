@@ -471,6 +471,14 @@
       "types": "./src/state/subagentRuntime.ts",
       "default": "./src/state/subagentRuntime.ts"
     },
+    "./state/pm-order": {
+      "types": "./src/state/pmOrder.ts",
+      "default": "./src/state/pmOrder.ts"
+    },
+    "./state/pm-sort": {
+      "types": "./src/state/pmSort.ts",
+      "default": "./src/state/pmSort.ts"
+    },
     "./state/thread-sort": {
       "types": "./src/state/threadSort.ts",
       "default": "./src/state/threadSort.ts"

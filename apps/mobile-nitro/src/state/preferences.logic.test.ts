@@ -86,6 +86,8 @@ describe("decodePreferences", () => {
         },
       ],
       workingShelfEnabled: false,
+      sidebarPmSortOrder: "attention",
+      sidebarPmKeepInactiveAtBottom: false,
       useLastProjectForNewThreads: false,
       lastThreadProject: { environmentId: "env-1", projectId: "proj-1" },
       navigationTabOrder: ["threads", "issues", "pullRequests", "usage"],

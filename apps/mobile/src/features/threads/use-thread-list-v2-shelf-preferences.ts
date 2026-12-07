@@ -1,3 +1,4 @@
+import { DEFAULT_SIDEBAR_PM_SORT_ORDER } from "@t3tools/contracts/settings";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
 
@@ -44,6 +45,11 @@ export function useThreadListV2ShelfPreferences() {
 
   return {
     loaded,
+    sidebarPmSortOrder:
+      (loaded ? preferencesResult.value.sidebarPmSortOrder : undefined) ??
+      DEFAULT_SIDEBAR_PM_SORT_ORDER,
+    sidebarPmKeepInactiveAtBottom:
+      (loaded ? preferencesResult.value.sidebarPmKeepInactiveAtBottom : undefined) ?? true,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,

@@ -1,3 +1,5 @@
+import { PM_SORT_LABELS } from "@t3tools/client-runtime/state/pm-sort";
+import { SidebarPmSortOrder } from "@t3tools/contracts/settings";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { useEnvironmentScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -557,6 +559,13 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.sidebarProjectSortOrder !== DEFAULT_UNIFIED_SETTINGS.sidebarProjectSortOrder
       ? [gt`Project order`]
       : []),
+    ...(settings.sidebarPmSortOrder !== DEFAULT_UNIFIED_SETTINGS.sidebarPmSortOrder
+      ? [gt`PM order`]
+      : []),
+    ...(settings.sidebarPmKeepInactiveAtBottom !==
+    DEFAULT_UNIFIED_SETTINGS.sidebarPmKeepInactiveAtBottom
+      ? [gt`Keep inactive at bottom`]
+      : []),
     ...(settings.sidebarWorkingShelfEnabled !== DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled
       ? [gt`Working section`]
       : []),
@@ -756,6 +765,8 @@ export function useSettingsRestore(onRestored?: () => void) {
       panelAnimationDurationMs: DEFAULT_UNIFIED_SETTINGS.panelAnimationDurationMs,
       sidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
       sidebarProjectSortOrder: DEFAULT_UNIFIED_SETTINGS.sidebarProjectSortOrder,
+      sidebarPmSortOrder: DEFAULT_UNIFIED_SETTINGS.sidebarPmSortOrder,
+      sidebarPmKeepInactiveAtBottom: DEFAULT_UNIFIED_SETTINGS.sidebarPmKeepInactiveAtBottom,
       sidebarWorkingShelfEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled,
       sidebarAutoSettleAfterDays: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
       sidebarAutoSettleKeepPullRequests: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
@@ -1014,6 +1025,42 @@ export function GeneralSettingsPanel() {
                 ))}
               </SelectPopup>
             </Select>
+          }
+        />
+        <SettingsRow
+          {...setting("pm-order")}
+          control={
+            <Select
+              value={settings.sidebarPmSortOrder}
+              onValueChange={(value) => {
+                const mode = SidebarPmSortOrder.literals.find((mode) => mode === value);
+                if (mode !== undefined) updateSettings({ sidebarPmSortOrder: mode });
+              }}
+            >
+              <SelectTrigger size="sm" className="w-full sm:w-44" aria-label={gt`PM order`}>
+                <SelectValue>{m(PM_SORT_LABELS[settings.sidebarPmSortOrder])}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
+                {SidebarPmSortOrder.literals.map((mode) => (
+                  <SelectItem hideIndicator key={mode} value={mode}>
+                    {m(PM_SORT_LABELS[mode])}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          }
+        />
+        <SettingsRow
+          {...setting("pm-inactive")}
+          description={<T>Place inactive PMs after active PMs in the sidebar.</T>}
+          control={
+            <Switch
+              aria-label={gt`Keep inactive at bottom`}
+              checked={settings.sidebarPmKeepInactiveAtBottom}
+              onCheckedChange={(checked) =>
+                updateSettings({ sidebarPmKeepInactiveAtBottom: checked })
+              }
+            />
           }
         />
         <SettingsRow

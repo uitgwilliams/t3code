@@ -1,3 +1,4 @@
+import type { PmSortPreferences } from "@t3tools/client-runtime/state/pm-sort";
 import { msg, plural, part as gtPart } from "gt-react-native";
 import {
   effectiveSnoozed,
@@ -430,6 +431,7 @@ export function buildThreadListV2Items(input: {
   readonly snoozeEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly settledLimit?: number;
   readonly now: string;
+  readonly pmSort?: Partial<PmSortPreferences> | undefined;
   readonly workingShelfEnabled?: boolean;
   readonly workingShelfExpanded?: boolean;
   readonly isWorking?: (thread: EnvironmentThreadShell) => boolean;
@@ -537,6 +539,8 @@ export function buildThreadListV2Items(input: {
   const leadItems = buildThreadListV2LeadItems({
     projects: input.projects,
     threads: partition.visibleThreads,
+    relatedThreads: input.threads,
+    pmSort: input.pmSort,
     snoozed: new Set(partition.snoozedThreads),
     settled: new Set(partition.settledThreads),
     now,

@@ -1,3 +1,5 @@
+import type { PmDropPlan } from "@t3tools/client-runtime/state/pm-order";
+import { savePreferences } from "../../state/preferences.ts";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
@@ -657,6 +659,43 @@ export function acknowledgeWoke(thread: Thread, wokeAt: string) {
     { environmentId: thread.environmentId, input: { threadId: thread.id, visitedAt: wokeAt } },
     { reportFailure: false },
   );
+}
+
+export async function movePm(plan: PmDropPlan) {
+  if (getPendingThreadOrder() !== null || appAtomRegistry.get(threadDropBusyAtom)) return false;
+  const title = m(msg("Could not move thread"));
+  const shells = appAtomRegistry.get(environmentThreadShells.threadShellsAtom);
+  const byKey = new Map(shells.map((thread) => [threadKey(thread), thread]));
+  const connected = new Set(appAtomRegistry.get(connectedEnvironmentIdsAtom));
+  const writes = plan.assignments.flatMap((assignment) => {
+    const thread = byKey.get(assignment.id);
+    return thread === undefined ? [] : [{ ...assignment, thread }];
+  });
+  if (
+    writes.length !== plan.assignments.length ||
+    writes.some(
+      ({ thread }) =>
+        thread.archivedAt !== null ||
+        !connected.has(thread.environmentId) ||
+        !configLoaded(thread) ||
+        !checkPermission(thread, title),
+    )
+  )
+    return false;
+  appAtomRegistry.set(threadDropBusyAtom, true);
+  try {
+    for (const assignment of writes) {
+      if (assignment.pin) {
+        if (!(await pinThread(assignment.thread, assignment.orderKey))) return false;
+      } else if (!(await sendMoves([assignment], byKey, "pinned", title, null))) {
+        return false;
+      }
+    }
+    if (plan.preferences) await savePreferences(plan.preferences);
+    return true;
+  } finally {
+    appAtomRegistry.set(threadDropBusyAtom, false);
+  }
 }
 
 /**

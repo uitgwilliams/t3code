@@ -86,6 +86,8 @@ export function useThreadListV2(input: {
   readonly pendingOrder: LayoutInput["pendingOrder"];
   readonly shelfPreferencesLoaded: boolean;
   readonly workingShelfEnabled: boolean;
+  readonly sidebarPmSortOrder?: NonNullable<LayoutInput["pmSort"]>["sidebarPmSortOrder"];
+  readonly sidebarPmKeepInactiveAtBottom?: boolean;
   readonly workingShelfExpanded: boolean;
   readonly snoozedShelfExpanded: boolean;
   readonly settledShelfExpanded: boolean;
@@ -93,7 +95,7 @@ export function useThreadListV2(input: {
 }) {
   // Rows hold resolved text, so two builds of an unchanged row compare equal; a language switch rebuilds them.
   const messages = useMessages();
-  const { threads, workingShelfEnabled } = input;
+  const { threads, workingShelfEnabled, sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom } = input;
   const layoutTime = useMemo(
     () => threadListV2LayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
     [threads, input.now, input.searchQuery],
@@ -187,6 +189,10 @@ export function useThreadListV2(input: {
         queuedThreadKeys: input.queuedThreadKeys,
         settledLimit: input.settledLimit,
         now: layoutTime,
+        pmSort: {
+          ...(sidebarPmSortOrder === undefined ? {} : { sidebarPmSortOrder }),
+          ...(sidebarPmKeepInactiveAtBottom === undefined ? {} : { sidebarPmKeepInactiveAtBottom }),
+        },
         workingShelfEnabled,
         workingShelfExpanded: input.workingShelfExpanded,
         inboxReturnAt: inbox.returnedAt,
@@ -222,6 +228,8 @@ export function useThreadListV2(input: {
       input.queuedThreadKeys,
       input.settledLimit,
       layoutTime,
+      sidebarPmSortOrder,
+      sidebarPmKeepInactiveAtBottom,
       workingShelfEnabled,
       input.workingShelfExpanded,
       inbox.returnedAt,

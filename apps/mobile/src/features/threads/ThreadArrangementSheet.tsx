@@ -1,3 +1,6 @@
+import { saveMobilePreferences } from "../../state/preferences";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { createPmMovePlanner, type PmDropTarget } from "@t3tools/client-runtime/state/pm-order";
 import { splitThreadListV2LeadThreads } from "@t3tools/client-runtime/state/thread-list";
 import { useProjects } from "../../state/entities";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
@@ -52,7 +55,7 @@ import { useAppearancePreferences } from "../settings/appearance/AppearancePrefe
 
 const keyOf = (thread: EnvironmentThreadShell) => scopedThreadKey(thread.environmentId, thread.id);
 type Section = "pms" | "pinned" | "active" | "snoozed" | "settled";
-type Destination = Exclude<ThreadMoveDestination, string>;
+type Destination = Exclude<ThreadMoveDestination, string> | PmDropTarget;
 type Row = {
   key: string;
   section: Section;
@@ -64,7 +67,7 @@ type Row = {
 };
 type Drag = {
   orderVersion: string;
-  sourceSection: Exclude<Section, "pms">;
+  sourceSection: Section;
   thread: EnvironmentThreadShell;
   startY: number;
   translation: number;
@@ -196,8 +199,10 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const pendingOrder = useAtomValue(pendingThreadOrderAtom);
   const dropBusy = useAtomValue(threadDropBusyAtom);
   const holdingRows = useAtomValue(steadyShellsHoldingAtom);
-  const { moveThread } = useThreadListActions();
-  const { workingShelfEnabled } = useThreadListV2ShelfPreferences();
+  const { movePm, moveThread } = useThreadListActions();
+  const savePreferences = useAtomCommand(saveMobilePreferences);
+  const { workingShelfEnabled, sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom } =
+    useThreadListV2ShelfPreferences();
   const now = useThreadListNow(threads);
   const [expanded, setExpanded] = useState({ snoozed: false, settled: false });
   const [settledVisibleCount, setSettledVisibleCount] = useState(
@@ -210,7 +215,22 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     visibleCount: settledVisibleCount,
   });
   const sections = useMemo(() => {
-    const { pms, ordinaryThreads } = splitThreadListV2LeadThreads({ projects, threads, now });
+    const pmSort = { sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom };
+    const { pms, ordinaryThreads, deskKeys, inactivePmKeys } = splitThreadListV2LeadThreads({
+      projects,
+      threads,
+      now,
+      pmSort,
+    });
+    const planPmMove = createPmMovePlanner({
+      pms,
+      threads,
+      projects,
+      deskKeys,
+      inactivePmKeys,
+      preferences: pmSort,
+      writableEnvironmentIds: listEnvironments.pinReorderEnvironmentIds,
+    });
     const shared = {
       threads: ordinaryThreads,
       now,
@@ -227,6 +247,8 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     );
     return {
       pms,
+      deskKeys,
+      planPmMove,
       pinned,
       active: workingShelfEnabled
         ? sortInboxThreadsByReturn(active, threadListInboxReturns.returnedAt)
@@ -234,7 +256,18 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       snoozed: parked.filter((thread) => effectiveSnoozed(thread, { now })),
       settled: sortSettledThreads(parked.filter((thread) => !effectiveSnoozed(thread, { now }))),
     };
-  }, [threads, projects, configs, now, queuedThreadKeys, pendingOrder, workingShelfEnabled]);
+  }, [
+    threads,
+    projects,
+    configs,
+    now,
+    queuedThreadKeys,
+    pendingOrder,
+    workingShelfEnabled,
+    sidebarPmSortOrder,
+    sidebarPmKeepInactiveAtBottom,
+    listEnvironments.pinReorderEnvironmentIds,
+  ]);
   const listedSettled = sections.settled.filter(olderSettledShelf.isListed);
   useOlderSettledShelfGrowth(olderSettledShelf, listedSettled);
   const visibleSettled = listedSettled.slice(0, settledVisibleCount);
@@ -279,9 +312,9 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const frame = useRef<number | null>(null);
   const [preview, setPreview] = useState<Drag | null>(null);
   const [translateY] = useState(() => new Animated.Value(0));
-  const latest = useRef({ rows, planners, moveThread });
+  const latest = useRef({ rows, planners, planPmMove: sections.planPmMove });
   // oxlint-disable-next-line react/refs -- The autoscroll rAF loop started at drag start reads the current rows and planners on every frame.
-  latest.current = { rows, planners, moveThread };
+  latest.current = { rows, planners, planPmMove: sections.planPmMove };
 
   function stop() {
     if (frame.current !== null) cancelAnimationFrame(frame.current);
@@ -320,9 +353,23 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       latest.current.rows.at(-1);
     let destination: Destination | null = null;
     if (
+      target?.thread &&
+      y >= 0 &&
+      y <= height &&
+      current.sourceSection === "pms" &&
+      target.section === "pms"
+    ) {
+      const candidate: PmDropTarget = {
+        section: "pms",
+        targetId: target.key,
+        placement: contentY < target.offset + target.height / 2 ? "before" : "after",
+      };
+      if (latest.current.planPmMove(keyOf(current.thread), candidate)) destination = candidate;
+    } else if (
       target &&
       y >= 0 &&
       y <= height &&
+      current.sourceSection !== "pms" &&
       (target.section === "pinned" || target.section === "active" || target.section === "settled")
     ) {
       const candidate: Destination = {
@@ -347,7 +394,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     }
   }
   function start(row: Row) {
-    if (!row.thread || row.section === "pms" || preview !== null) return;
+    if (!row.thread || sections.deskKeys.has(row.key) || preview !== null) return;
     drag.current = {
       orderVersion,
       sourceSection: row.section,
@@ -385,6 +432,23 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       frame.current = requestAnimationFrame(tick);
     };
     frame.current = requestAnimationFrame(tick);
+  }
+  async function moveArrangedThread(
+    thread: EnvironmentThreadShell,
+    destination: Destination | "up" | "down",
+    sourceSection: Section,
+  ) {
+    if (sourceSection === "pms") {
+      const target =
+        typeof destination === "string" || destination.section === "pms" ? destination : null;
+      const plan = target === null ? null : sections.planPmMove(keyOf(thread), target);
+      if (plan === null || !(await movePm(plan))) return false;
+      if (plan.preferences) await savePreferences(plan.preferences);
+      return true;
+    }
+    return typeof destination === "string" || destination.section !== "pms"
+      ? moveThread(thread, destination)
+      : false;
   }
   const visiblePreview = preview?.orderVersion === orderVersion ? preview : null;
   const sourceRow = visiblePreview
@@ -459,6 +523,14 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                       item.section === "pinned" || item.section === "active"
                         ? planners[item.section]
                         : null;
+                    const canMoveUp =
+                      item.section === "pms"
+                        ? sections.planPmMove(item.key, "up") !== null
+                        : planner?.(item.key, "up") != null;
+                    const canMoveDown =
+                      item.section === "pms"
+                        ? sections.planPmMove(item.key, "down") !== null
+                        : planner?.(item.key, "down") != null;
                     const configLoaded = thread ? configs.has(thread.environmentId) : false;
                     const sourceSection = item.section;
                     const sectionActions =
@@ -511,13 +583,18 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                             <Text numberOfLines={2} className="flex-1 text-base">
                               {thread.title}
                             </Text>
-                            {item.section !== "pms" ? (
+                            {!sections.deskKeys.has(item.key) ? (
                               <DragHandle
                                 title={thread.title}
                                 disabled={
                                   dropBusy ||
                                   pendingOrder !== null ||
                                   holdingRows ||
+                                  (item.section === "pms" &&
+                                    (sections.pms.length - sections.deskKeys.size < 2 ||
+                                      !listEnvironments.pinReorderEnvironmentIds.has(
+                                        thread.environmentId,
+                                      ))) ||
                                   (!listEnvironments.pinReorderEnvironmentIds.has(
                                     thread.environmentId,
                                   ) &&
@@ -533,10 +610,10 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                                     placement: "before",
                                   });
                                 }}
-                                canMoveUp={planner?.(item.key, "up") != null}
-                                canMoveDown={planner?.(item.key, "down") != null}
+                                canMoveUp={canMoveUp}
+                                canMoveDown={canMoveDown}
                                 onStep={(direction) => {
-                                  void moveThread(thread, direction);
+                                  void moveArrangedThread(thread, direction, item.section);
                                 }}
                                 onStart={() => start(item)}
                                 onMove={update}
@@ -549,9 +626,11 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                                   if (frame.current !== null) cancelAnimationFrame(frame.current);
                                   frame.current = null;
                                   drag.current = null;
-                                  void moveThread(current.thread, current.destination).finally(
-                                    stop,
-                                  );
+                                  void moveArrangedThread(
+                                    current.thread,
+                                    current.destination,
+                                    current.sourceSection,
+                                  ).finally(stop);
                                 }}
                               />
                             ) : null}
@@ -620,11 +699,14 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                     </Text>
                     {visiblePreview.destination?.section ? (
                       <Text className="text-xs text-foreground-muted">
-                        {threadDragAction(
-                          visiblePreview.sourceSection,
-                          visiblePreview.destination.section,
-                          m,
-                        )}
+                        {visiblePreview.sourceSection === "pms" ||
+                        visiblePreview.destination.section === "pms"
+                          ? m(msg({ context: "verb, thread action" })`Reorder`)
+                          : threadDragAction(
+                              visiblePreview.sourceSection,
+                              visiblePreview.destination.section,
+                              m,
+                            )}
                       </Text>
                     ) : null}
                   </Animated.View>

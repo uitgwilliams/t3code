@@ -452,6 +452,7 @@ function ChatsContent() {
   const now = useThreadListNow(threads);
   const layoutTime = threadListV2LayoutTime({ threads, now, searchQuery: query });
   const workingShelfEnabled = preferences.workingShelfEnabled;
+  const { sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom } = preferences;
   // A thread can stop working when the threads change, or when its exit grace expires.
   const inboxVersion = useSyncExternalStore(
     threadListInboxReturns.subscribe,
@@ -523,6 +524,7 @@ function ChatsContent() {
         snoozeEnvironmentIds,
         settledLimit: settledVisibleCount,
         now: layoutTime,
+        pmSort: { sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom },
         workingShelfEnabled,
         workingShelfExpanded,
         inboxReturnAt: inbox.returnedAt,
@@ -542,6 +544,8 @@ function ChatsContent() {
       snoozeEnvironmentIds,
       settledVisibleCount,
       layoutTime,
+      sidebarPmSortOrder,
+      sidebarPmKeepInactiveAtBottom,
       workingShelfEnabled,
       workingShelfExpanded,
       inbox,

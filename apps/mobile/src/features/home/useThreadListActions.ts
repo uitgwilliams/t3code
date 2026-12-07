@@ -1,3 +1,4 @@
+import type { PmDropPlan } from "@t3tools/client-runtime/state/pm-order";
 import { splitThreadListV2LeadThreads } from "@t3tools/client-runtime/state/thread-list";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
@@ -258,6 +259,7 @@ export function useThreadListActions(): {
     thread: EnvironmentThreadShell,
     enabled: boolean,
   ) => Promise<boolean>;
+  readonly movePm: (plan: PmDropPlan) => Promise<boolean>;
   readonly moveThread: (
     thread: EnvironmentThreadShell,
     direction: ThreadMoveDestination,
@@ -703,6 +705,54 @@ export function useThreadListActions(): {
   const reorderActiveMutation = useAtomCommand(threadEnvironment.reorderActive, {
     reportFailure: false,
   });
+  const movePm = async (plan: PmDropPlan) => {
+    if (
+      getPendingThreadOrder() !== null ||
+      appAtomRegistry.get(threadDropBusyAtom) ||
+      appAtomRegistry.get(steadyShellsHoldingAtom)
+    )
+      return false;
+    const title = m(msg("Could not move thread"));
+    const shells = appAtomRegistry.get(environmentThreadShells.threadShellsAtom);
+    const byKey = new Map(
+      shells.map((thread) => [scopedThreadKey(thread.environmentId, thread.id), thread]),
+    );
+    const connected = new Set(appAtomRegistry.get(connectedEnvironmentIdsAtom));
+    const writes = plan.assignments.flatMap((assignment) => {
+      const thread = byKey.get(assignment.id);
+      return thread === undefined ? [] : [{ ...assignment, thread }];
+    });
+    if (
+      writes.length !== plan.assignments.length ||
+      writes.some(
+        ({ thread }) =>
+          thread.archivedAt !== null ||
+          !connected.has(thread.environmentId) ||
+          !environmentConfigLoaded(thread.environmentId) ||
+          !checkThreadOperationPermission(thread, title),
+      )
+    )
+      return false;
+    appAtomRegistry.set(threadDropBusyAtom, true);
+    return (async () => {
+      for (const { thread, pin, orderKey } of writes) {
+        if (pin) {
+          if (!(await pinThread(thread, orderKey))) return false;
+          continue;
+        }
+        ThreadUndo.invalidate("pin", scopedThreadKey(thread.environmentId, thread.id));
+        const result = await reorderPinnedMutation({
+          environmentId: thread.environmentId,
+          input: { threadId: thread.id, orderKey },
+        });
+        if (result._tag === "Failure") {
+          Dialog.alert(title, m(msg("The thread could not be moved.")));
+          return false;
+        }
+      }
+      return true;
+    })().finally(() => appAtomRegistry.set(threadDropBusyAtom, false));
+  };
   const moveThread = async (thread: EnvironmentThreadShell, direction: ThreadMoveDestination) => {
     if (!checkThreadOperationPermission(thread, m(msg("Could not move thread")))) return false;
     if (getPendingThreadOrder() !== null || appAtomRegistry.get(threadDropBusyAtom)) return false;
@@ -886,6 +936,7 @@ export function useThreadListActions(): {
       setThreadAutoSettle(liveThread(thread), enabled),
     ),
     moveThread: useStableCallback(moveThread),
+    movePm: useStableCallback(movePm),
     renameThread: useStableCallback((thread: EnvironmentThreadShell) =>
       renameThread(liveThread(thread)),
     ),

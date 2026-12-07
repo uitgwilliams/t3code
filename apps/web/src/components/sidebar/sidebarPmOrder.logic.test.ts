@@ -54,3 +54,53 @@ describe("PM drop planning", () => {
     expect(planSidebarPmDrop({ ...input, activeId, overId })).toBeNull();
   });
 });
+
+it.each([
+  ["beta", "alpha", true],
+  ["gamma", "alpha", false],
+  ["alpha", "gamma", false],
+] as const)(
+  "switches to Manual when moving %s over %s",
+  (activeId, overId, keepInactiveAtBottom) => {
+    const plan = planSidebarPmDrop({
+      ...input,
+      activeId,
+      overId,
+      inactiveKeys: new Set(["gamma", "delta"]),
+      preferences: { sidebarPmSortOrder: "attention", sidebarPmKeepInactiveAtBottom: true },
+    });
+    expect(plan?.preferences).toEqual({
+      sidebarPmSortOrder: "manual",
+      sidebarPmKeepInactiveAtBottom: keepInactiveAtBottom,
+    });
+  },
+);
+
+it("persists the displayed order even when the rest of the pinned prefix and unpinned tail have been sorted", () => {
+  const manual = ["desk", "alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+  const allPms = [
+    ...pms,
+    { id: "epsilon", createdAt: time, pinnedAt: null, pinOrderKey: null },
+    { id: "zeta", createdAt: time, pinnedAt: null, pinOrderKey: null },
+  ];
+  const displayed = ["desk", "beta", "alpha", "delta", "zeta", "epsilon", "gamma"];
+  const plan = planSidebarPmDrop({
+    ...input,
+    pms: displayed.map((id) => allPms.find((pm) => pm.id === id)!),
+    writableKeys: new Set(manual),
+    manualOrder: manual,
+    activeId: "delta",
+    overId: "alpha",
+  });
+  const written = allPms.slice(1).map((pm) => {
+    const write = plan?.assignments.find(({ id }) => id === pm.id);
+    return write ? { ...pm, pinnedAt: time, pinOrderKey: write.orderKey } : pm;
+  });
+  expect([
+    "desk",
+    ...sortPinnedThreadsByOrderKey(written.filter((pm) => pm.pinnedAt !== null)).map(
+      ({ id }) => id,
+    ),
+    ...written.filter((pm) => pm.pinnedAt === null).map(({ id }) => id),
+  ]).toEqual(["desk", "beta", "delta", "alpha", "zeta", "epsilon", "gamma"]);
+});

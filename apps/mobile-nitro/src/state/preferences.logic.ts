@@ -12,7 +12,11 @@ import {
   PullRequestMergeMethod,
   SidebarProjectGroupingMode,
 } from "@t3tools/contracts";
-import { ToolCallVisibility } from "@t3tools/contracts/settings";
+import {
+  DEFAULT_SIDEBAR_PM_SORT_ORDER,
+  SidebarPmSortOrder,
+  ToolCallVisibility,
+} from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { MOBILE_THEME_IDS, type MobileThemeId } from "@t3tools/shared/mobileTheme";
@@ -262,6 +266,8 @@ const Preferences = Schema.Struct({
   pullRequestSavedViews: Schema.Array(PullRequestSavedView),
   issueSavedViews: Schema.Array(IssueSavedView),
   workingShelfEnabled: Schema.Boolean,
+  sidebarPmSortOrder: SidebarPmSortOrder,
+  sidebarPmKeepInactiveAtBottom: Schema.Boolean,
   useLastProjectForNewThreads: Schema.Boolean,
   lastThreadProject: Schema.NullOr(ThreadProjectRef),
   navigationTabOrder: Schema.Array(NavigationTabSchema),
@@ -309,6 +315,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   pullRequestSavedViews: [],
   issueSavedViews: [],
   workingShelfEnabled: true,
+  sidebarPmSortOrder: DEFAULT_SIDEBAR_PM_SORT_ORDER,
+  sidebarPmKeepInactiveAtBottom: true,
   useLastProjectForNewThreads: true,
   lastThreadProject: null,
   navigationTabOrder: [],
@@ -423,6 +431,16 @@ export function decodePreferences(raw: string | undefined): Preferences {
     issueSavedViews: Array.isArray(record.issueSavedViews)
       ? record.issueSavedViews.filter(Schema.is(IssueSavedView))
       : DEFAULT_PREFERENCES.issueSavedViews,
+    sidebarPmSortOrder: fieldOr(
+      SidebarPmSortOrder,
+      record.sidebarPmSortOrder,
+      DEFAULT_PREFERENCES.sidebarPmSortOrder,
+    ),
+    sidebarPmKeepInactiveAtBottom: fieldOr(
+      Schema.Boolean,
+      record.sidebarPmKeepInactiveAtBottom,
+      DEFAULT_PREFERENCES.sidebarPmKeepInactiveAtBottom,
+    ),
     workingShelfEnabled: fieldOr(
       Schema.Boolean,
       record.workingShelfEnabled,

@@ -1,3 +1,8 @@
+import {
+  PM_URGENCY,
+  pmThreadActivity,
+  pmThreadUrgency,
+} from "@t3tools/client-runtime/state/pm-sort";
 import { isListedThreadLineage } from "@t3tools/contracts";
 import {
   type EnvironmentProject,
@@ -230,6 +235,25 @@ function leadHubActivity(thread: LeadThread): number {
       ? resolveSettledThreadTimestamp(thread)
       : resolveThreadActivityTimestamp(thread);
   return toSortableTimestamp(timestamp ?? undefined) ?? Number.NEGATIVE_INFINITY;
+}
+
+export function sidebarPmActivity(group: LeadGroupPlan) {
+  let urgency = pmThreadUrgency(group.lead);
+  let activity = pmThreadActivity(group.lead);
+  function visit(thread: LeadThread, children: readonly LeadSubagentNode[]) {
+    if (thread === group.lead || thread.settledOverride !== "settled") {
+      activity = Math.max(activity, pmThreadActivity(thread));
+      const memberUrgency = pmThreadUrgency(thread);
+      if (memberUrgency < urgency) urgency = memberUrgency;
+      if ((thread.unsettledSubagentOutcomes?.failed ?? 0) > 0 && urgency > PM_URGENCY.failed) {
+        urgency = PM_URGENCY.failed;
+      }
+    }
+    for (const child of children) visit(child.thread, child.children);
+  }
+  visit(group.lead, group.subagents);
+  for (const item of group.projectThreads) visit(item.thread, item.subagents);
+  return { urgency, activity };
 }
 
 export function displayProjectLeadTitle(

@@ -1,3 +1,5 @@
+import { DEFAULT_SIDEBAR_PM_SORT_ORDER, SidebarPmSortOrder } from "@t3tools/contracts/settings";
+import { PM_SORT_LABELS } from "@t3tools/client-runtime/state/pm-sort";
 import { T, useGT, msg, useMessages } from "gt-react-native";
 import { Button } from "../../components/ui/Button";
 import {
@@ -206,8 +208,10 @@ export function AutoSettleSettingsRows(props: {
 
 export function WorkingSectionSettings() {
   const gt = useGT();
+  const m = useMessages();
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const preferences = useAtomValue(mobilePreferencesAtom);
+  const pmSort = AsyncResult.isSuccess(preferences) ? preferences.value : null;
   const workingShelfEnabled =
     AsyncResult.isSuccess(preferences) && preferences.value.workingShelfEnabled !== false;
 
@@ -230,6 +234,27 @@ export function WorkingSectionSettings() {
           be moved.
         </T>
       </Text>
+      <SettingsSection title={gt`Sort PMs`}>
+        {SidebarPmSortOrder.literals.map((mode, index) => (
+          <SettingsChoiceRow
+            key={mode}
+            label={m(PM_SORT_LABELS[mode])}
+            selected={(pmSort?.sidebarPmSortOrder ?? DEFAULT_SIDEBAR_PM_SORT_ORDER) === mode}
+            separated={index > 0}
+            disabled={pmSort === null}
+            onPress={() => void savePreferences({ sidebarPmSortOrder: mode })}
+          />
+        ))}
+        <SettingsSwitchRow
+          icon="arrow.down"
+          label={gt`Keep inactive at bottom`}
+          value={pmSort?.sidebarPmKeepInactiveAtBottom ?? true}
+          disabled={pmSort === null}
+          onValueChange={(sidebarPmKeepInactiveAtBottom) =>
+            void savePreferences({ sidebarPmKeepInactiveAtBottom })
+          }
+        />
+      </SettingsSection>
     </View>
   );
 }

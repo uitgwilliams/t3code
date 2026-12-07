@@ -521,6 +521,18 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("sort projects sidebar manual created recent")],
   },
   {
+    id: "pm-order",
+    title: msg("PM order"),
+    to: "/settings/general",
+    searchTerms: [msg("sort PMs sidebar newest attention manual name")],
+  },
+  {
+    id: "pm-inactive",
+    title: msg("Keep inactive at bottom"),
+    to: "/settings/general",
+    searchTerms: [msg("sort idle PMs sidebar")],
+  },
+  {
     id: "snooze-options",
     title: msg("Snooze options"),
     to: "/settings/threads",
