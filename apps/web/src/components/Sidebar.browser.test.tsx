@@ -3878,6 +3878,58 @@ describe("PM sidebar hub", () => {
     return { families, shellStateAtom, rawSnapshotAtom, mergedShellsAtom, makeShellState };
   }
 
+  it("recovers Desk when the settled snapshot omits its lead", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const deskProject = { ...project("omitted-desk"), workspaceRoot: "/work/uit-desk" };
+    const desk = makeThreadFixture({
+      environmentId: deskProject.environmentId,
+      projectId: deskProject.id,
+      id: ThreadId.make("omitted-desk"),
+      title: "Dispatch lead",
+      settledOverride: "settled",
+    });
+    const harness = setupRealThreadFamilyHarness({
+      environmentId: desk.environmentId,
+      shellThreads: [],
+      allThreads: [desk],
+      olderSettled: { before: "2026-11-30T19:00:00.000Z", asOfSequence: 3, counts: [] },
+      onGetThreadFamily: () => Effect.succeed({ snapshotSequence: 3, threads: [desk.source] }),
+    });
+
+    vi.mocked(useProjects).mockReturnValue([{ ...deskProject, leadThreadId: desk.id }]);
+    stack.defer(() => vi.mocked(useProjects).mockReset());
+    vi.mocked(environmentSnapshotAtom).mockReturnValue(harness.rawSnapshotAtom);
+    stack.defer(() => vi.mocked(environmentSnapshotAtom).mockRestore());
+    vi.mocked(useQuietThreadShells).mockImplementation(() =>
+      useAtomValue(harness.mergedShellsAtom),
+    );
+    stack.defer(() => vi.mocked(useQuietThreadShells).mockRestore());
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "mount")
+        .mockImplementation((reg, envId, threadId) => harness.families.mount(reg, envId, threadId)),
+    );
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "familyAtom")
+        .mockImplementation((envId, threadId) => harness.families.familyAtom(envId, threadId)),
+    );
+
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    await expect.element(screen.getByText("Desk", { exact: true })).toBeVisible();
+  });
+
   it("triggers no family read while collapsed and keeps done counts visible across reconnect", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();

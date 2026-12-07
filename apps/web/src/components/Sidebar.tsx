@@ -4007,15 +4007,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   return (
     <SidebarFolderDrop>
       <SidebarChromeHeader isElectron={isElectron} />
-      {configuredProjects
-        .filter((project) => !isDeskProject(project))
-        .map((project) => (
-          <LoadOmittedProjectLead
-            key={`load-lead:${project.environmentId}:${project.id}`}
-            environmentId={project.environmentId}
-            leadThreadId={project.leadThreadId}
-          />
-        ))}
+      {configuredProjects.map((project) => (
+        <LoadOmittedProjectLead
+          key={`load-lead:${project.environmentId}:${project.id}`}
+          environmentId={project.environmentId}
+          leadThreadId={project.leadThreadId}
+        />
+      ))}
       <SidebarContent
         ref={sidebarContentRef}
         className="min-h-full"
