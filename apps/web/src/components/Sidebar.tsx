@@ -1,3 +1,12 @@
+import { useNowAfter } from "../hooks/useDeadline";
+import { SidebarThreadSubagentGroup } from "./sidebar/SidebarThreadSubagentGroup";
+import type { SidebarSubagentRowDetails } from "./sidebar/SidebarSubagentControls";
+import {
+  planThreadSubagents,
+  sidebarSubagentOptions,
+  subagentExpansionKey,
+  subagentOwnSection,
+} from "./sidebar/threadSubagents.logic";
 import { SidebarPmList, SidebarPmSortable } from "./sidebar/SidebarPmSortable";
 import { planSidebarPmDrop } from "./sidebar/sidebarPmOrder.logic";
 import { isDeskProject } from "@t3tools/client-runtime/state/threads";
@@ -714,11 +723,29 @@ function useSidebarThreads(input: {
     connectedEnvironmentIds,
   });
 
+  const [showAllSubagentKeys, setShowAllSubagentKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const subagentGroups = planThreadSubagents({
+    roots: [...partition.activeThreads, ...workingCandidates, ...partition.pinnedThreads].filter(
+      (thread) => !resolvedLeadProjectKeys.has(`${thread.environmentId}:${thread.projectId}`),
+    ),
+    threads,
+    excludedKeys: new Set([...leadGroups.memberKeys, ...leadGroups.byLead.keys()]),
+    now: partition.snoozeNow,
+    currentThreadKey: routeThreadKey,
+    expandedById: projectExpandedById,
+    showAllKeys: showAllSubagentKeys,
+  });
+  const folderRouteKey = subagentGroups.routeParentKey ?? routeRowThreadKey;
   const { pinnedThreads } = partition;
   const withoutMembers = (rows: readonly EnvironmentThreadShell[]) =>
-    leadGroups.memberKeys.size === 0
+    leadGroups.memberKeys.size === 0 && subagentGroups.memberKeys.size === 0
       ? rows
-      : rows.filter((thread) => !leadGroups.memberKeys.has(projectLeadThreadKey(thread)));
+      : rows.filter((thread) => {
+          const key = projectLeadThreadKey(thread);
+          return !leadGroups.memberKeys.has(key) && !subagentGroups.memberKeys.has(key);
+        });
   const activeThreads = withoutMembers(partition.activeThreads);
   const workingThreads = withoutMembers(workingCandidates);
   const settledThreads = withoutMembers(settledCandidates);
@@ -727,7 +754,7 @@ function useSidebarThreads(input: {
     settledThreads.length + olderSettledShelf.unloadedCount(partition.visibleThreads);
   const visibleWorkingThreads = workingShelfExpanded
     ? workingThreads
-    : routeThreadOnly(workingThreads, routeRowThreadKey);
+    : routeThreadOnly(workingThreads, folderRouteKey);
   const unfolderedActiveThreads =
     folderProjectKeys === null
       ? EMPTY_THREADS
@@ -754,14 +781,13 @@ function useSidebarThreads(input: {
         isHostCollapsed: (environmentId) =>
           projectExpandedById[generalHostExpansionKey(environmentId)] === false,
         showAllHostKeys: showAllGeneralHostKeys,
-        routeRowThreadKey,
+        routeRowThreadKey: folderRouteKey,
       });
       if (generalHosts !== null) {
         const folderHiddenThreads = collapsed
           ? topLevel.filter(
               (thread) =>
-                scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) !==
-                routeRowThreadKey,
+                scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) !== folderRouteKey,
             )
           : generalHosts.flatMap((host) => host.hiddenThreads);
         return {
@@ -774,8 +800,10 @@ function useSidebarThreads(input: {
           generalHosts,
         };
       }
+      const retainParent = (thread: EnvironmentThreadShell) =>
+        retained(thread) || threadShellKey(thread) === folderRouteKey;
       const tail = topLevel.slice(previewCount);
-      const hidden = tail.filter((thread) => !retained(thread));
+      const hidden = tail.filter((thread) => !retainParent(thread));
       const listsAll = showAll || hidden.length === 0;
       return {
         group,
@@ -783,7 +811,7 @@ function useSidebarThreads(input: {
         allThreads: topLevel,
         threads: listsAll
           ? topLevel
-          : [...topLevel.slice(0, previewCount), ...tail.filter(retained)],
+          : [...topLevel.slice(0, previewCount), ...tail.filter(retainParent)],
         hiddenThreads: listsAll ? EMPTY_THREADS : hidden,
         canShowLess: showAll && hidden.length > 0,
         generalHosts: null,
@@ -813,7 +841,8 @@ function useSidebarThreads(input: {
   );
   const visibleRows = (rows: readonly EnvironmentThreadShell[]) =>
     rows.flatMap((thread) => {
-      const display = leadDisplay.get(projectLeadThreadKey(thread));
+      const key = projectLeadThreadKey(thread);
+      const display = leadDisplay.get(key) ?? subagentGroups.displayByParent.get(key);
       return display ? [thread, ...display.visibleThreads] : [thread];
     });
   const topThreads = [
@@ -866,6 +895,17 @@ function useSidebarThreads(input: {
     unfolderedActiveThreads,
     leadGroups,
     leadDisplay,
+    subagentGroups,
+    toggleSubagentGroup: (key: string) => {
+      const expansionKey = subagentExpansionKey(key);
+      setProjectExpanded(expansionKey, !(projectExpandedById[expansionKey] ?? true));
+    },
+    toggleSubagentShowAll: (key: string) =>
+      setShowAllSubagentKeys((current) => {
+        const next = new Set(current);
+        if (!next.delete(key)) next.add(key);
+        return next;
+      }),
     snoozedThreads: snoozedCandidates,
     toggleLeadGroup: (key: string) =>
       setProjectExpanded(`lead:${key}`, !(projectExpandedById[`lead:${key}`] ?? false)),
@@ -1279,7 +1319,10 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     sortActiveBySend,
   } = input;
   const preciseNow = new Date().toISOString();
-  const listedLeadWorkers = leadWorkersWithOwnSection(input.projects, threads, preciseNow);
+  const listedLeadWorkers = new Set(leadWorkersWithOwnSection(input.projects, threads, preciseNow));
+  for (const thread of threads) {
+    if (subagentOwnSection(thread, preciseNow)) listedLeadWorkers.add(threadShellKey(thread));
+  }
   const inboxObservation = inboxReturns.observe(workingShelfEnabled ? threads : null);
   // Availability gates dragging only; sorting stays consistent across clients.
   const partition = partitionThreadList({
@@ -1786,10 +1829,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ? asLaunchingThread(thread)
             : thread,
         );
+  const routedThread =
+    routeThreadKey === null
+      ? undefined
+      : threads.find((thread) => threadShellKey(thread) === routeThreadKey);
+  const routeWakeAt = Date.parse(routedThread?.snoozedUntil ?? "");
+  const routeSnoozeClock = useNowAfter(Number.isFinite(routeWakeAt) ? routeWakeAt : null);
+  const routedInOwnSection =
+    routedThread !== undefined &&
+    subagentOwnSection(routedThread, new Date(routeSnoozeClock).toISOString());
   const routeRowThreadKey =
     routeThreadRef === null
       ? null
-      : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
+      : routedInOwnSection
+        ? routeThreadKey
+        : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
@@ -1798,7 +1852,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // still a route, so returning to the previous thread counts as a new route;
   // null is left for Settings' gap.
   const routeRevealKey =
-    routeRowThreadKey ??
+    routeThreadKey ??
     (routeTarget?.kind === "draft"
       ? `draft:${routeTarget.draftId}`
       : routeUtilityPathname === null
@@ -1816,10 +1870,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     isSearching: isSearchingThreads,
     scopedProjectKeys: chosenScopeProjectKeys,
     delegatedUnderParent,
-    // An unsent draft's key names no thread, so it never scans the list.
+    listedOwnSection: routedInOwnSection,
     findThread: (key) =>
-      key === routeRowThreadKey
-        ? threads.find((candidate) => threadShellKey(candidate) === key)
+      key === routeThreadKey
+        ? routeRowThreadKey === routeThreadKey
+          ? routedThread
+          : threads.find((candidate) => threadShellKey(candidate) === routeRowThreadKey)
         : undefined,
   });
   const projectScopeKeys = revealWidensScope ? [] : chosenProjectScopeKeys;
@@ -1840,7 +1896,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     clearSelection();
     setPersistedProjectScopeKeys([]);
   }, [clearSelection, revealWidensScope, setPersistedProjectScopeKeys]);
-  const revealActiveRow = useActiveRowReveal(routeReveal, routeRevealKey, routeKeyInPlace);
   const [departingThreadKey, setDepartingThreadKey] = useState<string | null>(null);
   if (departingThreadKey !== null && departingThreadKey !== routeThreadKey) {
     setDepartingThreadKey(null);
@@ -1974,6 +2029,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     unfolderedActiveThreads,
     leadGroups,
     leadDisplay,
+    subagentGroups,
+    toggleSubagentGroup,
+    toggleSubagentShowAll,
     toggleLeadGroup,
     toggleLeadShowAll,
     toggleGeneralHost,
@@ -2033,6 +2091,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const canStartGeneralThread = useCanStartGeneralNewThread(boringSidebarEnabled);
   const canStartGeneralNewThreadOnEnvironment =
     useCanStartGeneralNewThreadOnEnvironment(boringSidebarEnabled);
+  const activeRowThreadKey =
+    subagentGroups.routeParentKey === null ? routeRowThreadKey : routeThreadKey;
+  const revealActiveRow = useActiveRowReveal(
+    routeReveal,
+    routeRevealKey,
+    routeKeyInPlace,
+    activeRowThreadKey,
+  );
+
   const startThreadInGeneralHost = useStableCallback((environmentId: EnvironmentId) => {
     if (isMobile) setOpenMobile(false);
     void startGeneralNewThreadOnEnvironment(environmentId, handleNewThread);
@@ -2904,10 +2971,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     sidebarListItemsKey,
     pmThreads.map(threadShellKey).join(","),
     unfolderedActiveThreads.map(threadShellKey).join(","),
-    [...leadDisplay]
+    [...leadDisplay, ...subagentGroups.displayByParent]
       .map(
         ([key, display]) =>
-          `${key}:${display.expanded}:${display.visibleThreads.map(threadShellKey).join(",")}`,
+          `${key}:${display.expanded}:${display.hiddenCount}:${display.canShowLess}:${display.visibleThreads.map(threadShellKey).join(",")}`,
       )
       .join("\n"),
     projectFolders
@@ -4524,6 +4591,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         dimmed = false,
                         inShelf = true,
                         hideHostIcon = false,
+                        subagentDetails?: SidebarSubagentRowDetails,
                       ) => {
                         const threadKey = scopedThreadKey(
                           scopeThreadRef(thread.environmentId, thread.id),
@@ -4563,6 +4631,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             dimmed={dimmed}
                             leadLabel={leadLabel}
                             leadDetails={leadDetails}
+                            subagentDetails={subagentDetails}
                             leadRelated={leadRelated || nested || leadDetails !== undefined}
                             nestedUnderLeadTitle={nestedUnderLeadTitle}
                             layout={
@@ -4609,11 +4678,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             }
                             wokeAt={threadWokeAt(thread, { now: snoozeNow })}
                             isActive={
-                              routeRowThreadKey === threadKey ||
+                              activeRowThreadKey === threadKey ||
                               (nested && routeThreadKey === threadKey)
                             }
                             revealRef={
-                              routeRowThreadKey === threadKey ? revealActiveRow : undefined
+                              activeRowThreadKey === threadKey ? revealActiveRow : undefined
                             }
                             isRouteThread={routeThreadKey === threadKey}
                             readOpensPullRequestsInRightPanel={readOpensPullRequestsInRightPanel}
@@ -4676,27 +4745,56 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         folderRow?: string,
                         inShelf = true,
                         hideHostIcon = false,
+                        generalHost?: { hasHostHeader: boolean; online: boolean },
                       ) => {
                         const key = projectLeadThreadKey(thread);
                         const group = byLead.get(key);
                         if (!group) {
-                          return renderThreadRow(
-                            thread,
-                            section,
-                            folderRow,
-                            warnings.has(key) &&
-                              confirmedMissingLeadProjects.has(
-                                `${thread.environmentId}:${thread.projectId}`,
-                              ) ? (
-                              <LeadMissingBadge />
-                            ) : undefined,
-                            undefined,
-                            undefined,
-                            false,
-                            undefined,
-                            false,
-                            inShelf,
-                            hideHostIcon,
+                          const renderParent = (details?: SidebarSubagentRowDetails) =>
+                            renderThreadRow(
+                              thread,
+                              section,
+                              folderRow,
+                              warnings.has(key) &&
+                                confirmedMissingLeadProjects.has(
+                                  `${thread.environmentId}:${thread.projectId}`,
+                                ) ? (
+                                <LeadMissingBadge />
+                              ) : undefined,
+                              undefined,
+                              undefined,
+                              false,
+                              generalHost ? { kind: "general_thread", depth: 1 } : undefined,
+                              generalHost?.online === false,
+                              inShelf,
+                              hideHostIcon,
+                              details,
+                            );
+                          const display = subagentGroups.displayByParent.get(key);
+                          if (!display) return renderParent();
+                          const parentDepth = generalHost?.hasHostHeader ? 2 : folderRow ? 1 : 0;
+                          return (
+                            <SidebarThreadSubagentGroup
+                              key={key}
+                              parent={thread}
+                              parentDepth={parentDepth}
+                              display={display}
+                              onToggle={() => toggleSubagentGroup(key)}
+                              onToggleShowAll={() => toggleSubagentShowAll(key)}
+                              renderParent={renderParent}
+                              renderSubagent={(node, parentKey) =>
+                                renderThreadRow(
+                                  node.thread,
+                                  node.thread.settledOverride === "settled" ? "settled" : "active",
+                                  parentKey,
+                                  undefined,
+                                  undefined,
+                                  undefined,
+                                  true,
+                                  sidebarSubagentOptions(node, parentDepth),
+                                )
+                              }
+                            />
                           );
                         }
                         const { lead } = group;
@@ -4879,17 +4977,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     ? "settled"
                                     : "active";
                                 items.push(
-                                  renderThreadRow(
-                                    thread,
-                                    section,
-                                    hostParentRow,
-                                    undefined,
-                                    undefined,
-                                    undefined,
-                                    false,
-                                    { kind: "general_thread", depth: 1 },
-                                    !host.online,
-                                  ),
+                                  renderLeadAwareRow(thread, section, hostParentRow, true, false, {
+                                    hasHostHeader: showHostHeader,
+                                    online: host.online,
+                                  }),
                                 );
                               }
                               const showHostMore = !host.collapsed && host.hiddenThreads.length > 0;

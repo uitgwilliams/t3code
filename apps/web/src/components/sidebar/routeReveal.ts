@@ -43,14 +43,16 @@ export function useActiveRowReveal(
   reveal: SidebarRouteReveal,
   routeKey: string | null,
   inPlace = false,
+  activeRowKey = routeKey,
 ) {
   const mountRevealOwed = useRef(true);
   pendingSidebarRouteReveal(reveal, routeKey, inPlace);
   // Returns a ref cleanup while it waits on a hidden row, so an unmount releases the wait.
   const revealRow = (row: HTMLElement | null, rowKey: string): (() => void) | undefined => {
     if (row === null) return undefined;
-    if (reveal.pendingKey !== rowKey && !mountRevealOwed.current) return undefined;
-    const revealInPlace = reveal.pendingKey === rowKey && reveal.pendingInPlace === true;
+    const hasPendingReveal = reveal.pendingKey === routeKey && activeRowKey === rowKey;
+    if (!hasPendingReveal && !mountRevealOwed.current) return undefined;
+    const revealInPlace = hasPendingReveal && reveal.pendingInPlace === true;
     // A row under the pointer was just clicked, so it is in view. Both cases skip the scroll,
     // so settle them before measuring: this runs mid-commit, where a measure forces layout.
     if (revealInPlace || row.matches(":hover")) {
@@ -90,17 +92,26 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly findThread: (key: string) => T | undefined;
+  readonly listedOwnSection?: boolean;
 }): { readonly pendingKey: string | null; readonly widensScope: boolean } {
   const { reveal, routeKey, isSearching, scopedProjectKeys, delegatedUnderParent, findThread } =
     input;
   const pendingKey = pendingSidebarRouteReveal(reveal, routeKey, input.routeKeyInPlace);
   // Search results replace the thread list; the reveal waits for it to return.
   const thread = pendingKey === null || isSearching ? undefined : findThread(pendingKey);
+  const listedLeadWorkers =
+    input.listedOwnSection && thread !== undefined
+      ? new Set([`${thread.environmentId}:${thread.id}`])
+      : undefined;
   const widensScope =
     thread !== undefined &&
     scopedProjectKeys !== null &&
-    filterVisibleThreadListThreads([thread], { scopedProjectKeys, delegatedUnderParent }).length ===
-      0 &&
-    filterVisibleThreadListThreads([thread], { delegatedUnderParent }).length === 1;
+    filterVisibleThreadListThreads([thread], {
+      scopedProjectKeys,
+      delegatedUnderParent,
+      listedLeadWorkers,
+    }).length === 0 &&
+    filterVisibleThreadListThreads([thread], { delegatedUnderParent, listedLeadWorkers }).length ===
+      1;
   return { pendingKey, widensScope };
 }

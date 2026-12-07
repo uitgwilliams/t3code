@@ -1,4 +1,10 @@
 import {
+  needsSubagentFamily,
+  planThreadSubagents,
+  sidebarSubagentOptions,
+  subagentExpansionKey,
+} from "./threadSubagents.logic";
+import {
   directMessageForSubmission,
   getProjectLeadUnlockToken,
   prefixDirectMessage,
@@ -1018,4 +1024,89 @@ it("shortens only the exact worker prefix for the current lead", () => {
   expect(displayWorkerTitle("Console PM", "Router · Update docs")).toBe("Router · Update docs");
   expect(displayWorkerTitle("Router PM", "Router · ")).toBe("Router · ");
   expect(displayWorkerTitle("Router PM", "Router· Update docs")).toBe("Router· Update docs");
+});
+
+describe("ordinary thread subagent groups", () => {
+  it("reuses PM retention, keeps own-section workers separate and reveals a collapsed active branch", () => {
+    const key = projectLeadThreadKey(lead);
+    const recentKey = projectLeadThreadKey(inProcessSubagent);
+    const stale = {
+      ...inProcessSubagent,
+      id: ThreadId.make("stale-process-subagent"),
+      latestRun: { ...inProcessSubagent.latestRun!, completedAt: "2026-11-30T17:54:59.999Z" },
+    };
+    const pinned = { ...worker, id: ThreadId.make("pinned-worker"), pinnedAt: now };
+    const snoozed = {
+      ...worker,
+      id: ThreadId.make("snoozed-worker"),
+      snoozedAt: now,
+      snoozedUntil: "2026-11-30T19:00:00.000Z",
+    };
+    const pmWorker = { ...worker, id: ThreadId.make("claimed-by-pm") };
+    const grandchild = {
+      ...worker,
+      id: ThreadId.make("grandchild"),
+      latestRun: completed.latestRun,
+      delegatedFrom: {
+        environmentId: worker.environmentId,
+        threadId: worker.id,
+        title: worker.title,
+      },
+    };
+    const input = {
+      roots: [worker, lead],
+      threads: [lead, worker, inProcessSubagent, stale, pinned, snoozed, pmWorker, grandchild],
+      excludedKeys: new Set([projectLeadThreadKey(pmWorker)]),
+      now,
+      showAllKeys: new Set<string>(),
+    };
+    const expanded = planThreadSubagents({ ...input, expandedById: {}, currentThreadKey: null });
+    const display = expanded.displayByParent.get(key)!;
+    expect(display.expanded).toBe(true);
+    expect(display.visibleThreads.map(projectLeadThreadKey)).toEqual([
+      recentKey,
+      projectLeadThreadKey(worker),
+      projectLeadThreadKey(grandchild),
+    ]);
+    expect(expanded.displayByParent.size).toBe(1);
+    const node = display.visibleRows.find(
+      (row) => row.type === "subagent" && row.thread === worker,
+    );
+    if (node?.type !== "subagent") throw new Error("Expected a worker node");
+    expect(sidebarSubagentOptions(node, 1)).toMatchObject({ depth: 2, awaitingSettle: true });
+    expect(sidebarSubagentOptions(node.children[0]!, 2).depth).toBe(4);
+
+    const collapsed = planThreadSubagents({
+      ...input,
+      expandedById: { [subagentExpansionKey(key)]: false },
+      currentThreadKey: projectLeadThreadKey(grandchild),
+    });
+    expect(collapsed.routeParentKey).toBe(key);
+    expect(collapsed.displayByParent.get(key)).toMatchObject({
+      expanded: false,
+      hasUnsettledSubthreads: true,
+      visibleThreads: [worker, grandchild],
+    });
+  });
+
+  it("keeps a parent expandable when the shell only carries trimmed worker totals", () => {
+    const parent = {
+      ...lead,
+      unsettledFinishedSubagentCount: 2,
+      unsettledSubagentOutcomes: { done: 1, failed: 1 },
+    };
+    const plan = planThreadSubagents({
+      roots: [parent],
+      threads: [parent],
+      excludedKeys: new Set(),
+      now,
+      currentThreadKey: null,
+      expandedById: {},
+      showAllKeys: new Set(),
+    });
+    const display = plan.displayByParent.get(projectLeadThreadKey(parent))!;
+    expect(display.counts).toMatchObject({ finished: 1, failed: 1 });
+    expect(display.visibleThreads).toEqual([]);
+    expect(needsSubagentFamily(parent, display)).toBe(true);
+  });
 });

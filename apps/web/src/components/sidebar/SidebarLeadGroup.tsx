@@ -1,18 +1,17 @@
+import { SidebarSubagentMore } from "./SidebarSubagentControls";
+import { useSidebarThreadFamily } from "./useSidebarThreadFamily";
 import type { ReactNode } from "react";
-import { Fragment, useEffect } from "react";
+import { Fragment } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import {
   hasUnseenCompletion,
   resolveLeadThreadListStatus,
 } from "@t3tools/client-runtime/state/thread-status";
-import type { EnvironmentId, OrchestrationV2ShellSnapshot, ThreadId } from "@t3tools/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
-import { part, plural, T, useGT } from "gt-react";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { T, useGT } from "gt-react";
 import { ChevronDownIcon, createLucideIcon, NetworkIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
-import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { environmentSnapshotAtom } from "../../state/shell";
-import { threadFamilies } from "../../state/threads";
 import { useUiStateStore } from "../../uiStateStore";
 import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { useProjectLeadFamilies } from "./useProjectLeadFamilies";
@@ -77,22 +76,6 @@ export function LoadOmittedProjectLead(props: {
   return null;
 }
 
-const olderSettledCutBySnapshotAtom = new WeakMap<
-  Atom.Atom<OrchestrationV2ShellSnapshot | null>,
-  Atom.Atom<number>
->();
-
-function olderSettledCutAtom(snapshotAtom: Atom.Atom<OrchestrationV2ShellSnapshot | null>) {
-  let derived = olderSettledCutBySnapshotAtom.get(snapshotAtom);
-  if (!derived) {
-    derived = Atom.make((get) => get(snapshotAtom)?.olderSettled?.asOfSequence ?? 0).pipe(
-      Atom.withLabel("sidebar-lead-older-settled-cut"),
-    );
-    olderSettledCutBySnapshotAtom.set(snapshotAtom, derived);
-  }
-  return derived;
-}
-
 const LEAD_TOGGLE_SLOT_CLASS_NAME = "-my-1 -ms-1.5 -me-1.5 inline-flex size-7 shrink-0";
 
 export function SidebarLeadGroup(props: {
@@ -108,37 +91,10 @@ export function SidebarLeadGroup(props: {
   const gt = useGT();
   const { lead, leadRowKey, display } = props;
   const onToggle = display.canExpand ? props.onToggle : undefined;
-  const {
-    counts,
-    memberStates,
-    hiddenLiveCounts,
-    hiddenMemberStates,
-    hasUnsettledSubthreads,
-    visibleRows,
-    hiddenCount,
-    canShowLess,
-  } = display;
+  const { counts, memberStates, hasUnsettledSubthreads, visibleRows } = display;
   const expanded = display.expanded && onToggle !== undefined;
   const localLastVisitedAt = useUiStateStore((state) => state.threadLastVisitedAtById[leadRowKey]);
-  const olderSettledCut = useAtomValue(
-    olderSettledCutAtom(environmentSnapshotAtom(lead.environmentId)),
-  );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mounts the PM family only while expanded and retries failed or stale reads
-  useEffect(() => {
-    if (!expanded) return;
-    const release = threadFamilies.mount(appAtomRegistry, lead.environmentId, lead.id);
-    if (olderSettledCut > 0) {
-      const read = appAtomRegistry.get(threadFamilies.familyAtom(lead.environmentId, lead.id));
-      if (
-        !read.waiting &&
-        AsyncResult.isSuccess(read) &&
-        read.value.snapshotSequence < olderSettledCut
-      ) {
-        threadFamilies.refresh(appAtomRegistry, lead.environmentId, lead.id);
-      }
-    }
-    return release;
-  }, [expanded, lead.environmentId, lead.id, olderSettledCut]);
+  useSidebarThreadFamily(lead, expanded);
 
   // Rule #31: show subthread aggregate when unsettled subthreads exist; otherwise show the PM's own status.
   // Rule #32: hide aggregate count on the header while expanded; a PM with no open subthreads keeps its own icon.
@@ -307,8 +263,6 @@ export function SidebarLeadGroup(props: {
       );
     });
 
-  const showMore = hiddenCount > 0;
-
   return (
     <>
       {leadRow}
@@ -323,42 +277,13 @@ export function SidebarLeadGroup(props: {
           </Fragment>
         );
       })}
-      {expanded && (showMore || canShowLess) ? (
-        <li className="ms-5.5 list-none border-s border-sidebar-border ps-1">
-          <button
-            type="button"
-            data-aggregate-row
-            data-sidebar-row={`${leadRowKey}:more`}
-            data-sidebar-parent={leadRowKey}
-            onClick={props.onToggleShowAll}
-            className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-          >
-            <ChevronDownIcon
-              aria-hidden
-              className={cn("size-3.5 shrink-0", !showMore && "rotate-180")}
-            />
-            <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center">
-              <span data-aggregate-title className="min-w-0 truncate">
-                {showMore
-                  ? gt`${plural(
-                      { count: hiddenCount },
-                      {
-                        one: part`Show ${{ count: hiddenCount }} more`,
-                        other: part`Show ${{ count: hiddenCount }} more`,
-                      },
-                    )}`
-                  : gt`Show less`}
-              </span>
-            </span>
-            {showMore ? (
-              <SidebarAggregateRings
-                counts={hiddenLiveCounts}
-                memberStates={hiddenMemberStates}
-                data-testid="sidebar-lead-more-rings"
-              />
-            ) : null}
-          </button>
-        </li>
+      {expanded ? (
+        <SidebarSubagentMore
+          parentKey={leadRowKey}
+          display={display}
+          onToggleShowAll={props.onToggleShowAll}
+          ringsTestId="sidebar-lead-more-rings"
+        />
       ) : null}
     </>
   );

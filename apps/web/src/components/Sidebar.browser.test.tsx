@@ -5954,3 +5954,240 @@ describe("sidebar folder and General host nesting", () => {
     expect(handleNewThread).toHaveBeenLastCalledWith(scopeProjectRef(macEnv, createdMacProjectId));
   });
 });
+
+describe("ordinary thread subagents in the sidebar", () => {
+  it.each(["single General", "multi General", "Project"] as const)(
+    "aligns parents and leaf threads and nests workers in %s",
+    async (layout) => {
+      await using _viewport = await useDesktopViewport();
+      using stack = new DisposableStack();
+      const style = document.createElement("style");
+      style.textContent = appCss;
+      document.head.append(style);
+      stack.defer(() => style.remove());
+      const previousSettings = getClientSettings();
+      const { projectExpandedById, threadLastVisitedAtById } = useUiStateStore.getState();
+      stack.defer(() => {
+        useUiStateStore.setState({ projectExpandedById, threadLastVisitedAtById });
+        __setClientSettingsForTests(previousSettings);
+      });
+      __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+      const folder =
+        layout === "Project"
+          ? project("BitLocker")
+          : { ...project("General"), workspaceRoot: "/home/test/general" };
+      const local = folder.environmentId;
+      const remote = EnvironmentId.make("remote-general");
+      const otherFolder = {
+        ...folder,
+        id: ProjectId.make("other-general"),
+        environmentId: remote,
+      };
+      vi.mocked(usePrimaryEnvironmentId).mockReturnValue(local);
+      vi.mocked(useConnectedEnvironmentIds).mockReturnValue(
+        layout === "multi General" ? [local, remote] : [local],
+      );
+      vi.mocked(useEnvironmentIdentities).mockReturnValue([
+        { environmentId: local, label: "Local" },
+        { environmentId: remote, label: "Remote" },
+      ]);
+      stack.defer(() => {
+        vi.mocked(usePrimaryEnvironmentId).mockRestore();
+        vi.mocked(useConnectedEnvironmentIds).mockRestore();
+        vi.mocked(useEnvironmentIdentities).mockRestore();
+      });
+      const parent = {
+        ...threadShell(folder.id, 901),
+        title: "Parent thread",
+        hasPendingUserInput: true,
+      };
+      const leaf = {
+        ...threadShell(folder.id, 902),
+        title: "Sibling thread",
+        hasPendingUserInput: true,
+      };
+      const workerFor = (owner: EnvironmentThreadShell, index: number, title: string) => ({
+        ...threadShell(owner.projectId, index),
+        title,
+        delegatedFrom: {
+          environmentId: owner.environmentId,
+          threadId: owner.id,
+          title: owner.title,
+        },
+      });
+      const worker = { ...workerFor(parent, 903, "Completed worker"), hasPendingUserInput: true };
+      const deep = workerFor(worker, 904, "Second level worker");
+      const deepest = workerFor(deep, 905, "Third level worker");
+      using _clock = fakeTimers({ now: new Date("2026-11-30T18:00:00.000Z") });
+      const retainedBot = {
+        ...threadShell(folder.id, 906),
+        title: "Recent provider subagent",
+        lineage: {
+          rootThreadId: parent.id,
+          parentThreadId: parent.id,
+          relationshipToParent: "subagent" as const,
+        },
+        source: { ...parent.source, creationSource: "provider" as const },
+        updatedAt: "2026-11-30T17:58:00.000Z",
+      };
+      const extraWorkers = [907, 908, 909].map((id) => ({
+        ...workerFor(parent, id, `Running worker ${id}`),
+        blockedOnThreadWait: true,
+        runtime: {
+          status: "running" as const,
+          activeRunId: null,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerName: "Codex",
+          lastError: null,
+          updatedAt: "2026-11-30T18:00:00.000Z",
+        },
+      }));
+      const otherHost = {
+        ...threadShell(otherFolder.id, 910),
+        environmentId: remote,
+        title: "Remote thread",
+      };
+      const pmProject = project("pm-parity");
+      const pm = { ...threadShell(pmProject.id, 911), title: "Sidebar PM" };
+      const pmWorker = workerFor(pm, 912, "PM worker");
+      const keyOf = (thread: EnvironmentThreadShell) =>
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      const parentKey = keyOf(parent);
+      const pmKey = keyOf(pm);
+      const routeReveal = { observedKey: null, pendingKey: null };
+      const sidebar = () => (
+        <SidebarProvider>
+          <div className="flex w-72 min-w-0 flex-col overflow-hidden">
+            <Sidebar routeReveal={routeReveal} />
+          </div>
+        </SidebarProvider>
+      );
+      vi.mocked(useProjects).mockReturnValue([
+        folder,
+        ...(layout === "multi General" ? [otherFolder] : []),
+        { ...pmProject, leadThreadId: pm.id },
+      ]);
+      const shells = [
+        ...extraWorkers,
+        parent,
+        leaf,
+        worker,
+        deep,
+        deepest,
+        retainedBot,
+        pm,
+        pmWorker,
+        ...(layout === "multi General" ? [otherHost] : []),
+      ];
+      vi.mocked(useQuietThreadShells).mockReturnValue(shells);
+      vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+      useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, true);
+
+      await using screen = await render(sidebar());
+      const row = (thread: EnvironmentThreadShell) =>
+        screen.container.querySelector<HTMLElement>(
+          `[data-thread-item] [data-sidebar-row="${keyOf(thread)}"]`,
+        )!;
+      const parentRow = row(parent);
+      const parentTitle = screen
+        .getByRole("button", { name: /^Parent thread,/ })
+        .getByText(parent.title, { exact: true });
+      const leafTitle = screen.getByText(leaf.title, { exact: true });
+      expect(parentRow).toHaveAttribute("aria-expanded", "true");
+      expect(row(worker)).toHaveAttribute("data-sidebar-parent", parentKey);
+      expect(row(worker)).toHaveAttribute(
+        "data-nesting-depth",
+        layout === "multi General" ? "3" : "2",
+      );
+      expect(row(deepest)).toHaveAttribute("data-visual-depth", "3");
+      expect(row(deepest).querySelector('[data-testid="subagent-depth-chip"]')).toHaveTextContent(
+        layout === "multi General" ? "L5" : "L4",
+      );
+      const parentIcon = parentRow.querySelector<SVGElement>(
+        "[data-aggregate-title-slot] [role=img] svg",
+      )!;
+      const leafIcon = row(leaf).querySelector<SVGElement>("[role=img] svg")!;
+      expect(parentIcon.getBoundingClientRect().left).toBe(leafIcon.getBoundingClientRect().left);
+      expect(parentTitle.element().getBoundingClientRect().left).toBe(
+        leafTitle.element().getBoundingClientRect().left,
+      );
+      expect(row(pmWorker)).toHaveAttribute("data-sidebar-parent", pmKey);
+      expect(row(pm)).not.toHaveAttribute("data-aggregate-title-slot");
+      if (layout !== "Project") return;
+
+      using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+      const toggle = () =>
+        parentRow.querySelector<HTMLButtonElement>("[data-sidebar-expand-toggle]")!;
+      expect(getComputedStyle(toggle()).opacity).toBe("0");
+      await parentTitle.hover();
+      expect(getComputedStyle(toggle()).opacity).toBe("1");
+      expect(getComputedStyle(parentIcon).visibility).toBe("hidden");
+      await screen.getByRole("button", { name: "Collapse subagents", exact: true }).click();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(useUiStateStore.getState().projectExpandedById[`subagents:${parentKey}`]).toBe(false);
+      expect(row(worker)).toBeNull();
+      await screen.getByTestId("sidebar-subagent-summary").click();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(screen.getByTestId("sidebar-subagent-summary").query()).toBeNull();
+
+      const more = screen.getByRole("button", { name: /^Show 2 more\b/ });
+      expect(
+        more.element().querySelector('[data-testid="sidebar-subagent-more-rings"]'),
+      ).not.toBeNull();
+      expect(
+        parentRow.parentElement?.parentElement?.querySelectorAll(
+          `[data-thread-item] [data-sidebar-parent="${parentKey}"]`,
+        ),
+      ).toHaveLength(3);
+      await more.click();
+      expect(
+        row(retainedBot).querySelector('[data-testid="in-process-subagent-bot-icon"]'),
+      ).not.toBeNull();
+      expect(row(deep).querySelector('[data-testid="subagent-to-settle-chip"]')).not.toBeNull();
+      await screen.getByRole("button", { name: "Show less", exact: true }).click();
+      expect(row(retainedBot)).toBeNull();
+
+      row(worker).focus();
+      await userEvent.keyboard("{ArrowLeft}");
+      expect(document.activeElement).toBe(parentRow);
+      expect(getComputedStyle(toggle()).opacity).toBe("1");
+      await userEvent.keyboard("{ArrowLeft}");
+      expect(parentRow).toHaveAttribute("aria-expanded", "false");
+      await userEvent.keyboard("{ArrowRight}");
+      expect(parentRow).toHaveAttribute("aria-expanded", "true");
+      await userEvent.keyboard("{ArrowLeft}");
+      vi.mocked(useThreadRouteTarget).mockReturnValue({
+        kind: "server",
+        threadRef: scopeThreadRef(deepest.environmentId, deepest.id),
+      });
+      await screen.rerender(sidebar());
+      expect(row(parent)).toHaveAttribute("aria-expanded", "false");
+      expect(row(deepest)).toHaveAttribute("aria-current", "page");
+      expect(row(worker)).toBeInTheDocument();
+      expect(row(extraWorkers[0]!)).toBeNull();
+      await parentTitle.click();
+      expect(navigate).toHaveBeenCalledOnce();
+
+      const wakeAt = "2026-11-30T17:56:00.000Z";
+      vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+      vi.mocked(readEnvironmentServerConfigLoaded).mockReturnValue(false);
+      vi.mocked(useQuietThreadShells).mockReturnValue(
+        shells.map((thread) =>
+          thread === parent
+            ? {
+                ...parent,
+                hasPendingUserInput: false,
+                snoozedAt: "2026-11-30T17:55:00.000Z",
+                snoozedUntil: wakeAt,
+              }
+            : thread,
+        ),
+      );
+      await screen.rerender(sidebar());
+      await screen.getByRole("button", { name: "Dismiss Woke notification", exact: true }).click();
+      expect(useUiStateStore.getState().threadLastVisitedAtById[parentKey]).toBe(wakeAt);
+      expect(navigate).toHaveBeenCalledOnce();
+      expect(row(parent)).toHaveAttribute("aria-expanded", "false");
+    },
+  );
+});
