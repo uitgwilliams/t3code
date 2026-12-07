@@ -1,3 +1,4 @@
+import { RegistryContext } from "@effect/atom-react";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   DEFAULT_CLIENT_SETTINGS,
@@ -8,6 +9,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import { AtomRegistry } from "effect/reactivity";
 import {
   ChevronDownIcon,
   CircleAlertIcon,
@@ -29,6 +31,7 @@ import {
   useEnvironmentScope,
   useEnvironmentScopeDenied,
 } from "../../state/session";
+import { threadEnvironment } from "../../state/threads";
 import { makeThreadFixture } from "../../test-fixtures";
 import { useThreadSelectionStore } from "../../threadSelectionStore";
 import type { SidebarThreadSummary } from "../../types";
@@ -805,6 +808,18 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     vi.mocked(usePrimaryEnvironmentId).mockClear();
 
     const projectId = ProjectId.make("project-no-sub");
+    const viewedRun = {
+      lastVisitedAt: "2026-11-30T19:01:00.000Z",
+      runtime: null,
+      latestRun: {
+        runId: RunId.make("viewed-run"),
+        status: "completed",
+        requestedAt: "2026-11-30T18:55:00.000Z",
+        startedAt: "2026-11-30T18:55:00.000Z",
+        completedAt: "2026-11-30T18:58:00.000Z",
+        assistantMessageId: null,
+      },
+    } as const;
     const cardThread = makeThreadFixture({
       environmentId: REMOTE_ENV,
       projectId,
@@ -820,6 +835,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
     });
     const workerThread = makeThreadFixture({
+      ...viewedRun,
       environmentId: REMOTE_ENV,
       projectId,
       id: ThreadId.make("ordinary-worker"),
@@ -827,11 +843,17 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
     });
     const pmThread = makeThreadFixture({
+      ...viewedRun,
       environmentId: REMOTE_ENV,
       projectId,
       id: ThreadId.make("pm-no-sub"),
       title: "PM row",
       modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
+    });
+    const projectThread = makeThreadFixture({
+      ...workerThread,
+      id: ThreadId.make("nested-project-thread"),
+      title: "PM project thread",
     });
 
     await using screen = await render(
@@ -847,7 +869,16 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
           hideHostIcon={false}
         />
         <SidebarThreadRow
+          {...makeRowProps(projectThread)}
+          variant="folder"
+          nested
+          nestedHub={{ kind: "project_thread", depth: 1 }}
+          leadRelated
+          hideHostIcon={false}
+        />
+        <SidebarThreadRow
           {...makeRowProps(pmThread)}
+          variant="folder"
           leadDetails={makeLeadDetails()}
           leadRelated
           hideHostIcon={false}
@@ -855,7 +886,14 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       </ul>,
     );
 
-    expect(screen.container.querySelectorAll("[data-sidebar-row]")).toHaveLength(4);
+    expect(screen.container.querySelectorAll("[data-sidebar-row]")).toHaveLength(5);
+    expect(screen.container.querySelector("svg.lucide-circle")).toBeNull();
+    expect(
+      screen.container.querySelector(
+        `[data-thread-item$=":${workerThread.id}"] svg.lucide-circle-check`,
+      ),
+    ).not.toBeNull();
+    expect(screen.getByTestId("project-thread-chat-icon").element()).toBeVisible();
     expect(usePrimaryEnvironmentId).not.toHaveBeenCalled();
 
     // Standalone rows without hideHostIcon fall back to reading the default environment.
@@ -1019,7 +1057,11 @@ describe("SidebarThreadRow project folder rows", () => {
       expect(idleRow.querySelector('[role="img"]')).toBeNull();
       expect(idleRow.querySelector("svg.lucide-message-circle")).toBeNull();
 
-      // Opening the unread Done thread clears its badge and closes the gap.
+      const unreadDoneTitleLeft = screen
+        .getByText(doneThread.title, { exact: true })
+        .element()
+        .getBoundingClientRect().left;
+
       await screen.rerender(
         renderRows({
           ...doneThread,
@@ -1029,14 +1071,85 @@ describe("SidebarThreadRow project folder rows", () => {
       const readDoneRow = screen.container.querySelector<HTMLElement>(
         `li[data-thread-item$=":${doneThread.id}"] [data-testid="sidebar-row-folder"]`,
       )!;
-      expect(readDoneRow.querySelector('[role="img"][aria-label="Done"]')).toBeNull();
+      const readDoneBadge = readDoneRow.querySelector('[role="img"][aria-label="Done"]');
+      expect(readDoneBadge).toHaveClass("text-success-foreground");
+      expect(readDoneBadge?.querySelector("svg.lucide-circle")).toHaveClass("size-3.5");
+      expect(readDoneRow.querySelector("svg.lucide-circle-check")).toBeNull();
+      expect(readDoneRow).not.toHaveAccessibleName(/Done/);
       const readDoneTitleLeft = screen
         .getByText(doneThread.title, { exact: true })
         .element()
         .getBoundingClientRect().left;
-      expect(Math.abs(readDoneTitleLeft - idleTitleLeft)).toBeLessThanOrEqual(0.5);
+      const workingTitleLeft = screen
+        .getByText(workingThread.title, { exact: true })
+        .element()
+        .getBoundingClientRect().left;
+      expect(readDoneTitleLeft).toBeCloseTo(unreadDoneTitleLeft, 0);
+      expect(readDoneTitleLeft).toBeCloseTo(workingTitleLeft, 0);
     },
   );
+
+  it("omits the viewed Done icon for unsuccessful runs and pending-sync folder rows", async () => {
+    const completedAt = "2026-11-30T18:58:00.000Z";
+    const pendingThreadId = ThreadId.make("folder-pending-sync");
+    const registry = AtomRegistry.make({
+      initialValues: [[threadEnvironment.pendingSyncAtom(REMOTE_ENV), new Set([pendingThreadId])]],
+    });
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const threads = (
+      ["failed", "interrupted", "cancelled", "rolled_back", "completed"] as const
+    ).map((status) =>
+      makeThreadFixture({
+        id: status === "completed" ? pendingThreadId : ThreadId.make(`folder-${status}`),
+        environmentId: REMOTE_ENV,
+        title: `Viewed ${status} run`,
+        lastVisitedAt: "2026-11-30T19:00:00.000Z",
+        latestRun: {
+          runId: RunId.make(`run-folder-${status}`),
+          status,
+          requestedAt: "2026-11-30T18:55:00.000Z",
+          startedAt: "2026-11-30T18:55:00.000Z",
+          completedAt,
+          assistantMessageId: null,
+        },
+        runtime:
+          status === "failed"
+            ? {
+                status: "failed",
+                activeRunId: null,
+                providerInstanceId: CLAUDE_ID,
+                providerName: "Claude",
+                lastError: "Run failed",
+                updatedAt: completedAt,
+              }
+            : null,
+      }),
+    );
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ul>
+          {threads.map((thread) => (
+            <SidebarThreadRow key={thread.id} {...makeRowProps(thread)} variant="folder" />
+          ))}
+        </ul>
+      </RegistryContext.Provider>,
+    );
+
+    for (const thread of threads) {
+      const row = screen.container.querySelector(
+        `li[data-thread-item$=":${thread.id}"] [data-testid="sidebar-row-folder"]`,
+      );
+      expect(row).toBeInTheDocument();
+      expect(row?.querySelector("svg.lucide-circle")).toBeNull();
+      expect(row?.querySelector('[role="img"][aria-label="Done"]')).toBeNull();
+    }
+    expect(screen.getByTestId("sidebar-row-folder").last().element()).toHaveAccessibleName(
+      /Pending/,
+    );
+    expect(screen.getByTestId("sidebar-row-folder").first().element()).not.toHaveAccessibleName(
+      /Failed/,
+    );
+  });
 
   it("keeps the dismiss label, tooltip, and title alignment on a woke project folder row", async () => {
     using stack = new DisposableStack();

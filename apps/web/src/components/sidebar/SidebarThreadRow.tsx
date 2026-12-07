@@ -59,6 +59,7 @@ import {
   CircleCheckIcon,
   CircleDashedIcon,
   CircleDotDashedIcon,
+  CircleIcon,
   ClockIcon,
   FolderGit2Icon,
   GitBranchIcon,
@@ -749,6 +750,7 @@ const TOP_STATUS_ICONS = {
   approval: ShieldQuestionIcon,
   failed: CircleAlertIcon,
   done: CircleCheckIcon,
+  doneViewed: CircleIcon,
   woke: AlarmClockIcon,
 } as const;
 
@@ -2448,7 +2450,18 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   }
 
   const isGeneralThread = props.nestedHub?.kind === "general_thread";
-  const folderLeadingStatus = pendingSync ? null : topStatus;
+  const folderLeadingStatus = pendingSync
+    ? null
+    : (topStatus ??
+      ((isGeneralThread || isOrdinaryFolderRow) &&
+      status === "ready" &&
+      thread.latestRun?.status === "completed"
+        ? {
+            label: gt({ context: "thread status" })`Done`,
+            icon: "doneViewed" as const,
+            className: "text-success-foreground",
+          }
+        : null));
   const folderLeadingStatusIcon =
     (isGeneralThread || isOrdinaryFolderRow) && folderLeadingStatus !== null ? (
       isWokeStatus ? (
