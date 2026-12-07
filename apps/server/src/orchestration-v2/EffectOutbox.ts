@@ -248,10 +248,11 @@ export interface EffectOutboxV2Shape {
     threadId: ThreadId,
     messageId: MessageId,
   ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
-  /** The most recently enqueued title generation for a thread, which supersedes older ones. */
-  readonly latestThreadTitleGenerationId: (
-    threadId: ThreadId,
-  ) => Effect.Effect<Option.Option<string>, EffectOutboxError>;
+  /** Cancels a thread's unsettled background title refinements other than `keepEffectIds`. */
+  readonly cancelTitleRefinements: (input: {
+    readonly threadId: ThreadId;
+    readonly keepEffectIds: ReadonlyArray<string>;
+  }) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
   readonly cancelUnsettled: (input: {
     readonly threadId: ThreadId;
     readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
@@ -531,22 +532,30 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               : new EffectOutboxError({ operation: "list", cause }),
           ),
         ),
-      latestThreadTitleGenerationId: (threadId) =>
-        sql<{ readonly effect_id: string }>`
-          SELECT effect_id
-          FROM orchestration_v2_effect_outbox
-          WHERE thread_id = ${threadId}
-            AND effect_type = 'thread-title.generate'
-          ORDER BY rowid DESC
-          LIMIT 1
-        `.pipe(
-          NodeSqliteClient.readOnly,
-          Effect.map((rows) => Option.fromNullishOr(rows[0]?.effect_id)),
-          Effect.mapError(
-            (cause) =>
-              new EffectOutboxError({ operation: "latest-thread-title-generation", cause }),
-          ),
+      cancelTitleRefinements: Effect.fn("EffectOutbox.cancelTitleRefinements")(
+        function* ({ threadId, keepEffectIds }) {
+          const now = DateTime.formatIso(yield* DateTime.now);
+          const rows = yield* sql<{ readonly effect_id: string }>`
+            UPDATE orchestration_v2_effect_outbox
+            SET
+              status = 'cancelled',
+              lease_owner = NULL,
+              completed_at = ${now},
+              updated_at = ${now},
+              last_error = 'Superseded by a newer title.'
+            WHERE thread_id = ${threadId}
+              AND status IN ('pending', 'running')
+              AND effect_type = 'thread-title.generate'
+              AND json_extract(payload_json, '$.kind.type') = 'refine'
+              AND effect_id NOT IN ${sql.in(keepEffectIds.length === 0 ? [""] : keepEffectIds)}
+            RETURNING effect_id
+          `;
+          return rows.map(({ effect_id }) => effect_id);
+        },
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "cancel-title-refinements", cause }),
         ),
+      ),
       firstSteer: (threadId, messageId) =>
         sql<EffectRow>`
           SELECT *

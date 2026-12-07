@@ -209,6 +209,7 @@ import {
   threadsStartingWork,
 } from "./DispatchModeLimit.ts";
 import {
+  APPROVAL_FEEDBACK_MESSAGE_ID_PREFIX,
   applyToProjection,
   emptyProjection,
   threadShellFromProjection,
@@ -823,12 +824,13 @@ function pendingThreadTitleGenerationEffect(
 
 // A screenshot in an early follow-up often names the subject the first prompt left vague.
 const EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES = 4;
-const EARLY_PROMPT_PAGE_SIZE = 8;
 
-// Scheduled runs, notifications and delegated results are stored as user messages too.
+// Scheduled runs, notifications, delegated results and approval feedback are stored as user
+// messages too. Keep in sync with ProjectionStore.getEarlyHumanPromptIds.
 function isHumanPrompt(message: OrchestrationV2ConversationMessage): boolean {
   return (
     message.createdBy === "user" &&
+    !message.id.startsWith(APPROVAL_FEEDBACK_MESSAGE_ID_PREFIX) &&
     message.notification === undefined &&
     message.scheduledTaskId === undefined &&
     message.delegatedCompletion === undefined &&
@@ -4853,8 +4855,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} is deleted.`,
       });
     }
-    // A background refinement holds no client-visible marker, so it lands only while no rename,
-    // explicit regeneration or newer refinement has superseded it.
+    // A background refinement holds no client-visible marker. Renames, explicit regenerations
+    // and newer refinements cancel it in the outbox, so only an uncancelled one lands.
     const landsBackgroundRefinement =
       command.type === "thread.title.regeneration.complete" &&
       command.title !== undefined &&
@@ -4867,9 +4869,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return (
           effect?.request.type === "thread-title.generate" &&
           effect.request.kind.type === "refine" &&
-          Option.getOrUndefined(
-            yield* effectOutbox.latestThreadTitleGenerationId(command.threadId),
-          ) === effectId
+          effect.status !== "cancelled"
         );
       }).pipe(mapDispatchError(command)));
     if (
@@ -7990,16 +7990,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     pendingUserMessages: ReadonlyArray<OrchestrationV2ConversationMessage>,
   ) {
-    const prompts = new Set(pendingUserMessages.filter(isHumanPrompt).map((message) => message.id));
-    for (let offset = 0; prompts.size < EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES;) {
-      const page = yield* projectionStore
-        .getUserMessagePage(command.threadId, { limit: EARLY_PROMPT_PAGE_SIZE, offset })
-        .pipe(mapDispatchError(command));
-      for (const message of page) if (isHumanPrompt(message)) prompts.add(message.id);
-      if (page.length < EARLY_PROMPT_PAGE_SIZE) break;
-      offset += page.length;
-    }
-    return prompts.size;
+    const stored = yield* projectionStore
+      .getEarlyHumanPromptIds(command.threadId, EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES)
+      .pipe(mapDispatchError(command));
+    return new Set([
+      ...stored,
+      ...pendingUserMessages.filter(isHumanPrompt).map((message) => message.id),
+    ]).size;
   });
 
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
@@ -12965,7 +12962,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const emitEvent = emit(events, command);
       const requestNode = context.node;
       if (command.feedback !== undefined) {
-        const messageId = MessageId.make(`approval-feedback:${command.requestId}`);
+        const messageId = MessageId.make(
+          `${APPROVAL_FEEDBACK_MESSAGE_ID_PREFIX}${command.requestId}`,
+        );
         // Record the reply for every client without dispatching a prompt to the parent agent.
         yield* emitEvent({
           type: "message.updated",
@@ -17744,6 +17743,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
         readonly reason: string;
       };
+      readonly supersedeTitleRefinements?: boolean;
       readonly updateDelegatedCompletionOnlyRunId?: RunId;
     },
     OrchestratorV2Error
@@ -18372,10 +18372,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
       });
     }
+    const plannedEffects = yield* Ref.get(effects);
+    const supersedeTitleRefinements =
+      (command.type === "thread.metadata.update" && command.title !== undefined) ||
+      plannedEffects.some((effect) => effect.request.type === "thread-title.generate");
     return {
       events: yield* Ref.get(events),
-      effects: yield* Ref.get(effects),
+      effects: plannedEffects,
       ...(cancelUnsettledEffects === undefined ? {} : { cancelUnsettledEffects }),
+      ...(supersedeTitleRefinements ? { supersedeTitleRefinements } : {}),
       ...(updateDelegatedCompletionOnlyRunId === undefined
         ? {}
         : { updateDelegatedCompletionOnlyRunId }),
@@ -18697,6 +18702,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.cancelUnsettledEffects === undefined
           ? {}
           : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
+        ...(plan.supersedeTitleRefinements === true ? { supersedeTitleRefinements: true } : {}),
         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
           ? {}
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),

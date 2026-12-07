@@ -1,4 +1,5 @@
 import { assert, describe, it, vi } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ChatAttachmentId,
@@ -31,6 +32,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadTitleRegeneration from "./ThreadTitleRegenerationService.ts";
@@ -123,6 +125,10 @@ function makeHarness(
       layerThreadManagement,
       layerTitleRegeneration,
       layerOutbox,
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provide(layerDatabase),
+      ),
       layerDatabase,
     ),
     generateThreadTitle,
@@ -652,6 +658,13 @@ describe("ThreadTitleRegenerationService", () => {
         );
       });
 
+    const refineStatus = (requestId: CommandId) =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        return Option.getOrUndefined(yield* outbox.get(`effect:${requestId}:thread-title.generate`))
+          ?.status;
+      });
+
     const refineKind = (requestId: CommandId) => ({
       type: "refine" as const,
       messageId: MessageId.make(`${requestId}:message`),
@@ -788,40 +801,75 @@ describe("ThreadTitleRegenerationService", () => {
       }),
     );
 
-    it.effect("counts only human prompts, reading past a page of /compact and scheduled runs", () =>
-      Effect.gen(function* () {
-        const harness = makeHarness();
-        yield* Effect.gen(function* () {
-          const { requestId } = yield* sendScreenshotAfter({
-            key: "compact",
-            priorTexts: ["Prompt 1", ...Array.from({ length: 10 }, () => "/compact"), "Prompt 2"],
-          });
-          assert.isTrue(yield* refineRequested(requestId));
-
-          const threadId = yield* createThread({
-            command: "command:refine:scheduled:create",
-            thread: "thread:refine:scheduled",
-          });
-          yield* dispatchUserMessage({
-            command: "command:refine:scheduled:human",
-            threadId,
-            text: "Prompt 1",
-          });
-          for (const index of [1, 2, 3, 4]) {
-            yield* dispatchUserMessage({
-              command: `command:refine:scheduled:run:${index}`,
-              threadId,
-              text: `Scheduled check ${index}`,
-              scheduledTaskId: ScheduledTaskId.make("schedule:daily"),
+    it.effect(
+      "counts only human prompts, skipping maintenance, scheduled runs and approval replies",
+      () =>
+        Effect.gen(function* () {
+          const harness = makeHarness();
+          yield* Effect.gen(function* () {
+            const { requestId } = yield* sendScreenshotAfter({
+              key: "compact",
+              priorTexts: ["Prompt 1", ...Array.from({ length: 10 }, () => "/compact"), "Prompt 2"],
             });
-          }
-          const scheduledRequest = yield* sendScreenshot(
-            threadId,
-            "command:refine:scheduled:screenshot",
-          );
-          assert.isTrue(yield* refineRequested(scheduledRequest));
-        }).pipe(Effect.provide(harness.layer));
-      }),
+            assert.isTrue(yield* refineRequested(requestId));
+
+            const threadId = yield* createThread({
+              command: "command:refine:scheduled:create",
+              thread: "thread:refine:scheduled",
+            });
+            yield* dispatchUserMessage({
+              command: "command:refine:scheduled:human",
+              threadId,
+              text: "Prompt 1",
+            });
+            for (const index of [1, 2, 3, 4]) {
+              yield* dispatchUserMessage({
+                command: `command:refine:scheduled:run:${index}`,
+                threadId,
+                text: `Scheduled check ${index}`,
+                scheduledTaskId: ScheduledTaskId.make("schedule:daily"),
+              });
+            }
+            const scheduledRequest = yield* sendScreenshot(
+              threadId,
+              "command:refine:scheduled:screenshot",
+            );
+            assert.isTrue(yield* refineRequested(scheduledRequest));
+
+            const approvalThreadId = yield* createThread({
+              command: "command:refine:approval:create",
+              thread: "thread:refine:approval",
+            });
+            yield* dispatchUserMessage({
+              command: "command:refine:approval:human",
+              threadId: approvalThreadId,
+              text: "Prompt 1",
+            });
+            for (const index of [1, 2, 3, 4]) {
+              yield* dispatchUserMessage({
+                command: `command:refine:approval:feedback:${index}`,
+                threadId: approvalThreadId,
+                text: `Use the other approach ${index}`,
+                messageId: MessageId.make(`approval-feedback:request-${index}`),
+              });
+            }
+            const approvalRequest = yield* sendScreenshot(
+              approvalThreadId,
+              "command:refine:approval:screenshot",
+            );
+            assert.isTrue(yield* refineRequested(approvalRequest));
+
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            assert.deepEqual(yield* projectionStore.getEarlyHumanPromptIds(threadId, 4), [
+              MessageId.make("command:refine:scheduled:human:message"),
+              MessageId.make("command:refine:scheduled:screenshot:message"),
+            ]);
+            assert.deepEqual(yield* projectionStore.getEarlyHumanPromptIds(approvalThreadId, 2), [
+              MessageId.make("command:refine:approval:human:message"),
+              MessageId.make("command:refine:approval:screenshot:message"),
+            ]);
+          }).pipe(Effect.provide(harness.layer));
+        }),
     );
 
     it.effect("does not refine again when a stored message is redelivered", () =>
@@ -903,6 +951,7 @@ describe("ThreadTitleRegenerationService", () => {
             threadId: renamed.threadId,
             title: "Manual title",
           });
+          assert.equal(yield* refineStatus(renamed.requestId), "cancelled");
           nextTitle = "Stale refinement";
           yield* titleRegeneration.execute({
             threadId: renamed.threadId,
@@ -922,6 +971,7 @@ describe("ThreadTitleRegenerationService", () => {
             command: "command:refine:regenerated:regenerate",
             threadId: regenerated.threadId,
           });
+          assert.equal(yield* refineStatus(regenerated.requestId), "cancelled");
           nextTitle = "Regenerated title";
           yield* titleRegeneration.execute({
             threadId: regenerated.threadId,
@@ -942,6 +992,8 @@ describe("ThreadTitleRegenerationService", () => {
           const older = yield* sendScreenshotAfter({ key: "race", priorTexts: ["Prompt 1"] });
           const newer = yield* sendScreenshot(older.threadId, "command:refine:race:newer");
           assert.isTrue(yield* refineRequested(newer));
+          assert.equal(yield* refineStatus(older.requestId), "cancelled");
+          assert.equal(yield* refineStatus(newer), "pending");
           nextTitle = "Newer refinement";
           yield* titleRegeneration.execute({
             threadId: older.threadId,
