@@ -1,5 +1,9 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
+import { presentThreadShell } from "./models.ts";
+import { v2Project, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
+import { buildThreadListV2LeadItems } from "./threadListV2.ts";
 import { PM_URGENCY, sortPmEntries, type PmUrgency } from "./pmSort.ts";
 
 const time = "2026-11-30T18:00:00.000Z";
@@ -61,4 +65,44 @@ describe("PM sorting", () => {
       "PM 4",
     ]);
   });
+});
+
+it("orders mobile PMs by their unsettled subthreads' activity", () => {
+  const environmentId = EnvironmentId.make("local");
+  const newerProjectId = ProjectId.make("newer-project");
+  const older = presentThreadShell(environmentId, { ...v2ThreadShell, title: "Older PM" });
+  const newer = presentThreadShell(environmentId, {
+    ...v2ThreadShell,
+    id: ThreadId.make("newer"),
+    projectId: newerProjectId,
+    title: "Newer PM",
+    latestUserMessageAt: DateTime.makeUnsafe("2026-11-30T18:00:00.000Z"),
+  });
+  const worker = presentThreadShell(environmentId, {
+    ...v2ThreadShell,
+    id: ThreadId.make("worker"),
+    latestUserMessageAt: DateTime.makeUnsafe("2026-11-30T19:00:00.000Z"),
+    lineage: {
+      rootThreadId: older.id,
+      parentThreadId: older.id,
+      relationshipToParent: "subagent",
+    },
+  });
+  const input = {
+    projects: [
+      { ...v2Project, environmentId, leadThreadId: older.id },
+      { ...v2Project, id: newerProjectId, environmentId, leadThreadId: newer.id },
+    ],
+    threads: [older, newer],
+    snoozed: new Set<typeof older>(),
+    settled: new Set<typeof older>(),
+    now: "2026-11-30T20:00:00.000Z",
+  };
+  const order = (member: typeof worker) =>
+    buildThreadListV2LeadItems({ ...input, relatedThreads: [member] }).map(
+      ({ thread }) => thread.id,
+    );
+
+  expect(order(worker)).toEqual([older.id, newer.id]);
+  expect(order({ ...worker, settledOverride: "settled" })).toEqual([newer.id, older.id]);
 });

@@ -442,9 +442,13 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       const target =
         typeof destination === "string" || destination.section === "pms" ? destination : null;
       const plan = target === null ? null : sections.planPmMove(keyOf(thread), target);
-      if (plan === null || !(await movePm(plan))) return false;
-      if (plan.preferences) await savePreferences(plan.preferences);
-      return true;
+      return (
+        plan !== null &&
+        movePm(plan, async (preferences) => {
+          const result = await savePreferences(preferences);
+          return result._tag === "Success";
+        })
+      );
     }
     return typeof destination === "string" || destination.section !== "pms"
       ? moveThread(thread, destination)

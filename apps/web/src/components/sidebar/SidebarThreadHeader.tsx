@@ -206,14 +206,15 @@ function SidebarPmSortMenu({
           <MenuGroupLabel>
             <T>Sort PMs</T>
           </MenuGroupLabel>
-          <MenuRadioGroup value={sidebarPmSortOrder}>
+          <MenuRadioGroup
+            value={sidebarPmSortOrder}
+            onValueChange={(value) => {
+              const mode = SidebarPmSortOrder.literals.find((mode) => mode === value);
+              if (mode !== undefined) onChange({ sidebarPmSortOrder: mode });
+            }}
+          >
             {SidebarPmSortOrder.literals.map((mode) => (
-              <MenuRadioItem
-                key={mode}
-                value={mode}
-                closeOnClick
-                onClick={() => onChange({ sidebarPmSortOrder: mode })}
-              >
+              <MenuRadioItem key={mode} value={mode} closeOnClick>
                 <span className="flex items-center gap-2">
                   <span className="w-4">
                     <MenuRadioItemIndicator />

@@ -1,4 +1,5 @@
 import { makeThreadShellFixture } from "../../test-fixtures";
+import type { PmDropPlan } from "@t3tools/client-runtime/state/pm-order";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
@@ -517,4 +518,25 @@ describe("thread archive guard", () => {
     expect(await useThreadListActions().archiveThread(makeThread())).toBe(false);
     expect(state.requests).toEqual([]);
   });
+});
+
+it("blocks another PM move while saving a preferences-only drop", async () => {
+  const { movePm } = useThreadListActions();
+  const save = Promise.withResolvers<boolean>();
+  const savePreferences = vi.fn(() => save.promise);
+  const plan = {
+    order: ["beta", "alpha"],
+    assignments: [],
+    preferences: { sidebarPmSortOrder: "manual", sidebarPmKeepInactiveAtBottom: false },
+  } satisfies PmDropPlan;
+
+  const moving = movePm(plan, savePreferences);
+  expect(state.dropBusy).toBe(true);
+  expect(savePreferences).toHaveBeenCalledExactlyOnceWith(plan.preferences);
+  await expect(movePm(plan, savePreferences)).resolves.toBe(false);
+  expect(state.requests).toEqual([]);
+
+  save.resolve(true);
+  await expect(moving).resolves.toBe(true);
+  expect(state.dropBusy).toBe(false);
 });

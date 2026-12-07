@@ -503,12 +503,14 @@ export function buildThreadListV2LeadItems(input: {
     if (thread === undefined || thread.projectId !== project.id) return [];
     const desk = isDeskProject(project);
     let urgency = pmThreadUrgency(thread);
+    let activity = pmThreadActivity(thread);
     const visited = new Set<string>();
     function visit(member: EnvironmentThreadShell) {
       const key = `${member.environmentId}:${member.id}`;
       if (visited.has(key) || (member !== thread && leadKeys.has(key))) return;
       visited.add(key);
       if (member === thread || member.settledOverride !== "settled") {
+        activity = Math.max(activity, pmThreadActivity(member));
         const memberUrgency = pmThreadUrgency(member);
         if (memberUrgency < urgency) urgency = memberUrgency;
         if ((member.unsettledSubagentOutcomes?.failed ?? 0) > 0 && urgency > PM_URGENCY.failed) {
@@ -524,7 +526,7 @@ export function buildThreadListV2LeadItems(input: {
           visit(member);
       }
     }
-    return [{ thread, desk, urgency, activity: pmThreadActivity(thread) }];
+    return [{ thread, desk, urgency, activity }];
   });
   return sortPmEntries(entries, input.pmSort).map(({ thread, desk, urgency }) => {
     const snoozed = input.snoozed.has(thread);

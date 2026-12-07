@@ -259,7 +259,10 @@ export function useThreadListActions(): {
     thread: EnvironmentThreadShell,
     enabled: boolean,
   ) => Promise<boolean>;
-  readonly movePm: (plan: PmDropPlan) => Promise<boolean>;
+  readonly movePm: (
+    plan: PmDropPlan,
+    savePreferences: (preferences: NonNullable<PmDropPlan["preferences"]>) => Promise<boolean>,
+  ) => Promise<boolean>;
   readonly moveThread: (
     thread: EnvironmentThreadShell,
     direction: ThreadMoveDestination,
@@ -705,7 +708,10 @@ export function useThreadListActions(): {
   const reorderActiveMutation = useAtomCommand(threadEnvironment.reorderActive, {
     reportFailure: false,
   });
-  const movePm = async (plan: PmDropPlan) => {
+  const movePm = async (
+    plan: PmDropPlan,
+    savePreferences: (preferences: NonNullable<PmDropPlan["preferences"]>) => Promise<boolean>,
+  ) => {
     if (
       getPendingThreadOrder() !== null ||
       appAtomRegistry.get(threadDropBusyAtom) ||
@@ -750,7 +756,7 @@ export function useThreadListActions(): {
           return false;
         }
       }
-      return true;
+      return plan.preferences === undefined || (await savePreferences(plan.preferences));
     })().finally(() => appAtomRegistry.set(threadDropBusyAtom, false));
   };
   const moveThread = async (thread: EnvironmentThreadShell, direction: ThreadMoveDestination) => {

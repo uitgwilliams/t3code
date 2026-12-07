@@ -177,7 +177,7 @@ import {
   useCanStartGeneralNewThread,
   useCanStartGeneralNewThreadOnEnvironment,
 } from "../lib/generalNewThread";
-import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
+import { getClientSettings, updateClientSettings, useClientSettings } from "../hooks/useSettings";
 import {
   PM_URGENCY,
   sortPmEntries,
@@ -441,7 +441,11 @@ type SidebarOptimisticDrop = {
       readonly clearsSnooze: boolean;
       readonly order: readonly string[] | null;
     }
-  | { readonly section: "pms"; readonly order: readonly string[] }
+  | {
+      readonly section: "pms";
+      readonly order: readonly string[];
+      readonly preferences: PmSortPreferences | undefined;
+    }
 );
 
 interface SidebarThreadPartitionInput {
@@ -1378,6 +1382,7 @@ function isOptimisticDropReleased(input: {
   readonly pinnedKeys: readonly string[];
   readonly activeKeys: readonly string[];
   readonly pmKeys: readonly string[];
+  readonly pmSort: PmSortPreferences;
   readonly now: string;
 }): boolean {
   const { optimisticDrop, threads, pinnedKeys, activeKeys, now } = input;
@@ -1409,7 +1414,13 @@ function isOptimisticDropReleased(input: {
         allAssignmentsLanded = false;
       }
     }
-    return allAssignmentsLanded;
+    const { preferences } = optimisticDrop;
+    return (
+      allAssignmentsLanded &&
+      (preferences === undefined ||
+        (input.pmSort.sidebarPmSortOrder === preferences.sidebarPmSortOrder &&
+          input.pmSort.sidebarPmKeepInactiveAtBottom === preferences.sidebarPmKeepInactiveAtBottom))
+    );
   }
   const canonicalSection = effectiveSnoozed(thread, { now })
     ? "snoozed"
@@ -2757,6 +2768,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       pinnedKeys,
       activeKeys,
       pmKeys: pmThreads.map(threadShellKey),
+      pmSort,
       now: snoozeNow,
     })
   ) {
@@ -3071,10 +3083,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       key: activeId,
       section: "pms",
       order: plan.order,
+      preferences: plan.preferences,
       keysAtDrop,
       assignedKeys: new Map(plan.assignments.map(({ id, orderKey }) => [id, orderKey])),
     };
-    setOptimisticDrop(drop);
+    if (writes.length > 0) setOptimisticDrop(drop);
     for (const { thread, pin, orderKey } of writes) {
       const ref = scopeThreadRef(thread.environmentId, thread.id);
       if (
@@ -3086,12 +3099,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       )
         return;
     }
+    const { preferences } = plan;
+    const current = getClientSettings();
     if (
-      plan.preferences &&
-      (sidebarPmSortOrder !== plan.preferences.sidebarPmSortOrder ||
-        sidebarPmKeepInactiveAtBottom !== plan.preferences.sidebarPmKeepInactiveAtBottom)
+      preferences &&
+      (current.sidebarPmSortOrder !== preferences.sidebarPmSortOrder ||
+        current.sidebarPmKeepInactiveAtBottom !== preferences.sidebarPmKeepInactiveAtBottom)
     ) {
-      void updateClientSettings(plan.preferences);
+      await runDropOperation(
+        drop,
+        settlePromise(() => updateClientSettings(preferences, { publishAfterPersistence: true })),
+        gt`Failed to reorder pinned threads`,
+      );
     }
   };
   const handleThreadDragEnd = (event: DragEndEvent) => {

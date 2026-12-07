@@ -1029,6 +1029,18 @@ export function GeneralSettingsPanel() {
         />
         <SettingsRow
           {...setting("pm-order")}
+          resetAction={
+            settings.sidebarPmSortOrder !== DEFAULT_UNIFIED_SETTINGS.sidebarPmSortOrder ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset PM order to default`}
+                onClick={() =>
+                  updateSettings({
+                    sidebarPmSortOrder: DEFAULT_UNIFIED_SETTINGS.sidebarPmSortOrder,
+                  })
+                }
+              />
+            ) : null
+          }
           control={
             <Select
               value={settings.sidebarPmSortOrder}
@@ -1052,6 +1064,20 @@ export function GeneralSettingsPanel() {
         />
         <SettingsRow
           {...setting("pm-inactive")}
+          resetAction={
+            settings.sidebarPmKeepInactiveAtBottom !==
+            DEFAULT_UNIFIED_SETTINGS.sidebarPmKeepInactiveAtBottom ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset inactive PM placement to default`}
+                onClick={() =>
+                  updateSettings({
+                    sidebarPmKeepInactiveAtBottom:
+                      DEFAULT_UNIFIED_SETTINGS.sidebarPmKeepInactiveAtBottom,
+                  })
+                }
+              />
+            ) : null
+          }
           description={<T>Place inactive PMs after active PMs in the sidebar.</T>}
           control={
             <Switch

@@ -190,7 +190,7 @@ function DragHandle(props: {
 
 /**
  * apps/mobile's ThreadArrangementSheet: drag-and-drop thread arrangement across Pinned, Active,
- * Snoozed, and Settled sections, with a read-only PMs section.
+ * Snoozed, and Settled sections. PMs can be reordered, with Desk fixed first.
  */
 export function ThreadArrangementSheet() {
   const theme = useTheme();

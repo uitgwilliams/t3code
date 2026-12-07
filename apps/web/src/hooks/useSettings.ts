@@ -802,7 +802,14 @@ export function useUpdatePrimarySettings() {
   return useUpdateSettingsTarget(usePrimaryEnvironment()?.environmentId ?? null);
 }
 
-export function updateClientSettings(patch: ClientSettingsPatch): Promise<void> {
+export async function updateClientSettings(
+  patch: ClientSettingsPatch,
+  options?: { readonly publishAfterPersistence: boolean },
+): Promise<void> {
+  if (options?.publishAfterPersistence) {
+    await persistClientSettingsUpdate((current) => ({ ...current, ...patch }));
+    return;
+  }
   return persistClientSettingsPatch(patch);
 }
 

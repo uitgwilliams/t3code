@@ -124,12 +124,14 @@ export function sortPmEntries<T extends PmSortEntry>(
 
 export function pmSortPreferencesAfterDrop(
   preferences: PmSortPreferences,
-  activeInactive: boolean,
-  targetInactive: boolean,
+  order: readonly string[],
+  inactiveKeys?: ReadonlySet<string>,
 ): PmSortPreferences {
+  const firstInactive = order.findIndex((id) => inactiveKeys?.has(id));
   return {
     sidebarPmSortOrder: "manual",
     sidebarPmKeepInactiveAtBottom:
-      preferences.sidebarPmKeepInactiveAtBottom && activeInactive === targetInactive,
+      preferences.sidebarPmKeepInactiveAtBottom &&
+      (firstInactive === -1 || order.slice(firstInactive + 1).every((id) => inactiveKeys?.has(id))),
   };
 }

@@ -69,21 +69,21 @@ export function planSidebarPmDrop(input: {
   })
     .filter(({ id, orderKey }) => newlyPinned.has(id) || keysById.get(id) !== orderKey)
     .map(({ id, orderKey }) => ({ id, orderKey, pin: newlyPinned.has(id) }));
-  return assignments.length > 0 && assignments.every(({ id }) => writableKeys.has(id))
-    ? {
-        order,
-        assignments,
-        ...(input.preferences === undefined
-          ? {}
-          : {
-              preferences: pmSortPreferencesAfterDrop(
-                input.preferences,
-                input.inactiveKeys?.has(activeId) ?? false,
-                input.inactiveKeys?.has(overId) ?? false,
-              ),
-            }),
-      }
-    : null;
+  const nextPreferences =
+    input.preferences === undefined
+      ? undefined
+      : pmSortPreferencesAfterDrop(input.preferences, movable, input.inactiveKeys);
+  const preferencesChanged =
+    nextPreferences?.sidebarPmSortOrder !== input.preferences?.sidebarPmSortOrder ||
+    nextPreferences?.sidebarPmKeepInactiveAtBottom !==
+      input.preferences?.sidebarPmKeepInactiveAtBottom;
+  if (
+    (assignments.length === 0 && !preferencesChanged) ||
+    assignments.some(({ id }) => !writableKeys.has(id))
+  ) {
+    return null;
+  }
+  return { order, assignments, preferences: nextPreferences };
 }
 
 export type PmDropPlan = NonNullable<ReturnType<typeof planSidebarPmDrop>>;

@@ -1,4 +1,7 @@
-import { sortPinnedThreadsByOrderKey } from "@t3tools/client-runtime/state/thread-sort";
+import {
+  pinOrderKeyBetween,
+  sortPinnedThreadsByOrderKey,
+} from "@t3tools/client-runtime/state/thread-sort";
 import { describe, expect, it } from "vite-plus/test";
 import { planSidebarPmDrop } from "./sidebarPmOrder.logic";
 
@@ -104,3 +107,69 @@ it("persists the displayed order even when the rest of the pinned prefix and unp
     ...written.filter((pm) => pm.pinnedAt === null).map(({ id }) => id),
   ]).toEqual(["desk", "beta", "delta", "alpha", "zeta", "epsilon", "gamma"]);
 });
+
+it("switches to Manual when the moved PM already has the midpoint key", () => {
+  const pms = ["first", "last", "middle"].map((id) => ({ id, pinnedAt: time }));
+  const preferences = {
+    sidebarPmSortOrder: "newest",
+    sidebarPmKeepInactiveAtBottom: true,
+  } as const;
+  const input = {
+    pms,
+    deskKeys: new Set<string>(),
+    writableKeys: new Set(pms.map(({ id }) => id)),
+    keysById: new Map([
+      ["first", "b"],
+      ["middle", pinOrderKeyBetween("b", "f")],
+      ["last", "f"],
+    ]),
+    activeId: "middle",
+    overId: "last",
+    placement: "before",
+  } as const;
+  expect(planSidebarPmDrop({ ...input, preferences })).toEqual({
+    order: ["first", "middle", "last"],
+    assignments: [],
+    preferences: { ...preferences, sidebarPmSortOrder: "manual" },
+  });
+  expect(
+    planSidebarPmDrop({
+      ...input,
+      preferences: { ...preferences, sidebarPmSortOrder: "manual" },
+    }),
+  ).toBeNull();
+  expect(
+    planSidebarPmDrop({
+      ...input,
+      inactiveKeys: new Set(["middle"]),
+      preferences: { ...preferences, sidebarPmSortOrder: "manual" },
+    }),
+  ).toEqual({
+    order: ["first", "middle", "last"],
+    assignments: [],
+    preferences: { sidebarPmSortOrder: "manual", sidebarPmKeepInactiveAtBottom: false },
+  });
+});
+
+it.each([
+  ["alpha", "gamma", "before", true],
+  ["alpha", "gamma", "after", false],
+  ["delta", "beta", "after", true],
+  ["delta", "beta", "before", false],
+] as const)(
+  "handles dropping %s on %s with %s placement (keep inactive: %s)",
+  (activeId, overId, placement, keepInactiveAtBottom) => {
+    const plan = planSidebarPmDrop({
+      ...input,
+      activeId,
+      overId,
+      placement,
+      inactiveKeys: new Set(["desk", "gamma", "delta"]),
+      preferences: { sidebarPmSortOrder: "newest", sidebarPmKeepInactiveAtBottom: true },
+    });
+    expect(plan?.preferences).toEqual({
+      sidebarPmSortOrder: "manual",
+      sidebarPmKeepInactiveAtBottom: keepInactiveAtBottom,
+    });
+  },
+);

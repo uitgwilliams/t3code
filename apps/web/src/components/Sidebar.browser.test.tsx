@@ -75,7 +75,7 @@ import { useState } from "react";
 import { act, fakeTimers, render, stubGlobal } from "../../test/render";
 import { stubAppAtom } from "../../test/stubAppAtom";
 import { openCommandPalette } from "../commandPaletteBus";
-import { readLocalApi } from "../localApi";
+import { ensureLocalApi, readLocalApi } from "../localApi";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { makeThreadFixture } from "../test-fixtures";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
@@ -3818,10 +3818,10 @@ describe("PM sidebar hub", () => {
       expect.objectContaining({ params: expect.objectContaining({ threadId: second.id }) }),
     );
 
-    await act(() => accepted.resolve(AsyncResult.success(undefined)));
-    await expect.element(screen.getByRole("button", { name: "Sort PMs · Manual" })).toBeVisible();
-    expect(getClientSettings().sidebarPmKeepInactiveAtBottom).toBe(false);
-    expect(order()).toEqual([desk, second, first].map(keyOf));
+    const settingsSave = Promise.withResolvers<void>();
+    using persistSettings = vi
+      .spyOn(ensureLocalApi().persistence, "setClientSettings")
+      .mockReturnValue(settingsSave.promise);
     vi.mocked(useQuietThreadShells).mockReturnValue([
       desk,
       first,
@@ -3832,6 +3832,13 @@ describe("PM sidebar hub", () => {
       settled,
     ]);
     await screen.rerender(content());
+    await act(() => accepted.resolve(AsyncResult.success(undefined)));
+    expect(persistSettings).toHaveBeenCalledOnce();
+    expect(getClientSettings().sidebarPmSortOrder).toBe("newest");
+    expect(order()).toEqual([desk, second, first].map(keyOf));
+    await act(() => settingsSave.resolve());
+    await expect.element(screen.getByRole("button", { name: "Sort PMs · Manual" })).toBeVisible();
+    expect(getClientSettings().sidebarPmKeepInactiveAtBottom).toBe(false);
     expect(order()).toEqual([desk, second, first].map(keyOf));
 
     await drag(row(first), row(second));
