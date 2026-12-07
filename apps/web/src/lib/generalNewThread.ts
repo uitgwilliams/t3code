@@ -1,7 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ProjectId, ScopedProjectRef } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
+import { shallow } from "zustand/shallow";
 
 import {
   type GeneralNewThreadPlan,
@@ -75,11 +77,13 @@ const generalNewThreadOnEnvironmentPlanAtom = Atom.family((environmentId: Enviro
   }).pipe(Atom.withLabel(`web-general-new-thread-on-environment:${environmentId}`)),
 );
 
-const generalNewThreadEnvironmentIdsAtom = Atom.make((get) =>
-  get(environmentSummaries.connectedEnvironmentIdsAtom).filter(
+const generalNewThreadEnvironmentIdsAtom = Atom.make((get) => {
+  const next = get(environmentSummaries.connectedEnvironmentIdsAtom).filter(
     (id) => get(generalNewThreadOnEnvironmentPlanAtom(id)) !== null,
-  ),
-).pipe(Atom.withLabel("web-general-new-thread-environment-ids"));
+  );
+  const previous = Option.getOrNull(get.self<ReadonlyArray<EnvironmentId>>());
+  return previous !== null && shallow(previous, next) ? previous : next;
+}).pipe(Atom.withLabel("web-general-new-thread-environment-ids"));
 
 export function useCanStartGeneralNewThreadOnEnvironment(enabled: boolean) {
   const environmentIds = useAtomValue(

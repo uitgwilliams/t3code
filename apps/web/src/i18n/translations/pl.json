@@ -18107,7 +18107,7 @@
   "61f6d6b3d5470ca7": "Wyłączona",
   "0af208f906dcd85c": ["Automatic (", ["host"], ")"],
   "0107fa8d844abf93": "Automatyczne",
-  "343be4693622c2ee": "Używany domyślnie dla nowych wątków General. Wątki na tym hoście nie pokazują ikony hosta na pasku bocznym.",
+  "c41fd6e13fcb5418": "Używany domyślnie dla nowych wątków General. Opcja „Automatyczne” daje pierwszeństwo połączonemu serwerowi przed tym urządzeniem.",
   "2f712bd044f73b7d": "Sprawdzanie środowisk…",
   "3da1c6c4ef6f1238": [["failed"], " z ", ["total"], " nie powiodło się"],
   "9687446be04c134d": "Sprawdzenia połączenia powiodły się",

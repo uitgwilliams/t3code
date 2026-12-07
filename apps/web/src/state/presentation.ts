@@ -38,6 +38,12 @@ export const environmentPresentations = createEnvironmentPresentationAtoms({
 export const knownEnvironmentMachineKindsAtom = Atom.make((get) => {
   const next = new Map<EnvironmentId, EnvironmentMachineKind>();
   for (const [environmentId, config] of get(environmentPresentations.serverConfigsAtom)) {
+    if (
+      config.settings?.environmentIcon === undefined &&
+      config.environment?.platform === undefined
+    ) {
+      continue;
+    }
     next.set(environmentId, resolveEnvironmentMachineKind(config));
   }
   const previous = Option.getOrNull(get.self<ReadonlyMap<EnvironmentId, EnvironmentMachineKind>>());

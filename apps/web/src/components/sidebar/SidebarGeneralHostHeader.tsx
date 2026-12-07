@@ -164,7 +164,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
           ) : null}
           <span aria-hidden className="w-6 shrink-0" />
         </button>
-        <span className="pointer-events-none absolute inset-y-0 right-1 flex items-center opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/general-host:pointer-events-auto group-hover/general-host:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100">
+        <span className="pointer-events-none absolute inset-y-0 right-2 flex items-center opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/general-host:pointer-events-auto group-hover/general-host:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100">
           <SharedTooltipTrigger
             render={
               composeDisabled ? <span className="inline-flex">{composeButton}</span> : composeButton

@@ -16761,7 +16761,7 @@
   "61f6d6b3d5470ca7": "Desligado",
   "0af208f906dcd85c": ["Automatic (", ["host"], ")"],
   "0107fa8d844abf93": "Automático",
-  "343be4693622c2ee": "Usado por padrão para novos tópicos General. Tópicos neste host omitem o ícone do host na barra lateral.",
+  "c41fd6e13fcb5418": "Usado por padrão para novos tópicos General. A opção Automático prioriza um servidor conectado em relação a este dispositivo.",
   "2f712bd044f73b7d": "Verificando ambientes…",
   "3da1c6c4ef6f1238": [["failed"], " de ", ["total"], " falharam"],
   "9687446be04c134d": "Verificações de conexão aprovadas",

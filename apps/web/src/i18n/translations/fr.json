@@ -16802,7 +16802,7 @@
   "61f6d6b3d5470ca7": "Éteint",
   "0af208f906dcd85c": ["Automatic (", ["host"], ")"],
   "0107fa8d844abf93": "Automatique",
-  "343be4693622c2ee": "Utilisé par défaut pour les nouveaux fils General. Les fils sur cet hôte masquent l'icône d'hôte dans la barre latérale.",
+  "c41fd6e13fcb5418": "Utilisé par défaut pour les nouveaux fils General. L’option Automatique privilégie un serveur connecté par rapport à cet appareil.",
   "2f712bd044f73b7d": "Vérification des environnements…",
   "3da1c6c4ef6f1238": [["failed"], " sur ", ["total"], " en échec"],
   "9687446be04c134d": "Vérifications de connexion réussies",

@@ -16522,7 +16522,7 @@
   "61f6d6b3d5470ca7": "Off",
   "0af208f906dcd85c": ["Automatic (", ["host"], ")"],
   "0107fa8d844abf93": "Automatic",
-  "343be4693622c2ee": "Used by default for new General threads. Threads on this host omit the host icon in the sidebar.",
+  "c41fd6e13fcb5418": "Used by default for new General threads. Automatic prefers a connected server over this device.",
   "2f712bd044f73b7d": "Checking environments…",
   "3da1c6c4ef6f1238": [["failed"], " of ", ["total"], " failed"],
   "9687446be04c134d": "Connection checks passed",

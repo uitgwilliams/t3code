@@ -114,7 +114,7 @@ export function useNewChatContext(draft: NewChatDraft) {
   const allProjects = useAtomValue(environmentProjects.projectsAtom);
   const target =
     targets.find((entry) => entry.environmentId === draft.environmentId) ??
-    (draft.environmentId === null ? connectedServerTarget : undefined) ??
+    connectedServerTarget ??
     targets.find((entry) => entry.connected) ??
     targets[0] ??
     null;
