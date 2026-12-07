@@ -92,6 +92,14 @@ export function resolveThreadListRowStatus(thread: ThreadListRowStatusInput): Th
   return hasUnseenRunFailure(thread) ? status : "ready";
 }
 
+/** Lead (PM) status: a failed run stays failed after a visit, matching PM urgency. */
+export function resolveLeadThreadListStatus(
+  thread: ThreadListStatusInput & Pick<EnvironmentThreadShell, "latestRun">,
+): ThreadListStatus {
+  const status = resolveThreadListStatus(thread);
+  return status === "ready" && thread.latestRun?.status === "failed" ? "failed" : status;
+}
+
 /** Whether a row steps back visually: it is read and has nothing new. */
 export function shouldRecedeThreadListRow(input: {
   readonly status: ThreadListStatus;

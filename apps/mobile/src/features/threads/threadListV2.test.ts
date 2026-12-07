@@ -32,6 +32,7 @@ import {
   buildThreadListV2ListItems,
   getThreadListV2OrderedSection,
   layoutThreadListV2RowMenuActions,
+  resolveThreadListV2LeadStatus,
   resolveThreadListV2RowStatus,
   resolveThreadListV2Status,
   resolveThreadListV2WokeAt,
@@ -186,6 +187,29 @@ describe("resolveThreadListV2Status", () => {
     expect(resolveThreadListV2Status(failed)).toBe("failed");
     expect(resolveThreadListV2RowStatus(failed)).toBe("ready");
     expect(resolveThreadListV2RowStatus({ ...failed, lastVisitedAt: null })).toBe("failed");
+  });
+
+  it("keeps a viewed PM failure failed, even once its runtime has cleared or completed", () => {
+    const failed = presentThreadShell(
+      environmentId,
+      makeRawThreadShell({
+        status: "failed",
+        latestRunId: RunId.make("run-lead-failed"),
+        latestRunCompletedAt: DateTime.makeUnsafe("2026-06-01T23:59:00.000Z"),
+        lastVisitedAt: DateTime.makeUnsafe(NOW),
+      }),
+    );
+
+    expect(failed.latestRun?.status).toBe("failed");
+    expect(resolveThreadListV2RowStatus(failed)).toBe("ready");
+    expect(resolveThreadListV2LeadStatus(failed)).toBe("failed");
+    expect(resolveThreadListV2LeadStatus({ ...failed, runtime: null })).toBe("failed");
+    expect(
+      resolveThreadListV2LeadStatus({
+        ...failed,
+        runtime: failed.runtime && { ...failed.runtime, status: "completed" },
+      }),
+    ).toBe("failed");
   });
 
   it("shows a waiting guest message as Request, after the agent's own requests", () => {

@@ -406,7 +406,7 @@ const success = {
   assistantMessageId: null,
 };
 
-function collapsedHeader(members: readonly LeadThread[], lead: LeadThread = pm) {
+function collapsedHeader(members: readonly LeadThread[], lead: LeadThread = pm, expanded = false) {
   const key = projectLeadThreadKey(lead);
   const threads = [lead, ...members];
   const group = planSidebarLeadGroups({
@@ -433,10 +433,10 @@ function collapsedHeader(members: readonly LeadThread[], lead: LeadThread = pm) 
       lead={lead}
       leadRowKey={key}
       display={{
-        expanded: false,
+        expanded,
         ...visibleLeadHub(group, {
           currentThreadKey: null,
-          expanded: false,
+          expanded,
           showAll: false,
           now: NOW,
         }),
@@ -522,4 +522,58 @@ it("flashes only for the worker that completes while the needs-input role swaps"
   await screen.rerender(collapsedHeader([child, other]));
   await screen.rerender(collapsedHeader([{ ...child, runtime: null, latestRun: success }, other]));
   expect(screen.container.querySelector("[data-aggregate-exiting]")).not.toBeNull();
+});
+
+const visitedFailedPm = {
+  ...pm,
+  latestRun: { ...success, status: "failed" as const },
+  lastVisitedAt: "2026-11-30T19:02:00.000Z",
+};
+
+it("keeps a visited failed PM's own Failed ring when it has no subthreads", async () => {
+  await using screen = await render(collapsedHeader([], visitedFailedPm));
+  await expect.element(screen.getByRole("img", { name: "Failed" })).toBeVisible();
+});
+
+it("keeps a failed PM's own failure visible beside unsettled subthreads", async () => {
+  const failedChild = {
+    ...child,
+    id: ThreadId.make("failed-child"),
+    runtime: null,
+    latestRun: { ...success, status: "failed" as const },
+  };
+  await using screen = await render(collapsedHeader([child], visitedFailedPm));
+  await expect.element(screen.getByRole("img", { name: "Failed" })).toBeVisible();
+  await expect.element(screen.getByRole("img", { name: "1 working" })).toBeVisible();
+
+  await screen.rerender(collapsedHeader([child, failedChild], visitedFailedPm));
+  await expect.element(screen.getByRole("img", { name: "2 failed" })).toBeVisible();
+
+  await screen.rerender(collapsedHeader([child, failedChild], visitedFailedPm, true));
+  await expect.element(screen.getByRole("img", { name: "Failed" })).toBeVisible();
+  await expect.element(screen.getByRole("img", { name: "1 working" })).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("img", { name: "2 failed" })).not.toBeInTheDocument();
+});
+
+it("hides the header while expanded when an idle PM has unsettled subthreads", async () => {
+  await using screen = await render(collapsedHeader([child], pm, true));
+  await expect.element(screen.getByRole("img", { name: "1 working" })).not.toBeInTheDocument();
+  expect(screen.container.querySelector('[data-testid="sidebar-lead-summary"]')).toBeNull();
+});
+
+it.each([
+  { kind: "worker", thread: child },
+  {
+    kind: "project thread",
+    thread: makeThreadFixture({ id: ThreadId.make("project-work"), runtime: child.runtime }),
+  },
+])("drops the last $kind's completion exit ring when expanding a failed PM", async ({ thread }) => {
+  const finished = { ...thread, runtime: null, latestRun: success };
+  await using screen = await render(collapsedHeader([thread], visitedFailedPm));
+  await screen.rerender(collapsedHeader([finished], visitedFailedPm));
+  expect(screen.container.querySelector("[data-aggregate-exiting]")).not.toBeNull();
+
+  await screen.rerender(collapsedHeader([finished], visitedFailedPm, true));
+  expect(screen.container.querySelector("[data-aggregate-exiting]")).toBeNull();
+  await expect.element(screen.getByRole("img", { name: "Failed" })).toBeVisible();
 });

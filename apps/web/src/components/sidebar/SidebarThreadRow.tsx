@@ -122,6 +122,7 @@ import { textDirection } from "~/textDirection";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import {
   hasUnseenCompletion,
+  resolveLeadThreadListStatus,
   resolveThreadListRowStatus,
   shouldRecedeThreadListRow,
 } from "@t3tools/client-runtime/state/thread-status";
@@ -1065,7 +1066,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     : null;
 
   const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
-  const status = resolveThreadListRowStatus({ ...thread, lastVisitedAt });
+  // PM and subagent rows keep a failed run visible after a visit, like PM urgency does.
+  const keepsFailedRun =
+    props.leadDetails !== undefined ||
+    (props.nested &&
+      props.nestedHub?.kind !== "project_thread" &&
+      props.nestedHub?.kind !== "general_thread");
+  const status = keepsFailedRun
+    ? resolveLeadThreadListStatus(thread)
+    : resolveThreadListRowStatus({ ...thread, lastVisitedAt });
   const lastVisitedDate = lastVisitedAt === undefined ? null : parseTimestampDate(lastVisitedAt);
   const wokeAtDate = props.wokeAt === null ? null : parseTimestampDate(props.wokeAt);
   const isWoke =
@@ -1344,11 +1353,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const leadOwnStatus =
     props.leadDetails === undefined
       ? null
-      : resolveThreadListRowStatus({
-          ...thread,
-          lastVisitedAt,
-          pendingSubagentRequest: null,
-        });
+      : resolveLeadThreadListStatus({ ...thread, pendingSubagentRequest: null });
   const leadNeedsAttention =
     leadOwnStatus === "approval" ||
     leadOwnStatus === "input" ||
@@ -2311,6 +2316,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       : displayProjectLeadTitle(thread.title, props.projectDisplayName);
     const leadOwnIsLive =
       leadNeedsAttention ||
+      leadOwnStatus === "failed" ||
       leadOwnStatus === "preparing" ||
       leadOwnStatus === "working" ||
       leadOwnStatus === "waiting";
