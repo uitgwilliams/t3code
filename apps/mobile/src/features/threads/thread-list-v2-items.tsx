@@ -389,19 +389,12 @@ function ThreadListV2Section(props: {
   );
 }
 
-export function ThreadListV2SectionHeading(props: {
-  readonly pms: boolean;
-  readonly pane?: "sidebar";
-}) {
+export function ThreadListV2SectionHeading(props: { readonly pane?: "sidebar" }) {
   const gt = useGT();
   return (
     <ThreadListV2Section
       {...(props.pane === undefined ? {} : { pane: props.pane })}
-      label={
-        props.pms
-          ? gt({ context: "sidebar section" })`PMs`
-          : gt({ context: "sidebar section" })`Pinned`
-      }
+      label={gt({ context: "sidebar section" })`Pinned`}
     />
   );
 }

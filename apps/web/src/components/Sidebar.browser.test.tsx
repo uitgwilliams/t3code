@@ -1882,7 +1882,7 @@ describe("PM sidebar redesign", () => {
 
 describe("sidebar folder ordering", () => {
   it.each([false, true])(
-    "renders PMs, Pinned, and Projects above bottom-anchored shelves (withSnoozed=%s)",
+    "renders lead rows, Pinned, and Projects above bottom-anchored shelves (withSnoozed=%s)",
     async (withSnoozed) => {
       using stack = new DisposableStack();
       const previousSettings = getClientSettings();
@@ -1989,8 +1989,8 @@ describe("sidebar folder ordering", () => {
         expect(mtAutoItems[0]).toBe(settledHeader);
       }
 
+      expect(screen.getByText("PMs", { exact: true }).query()).toBeNull();
       const orderedNodes: Element[] = [
-        screen.getByText("PMs", { exact: true }).element(),
         screen.getByText("Repo", { exact: true }).element(),
         screen.getByText("Pinned", { exact: true }).element(),
         screen.getByText(pinnedThread.title, { exact: true }).element(),
@@ -3251,7 +3251,7 @@ describe("PM sidebar hub", () => {
     expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(macEnv, macGeneral.id));
   });
 
-  it("renders the General folder header as a single line with chevron, folder icon, no count, and no subline even with threads while leaving other project folders unchanged", async () => {
+  it("renders the General folder header on one line with the same leading chevron as project folders", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     const { projectExpandedById } = useUiStateStore.getState();
@@ -3360,25 +3360,16 @@ describe("PM sidebar hub", () => {
     expect(generalToggle.lastElementChild?.textContent).toBe("");
 
     const chevronIcon = generalToggle.querySelector("svg.lucide-chevron-down");
-    const folderIcon = generalToggle.querySelector("svg.lucide-folder");
-    const generalLabel = screen.getByText("General", { exact: true }).element();
     expect(chevronIcon).not.toBeNull();
-    expect(folderIcon).not.toBeNull();
-    expect(folderIcon?.getAttribute("aria-hidden")).toBe("true");
-    expect(chevronIcon!.compareDocumentPosition(folderIcon!)).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
-    );
-    expect(folderIcon!.compareDocumentPosition(generalLabel)).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
-    );
+    expect(generalToggle.querySelector("svg.lucide-folder")).toBeNull();
+    expect(generalToggle.firstElementChild).toBe(chevronIcon);
 
-    // Collapsing General keeps the single-line header with its folder icon, off-default host icon before the label, and no count.
     await screen.getByRole("button", { name: /^General/ }).click();
     expect(generalToggle.getAttribute("aria-expanded")).toBe("false");
     expect(generalFolder.textContent).not.toMatch(/\bthreads?\b/i);
     expect(generalFolder.textContent).not.toMatch(/\d/);
     expect(generalToggle.lastElementChild?.textContent).toBe("");
-    expect(generalToggle.querySelector("svg.lucide-folder")).not.toBeNull();
+    expect(generalToggle.querySelector("svg.lucide-folder")).toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).not.toBeNull();
 
@@ -3437,7 +3428,11 @@ describe("PM sidebar hub", () => {
   it("orders Desk, PMs, pinned threads and pinned folders without calling pin APIs", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
-    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      __setClientSettingsForTests(previousSettings);
+      useUiStateStore.setState({ projectExpandedById });
+    });
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
 
     const pmProject = { ...project("new-pm-repo"), title: "New PM Repo" };
@@ -3456,8 +3451,18 @@ describe("PM sidebar hub", () => {
     const desk = {
       ...threadShell(deskProject.id, 462),
       title: "Rotated dispatch thread",
+      unsettledSubagentOutcomes: { done: 1, failed: 0 },
       pinnedAt: "2026-11-30T18:00:00.000Z",
       pinOrderKey: "z",
+    };
+    const deskKey = scopedThreadKey(scopeThreadRef(desk.environmentId, desk.id));
+    useUiStateStore.setState({
+      projectExpandedById: { ...projectExpandedById, [`lead:${deskKey}`]: true },
+    });
+    const deskWorker = {
+      ...threadShell(deskProject.id, 464),
+      title: "Desk lookup",
+      delegatedFrom: { environmentId: desk.environmentId, threadId: desk.id, title: desk.title },
     };
     const pinnedThread = {
       ...threadShell(generalProject.id, 463),
@@ -3512,6 +3517,7 @@ describe("PM sidebar hub", () => {
       unpinnedPm,
       generalThread,
       desk,
+      deskWorker,
     ]);
 
     const registry = AtomRegistry.make();
@@ -3525,7 +3531,6 @@ describe("PM sidebar hub", () => {
     );
 
     const labels = [
-      "PMs",
       "Desk",
       "Router",
       "Pinned",
@@ -3544,9 +3549,20 @@ describe("PM sidebar hub", () => {
         Node.DOCUMENT_POSITION_FOLLOWING,
       );
     }
-    const deskRow = elements[1]!.closest("[data-sidebar-row]")!;
+    const deskRow = elements[0]!.closest("[data-sidebar-row]")!;
     const marker = deskRow.querySelector('[role="img"][aria-label="Desk · Codex"]')!;
     expect(marker).not.toBeNull();
+    expect(deskRow.firstElementChild).toBe(marker);
+    expect(screen.container.querySelector(`[data-sidebar-parent="${deskKey}"]`)).toBeNull();
+    expect(screen.getByText(deskWorker.title, { exact: true }).query()).toBeNull();
+    expect(deskRow.querySelector('[data-testid="sidebar-lead-summary"]')).toBeNull();
+    (deskRow as HTMLElement).focus();
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(useUiStateStore.getState().projectExpandedById[`lead:${deskKey}`]).toBe(true);
+    const pmRow = elements[1]!.closest("[data-sidebar-row]")!;
+    expect(pmRow.firstElementChild).toHaveAttribute("aria-hidden", "true");
+    expect(pmRow.firstElementChild).toHaveClass("size-7");
+    expect(screen.getByRole("button", { name: "Toggle project lead group" }).query()).toBeNull();
     expect(marker.querySelector("svg.lucide-desk")).not.toBeNull();
     expect(marker.querySelector('[data-testid="sidebar-lead-provider-badge"] svg')).not.toBeNull();
     expect(deskRow.querySelector(".lucide-server")).toBeNull();
@@ -3558,7 +3574,7 @@ describe("PM sidebar hub", () => {
     expect(
       screen.container.querySelector('[data-testid="sidebar-project-folder"]')?.textContent,
     ).not.toContain("Dispatch");
-    for (const row of [deskRow, elements[2]!.closest("[data-sidebar-row]")!]) {
+    for (const row of [deskRow, pmRow]) {
       await act(() => {
         row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
       });
@@ -3864,6 +3880,58 @@ describe("PM sidebar hub", () => {
     return { families, shellStateAtom, rawSnapshotAtom, mergedShellsAtom, makeShellState };
   }
 
+  it("recovers Desk when the settled snapshot omits its lead", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    const deskProject = { ...project("omitted-desk"), workspaceRoot: "/work/uit-desk" };
+    const desk = makeThreadFixture({
+      environmentId: deskProject.environmentId,
+      projectId: deskProject.id,
+      id: ThreadId.make("omitted-desk"),
+      title: "Dispatch lead",
+      settledOverride: "settled",
+    });
+    const harness = setupRealThreadFamilyHarness({
+      environmentId: desk.environmentId,
+      shellThreads: [],
+      allThreads: [desk],
+      olderSettled: { before: "2026-11-30T19:00:00.000Z", asOfSequence: 3, counts: [] },
+      onGetThreadFamily: () => Effect.succeed({ snapshotSequence: 3, threads: [desk.source] }),
+    });
+
+    vi.mocked(useProjects).mockReturnValue([{ ...deskProject, leadThreadId: desk.id }]);
+    stack.defer(() => vi.mocked(useProjects).mockReset());
+    vi.mocked(environmentSnapshotAtom).mockReturnValue(harness.rawSnapshotAtom);
+    stack.defer(() => vi.mocked(environmentSnapshotAtom).mockRestore());
+    vi.mocked(useQuietThreadShells).mockImplementation(() =>
+      useAtomValue(harness.mergedShellsAtom),
+    );
+    stack.defer(() => vi.mocked(useQuietThreadShells).mockRestore());
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "mount")
+        .mockImplementation((reg, envId, threadId) => harness.families.mount(reg, envId, threadId)),
+    );
+    stack.use(
+      vi
+        .spyOn(threadFamilies, "familyAtom")
+        .mockImplementation((envId, threadId) => harness.families.familyAtom(envId, threadId)),
+    );
+
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    await expect.element(screen.getByText("Desk", { exact: true })).toBeVisible();
+  });
+
   it("triggers no family read while collapsed and keeps done counts visible across reconnect", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
@@ -4147,7 +4215,14 @@ describe("PM sidebar hub", () => {
     using _timers = fakeTimers({ now: new Date(nowIso) });
 
     const pmProject = { ...project("reconnect-pm"), title: "Reconnect Repo" };
-    const pm = { ...threadShell(pmProject.id, 470), title: "G3 PM" };
+    const pmBase = threadShell(pmProject.id, 470);
+    const outcomes = { done: 1, failed: 0 };
+    const pm = {
+      ...pmBase,
+      title: "G3 PM",
+      unsettledSubagentOutcomes: outcomes,
+      source: { ...pmBase.source, unsettledSubagentOutcomes: outcomes },
+    };
     const idleWorkerLineage = {
       rootThreadId: pm.id,
       parentThreadId: pm.id,
@@ -4269,6 +4344,7 @@ describe("PM sidebar hub", () => {
     const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
     await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
     expect(familyRpcCalls).toBe(0);
+    await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
 
     // First expand hits the failed family read; omitted workers stay absent and done count stays hidden.
     await toggle.click();
@@ -4277,7 +4353,7 @@ describe("PM sidebar hub", () => {
     await expect
       .element(screen.getByText("Idle same-host worker", { exact: true }))
       .not.toBeInTheDocument();
-    await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("img", { name: "1 done" })).not.toBeInTheDocument();
 
     // Collapsing and re-expanding retries the failed read and merges omitted rows via threadFamilies.
     await toggle.click();
@@ -4289,12 +4365,12 @@ describe("PM sidebar hub", () => {
     await expect
       .element(screen.getByText("Explore: recent in-process", { exact: true }))
       .toBeVisible();
-    await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("img", { name: "1 done" })).not.toBeInTheDocument();
 
-    // Collapsing again drops the mount and keeps the header clean without issuing another read.
+    // Collapsing again restores the reported total without issuing another read.
     await toggle.click();
     await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-    await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("img", { name: "1 done" })).toBeVisible();
     expect(familyRpcCalls).toBe(2);
   });
 
@@ -4309,7 +4385,13 @@ describe("PM sidebar hub", () => {
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
 
     const pmProject = { ...project("stale-pm"), title: "Stale Repo" };
-    const pm = { ...threadShell(pmProject.id, 475), title: "Stale PM" };
+    const pmBase = threadShell(pmProject.id, 475);
+    const pm = {
+      ...pmBase,
+      title: "Stale PM",
+      unsettledFinishedSubagentCount: 1,
+      source: { ...pmBase.source, unsettledFinishedSubagentCount: 1 },
+    };
     const idleWorkerLineage = {
       rootThreadId: pm.id,
       parentThreadId: pm.id,
@@ -4322,6 +4404,14 @@ describe("PM sidebar hub", () => {
       createdBy: "agent" as const,
       lineage: idleWorkerLineage,
       runtime: null,
+      latestRun: {
+        runId: RunId.make("stale-family-interrupted"),
+        status: "interrupted" as const,
+        requestedAt: "2026-11-30T18:25:00.000Z",
+        startedAt: "2026-11-30T18:25:00.000Z",
+        completedAt: "2026-11-30T18:30:00.000Z",
+        assistantMessageId: null,
+      },
       source: {
         ...idleWorkerBase.source,
         lineage: idleWorkerLineage,
@@ -4701,45 +4791,20 @@ describe("PM sidebar hub", () => {
 
       const folderRowRect = folderRowEl.getBoundingClientRect();
       const titleRect = folderTitleEl.getBoundingClientRect();
-      const containerRect = folderTitleEl.parentElement!.getBoundingClientRect();
       const titleCenterY = (titleRect.top + titleRect.bottom) / 2;
-      expect(Math.round(folderRowRect.height)).toBe(36);
+      expect(Math.round(folderRowRect.height)).toBe(32);
       expect(titleRect.height).toBeLessThanOrEqual(24);
       expect(folderTitleEl.scrollWidth).toBeGreaterThan(folderTitleEl.clientWidth);
       expect(getComputedStyle(folderTitleEl).textOverflow).toBe("ellipsis");
 
-      const subagentEl = folderRowEl.querySelector<HTMLElement>(
-        '[role="img"][aria-label="1 subagent running"]',
-      );
-      expect(subagentEl).not.toBeNull();
-      const subagentRect = subagentEl!.getBoundingClientRect();
-      expect(subagentRect.width).toBeGreaterThan(0);
-      expect(subagentRect.left).toBeGreaterThanOrEqual(titleRect.right - 1);
-      expect(subagentRect.right).toBeLessThanOrEqual(containerRect.right + 1);
-      expect(
-        Math.abs((subagentRect.top + subagentRect.bottom) / 2 - titleCenterY),
-      ).toBeLessThanOrEqual(4);
-
-      const prBadgeEl = folderRowEl.querySelector<HTMLElement>(
-        'a[href="https://github.com/uitgwilliams/t3code/pull/99"]',
-      );
-      expect(prBadgeEl).not.toBeNull();
-      expect(prBadgeEl!.textContent).toContain("99");
-      const prRect = prBadgeEl!.getBoundingClientRect();
-      expect(prRect.width).toBeGreaterThan(0);
-      expect(prRect.left).toBeGreaterThanOrEqual(subagentRect.right - 1);
-      expect(prRect.right).toBeLessThanOrEqual(containerRect.right + 1);
-      expect(prBadgeEl!.scrollWidth).toBeLessThanOrEqual(prBadgeEl!.clientWidth + 1);
-      expect(Math.abs((prRect.top + prRect.bottom) / 2 - titleCenterY)).toBeLessThanOrEqual(4);
-
-      const providerSlot = prBadgeEl!.nextElementSibling as HTMLElement | null;
-      expect(providerSlot).not.toBeNull();
-      expect(providerSlot!.querySelectorAll("svg")).toHaveLength(1);
-      expect(providerSlot!.querySelector(".grayscale")).toBeNull();
+      const providerSlot =
+        folderRowEl.querySelector<HTMLElement>(".min-w-7.text-right")?.previousElementSibling;
+      expect(providerSlot?.querySelectorAll("svg")).toHaveLength(1);
+      expect(providerSlot?.querySelector(".grayscale")).toBeNull();
       const iconRect = providerSlot!.getBoundingClientRect();
       expect(iconRect.width).toBeGreaterThan(0);
-      expect(iconRect.left).toBeGreaterThanOrEqual(prRect.right - 1);
-      expect(iconRect.right).toBeLessThanOrEqual(containerRect.right + 1);
+      expect(iconRect.left).toBeGreaterThanOrEqual(titleRect.right - 1);
+      expect(iconRect.right).toBeLessThanOrEqual(folderRowRect.right);
       expect(Math.abs((iconRect.top + iconRect.bottom) / 2 - titleCenterY)).toBeLessThanOrEqual(4);
 
       const pinnedKey = scopedThreadKey(
@@ -4774,7 +4839,7 @@ describe("PM sidebar hub", () => {
   );
 
   it.each([true, false])(
-    "renders configured branch metadata compactly inline on ordinary folder rows (multilineRows=%s)",
+    "keeps configured branch, subagent, and PR metadata off ordinary folder rows (multilineRows=%s)",
     async (multilineRows) => {
       using stack = new DisposableStack();
       const style = document.createElement("style");
@@ -4855,7 +4920,7 @@ describe("PM sidebar hub", () => {
 
       const branchFolderThread = {
         ...threadShell(folderProject.id, 483),
-        title: "Branch metadata stays compact inline on a single folder row",
+        title: "A project thread with linked branch and subagent work",
         branch: "g3/folder-row-oneline",
         modelSelection: { instanceId: codexId, model: "gpt-5.4" },
         providerInstanceHistory: [claudeId, codexId],
@@ -4895,43 +4960,17 @@ describe("PM sidebar hub", () => {
         scopeThreadRef(branchFolderThread.environmentId, branchFolderThread.id),
       );
       const rowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${rowKey}"]`)!;
-      const rowRect = rowEl.getBoundingClientRect();
-      const titleRect = titleEl.getBoundingClientRect();
-      const containerRect = titleEl.parentElement!.getBoundingClientRect();
-      const titleCenterY = (titleRect.top + titleRect.bottom) / 2;
-
-      expect(Math.round(rowRect.height)).toBe(36);
-      expect(titleEl.scrollWidth).toBeGreaterThan(titleEl.clientWidth);
-
-      const branchEl = rowEl.querySelector<HTMLElement>(
-        '[role="img"][aria-label="g3/folder-row-oneline"]',
-      );
-      const subagentEl = rowEl.querySelector<HTMLElement>(
-        '[role="img"][aria-label="1 subagent running"]',
-      );
-      const prBadgeEl = rowEl.querySelector<HTMLElement>(
-        'a[href="https://github.com/uitgwilliams/t3code/pull/99"]',
-      );
-      const providerSlot = prBadgeEl?.nextElementSibling as HTMLElement | null;
-
-      expect(branchEl).not.toBeNull();
-      expect(branchEl!.textContent).toBe("");
-      expect(subagentEl).not.toBeNull();
-      expect(prBadgeEl).not.toBeNull();
-      expect(providerSlot).not.toBeNull();
-      expect(providerSlot!.querySelectorAll("svg")).toHaveLength(1);
-
-      for (const el of [branchEl!, subagentEl!, prBadgeEl!, providerSlot!]) {
-        const rect = el.getBoundingClientRect();
-        expect(rect.width).toBeGreaterThan(0);
-        expect(rect.left).toBeGreaterThanOrEqual(titleRect.right - 1);
-        expect(rect.right).toBeLessThanOrEqual(containerRect.right + 1);
-        expect(Math.abs((rect.top + rect.bottom) / 2 - titleCenterY)).toBeLessThanOrEqual(4);
-      }
+      expect(Math.round(rowEl.getBoundingClientRect().height)).toBe(32);
+      expect(titleEl.clientWidth).toBeGreaterThan(0);
+      expect(rowEl.querySelector('[role="img"][aria-label="g3/folder-row-oneline"]')).toBeNull();
+      expect(rowEl.querySelector('[role="img"][aria-label="1 subagent running"]')).toBeNull();
+      expect(
+        rowEl.querySelector('a[href="https://github.com/uitgwilliams/t3code/pull/99"]'),
+      ).toBeNull();
     },
   );
 
-  it("degrades heavy inline folder row metadata at 16rem width without clipping the PR badge or provider icon", async () => {
+  it("fits the provider and age on folder rows at 16rem with linked metadata", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -5093,48 +5132,25 @@ describe("PM sidebar hub", () => {
     const rowRect = rowEl.getBoundingClientRect();
     const titleRect = titleEl.getBoundingClientRect();
     const containerEl = titleEl.parentElement!;
-    const containerRect = containerEl.getBoundingClientRect();
-
-    expect(Math.round(rowRect.height)).toBe(36);
+    expect(Math.round(rowRect.height)).toBe(32);
     expect(titleRect.width).toBeGreaterThanOrEqual(47);
     expect(titleEl.scrollWidth).toBeGreaterThan(titleEl.clientWidth);
     expect(containerEl.scrollWidth).toBeLessThanOrEqual(containerEl.clientWidth + 1);
+    expect(rowEl.querySelector('[role="img"][aria-label="4 subagents working"]')).toBeNull();
+    expect(
+      rowEl.querySelector('a[href="https://github.com/uitgwilliams/t3code/pull/76"]'),
+    ).toBeNull();
+    expect(rowEl.querySelector('button[aria-label^="Issue PLATFORM-123456789"]')).toBeNull();
+    expect(rowEl.querySelector("svg.lucide-terminal")).toBeNull();
 
-    const subagentEl = rowEl.querySelector<HTMLElement>(
-      '[role="img"][aria-label="4 subagents working"]',
-    );
-    expect(subagentEl).not.toBeNull();
-    expect(subagentEl!.querySelectorAll("svg")).toHaveLength(1);
-    expect(subagentEl!.textContent).toBe("4");
-
-    const prBadgeEl = rowEl.querySelector<HTMLElement>(
-      'a[href="https://github.com/uitgwilliams/t3code/pull/76"]',
-    );
-    expect(prBadgeEl).not.toBeNull();
-    const prRect = prBadgeEl!.getBoundingClientRect();
-    expect(prRect.width).toBeGreaterThan(0);
-    expect(prBadgeEl!.scrollWidth).toBeLessThanOrEqual(prBadgeEl!.clientWidth + 1);
-    expect(prRect.left).toBeGreaterThanOrEqual(rowRect.left);
-    expect(prRect.right).toBeLessThanOrEqual(rowRect.right);
-    expect(prRect.right).toBeLessThanOrEqual(containerRect.right + 1);
-    expect(prRect.top).toBeGreaterThanOrEqual(rowRect.top);
-    expect(prRect.bottom).toBeLessThanOrEqual(rowRect.bottom);
-
-    const issueBadgeEl = rowEl.querySelector<HTMLElement>(
-      'button[aria-label^="Issue PLATFORM-123456789"]',
-    );
-    expect(issueBadgeEl).not.toBeNull();
-    const issueSlot = issueBadgeEl!.parentElement!;
-    const providerSlot = issueSlot.nextElementSibling as HTMLElement | null;
-    expect(providerSlot).not.toBeNull();
-    expect(providerSlot!.querySelectorAll("svg")).toHaveLength(1);
-    const iconRect = providerSlot!.getBoundingClientRect();
+    const age = rowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
+    const providerSlot = age.previousElementSibling!;
+    expect(providerSlot.querySelectorAll("svg")).toHaveLength(1);
+    const iconRect = providerSlot.getBoundingClientRect();
     expect(iconRect.width).toBeGreaterThan(0);
-    expect(iconRect.left).toBeGreaterThanOrEqual(rowRect.left);
-    expect(iconRect.right).toBeLessThanOrEqual(rowRect.right);
-    expect(iconRect.right).toBeLessThanOrEqual(containerRect.right + 1);
-    expect(iconRect.top).toBeGreaterThanOrEqual(rowRect.top);
-    expect(iconRect.bottom).toBeLessThanOrEqual(rowRect.bottom);
+    expect(iconRect.left).toBeGreaterThanOrEqual(titleRect.right - 1);
+    expect(iconRect.right).toBeLessThanOrEqual(age.getBoundingClientRect().left);
+    expect(age.getBoundingClientRect().right).toBeLessThanOrEqual(rowRect.right);
   });
 });
 

@@ -98,22 +98,8 @@ describe("projectLead", () => {
         showPinnedSections: true,
       }).map((row) => (row.type === "v2-thread" ? row.item.thread.id : row.key));
     };
-    expect(render(oldDesk)).toEqual([
-      "v2-pms",
-      oldDesk.id,
-      lead.id,
-      "v2-pinned",
-      pinned.id,
-      newDesk.id,
-    ]);
-    expect(render(newDesk)).toEqual([
-      "v2-pms",
-      newDesk.id,
-      lead.id,
-      "v2-pinned",
-      pinned.id,
-      oldDesk.id,
-    ]);
+    expect(render(oldDesk)).toEqual([oldDesk.id, lead.id, "v2-pinned", pinned.id, newDesk.id]);
+    expect(render(newDesk)).toEqual([newDesk.id, lead.id, "v2-pinned", pinned.id, oldDesk.id]);
   });
 
   it("carries createdBy onto presented thread shells", () => {

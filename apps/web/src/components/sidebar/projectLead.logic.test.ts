@@ -95,6 +95,35 @@ const makeProject = () => ({
 });
 
 describe("project lead hub groups", () => {
+  it("claims Desk workers and project threads without listing them under Desk", () => {
+    const nestedWorker = makeThreadFixture({
+      id: ThreadId.make("nested-desk-worker"),
+      delegatedFrom: {
+        environmentId: worker.environmentId,
+        threadId: worker.id,
+        title: worker.title,
+      },
+    });
+    const projectThread = makeThreadFixture({ id: ThreadId.make("desk-project-thread") });
+    const threads = [lead, worker, nestedWorker, projectThread];
+    const plan = planSidebarLeadGroups({
+      configuredProjects: [{ ...makeProject(), workspaceRoot: "/work/uit-desk" }],
+      threads,
+      renderedThreads: threads,
+      now,
+      folderMode: true,
+    });
+
+    expect(plan.memberKeys).toEqual(
+      new Set([worker, nestedWorker, projectThread].map(projectLeadThreadKey)),
+    );
+    expect(plan.byLead.get(projectLeadThreadKey(lead))).toEqual({
+      lead,
+      subagents: [],
+      projectThreads: [],
+    });
+  });
+
   it("resolves only a live lead in its project and environment", () => {
     const project = {
       id: lead.projectId,
@@ -640,7 +669,7 @@ describe("project lead hub groups", () => {
     expect(visible.hasUnsettledSubthreads).toBe(true);
   });
 
-  it("reports hasUnsettledSubthreads false when a PM only has an idle project thread", () => {
+  it("keeps a collapsed PM expandable when its only project thread is idle", () => {
     const group = planSidebarLeadGroups({
       configuredProjects: [makeProject()],
       threads: [lead, { ...schedulesHolder, runtime: null }],
@@ -664,6 +693,8 @@ describe("project lead hub groups", () => {
       live: 0,
     });
     expect(visible.hasUnsettledSubthreads).toBe(false);
+    expect(visible.visibleRows).toEqual([]);
+    expect(visible.canExpand).toBe(true);
   });
 
   it("caps live rows at previewCount while still retaining the viewed row", () => {

@@ -10,6 +10,7 @@ import {
   toSortableTimestamp,
 } from "@t3tools/client-runtime/state/thread-sort";
 import {
+  isDeskProject,
   isProjectLeadSchedulesHolder,
   isProjectLeadWorker,
   projectLeadThreadKey,
@@ -80,6 +81,7 @@ export interface VisibleLeadHub {
   readonly hiddenLiveCounts: LeadHubHiddenLiveCounts;
   readonly hiddenMemberStates: AggregateRingMemberStates;
   readonly hasUnsettledSubthreads: boolean;
+  readonly canExpand: boolean;
   readonly inputSignatures: readonly string[];
   readonly viewedChildSignatures: readonly string[];
   readonly visibleRows: readonly LeadHubRow[];
@@ -445,7 +447,10 @@ function summarizeHiddenLiveRows(rows: readonly LeadHubRow[]): {
 
 export function visibleLeadHub(
   group: Pick<LeadGroupPlan, "subagents" | "projectThreads"> & {
-    readonly lead?: Pick<LeadThread, "unsettledSubagentOutcomes">;
+    readonly lead?: Pick<
+      LeadThread,
+      "unsettledSubagentOutcomes" | "unsettledFinishedSubagentCount"
+    >;
   },
   input: {
     readonly currentThreadKey: string | null;
@@ -563,6 +568,11 @@ export function visibleLeadHub(
     hiddenLiveCounts,
     hiddenMemberStates,
     hasUnsettledSubthreads,
+    canExpand:
+      retainedSubagents.length > 0 ||
+      retainedProjectThreads.length > 0 ||
+      hasUnsettledSubthreads ||
+      (group.lead?.unsettledFinishedSubagentCount ?? 0) > 0,
     inputSignatures,
     viewedChildSignatures,
     visibleRows,
@@ -591,6 +601,7 @@ export function planSidebarLeadGroups(input: {
     input.threads.map((thread) => [projectLeadThreadKey(thread), thread]),
   );
   const leadKeys = new Set<string>();
+  const deskLeadKeys = new Set<string>();
   const leadsByProjectKey = new Map<string, LeadThread>();
   const renderedLeads: LeadThread[] = [];
 
@@ -605,6 +616,9 @@ export function planSidebarLeadGroups(input: {
     }
     leadKeys.add(key);
     if (renderedKeys.has(key)) {
+      if (isDeskProject(project)) {
+        deskLeadKeys.add(key);
+      }
       leadsByProjectKey.set(projectKey, lead);
       renderedLeads.push(lead);
     }
@@ -676,11 +690,12 @@ export function planSidebarLeadGroups(input: {
         });
       }
 
-      byLead.set(leadKey, {
-        lead,
-        subagents,
-        projectThreads,
-      });
+      byLead.set(
+        leadKey,
+        deskLeadKeys.has(leadKey)
+          ? { lead, subagents: [], projectThreads: [] }
+          : { lead, subagents, projectThreads },
+      );
     }
   }
 

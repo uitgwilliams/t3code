@@ -292,10 +292,7 @@ function terminalProcessLabel(count: number, resolve: MessageResolver): string {
 
 const SUBAGENT_STACK_LIMIT = 3;
 
-function SidebarSubagentStack(props: {
-  thread: SidebarThreadSummary;
-  compact?: boolean | undefined;
-}) {
+function SidebarSubagentStack(props: { thread: SidebarThreadSummary }) {
   const gt = useGT();
   const agents = props.thread.activeSubagents;
   if (agents.length === 0) return null;
@@ -306,24 +303,6 @@ function SidebarSubagentStack(props: {
       other: part`${{ count: agents.length }} subagents working`,
     },
   )}`;
-  if (props.compact) {
-    return (
-      <SharedTooltipTrigger
-        render={
-          <span
-            role="img"
-            aria-label={label}
-            className="inline-flex min-w-0 shrink items-center gap-0.5 truncate text-secondary-label text-xs tabular-nums"
-          />
-        }
-        side="top"
-        label={label}
-      >
-        <BotIcon aria-hidden className="size-3 shrink-0 text-icon-muted" />
-        {agents.length}
-      </SharedTooltipTrigger>
-    );
-  }
   const hidden = agents.length - SUBAGENT_STACK_LIMIT;
   return (
     <span role="img" aria-label={label} className="inline-flex shrink-0 items-center -space-x-1">
@@ -1248,7 +1227,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   };
   const handleLeadKeyDownCapture = (event: ReactKeyboardEvent) => {
     if (
-      !props.leadDetails ||
+      !props.leadDetails?.onToggle ||
       event.target !== event.currentTarget ||
       event.defaultPrevented ||
       event.nativeEvent.isComposing ||
@@ -1595,7 +1574,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <ThreadLinkBadge
       control={
         <InlineButton
-          className={isOrdinaryFolderRow ? "min-w-0 shrink" : undefined}
           aria-label={issueLabel}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => {
@@ -1684,9 +1662,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       />
     );
   // A worktree's own icon names its branch too, so icon only keeps it for worktree threads.
-  const compactBranchClassName = isOrdinaryFolderRow
-    ? "inline-flex min-w-0 shrink-[100] items-center truncate"
-    : "inline-flex shrink-0 items-center";
+  const compactBranchClassName = "inline-flex shrink-0 items-center";
   const compactBranch = checkoutThread.worktreePath?.trim() ? (
     <span className={compactBranchClassName}>
       <ThreadWorktreeIndicator thread={checkoutThread} />
@@ -1710,7 +1686,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <SidebarProviderStack
       thread={thread}
       providerEntryByInstanceId={props.providerEntryByInstanceId}
-      currentOnly={isOrdinaryFolderRow}
     />
   );
   const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
@@ -1726,28 +1701,20 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   )}`;
   const subagentsBadge =
     thread.activeSubagents.length > 0 ? (
-      <SidebarSubagentStack thread={thread} compact={isOrdinaryFolderRow} />
+      <SidebarSubagentStack thread={thread} />
     ) : runningSubagents > 0 ? (
       <SharedTooltipTrigger
         render={
           <span
             role="img"
             aria-label={subagentsLabel}
-            className={cn(
-              "inline-flex items-center text-secondary-label text-xs",
-              isOrdinaryFolderRow
-                ? "min-w-0 shrink gap-0.5 truncate tabular-nums"
-                : "shrink-0 gap-1",
-            )}
+            className="inline-flex shrink-0 items-center gap-1 text-xs text-secondary-label"
           />
         }
         side="top"
         label={subagentsLabel}
       >
-        <BotIcon
-          aria-hidden
-          className={cn("shrink-0 text-icon-muted", isOrdinaryFolderRow ? "size-3" : "size-3.5")}
-        />
+        <BotIcon aria-hidden className="size-3.5 shrink-0 text-icon-muted" />
         {runningSubagents}
       </SharedTooltipTrigger>
     ) : null;
@@ -1818,7 +1785,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         return null;
       case "branch":
         if (!checkoutThread.branch) return null;
-        return token.form === "compact" || isOrdinaryFolderRow ? (
+        return token.form === "compact" ? (
           compactBranch
         ) : (
           <span
@@ -1832,27 +1799,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </span>
         );
       case "terminals":
-        return runningTerminalIds.length > 0 ? (
-          isOrdinaryFolderRow ? (
-            <span className="inline-flex min-w-0 shrink items-center overflow-hidden">
-              {terminalStatusIcon}
-            </span>
-          ) : (
-            terminalStatusIcon
-          )
-        ) : null;
+        return runningTerminalIds.length > 0 ? terminalStatusIcon : null;
       case "subagents":
         return subagentsBadge;
       case "pullRequest":
         return prBadge;
       case "issues":
-        return issueBadge && isOrdinaryFolderRow ? (
-          <span className="inline-flex min-w-0 shrink-[100] items-center truncate">
-            {issueBadge}
-          </span>
-        ) : (
-          issueBadge
-        );
+        return issueBadge;
       case "agents":
         return (
           <span aria-hidden className="pointer-events-none inline-flex shrink-0 items-center gap-1">
@@ -1925,9 +1878,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         ? {
             lines: {
               top: [],
-              middle: [...withoutFolderItems(layout[titleLine]), ...otherFolderLinesTokens].filter(
-                (token) => token.id !== "spacer",
-              ),
+              middle: [],
               bottom: [],
             },
             titleLine: "middle",
@@ -2184,6 +2135,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             thread={thread}
             providerEntryByInstanceId={props.providerEntryByInstanceId}
             iconClassName="opacity-90"
+            currentOnly={isOrdinaryFolderRow}
           />
         </span>
       )}
@@ -2497,65 +2449,53 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   const isGeneralThread = props.nestedHub?.kind === "general_thread";
   const folderLeadingStatus = pendingSync ? null : topStatus;
-  const folderLeadingStatusSlot = isGeneralThread
-    ? folderLeadingStatus !== null
-    : isOrdinaryFolderRow;
-  const folderLeadingStatusIcon = folderLeadingStatusSlot ? (
-    <span
-      aria-hidden={folderLeadingStatus === null || undefined}
-      className={cn(
-        "inline-flex size-3.5 shrink-0 items-center justify-center",
-        isOrdinaryFolderRow && "mr-0.5",
-      )}
-    >
-      {folderLeadingStatus !== null ? (
-        isWokeStatus ? (
-          <SharedTooltipTrigger
-            holdPositionOnExit
-            render={
-              <button
-                type="button"
-                aria-label={gt`Dismiss Woke notification`}
-                onClick={handleAcknowledgeWokeClick}
-                className={cn(
-                  "inline-flex shrink-0 cursor-pointer items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                  folderLeadingStatus.className,
-                )}
-              />
-            }
-            label={<T>Dismiss Woke notification</T>}
-          >
-            <TopStatusIcon icon="woke" className="size-3.5" />
-          </SharedTooltipTrigger>
-        ) : (
-          <SharedTooltipTrigger
-            render={
-              <span
-                role="img"
-                aria-label={folderLeadingStatus.label}
-                className={cn("inline-flex shrink-0 items-center", folderLeadingStatus.className)}
-              />
-            }
-            label={
-              leadOrChildDurationStart !== null ? (
-                <span className="inline-flex items-center gap-1">
-                  {folderLeadingStatus.label}
-                  <WorkingDuration
-                    environmentId={thread.environmentId}
-                    startedAt={leadOrChildDurationStart}
-                  />
-                </span>
-              ) : (
-                folderLeadingStatus.label
-              )
-            }
-          >
-            <TopStatusIcon icon={folderLeadingStatus.icon} className="size-3.5" />
-          </SharedTooltipTrigger>
-        )
-      ) : null}
-    </span>
-  ) : null;
+  const folderLeadingStatusIcon =
+    (isGeneralThread || isOrdinaryFolderRow) && folderLeadingStatus !== null ? (
+      isWokeStatus ? (
+        <SharedTooltipTrigger
+          holdPositionOnExit
+          render={
+            <button
+              type="button"
+              aria-label={gt`Dismiss Woke notification`}
+              onClick={handleAcknowledgeWokeClick}
+              className={cn(
+                "inline-flex shrink-0 cursor-pointer items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                folderLeadingStatus.className,
+              )}
+            />
+          }
+          label={<T>Dismiss Woke notification</T>}
+        >
+          <TopStatusIcon icon="woke" className="size-3.5" />
+        </SharedTooltipTrigger>
+      ) : (
+        <SharedTooltipTrigger
+          render={
+            <span
+              role="img"
+              aria-label={folderLeadingStatus.label}
+              className={cn("inline-flex shrink-0 items-center", folderLeadingStatus.className)}
+            />
+          }
+          label={
+            leadOrChildDurationStart !== null ? (
+              <span className="inline-flex items-center gap-1">
+                {folderLeadingStatus.label}
+                <WorkingDuration
+                  environmentId={thread.environmentId}
+                  startedAt={leadOrChildDurationStart}
+                />
+              </span>
+            ) : (
+              folderLeadingStatus.label
+            )
+          }
+        >
+          <TopStatusIcon icon={folderLeadingStatus.icon} className="size-3.5" />
+        </SharedTooltipTrigger>
+      )
+    ) : null;
 
   if (props.nested) {
     const depth = props.nestedHub?.depth ?? 1;
@@ -2804,6 +2744,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     const inFolder = inFolderVariant;
     const isDimmedRow = props.dimmed === true && !props.isActive && !isSelected;
     const rightSlotShowsWoke = !isOrdinaryFolderRow && (inFolder ? isWokeStatus : isWoke);
+    const hasRightSlotControls =
+      variantAction === "unsnooze"
+        ? props.snoozeSupported
+        : props.settlementSupported || (variantAction === "settle" && showSnoozeButton);
     return (
       <li
         data-thread-item={threadKey}
@@ -2812,6 +2756,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         className={cn(
           "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(9)]",
           inFolder && "ms-5.5 border-s border-sidebar-border ps-1",
+          isOrdinaryFolderRow && "[contain-intrinsic-size:auto_--spacing(8)]",
           metaLine !== null && multiline && "[contain-intrinsic-size:auto_--spacing(13.5)]",
           sortable?.isDragging && "relative z-20",
         )}
@@ -2836,11 +2781,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 rowSurfaceClassName,
                 multiline
                   ? cn("flex flex-col justify-center py-1.5", inFolder ? "px-2" : "px-2.5")
-                  : cn(
-                      "flex h-9 items-center",
-                      inFolder ? "px-2" : "px-2.5",
-                      isOrdinaryFolderRow ? "gap-1.5" : "gap-2.5",
-                    ),
+                  : isOrdinaryFolderRow
+                    ? "flex h-8 items-center gap-1.5 px-2"
+                    : cn("flex h-9 items-center gap-2.5", inFolder ? "px-2" : "px-2.5"),
                 isDimmedRow && "opacity-55 hover:opacity-100 focus-visible:opacity-100",
               )}
               onClick={handleClick}
@@ -2878,18 +2821,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 ) : null}
               </span>
             )}
-            <div
-              className={cn(
-                "flex min-w-0 flex-1 items-center overflow-hidden",
-                isOrdinaryFolderRow ? "gap-1" : "gap-1.5",
-              )}
-            >
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
               {folderLeadingStatusIcon}
               {draftIndicator}
               {!isRenaming ? inlineHostIcon : null}
               {title}
               {!multiline ? props.leadLabel : null}
-              {isOrdinaryFolderRow || (multiline && !props.leadRelated) ? titleLineItems : null}
+              {multiline && !props.leadRelated ? titleLineItems : null}
               {hostPressureIcon}
               {multiline || isOrdinaryFolderRow || !shows("terminals") ? null : terminalStatusIcon}
               {multiline || isOrdinaryFolderRow || !shows("issues") ? null : issueBadge}
@@ -2904,8 +2842,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             ) : (
               <span
                 className={cn(
-                  "relative ml-auto flex h-6 shrink-0 items-center",
-                  "min-w-8 justify-end",
+                  "group/sidebar-status-slot relative ml-auto flex shrink-0 items-center justify-end",
+                  isOrdinaryFolderRow ? "h-5" : "h-6 min-w-8",
                   props.sweepAction !== null && "hidden",
                   jumpHintLabel && JUMP_HINT_SLOT_CLASS_NAME,
                 )}
@@ -2913,13 +2851,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 <span
                   className={cn(
                     "inline-flex justify-end tabular-nums text-secondary-label transition-opacity",
-                    !rightSlotShowsWoke && "group-any-hover/sidebar-row:opacity-0",
+                    hasRightSlotControls &&
+                      !rightSlotShowsWoke &&
+                      "group-has-[:focus-visible]/sidebar-status-slot:opacity-0 group-any-hover/sidebar-row:opacity-0",
                     // Snooze and Settle are wider than the time, so they take its place instead of
                     // covering the title. Hidden, it must not take their clicks.
                     variantAction === "settle" &&
                       showSnoozeButton &&
                       !rightSlotShowsWoke &&
-                      "group-any-hover/sidebar-row:pointer-events-none group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0",
+                      "group-has-[:focus-visible]/sidebar-status-slot:pointer-events-none group-has-[:focus-visible]/sidebar-status-slot:absolute group-has-[:focus-visible]/sidebar-status-slot:right-0 group-any-hover/sidebar-row:pointer-events-none group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0",
                     // The open menu takes the row's hover, so it holds the label where hover put it.
                     // A Woke label stays in the layout, or the buttons slide from under the pointer.
                     snoozeMenuOpen &&
@@ -2927,7 +2867,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       "pointer-events-none absolute right-0 opacity-0",
                   )}
                 >
-                  {pendingSync ? (
+                  {isOrdinaryFolderRow ? (
+                    topLevelRightCluster
+                  ) : pendingSync ? (
                     <span className="text-xs">
                       <PendingSyncLabel />
                     </span>
@@ -2957,7 +2899,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       }
                       label={props.leadRelated ? wokeLabel : <T>Dismiss Woke notification</T>}
                     />
-                  ) : inFolder && !isOrdinaryFolderRow && topStatus ? (
+                  ) : inFolder && topStatus ? (
                     // Folder rows have no status line, so the status takes the time slot.
                     <span
                       className={cn(

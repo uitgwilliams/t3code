@@ -802,12 +802,13 @@ function useSidebarThreads(input: {
     ) ?? [];
   const leadDisplay = new Map(
     [...leadGroups.byLead].map(([key, group]) => {
-      const expanded = projectExpandedById[`lead:${key}`] ?? false;
+      const desk = deskKeys.has(key);
+      const expanded = !desk && (projectExpandedById[`lead:${key}`] ?? false);
       return [
         key,
         {
           expanded,
-          ...visibleLeadHub(group, {
+          ...visibleLeadHub(desk ? { subagents: [], projectThreads: [] } : group, {
             currentThreadKey: routeThreadKey,
             expanded,
             showAll: showAllLeadKeys.has(key),
@@ -4646,7 +4647,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             lead={lead}
                             leadRowKey={leadRowKey}
                             display={leadDisplay.get(key)!}
-                            onToggle={() => toggleLeadGroup(key)}
+                            onToggle={deskKeys.has(key) ? undefined : () => toggleLeadGroup(key)}
                             onToggleShowAll={() => toggleLeadShowAll(key)}
                             renderLead={(details) =>
                               renderThreadRow(
@@ -4702,7 +4703,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       const renderFolders = (section: ReturnType<typeof sidebarFolderSection>) => {
                         for (const folder of projectFolders ?? []) {
                           if (sidebarFolderSection(folder.group) !== section) continue;
-                          const general = isGeneralFolderGroup(folder.group);
                           const folderRow = sidebarFolderRowId(folder.group.projectKey);
                           const folderEnvironmentIds =
                             folder.generalHosts === null
@@ -4751,7 +4751,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               allThreads={folder.allThreads}
                               hosts={hosts}
                               defaultEnvironmentId={defaultEnvironmentId}
-                              showFolderIcon={general}
                               leadMissing={folder.group.memberProjects.some((project) =>
                                 confirmedMissingLeadProjects.has(
                                   `${project.environmentId}:${project.id}`,
@@ -4995,7 +4994,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               items.push(
                                 <SidebarPmList
                                   key="pm-list"
-                                  heading={gt({ context: "sidebar section" })`PMs`}
                                   order={pmThreads.map(threadShellKey)}
                                   distance={SIDEBAR_DRAG_DISTANCE}
                                   onReorder={handlePmReorder}

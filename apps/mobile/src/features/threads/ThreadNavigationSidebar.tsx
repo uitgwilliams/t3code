@@ -455,7 +455,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       case "v2-shelf-spacer":
         return <ThreadListV2ShelfSpacer store={shelfAnchor.store} />;
       case "v2-section":
-        return <ThreadListV2SectionHeading pms={item.key === "v2-pms"} pane="sidebar" />;
+        return <ThreadListV2SectionHeading pane="sidebar" />;
       case "v2-pending": {
         const pendingScopeKey = scopedProjectKey(
           item.pendingTask.environmentId,

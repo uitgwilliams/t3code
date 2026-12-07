@@ -577,7 +577,7 @@ export interface ThreadListV2SettledShelfListItem {
 }
 
 export type ThreadListV2ListItem<P extends ThreadListPendingTask = ThreadListPendingTask> =
-  | { readonly type: "v2-section"; readonly key: "v2-pms" | "v2-pinned" }
+  | { readonly type: "v2-section"; readonly key: "v2-pinned" }
   | ThreadListV2ThreadListItem
   | ThreadListV2PendingListItem<P>
   | ThreadListV2WorkingShelfListItem
@@ -740,7 +740,7 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
   if (input.showPinnedSections === true) {
     const pms = top.filter(({ item }) => item.leadKind !== undefined);
     const pinned = top.filter(({ item }) => item.leadKind === undefined && item.pinned);
-    if (pms.length > 0) result.push({ type: "v2-section", key: "v2-pms" }, ...pms);
+    result.push(...pms);
     if (pinned.length > 0) result.push({ type: "v2-section", key: "v2-pinned" }, ...pinned);
     result.push(...pendingItems, ...top.slice(pms.length + pinned.length));
   } else {

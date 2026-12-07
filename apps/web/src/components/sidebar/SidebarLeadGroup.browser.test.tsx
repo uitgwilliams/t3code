@@ -4,6 +4,7 @@ import { expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
+import appCss from "../../index.css?inline";
 import { makeThreadFixture } from "../../test-fixtures";
 import { LeadMissingBadge, SidebarLeadGroup } from "./SidebarLeadGroup";
 import {
@@ -293,7 +294,13 @@ it("renders the missing project lead warning", async () => {
   await expect.element(screen.getByText("Lead missing")).toBeVisible();
 });
 
-it("keeps collapsed PM done count visible from typed server outcomes until settled", async () => {
+it("keeps the PM title aligned when the last server outcome settles and the chevron goes away", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+
   const baseLead = makeThreadFixture({
     id: ThreadId.make("test-lead-server-count"),
     title: "G3 PM",
@@ -347,7 +354,7 @@ it("keeps collapsed PM done count visible from typed server outcomes until settl
             onToggle={() => {}}
             onToggleShowAll={() => {}}
             renderLead={({ toggle, summary }) => (
-              <li>
+              <li className="flex items-center gap-1.5">
                 {toggle}
                 <span>{lead.title}</span>
                 {summary}
@@ -366,8 +373,14 @@ it("keeps collapsed PM done count visible from typed server outcomes until settl
   await expect.element(summary).toBeVisible();
   expect(summary.element().querySelectorAll("svg")).toHaveLength(2);
   expect(summary.element().textContent).toBe("");
+  const toggle = screen.getByRole("button", { name: "Toggle project lead group" });
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+  const title = screen.getByText(baseLead.title).element();
+  const titleLeft = title.getBoundingClientRect().left;
   await screen.getByRole("button", { name: "Settle all" }).click();
-  await expect.element(screen.getByRole("img", { name: "2 done" })).not.toBeInTheDocument();
+  await expect.element(summary).not.toBeInTheDocument();
+  await expect.element(toggle).not.toBeInTheDocument();
+  expect(title.getBoundingClientRect().left).toBe(titleLeft);
 });
 
 const pm = makeThreadFixture({ id: ThreadId.make("completion-pm"), runtime: null });
