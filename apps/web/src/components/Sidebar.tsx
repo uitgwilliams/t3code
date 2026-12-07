@@ -4745,7 +4745,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         folderRow?: string,
                         inShelf = true,
                         hideHostIcon = false,
-                        generalHost?: { hasHostHeader: boolean; online: boolean },
+                        generalHost?: { online: boolean },
                       ) => {
                         const key = projectLeadThreadKey(thread);
                         const group = byLead.get(key);
@@ -4772,7 +4772,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             );
                           const display = subagentGroups.displayByParent.get(key);
                           if (!display) return renderParent();
-                          const parentDepth = generalHost?.hasHostHeader ? 2 : folderRow ? 1 : 0;
+                          const parentDepth = folderRow ? 1 : 0;
                           return (
                             <SidebarThreadSubagentGroup
                               key={key}
@@ -4978,7 +4978,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     : "active";
                                 items.push(
                                   renderLeadAwareRow(thread, section, hostParentRow, true, false, {
-                                    hasHostHeader: showHostHeader,
                                     online: host.online,
                                   }),
                                 );

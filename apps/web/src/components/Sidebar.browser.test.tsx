@@ -6095,13 +6095,10 @@ describe("ordinary thread subagents in the sidebar", () => {
       const leafTitle = screen.getByText(leaf.title, { exact: true });
       expect(parentRow).toHaveAttribute("aria-expanded", "true");
       expect(row(worker)).toHaveAttribute("data-sidebar-parent", parentKey);
-      expect(row(worker)).toHaveAttribute(
-        "data-nesting-depth",
-        layout === "multi General" ? "3" : "2",
-      );
+      expect(row(worker)).toHaveAttribute("data-nesting-depth", "2");
       expect(row(deepest)).toHaveAttribute("data-visual-depth", "3");
       expect(row(deepest).querySelector('[data-testid="subagent-depth-chip"]')).toHaveTextContent(
-        layout === "multi General" ? "L5" : "L4",
+        "L4",
       );
       const parentIcon = parentRow.querySelector<SVGElement>(
         "[data-aggregate-title-slot] [role=img] svg",

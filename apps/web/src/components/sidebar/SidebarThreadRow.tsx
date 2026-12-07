@@ -2772,7 +2772,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             <div className="flex h-5 min-w-0 items-center gap-1.5">
               <div
                 data-aggregate-title-slot={subagentDetails ? "" : undefined}
-                className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
+                className={cn(
+                  "flex min-w-0 flex-1 items-center gap-1.5",
+                  !subagentDetails && "overflow-hidden",
+                )}
               >
                 {pinnedLeadingSlot}
                 {draftIndicator}
