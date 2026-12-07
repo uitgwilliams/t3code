@@ -92,11 +92,16 @@ describe("html preview lane", () => {
       ...options,
     });
   it("widens around a chat column that stays where it was", () => {
-    const result = wide(1600);
+    const result = wide(1600, { detailsCard: null });
+    expect(result.chat).toEqual({ left: 432, width: 736, insetStart: 0, insetEnd: 0 });
     expect(result.chat).toEqual(wide(1600, {}, 736).chat);
     expect(result.htmlPreview).toEqual({ left: 224, width: 1152 });
     expect(wide(1200).htmlPreview).toEqual({ left: 48, width: 1104 });
     expect(wide(1600, {}, 1600).htmlPreview).toEqual({ left: 48, width: 1504 });
+  });
+  it("centers a wide preview in the lane beside the card", () => {
+    const result = wide(1800, { detailsCard: { left: 1508, right: 1788, bottom: 400 } });
+    expect(result.htmlPreview).toEqual({ left: 178, width: 1152 });
   });
 });
 
@@ -109,8 +114,9 @@ describe("workspace card beside chat", () => {
       detailsCard: { left: width - 292, right: width - 12, bottom: 400 },
       preview: player,
     });
-  it("keeps chat centered while the card fits beside it", () => {
-    expect(withCard(1500).chat).toEqual({ left: 382, width: 736, insetStart: 0, insetEnd: 0 });
+  it("centers chat in the lane beside the card", () => {
+    expect(withCard(1500).chat).toEqual({ left: 236, width: 736, insetStart: 0, insetEnd: 292 });
+    expect(withCard(1124).chat).toEqual({ left: 48, width: 736, insetStart: 0, insetEnd: 292 });
   });
   it("narrows chat only after it reaches the left padding", () => {
     expect(withCard(1108).chat).toMatchObject({ left: 48, width: 736 });
