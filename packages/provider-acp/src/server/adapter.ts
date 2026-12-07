@@ -2636,7 +2636,6 @@ const emptySnapshotState = (): SnapshotMessageState => ({
 
 /** How long a Stop waits for the agent to confirm before the user is offered Force stop. */
 const ACP_STOP_CONFIRM_TIMEOUT_MS = 10_000;
-const ACP_BLOCKED_PROMPT_CANCEL_TIMEOUT = "5 seconds";
 const TOOL_UPDATE_PERSIST_EVERY = 10;
 
 // Agents can resend whole calls while streaming arguments.
@@ -8528,11 +8527,118 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         );
 
         /**
+         * A permission or question can open between a steer's admission check and its prompt.
+         * The steer then stays unread until that request is answered and is sent again; nothing
+         * is cancelled. A refusal for a request this adapter does not hold is retried once, then
+         * fails the prompt into blocked-agent recovery.
+         */
+        const sendSteerWhenAnswered = <A>(
+          turn: ActiveAcpTurn,
+          prompt: () => Effect.Effect<A, EffectAcpErrors.AcpError>,
+          superseded: () => boolean,
+          unheldRefusals = 0,
+        ): Effect.Effect<A, EffectAcpErrors.AcpError> => {
+          const stopped = () => turn.interrupted || turn.finalized || superseded();
+          const answered: Effect.Effect<void> = Effect.sleep(ACP_BUSY_PROMPT_RETRY_INTERVAL).pipe(
+            Effect.andThen(holdsOpenAgentRequest),
+            Effect.flatMap((held) => (held && !stopped() ? answered : Effect.void)),
+          );
+          return prompt().pipe(
+            Effect.catchIf(
+              (error) => flavor.promptBlockedByOpenRequest?.(error) === true && !stopped(),
+              (error) =>
+                holdsOpenAgentRequest.pipe(
+                  Effect.flatMap((held) =>
+                    !held && unheldRefusals > 0
+                      ? Effect.fail(error)
+                      : answered.pipe(
+                          Effect.andThen(
+                            Effect.suspend(() =>
+                              stopped()
+                                ? Effect.fail(error)
+                                : sendSteerWhenAnswered(
+                                    turn,
+                                    prompt,
+                                    superseded,
+                                    held ? 0 : unheldRefusals + 1,
+                                  ),
+                            ),
+                          ),
+                        ),
+                  ),
+                ),
+            ),
+          );
+        };
+
+        // Prompt admission waits while a blocked agent is being released or retired.
+        let runtimeRecoveries = 0;
+        let runtimeRecovered = Deferred.makeUnsafe<void>();
+        const endRuntimeRecovery = Effect.suspend(() => {
+          runtimeRecoveries -= 1;
+          if (runtimeRecoveries > 0) return Effect.void;
+          const recovered = runtimeRecovered;
+          runtimeRecovered = Deferred.makeUnsafe<void>();
+          return Deferred.succeed(recovered, undefined).pipe(Effect.asVoid);
+        });
+        const awaitRuntimeRecovery: Effect.Effect<void> = Effect.suspend(() =>
+          runtimeRecoveries === 0
+            ? Effect.void
+            : Deferred.await(runtimeRecovered).pipe(Effect.andThen(awaitRuntimeRecovery)),
+        );
+        type BlockedAgent = {
+          readonly runtime: AcpSessionRuntime.AcpSessionRuntime["Service"];
+          readonly scope: Scope.Closeable | undefined;
+          readonly generation: number;
+        };
+        /** Starts a recovery of the current runtime; the caller must end it with endRuntimeRecovery. */
+        const captureBlockedAgent = Ref.get(runtimeCallbackGeneration).pipe(
+          Effect.map((generation): BlockedAgent => {
+            runtimeRecoveries += 1;
+            return { runtime, scope: runtimeScope, generation };
+          }),
+        );
+
+        /**
+         * Kills an agent that stays blocked and fails the turn it was running, so the next turn
+         * starts on a fresh runtime. A newer runtime than the captured one is left alone.
+         */
+        const retireBlockedAgent = Effect.fnUntraced(function* (agent: BlockedAgent) {
+          const retired = yield* runRuntimeCallbackAtGeneration(
+            agent.generation,
+            Effect.gen(function* () {
+              if (runtime !== agent.runtime) return false;
+              yield* quarantineNativeTransportAtGeneration(agent.generation);
+              yield* advanceRuntimeCallbackGeneration;
+              yield* requireRuntimeRestart;
+              yield* clearTerminatedBackgroundWork();
+              const context = yield* Ref.get(activeTurn);
+              if (context !== null && !context.finalized) {
+                if (!context.interrupted) {
+                  yield* terminalizeOpenForegroundTools(context, "failed");
+                  yield* terminalizeOpenSubagents(context, "failed");
+                }
+                yield* finalizeTurn(
+                  context,
+                  context.interrupted ? "interrupted" : "failed",
+                  makeProviderFailure({ class: "transport_error" }),
+                );
+              }
+              return true;
+            }),
+          );
+          if (Option.getOrElse(retired, () => false) && agent.scope !== undefined) {
+            yield* Scope.close(agent.scope, Exit.void).pipe(Effect.ignore);
+          }
+        });
+
+        /**
          * An agent left waiting on a permission or question refuses every later prompt, so this
-         * sends the cancelled answers and session/cancel, and replaces the agent when either is
+         * sends the cancelled answers and session/cancel, and retires the agent when either is
          * unconfirmed. Callers must not hold the callback permit: request handlers take it to reply.
          */
         const releaseBlockedAgent = Effect.fnUntraced(function* (
+          agent: BlockedAgent,
           requests: ReadonlyArray<PendingRuntimeRequest>,
           options: { readonly cancelPrompt: boolean } = { cancelPrompt: true },
         ) {
@@ -8545,14 +8651,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             (yield* Effect.forEach(acknowledgements, ([, acknowledgement]) =>
               Deferred.await(acknowledgement).pipe(Effect.exit),
             )).every(Exit.isSuccess);
+          if (
+            runtime !== agent.runtime ||
+            (yield* Ref.get(runtimeCallbackGeneration)) !== agent.generation
+          ) {
+            return;
+          }
+          // The runtime bounds its own cancel and stops the agent when the cancel goes unanswered.
           const cancelled =
-            !options.cancelPrompt ||
-            (yield* runtime.cancel.pipe(
-              Effect.timeoutOption(ACP_BLOCKED_PROMPT_CANCEL_TIMEOUT),
-              Effect.map(Option.isSome),
-              Effect.catchCause(() => Effect.succeed(false)),
-            ));
-          if (!answered || !cancelled) yield* requireRuntimeRestart;
+            !options.cancelPrompt || Exit.isSuccess(yield* Effect.exit(agent.runtime.cancel));
+          if (!answered || !cancelled) yield* retireBlockedAgent(agent);
         });
 
         const mutateCarryoverSubagentStatus = Effect.fnUntraced(function* (
@@ -11443,16 +11551,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if (!blockedByRequest && !(yield* holdsOpenAgentRequest)) return null;
                   // The agent waits on a request this adapter no longer holds open.
                   if (blockedByRequest) yield* requireRuntimeRestart;
-                  return yield* cancelPendingRuntimeRequests();
+                  const agent = yield* captureBlockedAgent;
+                  return { agent, requests: yield* cancelPendingRuntimeRequests() };
                 }),
               ).pipe(
-                Effect.flatMap((cancelled) =>
-                  Option.isSome(cancelled) && cancelled.value !== null
-                    ? releaseBlockedAgent(cancelled.value)
-                    : Effect.void,
-                ),
-                Effect.andThen(
-                  runRuntimeCallbackAtGeneration(
+                Effect.flatMap((blocked) => {
+                  const finalizeFailedPrompt = runRuntimeCallbackAtGeneration(
                     settle.generation,
                     Effect.gen(function* () {
                       rollbackOfferedAppContext();
@@ -11499,8 +11603,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         ),
                       );
                     }),
-                  ),
-                ),
+                  );
+                  return Option.isSome(blocked) && blocked.value !== null
+                    ? releaseBlockedAgent(blocked.value.agent, blocked.value.requests).pipe(
+                        Effect.andThen(finalizeFailedPrompt),
+                        Effect.ensuring(endRuntimeRecovery),
+                      )
+                    : finalizeFailedPrompt;
+                }),
                 Effect.asVoid,
               );
             }),
@@ -11510,6 +11620,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const startTurnUnlocked = Effect.fn("AcpAdapterV2.startTurn")(
           function* (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) {
             yield* awaitRuntimeTeardown();
+            yield* awaitRuntimeRecovery;
             const existing = yield* Ref.get(activeTurn);
             if (existing !== null) {
               return yield* new ProviderAdapter.ProviderAdapterProtocolError({
@@ -11520,16 +11631,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             // With no turn to answer them, open requests are left over from a failed turn, and
             // the agent refuses this prompt until they are released.
-            const leftoverRequests = yield* runtimeCallbackPermit.withPermit(
+            const leftover = yield* runtimeCallbackPermit.withPermit(
               Ref.get(pendingRuntimeRequests).pipe(
                 Effect.flatMap((pending) =>
                   pending.size === 0
-                    ? Effect.succeed([])
-                    : cancelPendingRuntimeRequests({ stopMcpCalls: false }),
+                    ? Effect.succeed(null)
+                    : Effect.all({
+                        agent: captureBlockedAgent,
+                        requests: cancelPendingRuntimeRequests({ stopMcpCalls: false }),
+                      }),
                 ),
               ),
             );
-            if (leftoverRequests.length > 0) yield* releaseBlockedAgent(leftoverRequests);
+            if (leftover !== null) {
+              yield* releaseBlockedAgent(leftover.agent, leftover.requests).pipe(
+                Effect.ensuring(endRuntimeRecovery),
+              );
+            }
             useProviderThreadIdentity(turnInput.providerThread);
             // load/resume can invoke client methods; install the incoming policy before activation.
             latestRuntimePolicy = turnInput.runtimePolicy;
@@ -12008,7 +12126,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 });
               }
               // The agent rejects a prompt while it waits on an answer; the message waits for the run.
-              if (yield* holdsOpenAgentRequest) {
+              if (runtimeRecoveries > 0 || (yield* holdsOpenAgentRequest)) {
                 return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
                   driver,
                   providerThreadId: turnInput.providerThread.id,
@@ -12159,47 +12277,52 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       sendPromptWhenIdle(
                         context,
                         () =>
-                          runPromptAttempt({
-                            prompt: steerPrompt,
-                            ...(steerMeta === undefined ? {} : { _meta: steerMeta }),
-                          }).pipe(
-                            // The turn ended before it took the steer, so it starts the next
-                            // prompt, unless Stop or a later steer came first.
-                            Effect.catchIf(
-                              (error) =>
-                                steerMeta !== undefined &&
-                                error._tag === "AcpRequestError" &&
-                                error.code === -32600 &&
-                                !context.interrupted &&
-                                !context.finalized &&
-                                !superseded(),
-                              () => runPromptAttempt({ prompt: steerPrompt }),
-                            ),
-                            Effect.tapError(() =>
-                              trackedSteer !== undefined
-                                ? runRuntimeCallbackAtGeneration(
-                                    generation,
-                                    Effect.gen(function* () {
-                                      trackedSteer.attemptDispatched = null;
-                                      // Output from an earlier reply may have released this steer
-                                      // while its rejected RPC was in flight: revert it to pending
-                                      // so a retry or failed settlement still accounts for it.
-                                      if (
-                                        context.finalized ||
-                                        superseded() ||
-                                        !trackedSteer.released
+                          sendSteerWhenAnswered(
+                            context,
+                            () =>
+                              runPromptAttempt({
+                                prompt: steerPrompt,
+                                ...(steerMeta === undefined ? {} : { _meta: steerMeta }),
+                              }).pipe(
+                                // The turn ended before it took the steer, so it starts the next
+                                // prompt, unless Stop or a later steer came first.
+                                Effect.catchIf(
+                                  (error) =>
+                                    steerMeta !== undefined &&
+                                    error._tag === "AcpRequestError" &&
+                                    error.code === -32600 &&
+                                    !context.interrupted &&
+                                    !context.finalized &&
+                                    !superseded(),
+                                  () => runPromptAttempt({ prompt: steerPrompt }),
+                                ),
+                                Effect.tapError(() =>
+                                  trackedSteer !== undefined
+                                    ? runRuntimeCallbackAtGeneration(
+                                        generation,
+                                        Effect.gen(function* () {
+                                          trackedSteer.attemptDispatched = null;
+                                          // Output from an earlier reply may have released this steer
+                                          // while its rejected RPC was in flight: revert it to pending
+                                          // so a retry or failed settlement still accounts for it.
+                                          if (
+                                            context.finalized ||
+                                            superseded() ||
+                                            !trackedSteer.released
+                                          )
+                                            return;
+                                          trackedSteer.released = false;
+                                          trackedSteer.pendingEmitted = false;
+                                          if (!context.pendingPromptSteers.includes(trackedSteer)) {
+                                            context.pendingPromptSteers.push(trackedSteer);
+                                          }
+                                          yield* emitPendingSteer(context, trackedSteer);
+                                        }),
                                       )
-                                        return;
-                                      trackedSteer.released = false;
-                                      trackedSteer.pendingEmitted = false;
-                                      if (!context.pendingPromptSteers.includes(trackedSteer)) {
-                                        context.pendingPromptSteers.push(trackedSteer);
-                                      }
-                                      yield* emitPendingSteer(context, trackedSteer);
-                                    }),
-                                  )
-                                : Effect.void,
-                            ),
+                                    : Effect.void,
+                                ),
+                              ),
+                            superseded,
                           ),
                         superseded,
                       ).pipe(
@@ -13032,7 +13155,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                           yield* runtime.cancel;
                         } else if (settledSoftInterrupt && cancelledRequests.length > 0) {
                           // Without session/cancel, only the cancelled answers release the agent.
-                          yield* releaseBlockedAgent(cancelledRequests, { cancelPrompt: false });
+                          const agent =
+                            yield* runtimeCallbackPermit.withPermit(captureBlockedAgent);
+                          yield* releaseBlockedAgent(agent, cancelledRequests, {
+                            cancelPrompt: false,
+                          }).pipe(Effect.ensuring(endRuntimeRecovery));
                         }
                         if (restartRuntime && flavor.restartRuntimeAfterInterrupt === true) {
                           yield* requireRuntimeRestart;
@@ -13132,7 +13259,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   yield* Deferred.await(pending.nativeResponseAcknowledgement).pipe(
                     // The agent never got the answer and keeps waiting, refusing later prompts.
                     Effect.tapError(() =>
-                      releaseBlockedAgent([]).pipe(Effect.andThen(requireRuntimeRestart)),
+                      runtimeCallbackPermit.withPermit(captureBlockedAgent).pipe(
+                        Effect.flatMap((agent) =>
+                          agent.generation === pending.generation
+                            ? releaseBlockedAgent(agent, []).pipe(
+                                Effect.andThen(requireRuntimeRestart),
+                              )
+                            : Effect.void,
+                        ),
+                        Effect.ensuring(endRuntimeRecovery),
+                      ),
                     ),
                   );
                 }).pipe(Effect.ensuring(runtimeTransitionPermit.release(1)));

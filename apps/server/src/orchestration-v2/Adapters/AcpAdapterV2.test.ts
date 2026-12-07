@@ -7232,6 +7232,96 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("retires an agent that never got its answer so the next turn starts", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* bundledMockAgentPath;
+      const instanceId = ProviderInstanceId.make("acp-lost-answer");
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner,
+            mockAgentPath,
+            cancelBehavior: "wait-for-prompt",
+            // The first agent asks for an edit, then never finishes its prompt, even on cancel.
+            environment: (ordinal) =>
+              ordinal === 1 ? { T3_ACP_EMIT_EDIT_UPDATES_THEN_REQUEST: "[]" } : {},
+            // The answer is written, but its acknowledgement never reaches the adapter.
+            wrapOutgoingResponse: () => () => Effect.void,
+          }),
+        },
+        selfInvocation,
+      });
+      const threadId = ThreadId.make("thread-acp-lost-answer");
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-lost-answer"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      const nextTerminal = runtime.events.pipe(
+        Stream.filter((event) => event.type === "turn.terminal"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      // Real agent I/O interleaves with the test clock, so advance it until the work settles.
+      const withAdvancingClock = <A, E>(effect: Effect.Effect<A, E>) =>
+        Effect.gen(function* () {
+          const fiber = yield* effect.pipe(Effect.forkScoped({ startImmediately: true }));
+          // oxlint-disable-next-line t3code/no-polling-loop-in-tests -- Steps the test clock past timers armed only after real agent I/O; each step advances it regardless of host load.
+          for (let step = 0; step < 120 && fiber.pollUnsafe() === undefined; step++) {
+            yield* TestClock.adjust("1 second");
+            yield* Effect.sleep("20 millis").pipe(TestClock.withLive);
+          }
+          return yield* Fiber.join(fiber);
+        });
+
+      yield* runtime.startTurn(
+        makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now }),
+      );
+      const pending = Option.getOrThrow(
+        yield* runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+          ),
+          Stream.runHead,
+        ),
+      );
+      if (pending.type !== "runtime_request.updated") return assert.fail("expected a request");
+      const responded = yield* withAdvancingClock(
+        runtime
+          .respondToRuntimeRequest({ requestId: pending.runtimeRequest.id, decision: "accept" })
+          .pipe(Effect.flip),
+      );
+      assert.equal(responded._tag, "ProviderAdapterRuntimeRequestResponseError");
+      const failed = yield* nextTerminal;
+      assert.equal(failed.type === "turn.terminal" && failed.status, "failed");
+
+      yield* runtime.startTurn(
+        makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal: 2 }),
+      );
+      const completed = yield* withAdvancingClock(nextTerminal);
+      assert.equal(completed.type === "turn.terminal" && completed.status, "completed");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live("asks form fields with their fixed choices and answers in the declared types", () =>
     Effect.gen(function* () {
       const { questions, response } = yield* runFormElicitation({

@@ -4020,7 +4020,7 @@ describe("AntigravityAdapterV2 prompts while the agent waits on an answer", () =
           initialToolCalls: [],
           firstPromptEnd: Effect.never,
           onSteerPrompt: ({ attempt }) =>
-            attempt === 1
+            attempt <= 2
               ? Effect.fail(blockedPromptError)
               : Effect.succeed({ stopReason: "end_turn" as const }),
         },
@@ -4031,7 +4031,10 @@ describe("AntigravityAdapterV2 prompts while the agent waits on an answer", () =
       if (turn?.type !== "provider_turn.updated") return assert.fail("the turn must start");
 
       yield* steer(opened, turn.providerTurn.id);
-      const failed = (yield* opened.throughTerminal).at(-1);
+      const run = yield* opened.throughTerminal.pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.lengthOf(opened.prompts, 3, "the steer is retried once before the agent is replaced");
+      const failed = (yield* Fiber.join(run)).at(-1);
       assert.equal(failed?.type === "turn.terminal" && failed.status, "failed");
       assert.equal(opened.cancels(), 1, "the agent is told to drop its blocked prompt");
 
@@ -4042,6 +4045,111 @@ describe("AntigravityAdapterV2 prompts while the agent waits on an answer", () =
       );
       yield* TestClock.adjust("10 seconds");
       const completed = (yield* Fiber.join(next)).at(-1);
+      assert.equal(completed?.type === "turn.terminal" && completed.status, "completed");
+    }).pipe(Effect.provide(layerSession)),
+  );
+  it.effect("keeps the run and its request when a permission opens as a steer is sent", () =>
+    Effect.gen(function* () {
+      const answered = yield* Deferred.make<void>();
+      const refuse = yield* Deferred.make<void>();
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {
+          runtimeMode: "approval-required",
+          initialToolCalls: [],
+          firstPromptEnd: Deferred.await(answered).pipe(
+            Effect.as({ stopReason: "end_turn" as const }),
+          ),
+          onSteerPrompt: ({ attempt }) =>
+            attempt === 1
+              ? Deferred.await(refuse).pipe(Effect.andThen(Effect.fail(blockedPromptError)))
+              : Effect.succeed({ stopReason: "end_turn" as const }),
+        },
+      );
+      yield* opened.startTurn(1, false);
+      const started = yield* opened.until((event) => event.type === "provider_turn.updated");
+      const turn = started.at(-1);
+      if (turn?.type !== "provider_turn.updated") return assert.fail("the turn must start");
+
+      yield* steer(opened, turn.providerTurn.id);
+      const permission = yield* askToDeploy(opened);
+      const request = yield* pendingRequest(opened);
+      yield* Deferred.succeed(refuse, undefined);
+      yield* TestClock.adjust("5 seconds");
+      assert.lengthOf(opened.prompts, 2, "the refused steer waits for the answer");
+      assert.equal(opened.cancels(), 0);
+
+      yield* opened.session.respondToRuntimeRequest({ requestId: request.id, decision: "accept" });
+      assert.deepEqual(yield* Fiber.join(permission), {
+        outcome: { outcome: "selected", optionId: "allow" },
+      });
+      yield* TestClock.adjust("1 second");
+      assert.lengthOf(opened.prompts, 3, "the steer is sent again once the request is answered");
+      yield* Deferred.succeed(answered, undefined);
+      const terminal = yield* opened.throughTerminal.pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      const status = (yield* Fiber.join(terminal)).at(-1);
+      assert.equal(status?.type === "turn.terminal" && status.status, "completed");
+      assert.equal(opened.cancels(), 0);
+      assert.equal(opened.runtimeStarts(), 1);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("holds new prompts while a blocked agent is released and spares a newer agent", () =>
+    Effect.gen(function* () {
+      const failPrompt = yield* Deferred.make<void>();
+      const cancelReached = yield* Deferred.make<void>();
+      const cancelFails = yield* Deferred.make<void>();
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {
+          initialToolCalls: [],
+          firstPromptEnd: Deferred.await(failPrompt).pipe(
+            Effect.andThen(Effect.fail(blockedPromptError)),
+          ),
+          cancel: Deferred.succeed(cancelReached, undefined).pipe(
+            Effect.andThen(Deferred.await(cancelFails)),
+            Effect.andThen(
+              Effect.fail(
+                new EffectAcpErrors.AcpTransportError({ detail: "pipe closed", cause: "test" }),
+              ),
+            ),
+          ),
+          onSteerPrompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
+        },
+      );
+      yield* opened.startTurn(1, false);
+      const started = yield* opened.until((event) => event.type === "provider_turn.updated");
+      const turn = started.at(-1);
+      if (turn?.type !== "provider_turn.updated") return assert.fail("the turn must start");
+      yield* Deferred.succeed(failPrompt, undefined);
+      yield* Deferred.await(cancelReached);
+
+      const declined = yield* steer(opened, turn.providerTurn.id).pipe(Effect.flip);
+      assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+      // A snapshot read replaces the agent while the old one's cancel is still out.
+      yield* opened.session.readThreadSnapshot({ providerThread: opened.providerThread });
+      assert.equal(opened.runtimeStarts(), 2);
+      const next = yield* opened
+        .startTurn(2, false)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.isUndefined(next.pollUnsafe(), "the next turn waits for the release");
+
+      yield* Deferred.succeed(cancelFails, undefined);
+      yield* Fiber.join(next);
+      assert.equal(opened.runtimeStarts(), 2, "the stale release leaves the newer agent running");
+      const failed = (yield* opened.throughTerminal).at(-1);
+      assert.equal(failed?.type === "turn.terminal" && failed.status, "failed");
+      const run = yield* opened.throughTerminal.pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* TestClock.adjust("10 seconds");
+      const completed = (yield* Fiber.join(run)).at(-1);
       assert.equal(completed?.type === "turn.terminal" && completed.status, "completed");
     }).pipe(Effect.provide(layerSession)),
   );
