@@ -820,6 +820,8 @@ export interface AcpAdapterV2Flavor {
   readonly restartRuntimeAfterInterrupt?: boolean;
   /** Prompt failures after which the agent process keeps failing until replaced. */
   readonly restartRuntimeAfterPromptError?: (error: unknown) => boolean;
+  /** The agent refused a prompt because its running prompt waits on an unanswered request. */
+  readonly promptBlockedByOpenRequest?: (error: unknown) => boolean;
   readonly restartRuntimeOnEveryInterrupt?: boolean;
   readonly terminateRuntimeProcessGroupOnInterrupt?: boolean;
   readonly preserveRuntimeOnSettledInterrupt?: boolean;
@@ -2634,6 +2636,7 @@ const emptySnapshotState = (): SnapshotMessageState => ({
 
 /** How long a Stop waits for the agent to confirm before the user is offered Force stop. */
 const ACP_STOP_CONFIRM_TIMEOUT_MS = 10_000;
+const ACP_BLOCKED_PROMPT_CANCEL_TIMEOUT = "5 seconds";
 const TOOL_UPDATE_PERSIST_EVERY = 10;
 
 // Agents can resend whole calls while streaming arguments.
@@ -8471,7 +8474,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             [...current.values()],
             new Map<string, PendingRuntimeRequest>(),
           ]);
-          if (requests.length === 0) return;
+          if (requests.length === 0) return requests;
 
           const now = yield* DateTime.now;
           yield* Effect.forEach(
@@ -8515,6 +8518,41 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }),
             { concurrency: 1, discard: true },
           );
+          return requests;
+        });
+
+        const holdsOpenAgentRequest = Effect.suspend(() =>
+          agentRequests.size > 0
+            ? Effect.succeed(true)
+            : Ref.get(pendingRuntimeRequests).pipe(Effect.map((pending) => pending.size > 0)),
+        );
+
+        /**
+         * An agent left waiting on a permission or question refuses every later prompt, so this
+         * sends the cancelled answers and session/cancel, and replaces the agent when either is
+         * unconfirmed. Callers must not hold the callback permit: request handlers take it to reply.
+         */
+        const releaseBlockedAgent = Effect.fnUntraced(function* (
+          requests: ReadonlyArray<PendingRuntimeRequest>,
+          options: { readonly cancelPrompt: boolean } = { cancelPrompt: true },
+        ) {
+          const acknowledgements = requests.map(
+            (request) =>
+              [request.transportRequestId, request.nativeResponseAcknowledgement] as const,
+          );
+          const answered =
+            (yield* awaitNativeResponseAcknowledgements(acknowledgements)) &&
+            (yield* Effect.forEach(acknowledgements, ([, acknowledgement]) =>
+              Deferred.await(acknowledgement).pipe(Effect.exit),
+            )).every(Exit.isSuccess);
+          const cancelled =
+            !options.cancelPrompt ||
+            (yield* runtime.cancel.pipe(
+              Effect.timeoutOption(ACP_BLOCKED_PROMPT_CANCEL_TIMEOUT),
+              Effect.map(Option.isSome),
+              Effect.catchCause(() => Effect.succeed(false)),
+            ));
+          if (!answered || !cancelled) yield* requireRuntimeRestart;
         });
 
         const mutateCarryoverSubagentStatus = Effect.fnUntraced(function* (
@@ -11387,64 +11425,85 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 Effect.asVoid,
               ),
             ),
-            Effect.catchCause((cause) =>
-              runRuntimeCallbackAtGeneration(
+            Effect.catchCause((cause) => {
+              const error = Cause.findError(cause);
+              const failure = Cause.squash(cause);
+              // Native close rejects prompts cancelled before insertion with -32800.
+              const isInterrupted = () =>
+                context.interrupted ||
+                (pendingStopCloseTurn === context &&
+                  Result.isSuccess(error) &&
+                  error.success._tag === "AcpRequestError" &&
+                  error.success.code === -32800);
+              const blockedByRequest = flavor.promptBlockedByOpenRequest?.(failure) === true;
+              return runRuntimeCallbackAtGeneration(
                 settle.generation,
                 Effect.gen(function* () {
-                  rollbackOfferedAppContext();
-                  if (context.finalized || superseded()) return;
-                  const error = Cause.findError(cause);
-                  // Native close rejects prompts cancelled before insertion with -32800.
-                  const interrupted =
-                    context.interrupted ||
-                    (pendingStopCloseTurn === context &&
-                      Result.isSuccess(error) &&
-                      error.success._tag === "AcpRequestError" &&
-                      error.success.code === -32800);
-                  const failure = Cause.squash(cause);
-                  // A resumed prompt stands in for an outcome failure, which always restarts.
-                  if (
-                    !interrupted &&
-                    (context.outcomeResumed ||
-                      flavor.restartRuntimeAfterPromptError?.(failure) === true)
-                  ) {
-                    yield* requireRuntimeRestart;
-                  }
-                  // An agent that answered with an error may still finish tools it started,
-                  // never pending ones; any other failure means its process or pipe is gone.
-                  const agentAnswered =
-                    Result.isSuccess(error) && error.success._tag === "AcpRequestError";
-                  if (!interrupted) {
-                    yield* terminalizeOpenForegroundTools(context, "failed", {
-                      unstartedOnly: agentAnswered,
-                    });
-                    if (!agentAnswered) {
-                      yield* terminalizeOpenSubagents(context, "failed");
-                      yield* clearTerminatedBackgroundWork();
-                    }
-                  }
-                  yield* finalizeTurn(
-                    context,
-                    interrupted ? "interrupted" : "failed",
-                    flavor.promptFailure?.(failure) ??
-                      makeProviderFailure({
-                        cause: failure,
-                        class: "provider_error",
-                      }),
-                  ).pipe(
-                    Effect.andThen(
-                      Effect.logWarning("orchestration-v2.acp-prompt-failed", {
-                        driver,
-                        providerSessionId: input.providerSessionId,
-                        providerThreadId: context.input.providerThread.id,
-                        providerTurnId: context.providerTurnId,
-                        cause,
-                      }),
-                    ),
-                  );
+                  if (context.finalized || superseded() || isInterrupted()) return null;
+                  if (!blockedByRequest && !(yield* holdsOpenAgentRequest)) return null;
+                  // The agent waits on a request this adapter no longer holds open.
+                  if (blockedByRequest) yield* requireRuntimeRestart;
+                  return yield* cancelPendingRuntimeRequests();
                 }),
-              ).pipe(Effect.asVoid),
-            ),
+              ).pipe(
+                Effect.flatMap((cancelled) =>
+                  Option.isSome(cancelled) && cancelled.value !== null
+                    ? releaseBlockedAgent(cancelled.value)
+                    : Effect.void,
+                ),
+                Effect.andThen(
+                  runRuntimeCallbackAtGeneration(
+                    settle.generation,
+                    Effect.gen(function* () {
+                      rollbackOfferedAppContext();
+                      if (context.finalized || superseded()) return;
+                      const interrupted = isInterrupted();
+                      // A resumed prompt stands in for an outcome failure, which always restarts.
+                      if (
+                        !interrupted &&
+                        (context.outcomeResumed ||
+                          flavor.restartRuntimeAfterPromptError?.(failure) === true)
+                      ) {
+                        yield* requireRuntimeRestart;
+                      }
+                      // An agent that answered with an error may still finish tools it started,
+                      // never pending ones; any other failure means its process or pipe is gone.
+                      const agentAnswered =
+                        Result.isSuccess(error) && error.success._tag === "AcpRequestError";
+                      if (!interrupted) {
+                        yield* terminalizeOpenForegroundTools(context, "failed", {
+                          unstartedOnly: agentAnswered,
+                        });
+                        if (!agentAnswered) {
+                          yield* terminalizeOpenSubagents(context, "failed");
+                          yield* clearTerminatedBackgroundWork();
+                        }
+                      }
+                      yield* finalizeTurn(
+                        context,
+                        interrupted ? "interrupted" : "failed",
+                        flavor.promptFailure?.(failure) ??
+                          makeProviderFailure({
+                            cause: failure,
+                            class: "provider_error",
+                          }),
+                      ).pipe(
+                        Effect.andThen(
+                          Effect.logWarning("orchestration-v2.acp-prompt-failed", {
+                            driver,
+                            providerSessionId: input.providerSessionId,
+                            providerThreadId: context.input.providerThread.id,
+                            providerTurnId: context.providerTurnId,
+                            cause,
+                          }),
+                        ),
+                      );
+                    }),
+                  ),
+                ),
+                Effect.asVoid,
+              );
+            }),
           );
         };
 
@@ -11459,6 +11518,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 reason: "previous_turn_active",
               });
             }
+            // With no turn to answer them, open requests are left over from a failed turn, and
+            // the agent refuses this prompt until they are released.
+            const leftoverRequests = yield* runtimeCallbackPermit.withPermit(
+              Ref.get(pendingRuntimeRequests).pipe(
+                Effect.flatMap((pending) =>
+                  pending.size === 0
+                    ? Effect.succeed([])
+                    : cancelPendingRuntimeRequests({ stopMcpCalls: false }),
+                ),
+              ),
+            );
+            if (leftoverRequests.length > 0) yield* releaseBlockedAgent(leftoverRequests);
             useProviderThreadIdentity(turnInput.providerThread);
             // load/resume can invoke client methods; install the incoming policy before activation.
             latestRuntimePolicy = turnInput.runtimePolicy;
@@ -11934,6 +12005,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver,
                   detail: `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
+                });
+              }
+              // The agent rejects a prompt while it waits on an answer; the message waits for the run.
+              if (yield* holdsOpenAgentRequest) {
+                return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                  driver,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId: turnInput.providerTurnId,
                 });
               }
               const generation = yield* Ref.get(runtimeCallbackGeneration);
@@ -12602,7 +12681,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             (effect, turnInput) =>
               effect.pipe(
                 Effect.mapError((cause) =>
-                  cause._tag === "ProviderAdapterSteerRunUnsupportedError"
+                  cause._tag === "ProviderAdapterSteerRunUnsupportedError" ||
+                  cause._tag === "ProviderAdapterSteerDeclinedError"
                     ? cause
                     : new ProviderAdapter.ProviderAdapterSteerRunError({
                         driver,
@@ -12918,7 +12998,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         yield* quarantineStoppedRun();
                       }
                       // A settled soft interrupt keeps background subagents, and with them their MCP calls.
-                      yield* cancelPendingRuntimeRequests({ stopMcpCalls: !settledSoftInterrupt });
+                      const cancelledRequests = yield* cancelPendingRuntimeRequests({
+                        stopMcpCalls: !settledSoftInterrupt,
+                      });
                       // Finalize before killing so projection catches up and concurrent interrupts see activeTurn cleared.
                       if (
                         (hardRestart || context.promptSettled || settledSoftInterrupt) &&
@@ -12948,6 +13030,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         // Settled soft interrupts have no prompt to cancel; cancel could kill background subagents.
                         if (!settledSoftInterrupt && (yield* promptStillRunsAfterHold(context))) {
                           yield* runtime.cancel;
+                        } else if (settledSoftInterrupt && cancelledRequests.length > 0) {
+                          // Without session/cancel, only the cancelled answers release the agent.
+                          yield* releaseBlockedAgent(cancelledRequests, { cancelPrompt: false });
                         }
                         if (restartRuntime && flavor.restartRuntimeAfterInterrupt === true) {
                           yield* requireRuntimeRestart;
@@ -13044,7 +13129,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   yield* awaitNativeResponseAcknowledgements([
                     [pending.transportRequestId, pending.nativeResponseAcknowledgement],
                   ]);
-                  yield* Deferred.await(pending.nativeResponseAcknowledgement);
+                  yield* Deferred.await(pending.nativeResponseAcknowledgement).pipe(
+                    // The agent never got the answer and keeps waiting, refusing later prompts.
+                    Effect.tapError(() =>
+                      releaseBlockedAgent([]).pipe(Effect.andThen(requireRuntimeRestart)),
+                    ),
+                  );
                 }).pipe(Effect.ensuring(runtimeTransitionPermit.release(1)));
               }),
             ).pipe(

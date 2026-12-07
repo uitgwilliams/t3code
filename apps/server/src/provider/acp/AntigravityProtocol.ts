@@ -111,6 +111,13 @@ function antigravitySecurityWarning(option: EffectAcpSchema.PermissionOption): s
     : text;
 }
 
+/** `agy acp` refuses a prompt while its running prompt waits on a permission or question. */
+export const isAntigravityPromptBlockedByRequestError = (error: unknown): boolean =>
+  Predicate.isTagged(error, "AcpRequestError") &&
+  Predicate.hasProperty(error, "errorMessage") &&
+  typeof error.errorMessage === "string" &&
+  error.errorMessage.includes("is waiting for a permission or question answer");
+
 export function antigravityApprovalOptions(
   request: EffectAcpSchema.RequestPermissionRequest,
 ): ReadonlyArray<ProviderApprovalOption> {
