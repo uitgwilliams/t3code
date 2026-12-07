@@ -12126,13 +12126,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 });
               }
               // The agent rejects a prompt while it waits on an answer; the message waits for the run.
-              if (runtimeRecoveries > 0 || (yield* holdsOpenAgentRequest)) {
-                return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
-                  driver,
-                  providerThreadId: turnInput.providerThread.id,
-                  providerTurnId: turnInput.providerTurnId,
-                });
-              }
+              const checkAgentCanReceiveSteer = Effect.gen(function* () {
+                if (runtimeRecoveries > 0 || (yield* holdsOpenAgentRequest)) {
+                  return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                    driver,
+                    providerThreadId: turnInput.providerThread.id,
+                    providerTurnId: turnInput.providerTurnId,
+                  });
+                }
+              });
+              yield* checkAgentCanReceiveSteer;
               const generation = yield* Ref.get(runtimeCallbackGeneration);
               const checkPromptOutcome =
                 flavor.watchPromptOutcome === undefined
@@ -12146,6 +12149,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const steered = yield* runRuntimeCallbackAtGeneration(
                 generation,
                 Effect.gen(function* () {
+                  yield* checkAgentCanReceiveSteer;
                   if (context.finalized || context.interrupted) return false;
                   const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
                     context.nativeThreadId,

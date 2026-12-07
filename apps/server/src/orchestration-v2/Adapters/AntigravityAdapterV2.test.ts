@@ -49,7 +49,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import { type AcpAdapterV2Flavor, makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
 import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
@@ -1661,6 +1661,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
       EffectAcpErrors.AcpError
     >;
     readonly cancel?: Effect.Effect<void, EffectAcpErrors.AcpError>;
+    readonly watchPromptOutcome?: AcpAdapterV2Flavor["watchPromptOutcome"];
     readonly hasPendingReply?: () => Effect.Effect<boolean>;
     readonly onSteerPrompt?: (input: {
       readonly attempt: number;
@@ -1837,6 +1838,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
           instanceId,
           flavor: {
             ...baseFlavor,
+            ...(options?.watchPromptOutcome && { watchPromptOutcome: options.watchPromptOutcome }),
             ...(options?.hasPendingReply === undefined
               ? {}
               : { hasPendingReply: () => options.hasPendingReply!() }),
@@ -4102,6 +4104,8 @@ describe("AntigravityAdapterV2 prompts while the agent waits on an answer", () =
   it.effect("holds new prompts while a blocked agent is released and spares a newer agent", () =>
     Effect.gen(function* () {
       const failPrompt = yield* Deferred.make<void>();
+      const watchingSteer = yield* Deferred.make<void>();
+      const finishWatching = yield* Deferred.make<void>();
       const cancelReached = yield* Deferred.make<void>();
       const cancelFails = yield* Deferred.make<void>();
       const opened = yield* openSessionWithRunningCommand(
@@ -4110,6 +4114,13 @@ describe("AntigravityAdapterV2 prompts while the agent waits on an answer", () =
         { agentVersion: "1.5.11", holdsFirstPrompt: false },
         {
           initialToolCalls: [],
+          watchPromptOutcome: (_sessionId, turnStart) =>
+            turnStart === undefined
+              ? Effect.succeed(() => Effect.undefined)
+              : Deferred.succeed(watchingSteer, undefined).pipe(
+                  Effect.andThen(Deferred.await(finishWatching)),
+                  Effect.as(turnStart),
+                ),
           firstPromptEnd: Deferred.await(failPrompt).pipe(
             Effect.andThen(Effect.fail(blockedPromptError)),
           ),
@@ -4128,9 +4139,21 @@ describe("AntigravityAdapterV2 prompts while the agent waits on an answer", () =
       const started = yield* opened.until((event) => event.type === "provider_turn.updated");
       const turn = started.at(-1);
       if (turn?.type !== "provider_turn.updated") return assert.fail("the turn must start");
+      const pendingSteer = yield* steer(opened, turn.providerTurn.id).pipe(
+        Effect.result,
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(watchingSteer);
       yield* Deferred.succeed(failPrompt, undefined);
       yield* Deferred.await(cancelReached);
 
+      yield* Deferred.succeed(finishWatching, undefined);
+      const steerResult = yield* Fiber.join(pendingSteer);
+      assert.lengthOf(opened.prompts, 1, "the steer sends no session/prompt during cancellation");
+      assert.equal(
+        steerResult._tag === "Failure" && steerResult.failure._tag,
+        "ProviderAdapterSteerDeclinedError",
+      );
       const declined = yield* steer(opened, turn.providerTurn.id).pipe(Effect.flip);
       assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
       // A snapshot read replaces the agent while the old one's cancel is still out.
