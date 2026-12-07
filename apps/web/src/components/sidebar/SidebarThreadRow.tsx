@@ -1450,12 +1450,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     props.isPinned && variant === "card" ? pinnedCardLayout(props.layout) : props.layout;
   // A spacer on the title's line takes the free space, so the title keeps its natural width.
   const titleStretches =
-    variant !== "card" ||
-    !(["top", "middle", "bottom"] as const).some(
-      (line) =>
-        layout[line].some((token) => token.id === "title") &&
-        layout[line].some((token) => token.id === "spacer"),
-    );
+    !subagentDetails &&
+    (variant !== "card" ||
+      !(["top", "middle", "bottom"] as const).some(
+        (line) =>
+          layout[line].some((token) => token.id === "title") &&
+          layout[line].some((token) => token.id === "spacer"),
+      ));
   // Cards can let a long title wrap onto a second line; slim and folder rows stay one line.
   const titleWraps =
     variant === "card" &&
@@ -1523,7 +1524,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   );
 
   const threadTitle =
-    props.nested && !isRenaming ? (
+    isLeadChild && !isRenaming ? (
       <Tooltip>
         <TooltipTrigger render={titleContent} />
         <TooltipPopup>{thread.title}</TooltipPopup>
@@ -2131,7 +2132,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           render={
             <span
               data-testid="subagent-to-settle-chip"
-              className="pointer-events-auto shrink-0 rounded-full bg-secondary px-1.5 text-3xs leading-4 text-sidebar-muted-foreground"
+              className={cn(
+                "pointer-events-auto shrink-0 rounded-full bg-secondary px-1.5 text-3xs leading-4 text-sidebar-muted-foreground",
+                props.nested && "hidden @[240px]/sidebar-row:inline",
+              )}
             />
           }
           label={gt`Done, awaiting PM settle`}
@@ -2620,7 +2624,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             aria-busy={isRegeneratingTitle || undefined}
             className={cn(
               rowSurfaceClassName,
-              "flex h-8 items-center gap-1.5 px-2",
+              "@container/sidebar-row flex h-8 items-center gap-1.5 px-2",
               isDimmedNested && "opacity-55 hover:opacity-100 focus-visible:opacity-100",
             )}
             onClick={handleClick}

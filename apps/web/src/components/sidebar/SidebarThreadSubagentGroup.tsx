@@ -60,6 +60,7 @@ export function SidebarThreadSubagentGroup(props: {
                   done: counts.finished,
                 }}
                 memberStates={memberStates}
+                minTitleWidthPx={52}
                 data-testid="sidebar-subagent-summary"
               />
             </button>

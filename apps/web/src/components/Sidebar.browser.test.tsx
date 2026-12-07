@@ -5998,7 +5998,7 @@ describe("ordinary thread subagents in the sidebar", () => {
       });
       const parent = {
         ...threadShell(folder.id, 901),
-        title: "Parent thread",
+        title: "David Rio 343649",
         hasPendingUserInput: true,
       };
       const leaf = {
@@ -6055,9 +6055,9 @@ describe("ordinary thread subagents in the sidebar", () => {
       const parentKey = keyOf(parent);
       const pmKey = keyOf(pm);
       const routeReveal = { observedKey: null, pendingKey: null };
-      const sidebar = () => (
+      const sidebar = (width = "w-72") => (
         <SidebarProvider>
-          <div className="flex w-72 min-w-0 flex-col overflow-hidden">
+          <div className={`flex ${width} min-w-0 flex-col overflow-hidden`}>
             <Sidebar routeReveal={routeReveal} />
           </div>
         </SidebarProvider>
@@ -6090,7 +6090,7 @@ describe("ordinary thread subagents in the sidebar", () => {
         )!;
       const parentRow = row(parent);
       const parentTitle = screen
-        .getByRole("button", { name: /^Parent thread,/ })
+        .getByRole("button", { name: /^David Rio 343649,/ })
         .getByText(parent.title, { exact: true });
       const leafTitle = screen.getByText(leaf.title, { exact: true });
       expect(parentRow).toHaveAttribute("aria-expanded", "true");
@@ -6110,7 +6110,10 @@ describe("ordinary thread subagents in the sidebar", () => {
       );
       expect(row(pmWorker)).toHaveAttribute("data-sidebar-parent", pmKey);
       expect(row(pm)).not.toHaveAttribute("data-aggregate-title-slot");
-      if (layout !== "Project") return;
+      if (layout !== "Project") {
+        expect(parentTitle.element()).not.toHaveAttribute("data-slot", "tooltip-trigger");
+        return;
+      }
 
       using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
       const toggle = () =>
@@ -6185,6 +6188,41 @@ describe("ordinary thread subagents in the sidebar", () => {
       expect(useUiStateStore.getState().threadLastVisitedAtById[parentKey]).toBe(wakeAt);
       expect(navigate).toHaveBeenCalledOnce();
       expect(row(parent)).toHaveAttribute("aria-expanded", "false");
+
+      const finishedWorkers = Array.from({ length: 5 }, (_, index) => {
+        const id = 913 + index;
+        return {
+          ...workerFor(parent, id, `Finished worker ${id}`),
+          latestRun: {
+            runId: `run-${id}` as never,
+            status: index < 2 ? ("failed" as const) : ("completed" as const),
+            requestedAt: "2026-11-30T17:50:00.000Z",
+            startedAt: "2026-11-30T17:50:00.000Z",
+            completedAt: "2026-11-30T17:55:00.000Z",
+            assistantMessageId: null,
+          },
+        };
+      });
+      vi.mocked(useQuietThreadShells).mockReturnValue([parent, ...finishedWorkers]);
+      await screen.rerender(sidebar("w-64"));
+      const summary = screen.getByTestId("sidebar-subagent-summary");
+      const failedRing = summary.getByRole("img", { name: "2 failed" });
+      const doneRing = summary.getByRole("img", { name: "3 done" });
+      await expect.element(failedRing).toBeVisible();
+      await expect.element(doneRing).toBeVisible();
+      await parentTitle.hover();
+      await expect.element(failedRing).toBeVisible();
+      await expect.element(doneRing).toBeVisible();
+
+      await summary.click();
+      const child = finishedWorkers[0]!;
+      const settleChip = () =>
+        row(child).querySelector<HTMLElement>('[data-testid="subagent-to-settle-chip"]')!;
+      expect(row(child)).toHaveAttribute("data-nesting-depth", "2");
+      expect(settleChip()).toHaveTextContent("to settle");
+      expect(getComputedStyle(settleChip()).display).toBe("none");
+      await screen.rerender(sidebar("w-80"));
+      expect(getComputedStyle(settleChip()).display).not.toBe("none");
     },
   );
 });

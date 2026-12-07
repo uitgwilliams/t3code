@@ -156,7 +156,7 @@ function shownByKindKey(shown: Readonly<Record<AggregateRingStatusKind, number>>
   return `${shown.needsInput}:${shown.working}:${shown.waiting}:${shown.failed}:${shown.done}`;
 }
 
-function measureAvailableRingsWidth(ringsEl: HTMLElement): number | null {
+function measureAvailableRingsWidth(ringsEl: HTMLElement, minTitleWidthPx?: number): number | null {
   const row = ringsEl.closest<HTMLElement>("[data-aggregate-row]");
   const titleSlot = row?.querySelector<HTMLElement>("[data-aggregate-title-slot]");
   if (!row || !titleSlot || row.clientWidth === 0 || titleSlot.clientWidth === 0) return null;
@@ -174,7 +174,9 @@ function measureAvailableRingsWidth(ringsEl: HTMLElement): number | null {
       : child.querySelector<HTMLElement>("[data-aggregate-title]");
     if (titleEl) {
       const overflow = Math.max(0, titleEl.scrollWidth - titleEl.clientWidth);
-      naturalChildrenWidth += child.offsetWidth + overflow;
+      const naturalWidth = child.offsetWidth + overflow;
+      naturalChildrenWidth +=
+        minTitleWidthPx !== undefined ? Math.min(naturalWidth, minTitleWidthPx) : naturalWidth;
     } else {
       naturalChildrenWidth += child.offsetWidth;
     }
@@ -191,6 +193,7 @@ export function SidebarAggregateRings(props: {
   readonly counts: AggregateRingCounts;
   readonly memberStates?: AggregateRingMemberStates | undefined;
   readonly labelOverrides?: Partial<Record<AggregateRingStatusKind, string>> | undefined;
+  readonly minTitleWidthPx?: number | undefined;
   readonly className?: string | undefined;
   readonly "data-testid"?: string | undefined;
 }) {
@@ -277,15 +280,15 @@ export function SidebarAggregateRings(props: {
     });
   }
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures free row width only on sidebar resize or count change
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures free row width from the DOM when sizing inputs change
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el || countsKey === "0:0:0:0:0" || sidebarWidth === 0) return;
-    const measured = measureAvailableRingsWidth(el);
+    const measured = measureAvailableRingsWidth(el, props.minTitleWidthPx);
     if (measured !== null) {
       setAvailableWidthPx((previous) => (previous === measured ? previous : measured));
     }
-  }, [sidebarWidth, countsKey]);
+  }, [sidebarWidth, countsKey, props.minTitleWidthPx]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears temporary 450ms finished-ring exit ghosts once their one-shot animation completes
   useEffect(() => {
