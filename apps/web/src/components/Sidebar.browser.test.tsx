@@ -3554,6 +3554,8 @@ describe("PM sidebar hub", () => {
     expect(marker).not.toBeNull();
     expect(deskRow.firstElementChild).toBe(marker);
     expect(screen.container.querySelector(`[data-sidebar-parent="${deskKey}"]`)).toBeNull();
+    expect(screen.getByText(deskWorker.title, { exact: true }).query()).toBeNull();
+    expect(deskRow.querySelector('[data-testid="sidebar-lead-summary"]')).toBeNull();
     (deskRow as HTMLElement).focus();
     await userEvent.keyboard("{ArrowLeft}");
     expect(useUiStateStore.getState().projectExpandedById[`lead:${deskKey}`]).toBe(true);

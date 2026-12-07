@@ -601,6 +601,7 @@ export function planSidebarLeadGroups(input: {
     input.threads.map((thread) => [projectLeadThreadKey(thread), thread]),
   );
   const leadKeys = new Set<string>();
+  const deskLeadKeys = new Set<string>();
   const leadsByProjectKey = new Map<string, LeadThread>();
   const renderedLeads: LeadThread[] = [];
 
@@ -616,11 +617,10 @@ export function planSidebarLeadGroups(input: {
     leadKeys.add(key);
     if (renderedKeys.has(key)) {
       if (isDeskProject(project)) {
-        byLead.set(key, { lead, subagents: [], projectThreads: [] });
-      } else {
-        leadsByProjectKey.set(projectKey, lead);
-        renderedLeads.push(lead);
+        deskLeadKeys.add(key);
       }
+      leadsByProjectKey.set(projectKey, lead);
+      renderedLeads.push(lead);
     }
   }
 
@@ -690,11 +690,12 @@ export function planSidebarLeadGroups(input: {
         });
       }
 
-      byLead.set(leadKey, {
-        lead,
-        subagents,
-        projectThreads,
-      });
+      byLead.set(
+        leadKey,
+        deskLeadKeys.has(leadKey)
+          ? { lead, subagents: [], projectThreads: [] }
+          : { lead, subagents, projectThreads },
+      );
     }
   }
 
