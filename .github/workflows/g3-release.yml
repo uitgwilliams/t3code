@@ -57,20 +57,226 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       ref: ${{ steps.version.outputs.ref }}
     steps:
-      # No persist-credentials: false here. With it, checkout runs `git submodule
-      # foreach` mid-step, which fails on upstream's URL-less .repos gitlinks.
+      # Keep this in sync with G3 CI's timed checkout. Release uses the triggering
+      # run's SHA at depth 1 and keeps the same sparse paths and blob filter.
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        timeout-minutes: 5
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-          sparse-checkout: |
-            /*
-            !/.repos/
-            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
+        timeout-minutes: 12
+        shell: bash
+        env:
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+          FETCH_DEPTH: "1"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          set +m
+          overall_timeout=664
+          checkout_started=$SECONDS
+          deadline=$(( checkout_started + overall_timeout ))
+          trap 'printf "checkout-summary elapsed_s=%d rc=%d\n" "$(( SECONDS - checkout_started ))" "$?"' EXIT
+          unset GIT_TRACE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF \
+            GIT_TRACE2_CONFIG_PARAMS GIT_TRACE2_ENV_VARS \
+            GIT_TRACE_CURL GIT_TRACE_CURL_NO_DATA GIT_CURL_VERBOSE \
+            GIT_TRACE_PACKET GIT_TRACE_SETUP GIT_TRACE_PERFORMANCE
+          # Explicit 0 overrides system/global [trace2] targets that Git reads before -c flags.
+          export GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0
 
-      # Keep the checkout token out of .git/config during dependency and build steps.
+          export -n GITHUB_TOKEN
+          if [[ ! "${TARGET_SHA:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Expected the triggering workflow's full commit SHA" >&2
+            exit 1
+          fi
+          export TARGET_SHA="${TARGET_SHA,,}"
+          ws="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is unset}"
+          [[ "$ws" != "/" ]]
+          child_pgid=""
+          stop_pgroup() {
+            local pgid="$1"
+            [[ -n "$pgid" ]] || return 0
+            kill -TERM -- "-$pgid" "$pgid" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+              kill -0 -- "-$pgid" 2>/dev/null || kill -0 "$pgid" 2>/dev/null || break
+              (( SECONDS < deadline )) || break
+              sleep 0.1
+            done
+            kill -KILL -- "-$pgid" "$pgid" 2>/dev/null || true
+            wait "$pgid" 2>/dev/null || true
+          }
+          launching=0
+          cancel_rc=0
+          cancel() {
+            cancel_rc=$1
+            # A signal can arrive after the fork but before Bash assigns $! below.
+            if (( launching )); then return; fi
+            trap '' INT TERM
+            stop_pgroup "$child_pgid"
+            if [[ -n ${phase_started:-} ]]; then
+              log_phase "$phase" "$attempt" "$cancel_rc"
+            fi
+            exit "$cancel_rc"
+          }
+          trap 'cancel 130' INT
+          trap 'cancel 143' TERM
+
+          log_phase() {
+            local elapsed=$(( SECONDS - phase_started ))
+            phase_started=
+            printf 'checkout-phase name=%s attempt=%d elapsed_s=%d rc=%d\n' "$1" "$2" "$elapsed" "$3"
+          }
+          deadline_error() {
+            log_phase "$1" "$2" 124
+            echo "::error::Checkout reached its ${overall_timeout}s deadline during ${1}" >&2
+            exit 124
+          }
+          run_phase() {
+            # Bash exposes these locals to the signal handler while the phase is active.
+            local phase=$1 attempt=$2 budget=$3 phase_started=$SECONDS
+            local rc=0 deadline_limited=0 remaining=$(( deadline - phase_started - 2 ))
+            shift 3
+            # Reserve the final two seconds for TERM -> KILL.
+            (( remaining > 0 )) || deadline_error "$phase" "$attempt"
+            if (( budget >= remaining )); then
+              budget=$remaining
+              deadline_limited=1
+            fi
+
+            launching=1
+            GIT_TERMINAL_PROMPT=0 setsid timeout --kill-after=2 "$budget" "$@" <&0 &
+            child_pgid=$!
+            launching=0
+            if (( cancel_rc )); then cancel "$cancel_rc"; fi
+            wait "$child_pgid" || rc=$?
+            if kill -0 -- "-$child_pgid" 2>/dev/null; then
+              stop_pgroup "$child_pgid"
+            fi
+            child_pgid=""
+
+            if (( SECONDS >= deadline || (deadline_limited && (rc == 124 || rc == 137)) )); then
+              deadline_error "$phase" "$attempt"
+            fi
+            log_phase "$phase" "$attempt" "$rc"
+            return "$rc"
+          }
+
+          run_phase setup 1 "$overall_timeout" bash -euo pipefail -s -- "$ws" <<'SETUP'
+            mkdir -p "$1"
+            git config --global --get-all safe.directory 2>/dev/null | grep -Fxq -- "$1" ||
+              git config --global --add safe.directory "$1"
+          SETUP
+          cd "$ws"
+
+          server_url="${GITHUB_SERVER_URL:-https://github.com}"
+          server_url="${server_url%/}"
+          repo_url="${server_url}/${GITHUB_REPOSITORY}"
+
+          # Encode the header inside the timed Git phase so lazy fetches inherit it.
+          run_git_phase() {
+            local phase=$1 attempt=$2 budget=$3 rc=0
+            shift 3
+            export GITHUB_TOKEN
+            run_phase "$phase" "$attempt" "$budget" bash -euo pipefail -s -- "$server_url" "$@" <<'GIT' || rc=$?
+              set +x
+              server_url=$1
+              shift
+              if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+                basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+                if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+                  printf '::add-mask::%s\n' "$basic"
+                fi
+                cfg_idx="${GIT_CONFIG_COUNT:-0}"
+                export "GIT_CONFIG_KEY_${cfg_idx}=http.${server_url}/.extraHeader"
+                export "GIT_CONFIG_VALUE_${cfg_idx}=AUTHORIZATION: basic ${basic}"
+                export GIT_CONFIG_COUNT="$(( cfg_idx + 1 ))"
+                unset basic cfg_idx
+              fi
+              unset GITHUB_TOKEN
+              exec git "$@"
+          GIT
+            export -n GITHUB_TOKEN
+            return "$rc"
+          }
+
+          remote_ref="refs/remotes/origin/release-head"
+          refspec="+${TARGET_SHA}:${remote_ref}"
+
+          echo "Checkout: sha=${TARGET_SHA} depth=${FETCH_DEPTH} alternates=${GIT_ALTERNATE_OBJECT_DIRECTORIES:-none}"
+          last_rc=1
+          last_phase="init"
+          for attempt in 1 2 3; do
+            run_phase cleanup "$attempt" "$overall_timeout" bash -eu <<'CLEANUP'
+              chmod -R u+w . 2>/dev/null || true
+              find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          CLEANUP
+
+            if (( attempt < 3 )); then
+              fetch_timeout=30
+              checkout_timeout=60
+              low_speed_limit=524288
+              low_speed_time=20
+            else
+              # Cold 69.7 MiB no-alternate checkout at 254 KiB/s needs ~281s + TTFB/unpack.
+              fetch_timeout=60
+              checkout_timeout=360
+              low_speed_limit=10240
+              low_speed_time=60
+            fi
+
+            git_opts=(
+              -c protocol.version=2
+              -c http.version=HTTP/1.1
+              -c "http.lowSpeedLimit=${low_speed_limit}"
+              -c "http.lowSpeedTime=${low_speed_time}"
+              -c credential.helper=
+              -c gc.auto=0
+              -c trace2.eventTarget=
+              -c trace2.normalTarget=
+              -c trace2.perfTarget=
+            )
+
+            run_phase init "$attempt" "$overall_timeout" bash -eus -- "$repo_url" <<'INIT'
+              git init --quiet .
+              git remote add origin "$1"
+              git config --local gc.auto 0
+              git config --local advice.detachedHead false
+              git config --local http.version HTTP/1.1
+              git config --local http.lowSpeedLimit 10240
+              git config --local http.lowSpeedTime 60
+              git config --local core.sparseCheckout true
+              git config --local core.sparseCheckoutCone false
+              mkdir -p .git/info
+              printf "%s\n" "/*" "!/.repos/" "!/apps/mobile/modules/t3-terminal/Vendor/**/*.a" > .git/info/sparse-checkout
+          INIT
+
+            last_phase="fetch"
+            last_rc=0
+            run_git_phase fetch "$attempt" "$fetch_timeout" "${git_opts[@]}" fetch --no-tags --prune --no-recurse-submodules \
+              --filter=blob:none --depth="$FETCH_DEPTH" origin "$refspec" || last_rc=$?
+
+            if (( last_rc == 0 )); then
+              last_phase="checkout"
+              run_git_phase checkout "$attempt" "$checkout_timeout" "${git_opts[@]}" checkout --force --detach "$remote_ref" || last_rc=$?
+              if (( last_rc == 0 )); then
+                run_phase verify "$attempt" "$overall_timeout" bash -eu <<'VERIFY'
+                  head_sha=$(git rev-parse HEAD)
+                  if [[ "$head_sha" != "$TARGET_SHA" ]]; then
+                    echo "::error::Checked out HEAD ${head_sha} does not match expected ${TARGET_SHA}"
+                    exit 1
+                  fi
+          VERIFY
+                echo "Checkout succeeded on attempt ${attempt} (head=${TARGET_SHA})"
+                exit 0
+              fi
+            fi
+
+            if (( attempt < 3 )); then
+              echo "::warning::Checkout attempt ${attempt} failed during ${last_phase} (exit ${last_rc}); retrying"
+              run_phase backoff "$attempt" "$overall_timeout" sleep 2
+            fi
+          done
+
+          echo "::error::Checkout failed after 3 attempts (last phase: ${last_phase}, exit ${last_rc})"
+          exit "$last_rc"
+
+      # Keep the credential cleanup as defense in depth.
       - name: Drop checkout credentials
         uses: ./.github/actions/drop-checkout-credentials
         timeout-minutes: 1
