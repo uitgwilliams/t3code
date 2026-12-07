@@ -179,6 +179,7 @@ export interface GeneralHostSection {
   readonly machineKind: EnvironmentMachineKind;
   readonly online: boolean;
   readonly lastSeenAt: string | null;
+  readonly collapsed: boolean;
   readonly allThreads: readonly EnvironmentThreadShell[];
   readonly threads: readonly EnvironmentThreadShell[];
   readonly hiddenThreads: readonly EnvironmentThreadShell[];
@@ -321,6 +322,7 @@ export function planGeneralHostSections(input: {
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly defaultEnvironmentId?: EnvironmentId | null;
   readonly collapsed: boolean;
+  readonly isHostCollapsed?: (environmentId: EnvironmentId) => boolean;
   readonly showAllHostKeys: ReadonlySet<string>;
   readonly routeRowThreadKey: string | null;
 }): readonly GeneralHostSection[] | null {
@@ -373,6 +375,8 @@ export function planGeneralHostSections(input: {
       input.environmentLabelById.get(environmentId) ?? project.environmentLabel ?? environmentId;
     const machineKind = input.environmentMachineById.get(environmentId) ?? "server";
     const online = input.connectedEnvironmentIds.has(environmentId);
+    const hostCollapsed =
+      !input.collapsed && threadsByEnv.size > 1 && input.isHostCollapsed?.(environmentId) === true;
     const showAll =
       !input.collapsed &&
       input.showAllHostKeys.has(generalHostShowAllKey(input.group.projectKey, environmentId));
@@ -381,9 +385,9 @@ export function planGeneralHostSections(input: {
     let hiddenThreads: readonly EnvironmentThreadShell[];
     let canShowLess: boolean;
 
-    if (input.collapsed) {
+    if (input.collapsed || hostCollapsed) {
       threads = allThreads.filter(retained);
-      hiddenThreads = [];
+      hiddenThreads = hostCollapsed ? allThreads.filter((thread) => !retained(thread)) : [];
       canShowLess = false;
     } else {
       const tail = allThreads.slice(GENERAL_HOST_PREVIEW_COUNT);
@@ -403,6 +407,7 @@ export function planGeneralHostSections(input: {
       machineKind,
       online,
       lastSeenAt: newestByEnv.get(environmentId)?.timestamp ?? null,
+      collapsed: hostCollapsed,
       allThreads,
       threads,
       hiddenThreads,

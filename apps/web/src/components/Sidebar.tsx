@@ -751,50 +751,27 @@ function useSidebarThreads(input: {
         primaryEnvironmentId,
         defaultEnvironmentId,
         collapsed,
+        isHostCollapsed: (environmentId) =>
+          projectExpandedById[generalHostExpansionKey(environmentId)] === false,
         showAllHostKeys: showAllGeneralHostKeys,
         routeRowThreadKey,
       });
       if (generalHosts !== null) {
-        const resolvedGeneralHosts = generalHosts.map((host) => {
-          const hostCollapsed =
-            !collapsed &&
-            (projectExpandedById[generalHostExpansionKey(host.environmentId)] ?? true) === false;
-          if (!hostCollapsed) {
-            return { ...host, collapsed: false };
-          }
-          const visibleThreads = host.allThreads.filter(
-            (thread) =>
-              scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) ===
-              routeRowThreadKey,
-          );
-          const hiddenThreads = host.allThreads.filter(
-            (thread) =>
-              scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) !==
-              routeRowThreadKey,
-          );
-          return {
-            ...host,
-            collapsed: true,
-            threads: visibleThreads,
-            hiddenThreads,
-            canShowLess: false,
-          };
-        });
         const folderHiddenThreads = collapsed
           ? topLevel.filter(
               (thread) =>
                 scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) !==
                 routeRowThreadKey,
             )
-          : resolvedGeneralHosts.flatMap((host) => host.hiddenThreads);
+          : generalHosts.flatMap((host) => host.hiddenThreads);
         return {
           group,
           collapsed,
           allThreads: topLevel,
-          threads: resolvedGeneralHosts.flatMap((host) => host.threads),
+          threads: generalHosts.flatMap((host) => host.threads),
           hiddenThreads: folderHiddenThreads,
           canShowLess: false,
-          generalHosts: resolvedGeneralHosts,
+          generalHosts,
         };
       }
       const tail = topLevel.slice(previewCount);
@@ -2074,18 +2051,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (target === null) return;
     void handleNewThread(scopeProjectRef(target.environmentId, target.id));
   });
-  const canStartThreadInProjectFolder = (group: SidebarProjectSnapshot) => {
-    return !isGeneralFolderGroup(group) || canStartGeneralThread;
-  };
+  const canStartThreadInProjectFolder = (group: SidebarProjectSnapshot) =>
+    !isGeneralFolderGroup(group) || canStartGeneralThread;
   const handleProjectFolderContextMenu = useStableCallback(
     (
       group: SidebarProjectSnapshot,
       position: { x: number; y: number },
       source: ContextMenuSource,
+      generalComposeEnvironmentId?: EnvironmentId,
     ) => {
       const api = readLocalApi();
       if (!api) return;
-      const canStartThreadInFolder = canStartThreadInProjectFolder(group);
+      const canStartThreadInFolder =
+        generalComposeEnvironmentId !== undefined || canStartThreadInProjectFolder(group);
       const isGeneral = isGeneralFolderGroup(group);
       const groupPinned = isGeneral
         ? group.memberProjects.some((member) => member.pinnedAt != null)
@@ -2125,7 +2103,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         if (clicked._tag === "Failure") return;
         switch (clicked.value) {
           case "new-thread":
-            startThreadInProjectFolder(group);
+            if (generalComposeEnvironmentId !== undefined) {
+              startThreadInGeneralHost(generalComposeEnvironmentId);
+            } else startThreadInProjectFolder(group);
             return;
           case "copy-path":
             copyPathToClipboard(group.workspaceRoot, { path: group.workspaceRoot });
@@ -4795,9 +4775,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   ),
                                 ]
                               : [];
+                          const singleGeneralHost =
+                            folder.generalHosts?.length === 1 ? folder.generalHosts[0] : undefined;
+                          const generalComposeEnvironmentId =
+                            singleGeneralHost?.online &&
+                            canStartGeneralNewThreadOnEnvironment(singleGeneralHost.environmentId)
+                              ? singleGeneralHost.environmentId
+                              : undefined;
                           const hosts =
                             folder.generalHosts !== null
-                              ? folder.collapsed
+                              ? folder.collapsed && !singleGeneralHost
                                 ? folder.generalHosts.map((host) => ({
                                     id: host.environmentId,
                                     name: host.label,
@@ -4830,56 +4817,53 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               collapsed={folder.collapsed}
                               allThreads={folder.allThreads}
                               hosts={hosts}
+                              singleGeneralHost={singleGeneralHost}
                               defaultEnvironmentId={defaultEnvironmentId}
                               leadMissing={folder.group.memberProjects.some((project) =>
                                 confirmedMissingLeadProjects.has(
                                   `${project.environmentId}:${project.id}`,
                                 ),
                               )}
-                              newThreadDisabled={!canStartThreadInProjectFolder(folder.group)}
+                              newThreadDisabled={
+                                generalComposeEnvironmentId === undefined &&
+                                !canStartThreadInProjectFolder(folder.group)
+                              }
                               onToggle={toggleProjectFolder}
-                              onNewThread={startThreadInProjectFolder}
-                              onContextMenu={handleProjectFolderContextMenu}
+                              onNewThread={
+                                generalComposeEnvironmentId !== undefined
+                                  ? () => startThreadInGeneralHost(generalComposeEnvironmentId)
+                                  : startThreadInProjectFolder
+                              }
+                              onContextMenu={
+                                generalComposeEnvironmentId !== undefined
+                                  ? (group, position, source) =>
+                                      handleProjectFolderContextMenu(
+                                        group,
+                                        position,
+                                        source,
+                                        generalComposeEnvironmentId,
+                                      )
+                                  : handleProjectFolderContextMenu
+                              }
                             />,
                           );
                           if (folder.generalHosts !== null) {
-                            if (folder.collapsed) {
-                              for (const host of folder.generalHosts) {
-                                for (const thread of host.threads) {
-                                  const key = threadShellKey(thread);
-                                  const section = snoozedThreadKeys.has(key)
-                                    ? "snoozed"
-                                    : settledThreadKeys.has(key)
-                                      ? "settled"
-                                      : "active";
-                                  items.push(
-                                    renderThreadRow(
-                                      thread,
-                                      section,
-                                      folderRow,
-                                      undefined,
-                                      undefined,
-                                      undefined,
-                                      false,
-                                      { kind: "general_thread", depth: 1 },
-                                      !host.online,
-                                    ),
-                                  );
-                                }
-                              }
-                            } else {
-                              for (const host of folder.generalHosts) {
-                                const hostRowId = sidebarGeneralHostRowId(
-                                  folder.group.projectKey,
-                                  host.environmentId,
-                                );
+                            for (const host of folder.generalHosts) {
+                              const showHostHeader =
+                                !folder.collapsed && singleGeneralHost === undefined;
+                              const hostParentRow = showHostHeader
+                                ? sidebarGeneralHostRowId(
+                                    folder.group.projectKey,
+                                    host.environmentId,
+                                  )
+                                : folderRow;
+                              if (showHostHeader)
                                 items.push(
                                   <SidebarGeneralHostHeader
-                                    key={`general-host:${folder.group.projectKey}:${host.environmentId}`}
-                                    rowId={hostRowId}
+                                    key={hostParentRow}
+                                    rowId={hostParentRow}
                                     parentRowId={folderRow}
                                     host={host}
-                                    collapsed={host.collapsed}
                                     canStartNewThread={canStartGeneralNewThreadOnEnvironment(
                                       host.environmentId,
                                     )}
@@ -4887,85 +4871,81 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     onToggle={() => toggleGeneralHost(host.environmentId)}
                                   />,
                                 );
-                                for (const thread of host.threads) {
-                                  const key = threadShellKey(thread);
-                                  const section = snoozedThreadKeys.has(key)
-                                    ? "snoozed"
-                                    : settledThreadKeys.has(key)
-                                      ? "settled"
-                                      : "active";
-                                  items.push(
-                                    renderThreadRow(
-                                      thread,
-                                      section,
-                                      hostRowId,
-                                      undefined,
-                                      undefined,
-                                      undefined,
-                                      false,
-                                      { kind: "general_thread", depth: 2 },
-                                      !host.online,
-                                    ),
-                                  );
-                                }
-                                const showHostMore =
-                                  !host.collapsed && host.hiddenThreads.length > 0;
-                                if (showHostMore || host.canShowLess) {
-                                  const hostKey = generalHostShowAllKey(
-                                    folder.group.projectKey,
-                                    host.environmentId,
-                                  );
-                                  items.push(
-                                    <li
-                                      key={`general-host-more:${hostKey}`}
-                                      className="ms-5.5 list-none border-s border-sidebar-border ps-1"
+                              for (const thread of host.threads) {
+                                const key = threadShellKey(thread);
+                                const section = snoozedThreadKeys.has(key)
+                                  ? "snoozed"
+                                  : settledThreadKeys.has(key)
+                                    ? "settled"
+                                    : "active";
+                                items.push(
+                                  renderThreadRow(
+                                    thread,
+                                    section,
+                                    hostParentRow,
+                                    undefined,
+                                    undefined,
+                                    undefined,
+                                    false,
+                                    { kind: "general_thread", depth: 1 },
+                                    !host.online,
+                                  ),
+                                );
+                              }
+                              const showHostMore = !host.collapsed && host.hiddenThreads.length > 0;
+                              if (showHostMore || host.canShowLess) {
+                                const hostKey = generalHostShowAllKey(
+                                  folder.group.projectKey,
+                                  host.environmentId,
+                                );
+                                items.push(
+                                  <li
+                                    key={`general-host-more:${hostKey}`}
+                                    className="ms-5.5 list-none border-s border-sidebar-border ps-1"
+                                  >
+                                    <button
+                                      type="button"
+                                      data-aggregate-row
+                                      data-sidebar-row={`${folderRow}:${host.environmentId}:more`}
+                                      data-sidebar-parent={hostParentRow}
+                                      onClick={() => toggleGeneralHostShowAll(hostKey)}
+                                      className={REVEAL_ROW_CLASS_NAME}
                                     >
-                                      <div className="ms-2.5 border-s border-sidebar-border ps-1">
-                                        <button
-                                          type="button"
-                                          data-aggregate-row
-                                          data-sidebar-row={`${folderRow}:${host.environmentId}:more`}
-                                          data-sidebar-parent={hostRowId}
-                                          onClick={() => toggleGeneralHostShowAll(hostKey)}
-                                          className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                                        >
-                                          <ChevronDownIcon
-                                            aria-hidden
-                                            className={cn(
-                                              "size-3.5 shrink-0",
-                                              !showHostMore && "rotate-180",
-                                            )}
-                                          />
-                                          <span
-                                            data-aggregate-title-slot
-                                            className="flex min-w-0 flex-1 items-center"
-                                          >
-                                            <span data-aggregate-title className="min-w-0 truncate">
-                                              {showHostMore
-                                                ? gt`${plural(
-                                                    { count: host.hiddenThreads.length },
-                                                    {
-                                                      one: part`Show ${{ count: host.hiddenThreads.length }} more`,
-                                                      other: part`Show ${{ count: host.hiddenThreads.length }} more`,
-                                                    },
-                                                  )}`
-                                                : gt`Show less`}
-                                            </span>
-                                          </span>
-                                          {showHostMore ? (
-                                            <SidebarAggregateRings
-                                              {...summarizeThreadStatusesForAggregate(
-                                                host.hiddenThreads,
-                                                { liveOnly: true },
-                                              )}
-                                              data-testid="sidebar-general-host-more-rings"
-                                            />
-                                          ) : null}
-                                        </button>
-                                      </div>
-                                    </li>,
-                                  );
-                                }
+                                      <ChevronDownIcon
+                                        aria-hidden
+                                        className={cn(
+                                          "size-4 shrink-0",
+                                          !showHostMore && "rotate-180",
+                                        )}
+                                      />
+                                      <span
+                                        data-aggregate-title-slot
+                                        className="flex min-w-0 flex-1 items-center"
+                                      >
+                                        <span data-aggregate-title className="min-w-0 truncate">
+                                          {showHostMore
+                                            ? gt`${plural(
+                                                { count: host.hiddenThreads.length },
+                                                {
+                                                  one: part`Show ${{ count: host.hiddenThreads.length }} more`,
+                                                  other: part`Show ${{ count: host.hiddenThreads.length }} more`,
+                                                },
+                                              )}`
+                                            : gt`Show less`}
+                                        </span>
+                                      </span>
+                                      {showHostMore ? (
+                                        <SidebarAggregateRings
+                                          {...summarizeThreadStatusesForAggregate(
+                                            host.hiddenThreads,
+                                            { liveOnly: true },
+                                          )}
+                                          data-testid="sidebar-general-host-more-rings"
+                                        />
+                                      ) : null}
+                                    </button>
+                                  </li>,
+                                );
                               }
                             }
                             continue;

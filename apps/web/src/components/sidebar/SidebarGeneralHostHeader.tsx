@@ -33,24 +33,10 @@ export function sidebarGeneralHostRowId(projectKey: string, environmentId: Envir
   return `general-host:${projectKey}:${environmentId}`;
 }
 
-export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(props: {
-  rowId: string;
-  parentRowId: string;
-  host: GeneralHostSection;
-  collapsed: boolean;
-  onToggle: () => void;
-  canStartNewThread: boolean;
-  onNewThread: (environmentId: EnvironmentId) => void;
-}) {
+function useGeneralHostConnection(host: GeneralHostSection) {
   const gt = useGT();
   const m = useMessages();
   const nowMinute = useNowMinute();
-  const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
-  const { host, collapsed } = props;
-  const collapsedAggregate = collapsed
-    ? summarizeThreadStatusesForAggregate(host.allThreads, { localLastVisitedAtById })
-    : null;
-
   const connectionPhase = useAtomValue(
     environmentPresentations.connectionPhaseAtom(host.environmentId),
   );
@@ -79,13 +65,55 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
     return gt`Offline · seen ${{ age }} ago`;
   })();
 
+  return { offline: connectionState === "offline", connectionStatusLabel };
+}
+
+export function SidebarGeneralHostTag({ id, host }: { id: string; host: GeneralHostSection }) {
+  const { offline, connectionStatusLabel } = useGeneralHostConnection(host);
+  return (
+    <span
+      id={id}
+      data-testid="sidebar-general-host-tag"
+      data-offline={offline ? "true" : undefined}
+      className="flex max-w-[60%] min-w-0 items-center gap-1.5 text-xs text-sidebar-muted-foreground"
+    >
+      <span className={cn("min-w-0 truncate", connectionStatusLabel !== null && "max-w-1/4")}>
+        {host.label}
+      </span>
+      {connectionStatusLabel !== null ? (
+        <>
+          {" "}
+          <span className="min-w-0 shrink truncate text-2xs">{connectionStatusLabel}</span>
+        </>
+      ) : null}
+    </span>
+  );
+}
+
+export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(props: {
+  rowId: string;
+  parentRowId: string;
+  host: GeneralHostSection;
+  onToggle: () => void;
+  canStartNewThread: boolean;
+  onNewThread: (environmentId: EnvironmentId) => void;
+}) {
+  const gt = useGT();
+  const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
+  const { host } = props;
+  const { collapsed } = host;
+  const { offline, connectionStatusLabel } = useGeneralHostConnection(host);
+  const collapsedAggregate = collapsed
+    ? summarizeThreadStatusesForAggregate(host.allThreads, { localLastVisitedAtById })
+    : null;
+
   const composeLabel = host.online
     ? gt`New thread on ${{ host: host.label }}`
     : gt`${{ host: host.label }} is offline`;
   const composeDisabled = !host.online || !props.canStartNewThread;
   const composeButton = (
     <Button
-      size="icon-xs"
+      size="icon-micro"
       variant="ghost-muted"
       data-sidebar-action-for={props.rowId}
       data-testid="sidebar-general-host-new-thread"
@@ -101,10 +129,10 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
     <li
       data-testid="sidebar-general-host-header"
       data-environment-id={host.environmentId}
-      data-offline={connectionState === "offline" ? "true" : undefined}
-      className="ms-5.5 list-none border-s border-sidebar-border ps-1 pt-1 first:pt-0"
+      data-offline={offline ? "true" : undefined}
+      className="ms-5.5 list-none border-s border-sidebar-border ps-1"
     >
-      <div className="group/general-host relative flex h-7 items-center gap-1 text-xs">
+      <div className="group/general-host relative flex h-5.5 items-center text-xs">
         <button
           type="button"
           data-aggregate-row
@@ -130,15 +158,9 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
           ) : null}
           <span
             data-aggregate-title-slot
-            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
+            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-sidebar-muted-foreground after:h-px after:min-w-2 after:flex-1 after:bg-sidebar-border"
           >
-            <span
-              data-aggregate-title
-              className={cn(
-                "min-w-0 truncate text-sm font-medium",
-                host.online ? "text-sidebar-foreground" : "text-sidebar-muted-foreground",
-              )}
-            >
+            <span data-aggregate-title className="min-w-0 truncate">
               {host.label}
             </span>
             {connectionStatusLabel !== null ? (
