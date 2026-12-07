@@ -1,3 +1,4 @@
+import { RegistryContext } from "@effect/atom-react";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   DEFAULT_CLIENT_SETTINGS,
@@ -8,6 +9,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import { AtomRegistry } from "effect/reactivity";
 import {
   ChevronDownIcon,
   CircleAlertIcon,
@@ -29,6 +31,7 @@ import {
   useEnvironmentScope,
   useEnvironmentScopeDenied,
 } from "../../state/session";
+import { threadEnvironment } from "../../state/threads";
 import { makeThreadFixture } from "../../test-fixtures";
 import { useThreadSelectionStore } from "../../threadSelectionStore";
 import type { SidebarThreadSummary } from "../../types";
@@ -1085,6 +1088,68 @@ describe("SidebarThreadRow project folder rows", () => {
       expect(readDoneTitleLeft).toBeCloseTo(workingTitleLeft, 0);
     },
   );
+
+  it("omits the viewed Done icon for unsuccessful runs and pending-sync folder rows", async () => {
+    const completedAt = "2026-11-30T18:58:00.000Z";
+    const pendingThreadId = ThreadId.make("folder-pending-sync");
+    const registry = AtomRegistry.make({
+      initialValues: [[threadEnvironment.pendingSyncAtom(REMOTE_ENV), new Set([pendingThreadId])]],
+    });
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const threads = (
+      ["failed", "interrupted", "cancelled", "rolled_back", "completed"] as const
+    ).map((status) =>
+      makeThreadFixture({
+        id: status === "completed" ? pendingThreadId : ThreadId.make(`folder-${status}`),
+        environmentId: REMOTE_ENV,
+        title: `Viewed ${status} run`,
+        lastVisitedAt: "2026-11-30T19:00:00.000Z",
+        latestRun: {
+          runId: RunId.make(`run-folder-${status}`),
+          status,
+          requestedAt: "2026-11-30T18:55:00.000Z",
+          startedAt: "2026-11-30T18:55:00.000Z",
+          completedAt,
+          assistantMessageId: null,
+        },
+        runtime:
+          status === "failed"
+            ? {
+                status: "failed",
+                activeRunId: null,
+                providerInstanceId: CLAUDE_ID,
+                providerName: "Claude",
+                lastError: "Run failed",
+                updatedAt: completedAt,
+              }
+            : null,
+      }),
+    );
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ul>
+          {threads.map((thread) => (
+            <SidebarThreadRow key={thread.id} {...makeRowProps(thread)} variant="folder" />
+          ))}
+        </ul>
+      </RegistryContext.Provider>,
+    );
+
+    for (const thread of threads) {
+      const row = screen.container.querySelector(
+        `li[data-thread-item$=":${thread.id}"] [data-testid="sidebar-row-folder"]`,
+      );
+      expect(row).toBeInTheDocument();
+      expect(row?.querySelector("svg.lucide-circle")).toBeNull();
+      expect(row?.querySelector('[role="img"][aria-label="Done"]')).toBeNull();
+    }
+    expect(screen.getByTestId("sidebar-row-folder").last().element()).toHaveAccessibleName(
+      /Pending/,
+    );
+    expect(screen.getByTestId("sidebar-row-folder").first().element()).not.toHaveAccessibleName(
+      /Failed/,
+    );
+  });
 
   it("keeps the dismiss label, tooltip, and title alignment on a woke project folder row", async () => {
     using stack = new DisposableStack();

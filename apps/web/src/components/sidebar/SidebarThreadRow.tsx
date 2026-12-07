@@ -2455,12 +2455,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     : (topStatus ??
       ((isGeneralThread || isOrdinaryFolderRow) &&
       status === "ready" &&
-      thread.latestRun !== null &&
-      (thread.latestRun.completedAt !== null ||
-        thread.latestRun.status === "completed" ||
-        thread.latestRun.status === "failed" ||
-        thread.latestRun.status === "interrupted" ||
-        thread.latestRun.status === "cancelled")
+      thread.latestRun?.status === "completed"
         ? {
             label: gt({ context: "thread status" })`Done`,
             icon: "doneViewed" as const,

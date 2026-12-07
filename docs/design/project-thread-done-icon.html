@@ -1168,8 +1168,10 @@
               only threads with a finished run show the open circle, so those rows stay unindented.
             </li>
             <li>
-              Viewed failures that settled to <code>ready</code>, and settled rows inside folders,
-              follow the same <code>ready</code> + finished-run rule.
+              Only <code>latestRun.status === "completed"</code> qualifies for the open green
+              circle. Viewed failures that settled to <code>ready</code> and
+              <code>interrupted</code>, <code>cancelled</code>, and <code>rolled_back</code> runs
+              stay iconless.
             </li>
             <li>Pending-sync rows still suppress the leading icon (<code>pendingSync</code>).</li>
           </ul>
