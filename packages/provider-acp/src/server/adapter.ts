@@ -970,6 +970,7 @@ export interface AcpAdapterV2Options {
     readonly onDeferredFinalizeScheduled?: (debounce: Duration.Input) => Effect.Effect<void>;
     /** `cancelAfterPromptStarts`: Stop is holding `session/cancel` until the prompt starts. */
     readonly onCancelHeld?: () => Effect.Effect<void>;
+    readonly afterPendingRequestsCancelled?: () => Effect.Effect<void>;
     readonly afterPromptWireSettled?: () => Effect.Effect<void>;
     readonly afterPromptSettledWithBackgroundWork?: () => Effect.Effect<void>;
     readonly afterPromptCallback?: () => Effect.Effect<void>;
@@ -8460,13 +8461,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         );
 
         const cancelPendingRuntimeRequests = Effect.fnUntraced(function* (
-          options: { readonly stopMcpCalls: boolean } = { stopMcpCalls: true },
+          cancelOptions: { readonly stopMcpCalls: boolean } = { stopMcpCalls: true },
         ) {
           const waiting = turnAttached;
           turnAttached = yield* Deferred.make<boolean>();
           yield* Deferred.succeed(waiting, false);
           // session/cancel does not end the agent's MCP calls; T3 runs them, so it stops them.
-          if (options.stopMcpCalls && runtimeMcpBridge !== undefined) {
+          if (cancelOptions.stopMcpCalls && runtimeMcpBridge !== undefined) {
             yield* runtimeMcpBridge.stopCalls;
           }
           const requests = yield* Ref.modify(pendingRuntimeRequests, (current) => [
@@ -8517,6 +8518,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }),
             { concurrency: 1, discard: true },
           );
+          yield* options.testHooks?.afterPendingRequestsCancelled?.() ?? Effect.void;
           return requests;
         });
 
@@ -8586,18 +8588,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ? Effect.void
             : Deferred.await(runtimeRecovered).pipe(Effect.andThen(awaitRuntimeRecovery)),
         );
-        type BlockedAgent = {
-          readonly runtime: AcpSessionRuntime.AcpSessionRuntime["Service"];
-          readonly scope: Scope.Closeable | undefined;
-          readonly generation: number;
-        };
-        /** Starts a recovery of the current runtime; the caller must end it with endRuntimeRecovery. */
-        const captureBlockedAgent = Ref.get(runtimeCallbackGeneration).pipe(
-          Effect.map((generation): BlockedAgent => {
-            runtimeRecoveries += 1;
-            return { runtime, scope: runtimeScope, generation };
-          }),
-        );
+        const captureBlockedAgent = Effect.fnUntraced(function* (
+          requests: Effect.Effect<ReadonlyArray<PendingRuntimeRequest>>,
+        ) {
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          const agent = { runtime, scope: runtimeScope, generation };
+          runtimeRecoveries += 1;
+          // Keep admission closed while cancelling requests. A failed acquisition owns its rollback.
+          const cancelled = yield* requests.pipe(Effect.onError(() => endRuntimeRecovery));
+          return { ...agent, requests: cancelled };
+        });
+        type BlockedAgent = Effect.Success<ReturnType<typeof captureBlockedAgent>>;
+        const withBlockedAgentRecovery = <A extends BlockedAgent | null>(
+          acquire: Effect.Effect<A>,
+          use: (agent: A) => Effect.Effect<void>,
+        ) =>
+          Effect.acquireUseRelease(acquire, use, (agent) =>
+            agent === null ? Effect.void : endRuntimeRecovery,
+          );
 
         /**
          * Kills an agent that stays blocked and fails the turn it was running, so the next turn
@@ -8639,10 +8647,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
          */
         const releaseBlockedAgent = Effect.fnUntraced(function* (
           agent: BlockedAgent,
-          requests: ReadonlyArray<PendingRuntimeRequest>,
           options: { readonly cancelPrompt: boolean } = { cancelPrompt: true },
         ) {
-          const acknowledgements = requests.map(
+          const acknowledgements = agent.requests.map(
             (request) =>
               [request.transportRequestId, request.nativeResponseAcknowledgement] as const,
           );
@@ -11544,19 +11551,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   error.success._tag === "AcpRequestError" &&
                   error.success.code === -32800);
               const blockedByRequest = flavor.promptBlockedByOpenRequest?.(failure) === true;
-              return runRuntimeCallbackAtGeneration(
+              const acquire = runRuntimeCallbackAtGeneration(
                 settle.generation,
                 Effect.gen(function* () {
                   if (context.finalized || superseded() || isInterrupted()) return null;
                   if (!blockedByRequest && !(yield* holdsOpenAgentRequest)) return null;
                   // The agent waits on a request this adapter no longer holds open.
                   if (blockedByRequest) yield* requireRuntimeRestart;
-                  const agent = yield* captureBlockedAgent;
-                  return { agent, requests: yield* cancelPendingRuntimeRequests() };
+                  return yield* captureBlockedAgent(cancelPendingRuntimeRequests());
                 }),
-              ).pipe(
-                Effect.flatMap((blocked) => {
-                  const finalizeFailedPrompt = runRuntimeCallbackAtGeneration(
+              ).pipe(Effect.map(Option.getOrNull));
+              return withBlockedAgentRecovery(acquire, (blocked) =>
+                Effect.gen(function* () {
+                  if (blocked !== null) yield* releaseBlockedAgent(blocked);
+                  yield* runRuntimeCallbackAtGeneration(
                     settle.generation,
                     Effect.gen(function* () {
                       rollbackOfferedAppContext();
@@ -11604,14 +11612,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       );
                     }),
                   );
-                  return Option.isSome(blocked) && blocked.value !== null
-                    ? releaseBlockedAgent(blocked.value.agent, blocked.value.requests).pipe(
-                        Effect.andThen(finalizeFailedPrompt),
-                        Effect.ensuring(endRuntimeRecovery),
-                      )
-                    : finalizeFailedPrompt;
                 }),
-                Effect.asVoid,
               );
             }),
           );
@@ -11631,23 +11632,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             // With no turn to answer them, open requests are left over from a failed turn, and
             // the agent refuses this prompt until they are released.
-            const leftover = yield* runtimeCallbackPermit.withPermit(
-              Ref.get(pendingRuntimeRequests).pipe(
-                Effect.flatMap((pending) =>
-                  pending.size === 0
-                    ? Effect.succeed(null)
-                    : Effect.all({
-                        agent: captureBlockedAgent,
-                        requests: cancelPendingRuntimeRequests({ stopMcpCalls: false }),
-                      }),
-                ),
+            yield* withBlockedAgentRecovery(
+              runtimeCallbackPermit.withPermit(
+                Effect.gen(function* () {
+                  if ((yield* Ref.get(pendingRuntimeRequests)).size === 0) return null;
+                  return yield* captureBlockedAgent(
+                    cancelPendingRuntimeRequests({ stopMcpCalls: false }),
+                  );
+                }),
               ),
+              (agent) => (agent === null ? Effect.void : releaseBlockedAgent(agent)),
             );
-            if (leftover !== null) {
-              yield* releaseBlockedAgent(leftover.agent, leftover.requests).pipe(
-                Effect.ensuring(endRuntimeRecovery),
-              );
-            }
             useProviderThreadIdentity(turnInput.providerThread);
             // load/resume can invoke client methods; install the incoming policy before activation.
             latestRuntimePolicy = turnInput.runtimePolicy;
@@ -13159,11 +13154,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                           yield* runtime.cancel;
                         } else if (settledSoftInterrupt && cancelledRequests.length > 0) {
                           // Without session/cancel, only the cancelled answers release the agent.
-                          const agent =
-                            yield* runtimeCallbackPermit.withPermit(captureBlockedAgent);
-                          yield* releaseBlockedAgent(agent, cancelledRequests, {
-                            cancelPrompt: false,
-                          }).pipe(Effect.ensuring(endRuntimeRecovery));
+                          yield* withBlockedAgentRecovery(
+                            runtimeCallbackPermit.withPermit(
+                              captureBlockedAgent(Effect.succeed(cancelledRequests)),
+                            ),
+                            (agent) => releaseBlockedAgent(agent, { cancelPrompt: false }),
+                          );
                         }
                         if (restartRuntime && flavor.restartRuntimeAfterInterrupt === true) {
                           yield* requireRuntimeRestart;
@@ -13263,15 +13259,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   yield* Deferred.await(pending.nativeResponseAcknowledgement).pipe(
                     // The agent never got the answer and keeps waiting, refusing later prompts.
                     Effect.tapError(() =>
-                      runtimeCallbackPermit.withPermit(captureBlockedAgent).pipe(
-                        Effect.flatMap((agent) =>
+                      withBlockedAgentRecovery(
+                        runtimeCallbackPermit.withPermit(captureBlockedAgent(Effect.succeed([]))),
+                        (agent) =>
                           agent.generation === pending.generation
-                            ? releaseBlockedAgent(agent, []).pipe(
-                                Effect.andThen(requireRuntimeRestart),
-                              )
+                            ? releaseBlockedAgent(agent).pipe(Effect.andThen(requireRuntimeRestart))
                             : Effect.void,
-                        ),
-                        Effect.ensuring(endRuntimeRecovery),
                       ),
                     ),
                   );

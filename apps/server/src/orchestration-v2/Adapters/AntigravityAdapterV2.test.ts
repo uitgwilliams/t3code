@@ -1661,6 +1661,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
       EffectAcpErrors.AcpError
     >;
     readonly cancel?: Effect.Effect<void, EffectAcpErrors.AcpError>;
+    readonly afterPendingRequestsCancelled?: () => Effect.Effect<void>;
     readonly watchPromptOutcome?: AcpAdapterV2Flavor["watchPromptOutcome"];
     readonly hasPendingReply?: () => Effect.Effect<boolean>;
     readonly onSteerPrompt?: (input: {
@@ -1897,6 +1898,9 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
             ? {}
             : { continuationRequests: adapterOptions.continuationRequests }),
           testHooks: {
+            ...(options?.afterPendingRequestsCancelled && {
+              afterPendingRequestsCancelled: options.afterPendingRequestsCancelled,
+            }),
             onDeferredFinalizeScheduled: (debounce) => Queue.offer(scheduledFinalizes, debounce),
             afterPromptSettledWithBackgroundWork: () =>
               Queue.offer(promptSettledWithBackgroundWork, undefined),
@@ -4098,6 +4102,62 @@ describe("AntigravityAdapterV2 prompts while the agent waits on an answer", () =
       assert.equal(status?.type === "turn.terminal" && status.status, "completed");
       assert.equal(opened.cancels(), 0);
       assert.equal(opened.runtimeStarts(), 1);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("admits a steer after interrupting prompt recovery during request cancellation", () =>
+    Effect.gen(function* () {
+      const failPrompt = yield* Deferred.make<void>();
+      const cancellingRequests = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+      const finishCancellation = yield* Deferred.make<void>();
+      let cancellationFinished = false;
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {
+          runtimeMode: "approval-required",
+          initialToolCalls: [],
+          firstPromptEnd: Deferred.await(failPrompt).pipe(
+            Effect.andThen(
+              Effect.fail(
+                new EffectAcpErrors.AcpRequestError({ code: -32603, errorMessage: "overloaded" }),
+              ),
+            ),
+          ),
+          afterPendingRequestsCancelled: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(cancellingRequests, yield* Effect.fiber);
+              yield* Deferred.await(finishCancellation);
+              cancellationFinished = true;
+            }),
+          onSteerPrompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
+        },
+      );
+      yield* opened.startTurn(1, false);
+      const permission = yield* askToDeploy(opened);
+      const request = yield* pendingRequest(opened);
+      if (request.providerTurnId === null)
+        return assert.fail("the request must belong to the turn");
+      yield* Deferred.succeed(failPrompt, undefined);
+
+      const recovery = yield* Deferred.await(cancellingRequests);
+      const interrupt = yield* Fiber.interrupt(recovery).pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(finishCancellation, undefined);
+      yield* Fiber.join(interrupt);
+      assert.isTrue(cancellationFinished, "acquisition finishes before the interrupt takes effect");
+      assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(recovery)));
+      assert.deepEqual(yield* Fiber.join(permission), { outcome: { outcome: "cancelled" } });
+
+      yield* steer(opened, request.providerTurnId);
+      const terminal = yield* opened.throughTerminal.pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      const completed = (yield* Fiber.join(terminal)).at(-1);
+      assert.equal(completed?.type === "turn.terminal" && completed.status, "completed");
     }).pipe(Effect.provide(layerSession)),
   );
 
