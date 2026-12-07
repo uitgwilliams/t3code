@@ -84,6 +84,7 @@ import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSett
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { I18nProvider } from "../i18n/I18nProvider";
 import { environmentProjects, projectEnvironment } from "../state/projects";
+import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
 import {
   readEnvironmentServerConfigLoaded,
   readThreadShell,
@@ -96,6 +97,7 @@ import {
   useConnectedEnvironmentIds,
   useEnvironmentIdentities,
   useEnvironmentMachines,
+  useLocalEnvironmentId,
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
@@ -3208,7 +3210,15 @@ describe("PM sidebar hub", () => {
     );
     stack.defer(() => vi.mocked(useEnvironmentMachines).mockRestore());
     vi.mocked(useProjects).mockReturnValue([serverGeneral, macGeneral]);
-    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useQuietThreadShells).mockReturnValue(
+      [serverGeneral, macGeneral].map((project) =>
+        makeThreadFixture({
+          id: ThreadId.make(`offline-${project.id}`),
+          environmentId: project.environmentId,
+          projectId: project.id,
+        }),
+      ),
+    );
 
     using _projects = stubAppAtom(environmentProjects.projectsAtom, [serverGeneral, macGeneral]);
     using connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, []);
@@ -3223,12 +3233,8 @@ describe("PM sidebar hub", () => {
 
     const folderCompose = screen.getByRole("button", { name: "New thread in General" });
     await expect.element(folderCompose).toBeDisabled();
-    await expect
-      .element(screen.getByRole("button", { name: "New chat on Server" }))
-      .not.toBeInTheDocument();
-    await expect
-      .element(screen.getByRole("button", { name: "New chat on MacBook" }))
-      .not.toBeInTheDocument();
+    await expect.element(screen.getByRole("button", { name: "Server is offline" })).toBeDisabled();
+    await expect.element(screen.getByRole("button", { name: "MacBook is offline" })).toBeDisabled();
     expect(handleNewThread).not.toHaveBeenCalled();
 
     vi.mocked(useConnectedEnvironmentIds).mockReturnValue([macEnv]);
@@ -5403,9 +5409,6 @@ describe("sidebar folder and General host nesting", () => {
       .not.toBeInTheDocument();
     await expect.element(screen.getByText(macAttention.title, { exact: true })).toBeVisible();
     expect(serverHostLi.textContent).not.toContain("Online");
-    await expect
-      .element(screen.getByRole("button", { name: "New chat on uit-gwserver" }))
-      .not.toBeInTheDocument();
     expect(serverHostLi.querySelector('[role="img"][aria-label="1 working"]')).not.toBeNull();
     expect(serverHostLi.querySelector('[role="img"][aria-label="1 failed"]')).not.toBeNull();
     const serverDoneSummary = serverHostLi.querySelector('[role="img"][aria-label="1 done"]');
@@ -5430,6 +5433,17 @@ describe("sidebar folder and General host nesting", () => {
       "4",
     );
 
+    for (const host of [serverHostLi, macHostLi]) {
+      const rings = host.querySelector('[data-testid="sidebar-general-host-summary"]')!;
+      const count = host.querySelector('[data-testid="sidebar-general-host-count"]')!;
+      const compose = host.querySelector('[data-testid="sidebar-general-host-new-thread"]')!;
+      const before = count.getBoundingClientRect();
+      await userEvent.hover(host.querySelector("button[data-sidebar-row]")!);
+      expect(rings.getBoundingClientRect().right).toBeLessThanOrEqual(before.left);
+      expect(before.right).toBeLessThanOrEqual(compose.getBoundingClientRect().left);
+      expect(count.getBoundingClientRect().x).toBe(before.x);
+    }
+
     // Re-expand uit-gwserver: restores its threads and clears collapsed count/summary.
     await userEvent.click(serverToggle);
     expect(serverToggle.getAttribute("aria-expanded")).toBe("true");
@@ -5444,7 +5458,7 @@ describe("sidebar folder and General host nesting", () => {
     expect(generalToggle.querySelector('[role="img"][aria-label="1 needs input"]')).not.toBeNull();
   });
 
-  it("uses configured defaultEnvironmentId for General compose routing, host header order, and off-default row icons", async () => {
+  it.each(["Automatic", "MacBook"])("routes General compose with %s", async (setting) => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     const { projectExpandedById } = useUiStateStore.getState();
@@ -5457,9 +5471,12 @@ describe("sidebar folder and General host nesting", () => {
     __setClientSettingsForTests({
       ...DEFAULT_CLIENT_SETTINGS,
       boringSidebarEnabled: true,
-      defaultEnvironmentId: macEnv,
+      defaultEnvironmentId: setting === "Automatic" ? null : macEnv,
     });
 
+    const automatic = setting === "Automatic";
+    const defaultEnv = automatic ? serverEnv : macEnv;
+    const otherEnv = automatic ? macEnv : serverEnv;
     const serverGeneral: Project = {
       ...project("general-server-default"),
       environmentId: serverEnv,
@@ -5533,9 +5550,11 @@ describe("sidebar folder and General host nesting", () => {
       routeThreadRef: scopeThreadRef(serverEnv, serverThread.id),
     });
     stack.defer(() => vi.mocked(useHandleNewThread).mockRestore());
-    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(serverEnv);
+    vi.mocked(useLocalEnvironmentId).mockReturnValue(macEnv);
+    stack.defer(() => vi.mocked(useLocalEnvironmentId).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(macEnv);
     stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
-    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([serverEnv, macEnv]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([macEnv, serverEnv]);
     stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
     vi.mocked(useEnvironmentIdentities).mockReturnValue([
       { environmentId: serverEnv, label: "Server" },
@@ -5564,9 +5583,20 @@ describe("sidebar folder and General host nesting", () => {
       macApp,
     ]);
     using _connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, [
-      serverEnv,
       macEnv,
+      serverEnv,
     ]);
+    using _local = stubAppAtom(localEnvironmentIdAtom, macEnv);
+    using _configs = stubAppAtom(
+      environmentPresentations.serverConfigsAtom,
+      new Map([
+        [
+          serverEnv,
+          { environment: { platform: { machine: "server" } } } as EnvironmentServerConfig,
+        ],
+        [macEnv, { environment: { platform: { machine: "laptop" } } } as EnvironmentServerConfig],
+      ]),
+    );
 
     using _identities = stubAppAtom(environmentSummaries.identitiesAtom, [
       { environmentId: serverEnv, label: "Server" },
@@ -5583,20 +5613,31 @@ describe("sidebar folder and General host nesting", () => {
       </AppAtomRegistryProvider>,
     );
 
-    // Configured default host (MacBook) sorts first under General.
     const hostHeaders = [
       ...screen.container.querySelectorAll<HTMLElement>(
         '[data-testid="sidebar-general-host-header"]',
       ),
     ];
     expect(hostHeaders.map((header) => header.getAttribute("data-environment-id"))).toEqual([
-      macEnv,
-      serverEnv,
+      defaultEnv,
+      otherEnv,
     ]);
 
-    // Clicking New thread in General routes to MacBook even while viewing a Server General thread.
     await screen.getByRole("button", { name: "New thread in General" }).click({ force: true });
-    expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(macEnv, macGeneral.id));
+    expect(handleNewThread).toHaveBeenLastCalledWith(
+      scopeProjectRef(defaultEnv, automatic ? serverGeneral.id : macGeneral.id),
+    );
+
+    const otherHost = hostHeaders[1]!;
+    await userEvent.hover(otherHost.querySelector("button[data-sidebar-row]")!);
+    const hostCompose = screen.getByRole("button", {
+      name: automatic ? "New thread on MacBook" : "New thread on Server",
+    });
+    await expect.element(hostCompose).toBeEnabled();
+    await hostCompose.click();
+    expect(handleNewThread).toHaveBeenLastCalledWith(
+      scopeProjectRef(otherEnv, automatic ? macGeneral.id : serverGeneral.id),
+    );
 
     const macRow = screen.container.querySelector<HTMLElement>(
       `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(macEnv, macAppThread.id))}"]`,
@@ -5604,10 +5645,10 @@ describe("sidebar folder and General host nesting", () => {
     const serverRow = screen.container.querySelector<HTMLElement>(
       `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(serverEnv, serverAppThread.id))}"]`,
     )!;
-    expect(macRow.querySelector('[role="img"][aria-label="MacBook"]')).toBeNull();
+    expect(macRow.querySelector('[role="img"][aria-label="MacBook"]') !== null).toBe(automatic);
     expect(serverRow.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
-    expect(hostHeaders[0]!.querySelector("svg.lucide-laptop")).not.toBeNull();
-    expect(hostHeaders[1]!.querySelector("svg.lucide-server")).toBeNull();
+    expect(hostHeaders[automatic ? 1 : 0]!.querySelector("svg.lucide-laptop")).not.toBeNull();
+    expect(hostHeaders[automatic ? 0 : 1]!.querySelector("svg.lucide-server")).toBeNull();
     expect(hostHeaders[1]!.querySelector("[data-aggregate-title]")?.className).toContain(
       "text-sm font-medium",
     );
@@ -5678,7 +5719,7 @@ describe("sidebar folder and General host nesting", () => {
         macEnv,
         {
           scratchWorkspaceRoot: "/Users/gwilliams/general",
-          environment: { capabilities: {} },
+          environment: { capabilities: {}, platform: { machine: "laptop" } },
         } as EnvironmentServerConfig,
       ],
     ]);

@@ -5,7 +5,12 @@ import {
   isRepositoryRootProject,
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { repositoryGroupingKeyOf, type EnvironmentId, type ServerConfig } from "@t3tools/contracts";
+import {
+  repositoryGroupingKeyOf,
+  resolveEnvironmentMachineKind,
+  type EnvironmentId,
+  type ServerConfig,
+} from "@t3tools/contracts";
 import { fileBasename } from "@t3tools/shared/path";
 
 import { scopedProjectKey } from "../../lib/scopedEntities";
@@ -85,7 +90,11 @@ export function resolveNewTaskScratchOption(input: {
     readonly environmentId: EnvironmentId;
     readonly connectionState: EnvironmentConnectionPhase;
   }>;
-  readonly serverConfigs: ReadonlyMap<EnvironmentId, Pick<ServerConfig, "scratchWorkspaceRoot">>;
+  readonly serverConfigs: ReadonlyMap<
+    EnvironmentId,
+    Pick<ServerConfig, "scratchWorkspaceRoot"> &
+      NonNullable<Parameters<typeof resolveEnvironmentMachineKind>[0]>
+  >;
   readonly selectedEnvironmentId: EnvironmentId | null;
 }) {
   const offering = input.environments.filter(
@@ -102,6 +111,10 @@ export function resolveNewTaskScratchOption(input: {
   const candidates = ready.length > 0 ? ready : offering;
   const environment =
     candidates.find((candidate) => candidate.environmentId === input.selectedEnvironmentId) ??
+    candidates.find((candidate) => {
+      const config = input.serverConfigs.get(candidate.environmentId);
+      return config != null && resolveEnvironmentMachineKind(config) === "server";
+    }) ??
     candidates[0];
   return environment ? { environmentId: environment.environmentId, ready: ready.length > 0 } : null;
 }

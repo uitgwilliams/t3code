@@ -26,7 +26,7 @@ function makeEnvironment(
   environmentId: EnvironmentId,
   label: string,
   phase: "connected" | "disconnected" | "offline" | "available" | "unsupported",
-  machine: "server" | "laptop",
+  machine: "server" | "laptop" | null,
   enabled = true,
 ): EnvironmentPresentation {
   return {
@@ -36,7 +36,7 @@ function makeEnvironment(
     relayManaged: false,
     entry: { enabled, target: { _tag: "SavedConnectionTarget", label } } as never,
     connection: { phase } as never,
-    serverConfig: { environment: { platform: { machine } } } as never,
+    serverConfig: machine === null ? null : { environment: { platform: { machine } } },
   } as unknown as EnvironmentPresentation;
 }
 
@@ -73,6 +73,17 @@ describe("DefaultEnvironmentSetting", () => {
 
     await userEvent.click(serverOption.element());
     expect(updateSpy).toHaveBeenCalledWith({ defaultEnvironmentId: serverEnv });
+
+    await screen.rerender(
+      <DefaultEnvironmentSetting
+        environments={[
+          environments[0]!,
+          makeEnvironment(EnvironmentId.make("unloaded"), "Unloaded", "connected", null),
+          makeEnvironment(serverEnv, "uit-gwserver", "connected", "server"),
+        ]}
+      />,
+    );
+    await expect.element(trigger).toHaveTextContent("Automatic (uit-gwserver)");
   });
 
   it("shows a disabled saved default host with Off status instead of falling back to Automatic", async () => {

@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, type EnvironmentMachineKind } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { resolveDefaultEnvironmentId } from "./environments";
@@ -19,24 +19,49 @@ describe("resolveDefaultEnvironmentId", () => {
     ).toBe(serverEnv);
   });
 
-  it("falls back to the local host when unset or when the configured host is gone", () => {
+  const machineKindByEnvironmentId = new Map<EnvironmentId, EnvironmentMachineKind>([
+    [macEnv, "laptop"],
+    [serverEnv, "server"],
+  ]);
+
+  it.each([
+    {
+      configuredEnvironmentId: null,
+      connectedEnvironmentIds: [macEnv, serverEnv],
+      expected: serverEnv,
+    },
+    {
+      configuredEnvironmentId: removedEnv,
+      connectedEnvironmentIds: [macEnv, serverEnv],
+      expected: serverEnv,
+    },
+    { configuredEnvironmentId: null, connectedEnvironmentIds: [macEnv], expected: macEnv },
+    { configuredEnvironmentId: macEnv, connectedEnvironmentIds: [serverEnv], expected: macEnv },
+  ])(
+    "resolves $expected with configured host $configuredEnvironmentId and connected hosts $connectedEnvironmentIds",
+    ({ configuredEnvironmentId, connectedEnvironmentIds, expected }) => {
+      expect(
+        resolveDefaultEnvironmentId({
+          configuredEnvironmentId,
+          localEnvironmentId: macEnv,
+          connectedEnvironmentIds,
+          knownEnvironmentIds: [macEnv, serverEnv],
+          machineKindByEnvironmentId,
+        }),
+      ).toBe(expected);
+    },
+  );
+
+  it("skips a connected host with unloaded config when looking for a server", () => {
     expect(
       resolveDefaultEnvironmentId({
         configuredEnvironmentId: null,
         localEnvironmentId: macEnv,
-        connectedEnvironmentIds: [serverEnv, macEnv],
-        knownEnvironmentIds: [macEnv, serverEnv],
+        connectedEnvironmentIds: [macEnv, removedEnv, serverEnv],
+        knownEnvironmentIds: [macEnv, removedEnv, serverEnv],
+        machineKindByEnvironmentId,
       }),
-    ).toBe(macEnv);
-
-    expect(
-      resolveDefaultEnvironmentId({
-        configuredEnvironmentId: removedEnv,
-        localEnvironmentId: macEnv,
-        connectedEnvironmentIds: [serverEnv],
-        knownEnvironmentIds: [macEnv, serverEnv],
-      }),
-    ).toBe(macEnv);
+    ).toBe(serverEnv);
   });
 
   it("falls back to the first connected host when there is no local host", () => {

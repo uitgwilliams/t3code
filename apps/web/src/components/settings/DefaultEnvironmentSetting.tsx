@@ -62,7 +62,11 @@ export function DefaultEnvironmentSetting({
     configuredEnvironmentId: null,
     localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
     connectedEnvironmentIds,
-    knownEnvironmentIds: visibleEnvironments.map((environment) => environment.environmentId),
+    machineKindByEnvironmentId: new Map(
+      visibleEnvironments.flatMap(({ environmentId, serverConfig }) =>
+        serverConfig == null ? [] : [[environmentId, resolveEnvironmentMachineKind(serverConfig)]],
+      ),
+    ),
   });
   const fallbackEnvironment =
     fallbackEnvironmentId === null
@@ -95,7 +99,7 @@ export function DefaultEnvironmentSetting({
       <SettingsRow
         id={id}
         title={title}
-        description={gt`Used by default for new General threads. Threads on this host omit the host icon in the sidebar.`}
+        description={gt`Used by default for new General threads. Automatic prefers a connected server over this device.`}
         control={
           <Select
             items={items}

@@ -7,7 +7,11 @@ import {
   type WorktreeRepositoryChoice,
   worktreeRepositoryChoices,
 } from "@t3tools/client-runtime/state/thread-repositories";
-import { AuthFilesystemReadScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthFilesystemReadScope,
+  type EnvironmentId,
+  resolveEnvironmentMachineKind,
+} from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useMemo } from "react";
 
@@ -39,6 +43,14 @@ export const newChatTargetsAtom = Atom.make((get) =>
       : [],
   ),
 ).pipe(Atom.withLabel("nitro:new-chat-targets"));
+
+const connectedServerTargetAtom = Atom.make((get) =>
+  get(newChatTargetsAtom).find((target) => {
+    if (!target.connected) return false;
+    const config = get(serverEnvironment.configValueAtom(target.environmentId));
+    return config != null && resolveEnvironmentMachineKind(config) === "server";
+  }),
+).pipe(Atom.withLabel("nitro:new-chat-connected-server"));
 
 /** The project a draft opens on: the one with the latest thread, else the first listed. */
 function useDefaultProject(
@@ -98,9 +110,11 @@ export function useNewChatContext(draft: NewChatDraft) {
   const useLastProject = useAtomValue(preferencesAtom, (p) => p.useLastProjectForNewThreads);
   const projectGroupingMode = useAtomValue(preferencesAtom, (p) => p.projectGroupingMode);
   const targets = useAtomValue(newChatTargetsAtom);
+  const connectedServerTarget = useAtomValue(connectedServerTargetAtom);
   const allProjects = useAtomValue(environmentProjects.projectsAtom);
   const target =
     targets.find((entry) => entry.environmentId === draft.environmentId) ??
+    connectedServerTarget ??
     targets.find((entry) => entry.connected) ??
     targets[0] ??
     null;
