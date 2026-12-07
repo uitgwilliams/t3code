@@ -1,6 +1,7 @@
 import { assert, describe, it, vi } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChatAttachmentId,
   CommandId,
   type ChatAttachment,
   EventId,
@@ -53,6 +54,7 @@ const adapter = {
 function makeHarness(
   options: {
     readonly generateTitle?: TextGeneration.TextGeneration["Service"]["generateThreadTitle"];
+    readonly threadTitleInstructions?: string;
   } = {},
 ) {
   const layerDatabase = SqlitePersistence.layerMemory;
@@ -62,7 +64,11 @@ function makeHarness(
     layerRegistry,
     { databaseLayer: layerDatabase, runEffectWorker: false },
   );
-  const layerServerSettings = ServerSettings.layerTest({});
+  const layerServerSettings = ServerSettings.layerTest(
+    options.threadTitleInstructions === undefined
+      ? {}
+      : { threadTitleInstructions: options.threadTitleInstructions },
+  );
   const layerThreadManagement = ThreadManagement.layer.pipe(
     Layer.provide(layerOrchestrator),
     Layer.provide(layerServerSettings),
@@ -126,6 +132,8 @@ function createThread(input: {
   readonly command: string;
   readonly thread: string;
   readonly worktreePath?: string;
+  readonly titleRenamed?: boolean;
+  readonly createdBy?: "user" | "agent";
 }) {
   return Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService;
@@ -136,13 +144,14 @@ function createThread(input: {
       threadId,
       projectId,
       title: "Seed title",
+      ...(input.titleRenamed === undefined ? {} : { titleRenamed: input.titleRenamed }),
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
       worktreePath: input.worktreePath ?? null,
-      createdBy: "user",
-      creationSource: "web",
+      createdBy: input.createdBy ?? "user",
+      creationSource: input.createdBy === "agent" ? "mcp" : "web",
     });
     return threadId;
   });
@@ -620,4 +629,154 @@ describe("ThreadTitleRegenerationService", () => {
       }).pipe(Effect.provide(harness.layer));
     }),
   );
+  describe("early image refinement", () => {
+    const screenshot: ChatAttachment = {
+      type: "image",
+      id: ChatAttachmentId.make("screenshot"),
+      name: "screenshot.png",
+      mimeType: "image/png",
+      sizeBytes: 1_024,
+    };
+
+    const refineRequested = (requestId: CommandId) =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        return (yield* outbox.listByCommandId(requestId)).some(
+          (effect) =>
+            effect.request.type === "thread-title.generate" &&
+            effect.request.kind.type === "refine",
+        );
+      });
+
+    /** Sends `count` text prompts, then a prompt with a screenshot, and returns its command. */
+    const sendScreenshotAfter = (input: {
+      readonly key: string;
+      readonly priorTexts: ReadonlyArray<string>;
+      readonly attachments?: ReadonlyArray<ChatAttachment>;
+      readonly titleRenamed?: boolean;
+      readonly createdBy?: "user" | "agent";
+    }) =>
+      Effect.gen(function* () {
+        const threadId = yield* createThread({
+          command: `command:refine:${input.key}:create`,
+          thread: `thread:refine:${input.key}`,
+          ...(input.titleRenamed === undefined ? {} : { titleRenamed: input.titleRenamed }),
+          ...(input.createdBy === undefined ? {} : { createdBy: input.createdBy }),
+        });
+        for (const [index, text] of input.priorTexts.entries()) {
+          yield* dispatchUserMessage({
+            command: `command:refine:${input.key}:prior:${index}`,
+            threadId,
+            text,
+          });
+        }
+        const requestId = CommandId.make(`command:refine:${input.key}:screenshot`);
+        yield* dispatchUserMessage({
+          command: requestId,
+          threadId,
+          text: "Here is what I see",
+          attachments: input.attachments ?? [screenshot],
+        });
+        return { threadId, requestId };
+      });
+
+    it.effect("refines the title when user message #2, #3 or #4 carries an image", () =>
+      Effect.gen(function* () {
+        const harness = makeHarness({
+          generateTitle: () => Effect.succeed({ title: "Refined title" }),
+          threadTitleInstructions: "Lead with the affected component.",
+        });
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const titleRegeneration = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+          for (const priorCount of [1, 2, 3]) {
+            const { threadId, requestId } = yield* sendScreenshotAfter({
+              key: `message-${priorCount + 1}`,
+              priorTexts: Array.from({ length: priorCount }, (_, index) => `Prompt ${index + 1}`),
+            });
+            assert.isTrue(yield* refineRequested(requestId), `message #${priorCount + 1}`);
+            const pending = yield* threads.getThreadProjection(threadId);
+            assert.equal(pending.thread.title, "Seed title");
+            assert.equal(pending.thread.titleRegeneration?.requestId, requestId);
+
+            yield* titleRegeneration.execute({ threadId, requestId, kind: { type: "refine" } });
+
+            const call = harness.generateThreadTitle.mock.calls.at(-1)?.[0];
+            assert.equal(call?.previousTitle, "Seed title");
+            assert.include(call?.message, "USER:\nPrompt 1");
+            assert.include(call?.message, "Here is what I see");
+            assert.deepEqual(call?.attachments, [screenshot]);
+            assert.equal(call?.instructions, "Lead with the affected component.");
+            const settled = yield* threads.getThreadProjection(threadId);
+            assert.equal(settled.thread.title, "Refined title");
+            assert.isFalse(settled.thread.titleRenamed ?? false);
+            assert.isNotOk(settled.thread.titleRegeneration);
+            assert.isNotOk(settled.thread.lastTitleRegeneration);
+          }
+        }).pipe(Effect.provide(harness.layer));
+      }),
+    );
+
+    it.effect("skips text-only, late, renamed and agent-created threads", () =>
+      Effect.gen(function* () {
+        const harness = makeHarness();
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          for (const testCase of [
+            { key: "text-only", priorTexts: ["Prompt 1"], attachments: [] },
+            { key: "message-5", priorTexts: ["One", "Two", "Three", "Four"] },
+            { key: "renamed", priorTexts: ["Prompt 1"], titleRenamed: true },
+            { key: "agent", priorTexts: ["Prompt 1"], createdBy: "agent" as const },
+          ]) {
+            const { threadId, requestId } = yield* sendScreenshotAfter(testCase);
+            assert.isFalse(yield* refineRequested(requestId), testCase.key);
+            const projection = yield* threads.getThreadProjection(threadId);
+            assert.isNotOk(projection.thread.titleRegeneration, testCase.key);
+          }
+        }).pipe(Effect.provide(harness.layer));
+      }),
+    );
+
+    it.effect("does not count /compact toward the early message budget", () =>
+      Effect.gen(function* () {
+        const harness = makeHarness();
+        yield* Effect.gen(function* () {
+          const { requestId } = yield* sendScreenshotAfter({
+            key: "compact",
+            priorTexts: ["Prompt 1", "/compact", "/compact", "Prompt 2", "Prompt 3"],
+          });
+          assert.isTrue(yield* refineRequested(requestId));
+        }).pipe(Effect.provide(harness.layer));
+      }),
+    );
+
+    it.effect("drops a refined title when the user renames the thread first", () =>
+      Effect.gen(function* () {
+        const harness = makeHarness({
+          generateTitle: () => Effect.succeed({ title: "Refined title" }),
+        });
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const titleRegeneration = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+          const { threadId, requestId } = yield* sendScreenshotAfter({
+            key: "rename-in-flight",
+            priorTexts: ["Prompt 1"],
+          });
+          yield* threads.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("command:refine:rename-in-flight:rename"),
+            threadId,
+            title: "Manual title",
+          });
+
+          yield* titleRegeneration.execute({ threadId, requestId, kind: { type: "refine" } });
+
+          assert.equal(harness.generateThreadTitle.mock.calls.length, 0);
+          const projection = yield* threads.getThreadProjection(threadId);
+          assert.equal(projection.thread.title, "Manual title");
+          assert.isTrue(projection.thread.titleRenamed);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+    );
+  });
 });

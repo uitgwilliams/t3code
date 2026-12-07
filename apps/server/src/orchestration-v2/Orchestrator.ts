@@ -810,7 +810,8 @@ function pendingThreadTitleGenerationEffect(
   threadId: ThreadId,
   kind:
     | { readonly type: "initial"; readonly messageId: MessageId }
-    | { readonly type: "regenerate" },
+    | { readonly type: "regenerate" }
+    | { readonly type: "refine" },
 ): PendingOrchestrationEffectV2 {
   return {
     id: `effect:${commandId}:thread-title.generate`,
@@ -819,6 +820,9 @@ function pendingThreadTitleGenerationEffect(
     request: { type: "thread-title.generate", kind },
   };
 }
+
+// A screenshot in an early follow-up often names the subject the first prompt left vague.
+const EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES = 4;
 
 // Clients seed a new thread with its first message, and empty threads start as "New thread" or
 // an agent's placeholder. Any other title on a thread without messages was chosen on purpose.
@@ -8334,6 +8338,58 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       ]);
       projection = applyToProjection(projection, event);
+    } else if (
+      !isNativeMaintenanceCommand(command) &&
+      command.createdBy === "user" &&
+      !automaticWake &&
+      projection.thread.createdBy === "user" &&
+      projection.thread.titleRenamed !== true &&
+      projection.thread.lineage.relationshipToParent !== "subagent" &&
+      command.attachments.some((attachment) => attachment.type === "image")
+    ) {
+      const storedUserMessages = yield* projectionStore
+        .getThreadRecords(command.threadId, ["messages"], { messageRoles: ["user"] })
+        .pipe(
+          Effect.catchTags({
+            ProjectionStoreThreadNotFoundError: () => Effect.succeed({ messages: [] }),
+          }),
+          mapDispatchError(command),
+        );
+      const priorUserMessages = new Map(
+        [...storedUserMessages.messages, ...userMessages].map((message) => [message.id, message]),
+      );
+      priorUserMessages.delete(command.messageId);
+      const priorNonMaintenanceUserCount = [...priorUserMessages.values()].filter(
+        (message) => !isNativeMaintenanceCommand(message),
+      ).length;
+      if (
+        priorNonMaintenanceUserCount >= 1 &&
+        priorNonMaintenanceUserCount < EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES
+      ) {
+        const now = yield* DateTime.now;
+        const thread: OrchestrationV2AppThread = {
+          ...projection.thread,
+          titleRegeneration: { requestId: command.commandId, startedAt: now },
+          updatedAt: now,
+        };
+        const event = yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.metadata-updated",
+          threadId: command.threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: thread,
+        });
+        yield* Ref.update(effects, (existing) => [
+          ...existing,
+          pendingThreadTitleGenerationEffect(command.commandId, command.threadId, {
+            type: "refine",
+          }),
+        ]);
+        projection = applyToProjection(projection, event);
+      }
     }
     let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
     // Native goal commands must not steer an existing turn.
