@@ -37,6 +37,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-list";
 import {
   hasUnseenCompletion,
+  resolveLeadThreadListStatus,
   resolveThreadListRowStatus,
   resolveThreadListStatus,
   type ThreadListStatus,
@@ -333,6 +334,8 @@ export function threadListV2RowAccessibilityLabel(
 }
 
 export const resolveThreadListV2RowStatus = resolveThreadListRowStatus;
+
+export const resolveThreadListV2LeadStatus = resolveLeadThreadListStatus;
 
 export function getThreadListV2OrderedSection(input: {
   readonly threads: readonly EnvironmentThreadShell[];

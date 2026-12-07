@@ -391,6 +391,15 @@ export function resolveThreadListV2RowStatus(
   return hasUnseenRunFailure(thread) ? status : "ready";
 }
 
+/** Lead (PM) row status: a failed run stays failed after a visit. */
+export function resolveThreadListV2LeadStatus(
+  thread: Parameters<typeof resolveThreadListV2Status>[0] &
+    Pick<EnvironmentThreadShell, "latestRun">,
+): ThreadListV2Status {
+  const status = resolveThreadListV2Status(thread);
+  return status === "ready" && thread.latestRun?.status === "failed" ? "failed" : status;
+}
+
 function parseTimestampMs(isoDate: string): number {
   const parsed = Date.parse(isoDate);
   return Number.isNaN(parsed) ? 0 : parsed;

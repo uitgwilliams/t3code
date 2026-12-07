@@ -122,6 +122,7 @@ import { textDirection } from "~/textDirection";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import {
   hasUnseenCompletion,
+  resolveLeadThreadListStatus,
   resolveThreadListRowStatus,
   shouldRecedeThreadListRow,
 } from "@t3tools/client-runtime/state/thread-status";
@@ -1065,7 +1066,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     : null;
 
   const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
-  const status = resolveThreadListRowStatus({ ...thread, lastVisitedAt });
+  const status =
+    props.leadDetails !== undefined
+      ? resolveLeadThreadListStatus(thread)
+      : resolveThreadListRowStatus({ ...thread, lastVisitedAt });
   const lastVisitedDate = lastVisitedAt === undefined ? null : parseTimestampDate(lastVisitedAt);
   const wokeAtDate = props.wokeAt === null ? null : parseTimestampDate(props.wokeAt);
   const isWoke =
@@ -1344,11 +1348,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const leadOwnStatus =
     props.leadDetails === undefined
       ? null
-      : resolveThreadListRowStatus({
-          ...thread,
-          lastVisitedAt,
-          pendingSubagentRequest: null,
-        });
+      : resolveLeadThreadListStatus({ ...thread, pendingSubagentRequest: null });
   const leadNeedsAttention =
     leadOwnStatus === "approval" ||
     leadOwnStatus === "input" ||
@@ -2006,10 +2006,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         label: topStatus?.label ?? gt({ context: "thread status: usage limited" })`Limited`,
       };
     }
-    if (
-      status === "failed" ||
-      (thread.settledOverride === "settled" && thread.latestRun?.status === "failed")
-    ) {
+    if (status === "failed" || thread.latestRun?.status === "failed") {
       return {
         icon: "failed" as const,
         className: "text-error-foreground",
@@ -2311,6 +2308,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       : displayProjectLeadTitle(thread.title, props.projectDisplayName);
     const leadOwnIsLive =
       leadNeedsAttention ||
+      leadOwnStatus === "failed" ||
       leadOwnStatus === "preparing" ||
       leadOwnStatus === "working" ||
       leadOwnStatus === "waiting";

@@ -13,6 +13,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import {
   layoutThreadListV2RowMenuActions,
+  resolveThreadListV2LeadStatus,
   resolveThreadListV2ProviderDrivers,
   resolveThreadListV2RowStatus,
   resolveThreadListV2SnoozeGateExpiryMs,
@@ -410,8 +411,12 @@ function ThreadListRowView(props: ThreadRowData) {
   // Until the host answers, only settle, snooze and their undo are offered: they can queue.
   const triageOnly = !denied && !canOperate;
 
+  const leadKind = item.item.leadKind;
   const rawStatus = resolveThreadListV2Status(thread);
-  const status = resolveThreadListV2RowStatus(thread);
+  const status =
+    leadKind !== undefined
+      ? resolveThreadListV2LeadStatus(thread)
+      : resolveThreadListV2RowStatus(thread);
   const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
   const showsWoke = status === "ready" && item.item.wokeAt !== null;
   const baseStatus = STATUS_BY_STATUS[status];
@@ -449,7 +454,6 @@ function ThreadListRowView(props: ThreadRowData) {
       : null;
 
   const pr = variant === "card" ? threadPrBadge(thread) : null;
-  const leadKind = item.item.leadKind;
   const providerInstance =
     variant === "card" || leadKind !== undefined ? context.providerInstance : null;
   const providerIconUrl =

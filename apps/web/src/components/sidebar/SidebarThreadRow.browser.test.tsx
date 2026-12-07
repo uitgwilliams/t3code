@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import { Fragment } from "react";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   DEFAULT_CLIENT_SETTINGS,
@@ -1089,7 +1090,7 @@ describe("SidebarThreadRow project folder rows", () => {
     },
   );
 
-  it("omits the viewed Done icon for unsuccessful runs and pending-sync folder rows", async () => {
+  it("omits the viewed Done icon for unsuccessful runs and pending-sync folder rows, but keeps a viewed failed subagent Failed", async () => {
     const completedAt = "2026-11-30T18:58:00.000Z";
     const pendingThreadId = ThreadId.make("folder-pending-sync");
     const registry = AtomRegistry.make({
@@ -1125,15 +1126,32 @@ describe("SidebarThreadRow project folder rows", () => {
             : null,
       }),
     );
+    const failedSubagent = { ...threads[0]!, id: ThreadId.make("subagent-failed") };
     await using screen = await render(
       <RegistryContext.Provider value={registry}>
         <ul>
-          {threads.map((thread) => (
-            <SidebarThreadRow key={thread.id} {...makeRowProps(thread)} variant="folder" />
+          {threads.map((thread, index) => (
+            <Fragment key={thread.id}>
+              <SidebarThreadRow {...makeRowProps(thread)} variant="folder" />
+              {index === 0 ? (
+                <SidebarThreadRow
+                  {...makeRowProps(failedSubagent)}
+                  variant="folder"
+                  nested
+                  nestedHub={{ kind: "subagent", depth: 1 }}
+                  leadRelated
+                />
+              ) : null}
+            </Fragment>
           ))}
         </ul>
       </RegistryContext.Provider>,
     );
+    const subagentRow = screen.container.querySelector(
+      `li[data-thread-item$=":${failedSubagent.id}"]`,
+    );
+    expect(subagentRow?.querySelector('[role="img"][aria-label="Failed"]')).not.toBeNull();
+    expect(subagentRow?.querySelector('[role="img"][aria-label="Done"]')).toBeNull();
 
     for (const thread of threads) {
       const row = screen.container.querySelector(

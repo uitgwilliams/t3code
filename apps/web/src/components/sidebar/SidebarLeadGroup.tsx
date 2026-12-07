@@ -3,7 +3,7 @@ import { Fragment, useEffect } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import {
   hasUnseenCompletion,
-  resolveThreadListRowStatus,
+  resolveLeadThreadListStatus,
 } from "@t3tools/client-runtime/state/thread-status";
 import type { EnvironmentId, OrchestrationV2ShellSnapshot, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -145,25 +145,51 @@ export function SidebarLeadGroup(props: {
   let headerCounts: AggregateRingCounts = {};
   let headerMemberStates: AggregateRingMemberStates = {};
   let headerLabelOverrides: Partial<Record<AggregateRingStatusKind, string>> | undefined;
+  // A PM's own failure or request stays visible even after a visit or behind open subthreads.
+  const ownStatus = resolveLeadThreadListStatus({ ...lead, pendingSubagentRequest: null });
+  const ownMemberState = aggregateMemberState(lead, ownStatus);
+  const ownIsFailed = ownStatus === "failed" || ownStatus === "limited";
+  const ownNeedsInput =
+    ownStatus === "input" || ownStatus === "approval" || ownStatus === "request";
+  const ownFailedLabel =
+    ownStatus === "limited"
+      ? gt({ context: "thread status: usage limited" })`Limited`
+      : gt({ context: "thread status" })`Failed`;
+  const ownNeedsInputLabel =
+    ownStatus === "approval"
+      ? gt({ context: "thread status: needs approval" })`Approval`
+      : ownStatus === "request"
+        ? gt({ context: "thread status: guest request" })`Request`
+        : gt`Needs input`;
   if (hasUnsettledSubthreads) {
     if (!expanded) {
       headerCounts = {
-        needsInput: counts.needsInput,
+        needsInput: counts.needsInput + (ownNeedsInput ? 1 : 0),
         working: counts.working,
         waiting: counts.waiting,
-        failed: counts.failed,
+        failed: counts.failed + (ownIsFailed ? 1 : 0),
         done: counts.finished,
       };
-      headerMemberStates = memberStates;
+      headerMemberStates =
+        ownIsFailed || ownNeedsInput
+          ? { ...memberStates, [leadRowKey]: ownMemberState }
+          : memberStates;
+      if (ownIsFailed && counts.failed === 0) {
+        headerLabelOverrides = { failed: ownFailedLabel };
+      } else if (ownNeedsInput && counts.needsInput === 0) {
+        headerLabelOverrides = { needsInput: ownNeedsInputLabel };
+      }
+    } else if (ownIsFailed) {
+      headerCounts = { failed: 1 };
+      headerMemberStates = { [leadRowKey]: ownMemberState };
+      headerLabelOverrides = { failed: ownFailedLabel };
+    } else if (ownNeedsInput) {
+      headerCounts = { needsInput: 1 };
+      headerMemberStates = { [leadRowKey]: ownMemberState };
+      headerLabelOverrides = { needsInput: ownNeedsInputLabel };
     }
   } else {
     const lastVisitedAt = resolveThreadLastVisitedAt(lead.lastVisitedAt, localLastVisitedAt);
-    const ownStatus = resolveThreadListRowStatus({
-      ...lead,
-      lastVisitedAt,
-      pendingSubagentRequest: null,
-    });
-    const ownMemberState = aggregateMemberState(lead, ownStatus);
     switch (ownStatus) {
       case "preparing":
         headerCounts = { working: 1 };
@@ -178,30 +204,15 @@ export function SidebarLeadGroup(props: {
         headerLabelOverrides = { waiting: gt({ context: "thread status" })`Waiting` };
         break;
       case "input":
-        headerCounts = { needsInput: 1 };
-        headerLabelOverrides = { needsInput: gt`Needs input` };
-        break;
       case "approval":
-        headerCounts = { needsInput: 1 };
-        headerLabelOverrides = {
-          needsInput: gt({ context: "thread status: needs approval" })`Approval`,
-        };
-        break;
       case "request":
         headerCounts = { needsInput: 1 };
-        headerLabelOverrides = {
-          needsInput: gt({ context: "thread status: guest request" })`Request`,
-        };
+        headerLabelOverrides = { needsInput: ownNeedsInputLabel };
         break;
       case "failed":
-        headerCounts = { failed: 1 };
-        headerLabelOverrides = { failed: gt({ context: "thread status" })`Failed` };
-        break;
       case "limited":
         headerCounts = { failed: 1 };
-        headerLabelOverrides = {
-          failed: gt({ context: "thread status: usage limited" })`Limited`,
-        };
+        headerLabelOverrides = { failed: ownFailedLabel };
         break;
       case "ready":
         if (ownMemberState === "completed" && hasUnseenCompletion({ ...lead, lastVisitedAt })) {
@@ -216,7 +227,7 @@ export function SidebarLeadGroup(props: {
   }
 
   const summary =
-    expanded && hasUnsettledSubthreads ? null : (
+    expanded && hasUnsettledSubthreads && !ownIsFailed && !ownNeedsInput ? null : (
       <SidebarAggregateRings
         counts={headerCounts}
         memberStates={headerMemberStates}
