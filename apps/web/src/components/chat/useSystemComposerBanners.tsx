@@ -255,6 +255,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       const updateFailed = serverUpdateState.status === "failed";
       items.push({
         id: `server-version:${serverUpdateEnvironmentId}`,
+        kind: "server-update",
         variant: updateFailed ? "error" : "default",
         group: "environment",
         icon: <ComposerServerUpdateIcon status={serverUpdateState.status} />,
