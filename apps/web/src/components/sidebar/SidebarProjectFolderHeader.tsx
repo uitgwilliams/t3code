@@ -3,7 +3,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 import type { ContextMenuSource, EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import { T, useGT, Var } from "gt-react";
-import { memo } from "react";
+import { memo, useId } from "react";
 
 import { cn } from "~/lib/utils";
 import { contextMenuSourceOf } from "../../contextMenuSource";
@@ -21,7 +21,9 @@ import { useUiStateStore } from "../../uiStateStore";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import type { GeneralHostSection } from "./generalFolder.logic";
 import { SidebarAggregateRings } from "./SidebarAggregateRings";
+import { SidebarGeneralHostTag } from "./SidebarGeneralHostHeader";
 import { summarizeThreadStatusesForAggregate } from "./sidebarAggregateRings.logic";
 
 /** The folder's sidebar tree row; its thread rows name it as their parent. */
@@ -39,6 +41,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   newThreadDisabled?: boolean;
   defaultEnvironmentId?: EnvironmentId | null;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
+  singleGeneralHost?: GeneralHostSection | undefined;
   allThreads: readonly EnvironmentThreadShell[];
   onToggle: (group: SidebarProjectSnapshot) => void;
   onNewThread: (group: SidebarProjectSnapshot) => void;
@@ -68,6 +71,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           knownEnvironmentIds: identities.map((identity) => identity.environmentId),
         });
   const { group, collapsed, allThreads } = props;
+  const hostTagId = useId();
   const rowId = sidebarFolderRowId(group.projectKey);
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const collapsedAggregate = collapsed
@@ -100,6 +104,8 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         data-aggregate-row
         data-sidebar-row={rowId}
         aria-expanded={!collapsed}
+        aria-label={props.singleGeneralHost ? group.displayName : undefined}
+        aria-describedby={props.singleGeneralHost ? hostTagId : undefined}
         onClick={() => props.onToggle(group)}
         onContextMenu={(event) => {
           event.preventDefault();
@@ -134,6 +140,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             memberStates={collapsedAggregate.memberStates}
             data-testid="sidebar-project-folder-summary"
           />
+        ) : null}
+        {props.singleGeneralHost ? (
+          <SidebarGeneralHostTag id={hostTagId} host={props.singleGeneralHost} />
         ) : null}
         <span aria-hidden className="w-6 shrink-0" />
       </button>

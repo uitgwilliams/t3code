@@ -1,3 +1,4 @@
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -194,7 +195,7 @@ describe("generalFolder.logic", () => {
     expect(hostsWithArchivedChat?.[0]?.threads).toEqual([archivedActiveThread]);
   });
 
-  it("plans a host section with offline state for a single General host", () => {
+  it("keeps a single offline General host open despite its saved collapse preference", () => {
     const soloGeneral = makeProject({
       id: "gen-solo",
       title: "General",
@@ -229,6 +230,7 @@ describe("generalFolder.logic", () => {
       connectedEnvironmentIds: new Set(),
       primaryEnvironmentId: serverEnv,
       collapsed: false,
+      isHostCollapsed: () => true,
       showAllHostKeys: new Set(),
       routeRowThreadKey: null,
     });
@@ -239,6 +241,7 @@ describe("generalFolder.logic", () => {
       environmentId: serverEnv,
       label: "Server",
       online: false,
+      collapsed: false,
       lastSeenAt: "2026-11-30T17:00:00.000Z",
       threads: [soloThread],
     });
@@ -436,12 +439,19 @@ describe("generalFolder.logic", () => {
       connectedEnvironmentIds: new Set([serverEnv, macEnv]),
       primaryEnvironmentId: serverEnv,
       collapsed: false,
+      isHostCollapsed: (environmentId) => environmentId === serverEnv,
       showAllHostKeys: new Set(),
-      routeRowThreadKey: null,
+      routeRowThreadKey: scopedThreadKey(scopeThreadRef(serverEnv, srv2.id)),
     });
 
     expect(hosts?.[0]?.allThreads.map((t) => t.id)).toEqual([srv1.id, srv2.id]);
-    expect(hosts?.[1]?.allThreads.map((t) => t.id)).toEqual([mac1.id]);
+    expect(hosts?.[0]).toMatchObject({
+      collapsed: true,
+      threads: [srv2],
+      hiddenThreads: [srv1],
+      canShowLess: false,
+    });
+    expect(hosts?.[1]).toMatchObject({ collapsed: false, threads: [mac1] });
   });
 
   it("unpins every pinned General member including archived ones and pins only active unpinned members", () => {
