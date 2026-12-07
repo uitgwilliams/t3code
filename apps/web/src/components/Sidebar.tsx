@@ -329,7 +329,6 @@ import {
 } from "./sidebar/SidebarThreadRow";
 import {
   consolidateGeneralFolderGroups,
-  type GeneralHostSection,
   generalHostExpansionKey,
   generalHostShowAllKey,
   isGeneralFolderGroup,
@@ -2052,23 +2051,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (target === null) return;
     void handleNewThread(scopeProjectRef(target.environmentId, target.id));
   });
-  const canStartThreadInProjectFolder = (
-    group: SidebarProjectSnapshot,
-    generalHost?: GeneralHostSection,
-  ) =>
-    generalHost !== undefined
-      ? generalHost.online && canStartGeneralNewThreadOnEnvironment(generalHost.environmentId)
-      : !isGeneralFolderGroup(group) || canStartGeneralThread;
+  const canStartThreadInProjectFolder = (group: SidebarProjectSnapshot) =>
+    !isGeneralFolderGroup(group) || canStartGeneralThread;
   const handleProjectFolderContextMenu = useStableCallback(
     (
       group: SidebarProjectSnapshot,
       position: { x: number; y: number },
       source: ContextMenuSource,
-      generalHost?: GeneralHostSection,
+      generalComposeEnvironmentId?: EnvironmentId,
     ) => {
       const api = readLocalApi();
       if (!api) return;
-      const canStartThreadInFolder = canStartThreadInProjectFolder(group, generalHost);
+      const canStartThreadInFolder =
+        generalComposeEnvironmentId !== undefined || canStartThreadInProjectFolder(group);
       const isGeneral = isGeneralFolderGroup(group);
       const groupPinned = isGeneral
         ? group.memberProjects.some((member) => member.pinnedAt != null)
@@ -2108,8 +2103,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         if (clicked._tag === "Failure") return;
         switch (clicked.value) {
           case "new-thread":
-            if (generalHost) startThreadInGeneralHost(generalHost.environmentId);
-            else startThreadInProjectFolder(group);
+            if (generalComposeEnvironmentId !== undefined) {
+              startThreadInGeneralHost(generalComposeEnvironmentId);
+            } else startThreadInProjectFolder(group);
             return;
           case "copy-path":
             copyPathToClipboard(group.workspaceRoot, { path: group.workspaceRoot });
@@ -4781,6 +4777,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               : [];
                           const singleGeneralHost =
                             folder.generalHosts?.length === 1 ? folder.generalHosts[0] : undefined;
+                          const generalComposeEnvironmentId =
+                            singleGeneralHost?.online &&
+                            canStartGeneralNewThreadOnEnvironment(singleGeneralHost.environmentId)
+                              ? singleGeneralHost.environmentId
+                              : undefined;
                           const hosts =
                             folder.generalHosts !== null
                               ? folder.collapsed && !singleGeneralHost
@@ -4824,22 +4825,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 ),
                               )}
                               newThreadDisabled={
-                                !canStartThreadInProjectFolder(folder.group, singleGeneralHost)
+                                generalComposeEnvironmentId === undefined &&
+                                !canStartThreadInProjectFolder(folder.group)
                               }
                               onToggle={toggleProjectFolder}
                               onNewThread={
-                                singleGeneralHost
-                                  ? () => startThreadInGeneralHost(singleGeneralHost.environmentId)
+                                generalComposeEnvironmentId !== undefined
+                                  ? () => startThreadInGeneralHost(generalComposeEnvironmentId)
                                   : startThreadInProjectFolder
                               }
                               onContextMenu={
-                                singleGeneralHost
+                                generalComposeEnvironmentId !== undefined
                                   ? (group, position, source) =>
                                       handleProjectFolderContextMenu(
                                         group,
                                         position,
                                         source,
-                                        singleGeneralHost,
+                                        generalComposeEnvironmentId,
                                       )
                                   : handleProjectFolderContextMenu
                               }

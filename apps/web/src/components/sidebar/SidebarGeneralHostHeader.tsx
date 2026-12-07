@@ -77,11 +77,13 @@ export function SidebarGeneralHostTag({ id, host }: { id: string; host: GeneralH
       data-offline={offline ? "true" : undefined}
       className="flex max-w-[60%] min-w-0 items-center gap-1.5 text-xs text-sidebar-muted-foreground"
     >
-      <span className="min-w-0 truncate">{host.label}</span>
+      <span className={cn("min-w-0 truncate", connectionStatusLabel !== null && "max-w-1/4")}>
+        {host.label}
+      </span>
       {connectionStatusLabel !== null ? (
         <>
           {" "}
-          <span className="min-w-0 flex-1 truncate text-2xs">{connectionStatusLabel}</span>
+          <span className="min-w-0 shrink truncate text-2xs">{connectionStatusLabel}</span>
         </>
       ) : null}
     </span>
@@ -111,7 +113,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
   const composeDisabled = !host.online || !props.canStartNewThread;
   const composeButton = (
     <Button
-      size="micro"
+      size="icon-micro"
       variant="ghost-muted"
       data-sidebar-action-for={props.rowId}
       data-testid="sidebar-general-host-new-thread"

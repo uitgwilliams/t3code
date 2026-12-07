@@ -70,7 +70,7 @@ import {
 import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
-import { useState } from "react";
+import { type CSSProperties, useState } from "react";
 
 import { act, fakeTimers, render, stubGlobal } from "../../test/render";
 import { stubAppAtom } from "../../test/stubAppAtom";
@@ -114,7 +114,7 @@ import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { planSidebarLeadGroups } from "./sidebar/projectLead.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
-import { SidebarProvider } from "./ui/sidebar";
+import { Sidebar as SidebarFrame, SidebarProvider } from "./ui/sidebar";
 
 vi.mock(import("../state/olderSettledShelf"), async (original) => {
   const actual = await original();
@@ -2707,10 +2707,19 @@ describe("PM sidebar hub", () => {
     await expect.element(hostTag).not.toBeInTheDocument();
   });
 
-  it("shows the offline cue on a sole General host and disables compose", async () => {
+  it("keeps the offline cue and title visible for a sole host in a narrow sidebar", async () => {
     using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
     const previousSettings = getClientSettings();
-    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    const { projectExpandedById } = useUiStateStore.getState();
+    stack.defer(() => {
+      useUiStateStore.setState({ projectExpandedById });
+      __setClientSettingsForTests(previousSettings);
+    });
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
 
     vi.mocked(useNowMinute).mockReturnValue("2026-11-30T19:00");
@@ -2724,14 +2733,23 @@ describe("PM sidebar hub", () => {
       ...threadShell(generalProject.id, 470),
       title: "Offline general chat",
       updatedAt: "2026-11-30T17:00:00.000Z",
+      runtime: {
+        status: "running" as const,
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: "2026-11-30T17:00:00.000Z",
+      },
     };
     const alphaThread = { ...threadShell(alphaProject.id, 471), title: "Alpha task" };
     const zetaThread = { ...threadShell(zetaProject.id, 472), title: "Zeta task" };
 
     vi.mocked(useConnectedEnvironmentIds).mockReturnValue([]);
     stack.defer(() => vi.mocked(useConnectedEnvironmentIds).mockRestore());
+    const hostLabel = "Server with a long environment name that does not fit in the sidebar";
     vi.mocked(useEnvironmentIdentities).mockReturnValue([
-      { environmentId: generalProject.environmentId, label: "Server" },
+      { environmentId: generalProject.environmentId, label: hostLabel },
     ]);
     stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
     vi.mocked(useEnvironmentMachines).mockReturnValue(
@@ -2749,8 +2767,10 @@ describe("PM sidebar hub", () => {
     vi.mocked(useQuietThreadShells).mockReturnValue([activeGeneralThread, alphaThread, zetaThread]);
 
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      <SidebarProvider style={{ "--sidebar-width": "240px" } as CSSProperties}>
+        <SidebarFrame collapsible="none">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarFrame>
       </SidebarProvider>,
     );
 
@@ -2767,10 +2787,22 @@ describe("PM sidebar hub", () => {
     ).toBeNull();
     const hostTag = screen.getByTestId("sidebar-general-host-tag");
     await expect.element(hostTag).toHaveAttribute("data-offline", "true");
-    expect(hostTag.element().textContent).toContain("Server");
-    expect(hostTag.element().textContent).toContain("Offline · seen 2h ago");
+    expect(hostTag.element().textContent).toContain(hostLabel);
+    const generalToggle = screen.getByRole("button", { name: "General", exact: true });
+    const generalTitle = generalToggle.element().querySelector("[data-aggregate-title]")!;
+    const offlineCue = screen.getByText("Offline · seen 2h ago", { exact: true }).element();
+    const offlineText = document.createRange();
+    offlineText.setStart(offlineCue.firstChild!, 0);
+    offlineText.setEnd(offlineCue.firstChild!, "Offline".length);
+    const expectTitleAndOfflineCueToFit = () => {
+      expect(generalToggle.element().getBoundingClientRect().width).toBeLessThanOrEqual(240);
+      expect(generalTitle.clientWidth).toBeGreaterThan(0);
+      expect(generalTitle.clientWidth).toBe(generalTitle.scrollWidth);
+      expect(offlineCue.clientWidth).toBeGreaterThan(offlineText.getBoundingClientRect().width);
+    };
+    expectTitleAndOfflineCueToFit();
     await expect
-      .element(screen.getByRole("button", { name: "New chat on Server" }))
+      .element(screen.getByRole("button", { name: `New chat on ${hostLabel}` }))
       .not.toBeInTheDocument();
     await expect
       .element(screen.getByRole("button", { name: "New thread in General" }))
@@ -2779,6 +2811,16 @@ describe("PM sidebar hub", () => {
       `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(generalProject.environmentId, activeGeneralThread.id))}"]`,
     )!;
     expect(generalRow.getAttribute("data-dimmed")).toBe("true");
+    await generalToggle.click();
+    await expect
+      .element(
+        screen
+          .getByTestId("sidebar-project-folder-summary")
+          .getByRole("img", { name: "1 working" }),
+        { timeout: 2_000 },
+      )
+      .toBeVisible();
+    expectTitleAndOfflineCueToFit();
   });
 
   it("shows Connecting and Reconnecting on General host headers instead of Offline until disconnected", async () => {
@@ -2989,7 +3031,7 @@ describe("PM sidebar hub", () => {
       .toBeVisible();
     await expect
       .element(screen.getByRole("button", { name: "New thread in General" }))
-      .toBeDisabled();
+      .toBeEnabled();
     await expect
       .element(screen.getByRole("button", { name: "New chat on Server" }))
       .not.toBeInTheDocument();
@@ -5791,7 +5833,7 @@ describe("sidebar folder and General host nesting", () => {
     );
   });
 
-  it("creates scratch on the reachable fallback host from an empty General folder", async () => {
+  it("creates scratch on the reachable fallback host when the sole active General host is offline", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     const { projectExpandedById } = useUiStateStore.getState();
@@ -5815,17 +5857,27 @@ describe("sidebar folder and General host nesting", () => {
       title: "General",
       isScratch: true,
     };
+    const serverThread = makeThreadFixture({
+      id: ThreadId.make("offline-default-general-chat"),
+      environmentId: serverEnv,
+      projectId: serverGeneral.id,
+      title: "Offline default general chat",
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    });
     const createdMacProjectId = ProjectId.make("general-mac-created");
 
+    const show = vi.fn().mockResolvedValue("new-thread");
+    vi.mocked(readLocalApi).mockReturnValue({ contextMenu: { show } } as unknown as LocalApi);
+    stack.defer(() => vi.mocked(readLocalApi).mockRestore());
     const handleNewThread = vi.fn().mockResolvedValue(null);
     vi.mocked(useHandleNewThread).mockReturnValue({
       activeDraftThread: null,
-      activeThread: null,
+      activeThread: serverThread,
       defaultProjectRef: scopeProjectRef(serverEnv, serverGeneral.id),
       defaultProjectFallbackReady: true,
       handleNewThread,
       routeDraftId: null,
-      routeThreadRef: null,
+      routeThreadRef: scopeThreadRef(serverEnv, serverThread.id),
     });
     stack.defer(() => vi.mocked(useHandleNewThread).mockRestore());
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(macEnv);
@@ -5861,7 +5913,7 @@ describe("sidebar folder and General host nesting", () => {
     } as never);
     stack.defer(() => openScratchSpy.mockRestore());
     vi.mocked(useProjects).mockReturnValue([serverGeneral]);
-    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([serverThread]);
 
     using _projects = stubAppAtom(environmentProjects.projectsAtom, [serverGeneral]);
     using _connected = stubAppAtom(environmentSummaries.connectedEnvironmentIdsAtom, [macEnv]);
@@ -5890,5 +5942,15 @@ describe("sidebar folder and General host nesting", () => {
     await vi.waitFor(() =>
       expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(macEnv, createdMacProjectId)),
     );
+
+    screen
+      .getByRole("button", { name: "General", exact: true })
+      .element()
+      .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    expect(
+      show.mock.calls[0]?.[0]?.find((item: { id: string }) => item.id === "new-thread"),
+    ).toEqual({ id: "new-thread", label: "New thread" });
+    await vi.waitFor(() => expect(handleNewThread).toHaveBeenCalledTimes(2));
+    expect(handleNewThread).toHaveBeenLastCalledWith(scopeProjectRef(macEnv, createdMacProjectId));
   });
 });

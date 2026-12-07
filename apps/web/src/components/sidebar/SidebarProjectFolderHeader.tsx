@@ -124,7 +124,15 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             collapsed && "-rotate-90",
           )}
         />
-        <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span
+          data-aggregate-title-slot
+          className={cn(
+            "flex flex-1 items-center gap-1.5",
+            props.singleGeneralHost ? "min-w-max" : "min-w-0",
+            // Aggregate rings reserve four pixels beyond the measured title width.
+            props.singleGeneralHost && collapsed && "pe-1",
+          )}
+        >
           {hostIcons}
           <span
             data-aggregate-title
