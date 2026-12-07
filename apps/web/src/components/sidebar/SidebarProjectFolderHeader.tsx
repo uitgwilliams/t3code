@@ -1,7 +1,7 @@
 import { LeadMissingBadge } from "./SidebarLeadGroup";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { ContextMenuSource, EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
-import { ChevronDownIcon, FolderIcon, PlusIcon } from "lucide-react";
+import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import { T, useGT, Var } from "gt-react";
 import { memo } from "react";
 
@@ -37,7 +37,6 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   collapsed: boolean;
   leadMissing?: boolean;
   newThreadDisabled?: boolean;
-  showFolderIcon?: boolean;
   defaultEnvironmentId?: EnvironmentId | null;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
   allThreads: readonly EnvironmentThreadShell[];
@@ -95,13 +94,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
     </span>
   ) : null;
   return (
-    <li
-      data-testid="sidebar-project-folder"
-      className={cn(
-        "group/project-folder relative list-none",
-        props.showFolderIcon && "mt-1 first:mt-0",
-      )}
-    >
+    <li data-testid="sidebar-project-folder" className="group/project-folder relative list-none">
       <button
         type="button"
         data-aggregate-row
@@ -125,9 +118,6 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             collapsed && "-rotate-90",
           )}
         />
-        {props.showFolderIcon ? (
-          <FolderIcon aria-hidden className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
-        ) : null}
         <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-1.5">
           {hostIcons}
           <span

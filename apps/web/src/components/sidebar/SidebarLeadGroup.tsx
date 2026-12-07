@@ -40,7 +40,7 @@ export const DeskIcon = createLucideIcon("desk", [
 
 export interface SidebarLeadRowDetails {
   expanded: boolean;
-  onToggle: () => void;
+  onToggle?: (() => void) | undefined;
   toggle: ReactNode;
   summary: ReactNode;
   hasLiveSubthreads?: boolean;
@@ -92,11 +92,13 @@ function olderSettledCutAtom(snapshotAtom: Atom.Atom<OrchestrationV2ShellSnapsho
   return derived;
 }
 
+const LEAD_TOGGLE_SLOT_CLASS_NAME = "-my-1 -ms-1.5 -me-1.5 inline-flex size-7 shrink-0";
+
 export function SidebarLeadGroup(props: {
   lead: LeadThread;
   leadRowKey: string;
   display: VisibleLeadHub & { expanded: boolean };
-  onToggle: () => void;
+  onToggle?: (() => void) | undefined;
   onToggleShowAll: () => void;
   renderLead: (details: SidebarLeadRowDetails) => ReactNode;
   renderSubagent: (node: LeadSubagentNode, parentRowKey: string) => ReactNode;
@@ -104,6 +106,7 @@ export function SidebarLeadGroup(props: {
 }) {
   const gt = useGT();
   const { lead, leadRowKey, display } = props;
+  const onToggle = display.canExpand ? props.onToggle : undefined;
   const {
     counts,
     memberStates,
@@ -113,8 +116,8 @@ export function SidebarLeadGroup(props: {
     visibleRows,
     hiddenCount,
     canShowLess,
-    expanded,
   } = display;
+  const expanded = display.expanded && onToggle !== undefined;
   const localLastVisitedAt = useUiStateStore((state) => state.threadLastVisitedAtById[leadRowKey]);
   const olderSettledCut = useAtomValue(
     olderSettledCutAtom(environmentSnapshotAtom(lead.environmentId)),
@@ -223,20 +226,23 @@ export function SidebarLeadGroup(props: {
 
   const leadRow = props.renderLead({
     expanded,
-    onToggle: props.onToggle,
+    onToggle,
     hasLiveSubthreads: counts.live > 0,
     inputSignatures: display.inputSignatures,
     viewedChildSignatures: display.viewedChildSignatures,
-    toggle: (
+    toggle: onToggle ? (
       <button
         type="button"
         aria-label={gt`Toggle project lead group`}
         aria-expanded={expanded}
-        className="-my-1 -ms-1.5 -me-1.5 inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-sm text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className={cn(
+          LEAD_TOGGLE_SLOT_CLASS_NAME,
+          "cursor-pointer items-center justify-center rounded-sm text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        )}
         onPointerDown={(event) => event.stopPropagation()}
         onClick={(event) => {
           event.stopPropagation();
-          props.onToggle();
+          onToggle();
         }}
         onKeyDown={(event) => {
           if (
@@ -252,11 +258,11 @@ export function SidebarLeadGroup(props: {
           if (event.key === "ArrowRight" && !expanded) {
             event.preventDefault();
             event.stopPropagation();
-            props.onToggle();
+            onToggle();
           } else if (event.key === "ArrowLeft" && expanded) {
             event.preventDefault();
             event.stopPropagation();
-            props.onToggle();
+            onToggle();
           }
         }}
       >
@@ -268,7 +274,9 @@ export function SidebarLeadGroup(props: {
           )}
         />
       </button>
-    ),
+    ) : props.onToggle ? (
+      <span aria-hidden className={LEAD_TOGGLE_SLOT_CLASS_NAME} />
+    ) : null,
     summary,
   });
 

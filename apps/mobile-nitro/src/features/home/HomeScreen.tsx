@@ -124,7 +124,7 @@ type Rows = {
   chips: { readonly groups: ReadonlyArray<FilterGroup> };
   thread: ThreadRowData;
   threadSlim: ThreadRowData;
-  section: { readonly pms: boolean };
+  section: null;
   pending: {
     readonly task: PendingTask;
     readonly showDivider: boolean;
@@ -151,7 +151,7 @@ const renderers: ListRenderers<Rows> = {
   chips: ({ item }) => <MenuChips groups={item.data.groups} />,
   thread: ({ item }) => <ThreadListRow {...item.data} />,
   threadSlim: ({ item }) => <ThreadListRow {...item.data} />,
-  section: ({ item }) => <ThreadListSectionHeading pms={item.data.pms} />,
+  section: () => <ThreadListSectionHeading />,
   pending: ({ item }) => (
     <PendingTaskRow
       task={item.data.task}
@@ -181,7 +181,7 @@ const rowContent: NonNullable<ListDataSourceConfig<Rows>["isContentEqualByType"]
   chips: (left, right) => left.key === right.key,
   thread: sameThreadRow,
   threadSlim: sameThreadRow,
-  section: (left, right) => left.data.pms === right.data.pms,
+  section: (left, right) => left.key === right.key,
   pending: (left, right) =>
     left.data.task === right.data.task &&
     left.data.showDivider === right.data.showDivider &&
@@ -776,7 +776,7 @@ function ChatsContent() {
           data: { item: entry, context: contextFor(entry) },
         });
       } else if (entry.type === "v2-section") {
-        listRows.push({ type: "section", key: entry.key, data: { pms: entry.key === "v2-pms" } });
+        listRows.push({ type: "section", key: entry.key, data: null });
       } else if (entry.type === "v2-pending") {
         const environmentId = entry.pendingTask.environmentId;
         listRows.push({

@@ -8,7 +8,6 @@ import { useEnvironmentScope } from "../../state/session";
 
 export function SidebarPmList(props: {
   order: string[];
-  heading: string;
   distance: number;
   children: ReactNode;
   onReorder: (activeId: string, overId: string) => void;
@@ -20,9 +19,6 @@ export function SidebarPmList(props: {
   const sortableKeys = new Set(sortableIds);
   return (
     <li data-sidebar-pm-list className="list-none">
-      <div className="px-2 pt-1.5 pb-1 text-xs font-medium text-sidebar-muted-foreground">
-        {props.heading}
-      </div>
       <DndContext
         sensors={sensors}
         collisionDetection={(args) =>

@@ -270,7 +270,6 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
         <SidebarProjectFolderHeader
           group={general}
           collapsed
-          showFolderIcon
           hosts={[
             { id: LOCAL_ENV, name: "uit-gwserver", kind: "server" },
             { id: REMOTE_ENV, name: "uit-gwmbp", kind: "laptop" },
@@ -285,7 +284,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
 
     const button = screen.container.querySelector<HTMLElement>("[data-sidebar-row]")!;
     const generalName = screen.getByText("General", { exact: true }).element();
-    expect(button.querySelector(".lucide-folder")).not.toBeNull();
+    expect(button.querySelector(".lucide-folder")).toBeNull();
     expect(button.textContent).toContain("General");
     expect(button.textContent).not.toContain("12m");
     expect(button.textContent).not.toContain("1");
@@ -343,7 +342,6 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
         <SidebarProjectFolderHeader
           group={general}
           collapsed={false}
-          showFolderIcon
           hosts={[]}
           allThreads={[]}
           onToggle={vi.fn()}
@@ -363,7 +361,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
           data-testid="folder-last-thread"
           className="ms-5.5 list-none border-s border-sidebar-border ps-1"
         >
-          <div className="flex h-9 items-center px-2 text-sm">BitLocker Script Updates</div>
+          <div className="flex h-8 items-center px-2 text-sm">BitLocker Script Updates</div>
         </li>
         <SidebarProjectFolderHeader
           group={nextProject}
@@ -389,10 +387,10 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     const nextFolderLi = folders[2]!;
 
     expect(bitlockerButton.querySelector(".lucide-folder")).toBeNull();
-    const generalFolderIcon = folders[0]!.querySelector("svg.lucide-folder")!;
-    expect(
-      generalLabel.getBoundingClientRect().left - bitlockerLabel.getBoundingClientRect().left,
-    ).toBeCloseTo(generalFolderIcon.getBoundingClientRect().width + 6, 0);
+    expect(folders[0]!.querySelector("svg.lucide-folder")).toBeNull();
+    expect(generalLabel.getBoundingClientRect().left).toBe(
+      bitlockerLabel.getBoundingClientRect().left,
+    );
     expect(bitlockerLabel.getBoundingClientRect().left).toBeGreaterThan(
       lastThreadLi.getBoundingClientRect().left,
     );

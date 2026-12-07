@@ -543,7 +543,7 @@ export function HomeScreen(props: HomeScreenProps) {
       return <ThreadListV2ShelfSpacer store={shelfAnchor.store} />;
     }
     if (item.type === "v2-section") {
-      return <ThreadListV2SectionHeading pms={item.key === "v2-pms"} />;
+      return <ThreadListV2SectionHeading />;
     }
     if (item.type === "v2-pending") {
       const pendingScopeKey = scopedProjectKey(

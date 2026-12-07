@@ -9,7 +9,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
 import { useTheme } from "../../ui/theme.ts";
 
-export function ThreadListSectionHeading(props: { readonly pms: boolean }) {
+export function ThreadListSectionHeading() {
   const theme = useTheme();
   const m = useMessages();
   return (
@@ -19,9 +19,7 @@ export function ThreadListSectionHeading(props: { readonly pms: boolean }) {
       color={theme.muted}
       layout={{ marginTop: 8, marginBottom: 4, marginLeft: 12 }}
     >
-      {props.pms
-        ? m(msg({ context: "sidebar section" })`PMs`)
-        : m(msg({ context: "sidebar section" })`Pinned`)}
+      {m(msg({ context: "sidebar section" })`Pinned`)}
     </Text>
   );
 }

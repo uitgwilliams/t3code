@@ -1001,14 +1001,13 @@ describe("SidebarThreadRow project folder rows", () => {
         const titleRect = title.getBoundingClientRect();
         const rowRect = row.getBoundingClientRect();
 
-        // The status uses the leading slot only when present on a General thread.
         expect(badgeRect.width).toBeGreaterThan(0);
         expect(titleRect.width).toBeGreaterThan(0);
         expect(badgeRect.right).toBeLessThanOrEqual(titleRect.left);
-        expect(titleRect.left - idleTitleLeft).toBeCloseTo(
-          folder === "General host" ? badgeRect.width + 6 : 0,
-          0,
-        );
+        expect(rowRect.height).toBe(32);
+        expect(titleRect.left - idleTitleLeft).toBeCloseTo(badgeRect.width + 6, 0);
+        expect(row.querySelector(".lucide-git-pull-request")).toBeNull();
+        expect(row.querySelector(".min-w-7")).not.toBeNull();
         expect(Math.abs(centerY(badge) - centerY(title))).toBeLessThanOrEqual(4);
         expect(Math.abs(centerY(badge) - centerY(row))).toBeLessThanOrEqual(4);
         // No trailing vertical gap inside the li below the row.
@@ -1116,7 +1115,10 @@ describe("SidebarThreadRow project folder rows", () => {
       .getByText(wokeThread.title, { exact: true })
       .element()
       .getBoundingClientRect().left;
-    expect(Math.abs(wokeTitleLeft - idleTitleLeft)).toBeLessThanOrEqual(0.5);
+    expect(wokeTitleLeft - idleTitleLeft).toBeCloseTo(
+      dismissButton!.getBoundingClientRect().width + 6,
+      0,
+    );
 
     await userEvent.hover(dismissButton!);
     await expect
