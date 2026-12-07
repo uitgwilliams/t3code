@@ -646,6 +646,11 @@ export interface ProjectionStoreV2Shape {
     readonly threadId: ThreadId;
     readonly itemId: TurnItemId;
   }) => Effect.Effect<OrchestrationV2TurnItem | null, ProjectionStoreV2Error>;
+  /** User messages oldest first, one page at a time. */
+  readonly getUserMessagePage: (
+    threadId: ThreadId,
+    page: { readonly limit: number; readonly offset: number },
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2ConversationMessage>, ProjectionStoreV2Error>;
   readonly getMessagesById: (
     threadId: ThreadId,
     messageIds: ReadonlyArray<MessageId>,
@@ -7569,6 +7574,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
       );
 
+    const getUserMessagePage = Effect.fn("ProjectionStore.getUserMessagePage")(
+      function* (threadId: ThreadId, page: { readonly limit: number; readonly offset: number }) {
+        const rows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_messages
+          WHERE thread_id = ${threadId} AND role = 'user'
+          ORDER BY created_at ASC, message_id ASC
+          LIMIT ${page.limit} OFFSET ${page.offset}
+        `;
+        return yield* decodeRows(decodeMessagePayload, threadId)(rows);
+      },
+      (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+    );
+
     const getMessagesById = Effect.fn("ProjectionStore.getMessagesById")(
       function* (threadId: ThreadId, messageIds: ReadonlyArray<MessageId>) {
         if (messageIds.length === 0)
@@ -11158,6 +11177,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),
+      getUserMessagePage: readOnReader(getUserMessagePage),
       getMessagesById: readOnReader(getMessagesById),
       getForkSourceRunIds: readOnReader(getForkSourceRunIds),
       getThreadRecords: (threadId, fields, filter) =>

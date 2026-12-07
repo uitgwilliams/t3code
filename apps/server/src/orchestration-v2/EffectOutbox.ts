@@ -142,7 +142,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     kind: Schema.Union([
       Schema.Struct({ type: Schema.Literal("initial"), messageId: MessageId }),
       Schema.Struct({ type: Schema.Literal("regenerate") }),
-      Schema.Struct({ type: Schema.Literal("refine") }),
+      Schema.Struct({ type: Schema.Literal("refine"), messageId: MessageId }),
     ]),
   }),
   Schema.Struct({
@@ -248,6 +248,10 @@ export interface EffectOutboxV2Shape {
     threadId: ThreadId,
     messageId: MessageId,
   ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
+  /** The most recently enqueued title generation for a thread, which supersedes older ones. */
+  readonly latestThreadTitleGenerationId: (
+    threadId: ThreadId,
+  ) => Effect.Effect<Option.Option<string>, EffectOutboxError>;
   readonly cancelUnsettled: (input: {
     readonly threadId: ThreadId;
     readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
@@ -525,6 +529,22 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             isEffectOutboxError(cause)
               ? cause
               : new EffectOutboxError({ operation: "list", cause }),
+          ),
+        ),
+      latestThreadTitleGenerationId: (threadId) =>
+        sql<{ readonly effect_id: string }>`
+          SELECT effect_id
+          FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${threadId}
+            AND effect_type = 'thread-title.generate'
+          ORDER BY rowid DESC
+          LIMIT 1
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.map((rows) => Option.fromNullishOr(rows[0]?.effect_id)),
+          Effect.mapError(
+            (cause) =>
+              new EffectOutboxError({ operation: "latest-thread-title-generation", cause }),
           ),
         ),
       firstSteer: (threadId, messageId) =>

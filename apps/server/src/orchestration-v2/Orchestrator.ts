@@ -811,7 +811,7 @@ function pendingThreadTitleGenerationEffect(
   kind:
     | { readonly type: "initial"; readonly messageId: MessageId }
     | { readonly type: "regenerate" }
-    | { readonly type: "refine" },
+    | { readonly type: "refine"; readonly messageId: MessageId },
 ): PendingOrchestrationEffectV2 {
   return {
     id: `effect:${commandId}:thread-title.generate`,
@@ -823,6 +823,23 @@ function pendingThreadTitleGenerationEffect(
 
 // A screenshot in an early follow-up often names the subject the first prompt left vague.
 const EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES = 4;
+const EARLY_PROMPT_PAGE_SIZE = 8;
+
+// Scheduled runs, notifications and delegated results are stored as user messages too.
+function isHumanPrompt(message: OrchestrationV2ConversationMessage): boolean {
+  return (
+    message.createdBy === "user" &&
+    message.notification === undefined &&
+    message.scheduledTaskId === undefined &&
+    message.delegatedCompletion === undefined &&
+    !isNativeMaintenanceCommand(message)
+  );
+}
+
+/** True when the incoming prompt is human prompt #2 through #4. */
+function isEarlyFollowUp(priorHumanPrompts: number): boolean {
+  return priorHumanPrompts >= 1 && priorHumanPrompts < EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES;
+}
 
 // Clients seed a new thread with its first message, and empty threads start as "New thread" or
 // an agent's placeholder. Any other title on a thread without messages was chosen on purpose.
@@ -4836,6 +4853,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} is deleted.`,
       });
     }
+    // A background refinement holds no client-visible marker, so it lands only while no rename,
+    // explicit regeneration or newer refinement has superseded it.
+    const landsBackgroundRefinement =
+      command.type === "thread.title.regeneration.complete" &&
+      command.title !== undefined &&
+      command.outcome === undefined &&
+      thread.titleRegeneration == null &&
+      thread.titleRenamed !== true &&
+      (yield* Effect.gen(function* () {
+        const effectId = `effect:${command.requestId}:thread-title.generate`;
+        const effect = Option.getOrUndefined(yield* effectOutbox.get(effectId));
+        return (
+          effect?.request.type === "thread-title.generate" &&
+          effect.request.kind.type === "refine" &&
+          Option.getOrUndefined(
+            yield* effectOutbox.latestThreadTitleGenerationId(command.threadId),
+          ) === effectId
+        );
+      }).pipe(mapDispatchError(command)));
     if (
       command.type === "thread.pull-request.watch" &&
       command.watching &&
@@ -6061,6 +6097,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             updatedAt: thread.updatedAt,
           };
         case "thread.title.regeneration.complete":
+          if (landsBackgroundRefinement && command.title !== undefined) {
+            return { ...thread, title: command.title, titleRenamed: false, updatedAt: now };
+          }
           return thread.titleRegeneration?.requestId === command.requestId
             ? {
                 ...thread,
@@ -7946,6 +7985,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  /** Counts human prompts already on the thread, reading only until the refine window is full. */
+  const countEarlyHumanPrompts = Effect.fn("Orchestrator.countEarlyHumanPrompts")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    pendingUserMessages: ReadonlyArray<OrchestrationV2ConversationMessage>,
+  ) {
+    const prompts = new Set(pendingUserMessages.filter(isHumanPrompt).map((message) => message.id));
+    for (let offset = 0; prompts.size < EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES;) {
+      const page = yield* projectionStore
+        .getUserMessagePage(command.threadId, { limit: EARLY_PROMPT_PAGE_SIZE, offset })
+        .pipe(mapDispatchError(command));
+      for (const message of page) if (isHumanPrompt(message)) prompts.add(message.id);
+      if (page.length < EARLY_PROMPT_PAGE_SIZE) break;
+      offset += page.length;
+    }
+    return prompts.size;
+  });
+
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -8344,52 +8400,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !automaticWake &&
       projection.thread.createdBy === "user" &&
       projection.thread.titleRenamed !== true &&
+      // An explicit regeneration or the first title is already on its way and wins.
+      projection.thread.titleRegeneration == null &&
       projection.thread.lineage.relationshipToParent !== "subagent" &&
-      command.attachments.some((attachment) => attachment.type === "image")
+      command.attachments.some((attachment) => attachment.type === "image") &&
+      !userMessages.some((message) => message.id === command.messageId) &&
+      (yield* projectionStore
+        .getMessagesById(command.threadId, [command.messageId])
+        .pipe(mapDispatchError(command))).size === 0 &&
+      isEarlyFollowUp(yield* countEarlyHumanPrompts(command, userMessages))
     ) {
-      const storedUserMessages = yield* projectionStore
-        .getThreadRecords(command.threadId, ["messages"], { messageRoles: ["user"] })
-        .pipe(
-          Effect.catchTags({
-            ProjectionStoreThreadNotFoundError: () => Effect.succeed({ messages: [] }),
-          }),
-          mapDispatchError(command),
-        );
-      const priorUserMessages = new Map(
-        [...storedUserMessages.messages, ...userMessages].map((message) => [message.id, message]),
-      );
-      priorUserMessages.delete(command.messageId);
-      const priorNonMaintenanceUserCount = [...priorUserMessages.values()].filter(
-        (message) => !isNativeMaintenanceCommand(message),
-      ).length;
-      if (
-        priorNonMaintenanceUserCount >= 1 &&
-        priorNonMaintenanceUserCount < EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES
-      ) {
-        const now = yield* DateTime.now;
-        const thread: OrchestrationV2AppThread = {
-          ...projection.thread,
-          titleRegeneration: { requestId: command.commandId, startedAt: now },
-          updatedAt: now,
-        };
-        const event = yield* emit(
-          events,
-          command,
-        )({
-          type: "thread.metadata-updated",
-          threadId: command.threadId,
-          providerInstanceId: thread.providerInstanceId,
-          occurredAt: now,
-          payload: thread,
-        });
-        yield* Ref.update(effects, (existing) => [
-          ...existing,
-          pendingThreadTitleGenerationEffect(command.commandId, command.threadId, {
-            type: "refine",
-          }),
-        ]);
-        projection = applyToProjection(projection, event);
-      }
+      // Silent: clients read `titleRegeneration` as an explicit regeneration in progress.
+      yield* Ref.update(effects, (existing) => [
+        ...existing,
+        pendingThreadTitleGenerationEffect(command.commandId, command.threadId, {
+          type: "refine",
+          messageId: command.messageId,
+        }),
+      ]);
     }
     let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
     // Native goal commands must not steer an existing turn.
