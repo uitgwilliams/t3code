@@ -2345,7 +2345,7 @@ describe("PM sidebar hub", () => {
       .not.toBeInTheDocument();
   });
 
-  it("renders General with Server and MacBook host sub-headers without per-host +, 3-chat cap, and dimmed offline host", async () => {
+  it("renders General host sub-headers with 10-chat previews and dims the offline host", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
@@ -2369,22 +2369,22 @@ describe("PM sidebar hub", () => {
       isScratch: true,
     };
 
-    const serverThreads = Array.from({ length: 4 }, (_, index) => ({
+    const serverThreads = Array.from({ length: 11 }, (_, index) => ({
       ...makeThreadFixture({
-        id: ThreadId.make(`srv-chat-${index}`),
+        id: ThreadId.make(`srv-chat-${String(index).padStart(2, "0")}`),
         environmentId: serverEnv,
         projectId: serverGeneral.id,
         title: `Server chat ${index + 1}`,
-        updatedAt: `2026-11-30T18:${String(55 - index * 10).padStart(2, "0")}:00.000Z`,
+        updatedAt: `2026-11-30T18:${String(55 - index).padStart(2, "0")}:00.000Z`,
       }),
     }));
-    const macThreads = Array.from({ length: 4 }, (_, index) => ({
+    const macThreads = Array.from({ length: 11 }, (_, index) => ({
       ...makeThreadFixture({
-        id: ThreadId.make(`mac-chat-${index}`),
+        id: ThreadId.make(`mac-chat-${String(index).padStart(2, "0")}`),
         environmentId: macEnv,
         projectId: macGeneral.id,
         title: `MacBook chat ${index + 1}`,
-        updatedAt: `2026-11-30T1${7 - index}:00:00.000Z`,
+        updatedAt: `2026-11-30T16:${55 - index}:00.000Z`,
       }),
     }));
 
@@ -2457,14 +2457,13 @@ describe("PM sidebar hub", () => {
     await generalCompose.click({ force: true });
     expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(serverEnv, serverGeneral.id));
 
-    // Each host caps at 3 newest chats + Show 1 more; MacBook chats stay visible and dimmed.
-    await expect.element(screen.getByText("Server chat 3", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Server chat 10", { exact: true })).toBeVisible();
     await expect
-      .element(screen.getByText("Server chat 4", { exact: true }))
+      .element(screen.getByText("Server chat 11", { exact: true }))
       .not.toBeInTheDocument();
-    await expect.element(screen.getByText("MacBook chat 3", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("MacBook chat 10", { exact: true })).toBeVisible();
     await expect
-      .element(screen.getByText("MacBook chat 4", { exact: true }))
+      .element(screen.getByText("MacBook chat 11", { exact: true }))
       .not.toBeInTheDocument();
     const macRow = screen.container.querySelector<HTMLElement>(
       `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(macEnv, macThreads[0]!.id))}"]`,
@@ -2473,9 +2472,9 @@ describe("PM sidebar hub", () => {
 
     const showMoreButtons = screen.getByRole("button", { name: "Show 1 more" });
     await showMoreButtons.nth(0).click();
-    await expect.element(screen.getByText("Server chat 4", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Server chat 11", { exact: true })).toBeVisible();
     await expect
-      .element(screen.getByText("MacBook chat 4", { exact: true }))
+      .element(screen.getByText("MacBook chat 11", { exact: true }))
       .not.toBeInTheDocument();
   });
 
@@ -5470,6 +5469,12 @@ describe("sidebar folder and General host nesting", () => {
       title: `Mac done chat ${index}`,
       latestRun: { ...serverDone.latestRun!, runId: RunId.make(`run-gen-nest-mac-done-${index}`) },
     }));
+    const macOlderThreads = Array.from({ length: 7 }, (_, index) => ({
+      ...macIdle,
+      id: ThreadId.make(`gen-nest-mac-older-${index}`),
+      title: `Mac older chat ${index + 1}`,
+      updatedAt: `2026-11-30T17:${50 - index}:00.000Z`,
+    }));
 
     const previousPrimaryEnv = vi.mocked(usePrimaryEnvironmentId).getMockImplementation();
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(serverEnv);
@@ -5502,6 +5507,7 @@ describe("sidebar folder and General host nesting", () => {
       macAttention,
       macIdle,
       ...macDoneThreads,
+      ...macOlderThreads,
       bitlockerWorking,
     ]);
 
@@ -5609,7 +5615,7 @@ describe("sidebar folder and General host nesting", () => {
     expect(macDoneSummary?.querySelectorAll("svg.lucide-circle-check")).toHaveLength(2);
     expect(macDoneSummary?.textContent).toBe("");
     expect(macHostLi.querySelector('[data-testid="sidebar-general-host-count"]')?.textContent).toBe(
-      "4",
+      "11",
     );
 
     for (const host of [serverHostLi, macHostLi]) {
@@ -6006,6 +6012,11 @@ describe("ordinary thread subagents in the sidebar", () => {
         title: "Sibling thread",
         hasPendingUserInput: true,
       };
+      const olderProjectThreads = Array.from({ length: 9 }, (_, index) => ({
+        ...threadShell(folder.id, 920 + index),
+        title: `Older project chat ${index + 1}`,
+        updatedAt: `2026-11-30T17:${50 - index}:00.000Z`,
+      }));
       const workerFor = (owner: EnvironmentThreadShell, index: number, title: string) => ({
         ...threadShell(owner.projectId, index),
         title,
@@ -6077,6 +6088,7 @@ describe("ordinary thread subagents in the sidebar", () => {
         retainedBot,
         pm,
         pmWorker,
+        ...(layout === "Project" ? olderProjectThreads : []),
         ...(layout === "multi General" ? [otherHost] : []),
       ];
       vi.mocked(useQuietThreadShells).mockReturnValue(shells);
@@ -6114,6 +6126,15 @@ describe("ordinary thread subagents in the sidebar", () => {
         expect(parentTitle.element()).not.toHaveAttribute("data-slot", "tooltip-trigger");
         return;
       }
+
+      const tenthThread = screen.getByText("Older project chat 8", { exact: true });
+      const eleventhThread = screen.getByText("Older project chat 9", { exact: true });
+      await expect.element(tenthThread).toBeVisible();
+      await expect.element(eleventhThread).not.toBeInTheDocument();
+      await screen.getByRole("button", { name: "Show 1 more", exact: true }).click();
+      await expect.element(eleventhThread).toBeVisible();
+      await screen.getByRole("button", { name: "Show less", exact: true }).click();
+      await expect.element(eleventhThread).not.toBeInTheDocument();
 
       using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
       const toggle = () =>

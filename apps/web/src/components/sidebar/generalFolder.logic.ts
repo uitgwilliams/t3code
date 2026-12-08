@@ -10,7 +10,7 @@ import type {
 import type { Project } from "../../types";
 import { leaderlessMemberProjects } from "../Sidebar.logic";
 
-const GENERAL_HOST_PREVIEW_COUNT = 3;
+const GENERAL_HOST_PREVIEW_COUNT = 10;
 const GENERAL_PROJECT_TITLE = "General";
 
 export function isGeneralProject(project: Pick<Project, "title" | "isScratch">): boolean {

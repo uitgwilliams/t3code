@@ -410,6 +410,13 @@ describe("generalFolder.logic", () => {
       projectId: macGeneral.id,
       title: "Mac 1",
     });
+    const macTail = Array.from({ length: 10 }, (_, index) =>
+      makeThreadFixture({
+        id: ThreadId.make(`mac-${index + 2}`),
+        environmentId: macEnv,
+        projectId: macGeneral.id,
+      }),
+    );
     const srv2 = makeThreadFixture({
       id: ThreadId.make("srv-2"),
       environmentId: serverEnv,
@@ -423,11 +430,12 @@ describe("generalFolder.logic", () => {
       title: "Other",
     });
 
+    const threads = [srv1, mac1, otherEnvThread, srv2, ...macTail];
     const hosts = planGeneralHostSections({
       group: general!,
       resolvedLeadProjectKeys: new Set(),
-      folderThreads: [srv1, mac1, otherEnvThread, srv2],
-      allEnvironmentThreads: [srv1, mac1, otherEnvThread, srv2],
+      folderThreads: threads,
+      allEnvironmentThreads: threads,
       environmentLabelById: new Map([
         [serverEnv, "Server"],
         [macEnv, "MacBook"],
@@ -451,7 +459,12 @@ describe("generalFolder.logic", () => {
       hiddenThreads: [srv1],
       canShowLess: false,
     });
-    expect(hosts?.[1]).toMatchObject({ collapsed: false, threads: [mac1] });
+    expect(hosts?.[1]?.collapsed).toBe(false);
+    expect(hosts?.[1]?.threads.map((t) => t.id)).toEqual([
+      mac1.id,
+      ...macTail.slice(0, 9).map((t) => t.id),
+    ]);
+    expect(hosts?.[1]?.hiddenThreads.map((t) => t.id)).toEqual([macTail[9]!.id]);
   });
 
   it("unpins every pinned General member including archived ones and pins only active unpinned members", () => {
