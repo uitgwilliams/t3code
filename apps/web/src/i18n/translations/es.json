@@ -21479,6 +21479,8 @@
   "93377b092899bdb7": "Falta el hilo principal",
   "e2d530b6975f1016": "Descartar aviso de actualización del proveedor",
   "3cef7762c22f5fb1": "Descartar hasta que cambie el estado del proveedor",
+  "354b1a55edec0a8a": "Contraer subagentes",
+  "b7abb0be08679a01": "Expandir subagentes",
   "689aaab6a2ebc383": ["Nuevo hilo (", ["shortcut"], ")"],
   "ec7b0cdfbad3781b": "Búsquedas recientes",
   "864ca44018ff0359": "Borrar historial de búsqueda",

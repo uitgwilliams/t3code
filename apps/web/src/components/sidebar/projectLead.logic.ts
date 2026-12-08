@@ -278,7 +278,7 @@ export function displayWorkerTitle(leadTitle: string, workerTitle: string): stri
     : workerTitle;
 }
 
-function buildSubagentNodes(
+export function buildSubagentNodes(
   parentKey: string,
   depth: number,
   childrenByParentKey: ReadonlyMap<string, readonly LeadThread[]>,
