@@ -5,7 +5,6 @@ on:
   push:
     branches:
       - main
-      - mac-nightly
 
 permissions:
   contents: read
@@ -19,11 +18,11 @@ jobs:
   # server shards, a server change does not run the mobile tests, and the macOS
   # lint (~6.7x a Linux minute) runs only for native mobile sources.
   # .github/scripts/ci-changes.cjs maps changed files to workspace packages and
-  # their dependents. Pushes run every Linux job. Detection fails
+  # their dependents. Pushes to main still run every Linux job. Detection fails
   # open: if the diff cannot be resolved, everything runs.
   changes:
     name: Changes
-    runs-on: [self-hosted, linux, bair-h1]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       typecheck: ${{ steps.detect.outputs.typecheck }}
@@ -66,8 +65,8 @@ jobs:
       contents: read
       id-token: write
     name: Lint
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 20
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -85,11 +84,6 @@ jobs:
             printf 'PR evidence must be uploaded to GitHub, not committed:\n%s\n' "$files" >&2
             exit 1
           fi
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential
 
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
@@ -109,9 +103,6 @@ jobs:
 
       # Files/dependencies are repo-wide; export checks cover clean workspaces only.
       - name: Check unused code
-        env:
-          # Oxc raw transfer fails to allocate its buffer on the bair-h1 VM.
-          KNIP_DISABLE_RAW_TRANSFER: "1"
         run: vp run knip:check
 
       - name: Check generated GitHub GraphQL operations
@@ -136,8 +127,8 @@ jobs:
     name: Build and Typecheck
     needs: changes
     if: ${{ !cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 25
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -148,10 +139,26 @@ jobs:
             !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
 
-      - name: Install Linux build dependencies
+      - uses: ./.github/actions/setup-apt-mirrors
+        if: needs.changes.outputs.build != 'false'
+
+      # Runs in the background while Vite+ installs; the step before the build waits for it.
+      # Xvfb is for the desktop launch check below.
+      - name: Start installing browser secret helper build libraries
+        if: needs.changes.outputs.build != 'false'
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential pkg-config libsecret-1-dev
+          # Fetch only the indexes these main and universe packages need. The full set is ~42 MB,
+          # which a slow mirror can stretch past the wait below.
+          sudo sed -i -e 's|http://|https://|g' -e 's/^Components: .*/Components: main universe/' \
+            /etc/apt/blacksmith-ubuntu-mirrors.txt /etc/apt/sources.list.d/ubuntu.sources
+          (
+            set +e
+            sudo apt-get update -o Acquire::Languages=none \
+              -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+              -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
+              sudo apt-get install -y libsecret-1-dev pkg-config xvfb
+            echo "$?" > "$RUNNER_TEMP/apt-status"
+          ) > "$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
 
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
@@ -170,9 +177,32 @@ jobs:
         id: electron
         run: vp run --filter @t3tools/desktop ensure:electron
 
+      # Runs in the background while the build runs, and reports in the last
+      # step: neither result hides the other.
+      - name: Start typecheck
+        id: typecheck
+        if: ${{ !cancelled() && steps.electron.outcome == 'success' && needs.changes.outputs.typecheck != 'false' }}
+        run: |
+          (
+            set +e
+            vpr typecheck
+            echo "$?" > "$RUNNER_TEMP/typecheck-status"
+          ) > "$RUNNER_TEMP/typecheck.log" 2>&1 < /dev/null &
+
+      - name: Finish installing browser secret helper build libraries
+        id: apt
+        if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+        timeout-minutes: 5
+        run: |
+          # Give up before the step timeout so a stuck install still prints its log.
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
+          exit "$(cat "$RUNNER_TEMP/apt-status")"
+
       - name: Build desktop pipeline
         id: build
-        if: ${{ !cancelled() && steps.electron.outcome == 'success' && needs.changes.outputs.build != 'false' }}
+        if: ${{ !cancelled() && steps.electron.outcome == 'success' && steps.apt.outcome == 'success' && needs.changes.outputs.build != 'false' }}
         run: vp run build:desktop
 
       - name: Verify preload bundle output
@@ -186,19 +216,11 @@ jobs:
           node apps/server/scripts/cli.ts build-exe
           apps/server/dist-exe/t3 --version
 
-      - name: Install Electron launch dependencies
-        id: electron_deps
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.desktop_launch != 'false' }}
-        run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth fonts-liberation libgtk-3-0t64 libnss3 libnspr4 libatk1.0-0t64 \
-            libatk-bridge2.0-0t64 libcups2t64 libdrm2 libgbm1 libasound2t64 libxkbcommon0 \
-            libxcomposite1 libxdamage1 libxfixes3 libxrandr2
-
       # The release launch check, run unpackaged against the same old-state fixture, for
       # startup and sidebar changes. Packaging and signing stay release-only.
       - name: Open the seeded thread in the built desktop app
         id: desktop_launch
-        if: ${{ !cancelled() && steps.electron_deps.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.desktop_launch != 'false' }}
         timeout-minutes: 4
         run: |
           electron=$(node -p "require('./apps/desktop/node_modules/electron')")
@@ -248,16 +270,20 @@ jobs:
         timeout-minutes: 3
         run: node apps/web/scripts/verify-built-boot.ts
 
-      # Keep the TypeScript workers separate from the desktop and CLI builds on a 6 GiB guest.
       - name: Typecheck
-        if: ${{ !cancelled() && steps.electron.outcome == 'success' && needs.changes.outputs.typecheck != 'false' }}
-        run: vp run -r --cache --concurrency-limit 2 typecheck
+        if: ${{ !cancelled() && steps.typecheck.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          until test -s "$RUNNER_TEMP/typecheck-status"; do sleep 1; done
+          cat "$RUNNER_TEMP/typecheck.log"
+          exit "$(cat "$RUNNER_TEMP/typecheck-status")"
 
   # Everything except `t3` (apps/server) and the web app, which has its own job
   # below. `--parallel` drops the package dependency ordering that `vp run`
   # applies by default: these `test` tasks declare no `dependsOn` and resolve
   # workspace deps from source, so ordering only bought us idle runners between
-  # dependency layers. Limit concurrent packages to leave memory for test workers.
+  # dependency layers. The concurrency limit stays at the default 4 so peak load
+  # per runner is unchanged.
   test:
     permissions:
       contents: read
@@ -265,8 +291,8 @@ jobs:
     name: Test
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 30
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -277,10 +303,24 @@ jobs:
             !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
 
-      - name: Install Linux build dependencies
+      - uses: ./.github/actions/setup-apt-mirrors
+
+      # The desktop tests compile the browser secret helper. The install runs in
+      # the background while Vite+ installs; the step before the tests waits for it.
+      - name: Start installing browser secret helper build libraries
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential pkg-config libsecret-1-dev
+          # Fetch only the indexes these main and universe packages need. The full set is ~42 MB,
+          # which a slow mirror can stretch past the wait below.
+          sudo sed -i -e 's|http://|https://|g' -e 's/^Components: .*/Components: main universe/' \
+            /etc/apt/blacksmith-ubuntu-mirrors.txt /etc/apt/sources.list.d/ubuntu.sources
+          (
+            set +e
+            sudo apt-get update -o Acquire::Languages=none \
+              -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+              -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
+              sudo apt-get install -y libsecret-1-dev pkg-config
+            echo "$?" > "$RUNNER_TEMP/apt-status"
+          ) > "$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
 
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
@@ -302,12 +342,23 @@ jobs:
         run: python3 -B .github/scripts/stage-preview-bundle.test.py
 
       - name: Test release checks
-        run: node --test .github/scripts/asc-next-build-number.test.mjs .github/scripts/check-nightly-release.test.cjs .github/scripts/vercel-deployment-output.test.cjs .github/scripts/workflow-credentials.test.cjs
+        run: node --test .github/scripts/asc-next-build-number.test.mjs .github/scripts/check-nightly-release.test.cjs .github/scripts/thread-transfer-report.test.cjs .github/scripts/vercel-deployment-output.test.cjs .github/scripts/workflow-credentials.test.cjs
+
+      - name: Finish installing browser secret helper build libraries
+        timeout-minutes: 5
+        run: |
+          # Give up before the step timeout so a stuck install still prints its log.
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
+          exit "$(cat "$RUNNER_TEMP/apt-status")"
 
       # `changes` lists the affected packages, or nothing when all of them are.
       - name: Test
         env:
           TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
+          T3CODE_CLIENT_WIRE_BENCHMARK_REPORT_PATH: ${{ runner.temp }}/t3code-client-wire-benchmark.md
+          T3CODE_CLIENT_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/client-wire-benchmark.json
         run: |
           set -o pipefail
           filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web')
@@ -316,11 +367,39 @@ jobs:
             for package in $TEST_PACKAGES; do filters+=(--filter "$package"); done
           fi
           # The runner's trace writer can crash on surrogate pairs in test output.
-          vp run --parallel --concurrency-limit 2 "${filters[@]}" test 2>&1 | python3 -u -c '
+          vp run --parallel --concurrency-limit 4 "${filters[@]}" test 2>&1 | python3 -u -c '
           import sys
           for line in sys.stdin:
               sys.stdout.write(line.encode("ascii", "backslashreplace").decode("ascii"))
           '
+
+      - name: Detect client wire benchmark report
+        id: client_wire_benchmark
+        if: always()
+        run: |
+          if test -f "${{ runner.temp }}/client-wire-benchmark.json"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish client wire benchmark report
+        if: always() && steps.client_wire_benchmark.outputs.present == 'true'
+        run: |
+          if test -f "${{ runner.temp }}/t3code-client-wire-benchmark.md"; then
+            tee -a "$GITHUB_STEP_SUMMARY" < "${{ runner.temp }}/t3code-client-wire-benchmark.md"
+          else
+            echo "Client wire benchmark report was not produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload client wire benchmark result
+        if: always() && steps.client_wire_benchmark.outputs.present == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-wire-benchmark-results
+          path: ${{ runner.temp }}/client-wire-benchmark.json
+          if-no-files-found: ignore
+          retention-days: 30
 
   # The web suite is the largest outside the server. In the shared Test job it
   # started last and ran alone for about 40s after everything else finished.
@@ -334,8 +413,8 @@ jobs:
     name: Test Web ${{ matrix.shard }}
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_web != 'false' }}
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 25
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -349,11 +428,6 @@ jobs:
             !/.repos/
             !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential
 
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
@@ -401,10 +475,10 @@ jobs:
       contents: read
       id-token: write
     name: Test Server ${{ matrix.shard }}
-    runs-on: [self-hosted, linux, bair-h1]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     # Shards take 2-5 minutes. When the shared task cache throttles reads, each
     # failed fetch stalls vp for 15-90s, which pushed shards past 10 minutes.
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -424,12 +498,6 @@ jobs:
       - name: Detect affected jobs
         id: changes
         uses: ./.github/actions/ci-changes
-
-      - name: Install Linux build dependencies
-        if: steps.changes.outputs.test_server != 'false'
-        run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential
 
       - name: Setup Vite+
         if: steps.changes.outputs.test_server != 'false'
@@ -484,10 +552,13 @@ jobs:
           T3CODE_TRANSFER_BUDGET_REPORT_PATH: ${{ runner.temp }}/t3code-transfer-budget.md
           T3CODE_TRANSFER_BUDGET_RESULT_PATH: ${{ runner.temp }}/thread-transfer-result.json
           T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
-        # Limit concurrent test processes to leave memory for browser integration tests.
+          T3CODE_WIRE_BENCHMARK_REPORT_PATH: ${{ runner.temp }}/t3code-wire-benchmark.md
+          T3CODE_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/wire-transfer-benchmark.json
+        # One process per file spends ~2s starting before its tests run; one file per vCPU overlaps that.
         run: >-
-          vp run test:cached -- --shard ${{ matrix.shard }}/${{ strategy.job-total }} --concurrency 2
+          vp run test:cached -- --shard ${{ matrix.shard }}/${{ strategy.job-total }} --concurrency 4
           --uncached apps/server/integration/transferBudgetV2.integration.test.ts
+          --uncached apps/server/integration/wireTransferBenchmark.integration.test.ts
           --verify-hits 1 apps/server
 
       - name: Save Vitest module cache
@@ -531,14 +602,42 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      - name: Detect wire transfer benchmark report
+        id: wire_benchmark
+        if: always()
+        run: |
+          if test -f "${{ runner.temp }}/wire-transfer-benchmark.json"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish wire transfer benchmark report
+        if: always() && steps.wire_benchmark.outputs.present == 'true'
+        run: |
+          if test -f "${{ runner.temp }}/t3code-wire-benchmark.md"; then
+            tee -a "$GITHUB_STEP_SUMMARY" < "${{ runner.temp }}/t3code-wire-benchmark.md"
+          else
+            echo "Wire transfer benchmark report was not produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload wire transfer benchmark result
+        if: always() && steps.wire_benchmark.outputs.present == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wire-transfer-benchmark-results
+          path: ${{ runner.temp }}/wire-transfer-benchmark.json
+          if-no-files-found: ignore
+          retention-days: 30
+
   # Split out of Check and Test: both paid ~7-9s to install a Rust toolchain
   # for checks that take under 3s, on the critical path of every PR.
   rust:
     name: Rust
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 20
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -548,11 +647,6 @@ jobs:
             !/.repos/
             !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -575,8 +669,8 @@ jobs:
   mobile_native_static_analysis:
     name: Mobile Native Static Analysis
     needs: changes
-    if: ${{ github.repository == 'pingdotgg/t3code' && !cancelled() && needs.changes.outputs.mobile_native != 'false' }}
-    runs-on: macos-26
+    if: ${{ !cancelled() && needs.changes.outputs.mobile_native != 'false' }}
+    runs-on: blacksmith-6vcpu-macos-27
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -609,8 +703,8 @@ jobs:
     name: Release Smoke
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.release_smoke != 'false' }}
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 20
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -620,11 +714,6 @@ jobs:
             !/.repos/
             !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 build-essential
 
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
@@ -654,30 +743,46 @@ jobs:
         mobile_native_static_analysis,
         release_smoke,
       ]
-    runs-on: [self-hosted, linux, bair-h1]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
       - name: Require every job to pass
         env:
-          REPOSITORY: ${{ github.repository }}
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           # A job may skip only when `changes` said every gate it represents was
-          # not needed or when the macOS lint is upstream-only.
-          echo "$RESULTS" | jq -e --arg repository "$REPOSITORY" '.changes.outputs as $gates
+          # not needed. Gates are keyed by job name, except merged Build and the
+          # macOS lint.
+          echo "$RESULTS" | jq -e '.changes.outputs as $gates
             | {build: ["build", "typecheck", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"]} as $renamed
             | all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"
-                  and ((.key == "mobile_native_static_analysis" and $repository != "pingdotgg/t3code")
-                    or (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false")))))' > /dev/null
+                  and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null
 
-      # thread-transfer-report.yml reads this artifact after CI, so a run whose
-      # server tests ran must have produced it.
+      # thread-transfer-report.yml reads these artifacts after CI, so a run whose
+      # server tests ran must have produced them.
       - name: Require transfer measurements
         if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: thread-transfer-results
           path: ${{ runner.temp }}/thread-transfer
+
+      - name: Require wire benchmark measurements
+        if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wire-transfer-benchmark-results
+          path: ${{ runner.temp }}/wire-transfer-benchmark
+
+      - name: Require client wire measurements
+        if: >-
+          needs.test.result == 'success' &&
+          needs.changes.outputs.test != 'false' &&
+          (needs.changes.outputs.test_packages == '' || contains(needs.changes.outputs.test_packages, '@t3tools/client-runtime'))
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: client-wire-benchmark-results
+          path: ${{ runner.temp }}/client-wire-benchmark

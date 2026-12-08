@@ -35,6 +35,7 @@ export interface EnvironmentOption {
   isPrimary: boolean;
   isDefault?: boolean;
   online?: boolean;
+  pinned?: boolean;
   machine: EnvironmentMachineKind;
 }
 

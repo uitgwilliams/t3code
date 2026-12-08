@@ -245,6 +245,7 @@ describe("CommandPalette open intents", () => {
         label: "MacBook",
         displayUrl: null,
         relayManaged: false,
+        pinned: false,
         entry: {
           enabled: true,
           target: { _tag: "PrimaryConnectionTarget", label: "MacBook" },
@@ -262,6 +263,7 @@ describe("CommandPalette open intents", () => {
         label: "Server",
         displayUrl: null,
         relayManaged: false,
+        pinned: false,
         entry: {
           enabled: true,
           target: { _tag: "SavedConnectionTarget", label: "Server" },
@@ -365,6 +367,7 @@ describe("CommandPalette open intents", () => {
         label: "MacBook",
         displayUrl: null,
         relayManaged: false,
+        pinned: false,
         entry: {
           enabled: true,
           target: { _tag: "PrimaryConnectionTarget", label: "MacBook" },
@@ -382,6 +385,7 @@ describe("CommandPalette open intents", () => {
         label: "Server",
         displayUrl: null,
         relayManaged: false,
+        pinned: false,
         entry: {
           enabled: true,
           target: { _tag: "SavedConnectionTarget", label: "Server" },

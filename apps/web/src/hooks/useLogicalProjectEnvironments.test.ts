@@ -34,7 +34,10 @@ function makeProject(
 }
 
 describe("resolveLogicalProjectEnvironments", () => {
-  it("lists connected and offline hosts for a General draft and orders the default host first", () => {
+  it.each([
+    { pinned: false, expectedOrder: [serverEnv, macEnv, offlineEnv] },
+    { pinned: true, expectedOrder: [offlineEnv, serverEnv, macEnv] },
+  ])("orders General draft hosts (offline pinned: $pinned)", ({ pinned, expectedOrder }) => {
     const serverGeneral = makeProject(serverEnv, "gen-server", "General", { isScratch: true });
     const macGeneral = makeProject(macEnv, "gen-mac", "General", { isScratch: true });
     const offlineGeneral = makeProject(offlineEnv, "gen-offline", "General", { isScratch: true });
@@ -57,6 +60,7 @@ describe("resolveLogicalProjectEnvironments", () => {
           label: "uit-vps",
           connection: { phase: "disconnected" } as never,
           serverConfig: null,
+          pinned,
         },
         {
           environmentId: serverEnv,
@@ -74,29 +78,33 @@ describe("resolveLogicalProjectEnvironments", () => {
       projectGroupingSettings: DEFAULT_GROUPING,
     });
 
-    expect(options).toEqual([
-      expect.objectContaining({
-        environmentId: serverEnv,
-        projectId: serverGeneral.id,
-        label: "uit-gwserver",
-        isDefault: true,
-        online: true,
-      }),
-      expect.objectContaining({
-        environmentId: macEnv,
-        projectId: macGeneral.id,
-        label: "uit-gwmbp",
-        isPrimary: true,
-        isDefault: false,
-        online: true,
-      }),
-      expect.objectContaining({
-        environmentId: offlineEnv,
-        projectId: offlineGeneral.id,
-        label: "uit-vps",
-        isDefault: false,
-        online: false,
-      }),
-    ]);
+    expect(options.map((option) => option.environmentId)).toEqual(expectedOrder);
+    expect(options).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          environmentId: serverEnv,
+          projectId: serverGeneral.id,
+          label: "uit-gwserver",
+          isDefault: true,
+          online: true,
+        }),
+        expect.objectContaining({
+          environmentId: macEnv,
+          projectId: macGeneral.id,
+          label: "uit-gwmbp",
+          isPrimary: true,
+          isDefault: false,
+          online: true,
+        }),
+        expect.objectContaining({
+          environmentId: offlineEnv,
+          projectId: offlineGeneral.id,
+          label: "uit-vps",
+          isDefault: false,
+          online: false,
+          pinned,
+        }),
+      ]),
+    );
   });
 });
