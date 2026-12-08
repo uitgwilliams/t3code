@@ -19908,49 +19908,8 @@
     },
     " an"
   ],
-  "f9f538bd9cc68303": "Lege fest, was Thread-Karten in der Seitenleiste zeigen und wo.",
-  "333f3ccf5decfe2b": "Thread-Zeilen der Seitenleiste auf Standard zurücksetzen",
-  "5493cf82a84deb83": [["item"], " entfernt."],
-  "003cad5b2c49ed2b": [
-    ["item"],
-    " nach ",
-    ["line"],
-    " verschoben, Position ",
-    ["position"],
-    " von ",
-    ["count"],
-    "."
-  ],
-  "6e50264627c45c51": "Oben",
-  "2c20a3b0099346e8": "Mitte",
-  "30a8d66b59ba19f7": "Unten",
-  "52b80da5057a0ac8": "Ausgeblendet",
-  "0802d64f4f238b65": "Verschiebe dieses Element mit den Pfeiltasten: links und rechts innerhalb der Zeile, hoch und runter in eine andere Zeile.",
-  "5e298163efa2b042": [["item"], " abgelegt."],
-  "cb332e8a6e430232": [["item"], " verschieben"],
-  "195f45e34fcbb18e": "Nur Symbol",
-  "410063bc7b926619": "Symbol und Name",
-  "7d87cf28496f22d7": "Eine Zeile",
-  "c47dc3908b63dd1e": "Auf zwei Zeilen umbrechen",
-  "e829707b333ba513": [["item"], " anzeigen als"],
-  "a7b09e936dbf1853": "Vorschaubreite",
-  "5ad5aa4104cfe16f": "Mehrere Umgebungen",
-  "0d53796ea75b937d": "Eine Umgebung",
-  "8d4e9fe160369a13": "Studio-Mac",
-  "52d8225fa570dd7e": "Gleiche Höhe",
-  "51b6768e2444e508": "An jeden Thread anpassen",
-  "d2bbafbd1f0b3c3f": "Anpassen",
-  "d09966287c279086": "Thread-Zeilen der Seitenleiste",
-  "7d30d1a52baa9b9e": "Wähle, was jede Thread-Zeile zeigt und wo.",
-  "6d49999f19231b80": "Zurücksetzen",
-  "5a0b65cefe9ba43f": "Anordnung · Elemente zum Verschieben ziehen",
-  "7a867ef413c4517b": "Abstand",
-  "0f7bd4a3bc5eb8e5": "Der Status eines Threads, etwa „Arbeitet“ oder „Fertig“, erscheint anstelle der Zeit. Ist die Zeit ausgeblendet, bleibt der Status am Ende der oberen Zeile.",
-  "53943fffe1a49f5a": "Lege ein Element hier ab, um es auszublenden.",
-  "a6fdb122dbfc803d": "Abstand",
-  "fa7abddc6635a0c7": "Vorschau",
-  "25432b92f63341de": "Zufällig",
-  "819b8358f449c6c2": "Zeilenhöhe",
+  "7b5a098311213fd8": "Das Umgebungssymbol in Seitenleisten-Threads anzeigen.",
+  "758a3c2a9266e76f": "Umgebungssymbol anzeigen",
   "c29d5f2a4c4e6870": "Simlock-Host hinzufügen",
   "7e36fa960692e061": "Simlock-Host bearbeiten",
   "f605747d4ffbc063": "Der Server jeder ausgewählten Umgebung leiht Geräte mit seinem eigenen Agent-Token von deinem Simlock-Gateway und gibt sie beim Schließen frei.",
@@ -21912,17 +21871,6 @@
   "9d97a7f9e1151ede": "Ziel",
   "853f8ef3cf7eddc8": "Eingabe",
   "915c92ecde05b381": "Ausstehend",
-  "231c9f85d96ddef0": ["Issue ", ["key"], ": ", ["title"], ", ", ["state"]],
-  "aa39617918698ec0": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " verknüpftes Issue"],
-        "other": [["count"], " verknüpfte Issues"]
-      }
-    ]
-  ],
   "c44f94c59e5d5430": [
     [
       "count",
@@ -21933,7 +21881,6 @@
       }
     ]
   ],
-  "4eee0e126aaba815": "Aufgeweckt-Hinweis schließen",
   "7cc64119b09bf090": "Fertig, wartet auf Erledigung durch den Leit-Thread",
   "900f49caecae46fd": "In-Process-Subagent",
   "7be59a0cb77e6f86": "In-Process-Subagent (kein eigener Thread). Verschwindet ca. 5 Min. nach Abschluss",
@@ -21942,6 +21889,7 @@
   "97d5f4d69a5713bc": ["Schreibtisch · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Projektleitung",
+  "4eee0e126aaba815": "Aufgeweckt-Hinweis schließen",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],
   "a8f30f631e2b010e": "Wartet auf die Synchronisierung mit seiner Umgebung",
   "374dac09151d4578": "Ausstehend",
@@ -21960,12 +21908,11 @@
   "dd46b84dfd8849bd": "Erledigt aufheben",
   "5c3e33c17a1c7cf2": "Aufwecken",
   "f8fec76a8dea38d4": "Nicht gesendeter Entwurf",
-  "4851fe12e61ec84b": "Aufgeweckt-Hinweis schließen",
-  "4fca00950ff1db87": "Titel wird neu generiert",
   "bfcf5949772713cb": "zu erledigen",
   "467c8192b9726ba6": "Erledigt aufheben",
   "9e8470dfcf1004d6": "Thread erledigen",
-  "6bf3499c98fc67f2": "Aufgeweckt",
+  "4fca00950ff1db87": "Titel wird neu generiert",
+  "4851fe12e61ec84b": "Aufgeweckt-Hinweis schließen",
   "a50ebf873ed7e8af": [
     [
       "count",

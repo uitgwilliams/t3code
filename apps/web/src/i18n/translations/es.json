@@ -19841,49 +19841,8 @@
     },
     " activados"
   ],
-  "f9f538bd9cc68303": "Elige qué muestran las tarjetas de hilos de la barra lateral y dónde.",
-  "333f3ccf5decfe2b": "Restablecer las filas de hilos de la barra lateral",
-  "5493cf82a84deb83": ["Se quitó ", ["item"], "."],
-  "003cad5b2c49ed2b": [
-    ["item"],
-    " se movió a ",
-    ["line"],
-    ", posición ",
-    ["position"],
-    " de ",
-    ["count"],
-    "."
-  ],
-  "6e50264627c45c51": "Arriba",
-  "2c20a3b0099346e8": "Centro",
-  "30a8d66b59ba19f7": "Abajo",
-  "52b80da5057a0ac8": "Oculto",
-  "0802d64f4f238b65": "Usa las flechas para mover este elemento: izquierda y derecha dentro de su línea, arriba y abajo a otra línea.",
-  "5e298163efa2b042": [["item"], " soltado."],
-  "cb332e8a6e430232": ["Mover ", ["item"]],
-  "195f45e34fcbb18e": "Solo icono",
-  "410063bc7b926619": "Icono y nombre",
-  "7d87cf28496f22d7": "Una línea",
-  "c47dc3908b63dd1e": "Ajustar a dos líneas",
-  "e829707b333ba513": ["Mostrar ", ["item"], " como"],
-  "a7b09e936dbf1853": "Ancho de la vista previa",
-  "5ad5aa4104cfe16f": "Varios entornos",
-  "0d53796ea75b937d": "Un entorno",
-  "8d4e9fe160369a13": "Mac del estudio",
-  "52d8225fa570dd7e": "Misma altura",
-  "51b6768e2444e508": "Ajustar a cada hilo",
-  "d2bbafbd1f0b3c3f": "Personalizar",
-  "d09966287c279086": "Filas de hilos de la barra lateral",
-  "7d30d1a52baa9b9e": "Elige qué muestra cada fila de hilo y dónde.",
-  "6d49999f19231b80": "Restablecer",
-  "5a0b65cefe9ba43f": "Disposición · arrastra los elementos para moverlos",
-  "7a867ef413c4517b": "Espaciador",
-  "0f7bd4a3bc5eb8e5": "El estado de un hilo, como Trabajando o Listo, aparece en lugar de su hora. Si ocultas la hora, el estado queda al final de la línea superior.",
-  "53943fffe1a49f5a": "Suelta un elemento aquí para ocultarlo.",
-  "a6fdb122dbfc803d": "espacio",
-  "fa7abddc6635a0c7": "Vista previa",
-  "25432b92f63341de": "Aleatorio",
-  "819b8358f449c6c2": "Altura de fila",
+  "7b5a098311213fd8": "Mostrar el icono del entorno en los hilos de la barra lateral.",
+  "758a3c2a9266e76f": "Mostrar icono del entorno",
   "c29d5f2a4c4e6870": "Añadir host de Simlock",
   "7e36fa960692e061": "Editar host de Simlock",
   "f605747d4ffbc063": "El servidor de cada entorno seleccionado alquila dispositivos de tu gateway de Simlock con su propio token de agente y los libera cuando se cierran.",
@@ -21823,17 +21782,6 @@
   "9d97a7f9e1151ede": "Objetivo",
   "853f8ef3cf7eddc8": "Respuesta",
   "915c92ecde05b381": "Pendiente",
-  "231c9f85d96ddef0": ["Incidencia ", ["key"], ": ", ["title"], ", ", ["state"]],
-  "aa39617918698ec0": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " incidencia vinculada"],
-        "other": [["count"], " incidencias vinculadas"]
-      }
-    ]
-  ],
   "c44f94c59e5d5430": [
     [
       "count",
@@ -21844,7 +21792,6 @@
       }
     ]
   ],
-  "4eee0e126aaba815": "Descartar notificación de reactivación",
   "7cc64119b09bf090": "Listo, pendiente de resolución por el hilo principal",
   "900f49caecae46fd": "Subagente en proceso",
   "7be59a0cb77e6f86": "Subagente en proceso (sin hilo propio). Desaparece ~5 min después de terminar",
@@ -21853,6 +21800,7 @@
   "97d5f4d69a5713bc": ["Escritorio · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Hilo principal",
+  "4eee0e126aaba815": "Descartar notificación de reactivación",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],
   "a8f30f631e2b010e": "Esperando para sincronizar con su entorno",
   "374dac09151d4578": "Pendiente",
@@ -21871,12 +21819,11 @@
   "dd46b84dfd8849bd": "Quitar de resueltos",
   "5c3e33c17a1c7cf2": "Reactivar",
   "f8fec76a8dea38d4": "Borrador sin enviar",
-  "4851fe12e61ec84b": "Descartar notificación de reactivación",
-  "4fca00950ff1db87": "Regenerando título",
   "bfcf5949772713cb": "por resolver",
   "467c8192b9726ba6": "Quitar hilo de resueltos",
   "9e8470dfcf1004d6": "Resolver hilo",
-  "6bf3499c98fc67f2": "Reactivado",
+  "4fca00950ff1db87": "Regenerando título",
+  "4851fe12e61ec84b": "Descartar notificación de reactivación",
   "a50ebf873ed7e8af": [
     [
       "count",

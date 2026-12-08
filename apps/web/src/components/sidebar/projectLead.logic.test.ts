@@ -298,12 +298,9 @@ describe("project lead hub groups", () => {
 
     // Project threads hold humanThread (with humanSubagent nested at depth 2) and schedulesHolder.
     const humanItem = group.projectThreads.find((item) => item.thread.id === humanThread.id);
-    const holderItem = group.projectThreads.find((item) => item.thread.id === schedulesHolder.id);
-    expect(humanItem?.isScheduleHolder).toBe(false);
     expect(humanItem?.subagents.map((node) => [node.thread.id, node.depth])).toEqual([
       [humanSubagent.id, 2],
     ]);
-    expect(holderItem?.isScheduleHolder).toBe(true);
 
     const visible = visibleLeadHub(group, {
       currentThreadKey: null,

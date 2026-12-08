@@ -51,7 +51,6 @@ export interface LeadSubagentNode {
 
 export interface LeadProjectThreadItem {
   readonly thread: LeadThread;
-  readonly isScheduleHolder: boolean;
   readonly subagents: readonly LeadSubagentNode[];
 }
 
@@ -709,7 +708,6 @@ export function planSidebarLeadGroups(input: {
         );
         projectThreads.push({
           thread,
-          isScheduleHolder: isProjectLeadSchedulesHolder(lead.title, thread.title),
           subagents: childSubagents,
         });
       }

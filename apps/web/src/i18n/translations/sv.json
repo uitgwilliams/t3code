@@ -19732,49 +19732,8 @@
     },
     " på"
   ],
-  "f9f538bd9cc68303": "Välj vad sidofältets trådkort visar och var.",
-  "333f3ccf5decfe2b": "Återställ sidofältets trådrader till standard",
-  "5493cf82a84deb83": [["item"], " borttagen."],
-  "003cad5b2c49ed2b": [
-    ["item"],
-    " flyttad till ",
-    ["line"],
-    ", position ",
-    ["position"],
-    " av ",
-    ["count"],
-    "."
-  ],
-  "6e50264627c45c51": "Överst",
-  "2c20a3b0099346e8": "Mitten",
-  "30a8d66b59ba19f7": "Nederst",
-  "52b80da5057a0ac8": "Dolt",
-  "0802d64f4f238b65": "Flytta objektet med piltangenterna: vänster och höger inom raden, upp och ner till en annan rad.",
-  "5e298163efa2b042": [["item"], " har släppts."],
-  "cb332e8a6e430232": ["Flytta ", ["item"]],
-  "195f45e34fcbb18e": "Endast ikon",
-  "410063bc7b926619": "Ikon och namn",
-  "7d87cf28496f22d7": "En rad",
-  "c47dc3908b63dd1e": "Radbryt till två rader",
-  "e829707b333ba513": ["Visa ", ["item"], " som"],
-  "a7b09e936dbf1853": "Förhandsvisningens bredd",
-  "5ad5aa4104cfe16f": "Flera miljöer",
-  "0d53796ea75b937d": "En miljö",
-  "8d4e9fe160369a13": "Studio-Mac",
-  "52d8225fa570dd7e": "Samma höjd",
-  "51b6768e2444e508": "Anpassa efter varje tråd",
-  "d2bbafbd1f0b3c3f": "Anpassa",
-  "d09966287c279086": "Sidofältets trådrader",
-  "7d30d1a52baa9b9e": "Välj vad varje trådrad visar, och var.",
-  "6d49999f19231b80": "Återställ",
-  "5a0b65cefe9ba43f": "Layout · dra objekt för att flytta dem",
-  "7a867ef413c4517b": "Mellanrum",
-  "0f7bd4a3bc5eb8e5": "En tråds status, till exempel Arbetar eller Klar, visas i stället för tiden. Om tiden är dold stannar statusen i slutet av översta raden.",
-  "53943fffe1a49f5a": "Släpp ett objekt här för att dölja det.",
-  "a6fdb122dbfc803d": "mellanrum",
-  "fa7abddc6635a0c7": "Förhandsvisning",
-  "25432b92f63341de": "Slumpa",
-  "819b8358f449c6c2": "Radhöjd",
+  "7b5a098311213fd8": "Visa miljöikonen i sidofältets trådar.",
+  "758a3c2a9266e76f": "Visa miljöikon",
   "c29d5f2a4c4e6870": "Lägg till Simlock-värd",
   "7e36fa960692e061": "Redigera Simlock-värd",
   "f605747d4ffbc063": "Varje vald miljös server hyr enheter från din Simlock-gateway med sin egen agenttoken och släpper dem när de stängs.",
@@ -21719,17 +21678,6 @@
   "9d97a7f9e1151ede": "Mål",
   "853f8ef3cf7eddc8": "Indata",
   "915c92ecde05b381": "Väntar",
-  "231c9f85d96ddef0": ["Ärende ", ["key"], ": ", ["title"], ", ", ["state"]],
-  "aa39617918698ec0": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " länkat ärende"],
-        "other": [["count"], " länkade ärenden"]
-      }
-    ]
-  ],
   "c44f94c59e5d5430": [
     [
       "count",
@@ -21740,7 +21688,6 @@
       }
     ]
   ],
-  "4eee0e126aaba815": "Stäng aviseringen Väckt",
   "7cc64119b09bf090": "Klar, väntar på att huvudtråden avslutar",
   "900f49caecae46fd": "In-process-subagent",
   "7be59a0cb77e6f86": "In-process-subagent (ingen egen tråd). Försvinner ~5 min efter avslut",
@@ -21749,6 +21696,7 @@
   "97d5f4d69a5713bc": ["Skrivbord · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Projektledare",
+  "4eee0e126aaba815": "Stäng aviseringen Väckt",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],
   "a8f30f631e2b010e": "Väntar på synkronisering med sin miljö",
   "374dac09151d4578": "Väntar",
@@ -21767,12 +21715,11 @@
   "dd46b84dfd8849bd": "Markera som ej klar",
   "5c3e33c17a1c7cf2": "Väck",
   "f8fec76a8dea38d4": "Ej skickat utkast",
-  "4851fe12e61ec84b": "Stäng aviseringen Väckt",
-  "4fca00950ff1db87": "Genererar om titeln",
   "bfcf5949772713cb": "att avsluta",
   "467c8192b9726ba6": "Markera tråden som ej klar",
   "9e8470dfcf1004d6": "Markera tråden som klar",
-  "6bf3499c98fc67f2": "Väckt",
+  "4fca00950ff1db87": "Genererar om titeln",
+  "4851fe12e61ec84b": "Stäng aviseringen Väckt",
   "a50ebf873ed7e8af": [
     [
       "count",

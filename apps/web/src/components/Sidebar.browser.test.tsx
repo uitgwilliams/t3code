@@ -5608,8 +5608,8 @@ describe("sidebar folder and General host nesting", () => {
     expect(serverToggle.getBoundingClientRect().left).toBe(rowLeft);
     expect(macToggle.getBoundingClientRect().left).toBe(rowLeft);
     expect(serverToggle.getBoundingClientRect().height).toBeCloseTo(22);
-    expect(serverThreadRow.getBoundingClientRect().left).toBeLessThan(rowLeft);
-    expect(serverTitle.getBoundingClientRect().left).toBeLessThan(
+    expect(serverThreadRow.getBoundingClientRect().left).toBe(rowLeft);
+    expect(serverTitle.getBoundingClientRect().left).toBe(
       projectTitle.getBoundingClientRect().left,
     );
     expect(
