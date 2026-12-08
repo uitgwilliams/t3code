@@ -1,0 +1,1603 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Thread Row Icons</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      :root {
+        --page: #fff;
+        --ink: #18181b;
+        --sub: #63636b;
+        --line: #e4e4e7;
+        color-scheme: light;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --page: #0b0b0c;
+          --ink: #f1f3f7;
+          --sub: #a3a3a3;
+          --line: #262629;
+          color-scheme: dark;
+        }
+      }
+      :root[data-theme="dark"] {
+        --page: #0b0b0c;
+        --ink: #f1f3f7;
+        --sub: #a3a3a3;
+        --line: #262629;
+        color-scheme: dark;
+      }
+      body {
+        background: var(--page);
+        color: var(--ink);
+        font:
+          14px/1.45 -apple-system,
+          BlinkMacSystemFont,
+          "Inter Variable",
+          Inter,
+          "Segoe UI",
+          system-ui,
+          sans-serif;
+        padding: 24px 16px;
+      }
+      main {
+        max-width: 1240px;
+        margin: 0 auto;
+      }
+      h1 {
+        font-size: 20px;
+        margin-bottom: 8px;
+      }
+      .note {
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 12px 14px;
+        margin-bottom: 24px;
+        max-width: 760px;
+      }
+      .note p + p {
+        margin-top: 6px;
+        color: var(--sub);
+      }
+      .options {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 40px;
+      }
+      .option {
+        flex: 1 1 580px;
+        min-width: 0;
+      }
+      h2 {
+        font-size: 16px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      h2 em {
+        font-style: normal;
+        font-size: 11px;
+        font-weight: 600;
+        border-radius: 99px;
+        padding: 1px 8px;
+        background: #10b98122;
+        color: #059669;
+      }
+      .option > p {
+        color: var(--sub);
+        margin: 4px 0 12px;
+        min-height: 3em;
+      }
+      .pair {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+      }
+      figure {
+        flex: 1 1 300px;
+        max-width: 358px;
+        min-width: 0;
+      }
+      figcaption {
+        font-size: 12px;
+        color: var(--sub);
+        margin-bottom: 4px;
+      }
+      [data-t="light"] {
+        --bg: #fafafa;
+        --fg: #18181b;
+        --mfg: #71717b;
+        --bd: #e4e4e7;
+        --sel: #fff;
+        --info: #1447e6;
+        --warning: #bb4d00;
+        --success: #007a55;
+        --error: #c10007;
+        --kbd: rgb(24 24 27/0.07);
+        --openai: #000;
+      }
+      [data-t="dark"] {
+        --bg: #161718;
+        --fg: #f1f3f7;
+        --mfg: #a3a3a3;
+        --bd: rgb(255 255 255/0.12);
+        --sel: rgb(255 255 255/0.07);
+        --info: #51a2ff;
+        --warning: #ffb900;
+        --success: #00d492;
+        --error: #ff6467;
+        --kbd: rgb(241 243 247/0.07);
+        --openai: #fff;
+      }
+      .sidebar {
+        background: var(--bg);
+        color: var(--fg);
+        border: 1px solid var(--bd);
+        border-radius: 12px;
+        padding: 0 8px 12px;
+        --mark-bg: var(--bg);
+      }
+      .chrome {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        height: 40px;
+        padding: 0 6px;
+        font-size: 14px;
+        color: var(--mfg);
+      }
+      .chrome strong {
+        color: var(--fg);
+        margin-left: 20px;
+        margin-right: -8px;
+      }
+      .dot {
+        width: 12px;
+        height: 12px;
+        border-radius: 99px;
+      }
+      .r {
+        background: #ff5f57;
+      }
+      .y {
+        background: #febc2e;
+      }
+      .g {
+        background: #28c840;
+      }
+      .search {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        height: 36px;
+        padding: 0 8px;
+        margin-bottom: 6px;
+        color: var(--mfg);
+      }
+      .search span {
+        flex: 1;
+        margin-left: -6px;
+      }
+      .i {
+        width: 14px;
+        height: 14px;
+        flex: none;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .search .i {
+        width: 16px;
+        height: 16px;
+      }
+      .p {
+        width: 14px;
+        height: 14px;
+        flex: none;
+        fill: currentColor;
+      }
+      .p.claude {
+        color: #d97757;
+      }
+      .p.openai {
+        color: var(--openai, currentColor);
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        height: 32px;
+        margin-bottom: 1px;
+        padding: 0 8px;
+        border-radius: 6px;
+        white-space: nowrap;
+      }
+      .title {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-weight: 500;
+      }
+      .row > .chev + .mark + .title {
+        font-weight: 600;
+      }
+      .row.idle.idle > .title {
+        font-weight: 400;
+        color: var(--mfg);
+      }
+      .row.active {
+        background: linear-gradient(180deg, rgb(128 128 128/0.12), rgb(128 128 128/0.06));
+        box-shadow: 0 1px 2px rgb(0 0 0/0.18);
+      }
+      .row.attention {
+        background: linear-gradient(180deg, rgb(242 184 75/0.28), rgb(242 184 75/0.12));
+        box-shadow:
+          inset 0 1px 0 rgb(255 226 160/0.3),
+          0 1px 2px rgb(0 0 0/0.18);
+      }
+      .chev {
+        width: 28px;
+        height: 28px;
+        margin: -4px -6px;
+        flex: none;
+        display: grid;
+        place-items: center;
+        color: var(--mfg);
+      }
+      .chev .i {
+        width: 12px;
+        height: 12px;
+      }
+      .chev .closed {
+        transform: rotate(-90deg);
+      }
+      .mark {
+        position: relative;
+        width: 16px;
+        height: 16px;
+        margin-right: 2px;
+        flex: none;
+        display: inline-grid;
+        place-items: center;
+        color: var(--fg);
+      }
+      .mark .glyph {
+        width: 16px;
+        height: 16px;
+      }
+      .badge {
+        position: absolute;
+        right: -4px;
+        bottom: -4px;
+        width: 12px;
+        height: 12px;
+        display: grid;
+        place-items: center;
+        border-radius: 4px;
+        background: var(--mark-bg, var(--page));
+        box-shadow: 0 0 0 1px var(--bd, var(--line));
+      }
+      .badge .p {
+        width: 10px;
+        height: 10px;
+      }
+      .mark.inside {
+        width: 18px;
+        height: 18px;
+        margin-right: 1px;
+        margin-left: -1px;
+      }
+      .mark.inside .glyph {
+        width: 19px;
+        height: 19px;
+        stroke-width: 1.5;
+      }
+      .mark.inside .core {
+        position: absolute;
+        width: 9px;
+        height: 9px;
+        left: 4.5px;
+        top: 3.5px;
+      }
+      .st {
+        display: inline-flex;
+        flex: none;
+        min-width: 14px;
+      }
+      .info {
+        color: var(--info);
+      }
+      .warning {
+        color: var(--warning);
+      }
+      .success {
+        color: var(--success);
+      }
+      .error {
+        color: var(--error);
+      }
+      .muted {
+        color: var(--mfg);
+      }
+      .rings,
+      .ring-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+      }
+      .rings {
+        gap: 6px;
+      }
+      .ring-group b {
+        font-size: 11px;
+        font-weight: 500;
+      }
+      time {
+        min-width: 28px;
+        text-align: right;
+        font-size: 12px;
+        color: var(--mfg);
+        font-variant-numeric: tabular-nums;
+        flex: none;
+      }
+      kbd {
+        display: inline-grid;
+        place-items: center;
+        min-width: 28px;
+        height: 20px;
+        padding: 0 4px;
+        border-radius: 4px;
+        background: var(--kbd);
+        color: var(--mfg);
+        font: 500 12px/1 inherit;
+        font-family: inherit;
+        flex: none;
+      }
+      .nest {
+        margin-left: 22px;
+        border-left: 1px solid var(--bd);
+        padding-left: 4px;
+      }
+      .nest.d2 > .rail > .rail {
+        margin-left: 10px;
+        border-left: 1px solid var(--bd);
+        padding-left: 4px;
+      }
+      .nest .row.idle .st {
+        opacity: 0.55;
+      }
+      .label {
+        font-size: 12px;
+        color: var(--mfg);
+        padding: 14px 8px 6px;
+      }
+      .folder {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        height: 32px;
+        padding: 0 8px;
+        font-weight: 500;
+      }
+      .folder .i {
+        width: 12px;
+        height: 12px;
+        color: var(--mfg);
+      }
+      .legend {
+        list-style: none;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px 18px;
+        margin-bottom: 24px;
+        font-size: 12px;
+        color: var(--ink);
+        --info: #2b7fff;
+        --warning: #e17100;
+        --success: #009966;
+        --error: #e7000b;
+        --mfg: var(--sub);
+      }
+      .legend li {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .legend .st {
+        width: 14px;
+      }
+      details {
+        margin-top: 32px;
+      }
+      summary {
+        cursor: pointer;
+        color: var(--sub);
+        margin-bottom: 12px;
+      }
+      /* single-option capture mode */
+      body.shot .note,
+      body.shot details,
+      body.shot .legend,
+      body.shot figcaption {
+        display: none;
+      }
+      body.shot .option:not(.on),
+      body.shot figure:not(.on) {
+        display: none;
+      }
+      body.shot {
+        padding: 16px;
+      }
+      body.shot .options {
+        display: block;
+      }
+      body.shot figure {
+        max-width: 358px;
+      }
+      body.shot .option > p {
+        max-width: 760px;
+        min-height: 0;
+      }
+      body.shot.wide main {
+        max-width: 1240px;
+      }
+      body.shot.wide .pair {
+        flex-wrap: nowrap;
+        gap: 32px;
+        justify-content: flex-start;
+      }
+      body.shot.wide figure {
+        display: block !important;
+        flex: 0 0 358px;
+      }
+      body.shot.wide figcaption {
+        display: block;
+      }
+      @media (max-width: 480px) {
+        body.shot {
+          padding: 8px 16px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <svg width="0" height="0" style="position: absolute">
+      <symbol id="i-network" viewBox="0 0 24 24">
+        <rect x="16" y="16" width="6" height="6" rx="1" />
+        <rect x="2" y="16" width="6" height="6" rx="1" />
+        <rect x="9" y="2" width="6" height="6" rx="1" />
+        <path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3" />
+        <path d="M12 12V8" />
+      </symbol>
+      <symbol id="i-message-circle" viewBox="0 0 24 24">
+        <path
+          d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719"
+        />
+      </symbol>
+      <symbol id="i-circle-dashed" viewBox="0 0 24 24">
+        <path d="M10.1 2.182a10 10 0 0 1 3.8 0" />
+        <path d="M13.9 21.818a10 10 0 0 1-3.8 0" />
+        <path d="M17.609 3.721a10 10 0 0 1 2.69 2.7" />
+        <path d="M2.182 13.9a10 10 0 0 1 0-3.8" />
+        <path d="M20.279 17.609a10 10 0 0 1-2.7 2.69" />
+        <path d="M21.818 10.1a10 10 0 0 1 0 3.8" />
+        <path d="M3.721 6.391a10 10 0 0 1 2.7-2.69" />
+        <path d="M6.391 20.279a10 10 0 0 1-2.69-2.7" />
+      </symbol>
+      <symbol id="i-circle-dot-dashed" viewBox="0 0 24 24">
+        <path d="M10.1 2.18a9.93 9.93 0 0 1 3.8 0" />
+        <path d="M17.6 3.71a9.95 9.95 0 0 1 2.69 2.7" />
+        <path d="M21.82 10.1a9.93 9.93 0 0 1 0 3.8" />
+        <path d="M20.29 17.6a9.95 9.95 0 0 1-2.7 2.69" />
+        <path d="M13.9 21.82a9.94 9.94 0 0 1-3.8 0" />
+        <path d="M6.4 20.29a9.95 9.95 0 0 1-2.69-2.7" />
+        <path d="M2.18 13.9a9.93 9.93 0 0 1 0-3.8" />
+        <path d="M3.71 6.4a9.95 9.95 0 0 1 2.7-2.69" />
+        <circle cx="12" cy="12" r="1" />
+      </symbol>
+      <symbol id="i-message-circle-question-mark" viewBox="0 0 24 24">
+        <path
+          d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719"
+        />
+        <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+        <path d="M12 17h.01" />
+      </symbol>
+      <symbol id="i-circle-alert" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="10" />
+        <line x1="12" x2="12" y1="8" y2="12" />
+        <line x1="12" x2="12.01" y1="16" y2="16" />
+      </symbol>
+      <symbol id="i-circle-check" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="10" />
+        <path d="m9 12 2 2 4-4" />
+      </symbol>
+      <symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /></symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24">
+        <path d="m21 21-4.34-4.34" />
+        <circle cx="11" cy="11" r="8" />
+      </symbol>
+      <symbol id="i-history" viewBox="0 0 24 24">
+        <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+        <path d="M3 3v5h5" />
+        <path d="M12 7v5l4 2" />
+      </symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24">
+        <path
+          d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+        />
+      </symbol>
+      <symbol id="i-arrow-up-down" viewBox="0 0 24 24">
+        <path d="m21 16-4 4-4-4" />
+        <path d="M17 20V4" />
+        <path d="m3 8 4-4 4 4" />
+        <path d="M7 4v16" />
+      </symbol>
+      <symbol id="i-square-pen" viewBox="0 0 24 24">
+        <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+        <path
+          d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"
+        />
+      </symbol>
+      <symbol id="i-desk" viewBox="0 0 24 24">
+        <path d="M2 6h20v4H2z" />
+        <path d="M4 10v10h7V10m-7 5h7m9-5v5" />
+      </symbol>
+      <symbol id="p-claude" viewBox="0 0 256 257">
+        <path
+          fill-rule="evenodd"
+          d="m50.228 170.321 50.357-28.257.843-2.463-.843-1.361h-2.462l-8.426-.518-28.775-.778-24.952-1.037-24.175-1.296-6.092-1.297L0 125.796l.583-3.759 5.12-3.434 7.324.648 16.202 1.101 24.304 1.685 17.629 1.037 26.118 2.722h4.148l.583-1.685-1.426-1.037-1.101-1.037-25.147-17.045-27.22-18.017-14.258-10.37-7.713-5.25-3.888-4.925-1.685-10.758 7-7.713 9.397.649 2.398.648 9.527 7.323 20.35 15.75L94.817 91.9l3.889 3.24 1.555-1.102.195-.777-1.75-2.917-14.453-26.118-15.425-26.572-6.87-11.018-1.814-6.61c-.648-2.723-1.102-4.991-1.102-7.778l7.972-10.823L71.42 0 82.05 1.426l4.472 3.888 6.61 15.101 10.694 23.786 16.591 32.34 4.861 9.592 2.592 8.879.973 2.722h1.685v-1.556l1.36-18.211 2.528-22.36 2.463-28.776.843-8.1 4.018-9.722 7.971-5.25 6.222 2.981 5.12 7.324-.713 4.73-3.046 19.768-5.962 30.98-3.889 20.739h2.268l2.593-2.593 10.499-13.934 17.628-22.036 7.778-8.749 9.073-9.657 5.833-4.601h11.018l8.1 12.055-3.628 12.443-11.342 14.388-9.398 12.184-13.48 18.147-8.426 14.518.778 1.166 2.01-.194 30.46-6.481 16.462-2.982 19.637-3.37 8.88 4.148.971 4.213-3.5 8.62-20.998 5.184-24.628 4.926-36.682 8.685-.454.324.519.648 16.526 1.555 7.065.389h17.304l32.21 2.398 8.426 5.574 5.055 6.805-.843 5.184-12.962 6.611-17.498-4.148-40.83-9.721-14-3.5h-1.944v1.167l11.666 11.406 21.387 19.314 26.767 24.887 1.36 6.157-3.434 4.86-3.63-.518-23.526-17.693-9.073-7.972-20.545-17.304h-1.36v1.814l4.73 6.935 25.017 37.59 1.296 11.536-1.814 3.76-6.481 2.268-7.13-1.297-14.647-20.544-15.1-23.138-12.185-20.739-1.49.843-7.194 77.448-3.37 3.953-7.778 2.981-6.48-4.925-3.436-7.972 3.435-15.749 4.148-20.544 3.37-16.333 3.046-20.285 1.815-6.74-.13-.454-1.49.194-15.295 20.999-23.267 31.433-18.406 19.702-4.407 1.75-7.648-3.954.713-7.064 4.277-6.286 25.47-32.405 15.36-20.092 9.917-11.6-.065-1.686h-.583L44.07 198.125l-12.055 1.555-5.185-4.86.648-7.972 2.463-2.593 20.35-13.999-.064.065Z"
+        />
+      </symbol>
+      <symbol id="p-openai" viewBox="100 100 411 411">
+        <path
+          fill-rule="evenodd"
+          d="M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z"
+        />
+      </symbol>
+    </svg>
+    <main>
+      <h1>Thread rows that match the PM rows</h1>
+      <div class="note">
+        <strong>Option A, revised with a rounder chat bubble.</strong>
+        <p>
+          General threads drop the rail and use the PM layout (chevron, icon, title, status, time).
+          The right-side provider logo goes away on top-level rows. A seen, finished thread shows no
+          hollow green ring, as with PMs. An expanded parent hides the combined status of its
+          subagents; collapsed, it shows counts. Subagent rows are unchanged. ⌘N keys replace the
+          time as they do today.
+        </p>
+      </div>
+      <ul class="legend">
+        <li>
+          <span class="st info" title="Working"
+            ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+          >Running
+        </li>
+        <li>
+          <span class="st muted" title="Waiting on subagents"
+            ><svg class="i"><use href="#i-circle-dot-dashed" /></svg></span
+          >Waiting
+        </li>
+        <li>
+          <span class="st warning" title="Needs input"
+            ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+          >Needs input (row also turns amber)
+        </li>
+        <li>
+          <span class="st success" title="Done, unread"
+            ><svg class="i"><use href="#i-circle-check" /></svg></span
+          >Completed, unread
+        </li>
+        <li>
+          <span class="st error" title="Failed"
+            ><svg class="i"><use href="#i-circle-alert" /></svg></span
+          >Error
+        </li>
+        <li><span class="st"></span>Idle / seen: no icon, muted title</li>
+      </ul>
+      <div class="options">
+        <section class="option" data-opt="a">
+          <h2>
+            <span class="mark"
+              ><svg class="i glyph"><use href="#i-message-circle" /></svg
+              ><span class="badge"
+                ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+            >Option A · Round bubble with provider badge <em>Chosen</em>
+          </h2>
+          <p>
+            Same build as the PM icon: a 16px round chat bubble with the 12px provider badge at
+            bottom-right. The tail sits bottom-left, clear of the badge. PMs are hubs, threads are
+            bubbles.
+          </p>
+          <div class="pair">
+            <figure data-theme-col="light">
+              <figcaption>Light</figcaption>
+              <div class="sidebar" data-t="light">
+                <div class="chrome">
+                  <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span
+                  ><strong>G3</strong>&nbsp;Code
+                </div>
+                <div class="search">
+                  <svg class="i"><use href="#i-search" /></svg><span>Search</span
+                  ><svg class="i"><use href="#i-history" /></svg
+                  ><svg class="i"><use href="#i-folder" /></svg
+                  ><svg class="i"><use href="#i-arrow-up-down" /></svg
+                  ><svg class="i"><use href="#i-square-pen" /></svg>
+                </div>
+                <div class="row idle">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-desk" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Desk</span
+                  ><span class="st success" title="Done, unread"
+                    ><svg class="i"><use href="#i-circle-check" /></svg></span
+                  ><kbd>⌘1</kbd>
+                </div>
+                <div class="row">
+                  <span class="chev"
+                    ><svg class="i"><use href="#i-chevron-down" /></svg></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Server Setup</span><kbd>⌘2</kbd>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st info" title="Working"
+                        ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                      ><span class="title">Recheck backup job r2</span><kbd>⌘8</kbd>
+                    </div>
+                  </div>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row idle">
+                      <span class="st success" title="Done, seen"
+                        ><svg class="i"><use href="#i-circle" /></svg></span
+                      ><span class="title">Setup · log rotation recheck</span><kbd>⌘9</kbd>
+                    </div>
+                  </div>
+                </div>
+                <div class="row attention">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Billing Portal</span
+                  ><span class="st warning" title="Needs input"
+                    ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                  ><kbd>⌘3</kbd>
+                </div>
+                <div class="row">
+                  <span class="chev"
+                    ><svg class="i closed"><use href="#i-chevron-down" /></svg></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Mobile App</span
+                  ><span class="rings"
+                    ><span class="ring-group info"
+                      ><svg class="i"><use href="#i-circle-dashed" /></svg><b>2</b></span
+                    ><span class="ring-group success"
+                      ><svg class="i"><use href="#i-circle-check" /></svg></span></span
+                  ><kbd>⌘4</kbd>
+                </div>
+                <div class="row">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Router</span
+                  ><span class="st error" title="Failed"
+                    ><svg class="i"><use href="#i-circle-alert" /></svg></span
+                  ><kbd>⌘5</kbd>
+                </div>
+                <div class="row idle">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Help Desk Queue</span
+                  ><span class="st success" title="Done, unread"
+                    ><svg class="i"><use href="#i-circle-check" /></svg></span
+                  ><kbd>⌘6</kbd>
+                </div>
+                <div class="row idle">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Laptop Setup</span><kbd>⌘7</kbd>
+                </div>
+                <div class="label">Threads</div>
+                <div class="folder">
+                  <svg class="i"><use href="#i-chevron-down" /></svg>General
+                </div>
+                <div class="row">
+                  <span class="chev"
+                    ><svg class="i"><use href="#i-chevron-down" /></svg></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Update office printer rollout plan</span><time>3m</time>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st info" title="Working"
+                        ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                      ><span class="title">Submit vendor support ticket</span
+                      ><svg class="p openai side"><use href="#p-openai" /></svg><time>4m</time>
+                    </div>
+                  </div>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st warning" title="Needs input"
+                        ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                      ><span class="title">Audit shared drive access</span
+                      ><svg class="p openai side"><use href="#p-openai" /></svg><time>5m</time>
+                    </div>
+                  </div>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st success" title="Done, unread"
+                        ><svg class="i"><use href="#i-circle-check" /></svg></span
+                      ><span class="title">Collect device serial list</span
+                      ><svg class="p claude side"><use href="#p-claude" /></svg><time>6m</time>
+                    </div>
+                  </div>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row idle">
+                      <span class="st success" title="Done, seen"
+                        ><svg class="i"><use href="#i-circle" /></svg></span
+                      ><span class="title">Check toner inventory</span
+                      ><svg class="p claude side"><use href="#p-claude" /></svg><time>9m</time>
+                    </div>
+                  </div>
+                </div>
+                <div class="row">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p openai"><use href="#p-openai" /></svg></span></span
+                  ><span class="title">Draft onboarding checklist</span
+                  ><span class="st info" title="Working"
+                    ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                  ><time>now</time>
+                </div>
+                <div class="row attention">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Phone system port request</span
+                  ><span class="st warning" title="Needs input"
+                    ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                  ><time>8m</time>
+                </div>
+                <div class="row idle">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Quarterly license review</span
+                  ><span class="st success" title="Done, unread"
+                    ><svg class="i"><use href="#i-circle-check" /></svg></span
+                  ><time>26m</time>
+                </div>
+                <div class="row">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p openai"><use href="#p-openai" /></svg></span></span
+                  ><span class="title">Nightly sync keeps failing</span
+                  ><span class="st error" title="Failed"
+                    ><svg class="i"><use href="#i-circle-alert" /></svg></span
+                  ><time>41m</time>
+                </div>
+                <div class="row">
+                  <span class="chev"
+                    ><svg class="i closed"><use href="#i-chevron-down" /></svg></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Migrate lab VMs</span
+                  ><span class="rings"
+                    ><span class="ring-group info"
+                      ><svg class="i"><use href="#i-circle-dashed" /></svg><b>2</b></span
+                    ><span class="ring-group error"
+                      ><svg class="i"><use href="#i-circle-alert" /></svg></span></span
+                  ><time>1h</time>
+                </div>
+                <div class="row idle">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">VPN split tunnel question</span><time>1h</time>
+                </div>
+                <div class="row active">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Conference room display specs</span><time>3h</time>
+                </div>
+              </div>
+            </figure>
+            <figure data-theme-col="dark">
+              <figcaption>Dark</figcaption>
+              <div class="sidebar" data-t="dark">
+                <div class="chrome">
+                  <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span
+                  ><strong>G3</strong>&nbsp;Code
+                </div>
+                <div class="search">
+                  <svg class="i"><use href="#i-search" /></svg><span>Search</span
+                  ><svg class="i"><use href="#i-history" /></svg
+                  ><svg class="i"><use href="#i-folder" /></svg
+                  ><svg class="i"><use href="#i-arrow-up-down" /></svg
+                  ><svg class="i"><use href="#i-square-pen" /></svg>
+                </div>
+                <div class="row idle">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-desk" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Desk</span
+                  ><span class="st success" title="Done, unread"
+                    ><svg class="i"><use href="#i-circle-check" /></svg></span
+                  ><kbd>⌘1</kbd>
+                </div>
+                <div class="row">
+                  <span class="chev"
+                    ><svg class="i"><use href="#i-chevron-down" /></svg></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Server Setup</span><kbd>⌘2</kbd>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st info" title="Working"
+                        ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                      ><span class="title">Recheck backup job r2</span><kbd>⌘8</kbd>
+                    </div>
+                  </div>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row idle">
+                      <span class="st success" title="Done, seen"
+                        ><svg class="i"><use href="#i-circle" /></svg></span
+                      ><span class="title">Setup · log rotation recheck</span><kbd>⌘9</kbd>
+                    </div>
+                  </div>
+                </div>
+                <div class="row attention">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Billing Portal</span
+                  ><span class="st warning" title="Needs input"
+                    ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                  ><kbd>⌘3</kbd>
+                </div>
+                <div class="row">
+                  <span class="chev"
+                    ><svg class="i closed"><use href="#i-chevron-down" /></svg></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Mobile App</span
+                  ><span class="rings"
+                    ><span class="ring-group info"
+                      ><svg class="i"><use href="#i-circle-dashed" /></svg><b>2</b></span
+                    ><span class="ring-group success"
+                      ><svg class="i"><use href="#i-circle-check" /></svg></span></span
+                  ><kbd>⌘4</kbd>
+                </div>
+                <div class="row">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Router</span
+                  ><span class="st error" title="Failed"
+                    ><svg class="i"><use href="#i-circle-alert" /></svg></span
+                  ><kbd>⌘5</kbd>
+                </div>
+                <div class="row idle">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Help Desk Queue</span
+                  ><span class="st success" title="Done, unread"
+                    ><svg class="i"><use href="#i-circle-check" /></svg></span
+                  ><kbd>⌘6</kbd>
+                </div>
+                <div class="row idle">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-network" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Laptop Setup</span><kbd>⌘7</kbd>
+                </div>
+                <div class="label">Threads</div>
+                <div class="folder">
+                  <svg class="i"><use href="#i-chevron-down" /></svg>General
+                </div>
+                <div class="row">
+                  <span class="chev"
+                    ><svg class="i"><use href="#i-chevron-down" /></svg></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Update office printer rollout plan</span><time>3m</time>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st info" title="Working"
+                        ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                      ><span class="title">Submit vendor support ticket</span
+                      ><svg class="p openai side"><use href="#p-openai" /></svg><time>4m</time>
+                    </div>
+                  </div>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st warning" title="Needs input"
+                        ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                      ><span class="title">Audit shared drive access</span
+                      ><svg class="p openai side"><use href="#p-openai" /></svg><time>5m</time>
+                    </div>
+                  </div>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st success" title="Done, unread"
+                        ><svg class="i"><use href="#i-circle-check" /></svg></span
+                      ><span class="title">Collect device serial list</span
+                      ><svg class="p claude side"><use href="#p-claude" /></svg><time>6m</time>
+                    </div>
+                  </div>
+                </div>
+                <div class="nest">
+                  <div class="rail">
+                    <div class="row idle">
+                      <span class="st success" title="Done, seen"
+                        ><svg class="i"><use href="#i-circle" /></svg></span
+                      ><span class="title">Check toner inventory</span
+                      ><svg class="p claude side"><use href="#p-claude" /></svg><time>9m</time>
+                    </div>
+                  </div>
+                </div>
+                <div class="row">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p openai"><use href="#p-openai" /></svg></span></span
+                  ><span class="title">Draft onboarding checklist</span
+                  ><span class="st info" title="Working"
+                    ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                  ><time>now</time>
+                </div>
+                <div class="row attention">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Phone system port request</span
+                  ><span class="st warning" title="Needs input"
+                    ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                  ><time>8m</time>
+                </div>
+                <div class="row idle">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Quarterly license review</span
+                  ><span class="st success" title="Done, unread"
+                    ><svg class="i"><use href="#i-circle-check" /></svg></span
+                  ><time>26m</time>
+                </div>
+                <div class="row">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p openai"><use href="#p-openai" /></svg></span></span
+                  ><span class="title">Nightly sync keeps failing</span
+                  ><span class="st error" title="Failed"
+                    ><svg class="i"><use href="#i-circle-alert" /></svg></span
+                  ><time>41m</time>
+                </div>
+                <div class="row">
+                  <span class="chev"
+                    ><svg class="i closed"><use href="#i-chevron-down" /></svg></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Migrate lab VMs</span
+                  ><span class="rings"
+                    ><span class="ring-group info"
+                      ><svg class="i"><use href="#i-circle-dashed" /></svg><b>2</b></span
+                    ><span class="ring-group error"
+                      ><svg class="i"><use href="#i-circle-alert" /></svg></span></span
+                  ><time>1h</time>
+                </div>
+                <div class="row idle">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">VPN split tunnel question</span><time>1h</time>
+                </div>
+                <div class="row active">
+                  <span class="chev"></span
+                  ><span class="mark"
+                    ><svg class="i glyph"><use href="#i-message-circle" /></svg
+                    ><span class="badge"
+                      ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                  ><span class="title">Conference room display specs</span><time>3h</time>
+                </div>
+              </div>
+            </figure>
+          </div>
+        </section>
+      </div>
+      <details>
+        <summary>Today, for comparison</summary>
+        <div class="pair">
+          <figure>
+            <div class="sidebar" data-t="light">
+              <div class="chrome">
+                <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span
+                ><strong>G3</strong>&nbsp;Code
+              </div>
+              <div class="search">
+                <svg class="i"><use href="#i-search" /></svg><span>Search</span
+                ><svg class="i"><use href="#i-history" /></svg
+                ><svg class="i"><use href="#i-folder" /></svg
+                ><svg class="i"><use href="#i-arrow-up-down" /></svg
+                ><svg class="i"><use href="#i-square-pen" /></svg>
+              </div>
+              <div class="row idle">
+                <span class="chev"></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-desk" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Desk</span
+                ><span class="st success" title="Done, unread"
+                  ><svg class="i"><use href="#i-circle-check" /></svg></span
+                ><kbd>⌘1</kbd>
+              </div>
+              <div class="row">
+                <span class="chev"
+                  ><svg class="i"><use href="#i-chevron-down" /></svg></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Server Setup</span><kbd>⌘2</kbd>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st info" title="Working"
+                      ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                    ><span class="title">Recheck backup job r2</span><kbd>⌘8</kbd>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row idle">
+                    <span class="st success" title="Done, seen"
+                      ><svg class="i"><use href="#i-circle" /></svg></span
+                    ><span class="title">Setup · log rotation recheck</span><kbd>⌘9</kbd>
+                  </div>
+                </div>
+              </div>
+              <div class="row attention">
+                <span class="chev"></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Billing Portal</span
+                ><span class="st warning" title="Needs input"
+                  ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                ><kbd>⌘3</kbd>
+              </div>
+              <div class="row">
+                <span class="chev"
+                  ><svg class="i closed"><use href="#i-chevron-down" /></svg></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Mobile App</span
+                ><span class="rings"
+                  ><span class="ring-group info"
+                    ><svg class="i"><use href="#i-circle-dashed" /></svg><b>2</b></span
+                  ><span class="ring-group success"
+                    ><svg class="i"><use href="#i-circle-check" /></svg></span></span
+                ><kbd>⌘4</kbd>
+              </div>
+              <div class="row">
+                <span class="chev"></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Router</span
+                ><span class="st error" title="Failed"
+                  ><svg class="i"><use href="#i-circle-alert" /></svg></span
+                ><kbd>⌘5</kbd>
+              </div>
+              <div class="row idle">
+                <span class="chev"></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Help Desk Queue</span
+                ><span class="st success" title="Done, unread"
+                  ><svg class="i"><use href="#i-circle-check" /></svg></span
+                ><kbd>⌘6</kbd>
+              </div>
+              <div class="row idle">
+                <span class="chev"></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Laptop Setup</span><kbd>⌘7</kbd>
+              </div>
+              <div class="label">Threads</div>
+              <div class="folder">
+                <svg class="i"><use href="#i-chevron-down" /></svg>General
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st muted" title="Waiting on subagents"
+                      ><svg class="i"><use href="#i-circle-dot-dashed" /></svg></span
+                    ><span class="title">Update office printer rollout plan</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>3m</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest d2">
+                <div class="rail">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st info" title="Working"
+                        ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                      ><span class="title">Submit vendor support ticket</span
+                      ><svg class="p openai side"><use href="#p-openai" /></svg><time>4m</time>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="nest d2">
+                <div class="rail">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st warning" title="Needs input"
+                        ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                      ><span class="title">Audit shared drive access</span
+                      ><svg class="p openai side"><use href="#p-openai" /></svg><time>5m</time>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="nest d2">
+                <div class="rail">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st success" title="Done, unread"
+                        ><svg class="i"><use href="#i-circle-check" /></svg></span
+                      ><span class="title">Collect device serial list</span
+                      ><svg class="p claude side"><use href="#p-claude" /></svg><time>6m</time>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="nest d2">
+                <div class="rail">
+                  <div class="rail">
+                    <div class="row idle">
+                      <span class="st success" title="Done, seen"
+                        ><svg class="i"><use href="#i-circle" /></svg></span
+                      ><span class="title">Check toner inventory</span
+                      ><svg class="p claude side"><use href="#p-claude" /></svg><time>9m</time>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st info" title="Working"
+                      ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                    ><span class="title">Draft onboarding checklist</span
+                    ><svg class="p openai side"><use href="#p-openai" /></svg><time>now</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st warning" title="Needs input"
+                      ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                    ><span class="title">Phone system port request</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>8m</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st success" title="Done, unread"
+                      ><svg class="i"><use href="#i-circle-check" /></svg></span
+                    ><span class="title">Quarterly license review</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>26m</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st error" title="Failed"
+                      ><svg class="i"><use href="#i-circle-alert" /></svg></span
+                    ><span class="title">Nightly sync keeps failing</span
+                    ><svg class="p openai side"><use href="#p-openai" /></svg><time>41m</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st info" title="Working"
+                      ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                    ><span class="title">Migrate lab VMs</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>1h</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row idle">
+                    <span class="st success" title="Done, seen"
+                      ><svg class="i"><use href="#i-circle" /></svg></span
+                    ><span class="title">VPN split tunnel question</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>1h</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row idle">
+                    <span class="st success" title="Done, seen"
+                      ><svg class="i"><use href="#i-circle" /></svg></span
+                    ><span class="title">Conference room display specs</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>3h</time>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </figure>
+          <figure>
+            <div class="sidebar" data-t="dark">
+              <div class="chrome">
+                <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span
+                ><strong>G3</strong>&nbsp;Code
+              </div>
+              <div class="search">
+                <svg class="i"><use href="#i-search" /></svg><span>Search</span
+                ><svg class="i"><use href="#i-history" /></svg
+                ><svg class="i"><use href="#i-folder" /></svg
+                ><svg class="i"><use href="#i-arrow-up-down" /></svg
+                ><svg class="i"><use href="#i-square-pen" /></svg>
+              </div>
+              <div class="row idle">
+                <span class="chev"></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-desk" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Desk</span
+                ><span class="st success" title="Done, unread"
+                  ><svg class="i"><use href="#i-circle-check" /></svg></span
+                ><kbd>⌘1</kbd>
+              </div>
+              <div class="row">
+                <span class="chev"
+                  ><svg class="i"><use href="#i-chevron-down" /></svg></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Server Setup</span><kbd>⌘2</kbd>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st info" title="Working"
+                      ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                    ><span class="title">Recheck backup job r2</span><kbd>⌘8</kbd>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row idle">
+                    <span class="st success" title="Done, seen"
+                      ><svg class="i"><use href="#i-circle" /></svg></span
+                    ><span class="title">Setup · log rotation recheck</span><kbd>⌘9</kbd>
+                  </div>
+                </div>
+              </div>
+              <div class="row attention">
+                <span class="chev"></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Billing Portal</span
+                ><span class="st warning" title="Needs input"
+                  ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                ><kbd>⌘3</kbd>
+              </div>
+              <div class="row">
+                <span class="chev"
+                  ><svg class="i closed"><use href="#i-chevron-down" /></svg></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Mobile App</span
+                ><span class="rings"
+                  ><span class="ring-group info"
+                    ><svg class="i"><use href="#i-circle-dashed" /></svg><b>2</b></span
+                  ><span class="ring-group success"
+                    ><svg class="i"><use href="#i-circle-check" /></svg></span></span
+                ><kbd>⌘4</kbd>
+              </div>
+              <div class="row">
+                <span class="chev"></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Router</span
+                ><span class="st error" title="Failed"
+                  ><svg class="i"><use href="#i-circle-alert" /></svg></span
+                ><kbd>⌘5</kbd>
+              </div>
+              <div class="row idle">
+                <span class="chev"></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Help Desk Queue</span
+                ><span class="st success" title="Done, unread"
+                  ><svg class="i"><use href="#i-circle-check" /></svg></span
+                ><kbd>⌘6</kbd>
+              </div>
+              <div class="row idle">
+                <span class="chev"></span
+                ><span class="mark"
+                  ><svg class="i glyph"><use href="#i-network" /></svg
+                  ><span class="badge"
+                    ><svg class="p claude"><use href="#p-claude" /></svg></span></span
+                ><span class="title">Laptop Setup</span><kbd>⌘7</kbd>
+              </div>
+              <div class="label">Threads</div>
+              <div class="folder">
+                <svg class="i"><use href="#i-chevron-down" /></svg>General
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st muted" title="Waiting on subagents"
+                      ><svg class="i"><use href="#i-circle-dot-dashed" /></svg></span
+                    ><span class="title">Update office printer rollout plan</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>3m</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest d2">
+                <div class="rail">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st info" title="Working"
+                        ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                      ><span class="title">Submit vendor support ticket</span
+                      ><svg class="p openai side"><use href="#p-openai" /></svg><time>4m</time>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="nest d2">
+                <div class="rail">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st warning" title="Needs input"
+                        ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                      ><span class="title">Audit shared drive access</span
+                      ><svg class="p openai side"><use href="#p-openai" /></svg><time>5m</time>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="nest d2">
+                <div class="rail">
+                  <div class="rail">
+                    <div class="row">
+                      <span class="st success" title="Done, unread"
+                        ><svg class="i"><use href="#i-circle-check" /></svg></span
+                      ><span class="title">Collect device serial list</span
+                      ><svg class="p claude side"><use href="#p-claude" /></svg><time>6m</time>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="nest d2">
+                <div class="rail">
+                  <div class="rail">
+                    <div class="row idle">
+                      <span class="st success" title="Done, seen"
+                        ><svg class="i"><use href="#i-circle" /></svg></span
+                      ><span class="title">Check toner inventory</span
+                      ><svg class="p claude side"><use href="#p-claude" /></svg><time>9m</time>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st info" title="Working"
+                      ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                    ><span class="title">Draft onboarding checklist</span
+                    ><svg class="p openai side"><use href="#p-openai" /></svg><time>now</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st warning" title="Needs input"
+                      ><svg class="i"><use href="#i-message-circle-question-mark" /></svg></span
+                    ><span class="title">Phone system port request</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>8m</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st success" title="Done, unread"
+                      ><svg class="i"><use href="#i-circle-check" /></svg></span
+                    ><span class="title">Quarterly license review</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>26m</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st error" title="Failed"
+                      ><svg class="i"><use href="#i-circle-alert" /></svg></span
+                    ><span class="title">Nightly sync keeps failing</span
+                    ><svg class="p openai side"><use href="#p-openai" /></svg><time>41m</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row">
+                    <span class="st info" title="Working"
+                      ><svg class="i"><use href="#i-circle-dashed" /></svg></span
+                    ><span class="title">Migrate lab VMs</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>1h</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row idle">
+                    <span class="st success" title="Done, seen"
+                      ><svg class="i"><use href="#i-circle" /></svg></span
+                    ><span class="title">VPN split tunnel question</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>1h</time>
+                  </div>
+                </div>
+              </div>
+              <div class="nest">
+                <div class="rail">
+                  <div class="row idle">
+                    <span class="st success" title="Done, seen"
+                      ><svg class="i"><use href="#i-circle" /></svg></span
+                    ><span class="title">Conference room display specs</span
+                    ><svg class="p claude side"><use href="#p-claude" /></svg><time>3h</time>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </figure>
+        </div>
+      </details>
+    </main>
+    <script>
+      const q = new URLSearchParams(location.search);
+      if (q.get("option")) {
+        document.body.classList.add("shot");
+        if (innerWidth > 900) document.body.classList.add("wide");
+        document.documentElement.dataset.theme = q.get("theme");
+        document.querySelector('[data-opt="' + q.get("option") + '"]').classList.add("on");
+        document
+          .querySelectorAll('[data-theme-col="' + q.get("theme") + '"]')
+          .forEach((e) => e.classList.add("on"));
+      }
+    </script>
+  </body>
+</html>

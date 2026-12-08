@@ -17,6 +17,7 @@ export function SidebarSubagentToggle(props: {
   readonly details: SidebarSubagentRowDetails;
   readonly icon: ReactNode;
   readonly className?: string;
+  readonly alwaysVisible?: boolean;
 }) {
   const gt = useGT();
   const { expanded, onToggle } = props.details;
@@ -35,7 +36,12 @@ export function SidebarSubagentToggle(props: {
         data-sidebar-expand-toggle
         aria-label={expanded ? gt`Collapse subagents` : gt`Expand subagents`}
         aria-expanded={expanded}
-        className="pointer-events-none absolute top-1/2 left-1/2 grid size-6 -translate-x-1/2 -translate-y-1/2 cursor-pointer place-items-center rounded-sm text-sidebar-muted-foreground opacity-0 outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100 group-focus-within/sidebar-row:pointer-events-auto group-focus-within/sidebar-row:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100"
+        className={cn(
+          "absolute top-1/2 left-1/2 grid size-6 -translate-x-1/2 -translate-y-1/2 cursor-pointer place-items-center rounded-sm text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          props.alwaysVisible
+            ? "pointer-events-auto opacity-100"
+            : "pointer-events-none opacity-0 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100 group-focus-within/sidebar-row:pointer-events-auto group-focus-within/sidebar-row:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
+        )}
         onPointerDown={(event) => event.stopPropagation()}
         onClick={(event) => {
           event.stopPropagation();

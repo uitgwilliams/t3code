@@ -4875,7 +4875,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 {
                                   kind: "project_thread",
                                   depth: 1,
-                                  isScheduleHolder: item.isScheduleHolder,
                                 },
                               )
                             }

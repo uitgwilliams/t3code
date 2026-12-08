@@ -606,23 +606,6 @@ async function useDesktopViewport() {
   return { [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height) };
 }
 
-/** Elements that poke out of the card, which would paint over the card next to it. */
-function overflowingParts(card: HTMLElement) {
-  const box = card.getBoundingClientRect();
-  return [...card.querySelectorAll<HTMLElement>("*")].flatMap((node) => {
-    const rect = node.getBoundingClientRect();
-    const past = Math.max(
-      rect.right - box.right,
-      box.left - rect.left,
-      rect.bottom - box.bottom,
-      box.top - rect.top,
-    );
-    return rect.width > 0 && rect.height > 0 && past > 0.5
-      ? [`${Math.round(past)}px ${node.outerHTML.slice(0, 60)}`]
-      : [];
-  });
-}
-
 describe("sidebar thread card layout", () => {
   const states = ["plain", "long", "linked", "working", "pinned"] as const;
   const RUNNING_TERMINALS = ["term-1"];
@@ -832,7 +815,7 @@ describe("sidebar thread card layout", () => {
       environments: 2,
     },
   ])("$name: every card fits the height it reserves", async (row) => {
-    const { layout, heights } = row;
+    const { layout } = row;
     const environments = "environments" in row ? row.environments : 1;
     const scale = ("fontSize" in row ? row.fontSize : 16) / 16;
     await using _viewport = await useDesktopViewport();
@@ -963,80 +946,29 @@ describe("sidebar thread card layout", () => {
     for (const state of states) {
       await expect.element(screen.getByText(thread(state).title).first()).toBeVisible();
     }
-    if (!("hidden" in layout && layout.hidden.includes("pullRequest"))) {
-      await expect.element(screen.getByRole("link", { name: /PR #4242/ })).toBeInTheDocument();
-    }
-    for (const [index, state] of states.entries()) {
+    for (const state of states) {
       const item = screen.container.querySelector<HTMLElement>(
         `[data-thread-item$="thread-${state}"]`,
       )!;
-      if (state === "pinned") {
-        const row = item.querySelector<HTMLElement>("[data-testid=sidebar-row-slim]")!;
-        expect(Math.round(row.getBoundingClientRect().height / scale)).toBe(heights[index]);
-        expect(getComputedStyle(item).containIntrinsicSize).toBe(`auto ${32 * scale}px`);
-        expect(row.querySelector(".lucide-pin")).toBeNull();
-        const suffix = row.querySelector(".max-w-18.truncate");
-        expect(suffix?.textContent).toBeTruthy();
-        const title = screen.getByText(thread(state).title, { exact: true }).first().element();
-        const before = title.getBoundingClientRect();
-        await userEvent.hover(row);
-        expect(title.getBoundingClientRect().width).toBe(before.width);
-        expect(title.getBoundingClientRect().left).toBe(before.left);
-        continue;
-      }
-      const card = item.querySelector<HTMLElement>("[data-testid=sidebar-row-card] > div")!;
-      const reserved =
-        Number.parseFloat(getComputedStyle(item).containIntrinsicSize.replace("auto ", "")) / scale;
-      expect(Math.round(item.getBoundingClientRect().height / scale), state).toBe(heights[index]);
-      expect(reserved + 4, `${state} reserved`).toBe(
-        ("reserved" in row ? row.reserved : heights)[index],
+      const threadRow = item.querySelector<HTMLElement>("[data-sidebar-row]")!;
+      const title = screen.getByText(thread(state).title, { exact: true }).first().element();
+      const marker = threadRow.querySelector<HTMLElement>('[data-testid="sidebar-thread-marker"]')!;
+      expect(Math.round(threadRow.getBoundingClientRect().height / scale), state).toBe(32);
+      expect(marker.querySelector("svg.lucide-message-circle"), state).not.toBeNull();
+      expect(marker.getBoundingClientRect().right, state).toBeLessThanOrEqual(
+        title.getBoundingClientRect().left,
       );
-      expect(overflowingParts(card), state).toEqual([]);
-      if ("top" in layout && layout.top.at(-1) === "time") {
-        const inlineTime = card.querySelector(":scope > div:first-child > .tabular-nums");
-        expect(inlineTime, `${state}: time outside the status slot`).toBeNull();
-      }
+      expect(threadRow.querySelector('a[href*="/pull/4242"]'), state).toBeNull();
+      expect(threadRow.querySelector("svg.lucide-terminal"), state).toBeNull();
+      expect(title.getBoundingClientRect().width, state).toBeGreaterThan(0);
       if (state === "working") {
-        // The status takes the time's place: on its line, or the top line when the time is hidden.
-        const timeLine =
-          (["middle", "bottom"] as const).find(
-            (line) =>
-              line in layout && (layout as Record<string, string[]>)[line]!.includes("time"),
-          ) ?? "top";
-        const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
-        let working: Node | null = null;
-        while (working === null && walker.nextNode()) {
-          if (walker.currentNode.textContent === "Working") working = walker.currentNode;
-        }
-        const lines = [...card.children];
-        const statusLine = lines.findIndex((line) => line.contains(working));
-        expect(statusLine, "working: line holding the status").toBe(
-          timeLine === "top" ? 0 : timeLine === "bottom" ? lines.length - 1 : 1,
+        const status = threadRow.querySelector<HTMLElement>('[role="img"][aria-label="Working"]')!;
+        expect(status.getBoundingClientRect().left).toBeGreaterThanOrEqual(
+          title.getBoundingClientRect().right,
         );
       }
-      const environmentLabel = state === "long" && environments === 2 ? remoteLabel : "This Mac";
-      const host = card.querySelector(`[role="img"][aria-label="${environmentLabel}"]`);
-      expect(card.textContent).not.toContain(environmentLabel);
-      const isOffDefaultHost = state === "long" && environments === 2;
-      const environmentHidden = "hidden" in layout && layout.hidden.includes("environment");
-      if (isOffDefaultHost && !environmentHidden) {
-        expect(host, `${state}: off-default host icon`).not.toBeNull();
-        const titleEl = screen.getByText(thread(state).title, { exact: true }).first().element();
-        expect(
-          host!.getBoundingClientRect().right,
-          `${state}: host icon sits inline before title`,
-        ).toBeLessThanOrEqual(titleEl.getBoundingClientRect().left + 1);
-      } else {
-        expect(host, `${state}: default host omits icon`).toBeNull();
-      }
-      if (Object.keys(layout).length === 0) {
-        expect(card.firstElementChild?.textContent).toContain(thread(state).title);
-      }
-      const title = screen.getByText(thread(state).title, { exact: true }).first().element();
+      await userEvent.hover(threadRow);
       expect(title.getBoundingClientRect().width, state).toBeGreaterThan(0);
-      // Hover swaps the status label for the row's controls.
-      await userEvent.hover(card);
-      expect(overflowingParts(card), `${state} hovered`).toEqual([]);
     }
   });
 
@@ -1917,11 +1849,12 @@ describe("PM sidebar redesign", () => {
     const pinnedRowEl = screen.container.querySelector<HTMLElement>(
       `[data-sidebar-row="${pinnedKey}"]`,
     )!;
-    const prLink = screen.getByRole("link", { name: /PR #4242/ });
-    await expect.element(prLink).toBeInTheDocument();
-    expect(pinnedRowEl.contains(prLink.element())).toBe(true);
+    expect(pinnedRowEl.querySelector('a[href*="/pull/4242"]')).toBeNull();
+    expect(
+      pinnedRowEl.querySelector("[data-testid=sidebar-thread-marker] svg.lucide-message-circle"),
+    ).not.toBeNull();
     expect(pinnedRowEl.dataset.testid).toBe("sidebar-row-slim");
-    expect(pinnedRowEl.querySelector(".max-w-18")?.textContent).toBe("t3code");
+    expect(pinnedRowEl.querySelector(".max-w-18")).toBeNull();
     const heading = screen.getByText("Transitioning", { exact: true }).element();
     expect(heading.querySelector(".lucide-arrow-left-right")).not.toBeNull();
     const marker = screen.getByTestId("sidebar-pinned-header").element();
@@ -2793,7 +2726,9 @@ describe("PM sidebar hub", () => {
     expect(generalTreeRow.getAttribute("data-sidebar-parent")).toBe(
       generalToggle.getAttribute("data-sidebar-row"),
     );
-    expect(generalRow.getBoundingClientRect().left).toBe(projectRow.getBoundingClientRect().left);
+    expect(generalRow.getBoundingClientRect().left).toBeLessThan(
+      projectRow.getBoundingClientRect().left,
+    );
 
     await generalCompose.click({ force: true });
     expect(handleNewThread).toHaveBeenLastCalledWith(scopeProjectRef(macEnv, macGeneral.id));
@@ -5031,14 +4966,14 @@ describe("PM sidebar hub", () => {
       expect(folderTitleEl.scrollWidth).toBeGreaterThan(folderTitleEl.clientWidth);
       expect(getComputedStyle(folderTitleEl).textOverflow).toBe("ellipsis");
 
-      const providerSlot =
-        folderRowEl.querySelector<HTMLElement>(".min-w-7.text-right")?.previousElementSibling;
-      expect(providerSlot?.querySelectorAll("svg")).toHaveLength(1);
-      expect(providerSlot?.querySelector(".grayscale")).toBeNull();
-      const iconRect = providerSlot!.getBoundingClientRect();
+      const marker = folderRowEl.querySelector<HTMLElement>(
+        '[data-testid="sidebar-thread-marker"]',
+      )!;
+      expect(marker.querySelectorAll("svg")).toHaveLength(2);
+      expect(marker.querySelector(".grayscale")).toBeNull();
+      const iconRect = marker.getBoundingClientRect();
       expect(iconRect.width).toBeGreaterThan(0);
-      expect(iconRect.left).toBeGreaterThanOrEqual(titleRect.right - 1);
-      expect(iconRect.right).toBeLessThanOrEqual(folderRowRect.right);
+      expect(iconRect.right).toBeLessThanOrEqual(titleRect.left);
       expect(Math.abs((iconRect.top + iconRect.bottom) / 2 - titleCenterY)).toBeLessThanOrEqual(4);
 
       const pinnedKey = scopedThreadKey(
@@ -5048,7 +4983,9 @@ describe("PM sidebar hub", () => {
         `[data-sidebar-row="${pinnedKey}"]`,
       )!;
       expect(pinnedRowEl.getBoundingClientRect().height).toBe(folderRowRect.height);
-      expect(pinnedRowEl.querySelector(".max-w-18.truncate")?.textContent).toBeTruthy();
+      expect(
+        pinnedRowEl.querySelector("[data-testid=sidebar-thread-marker] svg.lucide-message-circle"),
+      ).not.toBeNull();
 
       const pmTitleEl = screen.getByText("G3", { exact: true }).element();
       const pmRowEl = pmTitleEl.closest<HTMLElement>("[data-sidebar-row]")!;
@@ -5376,12 +5313,12 @@ describe("PM sidebar hub", () => {
     expect(rowEl.querySelector("svg.lucide-terminal")).toBeNull();
 
     const age = rowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
-    const providerSlot = age.previousElementSibling!;
-    expect(providerSlot.querySelectorAll("svg")).toHaveLength(1);
-    const iconRect = providerSlot.getBoundingClientRect();
+    const marker = rowEl.querySelector<HTMLElement>('[data-testid="sidebar-thread-marker"]')!;
+    expect(marker.querySelectorAll("svg")).toHaveLength(2);
+    const iconRect = marker.getBoundingClientRect();
     expect(iconRect.width).toBeGreaterThan(0);
-    expect(iconRect.left).toBeGreaterThanOrEqual(titleRect.right - 1);
-    expect(iconRect.right).toBeLessThanOrEqual(age.getBoundingClientRect().left);
+    expect(iconRect.right).toBeLessThanOrEqual(titleRect.left);
+    expect(titleRect.right).toBeLessThanOrEqual(age.getBoundingClientRect().left);
     expect(age.getBoundingClientRect().right).toBeLessThanOrEqual(rowRect.right);
   });
 });
@@ -5671,13 +5608,13 @@ describe("sidebar folder and General host nesting", () => {
     expect(serverToggle.getBoundingClientRect().left).toBe(rowLeft);
     expect(macToggle.getBoundingClientRect().left).toBe(rowLeft);
     expect(serverToggle.getBoundingClientRect().height).toBeCloseTo(22);
-    expect(serverThreadRow.getBoundingClientRect().left).toBe(rowLeft);
-    expect(serverTitle.getBoundingClientRect().left).toBe(
+    expect(serverThreadRow.getBoundingClientRect().left).toBeLessThan(rowLeft);
+    expect(serverTitle.getBoundingClientRect().left).toBeLessThan(
       projectTitle.getBoundingClientRect().left,
     );
     expect(
       serverThreadRow.querySelector('[aria-label="Working"]')!.getBoundingClientRect().left,
-    ).toBe(projectRow.querySelector('[aria-label="Working"]')!.getBoundingClientRect().left);
+    ).toBeGreaterThan(serverTitle.getBoundingClientRect().right);
     const showMore = screen.getByRole("button", { name: "Show 1 more" });
     expect(showMore.element().getBoundingClientRect().left).toBe(rowLeft);
     await expect
@@ -6228,9 +6165,11 @@ describe("ordinary thread subagents in the sidebar", () => {
         "L4",
       );
       const parentIcon = parentRow.querySelector<SVGElement>(
-        "[data-aggregate-title-slot] [role=img] svg",
+        "[data-testid=sidebar-thread-marker] .lucide-message-circle",
       )!;
-      const leafIcon = row(leaf).querySelector<SVGElement>("[role=img] svg")!;
+      const leafIcon = row(leaf).querySelector<SVGElement>(
+        "[data-testid=sidebar-thread-marker] .lucide-message-circle",
+      )!;
       expect(parentIcon.getBoundingClientRect().left).toBe(leafIcon.getBoundingClientRect().left);
       expect(parentTitle.element().getBoundingClientRect().left).toBe(
         leafTitle.element().getBoundingClientRect().left,
@@ -6254,10 +6193,10 @@ describe("ordinary thread subagents in the sidebar", () => {
       using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
       const toggle = () =>
         parentRow.querySelector<HTMLButtonElement>("[data-sidebar-expand-toggle]")!;
-      expect(getComputedStyle(toggle()).opacity).toBe("0");
+      expect(getComputedStyle(toggle()).opacity).toBe("1");
       await parentTitle.hover();
       expect(getComputedStyle(toggle()).opacity).toBe("1");
-      expect(getComputedStyle(parentIcon).visibility).toBe("hidden");
+      expect(getComputedStyle(parentIcon).visibility).toBe("visible");
       await screen.getByRole("button", { name: "Collapse subagents", exact: true }).click();
       expect(navigate).not.toHaveBeenCalled();
       expect(useUiStateStore.getState().projectExpandedById[`subagents:${parentKey}`]).toBe(false);
@@ -6342,13 +6281,10 @@ describe("ordinary thread subagents in the sidebar", () => {
       vi.mocked(useQuietThreadShells).mockReturnValue([parent, ...finishedWorkers]);
       await screen.rerender(sidebar("w-64"));
       const summary = screen.getByTestId("sidebar-subagent-summary");
-      const failedRing = summary.getByRole("img", { name: "2 failed" });
-      const doneRing = summary.getByRole("img", { name: "3 done" });
-      await expect.element(failedRing).toBeVisible();
-      await expect.element(doneRing).toBeVisible();
+      const counts = summary.getByRole("img", { name: "2 failed, 3 done" });
+      await expect.element(counts).toBeVisible();
       await parentTitle.hover();
-      await expect.element(failedRing).toBeVisible();
-      await expect.element(doneRing).toBeVisible();
+      await expect.element(counts).toBeVisible();
 
       await summary.click();
       const child = finishedWorkers[0]!;
