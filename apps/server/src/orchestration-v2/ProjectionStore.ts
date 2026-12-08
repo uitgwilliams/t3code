@@ -2055,6 +2055,9 @@ function activeSubagentsForShell(
       driver: subagent.driver,
       providerInstanceId: subagent.providerInstanceId,
       ...(subagent.remoteChild === undefined ? {} : { remoteChild: subagent.remoteChild }),
+      ...(subagent.origin === "provider_native" && subagent.childThreadId !== null
+        ? { childThreadId: subagent.childThreadId }
+        : {}),
     }));
 }
 

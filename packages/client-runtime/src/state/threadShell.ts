@@ -401,13 +401,21 @@ export function createEnvironmentThreadShellAtoms(input: {
     ).pipe(Atom.withLabel(`environment-threads:${environmentId}`)),
   );
 
-  // Parents with a task at work on another connected environment.
+  // Parents with a task at work on another connected environment, and provider-native subagent
+  // threads their parent still lists as at work.
   let previousRemoteWork: ReadonlySet<string> = new Set();
   const remoteWorkAtom = Atom.make((get) => {
     const next = new Set<string>();
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
       if (get(input.connectionPhaseAtom(environmentId)) !== "connected") continue;
       for (const thread of get(environmentThreadsAtom(environmentId))) {
+        if (thread.archivedAt === null) {
+          for (const subagent of thread.activeSubagents ?? []) {
+            if (subagent.childThreadId !== undefined) {
+              next.add(threadKey({ environmentId, threadId: subagent.childThreadId }));
+            }
+          }
+        }
         const parent = thread.delegatedFrom;
         if (
           parent &&

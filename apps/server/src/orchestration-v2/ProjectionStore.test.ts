@@ -2694,7 +2694,11 @@ const shellsListActiveSubagents = Effect.gen(function* () {
   const store = yield* ProjectionStore.ProjectionStoreV2;
   const threadId = yield* addRolledBackRecoveryCandidate("shell-active-subagents");
   const now = yield* DateTime.now;
-  const update = (key: string, status: "running" | "waiting" | "completed") => {
+  const update = (
+    key: string,
+    status: "running" | "waiting" | "completed",
+    childThreadId: ThreadId | null = null,
+  ) => {
     const id = NodeId.make(`node:shell-active-subagents:${key}`);
     return store.apply({
       id: EventId.make(`event:shell-active-subagents:${key}:${status}`),
@@ -2709,12 +2713,12 @@ const shellsListActiveSubagents = Effect.gen(function* () {
         threadId,
         runId: null,
         parentNodeId: NodeId.make("node:shell-active-subagents:parent"),
-        origin: "app_owned",
+        origin: childThreadId === null ? "app_owned" : "provider_native",
         createdBy: "agent",
         driver,
         providerInstanceId,
         providerThreadId: null,
-        childThreadId: null,
+        childThreadId,
         nativeTaskRef: null,
         prompt: "Do the work",
         title: key,
@@ -2738,24 +2742,30 @@ const shellsListActiveSubagents = Effect.gen(function* () {
   const activeIds = (shell: OrchestrationV2ThreadShell | null | undefined) =>
     shell?.activeSubagents?.map((agent) => agent.id);
 
+  // A provider-native child has no runs of its own; its shell status comes from this record.
+  const nativeChild = ThreadId.make("thread:subagent:shell-active-subagents:b");
   yield* update("a", "running");
-  yield* update("b", "waiting");
+  yield* update("b", "waiting", nativeChild);
   yield* update("c", "completed");
   for (const shell of yield* shells) {
     assert.deepEqual(activeIds(shell), [
       NodeId.make("node:shell-active-subagents:a"),
       NodeId.make("node:shell-active-subagents:b"),
     ]);
-    assert.deepEqual(shell?.activeSubagents?.[0], {
-      id: NodeId.make("node:shell-active-subagents:a"),
-      driver,
-      providerInstanceId,
-    });
+    assert.deepEqual(shell?.activeSubagents, [
+      { id: NodeId.make("node:shell-active-subagents:a"), driver, providerInstanceId },
+      {
+        id: NodeId.make("node:shell-active-subagents:b"),
+        driver,
+        providerInstanceId,
+        childThreadId: nativeChild,
+      },
+    ]);
   }
 
   // Once every subagent settles the field drops off the wire.
   yield* update("a", "completed");
-  yield* update("b", "completed");
+  yield* update("b", "completed", nativeChild);
   for (const shell of yield* shells) {
     assert.isDefined(shell);
     assert.notProperty(shell, "activeSubagents");
