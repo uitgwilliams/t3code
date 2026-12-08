@@ -31,7 +31,7 @@ function layout(
   active: string,
   over: string,
   scale = 1,
-  cardHeight = 82,
+  pinnedHeight = 82,
 ) {
   let top = 100;
   const rects = items.map((item) => {
@@ -40,7 +40,7 @@ function layout(
       (item.marker === "pinned-header" || item.marker === "pinned-divider");
     const height =
       item.kind === "thread"
-        ? (item.section === "pinned" || item.section === "active" ? cardHeight : 36) * scale
+        ? (item.section === "pinned" ? pinnedHeight : item.section === "active" ? 82 : 36) * scale
         : boundary
           ? 24 * scale
           : (item.marker.endsWith("placeholder") ? 0 : 32) * scale;
@@ -63,9 +63,10 @@ function preview(
   active: string,
   over: string,
   scale = 1,
+  pinnedHeight?: number,
 ) {
   const strategy = createSidebarSortingStrategy(input);
-  const args = layout(input.items, active, over, scale);
+  const args = layout(input.items, active, over, scale, pinnedHeight);
   return new Map(
     input.items.map((item, index) => [sidebarListItemId(item), strategy({ ...args, index })]),
   );
@@ -317,8 +318,16 @@ describe("sidebar drag projection", () => {
     const args = layout(pinned, "p1", "p1");
     expect(strategy({ ...args, index: 2 })?.y).toBe(0);
     expect(strategy({ ...args, index: 2, overIndex: 4 })?.y).toBe(-83);
-    const smaller = layout(pinned, "p1", "a1", 0.75);
-    expect(strategy({ ...smaller, index: 2 })?.y).toBe(-62.5);
+    const slim = preview(
+      { items: pinned, settledOrder: [], settledExpanded: true },
+      "p2",
+      sidebarMarkerId("pinned-header"),
+      1,
+      32,
+    );
+    expect(slim.get("p1")).toEqual({ ...stationary, y: 33 });
+    const smaller = layout(pinned, "p1", "a1", 0.75, 32);
+    expect(strategy({ ...smaller, index: 2 })?.y).toBe(-25);
   });
 });
 

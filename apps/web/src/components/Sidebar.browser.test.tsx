@@ -628,13 +628,13 @@ describe("sidebar thread card layout", () => {
   const RUNNING_TERMINALS = ["term-1"];
   // Heights per thread state, in the order above, including the li's py-0.5.
   it.each([
-    { name: "default", layout: {}, heights: [64, 64, 82, 64, 64] },
+    { name: "default", layout: {}, heights: [64, 64, 82, 64, 32] },
     // Heights are measured back at the 16px default, so the card must scale with its contents.
     {
       name: "default, 20px interface font",
       layout: {},
       fontSize: 20,
-      heights: [64, 64, 82, 64, 64],
+      heights: [64, 64, 82, 64, 32],
     },
     {
       name: "title beside the project icon",
@@ -643,7 +643,7 @@ describe("sidebar thread card layout", () => {
         middle: ["projectName"],
         bottom: ["branch", "spacer", "terminals", "pullRequest", "issues", "agents"],
       },
-      heights: [64, 82, 82, 82, 64],
+      heights: [64, 82, 82, 82, 32],
     },
     {
       name: "everything on one line",
@@ -664,7 +664,7 @@ describe("sidebar thread card layout", () => {
         bottom: [],
         hidden: ["environment"],
       },
-      heights: [40, 40, 40, 40, 64],
+      heights: [40, 40, 40, 40, 32],
     },
     {
       name: "fixed height",
@@ -675,7 +675,7 @@ describe("sidebar thread card layout", () => {
         // An older layout that kept only one line still means a fixed height.
         keep: ["bottom"],
       },
-      heights: [82, 82, 82, 82, 64],
+      heights: [82, 82, 82, 82, 32],
     },
     {
       // A kept line with nothing on it still folds.
@@ -687,7 +687,7 @@ describe("sidebar thread card layout", () => {
         hidden: ["projectName", "terminals", "issues"],
         keep: ["middle", "bottom"],
       },
-      heights: [58, 58, 58, 58, 64],
+      heights: [58, 58, 58, 58, 32],
     },
     {
       name: "fixed height with only the title",
@@ -708,7 +708,7 @@ describe("sidebar thread card layout", () => {
         ],
         keep: ["middle", "bottom"],
       },
-      heights: [64, 64, 64, 64, 64],
+      heights: [64, 64, 64, 64, 32],
     },
     {
       name: "fixed height with only agents under the title",
@@ -719,7 +719,7 @@ describe("sidebar thread card layout", () => {
         hidden: ["branch", "terminals", "pullRequest", "issues", "time"],
         keep: ["middle", "bottom"],
       },
-      heights: [82, 82, 82, 82, 64],
+      heights: [82, 82, 82, 82, 32],
     },
     {
       // The time keeps a sparse card's last line, so that line never folds.
@@ -729,20 +729,20 @@ describe("sidebar thread card layout", () => {
         middle: ["title"],
         bottom: ["branch", "spacer", "time"],
       },
-      heights: [82, 82, 82, 82, 64],
+      heights: [82, 82, 82, 82, 32],
     },
     {
       // Under Fit, only the long title takes a second line; the hint stays at one line.
       name: "title wrapping onto two lines",
       layout: { middle: ["title:wrap"] },
-      heights: [64, 84, 82, 64, 64],
-      reserved: [64, 64, 82, 64, 64],
+      heights: [64, 84, 82, 64, 32],
+      reserved: [64, 64, 82, 64, 32],
     },
     {
       // Same height reserves the second line on every card.
       name: "title wrapping, same height",
       layout: { middle: ["title:wrap"], keep: ["middle", "bottom"] },
-      heights: [102, 102, 102, 102, 64],
+      heights: [102, 102, 102, 102, 32],
     },
     {
       // On the top line hover controls narrow the title, so it reserves both lines to not jump.
@@ -753,7 +753,7 @@ describe("sidebar thread card layout", () => {
         bottom: ["environment:wide", "spacer", "pullRequest", "agents"],
         hidden: ["projectName"],
       },
-      heights: [60, 60, 78, 60, 64],
+      heights: [60, 60, 78, 60, 32],
     },
     {
       // With the time hidden, a status still shows, at the end of the top line.
@@ -764,7 +764,7 @@ describe("sidebar thread card layout", () => {
         bottom: ["branch", "spacer", "terminals", "pullRequest", "issues", "agents"],
         hidden: ["time"],
       },
-      heights: [64, 82, 82, 82, 64],
+      heights: [64, 82, 82, 82, 32],
     },
     {
       // A time that ends the top line sits in the status slot, even after agents fold into it.
@@ -775,7 +775,7 @@ describe("sidebar thread card layout", () => {
         bottom: ["branch", "agents"],
         hidden: ["projectName", "terminals", "pullRequest", "issues", "environment"],
       },
-      heights: [40, 58, 58, 58, 64],
+      heights: [40, 58, 58, 58, 32],
     },
     {
       name: "compact forms",
@@ -784,7 +784,7 @@ describe("sidebar thread card layout", () => {
         middle: ["title", "environment:compact"],
         bottom: ["terminals", "pullRequest", "issues", "spacer", "agents"],
       },
-      heights: [64, 64, 82, 64, 64],
+      heights: [64, 64, 82, 64, 32],
     },
     {
       name: "spacers in odd places",
@@ -793,7 +793,7 @@ describe("sidebar thread card layout", () => {
         middle: ["spacer", "title", "spacer", "agents"],
         bottom: ["spacer", "projectName", "spacer", "branch", "spacer"],
       },
-      heights: [82, 82, 82, 82, 64],
+      heights: [82, 82, 82, 82, 32],
     },
     {
       name: "empty middle, title on the bottom line",
@@ -802,13 +802,13 @@ describe("sidebar thread card layout", () => {
         middle: [],
         bottom: ["title", "branch", "pullRequest", "issues", "agents"],
       },
-      heights: [62, 62, 62, 62, 64],
+      heights: [62, 62, 62, 62, 32],
     },
     // Threads on two machines show the environment; the long thread lives on the second one.
     {
       name: "two environments, default layout",
       layout: {},
-      heights: [64, 64, 82, 64, 64],
+      heights: [64, 64, 82, 64, 32],
       environments: 2,
     },
     {
@@ -818,7 +818,7 @@ describe("sidebar thread card layout", () => {
         middle: ["title"],
         bottom: ["environment:wide", "branch", "spacer", "pullRequest", "issues", "agents"],
       },
-      heights: [64, 82, 82, 82, 64],
+      heights: [64, 82, 82, 82, 32],
       environments: 2,
     },
     {
@@ -828,7 +828,7 @@ describe("sidebar thread card layout", () => {
         middle: [],
         bottom: ["branch", "spacer", "pullRequest", "agents"],
       },
-      heights: [40, 58, 58, 58, 64],
+      heights: [40, 58, 58, 58, 32],
       environments: 2,
     },
   ])("$name: every card fits the height it reserves", async (row) => {
@@ -970,6 +970,20 @@ describe("sidebar thread card layout", () => {
       const item = screen.container.querySelector<HTMLElement>(
         `[data-thread-item$="thread-${state}"]`,
       )!;
+      if (state === "pinned") {
+        const row = item.querySelector<HTMLElement>("[data-testid=sidebar-row-slim]")!;
+        expect(Math.round(row.getBoundingClientRect().height / scale)).toBe(heights[index]);
+        expect(getComputedStyle(item).containIntrinsicSize).toBe(`auto ${32 * scale}px`);
+        expect(row.querySelector(".lucide-pin")).toBeNull();
+        const suffix = row.querySelector(".max-w-18.truncate");
+        expect(suffix?.textContent).toBeTruthy();
+        const title = screen.getByText(thread(state).title, { exact: true }).first().element();
+        const before = title.getBoundingClientRect();
+        await userEvent.hover(row);
+        expect(title.getBoundingClientRect().width).toBe(before.width);
+        expect(title.getBoundingClientRect().left).toBe(before.left);
+        continue;
+      }
       const card = item.querySelector<HTMLElement>("[data-testid=sidebar-row-card] > div")!;
       const reserved =
         Number.parseFloat(getComputedStyle(item).containIntrinsicSize.replace("auto ", "")) / scale;
@@ -1015,12 +1029,8 @@ describe("sidebar thread card layout", () => {
       } else {
         expect(host, `${state}: default host omits icon`).toBeNull();
       }
-      if (state === "pinned" || Object.keys(layout).length === 0) {
+      if (Object.keys(layout).length === 0) {
         expect(card.firstElementChild?.textContent).toContain(thread(state).title);
-      }
-      if (state === "pinned") {
-        expect(card.querySelector(".lucide-pin")).toBeNull();
-        expect(card.textContent).not.toContain("WB");
       }
       const title = screen.getByText(thread(state).title, { exact: true }).first().element();
       expect(title.getBoundingClientRect().width, state).toBeGreaterThan(0);
@@ -1868,7 +1878,7 @@ describe("PM sidebar redesign", () => {
       </RegistryContext.Provider>,
     );
 
-    await expect.element(screen.getByText("Pinned", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Transitioning", { exact: true })).toBeVisible();
     await expect.element(screen.getByText("G3", { exact: true })).toBeVisible();
     await expect.element(screen.getByText(w1.title, { exact: true })).toBeVisible();
     await expect.element(screen.getByText(w3.title, { exact: true })).toBeVisible();
@@ -1901,7 +1911,7 @@ describe("PM sidebar redesign", () => {
       Math.abs(w1AgeEl.getBoundingClientRect().right - pmAgeEl.getBoundingClientRect().right),
     ).toBeLessThanOrEqual(2);
 
-    // Verify provider icons render cleanly (no Gemini star) on pinned, PM, Claude/Codex/Antigravity workers.
+    // Verify provider icons render cleanly on PM and worker rows.
     expect(screen.container.querySelector("svg.lucide-sparkles, svg.lucide-star")).toBeNull();
     const pinnedKey = scopedThreadKey(scopeThreadRef(pinnedThread.environmentId, pinnedThread.id));
     const pinnedRowEl = screen.container.querySelector<HTMLElement>(
@@ -1910,6 +1920,13 @@ describe("PM sidebar redesign", () => {
     const prLink = screen.getByRole("link", { name: /PR #4242/ });
     await expect.element(prLink).toBeInTheDocument();
     expect(pinnedRowEl.contains(prLink.element())).toBe(true);
+    expect(pinnedRowEl.dataset.testid).toBe("sidebar-row-slim");
+    expect(pinnedRowEl.querySelector(".max-w-18")?.textContent).toBe("t3code");
+    const heading = screen.getByText("Transitioning", { exact: true }).element();
+    expect(heading.querySelector(".lucide-arrow-left-right")).not.toBeNull();
+    const marker = screen.getByTestId("sidebar-pinned-header").element();
+    expect(marker.nextElementSibling).toBe(heading);
+    expect(marker.previousElementSibling?.getAttribute("aria-hidden")).toBe("true");
     const pmLeadMarker = pmRowEl.querySelector<HTMLElement>(
       '[role="img"][aria-label^="Project lead · "]',
     );
@@ -1927,7 +1944,6 @@ describe("PM sidebar redesign", () => {
     const w3Key = scopedThreadKey(scopeThreadRef(w3.environmentId, w3.id));
     const w3RowEl = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w3Key}"]`)!;
     for (const [label, rowEl] of [
-      ["pinned", pinnedRowEl],
       ["w1", w1RowEl],
       ["w2", screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${w2Key}"]`)!],
       ["w3", w3RowEl],
@@ -2047,7 +2063,7 @@ describe("PM sidebar redesign", () => {
 
 describe("sidebar folder ordering", () => {
   it.each([false, true])(
-    "renders lead rows, Pinned, and Threads above bottom-anchored shelves (withSnoozed=%s)",
+    "renders lead rows, Transitioning, and Threads above bottom-anchored shelves (withSnoozed=%s)",
     async (withSnoozed) => {
       using stack = new DisposableStack();
       const previousSettings = getClientSettings();
@@ -2135,7 +2151,7 @@ describe("sidebar folder ordering", () => {
       expect(threadsHeadings).toHaveLength(1);
 
       // No bottom-dock spacer; only the first bottom shelf carries mt-auto.
-      expect(list.querySelector("li[aria-hidden]")).toBeNull();
+      expect(list.querySelectorAll(":scope > li[aria-hidden]")).toHaveLength(1);
       const mtAutoItems = [...list.querySelectorAll<HTMLElement>(":scope > li.mt-auto")];
       expect(mtAutoItems).toHaveLength(1);
       const snoozedHeader = list.querySelector<HTMLElement>(
@@ -2155,7 +2171,7 @@ describe("sidebar folder ordering", () => {
       expect(screen.getByText("PMs", { exact: true }).query()).toBeNull();
       const orderedNodes: Element[] = [
         screen.getByText("Repo", { exact: true }).element(),
-        screen.getByText("Pinned", { exact: true }).element(),
+        screen.getByText("Transitioning", { exact: true }).element(),
         screen.getByText(pinnedThread.title, { exact: true }).element(),
         threadsHeadings[0]!,
         folders[0]!,
@@ -2174,7 +2190,7 @@ describe("sidebar folder ordering", () => {
         ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
       }
 
-      // Navigable thread order matches visual order: Pinned -> General -> Alpha.
+      // Navigable thread order matches visual order: Transitioning -> General -> Alpha.
       await screen.getByText(alphaThread.title, { exact: true }).click({ modifiers: ["Shift"] });
       expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([
         scopedThreadKey(scopeThreadRef(generalThread.environmentId, generalThread.id)),
@@ -3734,7 +3750,7 @@ describe("PM sidebar hub", () => {
     const labels = [
       "Desk",
       "Router",
-      "Pinned",
+      "Transitioning",
       "Pinned chat",
       "Pinned folder",
       "Threads",
@@ -3788,6 +3804,10 @@ describe("PM sidebar hub", () => {
         expect.anything(),
       );
     }
+    expect(elements[3]!.closest("[data-sidebar-row]")).toHaveAttribute(
+      "data-testid",
+      "sidebar-row-slim",
+    );
     using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
     const modifier = isMacPlatform(navigator.platform) ? "Meta" : "Control";
     for (const [index, thread] of [desk, unpinnedPm, pinnedThread].entries()) {
@@ -5028,10 +5048,8 @@ describe("PM sidebar hub", () => {
       const pinnedRowEl = screen.container.querySelector<HTMLElement>(
         `[data-sidebar-row="${pinnedKey}"]`,
       )!;
-      const pinnedProviderSlot =
-        pinnedRowEl.querySelector<HTMLElement>(".min-w-7.text-right")?.previousElementSibling;
-      expect(pinnedProviderSlot?.querySelectorAll("svg")).toHaveLength(2);
-      expect(pinnedProviderSlot?.querySelector(".grayscale")).not.toBeNull();
+      expect(pinnedRowEl.getBoundingClientRect().height).toBe(folderRowRect.height);
+      expect(pinnedRowEl.querySelector(".max-w-18.truncate")?.textContent).toBeTruthy();
 
       const pmTitleEl = screen.getByText("G3", { exact: true }).element();
       const pmRowEl = pmTitleEl.closest<HTMLElement>("[data-sidebar-row]")!;

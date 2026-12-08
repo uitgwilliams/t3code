@@ -1381,12 +1381,12 @@ describe("SidebarThreadRow pin controls", () => {
       });
 
     const unpinnedCard = makeRowThread("card-unpinned", "Unpinned card thread", null);
-    const pinnedCard = makeRowThread(
+    const transitioning = makeRowThread(
       "card-pinned",
       "Pinned card thread",
       "2026-11-30T19:00:00.000Z",
     );
-    const pinnedWorkingCard = {
+    const transitioningWorking = {
       ...makeRowThread("card-pinned-working", "Pinned working card", "2026-11-30T19:00:00.000Z"),
       runtime: {
         status: "running" as const,
@@ -1424,15 +1424,15 @@ describe("SidebarThreadRow pin controls", () => {
               isPinned={false}
             />
             <SidebarThreadRow
-              {...makeRowProps(pinnedCard)}
-              variant="card"
+              {...makeRowProps(transitioning)}
+              variant="slim"
               layout={DEFAULT_THREAD_CARD_LAYOUT}
               isActive
               isPinned
             />
             <SidebarThreadRow
-              {...makeRowProps(pinnedWorkingCard)}
-              variant="card"
+              {...makeRowProps(transitioningWorking)}
+              variant="slim"
               layout={DEFAULT_THREAD_CARD_LAYOUT}
               isPinned
             />
@@ -1459,8 +1459,8 @@ describe("SidebarThreadRow pin controls", () => {
 
     const cases = [
       { id: unpinnedCard.id, visibleTitle: unpinnedCard.title },
-      { id: pinnedCard.id, visibleTitle: pinnedCard.title },
-      { id: pinnedWorkingCard.id, visibleTitle: pinnedWorkingCard.title },
+      { id: transitioning.id, visibleTitle: transitioning.title },
+      { id: transitioningWorking.id, visibleTitle: transitioningWorking.title },
       { id: unpinnedSlim.id, visibleTitle: unpinnedSlim.title },
       { id: pinnedSlim.id, visibleTitle: pinnedSlim.title },
       { id: unpinnedFolder.id, visibleTitle: unpinnedFolder.title },
@@ -1497,12 +1497,9 @@ describe("SidebarThreadRow pin controls", () => {
       await userEvent.unhover(row);
     }
 
-    // Ordinary active threads keep identical title x-offset whether unpinned, pinned idle, or pinned with status.
+    // The leading status slot keeps the title aligned across transitioning rows.
     expect(
-      Math.abs(titleLeftById.get(pinnedCard.id)! - titleLeftById.get(unpinnedCard.id)!),
-    ).toBeLessThanOrEqual(0.5);
-    expect(
-      Math.abs(titleLeftById.get(pinnedWorkingCard.id)! - titleLeftById.get(unpinnedCard.id)!),
+      Math.abs(titleLeftById.get(transitioning.id)! - titleLeftById.get(transitioningWorking.id)!),
     ).toBeLessThanOrEqual(0.5);
 
     // Pinned and unpinned PM rows keep identical title alignment.
@@ -1537,7 +1534,7 @@ describe("SidebarThreadRow pin controls", () => {
   );
 
   it.each(alignmentMatrix)(
-    "keeps pinned and unpinned title x-offset identical for $rowKind rows when projectIcon=$projectIcon and status=$status",
+    "keeps the $rowKind title in place on hover with projectIcon=$projectIcon and status=$status",
     async ({ projectIcon, status, rowKind }) => {
       using stack = new DisposableStack();
       const style = document.createElement("style");
@@ -1596,7 +1593,7 @@ describe("SidebarThreadRow pin controls", () => {
         const base = makeRowProps(thread);
         return {
           ...base,
-          variant: "card" as const,
+          variant: isPinned && rowKind === "ordinary" ? ("slim" as const) : ("card" as const),
           layout,
           isPinned,
           isActive: true,
@@ -1628,7 +1625,7 @@ describe("SidebarThreadRow pin controls", () => {
 
       const unpinnedLeft = unpinnedTitleEl.getBoundingClientRect().left;
       const pinnedLeft = pinnedTitleEl.getBoundingClientRect().left;
-      expect(Math.abs(pinnedLeft - unpinnedLeft)).toBeLessThanOrEqual(0.5);
+      if (rowKind === "pm") expect(Math.abs(pinnedLeft - unpinnedLeft)).toBeLessThanOrEqual(0.5);
 
       if (rowKind === "ordinary" && status === "running") {
         const statusBadge = pinnedRow.querySelector<HTMLElement>(
@@ -1638,11 +1635,7 @@ describe("SidebarThreadRow pin controls", () => {
         const badgeRect = statusBadge!.getBoundingClientRect();
         const titleRect = pinnedTitleEl.getBoundingClientRect();
         expect(badgeRect.width).toBeGreaterThan(0);
-        if (projectIcon === "shown") {
-          expect(badgeRect.right).toBeLessThanOrEqual(titleRect.left + 0.5);
-        } else {
-          expect(titleRect.right).toBeLessThanOrEqual(badgeRect.left + 0.5);
-        }
+        expect(badgeRect.right).toBeLessThanOrEqual(titleRect.left + 0.5);
       }
 
       for (const [row, titleEl, initialLeft] of [
@@ -1664,7 +1657,7 @@ describe("SidebarThreadRow pin controls", () => {
 describe("SidebarThreadRow host icon placement and default host", () => {
   it.each([
     { name: "card", variant: "card" as const, isPinned: false },
-    { name: "pinned card", variant: "card" as const, isPinned: true },
+    { name: "transitioning", variant: "slim" as const, isPinned: true },
     { name: "folder", variant: "folder" as const, isPinned: false },
     { name: "slim", variant: "slim" as const, isPinned: false },
   ])(

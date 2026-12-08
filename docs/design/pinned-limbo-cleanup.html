@@ -1,0 +1,626 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pinned limbo cleanup</title>
+    <style>
+      :root {
+        --bg: #0f0f11;
+        --fg: #ececee;
+        --mute: #9b9ba3;
+        --card: #16161a;
+        --bd: #2a2a30;
+        --ok: #3fb67a;
+        --warn: #e8a33d;
+        --pri: #6b8cff;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #fff;
+          --fg: #18181b;
+          --mute: #6b6b74;
+          --card: #fafafa;
+          --bd: #e3e3e8;
+          --pri: #3d63f0;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          13px/1.4 ui-sans-serif,
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+        padding: 16px;
+        overflow-x: hidden;
+      }
+      h1 {
+        font-size: 16px;
+        margin: 0 0 4px;
+      }
+      p.lead {
+        margin: 0 0 14px;
+        color: var(--mute);
+        font-size: 12px;
+        max-width: 900px;
+      }
+      .sec-label {
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--mute);
+        margin: 18px 0 8px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 280px));
+        gap: 14px;
+      }
+      @media (max-width: 899px) {
+        .grid {
+          grid-template-columns: minmax(0, 280px);
+        }
+      }
+      .col {
+        min-width: 0;
+      }
+      .opt-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-bottom: 6px;
+      }
+      .opt-head b {
+        font-size: 13px;
+      }
+      .pill {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 999px;
+        border: 1px solid var(--bd);
+        color: var(--mute);
+      }
+      .pill.rec {
+        color: var(--ok);
+        border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+        background: color-mix(in srgb, var(--ok) 12%, transparent);
+      }
+      .pill.bad {
+        color: #ef5a5a;
+        border-color: color-mix(in srgb, #ef5a5a 45%, transparent);
+      }
+      .opt-sub {
+        font-size: 11.5px;
+        color: var(--mute);
+        margin: 0 0 8px;
+        min-height: 3em;
+      }
+
+      /* mini sidebar */
+      .sb {
+        --sb: #141416;
+        --fg2: #ececee;
+        --m: #8d8d96;
+        --sel: #2a2a2f;
+        --selbd: #3a3a40;
+        --bd2: #2c2c32;
+        --chip: #232328;
+        --chipfg: #a3a3ab;
+        --hl: #ef5a5a;
+        width: 280px;
+        max-width: 100%;
+        background: var(--sb);
+        color: var(--fg2);
+        border: 1px solid var(--bd2);
+        border-radius: 8px;
+        padding: 6px 6px 8px;
+        min-width: 0;
+      }
+      .sb.light {
+        --sb: #f7f7f8;
+        --fg2: #18181b;
+        --m: #6e6e77;
+        --sel: #e4e4e8;
+        --selbd: #d2d2d8;
+        --bd2: #e1e1e6;
+        --chip: #ebebee;
+        --chipfg: #5d5d66;
+      }
+      .sb ul {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        height: 32px;
+        padding: 0 8px;
+        border-radius: 6px;
+        min-width: 0;
+        font-size: 13px;
+      }
+      .row .t {
+        flex: 1;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .row.b .t {
+        font-weight: 600;
+      }
+      .row.dim .t {
+        color: var(--m);
+      }
+      .row.desk {
+        background: var(--sel);
+        border: 1px solid var(--selbd);
+      }
+      .row.ind {
+        padding-left: 22px;
+      }
+      .row.child {
+        margin-left: 22px;
+        border-left: 1px solid var(--bd2);
+        border-radius: 0 6px 6px 0;
+        padding-left: 10px;
+      }
+      .kbd {
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: var(--chip);
+        color: var(--chipfg);
+        flex: none;
+      }
+      .age {
+        font-size: 11.5px;
+        color: var(--m);
+        flex: none;
+        width: 28px;
+        text-align: right;
+      }
+      .proj {
+        font-size: 11.5px;
+        color: var(--m);
+        flex: none;
+        max-width: 72px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      svg {
+        flex: none;
+        display: block;
+      }
+      .ic {
+        width: 16px;
+        height: 16px;
+      }
+      .hdr {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--m);
+        padding: 10px 8px 4px;
+      }
+      .hdr.tight {
+        padding-top: 8px;
+      }
+      .hdr.withpin {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .rule {
+        height: 1px;
+        background: var(--bd2);
+        margin: 6px 8px;
+      }
+      .chev {
+        width: 14px;
+        height: 14px;
+        color: var(--m);
+      }
+      /* legacy card */
+      .card {
+        height: 60px;
+        padding: 6px 8px;
+        border-radius: 6px;
+      }
+      .card .l1 {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        height: 20px;
+      }
+      .card .l1 .t {
+        flex: 1;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-size: 13px;
+      }
+      .card .l2 {
+        margin-top: 4px;
+        height: 20px;
+        font-size: 12px;
+        color: var(--m);
+      }
+      .flag {
+        outline: 2px solid var(--hl);
+        outline-offset: 1px;
+        border-radius: 4px;
+      }
+      .note {
+        font-size: 11px;
+        color: var(--m);
+        margin: 6px 2px 0;
+      }
+      .tbl {
+        width: 100%;
+        max-width: 880px;
+        border-collapse: collapse;
+        font-size: 12px;
+        margin-top: 4px;
+      }
+      .tbl th,
+      .tbl td {
+        border-top: 1px solid var(--bd);
+        text-align: left;
+        vertical-align: top;
+        padding: 6px 8px;
+      }
+      .tbl th {
+        color: var(--mute);
+        font-weight: 600;
+        width: 140px;
+      }
+      code {
+        font:
+          11.5px ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
+      }
+    </style>
+  </head>
+  <body>
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <defs>
+        <symbol id="pm" viewBox="0 0 16 16">
+          <g fill="none" stroke="currentColor" stroke-width="1.2">
+            <rect x="1.5" y="1.5" width="4" height="4" rx=".8" />
+            <rect x="1.5" y="10.5" width="4" height="4" rx=".8" />
+            <path d="M3.5 5.5v5M5.5 3.5h3v4" />
+          </g>
+          <path
+            d="M9 15l3-8 3 8"
+            fill="none"
+            stroke="#6b8cff"
+            stroke-width="1.6"
+            stroke-linejoin="round"
+          />
+          <path d="M10.2 14.5l1.8-4.6 1.8 4.6" fill="none" stroke="#e8a33d" stroke-width="1.2" />
+        </symbol>
+        <symbol id="desk" viewBox="0 0 16 16">
+          <g fill="none" stroke="currentColor" stroke-width="1.2">
+            <rect x="1.5" y="2" width="11" height="3" rx=".6" />
+            <path d="M3 5v8M11 5v3" />
+          </g>
+          <g stroke="#e07a45" stroke-width="1.2">
+            <path d="M12 9v6M9 12h6M10 10l4 4M14 10l-4 4" />
+          </g>
+        </symbol>
+        <symbol id="ring-work" viewBox="0 0 16 16">
+          <circle
+            cx="8"
+            cy="8"
+            r="6"
+            fill="none"
+            stroke="#6b8cff"
+            stroke-width="1.4"
+            stroke-dasharray="2.2 2.2"
+          />
+        </symbol>
+        <symbol id="ring-idle" viewBox="0 0 16 16">
+          <circle
+            cx="8"
+            cy="8"
+            r="6"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.2"
+            stroke-dasharray="1.6 2.4"
+            opacity=".8"
+          />
+          <circle cx="8" cy="8" r="1.2" fill="currentColor" opacity=".8" />
+        </symbol>
+        <symbol id="ring-open" viewBox="0 0 16 16">
+          <circle cx="8" cy="8" r="6" fill="none" stroke="#3fb67a" stroke-width="1.4" />
+        </symbol>
+        <symbol id="ring-done" viewBox="0 0 16 16">
+          <circle cx="8" cy="8" r="6" fill="none" stroke="#3fb67a" stroke-width="1.4" />
+          <path d="M5.4 8.2l1.8 1.8 3.4-3.6" fill="none" stroke="#3fb67a" stroke-width="1.4" />
+        </symbol>
+        <symbol id="claude" viewBox="0 0 16 16">
+          <g stroke="#d97757" stroke-width="1.3" stroke-linecap="round">
+            <path d="M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4" />
+          </g>
+        </symbol>
+        <symbol id="transition" viewBox="0 0 24 24">
+          <path
+            d="M8 3 4 7l4 4M4 7h16M16 21l4-4-4-4m4 4H4"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </symbol>
+        <symbol id="pin" viewBox="0 0 16 16">
+          <path
+            d="M6 2h4l-.6 4 2.1 2.2v1H4.5v-1L6.6 6 6 2zM8 9.2V14"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.2"
+            stroke-linejoin="round"
+          />
+        </symbol>
+        <symbol id="chev" viewBox="0 0 16 16">
+          <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.4" />
+        </symbol>
+        <symbol id="folder" viewBox="0 0 16 16">
+          <path
+            d="M1.8 4.2h4.4l1.4 1.5h6.6v7.1H1.8z"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.2"
+          />
+        </symbol>
+      </defs>
+    </svg>
+
+    <h1>Pinned limbo cleanup</h1>
+    <p class="lead">
+      Graham approved Option A with a quiet <b>Transitioning</b> heading and a two-way arrow. BAIRN1
+      PM stays pinned ~25 s after <code>project.leadThreadId</code> clears (9:37:06 →
+      <code>thread.unpinned</code> 9:37:31 AM EST). In that window, and for any user-pinned thread,
+      the sidebar adds a separate <b>Pinned</b> header and a 60 px two-line card. Every column shows
+      both cases: the limbo <b>BAIRN1 PM</b> and an ordinary user-pinned General thread (<b
+        >Vendor renewals</b
+      >). The sidebar is 280 px wide.
+    </p>
+
+    <template id="top">
+      <ul>
+        <li class="row desk b">
+          <svg class="ic"><use href="#desk" /></svg><span class="t">Desk</span
+          ><svg class="ic"><use href="#ring-work" /></svg><span class="kbd">⌘1</span>
+        </li>
+        <li class="row b">
+          <svg class="chev"><use href="#chev" /></svg><svg class="ic"><use href="#pm" /></svg
+          ><span class="t">Server Setup</span><span class="kbd">⌘2</span>
+        </li>
+        <li class="row child b">
+          <svg class="ic"><use href="#ring-work" /></svg
+          ><span class="t">Setup · gate review PR #801 (5ec…</span><span class="kbd">⌘9</span>
+        </li>
+        <li class="row ind b">
+          <svg class="ic"><use href="#pm" /></svg><span class="t">G3</span
+          ><svg class="ic" style="color: var(--m)"><use href="#ring-idle" /></svg
+          ><span class="kbd">⌘3</span>
+        </li>
+        <li class="row ind dim">
+          <svg class="ic"><use href="#pm" /></svg><span class="t">Halo Dispatch</span
+          ><span class="kbd">⌘5</span>
+        </li>
+        <li class="row ind dim">
+          <svg class="ic"><use href="#pm" /></svg><span class="t">UIT Rollout</span
+          ><span class="kbd">⌘7</span>
+        </li>
+      </ul>
+    </template>
+    <template id="threads">
+      <div class="hdr">Threads</div>
+      <ul>
+        <li class="row b">
+          <svg class="chev"><use href="#chev" /></svg
+          ><svg class="ic" style="color: var(--m)"><use href="#folder" /></svg
+          ><span class="t">General</span>
+        </li>
+        <li class="row child b">
+          <svg class="ic" style="color: var(--m)"><use href="#ring-idle" /></svg
+          ><span class="t">CJP MDM</span><svg class="ic"><use href="#claude" /></svg
+          ><span class="age">now</span>
+        </li>
+        <li class="row child dim">
+          <svg class="ic"><use href="#ring-open" /></svg><span class="t">Vpentest</span
+          ><svg class="ic"><use href="#claude" /></svg><span class="age">47m</span>
+        </li>
+        <li class="row child b">
+          <svg class="ic"><use href="#ring-done" /></svg><span class="t">Isgen 343408</span
+          ><svg class="ic"><use href="#claude" /></svg><span class="age">36m</span>
+        </li>
+      </ul>
+    </template>
+
+    <div id="themes"></div>
+
+    <template id="set">
+      <div class="sec-label" data-title></div>
+      <div class="grid">
+        <div class="col">
+          <div class="opt-head">
+            <b>Current (before)</b><span class="pill bad">breaks rhythm</span>
+          </div>
+          <p class="opt-sub">
+            Extra “Pinned” header, then 60 px two-line cards with the bare project name on line 2.
+          </p>
+          <div class="sb" data-sb>
+            <slot-top></slot-top>
+            <div class="flag">
+              <div class="hdr tight">Pinned</div>
+              <div class="card">
+                <div class="l1">
+                  <svg class="ic"><use href="#ring-done" /></svg><span class="t">BAIRN1 PM</span
+                  ><span class="kbd">⌘8</span>
+                </div>
+                <div class="l2">BAIRN1</div>
+              </div>
+              <div class="card">
+                <div class="l1">
+                  <svg class="ic"><use href="#ring-open" /></svg
+                  ><span class="t">Vendor renewals</span><span class="kbd">⌘10</span>
+                </div>
+                <div class="l2">General</div>
+              </div>
+            </div>
+            <slot-threads></slot-threads>
+          </div>
+        </div>
+        <div class="col">
+          <div class="opt-head">
+            <b>Option A</b><span class="pill">slim rows, quiet label</span
+            ><span class="pill rec">approved</span>
+          </div>
+          <p class="opt-sub">
+            Label the section Transitioning and keep its drop zone. Pinned rows become single 32 px
+            rows, and the project name moves to a short muted suffix.
+          </p>
+          <div class="sb" data-sb>
+            <slot-top></slot-top>
+            <div class="rule"></div>
+            <div class="hdr tight withpin">
+              <svg class="ic" style="width: 12px; height: 12px"><use href="#transition" /></svg
+              >Transitioning
+            </div>
+            <ul>
+              <li class="row">
+                <svg class="ic"><use href="#ring-done" /></svg><span class="t">BAIRN1 PM</span
+                ><span class="proj">BAIRN1</span><span class="kbd">⌘8</span>
+              </li>
+              <li class="row b">
+                <svg class="ic"><use href="#ring-open" /></svg><span class="t">Vendor renewals</span
+                ><span class="proj">General</span><span class="kbd">⌘10</span>
+              </li>
+            </ul>
+            <slot-threads></slot-threads>
+          </div>
+        </div>
+        <div class="col">
+          <div class="opt-head">
+            <b>Option B</b><span class="pill">no header, joins PM block</span>
+          </div>
+          <p class="opt-sub">
+            No “Pinned” header. Pinned rows sit right under the PMs as same-height rows, with a pin
+            glyph in the PM icon slot and a hairline above them.
+          </p>
+          <div class="sb" data-sb>
+            <slot-top></slot-top>
+            <div class="rule"></div>
+            <ul>
+              <li class="row ind">
+                <svg class="ic" style="color: var(--m)"><use href="#pin" /></svg
+                ><span class="t">BAIRN1 PM</span><svg class="ic"><use href="#ring-done" /></svg
+                ><span class="kbd">⌘8</span>
+              </li>
+              <li class="row ind b">
+                <svg class="ic" style="color: var(--m)"><use href="#pin" /></svg
+                ><span class="t">Vendor renewals</span
+                ><svg class="ic"><use href="#ring-open" /></svg><span class="kbd">⌘10</span>
+              </li>
+            </ul>
+            <slot-threads></slot-threads>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <div class="sec-label">Mobile parity</div>
+    <p class="lead">
+      Mobile (<code>apps/mobile/src/features/threads/threadListV2.ts</code> and
+      <code>ThreadNavigationSidebar.tsx</code>) has its own pinned grouping in
+      <code>threadListV2.ts</code>. <b>A:</b> label the group “Transitioning” and use compact rows
+      with the same muted project suffix. <b>B:</b> drop the mobile group label and put pinned rows
+      after the leads with the pin glyph, so both clients share one model. Neither option adds a
+      mobile-only state.
+    </p>
+
+    <div class="sec-label">Tradeoffs</div>
+    <table class="tbl">
+      <tr>
+        <th></th>
+        <th>Option A — slim rows, quiet label</th>
+        <th>Option B — joins PM block</th>
+      </tr>
+      <tr>
+        <td>Change</td>
+        <td>
+          Transitioning uses slim rows, a hairline and a two-way arrow. Section, drop zone and
+          <code>SidebarDragBoundary</code> stay as they are.
+        </td>
+        <td>
+          Removes the Pinned heading and renders pinned rows in the PM zone with PM indentation. The
+          drag boundary needs a new visible target when nothing is pinned.
+        </td>
+      </tr>
+      <tr>
+        <td>Limbo PM</td>
+        <td>Reads as a normal pinned thread for ~25 s, then leaves. No special state.</td>
+        <td>
+          Stays near where the PM row was, so the jump is smaller; it still loses the PM icon for
+          the window.
+        </td>
+      </tr>
+      <tr>
+        <td>Risk</td>
+        <td>Low. Rendering only, plus the matching mobile suffix.</td>
+        <td>
+          Medium. Section semantics change (keyboard order, drop targets, empty state), and pins can
+          be confused with PMs.
+        </td>
+      </tr>
+    </table>
+
+    <script>
+      const themes = [
+        ["Dark", ""],
+        ["Light", "light"],
+      ];
+      const root = document.getElementById("themes");
+      for (const [name, cls] of themes) {
+        const n = document.getElementById("set").content.cloneNode(true);
+        n.querySelector("[data-title]").textContent = name + " · 280 px desktop sidebar";
+        n.querySelectorAll("[data-sb]").forEach((sb) => {
+          if (cls) sb.classList.add(cls);
+        });
+        n.querySelectorAll("slot-top").forEach((s) =>
+          s.replaceWith(document.getElementById("top").content.cloneNode(true)),
+        );
+        n.querySelectorAll("slot-threads").forEach((s) =>
+          s.replaceWith(document.getElementById("threads").content.cloneNode(true)),
+        );
+        root.appendChild(n);
+      }
+    </script>
+  </body>
+</html>
