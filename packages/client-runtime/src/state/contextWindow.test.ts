@@ -4,6 +4,7 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
+  type OrchestrationV2TurnItem,
   type ServerProvider,
   type ServerSettings,
 } from "@t3tools/contracts";
@@ -14,7 +15,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { compactBeforeSendTokens } from "./contextWindow.ts";
+import { compactBeforeSendTokens, deriveLatestContextWindowSnapshot } from "./contextWindow.ts";
 import type { ThreadStructure } from "./models.ts";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 
@@ -24,6 +25,42 @@ const claudeOtherHome = ProviderInstanceId.make("claude_other_home");
 const codex = ProviderInstanceId.make("codex");
 const lastTurnAt = "2026-10-30T14:23:02.000Z";
 const returnedAt = "2026-10-30T23:03:21.000Z";
+
+it("orders context usage by observation time and preserves ACP usage details", () => {
+  const id = ProviderThreadId.make("provider-thread-acp");
+  const compactedAt = "2026-10-30T15:00:00.000Z";
+  const usage = {
+    usedTokens: 20_000,
+    totalProcessedTokens: 45_000,
+    toolUses: 3,
+    durationMs: 100,
+    compactsAutomatically: false,
+    cost: { amount: 0.12, currency: "USD" },
+    observedAt: lastTurnAt,
+  };
+  const thread = { id, contextUsage: usage, updatedAt: DateTime.makeUnsafe(returnedAt) };
+  const compaction = {
+    item: {
+      type: "compaction",
+      status: "completed",
+      providerThreadId: id,
+      completedAt: DateTime.makeUnsafe(compactedAt),
+      afterTokenCount: 2_000,
+    } as OrchestrationV2TurnItem,
+  };
+  expect(deriveLatestContextWindowSnapshot([], null, thread)?.updatedAt).toBe(lastTurnAt);
+  expect(deriveLatestContextWindowSnapshot([compaction], null, thread)?.usedTokens).toBe(2_000);
+  for (const updatedAt of [lastTurnAt, returnedAt]) {
+    const { observedAt, ...details } = { ...usage, observedAt: returnedAt };
+    expect(
+      deriveLatestContextWindowSnapshot(
+        [compaction],
+        { usedTokens: 12_000, updatedAt },
+        { ...thread, contextUsage: { ...details, observedAt } },
+      ),
+    ).toMatchObject({ ...details, updatedAt: observedAt });
+  }
+});
 
 function sendInput(
   overrides: {

@@ -80,9 +80,12 @@ export function contextUsageForHandoff(input: {
       ? input.previousUsage.maxTokens
       : undefined;
   const maxTokens = input.reuseTelemetry ? reportedMax : (input.knownModelWindow ?? reportedMax);
+  const { observedAt, runId } = input.previousUsage;
   return {
     usedTokens: input.previousUsage.usedTokens,
     ...(maxTokens === undefined ? {} : { maxTokens }),
+    ...(observedAt === undefined ? {} : { observedAt }),
+    ...(runId === undefined ? {} : { runId }),
   };
 }
 

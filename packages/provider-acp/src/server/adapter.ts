@@ -15,6 +15,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderThreadNativeMetadata,
   type OrchestrationV2ProviderTurn,
+  type OrchestrationV2ProviderTurnTokenUsage,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
@@ -399,6 +400,31 @@ function addAcpUsage(
     ...("value" in thought ? { thoughtTokens: thought.value } : {}),
     ...("value" in cachedRead ? { cachedReadTokens: cachedRead.value } : {}),
     ...("value" in cachedWrite ? { cachedWriteTokens: cachedWrite.value } : {}),
+  };
+}
+
+function acpProviderTurnTokenUsage(
+  usage: ThreadTokenUsageSnapshot,
+  updatedAt: string,
+): OrchestrationV2ProviderTurnTokenUsage {
+  const {
+    usedTokens,
+    maxTokens,
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    autoCompactThreshold,
+  } = usage;
+  return {
+    usedTokens,
+    ...(maxTokens === undefined ? {} : { maxTokens }),
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
+    ...(reasoningOutputTokens === undefined ? {} : { reasoningOutputTokens }),
+    ...(autoCompactThreshold === undefined ? {} : { autoCompactThreshold }),
+    updatedAt,
   };
 }
 
@@ -2067,6 +2093,8 @@ interface ActiveAcpTurn {
       }
     | undefined;
   contextUsage: ThreadTokenUsageSnapshot | null;
+  tokenUsage: OrchestrationV2ProviderTurnTokenUsage | undefined;
+  tokenUsageCleared?: true;
   nativeMetadata: OrchestrationV2ProviderThreadNativeMetadata | null;
   readonly tools: Map<string, AcpToolCallState & { readonly backgroundCommandTaskId?: string }>;
   /** Confirmed T3 MCP tool outputs keyed by `${toolCallId}\0${tool}\0${inputHash}`. */
@@ -3506,7 +3534,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const providerThread: OrchestrationV2ProviderThread = {
             ...knownProviderThread,
             // The settled turn's snapshot is still cached as active; no turn runs now.
-            ...(context === null && knownProviderThread.status === "active"
+            ...((context === null || context.finalized) && knownProviderThread.status === "active"
               ? { status: "idle" as const }
               : {}),
             contextUsage:
@@ -3527,8 +3555,64 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             driver,
             providerThread,
             // Agents like Kimi report usage after the prompt settles, when no run receives it.
-            ...(context === null ? { sessionScoped: true } : {}),
+            ...(context === null || context.finalized ? { sessionScoped: true } : {}),
           });
+        });
+        const publishRunningProviderTurn = (context: ActiveAcpTurn) =>
+          emitProviderEvent({
+            type: "provider_turn.updated",
+            driver,
+            threadId: context.input.threadId,
+            providerTurn: providerTurnPayload(context, "running", null),
+          });
+        const recordContextUsage = Effect.fnUntraced(function* (
+          sessionId: string,
+          usage: ThreadTokenUsageSnapshot,
+          context: ActiveAcpTurn | null,
+          live: boolean,
+        ) {
+          const rootTurn = context?.nativeThreadId === sessionId ? context : null;
+          const activeRootTurn = rootTurn !== null && !rootTurn.finalized ? rootTurn : null;
+          const observedAt = live ? DateTime.formatIso(yield* DateTime.now) : undefined;
+          const snapshot =
+            observedAt === undefined
+              ? usage
+              : {
+                  ...usage,
+                  observedAt,
+                  ...(activeRootTurn === null ? {} : { runId: activeRootTurn.input.runId }),
+                };
+          yield* Ref.update(contextUsageBySessionId, (current) =>
+            new Map(current).set(sessionId, snapshot),
+          );
+          if (rootTurn !== null) rootTurn.contextUsage = snapshot;
+          if (activeRootTurn !== null && observedAt !== undefined) {
+            activeRootTurn.tokenUsage = acpProviderTurnTokenUsage(snapshot, observedAt);
+            yield* publishRunningProviderTurn(activeRootTurn);
+          }
+        });
+        const clearContextUsage = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          const hadContextUsage = context.contextUsage !== null;
+          const hadTurnUsage = context.tokenUsage !== undefined;
+          context.contextUsage = null;
+          context.tokenUsage = undefined;
+          if (hadTurnUsage) context.tokenUsageCleared = true;
+          const sessionId = context.nativeThreadId;
+          yield* Ref.update(contextUsageBySessionId, (current) => {
+            const updated = new Map(current);
+            updated.delete(sessionId);
+            return updated;
+          });
+          yield* Ref.update(providerThreadByNativeSessionId, (current) => {
+            const thread = current.get(sessionId);
+            return thread === undefined
+              ? current
+              : new Map(current).set(sessionId, { ...thread, contextUsage: null });
+          });
+          if (!context.finalized) {
+            if (hadTurnUsage) yield* publishRunningProviderTurn(context);
+            if (hadContextUsage) yield* publishProviderThreadState(sessionId, context);
+          }
         });
         // Replayed history only records the snapshot; `ensureThread` publishes it.
         const projectExtractedContextUsage = Effect.fnUntraced(function* (
@@ -3539,16 +3623,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const reportedUsage = flavor.extractContextUsage?.(notification);
           if (reportedUsage === undefined) return;
           const previous = (yield* Ref.get(contextUsageBySessionId)).get(notification.sessionId);
-          const usage = yield* withModelContextWindow(notification.sessionId, {
+          const {
+            observedAt: _observedAt,
+            runId: _runId,
+            ...measurements
+          } = {
             ...previous,
             ...reportedUsage,
-          });
-          if (previous !== undefined && Equal.equals(previous, usage)) return;
-          yield* Ref.update(contextUsageBySessionId, (current) =>
-            new Map(current).set(notification.sessionId, usage),
-          );
+          };
+          const usage = yield* withModelContextWindow(notification.sessionId, measurements);
+          if (previous !== undefined) {
+            const {
+              observedAt: _previousObservedAt,
+              runId: _previousRunId,
+              ...previousMeasurements
+            } = previous;
+            if (Equal.equals(previousMeasurements, usage)) return;
+          }
           const context = yield* Ref.get(activeTurn);
-          if (context?.nativeThreadId === notification.sessionId) context.contextUsage = usage;
+          yield* recordContextUsage(notification.sessionId, usage, context, live);
           if (live) yield* publishProviderThreadState(notification.sessionId, context);
         });
         let scheduleDeferredFinalize: (context: ActiveAcpTurn) => Effect.Effect<void> = () =>
@@ -6565,12 +6658,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 : { beforeTokenCount: context.contextUsage.usedTokens }),
             };
             if (status === "completed") {
-              context.contextUsage = null;
-              yield* Ref.update(contextUsageBySessionId, (current) => {
-                const updated = new Map(current);
-                updated.delete(context.nativeThreadId);
-                return updated;
-              });
+              yield* clearContextUsage(context);
               // A completion projected at turn end must not swallow the agent's later real one.
               yield* markSessionCompacted(
                 context.nativeThreadId,
@@ -7604,6 +7692,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
 
         const handleSessionUpdate = Effect.fnUntraced(function* (
           notification: EffectAcpSchema.SessionNotification,
+          replayingWake = false,
         ) {
           const context = yield* Ref.get(activeTurn);
           const update = notification.update;
@@ -7614,7 +7703,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             (yield* Ref.get(stoppedRunQuarantine))
           )
             return;
-          yield* projectExtractedContextUsage(notification, true);
+          // Buffered continuation updates have already contributed their usage observations.
+          if (!replayingWake) yield* projectExtractedContextUsage(notification, true);
           if (yield* projectAgentTerminalUpdate(notification, context)) return;
           if (yield* projectDetachedBackgroundCommand(notification, context)) return;
           if (context !== null && (yield* projectDetachedUnawaitedTool(notification, context))) {
@@ -7665,12 +7755,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
             if (stateEvent === undefined) return;
             if (stateEvent._tag === "UsageUpdated") {
-              yield* Ref.update(contextUsageBySessionId, (current) =>
-                new Map(current).set(notification.sessionId, stateEvent.usage),
-              );
-              if (context?.nativeThreadId === notification.sessionId) {
-                context.contextUsage = stateEvent.usage;
-              }
+              if (replayingWake) return;
+              yield* recordContextUsage(notification.sessionId, stateEvent.usage, context, true);
             } else {
               const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
                 const merged = {
@@ -10509,36 +10595,42 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* pendingLateSessionSetup;
         }
 
-        const providerTurnPayload = (
+        function providerTurnPayload(
           context: ActiveAcpTurn,
           status: OrchestrationV2ProviderTurn["status"],
           completedAt: DateTime.Utc | null,
-        ): OrchestrationV2ProviderTurn => ({
-          id: context.providerTurnId,
-          providerThreadId: context.input.providerThread.id,
-          nodeId: context.input.rootNodeId,
-          runAttemptId: context.input.attemptId,
-          nativeTurnRef:
-            context.nativePromptId === undefined
-              ? { driver, nativeId: context.nativeTurnId, strength: "weak" }
-              : { driver, nativeId: context.nativePromptId, strength: "strong" },
-          ordinal: context.input.providerTurnOrdinal,
-          status,
-          startedAt: context.startedAt,
-          completedAt,
-          ...(status === "running" || status === "pending"
-            ? {}
-            : {
-                // The prompt tap only captures usage for flavors that declared
-                // per-turn counters, so undeclared agents stay unavailable here.
-                turnTokenUsage: acpPerTurnPromptUsage(
-                  context.promptUsage,
-                  context.subagents.size > 0,
-                  status,
-                  flavor.geminiPromptUsage,
-                ),
-              }),
-        });
+        ): OrchestrationV2ProviderTurn {
+          return {
+            id: context.providerTurnId,
+            providerThreadId: context.input.providerThread.id,
+            nodeId: context.input.rootNodeId,
+            runAttemptId: context.input.attemptId,
+            nativeTurnRef:
+              context.nativePromptId === undefined
+                ? { driver, nativeId: context.nativeTurnId, strength: "weak" }
+                : { driver, nativeId: context.nativePromptId, strength: "strong" },
+            ordinal: context.input.providerTurnOrdinal,
+            status,
+            startedAt: context.startedAt,
+            completedAt,
+            ...(context.tokenUsage === undefined ? {} : { tokenUsage: context.tokenUsage }),
+            ...(context.tokenUsage === undefined && context.tokenUsageCleared === true
+              ? { tokenUsageCleared: true as const }
+              : {}),
+            ...(status === "running" || status === "pending"
+              ? {}
+              : {
+                  // The prompt tap only captures usage for flavors that declared
+                  // per-turn counters, so undeclared agents stay unavailable here.
+                  turnTokenUsage: acpPerTurnPromptUsage(
+                    context.promptUsage,
+                    context.subagents.size > 0,
+                    status,
+                    flavor.geminiPromptUsage,
+                  ),
+                }),
+          };
+        }
 
         const terminalizeOpenSubagents = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
@@ -10747,12 +10839,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             settledStatus === "completed" &&
             !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
           ) {
-            context.contextUsage = null;
-            yield* Ref.update(contextUsageBySessionId, (current) => {
-              const updated = new Map(current);
-              updated.delete(context.nativeThreadId);
-              return updated;
-            });
+            yield* clearContextUsage(context);
             const nativeItemId = `${context.nativeTurnId}:compaction`;
             yield* emitProviderEvent({
               type: "turn_item.updated",
@@ -11838,6 +11925,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               reasoning: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
               closingAssistantSegments: [],
               contextUsage: rememberedContextUsage ?? turnInput.providerThread.contextUsage ?? null,
+              tokenUsage: undefined,
               nativeMetadata: initialNativeMetadata,
               tools: new Map(),
               claimedToolResults: new Map(),
@@ -11904,13 +11992,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             yield* Ref.set(activeTurn, context);
             yield* Ref.set(stoppedRunQuarantine, false);
-            const runningTurn = providerTurnPayload(context, "running", null);
-            yield* emitProviderEvent({
-              type: "provider_turn.updated",
-              driver,
-              threadId: turnInput.threadId,
-              providerTurn: runningTurn,
-            });
+            yield* publishRunningProviderTurn(context);
             // ACP reports no goal state: a native /goal runs for as long as the prompt that set it.
             const goalCommand =
               (yield* readCapabilities).turns.supportsNativeGoals === true
@@ -11992,9 +12074,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 yield* runtimeCallbackPermit.withPermit(
                   Effect.gen(function* () {
                     const liveWork = agentWork;
-                    yield* Effect.forEach(yield* takeWakeBuffer, handleSessionUpdate, {
-                      discard: true,
-                    });
+                    yield* Effect.forEach(
+                      yield* takeWakeBuffer,
+                      (update) => handleSessionUpdate(update, true),
+                      {
+                        discard: true,
+                      },
+                    );
                     agentWork = liveWork;
                     context.workAccepted = true;
                     yield* settleIdleWork(context);
@@ -12004,7 +12090,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
               const drainedWakeCount = yield* takeWakeBuffer.pipe(
                 Effect.tap((drained) =>
-                  Effect.forEach(drained, handleSessionUpdate, {
+                  Effect.forEach(drained, (update) => handleSessionUpdate(update, true), {
                     concurrency: 1,
                     discard: true,
                   }),
