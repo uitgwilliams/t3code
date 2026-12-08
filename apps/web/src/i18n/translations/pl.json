@@ -9270,20 +9270,6 @@
   ],
   "07c842b71b071d03": [["tooltipLead"], ": ", ["title"]],
   "81a0a9e28d128393": "Proces terminala uruchomiony",
-  "156e2b42b0b5133e": [
-    [
-      "count",
-      "plural",
-      {
-        "few": [["count"], " procesy terminala uruchomione. Otwórz terminal"],
-        "many": [["count"], " procesów terminala uruchomionych. Otwórz terminal"],
-        "one": [["count"], " proces terminala uruchomiony. Otwórz terminal"],
-        "other": [["count"], " procesów terminala uruchomionych. Otwórz terminal"]
-      }
-    ]
-  ],
-  "e1d1f5b504ae072f": ["Worktree: ", ["path"], " (", ["branch"], ")"],
-  "391fcf82f628f2a0": ["Worktree: ", ["path"]],
   "b30fabc48dd2052e": [
     "+",
     {
@@ -21290,50 +21276,8 @@
     },
     " włączonych"
   ],
-  "f9f538bd9cc68303": "Wybierz, co i gdzie pokazują karty wątków na pasku bocznym.",
-  "333f3ccf5decfe2b": "Przywróć domyślny układ wierszy wątków na pasku bocznym",
-  "5493cf82a84deb83": ["Usunięto: ", ["item"], "."],
-  "003cad5b2c49ed2b": [
-    "Przeniesiono ",
-    ["item"],
-    " do: ",
-    ["line"],
-    ", pozycja ",
-    ["position"],
-    " z ",
-    ["count"],
-    "."
-  ],
-  "6e50264627c45c51": "Góra",
-  "2c20a3b0099346e8": "Środek",
-  "30a8d66b59ba19f7": "Dół",
-  "52b80da5057a0ac8": "Ukryte",
-  "0802d64f4f238b65": "Użyj strzałek, aby przenieść ten element: w lewo i w prawo w obrębie linii, w górę i w dół do innej linii.",
-  "5e298163efa2b042": ["Upuszczono: ", ["item"], "."],
-  "cb332e8a6e430232": ["Przenieś: ", ["item"]],
-  "195f45e34fcbb18e": "Tylko ikona",
-  "410063bc7b926619": "Ikona i nazwa",
-  "7d87cf28496f22d7": "Jedna linia",
-  "c47dc3908b63dd1e": "Zawijaj do dwóch linii",
-  "e829707b333ba513": ["Pokaż ", ["item"], " jako"],
-  "a7b09e936dbf1853": "Szerokość podglądu",
-  "5ad5aa4104cfe16f": "Wiele środowisk",
-  "0d53796ea75b937d": "Jedno środowisko",
-  "8d4e9fe160369a13": "Studio Mac",
-  "52d8225fa570dd7e": "Ta sama wysokość",
-  "51b6768e2444e508": "Dopasuj do każdego wątku",
-  "d2bbafbd1f0b3c3f": "Dostosuj",
-  "d09966287c279086": "Wiersze wątków na pasku bocznym",
-  "7d30d1a52baa9b9e": "Wybierz, co i gdzie pokazuje każdy wiersz wątku.",
-  "6d49999f19231b80": "Resetuj",
-  "5a0b65cefe9ba43f": "Układ · przeciągnij elementy, aby je przenieść",
-  "7a867ef413c4517b": "Odstęp",
-  "0f7bd4a3bc5eb8e5": "Status wątku, np. Pracuje lub Gotowe, pojawia się w miejscu czasu. Gdy czas jest ukryty, status zostaje na końcu górnej linii.",
-  "53943fffe1a49f5a": "Upuść tu element, aby go ukryć.",
-  "a6fdb122dbfc803d": "odstęp",
-  "fa7abddc6635a0c7": "Podgląd",
-  "25432b92f63341de": "Losuj",
-  "819b8358f449c6c2": "Wysokość wiersza",
+  "7b5a098311213fd8": "Pokaż ikonę środowiska w wątkach paska bocznego.",
+  "758a3c2a9266e76f": "Pokaż ikonę środowiska",
   "c29d5f2a4c4e6870": "Dodaj hosta Simlock",
   "7e36fa960692e061": "Edytuj hosta Simlock",
   "f605747d4ffbc063": "Serwer każdego wybranego środowiska dzierżawi urządzenia z Twojej bramy Simlock na własny token agenta i zwalnia je po ich zamknięciu.",
@@ -23401,19 +23345,6 @@
   "9d97a7f9e1151ede": "Cel",
   "853f8ef3cf7eddc8": "Wejście",
   "915c92ecde05b381": "Oczekujące",
-  "231c9f85d96ddef0": ["Zgłoszenie ", ["key"], ": ", ["title"], ", ", ["state"]],
-  "aa39617918698ec0": [
-    [
-      "count",
-      "plural",
-      {
-        "few": [["count"], " powiązane zgłoszenia"],
-        "many": [["count"], " powiązanych zgłoszeń"],
-        "one": [["count"], " powiązane zgłoszenie"],
-        "other": [["count"], " powiązanych zgłoszeń"]
-      }
-    ]
-  ],
   "c44f94c59e5d5430": [
     [
       "count",
@@ -23426,7 +23357,6 @@
       }
     ]
   ],
-  "4eee0e126aaba815": "Ukryj powiadomienie o obudzeniu",
   "7cc64119b09bf090": "Gotowe, czeka na zamknięcie przez wątek główny",
   "900f49caecae46fd": "Subagent w procesie",
   "7be59a0cb77e6f86": "Subagent w procesie (bez własnego wątku). Znika ok. 5 min po zakończeniu",
@@ -23435,6 +23365,7 @@
   "97d5f4d69a5713bc": ["Biurko · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Wątek główny projektu",
+  "4eee0e126aaba815": "Ukryj powiadomienie o obudzeniu",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],
   "a8f30f631e2b010e": "Oczekiwanie na synchronizację ze swoim środowiskiem",
   "374dac09151d4578": "Oczekujące",
@@ -23453,12 +23384,11 @@
   "dd46b84dfd8849bd": "Cofnij dokończenie",
   "5c3e33c17a1c7cf2": "Obudź",
   "f8fec76a8dea38d4": "Niewysłany szkic",
-  "4851fe12e61ec84b": "Ukryj powiadomienie o obudzeniu",
-  "4fca00950ff1db87": "Ponowne generowanie tytułu",
   "bfcf5949772713cb": "do zamknięcia",
   "467c8192b9726ba6": "Cofnij dokończenie wątku",
   "9e8470dfcf1004d6": "Dokończ wątek",
-  "6bf3499c98fc67f2": "Obudzony",
+  "4fca00950ff1db87": "Ponowne generowanie tytułu",
+  "4851fe12e61ec84b": "Ukryj powiadomienie o obudzeniu",
   "a50ebf873ed7e8af": [
     [
       "count",

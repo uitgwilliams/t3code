@@ -8238,18 +8238,6 @@
   ],
   "07c842b71b071d03": [["tooltipLead"], ": ", ["title"]],
   "81a0a9e28d128393": "Terminal process running",
-  "156e2b42b0b5133e": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " terminal process running. Open terminal"],
-        "other": [["count"], " terminal processes running. Open terminal"]
-      }
-    ]
-  ],
-  "e1d1f5b504ae072f": ["Worktree: ", ["path"], " (", ["branch"], ")"],
-  "391fcf82f628f2a0": ["Worktree: ", ["path"]],
   "b30fabc48dd2052e": [
     "+",
     {
@@ -19623,49 +19611,8 @@
     },
     " on"
   ],
-  "f9f538bd9cc68303": "Choose what sidebar thread cards show, and where.",
-  "333f3ccf5decfe2b": "Reset sidebar thread rows to default",
-  "5493cf82a84deb83": ["Removed ", ["item"], "."],
-  "003cad5b2c49ed2b": [
-    ["item"],
-    " moved to ",
-    ["line"],
-    ", position ",
-    ["position"],
-    " of ",
-    ["count"],
-    "."
-  ],
-  "6e50264627c45c51": "Top",
-  "2c20a3b0099346e8": "Middle",
-  "30a8d66b59ba19f7": "Bottom",
-  "52b80da5057a0ac8": "Hidden",
-  "0802d64f4f238b65": "Use the arrow keys to move this item: left and right within its line, up and down to another line.",
-  "5e298163efa2b042": ["Dropped ", ["item"], "."],
-  "cb332e8a6e430232": ["Move ", ["item"]],
-  "195f45e34fcbb18e": "Icon only",
-  "410063bc7b926619": "Icon and name",
-  "7d87cf28496f22d7": "One line",
-  "c47dc3908b63dd1e": "Wrap to two lines",
-  "e829707b333ba513": ["Show ", ["item"], " as"],
-  "a7b09e936dbf1853": "Preview width",
-  "5ad5aa4104cfe16f": "Multiple environments",
-  "0d53796ea75b937d": "One environment",
-  "8d4e9fe160369a13": "Studio Mac",
-  "52d8225fa570dd7e": "Same height",
-  "51b6768e2444e508": "Fit each thread",
-  "d2bbafbd1f0b3c3f": "Customize",
-  "d09966287c279086": "Sidebar thread rows",
-  "7d30d1a52baa9b9e": "Choose what each thread row shows, and where.",
-  "6d49999f19231b80": "Reset",
-  "5a0b65cefe9ba43f": "Layout · drag items to move them",
-  "7a867ef413c4517b": "Spacer",
-  "0f7bd4a3bc5eb8e5": "A thread's status, such as Working or Done, shows in place of its time. With the time hidden, the status stays at the end of the top line.",
-  "53943fffe1a49f5a": "Drop an item here to hide it.",
-  "a6fdb122dbfc803d": "space",
-  "fa7abddc6635a0c7": "Preview",
-  "25432b92f63341de": "Randomize",
-  "819b8358f449c6c2": "Row height",
+  "7b5a098311213fd8": "Show the environment icon in sidebar thread rows.",
+  "758a3c2a9266e76f": "Show environment icon",
   "c29d5f2a4c4e6870": "Add Simlock host",
   "7e36fa960692e061": "Edit Simlock host",
   "f605747d4ffbc063": "Each selected environment's server leases devices from your Simlock gateway with its own agent token, and releases them when they close.",
@@ -21568,17 +21515,6 @@
   "9d97a7f9e1151ede": "Goal",
   "853f8ef3cf7eddc8": "Input",
   "915c92ecde05b381": "Pending",
-  "231c9f85d96ddef0": ["Issue ", ["key"], ": ", ["title"], ", ", ["state"]],
-  "aa39617918698ec0": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " linked issue"],
-        "other": [["count"], " linked issues"]
-      }
-    ]
-  ],
   "c44f94c59e5d5430": [
     [
       "count",
@@ -21589,7 +21525,6 @@
       }
     ]
   ],
-  "4eee0e126aaba815": "Dismiss Woke notification",
   "7cc64119b09bf090": "Done, awaiting PM settle",
   "900f49caecae46fd": "In-process subagent",
   "7be59a0cb77e6f86": "In-process subagent (no thread). Drops ~5 min after finishing",
@@ -21598,6 +21533,7 @@
   "97d5f4d69a5713bc": ["Desk · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Project lead",
+  "4eee0e126aaba815": "Dismiss Woke notification",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],
   "a8f30f631e2b010e": "Waiting to sync with its environment",
   "374dac09151d4578": "Pending",
@@ -21616,12 +21552,11 @@
   "dd46b84dfd8849bd": "Un-settle",
   "5c3e33c17a1c7cf2": "Wake",
   "f8fec76a8dea38d4": "Unsent draft",
-  "4851fe12e61ec84b": "Dismiss Woke notification",
-  "4fca00950ff1db87": "Regenerating title",
   "bfcf5949772713cb": "to settle",
   "467c8192b9726ba6": "Un-settle thread",
   "9e8470dfcf1004d6": "Settle thread",
-  "6bf3499c98fc67f2": "Woke",
+  "4fca00950ff1db87": "Regenerating title",
+  "4851fe12e61ec84b": "Dismiss Woke notification",
   "a50ebf873ed7e8af": [
     [
       "count",

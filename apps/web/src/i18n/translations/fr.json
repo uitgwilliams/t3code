@@ -8424,18 +8424,6 @@
   ],
   "07c842b71b071d03": [["tooltipLead"], " : ", ["title"]],
   "81a0a9e28d128393": "Processus du terminal en cours",
-  "156e2b42b0b5133e": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " processus de terminal en cours. Ouvrir le terminal"],
-        "other": [["count"], " processus de terminal en cours. Ouvrir le terminal"]
-      }
-    ]
-  ],
-  "e1d1f5b504ae072f": ["Worktree : ", ["path"], " (", ["branch"], ")"],
-  "391fcf82f628f2a0": ["Worktree : ", ["path"]],
   "b30fabc48dd2052e": [
     "+",
     {
@@ -19941,49 +19929,8 @@
     },
     " activés"
   ],
-  "f9f538bd9cc68303": "Choisissez ce qu’affichent les cartes de fil de la barre latérale, et où.",
-  "333f3ccf5decfe2b": "Réinitialiser les lignes de fil de la barre latérale",
-  "5493cf82a84deb83": [["item"], " retiré."],
-  "003cad5b2c49ed2b": [
-    ["item"],
-    " déplacé vers ",
-    ["line"],
-    ", position ",
-    ["position"],
-    " sur ",
-    ["count"],
-    "."
-  ],
-  "6e50264627c45c51": "Haut",
-  "2c20a3b0099346e8": "Milieu",
-  "30a8d66b59ba19f7": "Bas",
-  "52b80da5057a0ac8": "Masqué",
-  "0802d64f4f238b65": "Utilisez les flèches pour déplacer cet élément : gauche et droite dans sa ligne, haut et bas vers une autre ligne.",
-  "5e298163efa2b042": [["item"], " déposé."],
-  "cb332e8a6e430232": ["Déplacer ", ["item"]],
-  "195f45e34fcbb18e": "Icône seule",
-  "410063bc7b926619": "Icône et nom",
-  "7d87cf28496f22d7": "Une ligne",
-  "c47dc3908b63dd1e": "Sur deux lignes",
-  "e829707b333ba513": ["Afficher ", ["item"], " comme"],
-  "a7b09e936dbf1853": "Largeur de l'aperçu",
-  "5ad5aa4104cfe16f": "Plusieurs environnements",
-  "0d53796ea75b937d": "Un environnement",
-  "8d4e9fe160369a13": "Mac du studio",
-  "52d8225fa570dd7e": "Même hauteur",
-  "51b6768e2444e508": "Adapter à chaque fil",
-  "d2bbafbd1f0b3c3f": "Personnaliser",
-  "d09966287c279086": "Lignes de fil de la barre latérale",
-  "7d30d1a52baa9b9e": "Choisissez ce qu’affiche chaque ligne de fil, et où.",
-  "6d49999f19231b80": "Réinitialiser",
-  "5a0b65cefe9ba43f": "Disposition · faites glisser les éléments pour les déplacer",
-  "7a867ef413c4517b": "Espace",
-  "0f7bd4a3bc5eb8e5": "Le statut d'un fil, comme En cours ou Terminé, s'affiche à la place de son heure. Si l'heure est masquée, le statut reste à la fin de la ligne du haut.",
-  "53943fffe1a49f5a": "Déposez un élément ici pour le masquer.",
-  "a6fdb122dbfc803d": "espace",
-  "fa7abddc6635a0c7": "Aperçu",
-  "25432b92f63341de": "Aléatoire",
-  "819b8358f449c6c2": "Hauteur des lignes",
+  "7b5a098311213fd8": "Afficher l’icône de l’environnement dans les fils de la barre latérale.",
+  "758a3c2a9266e76f": "Afficher l’icône de l’environnement",
   "c29d5f2a4c4e6870": "Ajouter un hôte Simlock",
   "7e36fa960692e061": "Modifier l’hôte Simlock",
   "f605747d4ffbc063": "Le serveur de chaque environnement sélectionné loue des appareils à votre passerelle Simlock avec son propre jeton d’agent, et les libère à leur fermeture.",
@@ -21943,17 +21890,6 @@
   "9d97a7f9e1151ede": "Objectif",
   "853f8ef3cf7eddc8": "Réponse",
   "915c92ecde05b381": "En attente",
-  "231c9f85d96ddef0": ["Ticket ", ["key"], " : ", ["title"], ", ", ["state"]],
-  "aa39617918698ec0": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " ticket lié"],
-        "other": [["count"], " tickets liés"]
-      }
-    ]
-  ],
   "c44f94c59e5d5430": [
     [
       "count",
@@ -21964,7 +21900,6 @@
       }
     ]
   ],
-  "4eee0e126aaba815": "Ignorer la notification Réveillé",
   "7cc64119b09bf090": "Terminé, en attente de clôture par le fil principal",
   "900f49caecae46fd": "Sous-agent intégré",
   "7be59a0cb77e6f86": "Sous-agent intégré (sans fil propre). Disparaît ~5 min après la fin",
@@ -21973,6 +21908,7 @@
   "97d5f4d69a5713bc": ["Bureau · ", ["provider"]],
   "dfc197149f785b98": ["Project lead · ", ["provider"]],
   "7a2e953eb8e90cb4": "Fil principal",
+  "4eee0e126aaba815": "Ignorer la notification Réveillé",
   "dc1113f29449e816": ["Nesting level ", ["depth"]],
   "a8f30f631e2b010e": "En attente de synchronisation avec son environnement",
   "374dac09151d4578": "En attente",
@@ -21991,12 +21927,11 @@
   "dd46b84dfd8849bd": "Rouvrir",
   "5c3e33c17a1c7cf2": "Réveiller",
   "f8fec76a8dea38d4": "Brouillon non envoyé",
-  "4851fe12e61ec84b": "Ignorer la notification Réveillé",
-  "4fca00950ff1db87": "Régénération du titre",
   "bfcf5949772713cb": "à clore",
   "467c8192b9726ba6": "Rouvrir le fil",
   "9e8470dfcf1004d6": "Clore le fil",
-  "6bf3499c98fc67f2": "Réveillé",
+  "4fca00950ff1db87": "Régénération du titre",
+  "4851fe12e61ec84b": "Ignorer la notification Réveillé",
   "a50ebf873ed7e8af": [
     [
       "count",

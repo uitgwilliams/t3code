@@ -2452,7 +2452,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     })();
   };
 
-  const readOpensPullRequestsInRightPanel = useStableCallback(() => routeThreadRef !== null);
   const handleThreadClick = (event: ReactMouseEvent, threadRef: ScopedThreadRef) => {
     if (isSidebarNestedLinkClick(event.target)) return;
     const isMac = isMacPlatform(navigator.platform);
@@ -4709,7 +4708,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               activeRowThreadKey === threadKey ? revealActiveRow : undefined
                             }
                             isRouteThread={routeThreadKey === threadKey}
-                            readOpensPullRequestsInRightPanel={readOpensPullRequestsInRightPanel}
                             jumpLabel={
                               showJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null
                             }
@@ -4769,7 +4767,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         folderRow?: string,
                         inShelf = true,
                         hideHostIcon = false,
-                        generalHost?: { online: boolean },
+                        generalHost?: { online: boolean; indent: boolean },
                       ) => {
                         const key = projectLeadThreadKey(thread);
                         const group = byLead.get(key);
@@ -4788,7 +4786,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               undefined,
                               undefined,
                               false,
-                              generalHost ? { kind: "general_thread", depth: 1 } : undefined,
+                              generalHost
+                                ? {
+                                    kind: "general_thread",
+                                    depth: 1,
+                                    indentGeneralHost: generalHost.indent,
+                                  }
+                                : undefined,
                               generalHost?.online === false,
                               inShelf,
                               hideHostIcon,
@@ -4797,11 +4801,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           const display = subagentGroups.displayByParent.get(key);
                           if (!display) return renderParent();
                           const parentDepth = folderRow ? 1 : 0;
+                          const subagentFolder =
+                            generalHost ?? (folderRow ? { online: true, indent: true } : undefined);
                           return (
                             <SidebarThreadSubagentGroup
                               key={key}
                               parent={thread}
                               parentDepth={parentDepth}
+                              generalHost={subagentFolder}
                               display={display}
                               onToggle={() => toggleSubagentGroup(key)}
                               onToggleShowAll={() => toggleSubagentShowAll(key)}
@@ -4815,7 +4822,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   undefined,
                                   undefined,
                                   true,
-                                  sidebarSubagentOptions(node, parentDepth),
+                                  {
+                                    ...sidebarSubagentOptions(node, parentDepth),
+                                    generalHost: subagentFolder,
+                                  },
                                 )
                               }
                             />
@@ -4875,7 +4885,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 {
                                   kind: "project_thread",
                                   depth: 1,
-                                  isScheduleHolder: item.isScheduleHolder,
                                 },
                               )
                             }
@@ -5003,6 +5012,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 items.push(
                                   renderLeadAwareRow(thread, section, hostParentRow, true, false, {
                                     online: host.online,
+                                    indent: showHostHeader,
                                   }),
                                 );
                               }

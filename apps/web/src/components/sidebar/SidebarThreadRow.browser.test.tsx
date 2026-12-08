@@ -921,7 +921,7 @@ describe("SidebarThreadRow project folder rows", () => {
     { widthClass: "w-64", folder: "project", variant: "folder-multiline" },
     { widthClass: "w-64", folder: "General host", variant: "folder" },
   ] as const)(
-    "shows one status icon before the title for $folder rows ($variant, $widthClass)",
+    "shows the thread icon and trailing status for $folder rows ($variant, $widthClass)",
     async ({ widthClass, folder, variant }) => {
       using stack = new DisposableStack();
       const style = document.createElement("style");
@@ -1045,9 +1045,9 @@ describe("SidebarThreadRow project folder rows", () => {
 
         expect(badgeRect.width).toBeGreaterThan(0);
         expect(titleRect.width).toBeGreaterThan(0);
-        expect(badgeRect.right).toBeLessThanOrEqual(titleRect.left);
+        expect(badgeRect.left).toBeGreaterThanOrEqual(titleRect.right);
         expect(rowRect.height).toBe(32);
-        expect(titleRect.left - idleTitleLeft).toBeCloseTo(badgeRect.width + 6, 0);
+        expect(titleRect.left).toBeCloseTo(idleTitleLeft, 0);
         expect(row.querySelector(".lucide-git-pull-request")).toBeNull();
         expect(row.querySelector(".min-w-7")).not.toBeNull();
         expect(Math.abs(centerY(badge) - centerY(title))).toBeLessThanOrEqual(4);
@@ -1059,7 +1059,7 @@ describe("SidebarThreadRow project folder rows", () => {
         expect(row.textContent).toContain("m");
       }
       expect(idleRow.querySelector('[role="img"]')).toBeNull();
-      expect(idleRow.querySelector("svg.lucide-message-circle")).toBeNull();
+      expect(idleRow.querySelector("svg.lucide-message-circle")).not.toBeNull();
 
       const unreadDoneTitleLeft = screen
         .getByText(doneThread.title, { exact: true })
@@ -1076,8 +1076,7 @@ describe("SidebarThreadRow project folder rows", () => {
         `li[data-thread-item$=":${doneThread.id}"] [data-testid="sidebar-row-folder"]`,
       )!;
       const readDoneBadge = readDoneRow.querySelector('[role="img"][aria-label="Done"]');
-      expect(readDoneBadge).toHaveClass("text-success-foreground");
-      expect(readDoneBadge?.querySelector("svg.lucide-circle")).toHaveClass("size-3.5");
+      expect(readDoneBadge).toBeNull();
       expect(readDoneRow.querySelector("svg.lucide-circle-check")).toBeNull();
       expect(readDoneRow).not.toHaveAccessibleName(/Done/);
       const readDoneTitleLeft = screen
@@ -1262,10 +1261,8 @@ describe("SidebarThreadRow project folder rows", () => {
       .getByText(wokeThread.title, { exact: true })
       .element()
       .getBoundingClientRect().left;
-    expect(wokeTitleLeft - idleTitleLeft).toBeCloseTo(
-      dismissButton!.getBoundingClientRect().width + 6,
-      0,
-    );
+    expect(wokeTitleLeft).toBeCloseTo(idleTitleLeft, 0);
+    expect(dismissButton!.getBoundingClientRect().left).toBeGreaterThan(wokeTitleLeft);
 
     await userEvent.hover(dismissButton!);
     await expect
@@ -1638,7 +1635,7 @@ describe("SidebarThreadRow pin controls", () => {
         const badgeRect = statusBadge!.getBoundingClientRect();
         const titleRect = pinnedTitleEl.getBoundingClientRect();
         expect(badgeRect.width).toBeGreaterThan(0);
-        expect(badgeRect.right).toBeLessThanOrEqual(titleRect.left + 0.5);
+        expect(badgeRect.left).toBeGreaterThanOrEqual(titleRect.right - 0.5);
       }
 
       for (const [row, titleEl, initialLeft] of [
