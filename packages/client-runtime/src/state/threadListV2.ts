@@ -1154,7 +1154,7 @@ export function buildThreadListV2Items(input: {
       });
     }
   };
-  push(orderedPinned, { variant: "card", snoozed: false, pinned: true });
+  push(orderedPinned, { variant: "slim", snoozed: false, pinned: true });
   let folders: ThreadListV2ProjectFolder[] | null = null;
   if (projectFolders !== null) {
     const built = buildProjectFolderSections({

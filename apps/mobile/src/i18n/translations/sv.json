@@ -677,7 +677,7 @@
   ],
   "1f2a2df3d9d79339": [["section"], " (", ["count"], ")"],
   "9d8419ae066f8832": "Ändra ordning",
-  "1c8202dc72ed807c": "Fästa",
+  "3b95396860ac55ae": "Under övergång",
   "d5b0e09ba936e07b": "Arbetar",
   "9d9449dceadb1b2c": [
     [
@@ -13260,7 +13260,6 @@
   "09c38219cc596953": "Fäller ut de klara trådarna.",
   "e7de49df44a55333": "Kasta",
   "4eee0e126aaba815": "Stäng aviseringen Väckt",
-  "3b95396860ac55ae": "Under övergång",
   "84efc629c189806a": [["project"], ", behöver dig"],
   "0b27c2ea7684e0ce": [["project"], ", misslyckades"],
   "14f5d6a341385b4b": [["project"], ", klar"],

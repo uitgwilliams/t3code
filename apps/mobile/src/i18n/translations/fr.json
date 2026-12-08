@@ -686,7 +686,7 @@
   ],
   "1f2a2df3d9d79339": [["section"], " (", ["count"], ")"],
   "9d8419ae066f8832": "Réordonner",
-  "1c8202dc72ed807c": "Épinglés",
+  "3b95396860ac55ae": "En transition",
   "d5b0e09ba936e07b": "En cours",
   "9d9449dceadb1b2c": [
     [
@@ -13426,7 +13426,6 @@
   "09c38219cc596953": "Développe les fils clos.",
   "e7de49df44a55333": "Abandonner",
   "4eee0e126aaba815": "Ignorer la notification Réveillé",
-  "3b95396860ac55ae": "En transition",
   "84efc629c189806a": [["project"], ", a besoin de vous"],
   "0b27c2ea7684e0ce": [["project"], ", en échec"],
   "14f5d6a341385b4b": [["project"], ", terminé"],

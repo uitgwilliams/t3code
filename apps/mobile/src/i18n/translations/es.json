@@ -679,7 +679,7 @@
   ],
   "1f2a2df3d9d79339": [["section"], " (", ["count"], ")"],
   "9d8419ae066f8832": "Reordenar",
-  "1c8202dc72ed807c": "Fijados",
+  "3b95396860ac55ae": "En transición",
   "d5b0e09ba936e07b": "En curso",
   "9d9449dceadb1b2c": [
     [
@@ -13376,7 +13376,6 @@
   "09c38219cc596953": "Expande los hilos resueltos.",
   "e7de49df44a55333": "Descartar",
   "4eee0e126aaba815": "Descartar notificación de reactivación",
-  "3b95396860ac55ae": "En transición",
   "84efc629c189806a": [["project"], ", te necesita"],
   "0b27c2ea7684e0ce": [["project"], ", con errores"],
   "14f5d6a341385b4b": [["project"], ", terminado"],

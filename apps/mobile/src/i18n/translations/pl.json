@@ -749,7 +749,7 @@
   ],
   "1f2a2df3d9d79339": [["section"], " (", ["count"], ")"],
   "9d8419ae066f8832": "Zmień kolejność",
-  "1c8202dc72ed807c": "Przypięte",
+  "3b95396860ac55ae": "W trakcie przejścia",
   "d5b0e09ba936e07b": "Działające",
   "9d9449dceadb1b2c": [
     [
@@ -14449,7 +14449,6 @@
   "09c38219cc596953": "Rozwija dokończone wątki.",
   "e7de49df44a55333": "Porzuć",
   "4eee0e126aaba815": "Odrzuć powiadomienie o obudzeniu",
-  "3b95396860ac55ae": "W trakcie przejścia",
   "84efc629c189806a": [["project"], ", potrzebuje Ciebie"],
   "0b27c2ea7684e0ce": [["project"], ", niepowodzenie"],
   "14f5d6a341385b4b": [["project"], ", gotowe"],

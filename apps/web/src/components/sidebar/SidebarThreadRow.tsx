@@ -992,6 +992,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     variant,
     variantAction,
   } = props;
+  const isTransitioningRow =
+    variant === "slim" && props.isPinned && !props.leadRelated && variantAction === "settle";
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
   const canTriageThread = !useEnvironmentScopeDenied(
@@ -1085,13 +1087,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     wokeAtDate !== null &&
     (lastVisitedDate === null || lastVisitedDate < wokeAtDate) &&
     thread.settledOverride !== "settled";
-  const shouldRecede = shouldRecedeThreadListRow({
-    status,
-    isUnread,
-    isWoke,
-    isActive: props.isActive,
-    isSelected,
-  });
+  const shouldRecede =
+    !isTransitioningRow &&
+    shouldRecedeThreadListRow({
+      status,
+      isUnread,
+      isWoke,
+      isActive: props.isActive,
+      isSelected,
+    });
   const wokeLabel = gt({ context: "thread status: woke from snooze" })`Woke`;
   const runStatus =
     status === "preparing" || status === "working"
@@ -1498,17 +1502,22 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     : "text-foreground",
               )
             : cn(
-                "truncate group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
-                shouldRecede
-                  ? "text-secondary-label"
-                  : props.isActive || isWoke || status === "input" || status === "request"
-                    ? "text-foreground"
-                    : isUnread ||
-                        status === "preparing" ||
-                        status === "working" ||
-                        status === "waiting"
-                      ? "text-muted-foreground"
-                      : "text-secondary-label/70",
+                "truncate",
+                isTransitioningRow
+                  ? "text-sidebar-foreground"
+                  : cn(
+                      "group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
+                      shouldRecede
+                        ? "text-secondary-label"
+                        : props.isActive || isWoke || status === "input" || status === "request"
+                          ? "text-foreground"
+                          : isUnread ||
+                              status === "preparing" ||
+                              status === "working" ||
+                              status === "waiting"
+                            ? "text-muted-foreground"
+                            : "text-secondary-label/70",
+                    ),
               ),
       )}
       dir={textDirection(visibleTitle)}
@@ -1577,8 +1586,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           },
         )}`;
   const inFolderVariant = variant === "folder" || variant === "folder-multiline";
-  const isTransitioningRow =
-    variant === "slim" && props.isPinned && !props.leadRelated && variantAction === "settle";
   const isOrdinaryFolderRow =
     inFolderVariant &&
     !props.leadDetails &&
@@ -2794,7 +2801,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               </span>
             ) : null}
             {isTransitioningRow && props.projectDisplayName && !isRenaming ? (
-              <span className="max-w-18 shrink-0 truncate text-xs text-sidebar-muted-foreground">
+              <span
+                className={cn(
+                  "max-w-18 shrink-0 truncate text-xs text-sidebar-muted-foreground",
+                  hasRightSlotControls &&
+                    !jumpHintLabel &&
+                    "group-focus-visible/sidebar-row:opacity-0 group-has-[[data-transitioning-actions]_:focus-visible]/sidebar-row:opacity-0 group-any-hover/sidebar-row:opacity-0",
+                  snoozeMenuOpen && "opacity-0",
+                )}
+              >
                 {props.projectDisplayName}
               </span>
             ) : null}
@@ -2808,6 +2823,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 className={cn(
                   "group/sidebar-status-slot relative ml-auto flex shrink-0 items-center justify-end",
                   compact ? "h-5" : "h-6 min-w-8",
+                  isTransitioningRow && !jumpHintLabel && !pendingSync && "absolute right-2",
                   props.sweepAction !== null && "hidden",
                   jumpHintLabel && JUMP_HINT_SLOT_CLASS_NAME,
                 )}
@@ -2930,13 +2946,19 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   </SharedTooltipTrigger>
                 ) : (
                   <span
+                    data-transitioning-actions={isTransitioningRow ? "" : undefined}
                     className={cn(
-                      "pointer-events-none inset-y-0 right-0 -mr-2 flex items-stretch self-stretch opacity-0 transition-opacity has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
-                      !isTransitioningRow && "absolute",
-                      (rightSlotShowsWoke || showSnoozeButton) &&
-                        "group-any-hover/sidebar-row:static",
-                      showSnoozeButton && "has-[:focus-visible]:static",
-                      snoozeMenuOpen && "pointer-events-auto static opacity-100",
+                      "pointer-events-none absolute inset-y-0 right-0 flex items-stretch self-stretch opacity-0 transition-opacity has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
+                      isTransitioningRow
+                        ? "z-10 w-max rounded-md bg-sidebar group-focus-visible/sidebar-row:pointer-events-auto group-focus-visible/sidebar-row:opacity-100"
+                        : cn(
+                            "-mr-2",
+                            (rightSlotShowsWoke || showSnoozeButton) &&
+                              "group-any-hover/sidebar-row:static",
+                            showSnoozeButton && "has-[:focus-visible]:static",
+                            snoozeMenuOpen && "static",
+                          ),
+                      snoozeMenuOpen && "pointer-events-auto opacity-100",
                     )}
                   >
                     {isTransitioningRow ? discardDraftButton : null}
