@@ -591,7 +591,7 @@ export function buildThreadListV2Items(input: {
   for (const thread of orderedPinned) {
     items.push({
       thread,
-      variant: "card",
+      variant: "slim",
       snoozed: false,
       pinned: true,
       wokeAt: resolveThreadListV2WokeAt(thread, { now }),

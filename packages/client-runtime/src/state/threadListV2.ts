@@ -672,7 +672,7 @@ export interface ThreadListV2ProjectFolderMoreListItem {
 }
 
 export type ThreadListV2ListItem<P extends ThreadListPendingTask = ThreadListPendingTask> =
-  | { readonly type: "v2-section"; readonly key: "v2-pinned" }
+  | { readonly type: "v2-section"; readonly key: "v2-pinned"; readonly afterLead: boolean }
   | ThreadListV2ThreadListItem
   | ThreadListV2PendingListItem<P>
   | ThreadListV2ProjectFolderListItem
@@ -743,7 +743,7 @@ export function threadListV2ListItemsAreEqual<P extends ThreadListPendingTask>(
 ): boolean {
   switch (item.type) {
     case "v2-section":
-      return previous.type === "v2-section" && previous.key === item.key;
+      return previous.type === "v2-section" && previous.afterLead === item.afterLead;
     case "v2-thread":
       return (
         previous.type === "v2-thread" &&
@@ -804,17 +804,17 @@ function resolveThreadListV2ItemTimeLabel(
   resolve: M,
 ): string {
   const { thread, variant, snoozed } = item;
+  const parkedSlim = variant === "slim" && !item.pinned;
   if (showSnoozeWakeLabel) return "";
   if (
     item.leadKind === undefined &&
-    variant !== "slim" &&
+    !parkedSlim &&
     (resolveThreadListV2RowStatus(thread) !== "ready" ||
       item.wokeAt !== null ||
       hasUnseenCompletion(thread))
   )
     return "";
-  const settledTimestamp =
-    variant === "slim" && !snoozed ? resolveSettledThreadTimestamp(thread) : null;
+  const settledTimestamp = parkedSlim && !snoozed ? resolveSettledThreadTimestamp(thread) : null;
   return relativeTime(
     settledTimestamp ?? resolveThreadActivityTimestamp(thread) ?? thread.createdAt,
     undefined,
@@ -862,7 +862,7 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
         ? input.snoozeLabelNow
         : undefined;
     const move =
-      item.variant === "card" && item.leadKind === undefined
+      (item.pinned || item.variant === "card") && item.leadKind === undefined
         ? input.moveAvailability?.get(`${item.thread.environmentId}:${item.thread.id}`)
         : undefined;
     return {
@@ -918,7 +918,7 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
     result.push(...top.slice(0, leadCount));
     if (pinnedCount > 0) {
       result.push(
-        { type: "v2-section", key: "v2-pinned" },
+        { type: "v2-section", key: "v2-pinned", afterLead: leadCount > 0 },
         ...top.slice(leadCount, leadCount + pinnedCount),
       );
     }

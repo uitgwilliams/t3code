@@ -371,7 +371,13 @@ it("keeps list layout, resolvers, and unaffected rows stable across 12 hosts bec
         item.item.thread.id === threadId,
     );
 
+  expect(initial.list.items[0]).toMatchObject({
+    type: "v2-section",
+    key: "v2-pinned",
+    afterLead: false,
+  });
   expect(pinnedRow(initial.list.items, hostIds[10]!, "thread-11-0")).toMatchObject({
+    item: { pinned: true, variant: "slim" },
     reorderSupported: false,
     canMoveUp: false,
     canMoveDown: false,
@@ -726,7 +732,7 @@ it("anchors a scrolled thread list only when new active chats are inserted", () 
   // A removal, a new pin or a moved row changes rows the reader sees, so the list does not anchor.
   expect(isSimpleActiveInsertion(base, list([pinned, row("n1"), a2, settled]))).toBe(false);
   expect(
-    isSimpleActiveInsertion(base, list([pinned, row("p2", "card", true), a1, a2, settled])),
+    isSimpleActiveInsertion(base, list([pinned, row("p2", "slim", true), a1, a2, settled])),
   ).toBe(false);
   expect(isSimpleActiveInsertion(base, list([pinned, row("n1"), a2, a1, settled]))).toBe(false);
 });
