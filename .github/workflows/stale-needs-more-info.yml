@@ -9,8 +9,7 @@ permissions: {}
 
 jobs:
   stale:
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
     permissions:
       actions: write
       issues: write

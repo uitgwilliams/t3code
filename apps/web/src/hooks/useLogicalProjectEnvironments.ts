@@ -29,7 +29,8 @@ export function resolveLogicalProjectEnvironments(input: {
   readonly activeProject: EnvironmentProject | null;
   readonly generalDraft: boolean;
   readonly environments: ReadonlyArray<
-    Pick<EnvironmentPresentation, "environmentId" | "label" | "connection" | "serverConfig">
+    Pick<EnvironmentPresentation, "environmentId" | "label" | "connection" | "serverConfig"> &
+      Partial<Pick<EnvironmentPresentation, "pinned">>
   >;
   readonly allProjects: ReadonlyArray<EnvironmentProject>;
   readonly primaryEnvironmentId: EnvironmentId | null;
@@ -62,6 +63,7 @@ export function resolveLogicalProjectEnvironments(input: {
           ? environmentId === defaultEnvironmentId
           : environmentId === primaryEnvironmentId,
       online: environment ? environment.connection.phase === "connected" : false,
+      pinned: environment?.pinned === true,
       machine: resolveEnvironmentMachineKind(environment?.serverConfig ?? null),
     });
   };
@@ -101,6 +103,9 @@ export function resolveLogicalProjectEnvironments(input: {
     }
   }
   envs.sort((a, b) => {
+    const aPinned = a.pinned === true;
+    const bPinned = b.pinned === true;
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
     const aDefault = a.isDefault ?? a.isPrimary;
     const bDefault = b.isDefault ?? b.isPrimary;
     if (aDefault !== bDefault) return aDefault ? -1 : 1;
@@ -108,7 +113,7 @@ export function resolveLogicalProjectEnvironments(input: {
     const aOnline = a.online !== false;
     const bOnline = b.online !== false;
     if (aOnline !== bOnline) return aOnline ? -1 : 1;
-    return a.label.localeCompare(b.label);
+    return a.label.localeCompare(b.label) || a.environmentId.localeCompare(b.environmentId);
   });
   return envs;
 }

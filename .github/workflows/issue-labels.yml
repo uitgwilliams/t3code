@@ -14,8 +14,7 @@ permissions: {}
 jobs:
   sync:
     name: Sync issue labels
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
     permissions:
       issues: write
     steps:

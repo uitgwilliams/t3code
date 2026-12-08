@@ -21,8 +21,7 @@ concurrency:
 jobs:
   label:
     name: Label issues by author trust
-    runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       issues: write
