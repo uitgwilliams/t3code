@@ -4915,7 +4915,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               collapsed={folder.collapsed}
                               allThreads={folder.allThreads}
                               hosts={hosts}
-                              singleGeneralHost={singleGeneralHost}
                               defaultEnvironmentId={defaultEnvironmentId}
                               leadMissing={folder.group.memberProjects.some((project) =>
                                 confirmedMissingLeadProjects.has(
@@ -4946,7 +4945,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             />,
                           );
                           if (folder.generalHosts !== null) {
-                            for (const host of folder.generalHosts) {
+                            for (const [hostIndex, host] of folder.generalHosts.entries()) {
                               const showHostHeader =
                                 !folder.collapsed && singleGeneralHost === undefined;
                               const hostParentRow = showHostHeader
@@ -4962,6 +4961,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     rowId={hostParentRow}
                                     parentRowId={folderRow}
                                     host={host}
+                                    hasTopGap={hostIndex > 0}
                                     canStartNewThread={canStartGeneralNewThreadOnEnvironment(
                                       host.environmentId,
                                     )}

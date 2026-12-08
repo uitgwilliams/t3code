@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>General Host Headers</title>
+    <style>
+      html,
+      body {
+        background: transparent;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        font-family: var(--font-sans, ui-sans-serif, system-ui, sans-serif);
+        color: var(--foreground, CanvasText);
+        -webkit-font-smoothing: antialiased;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      svg {
+        display: block;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      code {
+        font-family: var(--font-mono, ui-monospace, monospace);
+        font-size: 11px;
+      }
+
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px 14px;
+        align-items: center;
+        margin: 0 0 12px;
+        font-size: 12px;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      .seg {
+        display: inline-flex;
+        border: 1px solid var(--border, #3f3f46);
+        border-radius: 8px;
+        overflow: hidden;
+        flex-wrap: wrap;
+      }
+      .seg button {
+        font: inherit;
+        font-size: 12px;
+        border: 0;
+        background: transparent;
+        color: var(--muted-foreground, #a1a1aa);
+        padding: 4px 9px;
+        cursor: pointer;
+      }
+      .seg button + button {
+        border-left: 1px solid var(--border, #3f3f46);
+      }
+      .seg button[aria-pressed="true"] {
+        background: var(--secondary, rgba(255, 255, 255, 0.12));
+        color: var(--secondary-foreground, var(--foreground, CanvasText));
+        font-weight: 500;
+      }
+      .seg button:focus-visible {
+        outline: 2px solid var(--ring, #60a5fa);
+        outline-offset: -2px;
+      }
+
+      .wrap {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+        align-items: stretch;
+      }
+      @media (max-width: 560px) {
+        .wrap {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .col {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .opt-head {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .opt-head h2 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--foreground, CanvasText);
+      }
+      .pill {
+        font-size: 11px;
+        padding: 1px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border, #3f3f46);
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      .pill.rec {
+        color: var(--success, #22c55e);
+        border-color: color-mix(in srgb, var(--success, #22c55e) 45%, transparent);
+      }
+      .opt-sub {
+        margin: 0;
+        flex: 1;
+        font-size: 12px;
+        line-height: 1.4;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+
+      /* Sidebar panel: fixed sidebar tokens per theme toggle */
+      .panel {
+        --sb-bg: #18181b;
+        --sb-fg: #e4e4e7;
+        --sb-muted: #a1a1aa;
+        --sb-border: #2e2e33;
+        --sb-hover: rgba(255, 255, 255, 0.06);
+        --sb-active: rgba(255, 255, 255, 0.09);
+        --sb-chip: rgba(255, 255, 255, 0.07);
+        --ok: #34d399;
+        --warn: #f59e0b;
+        width: 100%;
+        max-width: 256px;
+        background: var(--sb-bg);
+        color: var(--sb-fg);
+        border: 1px solid var(--sb-border);
+        border-radius: 10px;
+        padding: 8px 8px 10px;
+      }
+      [data-theme-mock="light"] .panel {
+        --sb-bg: #fafafa;
+        --sb-fg: #18181b;
+        --sb-muted: #71717a;
+        --sb-border: #e4e4e7;
+        --sb-hover: rgba(0, 0, 0, 0.05);
+        --sb-active: rgba(0, 0, 0, 0.07);
+        --sb-chip: rgba(0, 0, 0, 0.06);
+        --ok: #059669;
+        --warn: #d97706;
+      }
+      .label {
+        font-size: 12px;
+        color: var(--sb-muted);
+        padding: 4px 8px 6px;
+      }
+      ul {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+
+      /* General folder row: h-8 text-sm font-medium */
+      .folder {
+        position: relative;
+        display: flex;
+        align-items: center;
+        height: 32px;
+      }
+      .fbtn {
+        flex: 1;
+        min-width: 0;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 0 8px;
+        border-radius: 6px;
+        font-size: 14px;
+        font-weight: 500;
+        color: color-mix(in srgb, var(--sb-fg) 90%, transparent);
+      }
+      .folder:hover .fbtn,
+      .host-row:hover .hbtn,
+      .trow:hover {
+        background: var(--sb-hover);
+      }
+      .ic3 {
+        width: 12px;
+        height: 12px;
+        flex-shrink: 0;
+        color: var(--sb-muted);
+      }
+      .ic35 {
+        width: 14px;
+        height: 14px;
+        flex-shrink: 0;
+        color: var(--sb-muted);
+      }
+      .rot {
+        transform: rotate(-90deg);
+      }
+      .grow {
+        flex: 1;
+        min-width: 0;
+      }
+
+      /* Nested rail: ms-5.5 border-s ps-1 (unchanged) */
+      .rail {
+        margin-left: 22px;
+        border-left: 1px solid var(--sb-border);
+        padding-left: 4px;
+      }
+
+      /* Host header: h-5.5 text-xs, no after:h-px line */
+      .host-row {
+        position: relative;
+        display: flex;
+        align-items: center;
+        height: 22px;
+        font-size: 12px;
+      }
+      .hbtn {
+        border: 0;
+        background: transparent;
+        font: inherit;
+        text-align: left;
+        outline: none;
+        flex: 1;
+        min-width: 0;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 0 8px;
+        border-radius: 4px;
+        color: var(--sb-muted);
+        cursor: pointer;
+      }
+      .title-slot {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        overflow: hidden;
+      }
+      .htitle {
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .title-slot > .htitle,
+      .optB .chip {
+        flex-shrink: 0;
+        max-width: 100%;
+      }
+      .status {
+        min-width: 0;
+        flex-shrink: 1;
+        font-size: 11px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        color: var(--sb-muted);
+      }
+      .spacer {
+        width: 24px;
+        flex-shrink: 0;
+      }
+      .hbtn:focus-visible {
+        box-shadow: inset 0 0 0 2px var(--ring, #60a5fa);
+      }
+
+      /* Option A: spacing + weight. Groups after the first get pt-2; label font-medium, fg/70 */
+      .optA .hgroup + .hgroup {
+        padding-top: 8px;
+      }
+      .optA .htitle {
+        font-weight: 500;
+        color: color-mix(in srgb, var(--sb-fg) 72%, transparent);
+      }
+      .optA [data-offline] .htitle {
+        color: var(--sb-muted);
+        font-weight: 400;
+      }
+
+      /* Option B: host label as a quiet chip, no extra spacing */
+      .optB .hgroup + .hgroup {
+        padding-top: 2px;
+      }
+      .optB .title-slot {
+        flex: 0 1 auto;
+      }
+      .optB .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+        height: 16px;
+        padding: 0 6px;
+        border-radius: 4px;
+        background: var(--sb-chip);
+        color: var(--sb-fg);
+        opacity: 0.8;
+      }
+      .optB .chip .ic35 {
+        width: 12px;
+        height: 12px;
+      }
+      .optB [data-offline] .chip {
+        opacity: 0.55;
+      }
+      .optB .hbtn-tail {
+        flex: 1;
+      }
+
+      .rings {
+        display: inline-flex;
+        gap: 2px;
+        flex-shrink: 0;
+      }
+      .rings svg {
+        width: 14px;
+        height: 14px;
+      }
+      .rings .w {
+        color: var(--warn);
+      }
+      .rings .s {
+        color: var(--ok);
+      }
+      .count {
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        color: var(--sb-muted);
+        flex-shrink: 0;
+      }
+
+      /* Compose +: absolute right-2, hover/focus-within/coarse reveal */
+      .act {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        right: 8px;
+        display: flex;
+        align-items: center;
+        opacity: 0;
+        pointer-events: none;
+      }
+      .host-row:hover .act,
+      .host-row:focus-within .act,
+      .folder:hover .act,
+      .folder:focus-within .act,
+      .force-hover .act {
+        opacity: 1;
+        pointer-events: auto;
+      }
+      @media (pointer: coarse) {
+        .act {
+          opacity: 1;
+          pointer-events: auto;
+        }
+      }
+      .folder .act {
+        right: 4px;
+      }
+      .ibtn {
+        width: 20px;
+        height: 20px;
+        display: grid;
+        place-items: center;
+        border: 0;
+        padding: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--sb-muted);
+        cursor: pointer;
+      }
+      .ibtn:hover {
+        background: var(--sb-active);
+        color: var(--sb-fg);
+      }
+      .ibtn svg {
+        width: 12px;
+        height: 12px;
+      }
+      .ibtn[disabled] {
+        opacity: 0.4;
+        cursor: default;
+        background: transparent;
+      }
+      .force-hover .hbtn {
+        background: var(--sb-hover);
+      }
+
+      /* Thread rows: h-7, status icon left edge == host chevron left edge */
+      .trow {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        height: 28px;
+        padding: 0 6px 0 8px;
+        border-radius: 6px;
+        font-size: 13px;
+      }
+      .trow.active {
+        background: var(--sb-active);
+        font-weight: 600;
+      }
+      .trow .st {
+        width: 14px;
+        height: 14px;
+        flex-shrink: 0;
+        color: var(--ok);
+      }
+      .trow .t {
+        flex: 1;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .trow .spark {
+        width: 13px;
+        height: 13px;
+        color: #e0845e;
+        flex-shrink: 0;
+      }
+      .trow .age {
+        font-size: 12px;
+        color: var(--sb-muted);
+        flex-shrink: 0;
+      }
+
+      .cap {
+        margin: 2px 0 0;
+        font-size: 11px;
+        line-height: 1.4;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      .notes {
+        margin-top: 14px;
+        border: 1px solid var(--border, #3f3f46);
+        border-radius: var(--radius, 10px);
+        padding: 12px 14px;
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      .notes b {
+        color: var(--foreground, CanvasText);
+        font-weight: 600;
+      }
+      .notes ul {
+        list-style: disc;
+        padding-left: 18px;
+        margin: 4px 0 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="controls" role="group" aria-label="Mockup controls">
+      <span>State</span>
+      <span class="seg" data-ctl="scene">
+        <button type="button" data-v="multi" aria-pressed="true">Multi-host expanded</button>
+        <button type="button" data-v="collapsed" aria-pressed="false">
+          Multi-host collapsed + offline
+        </button>
+        <button type="button" data-v="single" aria-pressed="false">
+          Single-host (server only)
+        </button>
+      </span>
+      <span class="seg" data-ctl="theme">
+        <button type="button" data-v="dark" aria-pressed="true">Dark</button>
+        <button type="button" data-v="light" aria-pressed="false">Light</button>
+      </span>
+      <span class="seg" data-ctl="hover">
+        <button type="button" data-v="off" aria-pressed="true">Rest</button>
+        <button type="button" data-v="on" aria-pressed="false">Hover uit-gwserver</button>
+      </span>
+    </div>
+
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <symbol id="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+      <symbol id="plus" viewBox="0 0 24 24">
+        <path d="M5 12h14" />
+        <path d="M12 5v14" />
+      </symbol>
+      <symbol id="laptop" viewBox="0 0 24 24">
+        <path
+          d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"
+        />
+        <path d="M20.054 15.987H3.973" />
+      </symbol>
+      <symbol id="ring" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /></symbol>
+      <symbol id="check" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="10" />
+        <path d="m9 12 2 2 4-4" />
+      </symbol>
+      <symbol id="dotdash" viewBox="0 0 24 24">
+        <path d="M10.1 2.18a9.93 9.93 0 0 1 3.8 0" />
+        <path d="M17.6 3.71a9.95 9.95 0 0 1 2.69 2.7" />
+        <path d="M21.82 10.1a9.93 9.93 0 0 1 0 3.8" />
+        <path d="M20.29 17.6a9.95 9.95 0 0 1-2.7 2.69" />
+        <path d="M13.9 21.82a9.94 9.94 0 0 1-3.8 0" />
+        <path d="M6.4 20.29a9.95 9.95 0 0 1-2.69-2.7" />
+        <path d="M2.18 13.9a9.93 9.93 0 0 1 0-3.8" />
+        <path d="M3.71 6.4a9.95 9.95 0 0 1 2.7-2.69" />
+        <circle cx="12" cy="12" r="1" />
+      </symbol>
+      <symbol id="spark" viewBox="0 0 24 24">
+        <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9 4.9 19.1" />
+      </symbol>
+    </svg>
+
+    <div class="wrap" id="wrap" data-theme-mock="dark">
+      <section class="col optA" aria-label="Option A">
+        <div class="opt-head">
+          <h2>Option A · Space + weight</h2>
+          <span class="pill rec">Recommended</span>
+        </div>
+        <p class="opt-sub">
+          Delete the line and host icon. Host label goes medium weight at 72% foreground; 8px gap
+          above each host group after the first.
+        </p>
+        <div class="panel" data-panel="A"></div>
+      </section>
+      <section class="col optB" aria-label="Option B">
+        <div class="opt-head">
+          <h2>Option B · Host chip</h2>
+          <span class="pill">Alternative</span>
+        </div>
+        <p class="opt-sub">
+          Delete the line. Host icon + name sit in a quiet 16px chip
+          (<code>bg-sidebar-accent</code>), reading as a tag rather than a row. No extra spacing.
+        </p>
+        <div class="panel" data-panel="B"></div>
+      </section>
+    </div>
+    <p class="cap" id="cap"></p>
+
+    <div class="notes">
+      <b>Shared rule (both options):</b>
+      <ul>
+        <li>
+          Host sub-headers render only when 2+ hosts have General threads at once. With one host
+          (server <i>or</i> MacBook Pro only), <code>SidebarGeneralHostTag</code> is hidden too:
+          <code>v General</code> + threads, nothing on the right.
+        </li>
+        <li>
+          General's <code>+</code> still targets that one host; its tooltip keeps the host name
+          ("New thread on uit-gwserver").
+        </li>
+        <li>
+          Unchanged: no server icon, chevron toggle, collapsed rings + count, w-6 spacer,
+          hover/focus/coarse <code>+</code>, offline label, <code>ms-5.5 border-s</code> rail,
+          thread icon aligned to host chevron. Approved Option A also hides the MacBook Pro /
+          non-server icon on General host sub-headers.
+        </li>
+      </ul>
+    </div>
+
+    <script>
+      const state = { scene: "multi", theme: "dark", hover: "off" };
+      const svg = (id, cls) => `<svg class="${cls}"><use href="#${id}"/></svg>`;
+      const folder = () =>
+        `<li class="folder"><div class="fbtn">${svg("chev", "ic3")}<span class="grow">General</span><span class="spacer"></span></div><span class="act"><button class="ibtn" type="button" aria-label="New thread on uit-gwserver" title="New thread on uit-gwserver">${svg("plus", "")}</button></span></li>`;
+      function hostHeader(opt, h, collapsed) {
+        const icon = opt === "A" || h.kind === "server" ? "" : svg("laptop", "ic35");
+        const title =
+          opt === "B"
+            ? `<span class="chip">${icon}<span class="htitle">${h.label}</span></span>`
+            : `${icon}<span class="htitle">${h.label}</span>`;
+        const status = h.offline ? `<span class="status">Offline · seen 12m ago</span>` : "";
+        const agg = collapsed
+          ? `<span class="rings">${h.rings}</span><span class="count">${h.threads.length}</span>`
+          : "";
+        const force = state.hover === "on" && h.kind === "server" ? " force-hover" : "";
+        const label = h.offline ? `${h.label} is offline` : `New thread on ${h.label}`;
+        return `<div class="host-row${force}" ${h.offline ? "data-offline" : ""}>
+    <button type="button" class="hbtn" aria-expanded="${!collapsed}" data-host="${h.label}">${svg("chev", "ic3" + (collapsed ? " rot" : ""))}
+      <span class="title-slot">${title}${status}</span>${opt === "B" ? '<span class="hbtn-tail"></span>' : ""}${agg}<span class="spacer"></span></button>
+    <span class="act"><button class="ibtn" type="button" aria-label="${label}" title="${label}" ${h.offline ? "disabled" : ""}>${svg("plus", "")}</button></span></div>`;
+      }
+      const thread = (t) =>
+        `<li class="trow${t.active ? " active" : ""}">${svg("ring", "st")}<span class="t">${t.title}</span>${svg("spark", "spark")}<span class="age">${t.age}</span></li>`;
+      const hostsFor = () => {
+        const server = {
+          label: "uit-gwserver",
+          kind: "server",
+          threads: [{ title: "Isgen 343408", age: "2h" }],
+          rings: svg("check", "s"),
+        };
+        const mbp = {
+          label: "uit-gwmbp",
+          kind: "laptop",
+          threads: [{ title: "Unspecified Test Request", age: "now", active: true }],
+          rings: svg("dotdash", "w"),
+        };
+        if (state.scene === "single") return [server];
+        if (state.scene === "collapsed") {
+          mbp.offline = true;
+          mbp.threads.push({ title: "Mac keychain cleanup", age: "1d" });
+        }
+        return [server, mbp];
+      };
+      const collapsedSet = () =>
+        state.scene === "collapsed" ? new Set(["uit-gwserver", "uit-gwmbp"]) : new Set();
+      let userCollapsed = null;
+      function render() {
+        const hosts = hostsFor();
+        const cs = userCollapsed ?? collapsedSet();
+        for (const opt of ["A", "B"]) {
+          let body = "";
+          if (hosts.length < 2) {
+            body = `<li class="rail"><ul>${hosts
+              .flatMap((h) => h.threads)
+              .map(thread)
+              .join("")}</ul></li>`;
+          } else {
+            body = hosts
+              .map(
+                (h) =>
+                  `<li class="rail hgroup">${hostHeader(opt, h, cs.has(h.label))}${cs.has(h.label) ? "" : `<ul>${h.threads.map(thread).join("")}</ul>`}</li>`,
+              )
+              .join("");
+          }
+          document.querySelector(`[data-panel="${opt}"]`).innerHTML =
+            `<div class="label">Projects</div><ul>${folder()}${body}</ul>`;
+        }
+        document.getElementById("wrap").dataset.themeMock = state.theme;
+        document.getElementById("cap").textContent =
+          hosts.length < 2
+            ? "Single host: no host tag on General, no host sub-headers. Identical in A and B."
+            : "Click a host header chevron to collapse/expand it.";
+      }
+      document.addEventListener("click", (e) => {
+        const seg = e.target.closest(".seg button");
+        if (seg) {
+          const ctl = seg.parentElement.dataset.ctl;
+          state[ctl] = seg.dataset.v;
+          if (ctl === "scene") userCollapsed = null;
+          for (const b of seg.parentElement.children)
+            b.setAttribute("aria-pressed", String(b === seg));
+          render();
+          return;
+        }
+        const hb = e.target.closest(".hbtn[data-host]");
+        if (hb) {
+          const s = new Set(userCollapsed ?? collapsedSet());
+          s.has(hb.dataset.host) ? s.delete(hb.dataset.host) : s.add(hb.dataset.host);
+          userCollapsed = s;
+          render();
+        }
+      });
+      render();
+    </script>
+  </body>
+</html>
