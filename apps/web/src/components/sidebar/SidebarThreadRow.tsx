@@ -2696,6 +2696,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         : props.settlementSupported ||
           (variantAction === "settle" &&
             (showSnoozeButton || (isTransitioningRow && hasUnsentDraft)));
+    const reserveTransitioningActions =
+      isTransitioningRow &&
+      hasRightSlotControls &&
+      !jumpHintLabel &&
+      !sortable?.isDragging &&
+      props.sweepAction === null;
+    const transitioningProjectName = isRenaming ? null : props.projectDisplayName;
     return (
       <li
         data-thread-item={threadKey}
@@ -2800,17 +2807,22 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 <T>Regenerating title</T>
               </span>
             ) : null}
-            {isTransitioningRow && props.projectDisplayName && !isRenaming ? (
+            {isTransitioningRow && (transitioningProjectName || reserveTransitioningActions) ? (
               <span
                 className={cn(
-                  "max-w-18 shrink-0 truncate text-xs text-sidebar-muted-foreground",
+                  "max-w-18 shrink-0 truncate text-right text-xs text-sidebar-muted-foreground",
+                  // Keep the title clear of the transparent overlay, including the draft action.
+                  reserveTransitioningActions &&
+                    (hasUnsentDraft && showSnoozeButton && props.settlementSupported
+                      ? "min-w-20"
+                      : "min-w-13.5"),
                   hasRightSlotControls &&
                     !jumpHintLabel &&
                     "group-focus-visible/sidebar-row:opacity-0 group-has-[[data-transitioning-actions]_:focus-visible]/sidebar-row:opacity-0 group-any-hover/sidebar-row:opacity-0",
                   snoozeMenuOpen && "opacity-0",
                 )}
               >
-                {props.projectDisplayName}
+                {transitioningProjectName}
               </span>
             ) : null}
             {dismissSubagentWoke}
@@ -2950,7 +2962,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     className={cn(
                       "pointer-events-none absolute inset-y-0 right-0 flex items-stretch self-stretch opacity-0 transition-opacity has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
                       isTransitioningRow
-                        ? "z-10 w-max rounded-md bg-sidebar group-focus-visible/sidebar-row:pointer-events-auto group-focus-visible/sidebar-row:opacity-100"
+                        ? "z-10 w-max group-focus-visible/sidebar-row:pointer-events-auto group-focus-visible/sidebar-row:opacity-100"
                         : cn(
                             "-mr-2",
                             (rightSlotShowsWoke || showSnoozeButton) &&
