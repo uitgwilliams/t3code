@@ -9270,20 +9270,6 @@
   ],
   "07c842b71b071d03": [["tooltipLead"], ": ", ["title"]],
   "81a0a9e28d128393": "Proces terminala uruchomiony",
-  "156e2b42b0b5133e": [
-    [
-      "count",
-      "plural",
-      {
-        "few": [["count"], " procesy terminala uruchomione. Otwórz terminal"],
-        "many": [["count"], " procesów terminala uruchomionych. Otwórz terminal"],
-        "one": [["count"], " proces terminala uruchomiony. Otwórz terminal"],
-        "other": [["count"], " procesów terminala uruchomionych. Otwórz terminal"]
-      }
-    ]
-  ],
-  "e1d1f5b504ae072f": ["Worktree: ", ["path"], " (", ["branch"], ")"],
-  "391fcf82f628f2a0": ["Worktree: ", ["path"]],
   "b30fabc48dd2052e": [
     "+",
     {

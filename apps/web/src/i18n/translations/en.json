@@ -8238,18 +8238,6 @@
   ],
   "07c842b71b071d03": [["tooltipLead"], ": ", ["title"]],
   "81a0a9e28d128393": "Terminal process running",
-  "156e2b42b0b5133e": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " terminal process running. Open terminal"],
-        "other": [["count"], " terminal processes running. Open terminal"]
-      }
-    ]
-  ],
-  "e1d1f5b504ae072f": ["Worktree: ", ["path"], " (", ["branch"], ")"],
-  "391fcf82f628f2a0": ["Worktree: ", ["path"]],
   "b30fabc48dd2052e": [
     "+",
     {

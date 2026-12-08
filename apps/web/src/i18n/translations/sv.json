@@ -8315,18 +8315,6 @@
   ],
   "07c842b71b071d03": [["tooltipLead"], ": ", ["title"]],
   "81a0a9e28d128393": "Terminalprocess körs",
-  "156e2b42b0b5133e": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " terminalprocess körs. Öppna terminalen"],
-        "other": [["count"], " terminalprocesser körs. Öppna terminalen"]
-      }
-    ]
-  ],
-  "e1d1f5b504ae072f": ["Worktree: ", ["path"], " (", ["branch"], ")"],
-  "391fcf82f628f2a0": ["Worktree: ", ["path"]],
   "b30fabc48dd2052e": [
     "+",
     {

@@ -14,13 +14,12 @@ import {
   type EnvironmentId,
   type ProjectId,
   type PullRequestSummary,
-  type ScopedThreadRef,
   type ThreadLinkedPullRequest,
   type ThreadPullRequestLink,
   type VcsStatusResult,
 } from "@t3tools/contracts";
 import { msg, T, useGT, useMessages, Var, plural, part, select } from "gt-react";
-import { FolderGit2Icon, TerminalIcon } from "lucide-react";
+import { TerminalIcon } from "lucide-react";
 import { m, type MessageResolver } from "../i18n/messages";
 import { useEnvironment, usePrimaryEnvironmentId } from "../state/environments";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
@@ -34,9 +33,9 @@ import {
 } from "@t3tools/client-runtime/thread-pull-requests";
 import { useRender } from "@base-ui/react/use-render";
 import {
+  type AnimationEvent,
   type ComponentType,
   type ReactNode,
-  type AnimationEvent,
   type MouseEvent,
   type ReactElement,
 } from "react";
@@ -46,8 +45,6 @@ import {
   preloadThreadPullRequestsPanel,
 } from "./chat/rightPanelSurfacePreload";
 import { Button } from "./ui/button";
-import { revealThreadTerminal } from "../lib/revealThreadTerminal";
-import { preloadThreadTerminalDrawer } from "./PersistentThreadTerminals";
 
 import { useEnvironmentQuery } from "../state/query";
 import {
@@ -70,7 +67,6 @@ import {
 } from "./Sidebar.logic";
 
 import type { SidebarThreadSummary } from "../types";
-import { formatWorktreePathForDisplay } from "../worktreeCleanup";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 import {
   PULL_REQUEST_STATE_PRESENTATION,
@@ -102,7 +98,7 @@ export interface LinkedThreadPullRequestStatus {
   readonly sourceControlProvider: NonNullable<VcsStatusResult["sourceControlProvider"]>;
 }
 
-export function useLinkedThreadPullRequestWithSupport(
+function useLinkedThreadPullRequestWithSupport(
   environmentId: EnvironmentId | null,
   linkedPullRequest: ThreadLinkedPullRequest | null | undefined,
   enabled: boolean,
@@ -649,7 +645,7 @@ function PullRequestBadge({
 
 type ThreadLinkBadgeSide = "top" | "right";
 
-export function ThreadLinkBadge({
+function ThreadLinkBadge({
   control,
   Icon,
   toneClassName,
@@ -689,9 +685,9 @@ export function ThreadLinkBadge({
 
 // Hover previews stay short: rendering hundreds of rows froze the page and
 // filled the screen. The full list lives in the Linked items tab.
-export const LINKED_ITEMS_PREVIEW_LIMIT = 8;
+const LINKED_ITEMS_PREVIEW_LIMIT = 8;
 
-export function LinkedItemsOverflow({
+function LinkedItemsOverflow({
   hidden,
   onShowAll,
 }: {
@@ -965,94 +961,6 @@ function synchronizeTerminalPulse(event: AnimationEvent<SVGSVGElement>) {
       animation.startTime = 0;
     }
   }
-}
-
-export function ThreadTerminalStatusButton({
-  threadRef,
-  terminalIds,
-  onThreadActivate,
-}: {
-  threadRef: ScopedThreadRef;
-  terminalIds: readonly string[];
-  onThreadActivate: (threadRef: ScopedThreadRef) => void;
-}) {
-  const gt = useGT();
-  const messages = useMessages();
-  const terminalId = terminalIds[0];
-  if (terminalId === undefined) return null;
-  const status = terminalStatusFromRunningIds(terminalIds, messages);
-  const label = gt`${plural(
-    { count: terminalIds.length },
-    {
-      one: part`${{ count: terminalIds.length }} terminal process running. Open terminal`,
-      other: part`${{ count: terminalIds.length }} terminal processes running. Open terminal`,
-    },
-  )}`;
-  return (
-    <SharedTooltipTrigger
-      render={
-        <button
-          type="button"
-          aria-label={label}
-          data-testid={`sidebar-terminal-status-${threadRef.threadId}`}
-          className={cn(
-            "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm outline-none hover:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-            status?.colorClass,
-          )}
-          onPointerEnter={preloadThreadTerminalDrawer}
-          onFocus={preloadThreadTerminalDrawer}
-          onPointerDown={(event) => event.stopPropagation()}
-          onKeyDown={(event) => event.stopPropagation()}
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            revealThreadTerminal(threadRef, terminalId);
-            onThreadActivate(threadRef);
-          }}
-        />
-      }
-      label={label}
-    >
-      <TerminalIcon
-        className="size-3.5 motion-safe:animate-status-pulse"
-        onAnimationStart={synchronizeTerminalPulse}
-      />
-    </SharedTooltipTrigger>
-  );
-}
-
-export function ThreadWorktreeIndicator({
-  thread,
-}: {
-  thread: Pick<SidebarThreadSummary, "id" | "branch" | "worktreePath">;
-}) {
-  const gt = useGT();
-  const worktreePath = thread.worktreePath?.trim();
-  if (!worktreePath) {
-    return null;
-  }
-
-  const displayPath = formatWorktreePathForDisplay(worktreePath);
-  const tooltip = thread.branch
-    ? gt`Worktree: ${{ path: displayPath }} (${{ branch: thread.branch }})`
-    : gt`Worktree: ${{ path: displayPath }}`;
-
-  return (
-    <SharedTooltipTrigger
-      render={
-        <span
-          role="img"
-          aria-label={tooltip}
-          data-testid={`thread-worktree-${thread.id}`}
-          className="inline-flex items-center justify-center"
-        />
-      }
-      side="top"
-      label={tooltip}
-    >
-      <FolderGit2Icon className="size-3.5 shrink-0 text-icon-muted" />
-    </SharedTooltipTrigger>
-  );
 }
 
 function ThreadStatusLabel({

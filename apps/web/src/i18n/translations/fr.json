@@ -8424,18 +8424,6 @@
   ],
   "07c842b71b071d03": [["tooltipLead"], " : ", ["title"]],
   "81a0a9e28d128393": "Processus du terminal en cours",
-  "156e2b42b0b5133e": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " processus de terminal en cours. Ouvrir le terminal"],
-        "other": [["count"], " processus de terminal en cours. Ouvrir le terminal"]
-      }
-    ]
-  ],
-  "e1d1f5b504ae072f": ["Worktree : ", ["path"], " (", ["branch"], ")"],
-  "391fcf82f628f2a0": ["Worktree : ", ["path"]],
   "b30fabc48dd2052e": [
     "+",
     {
