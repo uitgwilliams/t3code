@@ -383,11 +383,14 @@ export function createEnvironmentThreadShellAtoms(input: {
     let value = byEnvironment.get(key);
     if (value === undefined) {
       const shell = presentThreadShell(environmentId, thread, request);
-      // Its own run, background wait or failure outranks work it delegated elsewhere.
-      const ownState =
-        threadRuntimeIsActive(shell.runtime) ||
-        shell.runtime?.status === "idle" ||
-        shell.runtime?.status === "failed";
+      // Its own run, background wait or failure outranks work it delegated elsewhere. A
+      // provider-native subagent's parent record carries no time to compare with its own run, so
+      // any run of its own, finished or not, outranks that record.
+      const ownState = isProviderNativeSubagentThread(thread)
+        ? shell.runtime !== null
+        : threadRuntimeIsActive(shell.runtime) ||
+          shell.runtime?.status === "idle" ||
+          shell.runtime?.status === "failed";
       value = { ...shell, connectionPhase, remoteWorking: remote && !ownState };
       byEnvironment.set(key, value);
     }
@@ -401,13 +404,21 @@ export function createEnvironmentThreadShellAtoms(input: {
     ).pipe(Atom.withLabel(`environment-threads:${environmentId}`)),
   );
 
-  // Parents with a task at work on another connected environment.
+  // Parents with a task at work on another connected environment, and provider-native subagent
+  // threads their parent still lists as at work.
   let previousRemoteWork: ReadonlySet<string> = new Set();
   const remoteWorkAtom = Atom.make((get) => {
     const next = new Set<string>();
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
       if (get(input.connectionPhaseAtom(environmentId)) !== "connected") continue;
       for (const thread of get(environmentThreadsAtom(environmentId))) {
+        if (thread.archivedAt === null) {
+          for (const subagent of thread.activeSubagents ?? []) {
+            if (subagent.childThreadId !== undefined) {
+              next.add(threadKey({ environmentId, threadId: subagent.childThreadId }));
+            }
+          }
+        }
         const parent = thread.delegatedFrom;
         if (
           parent &&

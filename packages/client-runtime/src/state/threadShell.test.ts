@@ -1,6 +1,8 @@
 import {
   EnvironmentId,
+  NodeId,
   ProjectId,
+  ProviderDriverKind,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -166,6 +168,62 @@ describe("v2 thread shell lists", () => {
     });
     expect(registry.get(threads.navigationThreadShellsAtom)).toBe(before);
     expect(registry.get(threads.threadShellsAtom)).toHaveLength(3);
+    dispose();
+    registry.dispose();
+  });
+
+  it("shows a provider-native subagent with no runs as working while its parent lists it", () => {
+    const { registry, threads, snapshotAtom } = makeHarness();
+    const child = {
+      ...v2ThreadShell,
+      id: ThreadId.make("thread:subagent:native"),
+      creationSource: "provider" as const,
+      lineage: {
+        ...v2ThreadShell.lineage,
+        parentThreadId: v2ThreadShell.id,
+        relationshipToParent: "subagent" as const,
+      },
+    };
+    const parent = {
+      ...v2ThreadShell,
+      activeSubagents: [
+        {
+          id: NodeId.make("node:native"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: v2ThreadShell.providerInstanceId,
+          childThreadId: child.id,
+        },
+      ],
+    };
+    const snapshot = { ...v2ShellSnapshot, threads: [parent, child] };
+    registry.set(snapshotAtom(environmentId), snapshot);
+    const childAtom = threads.threadShellAtom({ environmentId, threadId: child.id });
+    const dispose = registry.mount(childAtom);
+    expect(registry.get(childAtom)?.runtime).toBeNull();
+    expect(isThreadWorking(registry.get(childAtom)!)).toBe(true);
+
+    // The parent's streamed update drops the settled subagent.
+    const { activeSubagents: _, ...settledParent } = parent;
+    registry.set(
+      snapshotAtom(environmentId),
+      applyShellStreamEvent(snapshot, {
+        kind: "thread.updated",
+        location: "active",
+        sequence: 1,
+        thread: settledParent,
+      }),
+    );
+    expect(isThreadWorking(registry.get(childAtom)!)).toBe(false);
+
+    // Once the child has a run of its own, that run's state wins over the parent's record.
+    for (const status of ["completed", "interrupted", "cancelled", "failed"] as const) {
+      registry.set(snapshotAtom(environmentId), {
+        ...snapshot,
+        threads: [parent, { ...child, latestRunId: RunId.make("run"), status }],
+      });
+      expect(registry.get(childAtom)?.remoteWorking).toBe(false);
+      expect(isThreadWorking(registry.get(childAtom)!)).toBe(false);
+    }
     dispose();
     registry.dispose();
   });

@@ -2630,6 +2630,8 @@ export const OrchestrationV2ShellActiveSubagent = Schema.Struct({
   driver: ProviderDriverKind,
   providerInstanceId: ProviderInstanceId,
   remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
+  /** A provider-native child thread has no runs; this record is its only working state. */
+  childThreadId: Schema.optional(ThreadId),
 });
 export type OrchestrationV2ShellActiveSubagent = typeof OrchestrationV2ShellActiveSubagent.Type;
 

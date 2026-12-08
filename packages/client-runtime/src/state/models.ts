@@ -184,7 +184,10 @@ function threadRunStatusIsActive(status: ThreadRuntimeSummary["status"]): boolea
 export interface EnvironmentThreadShell {
   readonly environmentId: EnvironmentId;
   readonly connectionPhase?: EnvironmentConnectionPhase | undefined;
-  /** A task it delegated to a linked environment is at work while it has no state of its own. */
+  /**
+   * Work it has no state of its own for is under way: a task it delegated to a linked environment,
+   * or, for a provider-native subagent without runs, its parent's live record of it.
+   */
   readonly remoteWorking?: boolean | undefined;
   readonly id: ThreadId;
   readonly projectId: ProjectId;
