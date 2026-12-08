@@ -888,13 +888,16 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     );
 
     expect(screen.container.querySelectorAll("[data-sidebar-row]")).toHaveLength(5);
-    expect(screen.container.querySelector("svg.lucide-circle")).toBeNull();
+    expect(
+      screen.container.querySelector(
+        `[data-thread-item$=":${projectThread.id}"] svg.lucide-circle`,
+      ),
+    ).not.toBeNull();
     expect(
       screen.container.querySelector(
         `[data-thread-item$=":${workerThread.id}"] svg.lucide-circle-check`,
       ),
     ).not.toBeNull();
-    expect(screen.getByTestId("project-thread-chat-icon").element()).toBeVisible();
     expect(usePrimaryEnvironmentId).not.toHaveBeenCalled();
 
     // Standalone rows without hideHostIcon fall back to reading the default environment.

@@ -2054,9 +2054,8 @@ describe("PM sidebar redesign", () => {
         `[data-sidebar-row="${holderKey}"]`,
       );
       expect(holderRow?.getAttribute("data-sidebar-parent")).toBe(pmKey);
-      expect(
-        holderRow?.querySelector('[data-testid="project-thread-schedule-icon"]'),
-      ).not.toBeNull();
+      expect(holderRow?.querySelector('[role="img"][aria-label="Done"]')).toBeNull();
+      expect(holderRow?.querySelector("svg.lucide-calendar, svg.lucide-message-circle")).toBeNull();
     },
   );
 });

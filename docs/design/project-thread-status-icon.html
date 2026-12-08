@@ -1,0 +1,935 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Project Thread Status</title>
+    <style>
+      :root {
+        --txt: #18181b;
+        --sub: #52525b;
+        --line: #e4e4e7;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --txt: #f4f4f5;
+          --sub: #a1a1aa;
+          --line: #3f3f46;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      .mock {
+        font:
+          13px/1.35 ui-sans-serif,
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          Roboto,
+          sans-serif;
+        color: var(--txt);
+        max-width: 100%;
+        overflow-x: hidden;
+      }
+      .mock svg.defs {
+        position: absolute;
+        width: 0;
+        height: 0;
+      }
+      section {
+        margin: 0 0 18px;
+      }
+      h2 {
+        font-size: 14px;
+        margin: 0 0 2px;
+        font-weight: 650;
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .pill {
+        font-size: 10.5px;
+        font-weight: 600;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: #10b98122;
+        color: #059669;
+        border: 1px solid #10b98155;
+      }
+      .pill.grey {
+        background: transparent;
+        color: var(--sub);
+        border-color: var(--line);
+      }
+      p.cap {
+        margin: 0 0 8px;
+        color: var(--sub);
+        font-size: 12px;
+      }
+      code {
+        font:
+          11.5px ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
+      }
+      .pair {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
+      @media (max-width: 560px) {
+        .pair {
+          grid-template-columns: 1fr;
+        }
+      }
+      .panel {
+        border-radius: 10px;
+        padding: 6px 6px 6px;
+        min-width: 0;
+        border: 1px solid var(--bd);
+      }
+      .dark {
+        --bg: #18181b;
+        --fg: #fafafa;
+        --mut: #a1a1aa;
+        --bd: #27272a;
+        --acc: #27272a;
+        --ok: #34d399;
+        --info: #60a5fa;
+        --kbd: #27272a;
+        --flag: #f59e0b;
+      }
+      .light {
+        --bg: #fafafa;
+        --fg: #18181b;
+        --mut: #71717a;
+        --bd: #e4e4e7;
+        --acc: #f4f4f5;
+        --ok: #047857;
+        --info: #1d4ed8;
+        --kbd: #e4e4e7;
+        --flag: #d97706;
+      }
+      .panel {
+        background: var(--bg);
+        color: var(--fg);
+      }
+      .tag {
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--mut);
+        padding: 0 6px 2px;
+      }
+      .row {
+        height: 32px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 0 6px;
+        border-radius: 6px;
+        min-width: 0;
+        white-space: nowrap;
+      }
+      .row .t {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .row .b {
+        font-weight: 600;
+      }
+      .ic {
+        flex: none;
+        display: block;
+      }
+      .ic.mut {
+        color: var(--mut);
+      }
+      .ic.ok {
+        color: var(--ok);
+      }
+      .ic.info {
+        color: var(--info);
+      }
+      .ic.prov {
+        color: #d97757;
+      }
+      kbd {
+        font:
+          10.5px ui-sans-serif,
+          system-ui,
+          sans-serif;
+        color: var(--mut);
+        background: var(--kbd);
+        border-radius: 4px;
+        padding: 0 4px;
+        line-height: 16px;
+      }
+      .age {
+        color: var(--mut);
+        font-size: 11.5px;
+        min-width: 22px;
+        text-align: right;
+      }
+      .note {
+        font-size: 10px;
+        color: var(--mut);
+        border: 1px solid var(--bd);
+        border-radius: 4px;
+        padding: 0 4px;
+        line-height: 14px;
+        flex: none;
+      }
+      .nest {
+        padding: 0 0 0 0;
+        margin-left: 10px;
+        border-left: 1px solid var(--bd);
+        border-radius: 0;
+      }
+      .nest .rail {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: 1;
+        min-width: 0;
+        height: 32px;
+        padding: 0 6px;
+        margin-left: 4px;
+        border-radius: 6px;
+      }
+      .nest.sel .rail {
+        background: var(--acc);
+      }
+      .lead {
+        width: 14px;
+        height: 14px;
+        flex: none;
+        display: inline-flex;
+        position: relative;
+      }
+      .lead.flag {
+        margin: 0 2px 0 1px;
+      }
+      .lead.flag::after {
+        content: "";
+        position: absolute;
+        inset: -3px;
+        border: 1.5px dashed var(--flag);
+        border-radius: 50%;
+      }
+      .sec {
+        height: 26px;
+        display: flex;
+        align-items: flex-end;
+        padding: 0 6px 4px;
+        font-size: 10.5px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--mut);
+      }
+      .fh.d1 {
+        padding-left: 20px;
+      }
+      .fr {
+        padding-left: 34px;
+      }
+      .foot {
+        border-top: 1px solid var(--line);
+        padding-top: 10px;
+        font-size: 12px;
+        color: var(--sub);
+      }
+      .foot h3 {
+        font-size: 13px;
+        margin: 0 0 4px;
+        color: var(--txt);
+      }
+      .foot ul {
+        margin: 0;
+        padding-left: 18px;
+      }
+      .foot li {
+        margin: 2px 0;
+      }
+      .foot b {
+        color: var(--txt);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="mock">
+      <svg class="defs" aria-hidden="true">
+        <symbol
+          id="i-working"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M10.1 2.182a10 10 0 0 1 3.8 0" />
+          <path d="M13.9 21.818a10 10 0 0 1-3.8 0" />
+          <path d="M17.609 3.721a10 10 0 0 1 2.69 2.7" />
+          <path d="M2.182 13.9a10 10 0 0 1 0-3.8" />
+          <path d="M20.279 17.609a10 10 0 0 1-2.7 2.69" />
+          <path d="M21.818 10.1a10 10 0 0 1 0 3.8" />
+          <path d="M3.721 6.391a10 10 0 0 1 2.7-2.69" />
+          <path d="M6.391 20.279a10 10 0 0 1-2.69-2.7" />
+        </symbol>
+        <symbol
+          id="i-waiting"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M10.1 2.182a10 10 0 0 1 3.8 0" />
+          <path d="M13.9 21.818a10 10 0 0 1-3.8 0" />
+          <path d="M17.609 3.721a10 10 0 0 1 2.69 2.7" />
+          <path d="M2.182 13.9a10 10 0 0 1 0-3.8" />
+          <path d="M20.279 17.609a10 10 0 0 1-2.7 2.69" />
+          <path d="M21.818 10.1a10 10 0 0 1 0 3.8" />
+          <path d="M3.721 6.391a10 10 0 0 1 2.7-2.69" />
+          <path d="M6.391 20.279a10 10 0 0 1-2.69-2.7" />
+          <circle cx="12" cy="12" r="1" />
+        </symbol>
+        <symbol
+          id="i-done"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <circle cx="12" cy="12" r="10" />
+          <path d="m9 12 2 2 4-4" />
+        </symbol>
+        <symbol
+          id="i-doneViewed"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <circle cx="12" cy="12" r="10" />
+        </symbol>
+        <symbol
+          id="i-chat"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
+        </symbol>
+        <symbol
+          id="i-cal"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M8 2v4" />
+          <path d="M16 2v4" />
+          <rect width="18" height="18" x="3" y="4" rx="2" />
+          <path d="M3 10h18" />
+        </symbol>
+        <symbol
+          id="i-chev"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="m6 9 6 6 6-6" />
+        </symbol>
+        <symbol
+          id="i-chevr"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="m9 18 6-6-6-6" />
+        </symbol>
+        <symbol
+          id="i-folder"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path
+            d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+          />
+        </symbol>
+        <symbol
+          id="i-net"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="16" y="16" width="6" height="6" rx="1" />
+          <rect x="2" y="16" width="6" height="6" rx="1" />
+          <rect x="9" y="2" width="6" height="6" rx="1" />
+          <path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3" />
+          <path d="M12 12V8" />
+        </symbol>
+        <symbol
+          id="i-prov"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M12 3v18" />
+          <path d="M3 12h18" />
+          <path d="m5.6 5.6 12.8 12.8" />
+          <path d="m18.4 5.6-12.8 12.8" />
+        </symbol>
+      </svg>
+      <section>
+        <h2>Before <span class="pill grey">main 405ae24220d</span></h2>
+        <p class="cap">
+          PM <code>project_thread</code> rows swap their status for a static
+          <code>MessageCircleIcon</code> / <code>CalendarIcon</code> unless in one of 7 live states.
+          Dashed amber rings mark status that is hidden.
+        </p>
+        <div class="pair">
+          <div class="panel dark">
+            <div class="tag">Dark</div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">Server Setup</span><kbd>⌘4</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic info" width="14" height="14" aria-hidden="true">
+                    <use href="#i-working" /></svg></span
+                ><span class="t">Setup · full gate review PR #770</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">3m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead flag"
+                  ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                    <use href="#i-chat" /></svg></span
+                ><span class="t">Setup schedules</span><span class="note">viewed done</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">1h</span>
+              </div>
+            </div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">G3</span><kbd>⌘6</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead flag"
+                  ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                    <use href="#i-cal" /></svg></span
+                ><span class="t">G3 schedules</span><span class="note">unseen done</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">12m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead flag"
+                  ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                    <use href="#i-chat" /></svg></span
+                ><span class="t">Ad-hoc note thread</span><span class="note">waiting</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">40m</span>
+              </div>
+            </div>
+            <div class="sec">Projects</div>
+            <div class="row fh d0">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-folder" /></svg
+              ><span class="t">General</span>
+            </div>
+            <div class="row fh d1">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-folder" /></svg
+              ><span class="t">uit-gwserver</span>
+            </div>
+            <div class="row fr">
+              <span class="lead"
+                ><svg class="ic ok" width="14" height="14" aria-hidden="true">
+                  <use href="#i-doneViewed" /></svg></span
+              ><span class="t">Aventis 343421</span
+              ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                <use href="#i-prov" /></svg
+              ><span class="age">2h</span>
+            </div>
+            <div class="row fr">
+              <span class="lead"
+                ><svg class="ic info" width="14" height="14" aria-hidden="true">
+                  <use href="#i-working" /></svg></span
+              ><span class="t">Medpanel 342834</span
+              ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                <use href="#i-prov" /></svg
+              ><span class="age">1m</span>
+            </div>
+            <div class="row fr">
+              <span class="lead"
+                ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                  <use href="#i-waiting" /></svg></span
+              ><span class="t">Isgen 343408</span
+              ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                <use href="#i-prov" /></svg
+              ><span class="age">25m</span>
+            </div>
+          </div>
+          <div class="panel light">
+            <div class="tag">Light</div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">Server Setup</span><kbd>⌘4</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic info" width="14" height="14" aria-hidden="true">
+                    <use href="#i-working" /></svg></span
+                ><span class="t">Setup · full gate review PR #770</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">3m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead flag"
+                  ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                    <use href="#i-chat" /></svg></span
+                ><span class="t">Setup schedules</span><span class="note">viewed done</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">1h</span>
+              </div>
+            </div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">G3</span><kbd>⌘6</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead flag"
+                  ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                    <use href="#i-cal" /></svg></span
+                ><span class="t">G3 schedules</span><span class="note">unseen done</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">12m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead flag"
+                  ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                    <use href="#i-chat" /></svg></span
+                ><span class="t">Ad-hoc note thread</span><span class="note">waiting</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">40m</span>
+              </div>
+            </div>
+            <div class="sec">Projects</div>
+            <div class="row fh d0">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-folder" /></svg
+              ><span class="t">General</span>
+            </div>
+            <div class="row fh d1">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-folder" /></svg
+              ><span class="t">uit-gwserver</span>
+            </div>
+            <div class="row fr">
+              <span class="lead"
+                ><svg class="ic ok" width="14" height="14" aria-hidden="true">
+                  <use href="#i-doneViewed" /></svg></span
+              ><span class="t">Aventis 343421</span
+              ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                <use href="#i-prov" /></svg
+              ><span class="age">2h</span>
+            </div>
+            <div class="row fr">
+              <span class="lead"
+                ><svg class="ic info" width="14" height="14" aria-hidden="true">
+                  <use href="#i-working" /></svg></span
+              ><span class="t">Medpanel 342834</span
+              ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                <use href="#i-prov" /></svg
+              ><span class="age">1m</span>
+            </div>
+            <div class="row fr">
+              <span class="lead"
+                ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                  <use href="#i-waiting" /></svg></span
+              ><span class="t">Isgen 343408</span
+              ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                <use href="#i-prov" /></svg
+              ><span class="age">25m</span>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section>
+        <h2>Option A — match Projects folder rows <span class="pill">Recommended</span></h2>
+        <p class="cap">
+          Use <code>folderLeadingStatusIcon</code>: viewed done → open green <b>○</b> (like Aventis
+          343421), unseen done → green <b>✓</b>, waiting → grey dot-dashed (like Isgen 343408).
+          Never-run thread → no icon.
+        </p>
+        <div class="pair">
+          <div class="panel dark">
+            <div class="tag">Dark</div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">Server Setup</span><kbd>⌘4</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic info" width="14" height="14" aria-hidden="true">
+                    <use href="#i-working" /></svg></span
+                ><span class="t">Setup · full gate review PR #770</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">3m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic ok" width="14" height="14" aria-hidden="true">
+                    <use href="#i-doneViewed" /></svg></span
+                ><span class="t">Setup schedules</span><span class="note">= Aventis ○</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">1h</span>
+              </div>
+            </div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">G3</span><kbd>⌘6</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic ok" width="14" height="14" aria-hidden="true">
+                    <use href="#i-done" /></svg></span
+                ><span class="t">G3 schedules</span><span class="note">unseen</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">12m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                    <use href="#i-waiting" /></svg></span
+                ><span class="t">Ad-hoc note thread</span><span class="note">= Isgen</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">40m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"></span><span class="t">New project thread</span
+                ><span class="note">never run</span><span class="age">now</span>
+              </div>
+            </div>
+          </div>
+          <div class="panel light">
+            <div class="tag">Light</div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">Server Setup</span><kbd>⌘4</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic info" width="14" height="14" aria-hidden="true">
+                    <use href="#i-working" /></svg></span
+                ><span class="t">Setup · full gate review PR #770</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">3m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic ok" width="14" height="14" aria-hidden="true">
+                    <use href="#i-doneViewed" /></svg></span
+                ><span class="t">Setup schedules</span><span class="note">= Aventis ○</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">1h</span>
+              </div>
+            </div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">G3</span><kbd>⌘6</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic ok" width="14" height="14" aria-hidden="true">
+                    <use href="#i-done" /></svg></span
+                ><span class="t">G3 schedules</span><span class="note">unseen</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">12m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                    <use href="#i-waiting" /></svg></span
+                ><span class="t">Ad-hoc note thread</span><span class="note">= Isgen</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">40m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"></span><span class="t">New project thread</span
+                ><span class="note">never run</span><span class="age">now</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section>
+        <h2>Option B — match sibling PM subagent rows</h2>
+        <p class="cap">
+          Use <code>leadOrChildStatusIcon</code>: same live states, but any done/idle row shows
+          green <b>✓</b> (no viewed ○ vs unseen ✓ distinction).
+        </p>
+        <div class="pair">
+          <div class="panel dark">
+            <div class="tag">Dark</div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">Server Setup</span><kbd>⌘4</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic info" width="14" height="14" aria-hidden="true">
+                    <use href="#i-working" /></svg></span
+                ><span class="t">Setup · full gate review PR #770</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">3m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic ok" width="14" height="14" aria-hidden="true">
+                    <use href="#i-done" /></svg></span
+                ><span class="t">Setup schedules</span><span class="note">viewed → ✓</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">1h</span>
+              </div>
+            </div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">G3</span><kbd>⌘6</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic ok" width="14" height="14" aria-hidden="true">
+                    <use href="#i-done" /></svg></span
+                ><span class="t">G3 schedules</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">12m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                    <use href="#i-waiting" /></svg></span
+                ><span class="t">Ad-hoc note thread</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">40m</span>
+              </div>
+            </div>
+          </div>
+          <div class="panel light">
+            <div class="tag">Light</div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">Server Setup</span><kbd>⌘4</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic info" width="14" height="14" aria-hidden="true">
+                    <use href="#i-working" /></svg></span
+                ><span class="t">Setup · full gate review PR #770</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">3m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic ok" width="14" height="14" aria-hidden="true">
+                    <use href="#i-done" /></svg></span
+                ><span class="t">Setup schedules</span><span class="note">viewed → ✓</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">1h</span>
+              </div>
+            </div>
+            <div class="row pm">
+              <svg class="ic mut" width="12" height="12" aria-hidden="true">
+                <use href="#i-chev" /></svg
+              ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                <use href="#i-net" /></svg
+              ><span class="t b">G3</span><kbd>⌘6</kbd>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic ok" width="14" height="14" aria-hidden="true">
+                    <use href="#i-done" /></svg></span
+                ><span class="t">G3 schedules</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">12m</span>
+              </div>
+            </div>
+            <div class="row nest">
+              <div class="rail">
+                <span class="lead"
+                  ><svg class="ic mut" width="14" height="14" aria-hidden="true">
+                    <use href="#i-waiting" /></svg></span
+                ><span class="t">Ad-hoc note thread</span
+                ><svg class="ic prov" width="11" height="11" aria-hidden="true">
+                  <use href="#i-prov" /></svg
+                ><span class="age">40m</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+      <div class="foot">
+        <h3>Scope &amp; edge cases</h3>
+        <ul>
+          <li>
+            Removes both fallbacks on <code>nestedHub.kind === "project_thread"</code> —
+            <code>project-thread-chat-icon</code> (<code>MessageCircleIcon</code>) and
+            <code>project-thread-schedule-icon</code> (<code>CalendarIcon</code>) — in
+            <code>SidebarThreadRow.tsx:2520-2545</code>.
+          </li>
+          <li>
+            Every state renders its normal icon, nothing special-cased: working, waiting, input,
+            approval, request, failed, limited, woke (click to dismiss), connecting/offline, unseen
+            <code>done</code>, viewed <code>doneViewed</code>.
+          </li>
+          <li>
+            Schedule holders lose the calendar glyph; the title (“… schedules”) still identifies
+            them.
+          </li>
+          <li>
+            Web only: neither <code>apps/mobile</code> nor <code>apps/mobile-nitro</code> renders
+            these icons.
+          </li>
+        </ul>
+      </div>
+    </div>
+  </body>
+</html>
