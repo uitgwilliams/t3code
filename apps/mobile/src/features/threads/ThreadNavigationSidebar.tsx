@@ -542,7 +542,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       case "v2-shelf-spacer":
         return <ThreadListV2ShelfSpacer store={shelfAnchor.store} />;
       case "v2-section":
-        return <ThreadListV2SectionHeading pane="sidebar" />;
+        return <ThreadListV2SectionHeading pane="sidebar" afterLead={item.afterLead} />;
       case "v2-pending": {
         const pendingScopeKey = scopedProjectKey(
           item.pendingTask.environmentId,

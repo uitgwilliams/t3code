@@ -870,6 +870,17 @@ describe("thread drag destinations", () => {
         assignments,
       });
       expect(pending.orderedIds).toEqual([ids[3], ids[0], ids[1], ids[2]]);
+      const rendered = buildThreadListV2Items({
+        threads: ordered,
+        pendingOrder: pending,
+        environmentId: null,
+        searchQuery: "",
+        now: NOW,
+      });
+      expect(rendered.items.map(({ thread }) => `${thread.environmentId}:${thread.id}`)).toEqual(
+        pending.orderedIds,
+      );
+      expect(rendered.items.every((item) => item.pinned && item.variant === "slim")).toBe(true);
       const field = section === "pinned" ? "pinOrderKey" : "activeOrderKey";
       const confirmed = ordered.map((row) => ({
         ...row,

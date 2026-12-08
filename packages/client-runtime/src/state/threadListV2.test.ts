@@ -35,7 +35,7 @@ describe("buildThreadListV2Items", () => {
     });
 
     expect(layout.items.map((item) => [item.thread.id, item.variant, item.pinned])).toEqual([
-      [pinned!.id, "card", true],
+      [pinned!.id, "slim", true],
       [active!.id, "card", false],
       [working!.id, "card", false],
       [settledOpen!.id, "slim", false],

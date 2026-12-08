@@ -109,6 +109,7 @@ import {
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
 
 import {
+  ArrowLeftRightIcon,
   CheckIcon,
   ChevronDownIcon,
   FolderIcon,
@@ -4622,10 +4623,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         );
                         const nested =
                           nestedUnderLeadTitle !== undefined || nestedHub !== undefined;
-                        const isCard =
-                          section === "active" || section === "pinned" || section === "working";
+                        const isCard = section === "active" || section === "working";
                         const rowVariant = leadDetails
-                          ? isCard
+                          ? isCard || section === "pinned"
                             ? "card"
                             : "folder-multiline"
                           : nested
@@ -5163,7 +5163,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           continue;
                         }
                         switch (item.marker) {
-                          case "pinned-header":
+                          case "pinned-header": {
                             if (pmThreads.length > 0) {
                               items.push(
                                 <SidebarPmList
@@ -5203,26 +5203,42 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 </SidebarPmList>,
                               );
                             }
+                            const showTransitioningHeading =
+                              from === null && (pinnedThreads.length > 0 || hasPinnedFolders);
+                            if (showTransitioningHeading && pmThreads.length > 0) {
+                              items.push(
+                                <li
+                                  key="transitioning-divider"
+                                  aria-hidden="true"
+                                  className="mx-2 my-1.5 h-px list-none bg-sidebar-border"
+                                />,
+                              );
+                            }
+                            const transitioningLabel = gt({
+                              context: "sidebar section",
+                            })`Transitioning`;
                             items.push(
                               <SidebarDragBoundary
                                 key="pinned-header"
                                 marker="pinned-header"
-                                label={gt({ context: "sidebar section" })`Pinned`}
+                                label={transitioningLabel}
                                 visible={from !== null}
                                 isDropTarget={dragTargetSection === "pinned"}
                               />,
                             );
-                            if (from === null && (pinnedThreads.length > 0 || hasPinnedFolders)) {
+                            if (showTransitioningHeading) {
                               items.push(
                                 <li
                                   key="pinned-section-heading"
-                                  className="list-none px-2 pt-1.5 pb-1 text-xs font-medium text-sidebar-muted-foreground"
+                                  className="flex list-none items-center gap-1.5 px-2 pt-1.5 pb-1 text-xs font-medium text-sidebar-muted-foreground"
                                 >
-                                  {gt({ context: "sidebar section" })`Pinned`}
+                                  <ArrowLeftRightIcon aria-hidden className="size-3 shrink-0" />
+                                  {transitioningLabel}
                                 </li>,
                               );
                             }
                             break;
+                          }
                           case "pinned-divider":
                             renderFolders("pinned");
                             items.push(

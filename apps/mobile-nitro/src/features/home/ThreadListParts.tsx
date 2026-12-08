@@ -25,7 +25,7 @@ export function ThreadListSectionHeading() {
       color={theme.muted}
       layout={{ marginTop: 8, marginBottom: 4, marginLeft: 12 }}
     >
-      {m(msg({ context: "sidebar section" })`Pinned`)}
+      {m(msg({ context: "sidebar section" })`Transitioning`)}
     </Text>
   );
 }

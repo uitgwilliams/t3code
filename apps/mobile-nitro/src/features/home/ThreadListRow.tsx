@@ -1118,6 +1118,7 @@ function ThreadListRowView(props: ThreadRowData) {
   const triageOnly = !denied && !canOperate;
 
   const leadKind = item.item.leadKind;
+  const actionVariant = item.item.pinned ? "card" : variant;
   const status =
     leadKind !== undefined
       ? resolveThreadListV2LeadStatus(thread)
@@ -1134,7 +1135,7 @@ function ThreadListRowView(props: ThreadRowData) {
     return {
       snoozeGateNow,
       actions: resolveThreadListV2SwipeActions({
-        variant,
+        variant: actionVariant,
         settlementSupported: context.settlementSupported,
         snoozeSupported: context.snoozeSupported,
         snoozable: canSnooze(thread, { now: snoozeGateNow }),
@@ -1311,7 +1312,7 @@ function ThreadListRowView(props: ThreadRowData) {
     const snoozeEntries = resolveSnoozeMenu(swipeActions, snoozeGateNow)?.entries ?? [];
     const menu = threadRowMenu({
       thread,
-      variant,
+      variant: actionVariant,
       snoozed: snoozedRow,
       context,
       regenerating,
