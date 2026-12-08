@@ -4806,6 +4806,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               key={key}
                               parent={thread}
                               parentDepth={parentDepth}
+                              generalHost={generalHost}
                               display={display}
                               onToggle={() => toggleSubagentGroup(key)}
                               onToggleShowAll={() => toggleSubagentShowAll(key)}
@@ -4819,7 +4820,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   undefined,
                                   undefined,
                                   true,
-                                  sidebarSubagentOptions(node, parentDepth),
+                                  { ...sidebarSubagentOptions(node, parentDepth), generalHost },
                                 )
                               }
                             />

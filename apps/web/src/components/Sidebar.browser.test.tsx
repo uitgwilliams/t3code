@@ -6171,6 +6171,18 @@ describe("ordinary thread subagents in the sidebar", () => {
         "[data-testid=sidebar-thread-marker] .lucide-message-circle",
       )!;
       expect(parentIcon.getBoundingClientRect().left).toBe(leafIcon.getBoundingClientRect().left);
+      if (layout === "single General") {
+        const pmMarker = row(pm).querySelector<HTMLElement>(
+          '[role="img"][aria-label^="Project lead"]',
+        )!;
+        expect(parentIcon.getBoundingClientRect().left).toBe(pmMarker.getBoundingClientRect().left);
+      }
+      if (layout !== "Project") {
+        expect(row(worker).getBoundingClientRect().left + 8).toBe(
+          parentIcon.getBoundingClientRect().left + 5,
+        );
+        expect(row(worker).closest("li")?.querySelectorAll(".border-s")).toHaveLength(0);
+      }
       expect(parentTitle.element().getBoundingClientRect().left).toBe(
         leafTitle.element().getBoundingClientRect().left,
       );

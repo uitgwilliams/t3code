@@ -9,6 +9,7 @@ import { useSidebarThreadFamily } from "./useSidebarThreadFamily";
 export function SidebarThreadSubagentGroup(props: {
   readonly parent: LeadThread;
   readonly parentDepth: number;
+  readonly generalHost?: { readonly online: boolean; readonly indent: boolean } | undefined;
   readonly display: VisibleThreadSubagents;
   readonly onToggle: () => void;
   readonly onToggleShowAll: () => void;
@@ -77,6 +78,7 @@ export function SidebarThreadSubagentGroup(props: {
           onToggleShowAll={props.onToggleShowAll}
           ringsTestId="sidebar-subagent-more-rings"
           depth={props.parentDepth + 1}
+          generalHost={props.generalHost}
         />
       ) : null}
     </>

@@ -722,6 +722,7 @@ export interface SidebarNestedHubOptions {
   readonly kind: "subagent" | "project_thread" | "general_thread";
   readonly depth: number;
   readonly indentGeneralHost?: boolean;
+  readonly generalHost?: { readonly indent: boolean } | undefined;
   readonly isInProcessSubagent?: boolean;
   readonly finished?: boolean;
   readonly awaitingSettle?: boolean;
@@ -2030,7 +2031,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <span
       aria-hidden
       data-testid="sidebar-thread-marker"
-      className="relative isolate mr-0.5 inline-flex size-4 shrink-0 items-center justify-center text-sidebar-foreground"
+      className="relative isolate ml-0.5 mr-0.5 inline-flex size-4 shrink-0 items-center justify-center text-sidebar-foreground"
     >
       <MessageCircleIcon className="size-4" />
       {providerEntry !== null ? (
@@ -2299,10 +2300,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {...(fileDropHandlers ?? {})}
         className={cn(
           "ms-5.5 list-none border-s border-sidebar-border ps-1 [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)]",
+          props.nestedHub?.generalHost?.indent && "ms-[calc(--spacing(11)+5px)]",
           sortable?.isDragging && "relative z-20",
         )}
       >
-        {sidebarNestedRails(nestedRowContent, visualDepth)}
+        {sidebarNestedRails(nestedRowContent, visualDepth - (props.nestedHub?.generalHost ? 1 : 0))}
       </li>
     );
   }

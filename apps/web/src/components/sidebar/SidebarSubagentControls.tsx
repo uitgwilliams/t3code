@@ -77,13 +77,19 @@ export function SidebarSubagentMore(props: {
   readonly onToggleShowAll: () => void;
   readonly ringsTestId: string;
   readonly depth?: number;
+  readonly generalHost?: { readonly indent: boolean } | undefined;
 }) {
   const gt = useGT();
   const { hiddenCount, canShowLess, hiddenLiveCounts, hiddenMemberStates } = props.display;
   const showMore = hiddenCount > 0;
   if (!showMore && !canShowLess) return null;
   return (
-    <li className="ms-5.5 list-none border-s border-sidebar-border ps-1">
+    <li
+      className={cn(
+        "ms-5.5 list-none border-s border-sidebar-border ps-1",
+        props.generalHost?.indent && "ms-[calc(--spacing(11)+5px)]",
+      )}
+    >
       {sidebarNestedRails(
         <button
           type="button"
@@ -118,7 +124,7 @@ export function SidebarSubagentMore(props: {
             />
           ) : null}
         </button>,
-        props.depth ?? 1,
+        (props.depth ?? 1) - (props.generalHost ? 1 : 0),
       )}
     </li>
   );
