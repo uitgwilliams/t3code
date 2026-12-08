@@ -5121,13 +5121,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           if (hasProjectFolders || unfolderedActiveThreads.length > 0) {
                             items.push(
                               <li
-                                key="projects-section-heading"
+                                key="threads-section-heading"
                                 className={cn(
                                   "list-none px-2 pb-1 text-xs font-medium text-sidebar-muted-foreground",
                                   pinnedThreads.length + pmThreads.length > 0 ? "pt-2.5" : "pt-1.5",
                                 )}
                               >
-                                {gt({ context: "sidebar section" })`Projects`}
+                                {gt({ context: "sidebar section" })`Threads`}
                               </li>,
                             );
                           }
