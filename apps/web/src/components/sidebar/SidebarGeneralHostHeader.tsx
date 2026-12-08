@@ -8,7 +8,6 @@ import { cn } from "~/lib/utils";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { environmentPresentations } from "../../state/presentation";
 import { useUiStateStore } from "../../uiStateStore";
-import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { type GeneralHostSection } from "./generalFolder.logic";
@@ -68,32 +67,11 @@ function useGeneralHostConnection(host: GeneralHostSection) {
   return { offline: connectionState === "offline", connectionStatusLabel };
 }
 
-export function SidebarGeneralHostTag({ id, host }: { id: string; host: GeneralHostSection }) {
-  const { offline, connectionStatusLabel } = useGeneralHostConnection(host);
-  return (
-    <span
-      id={id}
-      data-testid="sidebar-general-host-tag"
-      data-offline={offline ? "true" : undefined}
-      className="flex max-w-[60%] min-w-0 items-center gap-1.5 text-xs text-sidebar-muted-foreground"
-    >
-      <span className={cn("min-w-0 truncate", connectionStatusLabel !== null && "max-w-1/4")}>
-        {host.label}
-      </span>
-      {connectionStatusLabel !== null ? (
-        <>
-          {" "}
-          <span className="min-w-0 shrink truncate text-2xs">{connectionStatusLabel}</span>
-        </>
-      ) : null}
-    </span>
-  );
-}
-
 export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(props: {
   rowId: string;
   parentRowId: string;
   host: GeneralHostSection;
+  hasTopGap: boolean;
   onToggle: () => void;
   canStartNewThread: boolean;
   onNewThread: (environmentId: EnvironmentId) => void;
@@ -130,7 +108,10 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
       data-testid="sidebar-general-host-header"
       data-environment-id={host.environmentId}
       data-offline={offline ? "true" : undefined}
-      className="ms-5.5 list-none border-s border-sidebar-border ps-1"
+      className={cn(
+        "ms-5.5 list-none border-s border-sidebar-border ps-1",
+        props.hasTopGap && "pt-2",
+      )}
     >
       <div className="group/general-host relative flex h-5.5 items-center text-xs">
         <button
@@ -149,18 +130,19 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
               collapsed && "-rotate-90",
             )}
           />
-          {host.machineKind !== "server" ? (
-            <EnvironmentMachineIcon
-              kind={host.machineKind}
-              aria-hidden
-              className="size-3.5 shrink-0 text-sidebar-muted-foreground"
-            />
-          ) : null}
           <span
             data-aggregate-title-slot
-            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-sidebar-muted-foreground after:h-px after:min-w-2 after:flex-1 after:bg-sidebar-border"
+            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
           >
-            <span data-aggregate-title className="min-w-0 truncate">
+            <span
+              data-aggregate-title
+              className={cn(
+                "min-w-0 truncate",
+                offline
+                  ? "font-normal text-sidebar-muted-foreground"
+                  : "font-medium text-sidebar-foreground/72",
+              )}
+            >
               {host.label}
             </span>
             {connectionStatusLabel !== null ? (

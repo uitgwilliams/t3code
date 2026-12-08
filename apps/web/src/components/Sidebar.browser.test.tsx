@@ -2478,7 +2478,7 @@ describe("PM sidebar hub", () => {
       .not.toBeInTheDocument();
   });
 
-  it("puts a sole active host on the General folder and composes on that host", async () => {
+  it("keeps the General folder plain and composes on its sole active host", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -2670,9 +2670,9 @@ describe("PM sidebar hub", () => {
     expect(
       screen.container.querySelector('[data-testid="sidebar-general-host-header"]'),
     ).toBeNull();
-    const hostTag = screen.getByTestId("sidebar-general-host-tag");
-    await expect.element(hostTag).toHaveTextContent("MacBook");
-    const generalToggle = hostTag.element().closest("button")!;
+    await expect.element(screen.getByTestId("sidebar-general-host-tag")).not.toBeInTheDocument();
+    const generalToggle = screen.getByRole("button", { name: "General", exact: true }).element();
+    expect(generalToggle.querySelector("svg.lucide-laptop")).toBeNull();
     const generalRow = screen.getByText(activeMacThread.title, { exact: true }).element();
     const projectRow = screen.getByText(bitlockerThread.title, { exact: true }).element();
     const generalTreeRow = generalRow.closest("[data-sidebar-row]")!;
@@ -2685,7 +2685,7 @@ describe("PM sidebar hub", () => {
     await generalCompose.click({ force: true });
     expect(handleNewThread).toHaveBeenLastCalledWith(scopeProjectRef(macEnv, macGeneral.id));
 
-    // Settling the last active General thread removes the host tag.
+    // Settling the last active General thread restores default-host compose.
     vi.mocked(useQuietThreadShells).mockReturnValue([
       settledGeneralThread,
       {
@@ -2703,10 +2703,12 @@ describe("PM sidebar hub", () => {
         </SidebarProvider>
       </AppAtomRegistryProvider>,
     );
-    await expect.element(hostTag).not.toBeInTheDocument();
+    await expect.element(screen.getByTestId("sidebar-general-host-tag")).not.toBeInTheDocument();
+    await generalCompose.click({ force: true });
+    expect(handleNewThread).toHaveBeenLastCalledWith(scopeProjectRef(serverEnv, serverGeneral.id));
   });
 
-  it("keeps the offline cue and title visible for a sole host in a narrow sidebar", async () => {
+  it("keeps the General title visible for a sole offline host in a narrow sidebar", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -2720,9 +2722,6 @@ describe("PM sidebar hub", () => {
       __setClientSettingsForTests(previousSettings);
     });
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
-
-    vi.mocked(useNowMinute).mockReturnValue("2026-11-30T19:00");
-    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
 
     const generalProject = { ...project("general-solo"), title: "General" };
     const alphaProject = { ...project("alpha-repo"), title: "Alpha" };
@@ -2784,25 +2783,14 @@ describe("PM sidebar hub", () => {
     expect(
       screen.container.querySelector('[data-testid="sidebar-general-host-header"]'),
     ).toBeNull();
-    const hostTag = screen.getByTestId("sidebar-general-host-tag");
-    await expect.element(hostTag).toHaveAttribute("data-offline", "true");
-    expect(hostTag.element().textContent).toContain(hostLabel);
+    await expect.element(screen.getByTestId("sidebar-general-host-tag")).not.toBeInTheDocument();
     const generalToggle = screen.getByRole("button", { name: "General", exact: true });
     const generalTitle = generalToggle.element().querySelector("[data-aggregate-title]")!;
-    const offlineCue = screen.getByText("Offline · seen 2h ago", { exact: true }).element();
-    const offlineText = document.createRange();
-    offlineText.setStart(offlineCue.firstChild!, 0);
-    offlineText.setEnd(offlineCue.firstChild!, "Offline".length);
-    const expectTitleAndOfflineCueToFit = () => {
-      expect(generalToggle.element().getBoundingClientRect().width).toBeLessThanOrEqual(240);
+    const expectTitleToFit = () => {
       expect(generalTitle.clientWidth).toBeGreaterThan(0);
       expect(generalTitle.clientWidth).toBe(generalTitle.scrollWidth);
-      expect(offlineCue.clientWidth).toBeGreaterThan(offlineText.getBoundingClientRect().width);
     };
-    expectTitleAndOfflineCueToFit();
-    await expect
-      .element(screen.getByRole("button", { name: `New chat on ${hostLabel}` }))
-      .not.toBeInTheDocument();
+    expectTitleToFit();
     await expect
       .element(screen.getByRole("button", { name: "New thread in General" }))
       .toBeDisabled();
@@ -2819,7 +2807,7 @@ describe("PM sidebar hub", () => {
         { timeout: 2_000 },
       )
       .toBeVisible();
-    expectTitleAndOfflineCueToFit();
+    expectTitleToFit();
   });
 
   it("shows Connecting and Reconnecting on General host headers instead of Offline until disconnected", async () => {
@@ -2946,6 +2934,9 @@ describe("PM sidebar hub", () => {
     const offlineHeader = headerFor(offlineEnv);
     expect(offlineHeader.textContent).toContain("Offline · seen 2h ago");
     expect(offlineHeader.getAttribute("data-offline")).toBe("true");
+    const offlineTitle = offlineHeader.querySelector("[data-aggregate-title]")!;
+    expect(offlineTitle.classList).toContain("font-normal");
+    expect(offlineTitle.classList).toContain("text-sidebar-muted-foreground");
   });
 
   it("keeps exactly one General block when an archived General project has an active chat", async () => {
@@ -3022,9 +3013,7 @@ describe("PM sidebar hub", () => {
     expect(
       screen.container.querySelector('[data-testid="sidebar-general-host-header"]'),
     ).toBeNull();
-    await expect
-      .element(screen.getByTestId("sidebar-general-host-tag"))
-      .toHaveTextContent("MacBook");
+    await expect.element(screen.getByTestId("sidebar-general-host-tag")).not.toBeInTheDocument();
     await expect
       .element(screen.getByText("Archived mac active chat", { exact: true }))
       .toBeVisible();
@@ -5539,6 +5528,21 @@ describe("sidebar folder and General host nesting", () => {
       generalToggle.getAttribute("data-sidebar-row"),
     );
 
+    expect(getComputedStyle(serverHostLi).paddingTop).toBe("0px");
+    expect(getComputedStyle(macHostLi).paddingTop).toBe("8px");
+    for (const toggle of [serverToggle, macToggle]) {
+      const titleSlot = toggle.querySelector("[data-aggregate-title-slot]")!;
+      const title = titleSlot.querySelector("[data-aggregate-title]")!;
+      expect([...titleSlot.classList].some((className) => className.startsWith("after:"))).toBe(
+        false,
+      );
+      expect(toggle.querySelectorAll("svg")).toHaveLength(1);
+      expect(toggle.querySelector("svg.lucide-chevron-down")).not.toBeNull();
+      expect(getComputedStyle(title).fontWeight).toBe("500");
+      expect(title.classList).toContain("text-sidebar-foreground/72");
+    }
+    expect(appCss).toContain(String.raw`.text-sidebar-foreground\/72`);
+
     const serverTitle = screen.getByText(serverWorking.title, { exact: true }).element();
     const projectTitle = screen.getByText(bitlockerWorking.title, { exact: true }).element();
     const serverThreadRow = serverTitle.closest<HTMLElement>("[data-sidebar-row]")!;
@@ -5624,6 +5628,7 @@ describe("sidebar folder and General host nesting", () => {
       const compose = host.querySelector('[data-testid="sidebar-general-host-new-thread"]')!;
       const before = count.getBoundingClientRect();
       await userEvent.hover(host.querySelector("button[data-sidebar-row]")!);
+      expect(getComputedStyle(compose.parentElement!).opacity).toBe("1");
       expect(rings.getBoundingClientRect().right).toBeLessThanOrEqual(before.left);
       expect(before.right).toBeLessThanOrEqual(compose.getBoundingClientRect().left);
       expect(count.getBoundingClientRect().x).toBe(before.x);
@@ -5832,11 +5837,6 @@ describe("sidebar folder and General host nesting", () => {
     )!;
     expect(macRow.querySelector('[role="img"][aria-label="MacBook"]') !== null).toBe(automatic);
     expect(serverRow.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
-    expect(hostHeaders[automatic ? 1 : 0]!.querySelector("svg.lucide-laptop")).not.toBeNull();
-    expect(hostHeaders[automatic ? 0 : 1]!.querySelector("svg.lucide-server")).toBeNull();
-    expect(hostHeaders[1]!.querySelector("[data-aggregate-title-slot]")?.className).toContain(
-      "text-sidebar-muted-foreground",
-    );
   });
 
   it("creates scratch on the reachable fallback host when the sole active General host is offline", async () => {
