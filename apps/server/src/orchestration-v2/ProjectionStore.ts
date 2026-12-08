@@ -634,6 +634,8 @@ export interface ActiveShellIndexEntry extends Pick<
   readonly mayBeLive: boolean;
   /** Whether it delegated a task to a linked environment, whose clients nest that task under it. */
   readonly hasRemoteTasks: boolean;
+  /** A provider-native subagent its parent lists as at work; it has no run to say so itself. */
+  readonly activeNativeSubagent: boolean;
 }
 
 /** What thread listings filter and order an active thread by, without building its shell. */
@@ -12255,6 +12257,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         readonly pinned_at: string | null;
         readonly pin_order_key: string | null;
         readonly snoozed_until: string | null;
+        readonly active_native_subagent: number;
         readonly may_be_live: number;
         readonly has_remote_tasks: number;
       }>`
@@ -12284,7 +12287,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             WHERE subagent.origin = 'app_owned'
               AND subagent.child_thread_id IS NULL
               AND json_type(subagent.payload_json, '$.remoteChild') = 'object'
-          ) AS has_remote_tasks
+          ) AS has_remote_tasks,
+          -- Through the child_thread_id index, and only for subagent rows.
+          CASE WHEN ${indexedField("$.lineage.relationshipToParent")} = 'subagent'
+            THEN EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_subagents native
+              WHERE native.child_thread_id = t.thread_id
+                AND native.origin = 'provider_native'
+                AND native.status IN ('pending', 'running', 'waiting')
+            )
+            ELSE 0 END AS active_native_subagent
         FROM orchestration_v2_projection_threads t
         WHERE t.deleted_at IS NULL
           AND t.archived_at IS NULL
@@ -12313,6 +12325,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         snoozedUntil: row.snoozed_until === null ? null : DateTime.makeUnsafe(row.snoozed_until),
         mayBeLive: row.may_be_live === 1,
         hasRemoteTasks: row.has_remote_tasks === 1,
+        activeNativeSubagent: row.active_native_subagent === 1,
       }));
     }, Effect.mapError(shellSnapshotReadError));
 

@@ -383,11 +383,14 @@ export function createEnvironmentThreadShellAtoms(input: {
     let value = byEnvironment.get(key);
     if (value === undefined) {
       const shell = presentThreadShell(environmentId, thread, request);
-      // Its own run, background wait or failure outranks work it delegated elsewhere.
-      const ownState =
-        threadRuntimeIsActive(shell.runtime) ||
-        shell.runtime?.status === "idle" ||
-        shell.runtime?.status === "failed";
+      // Its own run, background wait or failure outranks work it delegated elsewhere. A
+      // provider-native subagent's parent record carries no time to compare with its own run, so
+      // any run of its own, finished or not, outranks that record.
+      const ownState = isProviderNativeSubagentThread(thread)
+        ? shell.runtime !== null
+        : threadRuntimeIsActive(shell.runtime) ||
+          shell.runtime?.status === "idle" ||
+          shell.runtime?.status === "failed";
       value = { ...shell, connectionPhase, remoteWorking: remote && !ownState };
       byEnvironment.set(key, value);
     }

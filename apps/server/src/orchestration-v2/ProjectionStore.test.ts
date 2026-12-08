@@ -50,7 +50,7 @@ import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { loadSubscriberShellSnapshot } from "./ShellStream.ts";
+import { loadSubscriberShellSnapshot, omitIdleSubagentShells } from "./ShellStream.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import {
   buildBoundedThreadProjection,
@@ -15537,6 +15537,108 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.isFalse(selExpandedIds.has(String(selSubstantive.itemId)));
         assert.isFalse(selExpandedIds.has(String(selSignoff.itemId)));
       }),
+  );
+  it.effect("trimmed snapshots keep a running provider-native child that has no runs", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = DateTime.makeUnsafe("2026-10-08T12:00:00.000Z");
+      const parentId = ThreadId.make("thread:native-trim:parent");
+      const childId = ThreadId.make("thread:subagent:native-trim:child");
+      const idleId = ThreadId.make("thread:subagent:native-trim:idle");
+      const nodeId = NodeId.make("node:native-trim");
+      let seq = 0;
+      const createThread = (id: ThreadId, parentThreadId: ThreadId | null) =>
+        store.apply({
+          id: EventId.make(`event:native-trim:${++seq}`),
+          type: "thread.created",
+          threadId: id,
+          occurredAt: now,
+          payload: {
+            createdBy: parentThreadId === null ? "user" : "agent",
+            creationSource: parentThreadId === null ? "web" : "provider",
+            id,
+            projectId: ProjectId.make("project:native-trim"),
+            title: id,
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              parentThreadId,
+              relationshipToParent: parentThreadId === null ? null : "subagent",
+              rootThreadId: parentId,
+            },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+      const updateSubagent = (status: "running" | "completed") =>
+        store.apply({
+          id: EventId.make(`event:native-trim:${++seq}`),
+          type: "subagent.updated",
+          threadId: parentId,
+          nodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: nodeId,
+            threadId: parentId,
+            runId: null,
+            parentNodeId: NodeId.make("node:native-trim:parent"),
+            origin: "provider_native",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: childId,
+            nativeTaskRef: null,
+            prompt: "Research",
+            title: "Researcher",
+            model: null,
+            status,
+            result: null,
+            startedAt: now,
+            completedAt: status === "completed" ? now : null,
+            updatedAt: now,
+          },
+        });
+      const trimmedIds = Effect.gen(function* () {
+        const { snapshot } = yield* loadSubscriberShellSnapshot({
+          sql,
+          listShellIndex: store.listActiveShellIndex(),
+          readThreads: (threadIds) =>
+            store.readShellSnapshot({ location: "active", ...(threadIds && { threadIds }) }),
+          listProjects: Effect.succeed([]),
+          latestSequence: Effect.succeed(seq),
+          options: { omitIdleSubagents: true, omitOlderSettled: false },
+        });
+        const full = (yield* store.getShellSnapshot()).threads;
+        const ids = (threads: ReadonlyArray<OrchestrationV2ThreadShell>) =>
+          threads.flatMap((thread) =>
+            thread.id === childId || thread.id === idleId ? [thread.id] : [],
+          );
+        return [ids(snapshot.threads), ids(omitIdleSubagentShells(full))];
+      });
+
+      yield* createThread(parentId, null);
+      yield* createThread(childId, parentId);
+      yield* createThread(idleId, parentId);
+      yield* updateSubagent("running");
+      assert.deepEqual(yield* trimmedIds, [[childId], [childId]]);
+      yield* updateSubagent("completed");
+      assert.deepEqual(yield* trimmedIds, [[], []]);
+    }),
   );
   it.effect(
     "counts unsettled finished direct subagent children on parent shells across lifecycle transitions",

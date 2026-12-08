@@ -215,12 +215,15 @@ describe("v2 thread shell lists", () => {
     );
     expect(isThreadWorking(registry.get(childAtom)!)).toBe(false);
 
-    // A run of the child's own wins over the parent's record.
-    registry.set(snapshotAtom(environmentId), {
-      ...snapshot,
-      threads: [parent, { ...child, latestRunId: RunId.make("run"), status: "failed" as const }],
-    });
-    expect(registry.get(childAtom)?.remoteWorking).toBe(false);
+    // Once the child has a run of its own, that run's state wins over the parent's record.
+    for (const status of ["completed", "interrupted", "cancelled", "failed"] as const) {
+      registry.set(snapshotAtom(environmentId), {
+        ...snapshot,
+        threads: [parent, { ...child, latestRunId: RunId.make("run"), status }],
+      });
+      expect(registry.get(childAtom)?.remoteWorking).toBe(false);
+      expect(isThreadWorking(registry.get(childAtom)!)).toBe(false);
+    }
     dispose();
     registry.dispose();
   });
