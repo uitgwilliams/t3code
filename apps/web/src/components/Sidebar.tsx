@@ -4801,12 +4801,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           const display = subagentGroups.displayByParent.get(key);
                           if (!display) return renderParent();
                           const parentDepth = folderRow ? 1 : 0;
+                          const subagentFolder =
+                            generalHost ?? (folderRow ? { online: true, indent: true } : undefined);
                           return (
                             <SidebarThreadSubagentGroup
                               key={key}
                               parent={thread}
                               parentDepth={parentDepth}
-                              generalHost={generalHost}
+                              generalHost={subagentFolder}
                               display={display}
                               onToggle={() => toggleSubagentGroup(key)}
                               onToggleShowAll={() => toggleSubagentShowAll(key)}
@@ -4820,7 +4822,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   undefined,
                                   undefined,
                                   true,
-                                  { ...sidebarSubagentOptions(node, parentDepth), generalHost },
+                                  {
+                                    ...sidebarSubagentOptions(node, parentDepth),
+                                    generalHost: subagentFolder,
+                                  },
                                 )
                               }
                             />

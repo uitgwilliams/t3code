@@ -6177,12 +6177,10 @@ describe("ordinary thread subagents in the sidebar", () => {
         )!;
         expect(parentIcon.getBoundingClientRect().left).toBe(pmMarker.getBoundingClientRect().left);
       }
-      if (layout !== "Project") {
-        expect(row(worker).getBoundingClientRect().left + 8).toBe(
-          parentIcon.getBoundingClientRect().left + 5,
-        );
-        expect(row(worker).closest("li")?.querySelectorAll(".border-s")).toHaveLength(0);
-      }
+      expect(row(worker).getBoundingClientRect().left + 8).toBe(
+        parentIcon.getBoundingClientRect().left + 5,
+      );
+      expect(row(worker).closest("li")?.querySelectorAll(".border-s")).toHaveLength(0);
       expect(parentTitle.element().getBoundingClientRect().left).toBe(
         leafTitle.element().getBoundingClientRect().left,
       );
@@ -6305,7 +6303,7 @@ describe("ordinary thread subagents in the sidebar", () => {
       expect(row(child)).toHaveAttribute("data-nesting-depth", "2");
       expect(settleChip()).toHaveTextContent("to settle");
       expect(getComputedStyle(settleChip()).display).toBe("none");
-      await screen.rerender(sidebar("w-80"));
+      await screen.rerender(sidebar("w-96"));
       expect(getComputedStyle(settleChip()).display).not.toBe("none");
     },
   );
