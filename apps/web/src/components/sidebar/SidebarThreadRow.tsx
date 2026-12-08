@@ -59,7 +59,6 @@ import {
   AlarmClockOffIcon,
   ArrowRightLeftIcon,
   BotIcon,
-  CalendarIcon,
   CheckIcon,
   CircleAlertIcon,
   CircleCheckIcon,
@@ -69,7 +68,6 @@ import {
   ClockIcon,
   FolderGit2Icon,
   GitBranchIcon,
-  MessageCircleIcon,
   MessageCircleQuestionIcon,
   PinIcon,
   PinOffIcon,
@@ -2475,10 +2473,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   }
 
   const isGeneralThread = props.nestedHub?.kind === "general_thread";
+  const isProjectThread = props.nestedHub?.kind === "project_thread";
   const folderLeadingStatus = pendingSync
     ? null
     : (topStatus ??
-      ((isGeneralThread || isOrdinaryFolderRow) &&
+      ((isGeneralThread || isProjectThread || isOrdinaryFolderRow) &&
       status === "ready" &&
       thread.latestRun?.status === "completed"
         ? {
@@ -2507,7 +2506,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     </SharedTooltipTrigger>
   ) : null;
   const folderLeadingStatusIcon =
-    !(isGeneralThread || isOrdinaryFolderRow) ||
+    !(isGeneralThread || isProjectThread || isOrdinaryFolderRow) ||
     folderLeadingStatus === null ? null : isWokeStatus ? (
       subagentDetails ? (
         <TopStatusIcon icon="woke" className={cn("size-3.5", folderLeadingStatus.className)} />
@@ -2559,32 +2558,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       (props.dimmed === true || props.nestedHub?.finished === true) &&
       !props.isActive &&
       !isSelected;
-    const isProjectThreadRow = props.nestedHub?.kind === "project_thread";
-    const projectThreadHasLiveStatus =
-      status === "preparing" ||
-      status === "working" ||
-      status === "approval" ||
-      status === "input" ||
-      status === "request" ||
-      status === "failed" ||
-      status === "limited";
-    const nestedLeadingIcon = isGeneralThread ? (
-      folderLeadingSlot
-    ) : !isProjectThreadRow || projectThreadHasLiveStatus ? (
-      leadOrChildStatusIcon
-    ) : props.nestedHub?.isScheduleHolder ? (
-      <CalendarIcon
-        aria-hidden
-        data-testid="project-thread-schedule-icon"
-        className="size-3.5 shrink-0 text-sidebar-muted-foreground"
-      />
-    ) : (
-      <MessageCircleIcon
-        aria-hidden
-        data-testid="project-thread-chat-icon"
-        className="size-3.5 shrink-0 text-sidebar-muted-foreground"
-      />
-    );
+    const nestedLeadingIcon =
+      isGeneralThread || isProjectThread ? folderLeadingSlot : leadOrChildStatusIcon;
     const depthChip =
       depth > LEAD_SUBAGENT_MAX_VISUAL_DEPTH ? (
         <SharedTooltipTrigger
