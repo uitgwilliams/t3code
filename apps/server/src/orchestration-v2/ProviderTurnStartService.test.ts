@@ -2391,6 +2391,107 @@ effectIt.effect.each([
   }),
 );
 
+effectIt.effect.each([
+  { label: "keeps the compaction reset", compacted: true, threadUsage: null, expected: null },
+  {
+    label: "preserves newer idle usage",
+    compacted: false,
+    threadUsage: { usedTokens: 4_000, observedAt: "2026-09-04T12:01:00.000Z" },
+    expected: { usedTokens: 4_000, observedAt: "2026-09-04T12:01:00.000Z" },
+  },
+  {
+    label: "keeps attribution off a different measurement",
+    compacted: false,
+    threadUsage: {
+      usedTokens: 2_000,
+      observedAt: "2026-09-04T11:59:00.000Z",
+      runId: RunId.make("older-usage-run"),
+    },
+    expected: { usedTokens: 3_000 },
+  },
+])("$label when starting the next native turn", ({ compacted, threadUsage, expected }) =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      previousTurn: { runStatus: "completed", turnStatus: "completed" },
+    });
+    const projection = harness.projection();
+    const thread = projection.providerThreads[0]!;
+    const nativeThreadId = thread.nativeThreadRef?.nativeId;
+    if (nativeThreadId == null) return yield* Effect.die("Expected a native conversation");
+    const [previousRun, nextRun] = projection.runs;
+    const [previousAttempt, nextAttempt] = projection.attempts;
+    const previousTurn = projection.providerTurns[0]!;
+    const compactionRunId = RunId.make("compact-run");
+    const compactionAttemptId = RunAttemptId.make("compact-attempt");
+    const compactionNodeId = NodeId.make("compact-root");
+    const acceptedAttempt = {
+      ...previousAttempt!,
+      status: "completed" as const,
+      nativeThreadId,
+      providerTurnId: previousTurn.id,
+    };
+    const compactionTurnId = ProviderTurnId.make("compact-turn");
+    harness.setProjection({
+      ...projection,
+      providerThreads: [{ ...thread, contextUsage: threadUsage }],
+      runs: [
+        { ...previousRun!, startedAt: previousTurn.startedAt },
+        ...(compacted
+          ? [
+              {
+                ...previousRun!,
+                id: compactionRunId,
+                rootNodeId: compactionNodeId,
+                activeAttemptId: compactionAttemptId,
+                ordinal: 2,
+              },
+            ]
+          : []),
+        { ...nextRun!, ordinal: compacted ? 3 : 2 },
+      ],
+      attempts: [
+        acceptedAttempt,
+        ...(compacted
+          ? [
+              {
+                ...acceptedAttempt,
+                id: compactionAttemptId,
+                runId: compactionRunId,
+                rootNodeId: compactionNodeId,
+                providerTurnId: compactionTurnId,
+              },
+            ]
+          : []),
+        nextAttempt!,
+      ],
+      providerTurns: [
+        {
+          ...previousTurn,
+          tokenUsage: { usedTokens: 3_000, updatedAt: "2026-09-04T12:00:00.000Z" },
+        },
+        ...(compacted
+          ? [
+              {
+                ...previousTurn,
+                id: compactionTurnId,
+                nodeId: compactionNodeId,
+                runAttemptId: compactionAttemptId,
+                ordinal: 2,
+                tokenUsageCleared: true as const,
+              },
+            ]
+          : []),
+      ],
+    });
+
+    yield* harness.start;
+
+    expect(harness.projection().providerThreads[0]?.contextUsage).toEqual(expected);
+    expect(harness.startRootRun.mock.calls[0]?.[0].providerThread.contextUsage).toEqual(expected);
+  }),
+);
+
 effectIt.effect("leaves delegated children to their own runs when the parent starts a turn", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({

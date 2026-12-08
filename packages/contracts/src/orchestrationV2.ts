@@ -1461,7 +1461,7 @@ export const OrchestrationV2ProviderTurn = Schema.Struct({
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
   tokenUsage: Schema.optional(OrchestrationV2ProviderTurnTokenUsage),
-  /** A completed compaction discarded this turn's last context measurement. */
+  /** A completed compaction discarded prior context measurements for this native thread. */
   tokenUsageCleared: Schema.optional(Schema.Literal(true)),
   turnTokenUsage: Schema.optional(TurnTokenUsage),
   /** The model the provider reported running this turn's root agent, which can differ from the requested one. */

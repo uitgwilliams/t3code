@@ -139,15 +139,18 @@ export function deriveLatestContextWindowSnapshot(
       !isRetiredProviderThreadItem(entry.item, providerThread),
   )?.item;
   const providerUsage = providerThread?.contextUsage;
-  const providerUsageObservedAt =
-    providerUsage?.observedAt ??
-    (providerThread?.contextUsage != null ? DateTime.formatIso(providerThread.updatedAt) : null);
+  const observedAt = providerUsage?.observedAt;
+  const observedMs = Date.parse(observedAt ?? "");
+  const providerUsageObservedAt = Number.isFinite(observedMs) ? observedAt : undefined;
   const providerUsageIsNewest =
-    providerUsageObservedAt !== null &&
-    (liveUsage == null || Date.parse(providerUsageObservedAt) >= Date.parse(liveUsage.updatedAt));
+    providerUsageObservedAt !== undefined &&
+    (liveUsage == null || observedMs >= Date.parse(liveUsage.updatedAt));
+  const providerUsageUpdatedAt =
+    providerUsageObservedAt ??
+    (providerThread?.contextUsage != null ? DateTime.formatIso(providerThread.updatedAt) : null);
   const usageUpdatedAt = providerUsageIsNewest
     ? providerUsageObservedAt
-    : (liveUsage?.updatedAt ?? null);
+    : (liveUsage?.updatedAt ?? providerUsageUpdatedAt);
   if (latestCompletedCompaction !== undefined) {
     const compactedAt = DateTime.formatIso(
       latestCompletedCompaction.completedAt ?? latestCompletedCompaction.updatedAt,
@@ -163,7 +166,7 @@ export function deriveLatestContextWindowSnapshot(
     }
   }
 
-  if (liveUsage != null && !(providerUsage?.observedAt != null && providerUsageIsNewest)) {
+  if (liveUsage != null && !providerUsageIsNewest) {
     const usedTokens = Math.max(0, liveUsage.usedTokens);
     const maxTokens = liveUsage.maxTokens ?? null;
     const usedPercentage =
@@ -195,7 +198,7 @@ export function deriveLatestContextWindowSnapshot(
       updatedAt: liveUsage.updatedAt,
     };
   }
-  if (providerUsage != null && providerUsageObservedAt !== null) {
+  if (providerUsage != null && providerUsageUpdatedAt !== null) {
     const maxTokens = asFiniteNumber(providerUsage.maxTokens);
     const usedTokens = providerUsage.usedTokens;
     const usedPercentage =
@@ -221,7 +224,7 @@ export function deriveLatestContextWindowSnapshot(
       compactsAutomatically: providerUsage.compactsAutomatically ?? null,
       cost: providerUsage.cost ?? null,
       autoCompactThreshold: providerUsage.autoCompactThreshold ?? null,
-      updatedAt: providerUsageObservedAt,
+      updatedAt: providerUsageUpdatedAt,
     };
   }
   for (let index = entries.length - 1; index >= 0; index -= 1) {

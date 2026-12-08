@@ -3474,6 +3474,7 @@ describe("AcpAdapterV2", () => {
       yield* notify({ sessionUpdate: "usage_update", used: 2_000, size: 10_000 });
       yield* notify({ sessionUpdate: "usage_update", used: 9_000, size: 12_000 }, "child-session");
       yield* TestClock.adjust("1 second");
+      yield* notify({ sessionUpdate: "usage_update", used: 2_000, size: 10_000 });
       const liveEvents = yield* throughMetadata("live");
       const live = liveEvents.at(-1);
       assert(live?.type === "provider_thread.updated");
@@ -3493,6 +3494,30 @@ describe("AcpAdapterV2", () => {
         [undefined, { usedTokens: 2_000, maxTokens: 10_000, updatedAt: observedAt }],
       );
       assert.isTrue(liveTurns.every((event) => event.providerTurn.status === "running"));
+      assert.lengthOf(
+        liveEvents.filter(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            event.providerThread.contextUsage?.runId === turn.runId,
+        ),
+        2,
+      );
+
+      yield* TestClock.adjust("1 second");
+      const costObservedAt = DateTime.formatIso(yield* DateTime.now);
+      const cost = { amount: 0.08, currency: "USD" };
+      yield* notify({ sessionUpdate: "usage_update", used: 2_000, size: 10_000, cost });
+      const costEvents = yield* throughMetadata("cost updated");
+      const withCost = costEvents.at(-1);
+      assert(withCost?.type === "provider_thread.updated");
+      assert.deepEqual(withCost.providerThread.contextUsage, {
+        usedTokens: 2_000,
+        maxTokens: 10_000,
+        observedAt: costObservedAt,
+        runId: turn.runId,
+        cost,
+      });
+      assert.isFalse(costEvents.some((event) => event.type === "provider_turn.updated"));
 
       const extractedAt = DateTime.formatIso(yield* DateTime.now);
       yield* notify(plan);
@@ -3554,8 +3579,8 @@ describe("AcpAdapterV2", () => {
             messageText: native ? "test prompt" : "/compact",
           }),
         );
-        yield* notify({ sessionUpdate: "usage_update", used: 5_000, size: 10_000 });
         if (native) {
+          yield* notify({ sessionUpdate: "usage_update", used: 5_000, size: 10_000 });
           yield* notify({
             sessionUpdate: "compaction_update",
             status: "completed",
@@ -8480,6 +8505,7 @@ describe("AcpAdapterV2", () => {
           capabilities: AcpProviderCapabilitiesV2,
           deferFinalizeForBackgroundWork: true,
           enablePostSettleContinuation: true,
+          replyEndsWithUsageUpdate: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner,
             mockAgentPath,
@@ -8489,16 +8515,14 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   sessionUpdateHandler = handler;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              prompt: (payload) =>
+              prompt: () =>
                 Effect.gen(function* () {
                   promptOrdinal += 1;
-                  const currentPromptOrdinal = promptOrdinal;
-                  const result = yield* runtime.prompt(payload);
-                  if (currentPromptOrdinal === 2) {
+                  if (promptOrdinal === 2) {
                     yield* Deferred.succeed(userPromptStarted, undefined);
                     yield* Deferred.await(releaseUserPrompt);
                   }
-                  return result;
+                  return { stopReason: "end_turn" as const };
                 }),
             }),
           }),
@@ -8575,6 +8599,17 @@ describe("AcpAdapterV2", () => {
       assert.lengthOf(continuationRequests, 1);
       const continuationRequest = continuationRequests[0]!;
       assert.isDefined(continuationRequest.dispatchIfCurrent);
+      yield* TestClock.adjust("1 second");
+      const wakeUsage = {
+        usedTokens: 4_000,
+        maxTokens: 10_000,
+        observedAt: DateTime.formatIso(yield* DateTime.now),
+      };
+      yield* sessionUpdateHandler({
+        sessionId: "mock-session-1",
+        update: { sessionUpdate: "usage_update", used: 4_000, size: 10_000 },
+      });
+      yield* TestClock.adjust("1 second");
 
       yield* runtime.startTurn(
         makeTurnInput({
@@ -8638,8 +8673,22 @@ describe("AcpAdapterV2", () => {
       });
       let continuationTerminalStatus: string | null = null;
       let bufferedTextSeen = false;
+      let continuationThreadUpdates = 0;
       while (continuationTerminalStatus === null) {
         const event = yield* Queue.take(events);
+        if (
+          event.type === "provider_thread.updated" &&
+          event.providerThread.id === providerThread.id
+        ) {
+          continuationThreadUpdates += 1;
+          assert.deepEqual(event.providerThread.contextUsage, wakeUsage);
+        }
+        if (
+          event.type === "provider_turn.updated" &&
+          event.providerTurn.id === continuationProviderTurnId
+        ) {
+          assert.isUndefined(event.providerTurn.tokenUsage);
+        }
         if (
           event.type === "message.updated" &&
           event.message.role === "assistant" &&
@@ -8652,6 +8701,7 @@ describe("AcpAdapterV2", () => {
         }
       }
       assert.equal(continuationTerminalStatus, "completed");
+      assert.equal(continuationThreadUpdates, 2);
       assert.isTrue(bufferedTextSeen, "continuation must drain the wake buffer after the user run");
       assert.isFalse(yield* hasPendingBackgroundWork);
     }).pipe(Effect.provide(layerTest)),

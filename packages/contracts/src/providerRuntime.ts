@@ -29,6 +29,7 @@ export function isToolLifecycleItemType(value: string): value is ToolLifecycleIt
 
 export const ThreadTokenUsageSnapshot = Schema.Struct({
   usedTokens: NonNegativeInt,
+  /** Live observation time. Readers validate the timestamp before ordering stored snapshots. */
   observedAt: Schema.optional(Schema.String),
   runId: Schema.optional(RunId),
   totalProcessedTokens: Schema.optional(NonNegativeInt),

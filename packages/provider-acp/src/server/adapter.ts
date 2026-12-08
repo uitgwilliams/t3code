@@ -3573,30 +3573,46 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) {
           const rootTurn = context?.nativeThreadId === sessionId ? context : null;
           const activeRootTurn = rootTurn !== null && !rootTurn.finalized ? rootTurn : null;
-          const observedAt = live ? DateTime.formatIso(yield* DateTime.now) : undefined;
-          const snapshot =
-            observedAt === undefined
-              ? usage
-              : {
-                  ...usage,
-                  observedAt,
-                  ...(activeRootTurn === null ? {} : { runId: activeRootTurn.input.runId }),
-                };
+          let snapshot = usage;
+          if (live) {
+            const { observedAt: _, runId: _runId, ...measurements } = usage;
+            const attributedUsage = {
+              ...measurements,
+              ...(activeRootTurn === null ? {} : { runId: activeRootTurn.input.runId }),
+            };
+            const previous = (yield* Ref.get(contextUsageBySessionId)).get(sessionId);
+            if (
+              previous?.observedAt !== undefined &&
+              (activeRootTurn === null || activeRootTurn.tokenUsage !== undefined) &&
+              Equal.equals(previous, { ...attributedUsage, observedAt: previous.observedAt })
+            )
+              return false;
+            snapshot = { ...attributedUsage, observedAt: DateTime.formatIso(yield* DateTime.now) };
+          }
           yield* Ref.update(contextUsageBySessionId, (current) =>
             new Map(current).set(sessionId, snapshot),
           );
           if (rootTurn !== null) rootTurn.contextUsage = snapshot;
-          if (activeRootTurn !== null && observedAt !== undefined) {
-            activeRootTurn.tokenUsage = acpProviderTurnTokenUsage(snapshot, observedAt);
-            yield* publishRunningProviderTurn(activeRootTurn);
+          if (activeRootTurn !== null && live && snapshot.observedAt !== undefined) {
+            const next = acpProviderTurnTokenUsage(snapshot, snapshot.observedAt);
+            const previous = activeRootTurn.tokenUsage;
+            if (
+              previous === undefined ||
+              !Equal.equals(previous, { ...next, updatedAt: previous.updatedAt })
+            ) {
+              activeRootTurn.tokenUsage = next;
+              yield* publishRunningProviderTurn(activeRootTurn);
+            }
           }
+          return true;
         });
         const clearContextUsage = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
           const hadContextUsage = context.contextUsage !== null;
-          const hadTurnUsage = context.tokenUsage !== undefined;
+          const publishReset =
+            context.tokenUsageCleared !== true || context.tokenUsage !== undefined;
           context.contextUsage = null;
           context.tokenUsage = undefined;
-          if (hadTurnUsage) context.tokenUsageCleared = true;
+          context.tokenUsageCleared = true;
           const sessionId = context.nativeThreadId;
           yield* Ref.update(contextUsageBySessionId, (current) => {
             const updated = new Map(current);
@@ -3610,7 +3626,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               : new Map(current).set(sessionId, { ...thread, contextUsage: null });
           });
           if (!context.finalized) {
-            if (hadTurnUsage) yield* publishRunningProviderTurn(context);
+            if (publishReset) yield* publishRunningProviderTurn(context);
             if (hadContextUsage) yield* publishProviderThreadState(sessionId, context);
           }
         });
@@ -3641,8 +3657,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             if (Equal.equals(previousMeasurements, usage)) return;
           }
           const context = yield* Ref.get(activeTurn);
-          yield* recordContextUsage(notification.sessionId, usage, context, live);
-          if (live) yield* publishProviderThreadState(notification.sessionId, context);
+          const changed = yield* recordContextUsage(notification.sessionId, usage, context, live);
+          if (live && changed) yield* publishProviderThreadState(notification.sessionId, context);
         });
         let scheduleDeferredFinalize: (context: ActiveAcpTurn) => Effect.Effect<void> = () =>
           Effect.void;
@@ -7756,7 +7772,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             if (stateEvent === undefined) return;
             if (stateEvent._tag === "UsageUpdated") {
               if (replayingWake) return;
-              yield* recordContextUsage(notification.sessionId, stateEvent.usage, context, true);
+              if (
+                !(yield* recordContextUsage(
+                  notification.sessionId,
+                  stateEvent.usage,
+                  context,
+                  true,
+                ))
+              )
+                return;
             } else {
               const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
                 const merged = {
