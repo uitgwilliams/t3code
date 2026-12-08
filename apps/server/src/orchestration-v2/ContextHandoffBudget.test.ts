@@ -348,10 +348,15 @@ describe("handoff budget", () => {
   });
 
   it("keeps measured occupancy across a model change", () => {
+    const attribution = {
+      observedAt: "2026-10-30T14:23:02.000Z",
+      runId: RunId.make("source-run"),
+    };
     const previous = {
       usedTokens: 37_321,
       maxTokens: 258_400,
       autoCompactThreshold: 32_000,
+      ...attribution,
     };
     assert.isNull(
       contextUsageForHandoff({
@@ -377,7 +382,7 @@ describe("handoff budget", () => {
         reuseTelemetry: true,
         previousUsage: previous,
       }),
-      { usedTokens: 37_321, maxTokens: 258_400 },
+      { usedTokens: 37_321, maxTokens: 258_400, ...attribution },
     );
     assert.deepEqual(
       contextUsageForHandoff({
@@ -386,7 +391,7 @@ describe("handoff budget", () => {
         reuseTelemetry: false,
         previousUsage: previous,
       }),
-      { usedTokens: 37_321, maxTokens: 258_400 },
+      { usedTokens: 37_321, maxTokens: 258_400, ...attribution },
     );
     assert.deepEqual(
       contextUsageForHandoff({

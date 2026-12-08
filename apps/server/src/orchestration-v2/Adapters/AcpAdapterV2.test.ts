@@ -3380,6 +3380,237 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
+  it.effect("attributes context usage only to the active root turn", () =>
+    Effect.gen(function* () {
+      const promptResults = yield* Queue.unbounded<void>();
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      const instanceId = ProviderInstanceId.make("acp-test-context-usage");
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          supportsCompaction: true,
+          extractContextUsage: ({ update }) =>
+            update.sessionUpdate === "plan"
+              ? { usedTokens: 3_000, maxTokens: 10_000, cost: { amount: 0.12, currency: "USD" } }
+              : undefined,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+            mockAgentPath: yield* bundledMockAgentPath,
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  sessionUpdateHandler = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              prompt: () => Queue.take(promptResults).pipe(Effect.as({ stopReason: "end_turn" })),
+            }),
+          }),
+        },
+        selfInvocation: yield* resolveSelfInvocation(),
+      });
+      const threadId = ThreadId.make("thread-acp-context-usage");
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-context-usage"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      assert.isDefined(sessionUpdateHandler);
+      const sessionId = "mock-session-1";
+      const notify = (
+        update: EffectAcpSchema.SessionNotification["update"],
+        nativeId = sessionId,
+      ) => sessionUpdateHandler!({ sessionId: nativeId, update });
+      const throughMetadata = (title: string) =>
+        notify({ sessionUpdate: "session_info_update", title }).pipe(
+          Effect.andThen(
+            runtime.events.pipe(
+              Stream.takeUntil(
+                (event) =>
+                  event.type === "provider_thread.updated" &&
+                  event.providerThread.id === providerThread.id &&
+                  event.providerThread.nativeMetadata?.title === title,
+              ),
+              Stream.runCollect,
+            ),
+          ),
+        );
+      const throughTerminal = runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      const plan = { sessionUpdate: "plan", entries: [] } as const;
+      yield* sessionUpdateHandler({ sessionId, update: plan, _meta: { isReplay: true } });
+      const replay = (yield* throughMetadata("replayed")).at(-1);
+      assert(replay?.type === "provider_thread.updated");
+      assert.equal(replay.providerThread.contextUsage?.usedTokens, 3_000);
+      assert.notProperty(replay.providerThread.contextUsage!, "observedAt");
+      assert.notProperty(replay.providerThread.contextUsage!, "runId");
+
+      const turn = makeTurnInput({
+        threadId,
+        providerThread,
+        instanceId,
+        runtimePolicy,
+        now: yield* DateTime.now,
+      });
+      yield* runtime.startTurn(turn);
+      yield* TestClock.adjust("1 second");
+      const observedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* notify({ sessionUpdate: "usage_update", used: 2_000, size: 10_000 });
+      yield* notify({ sessionUpdate: "usage_update", used: 9_000, size: 12_000 }, "child-session");
+      yield* TestClock.adjust("1 second");
+      yield* notify({ sessionUpdate: "usage_update", used: 2_000, size: 10_000 });
+      const liveEvents = yield* throughMetadata("live");
+      const live = liveEvents.at(-1);
+      assert(live?.type === "provider_thread.updated");
+      assert.equal(
+        DateTime.formatIso(live.providerThread.updatedAt),
+        DateTime.formatIso(yield* DateTime.now),
+      );
+      assert.deepEqual(live.providerThread.contextUsage, {
+        usedTokens: 2_000,
+        maxTokens: 10_000,
+        observedAt,
+        runId: turn.runId,
+      });
+      const liveTurns = liveEvents.filter((event) => event.type === "provider_turn.updated");
+      assert.deepEqual(
+        liveTurns.map((event) => event.providerTurn.tokenUsage),
+        [undefined, { usedTokens: 2_000, maxTokens: 10_000, updatedAt: observedAt }],
+      );
+      assert.isTrue(liveTurns.every((event) => event.providerTurn.status === "running"));
+      assert.lengthOf(
+        liveEvents.filter(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            event.providerThread.contextUsage?.runId === turn.runId,
+        ),
+        2,
+      );
+
+      yield* TestClock.adjust("1 second");
+      const costObservedAt = DateTime.formatIso(yield* DateTime.now);
+      const cost = { amount: 0.08, currency: "USD" };
+      yield* notify({ sessionUpdate: "usage_update", used: 2_000, size: 10_000, cost });
+      const costEvents = yield* throughMetadata("cost updated");
+      const withCost = costEvents.at(-1);
+      assert(withCost?.type === "provider_thread.updated");
+      assert.deepEqual(withCost.providerThread.contextUsage, {
+        usedTokens: 2_000,
+        maxTokens: 10_000,
+        observedAt: costObservedAt,
+        runId: turn.runId,
+        cost,
+      });
+      assert.isFalse(costEvents.some((event) => event.type === "provider_turn.updated"));
+
+      const extractedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* notify(plan);
+      yield* TestClock.adjust("1 second");
+      yield* notify(plan);
+      const extractedEvents = yield* throughMetadata("duplicate poll");
+      const extracted = extractedEvents.at(-1);
+      assert(extracted?.type === "provider_thread.updated");
+      assert.deepEqual(extracted.providerThread.contextUsage, {
+        usedTokens: 3_000,
+        maxTokens: 10_000,
+        cost: { amount: 0.12, currency: "USD" },
+        observedAt: extractedAt,
+        runId: turn.runId,
+      });
+      const extractedTurn = { usedTokens: 3_000, maxTokens: 10_000, updatedAt: extractedAt };
+      assert.deepEqual(
+        extractedEvents.flatMap((event) =>
+          event.type === "provider_turn.updated" ? [event.providerTurn.tokenUsage] : [],
+        ),
+        [extractedTurn],
+      );
+      assert.lengthOf(
+        extractedEvents.filter((event) => event.type === "provider_thread.updated"),
+        2,
+      );
+
+      yield* Queue.offer(promptResults, undefined);
+      const settled = (yield* throughTerminal).find(
+        (event) => event.type === "provider_turn.updated",
+      );
+      assert.equal(settled?.providerTurn.status, "completed");
+      assert.deepEqual(settled?.providerTurn.tokenUsage, extractedTurn);
+      yield* TestClock.adjust("1 second");
+      const idleAt = DateTime.formatIso(yield* DateTime.now);
+      yield* notify({ sessionUpdate: "usage_update", used: 4_000, size: 10_000 });
+      const idleEvents = yield* throughMetadata("idle");
+      const idle = idleEvents.at(-1);
+      assert(idle?.type === "provider_thread.updated");
+      assert.deepEqual(idle.providerThread.contextUsage, {
+        usedTokens: 4_000,
+        maxTokens: 10_000,
+        observedAt: idleAt,
+      });
+      assert.isFalse(idleEvents.some((event) => event.type === "provider_turn.updated"));
+
+      for (const [ordinal, native] of [
+        [2, true],
+        [3, false],
+      ] as const) {
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: idle.providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal,
+            messageText: native ? "test prompt" : "/compact",
+          }),
+        );
+        if (native) {
+          yield* notify({ sessionUpdate: "usage_update", used: 5_000, size: 10_000 });
+          yield* notify({
+            sessionUpdate: "compaction_update",
+            status: "completed",
+            compactionId: "usage-reset",
+          });
+        }
+        yield* Queue.offer(promptResults, undefined);
+        const compacted = yield* throughTerminal;
+        const settledTurn = compacted.findLast((event) => event.type === "provider_turn.updated");
+        const settledThread = compacted.findLast(
+          (event) => event.type === "provider_thread.updated",
+        );
+        assert.equal(settledTurn?.providerTurn.status, "completed");
+        assert.isUndefined(settledTurn?.providerTurn.tokenUsage);
+        assert.isTrue(settledTurn?.providerTurn.tokenUsageCleared);
+        assert.isNull(settledThread?.providerThread.contextUsage);
+        if (native) {
+          assert.isTrue(
+            compacted.some(
+              (event) =>
+                event.type === "provider_turn.updated" &&
+                event.providerTurn.status === "running" &&
+                event.providerTurn.tokenUsageCleared === true,
+            ),
+          );
+        }
+      }
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.effect("replays history in order, with stable earlier snapshots", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -8274,6 +8505,7 @@ describe("AcpAdapterV2", () => {
           capabilities: AcpProviderCapabilitiesV2,
           deferFinalizeForBackgroundWork: true,
           enablePostSettleContinuation: true,
+          replyEndsWithUsageUpdate: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner,
             mockAgentPath,
@@ -8283,16 +8515,14 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   sessionUpdateHandler = handler;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              prompt: (payload) =>
+              prompt: () =>
                 Effect.gen(function* () {
                   promptOrdinal += 1;
-                  const currentPromptOrdinal = promptOrdinal;
-                  const result = yield* runtime.prompt(payload);
-                  if (currentPromptOrdinal === 2) {
+                  if (promptOrdinal === 2) {
                     yield* Deferred.succeed(userPromptStarted, undefined);
                     yield* Deferred.await(releaseUserPrompt);
                   }
-                  return result;
+                  return { stopReason: "end_turn" as const };
                 }),
             }),
           }),
@@ -8369,6 +8599,17 @@ describe("AcpAdapterV2", () => {
       assert.lengthOf(continuationRequests, 1);
       const continuationRequest = continuationRequests[0]!;
       assert.isDefined(continuationRequest.dispatchIfCurrent);
+      yield* TestClock.adjust("1 second");
+      const wakeUsage = {
+        usedTokens: 4_000,
+        maxTokens: 10_000,
+        observedAt: DateTime.formatIso(yield* DateTime.now),
+      };
+      yield* sessionUpdateHandler({
+        sessionId: "mock-session-1",
+        update: { sessionUpdate: "usage_update", used: 4_000, size: 10_000 },
+      });
+      yield* TestClock.adjust("1 second");
 
       yield* runtime.startTurn(
         makeTurnInput({
@@ -8432,8 +8673,22 @@ describe("AcpAdapterV2", () => {
       });
       let continuationTerminalStatus: string | null = null;
       let bufferedTextSeen = false;
+      let continuationThreadUpdates = 0;
       while (continuationTerminalStatus === null) {
         const event = yield* Queue.take(events);
+        if (
+          event.type === "provider_thread.updated" &&
+          event.providerThread.id === providerThread.id
+        ) {
+          continuationThreadUpdates += 1;
+          assert.deepEqual(event.providerThread.contextUsage, wakeUsage);
+        }
+        if (
+          event.type === "provider_turn.updated" &&
+          event.providerTurn.id === continuationProviderTurnId
+        ) {
+          assert.isUndefined(event.providerTurn.tokenUsage);
+        }
         if (
           event.type === "message.updated" &&
           event.message.role === "assistant" &&
@@ -8446,6 +8701,7 @@ describe("AcpAdapterV2", () => {
         }
       }
       assert.equal(continuationTerminalStatus, "completed");
+      assert.equal(continuationThreadUpdates, 2);
       assert.isTrue(bufferedTextSeen, "continuation must drain the wake buffer after the user run");
       assert.isFalse(yield* hasPendingBackgroundWork);
     }).pipe(Effect.provide(layerTest)),

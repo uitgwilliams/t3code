@@ -1461,6 +1461,8 @@ export const OrchestrationV2ProviderTurn = Schema.Struct({
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
   tokenUsage: Schema.optional(OrchestrationV2ProviderTurnTokenUsage),
+  /** A completed compaction discarded prior context measurements for this native thread. */
+  tokenUsageCleared: Schema.optional(Schema.Literal(true)),
   turnTokenUsage: Schema.optional(TurnTokenUsage),
   /** The model the provider reported running this turn's root agent, which can differ from the requested one. */
   model: Schema.optional(TrimmedNonEmptyString),
@@ -1468,6 +1470,19 @@ export const OrchestrationV2ProviderTurn = Schema.Struct({
   promptDropped: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2ProviderTurn = typeof OrchestrationV2ProviderTurn.Type;
+
+export function preserveProviderTurnTokenUsage(
+  next: OrchestrationV2ProviderTurn,
+  previous: OrchestrationV2ProviderTurn | undefined,
+): OrchestrationV2ProviderTurn {
+  if (
+    next.tokenUsage !== undefined ||
+    next.tokenUsageCleared === true ||
+    previous?.tokenUsage === undefined
+  )
+    return next;
+  return { ...next, tokenUsage: previous.tokenUsage };
+}
 
 export function isDeliveredProviderTurn(
   turn: Pick<OrchestrationV2ProviderTurn, "promptDropped">,

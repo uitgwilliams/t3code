@@ -28,6 +28,21 @@ export function latestNativeContextUsage(
   if (nativeId === undefined) return undefined;
   const attempts = new Map(projection.attempts.map((attempt) => [attempt.id, attempt]));
   const runs = new Map(projection.runs.map((run) => [run.id, run]));
+  const turnRun = (turn: OrchestrationV2ThreadProjection["providerTurns"][number]) => {
+    if (turn.providerThreadId !== providerThread.id || turn.runAttemptId === null) return undefined;
+    const attempt = attempts.get(turn.runAttemptId);
+    return attempt?.nativeThreadId === nativeId &&
+      attempt.providerThreadId === providerThread.id &&
+      attempt.rootNodeId === turn.nodeId
+      ? runs.get(attempt.runId)
+      : undefined;
+  };
+  let resetOrdinal = -Infinity;
+  for (const turn of projection.providerTurns) {
+    if (turn.tokenUsageCleared === true && turnRun(turn) !== undefined) {
+      resetOrdinal = Math.max(resetOrdinal, turn.ordinal);
+    }
+  }
   let latest:
     | {
         usage: ThreadTokenUsageSnapshot;
@@ -37,20 +52,13 @@ export function latestNativeContextUsage(
     | undefined;
   for (const turn of projection.providerTurns) {
     if (
-      turn.providerThreadId !== providerThread.id ||
-      turn.runAttemptId === null ||
-      !turn.tokenUsage
+      turn.ordinal <= resetOrdinal ||
+      turn.tokenUsage === undefined ||
+      (latest && latest.reportedAt >= turn.tokenUsage.updatedAt)
     )
       continue;
-    const attempt = attempts.get(turn.runAttemptId);
-    if (
-      attempt?.nativeThreadId !== nativeId ||
-      attempt.providerThreadId !== providerThread.id ||
-      attempt.rootNodeId !== turn.nodeId
-    )
-      continue;
-    const run = runs.get(attempt.runId);
-    if (!run || (latest && latest.reportedAt >= turn.tokenUsage.updatedAt)) continue;
+    const run = turnRun(turn);
+    if (!run) continue;
     latest = {
       usage: {
         usedTokens: turn.tokenUsage.usedTokens,
@@ -80,9 +88,12 @@ export function contextUsageForHandoff(input: {
       ? input.previousUsage.maxTokens
       : undefined;
   const maxTokens = input.reuseTelemetry ? reportedMax : (input.knownModelWindow ?? reportedMax);
+  const { observedAt, runId } = input.previousUsage;
   return {
     usedTokens: input.previousUsage.usedTokens,
     ...(maxTokens === undefined ? {} : { maxTokens }),
+    ...(observedAt === undefined ? {} : { observedAt }),
+    ...(runId === undefined ? {} : { runId }),
   };
 }
 

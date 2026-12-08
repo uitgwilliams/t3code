@@ -29,10 +29,11 @@ function asFiniteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+type ContextWindowUsage = Omit<ThreadTokenUsageSnapshot, "observedAt" | "runId">;
 type NullableContextWindowUsage = {
-  readonly [Key in keyof ThreadTokenUsageSnapshot]: undefined extends ThreadTokenUsageSnapshot[Key]
-    ? Exclude<ThreadTokenUsageSnapshot[Key], undefined> | null
-    : ThreadTokenUsageSnapshot[Key];
+  readonly [Key in keyof ContextWindowUsage]: undefined extends ContextWindowUsage[Key]
+    ? Exclude<ContextWindowUsage[Key], undefined> | null
+    : ContextWindowUsage[Key];
 };
 
 export type ContextWindowSnapshot = NullableContextWindowUsage & {
@@ -137,9 +138,19 @@ export function deriveLatestContextWindowSnapshot(
       entry.item.status === "completed" &&
       !isRetiredProviderThreadItem(entry.item, providerThread),
   )?.item;
-  const usageUpdatedAt =
-    liveUsage?.updatedAt ??
+  const providerUsage = providerThread?.contextUsage;
+  const observedAt = providerUsage?.observedAt;
+  const observedMs = Date.parse(observedAt ?? "");
+  const providerUsageObservedAt = Number.isFinite(observedMs) ? observedAt : undefined;
+  const providerUsageIsNewest =
+    providerUsageObservedAt !== undefined &&
+    (liveUsage == null || observedMs >= Date.parse(liveUsage.updatedAt));
+  const providerUsageUpdatedAt =
+    providerUsageObservedAt ??
     (providerThread?.contextUsage != null ? DateTime.formatIso(providerThread.updatedAt) : null);
+  const usageUpdatedAt = providerUsageIsNewest
+    ? providerUsageObservedAt
+    : (liveUsage?.updatedAt ?? providerUsageUpdatedAt);
   if (latestCompletedCompaction !== undefined) {
     const compactedAt = DateTime.formatIso(
       latestCompletedCompaction.completedAt ?? latestCompletedCompaction.updatedAt,
@@ -155,7 +166,7 @@ export function deriveLatestContextWindowSnapshot(
     }
   }
 
-  if (liveUsage != null) {
+  if (liveUsage != null && !providerUsageIsNewest) {
     const usedTokens = Math.max(0, liveUsage.usedTokens);
     const maxTokens = liveUsage.maxTokens ?? null;
     const usedPercentage =
@@ -187,13 +198,7 @@ export function deriveLatestContextWindowSnapshot(
       updatedAt: liveUsage.updatedAt,
     };
   }
-  const providerUsage = providerThread?.contextUsage;
-  const providerUsageUpdatedAt = providerThread?.updatedAt;
-  if (
-    providerUsage !== null &&
-    providerUsage !== undefined &&
-    providerUsageUpdatedAt !== undefined
-  ) {
+  if (providerUsage != null && providerUsageUpdatedAt !== null) {
     const maxTokens = asFiniteNumber(providerUsage.maxTokens);
     const usedTokens = providerUsage.usedTokens;
     const usedPercentage =
@@ -219,7 +224,7 @@ export function deriveLatestContextWindowSnapshot(
       compactsAutomatically: providerUsage.compactsAutomatically ?? null,
       cost: providerUsage.cost ?? null,
       autoCompactThreshold: providerUsage.autoCompactThreshold ?? null,
-      updatedAt: DateTime.formatIso(providerUsageUpdatedAt),
+      updatedAt: providerUsageUpdatedAt,
     };
   }
   for (let index = entries.length - 1; index >= 0; index -= 1) {

@@ -1566,8 +1566,14 @@ export const layer: Layer.Layer<
       );
       const handoffContextForThread = (loadedProviderThread: OrchestrationV2ProviderThread) => {
         const measuredContext = latestNativeContextUsage(projection, providerThread);
+        const threadUsage = loadedProviderThread.contextUsage ?? providerThread.contextUsage;
+        const { observedAt, runId: _usageRunId, ...threadMeasurements } = threadUsage ?? {};
+        const observedMs = Date.parse(observedAt ?? "");
+        const useTurnMeasurement =
+          measuredContext !== undefined &&
+          !(Number.isFinite(observedMs) && observedMs >= Date.parse(measuredContext.reportedAt));
         const previousSelection =
-          measuredContext?.modelSelection ??
+          (useTurnMeasurement ? measuredContext.modelSelection : undefined) ??
           projection.runs.findLast(
             (source) =>
               source.ordinal < run.ordinal &&
@@ -1580,9 +1586,10 @@ export const layer: Layer.Layer<
         const sameNativeThread =
           loadedProviderThread.nativeThreadRef?.nativeId ===
           providerThread.nativeThreadRef?.nativeId;
-        const threadUsage = loadedProviderThread.contextUsage ?? providerThread.contextUsage;
-        const previousUsage = measuredContext
-          ? { ...threadUsage, ...measuredContext.usage }
+        const previousUsage = useTurnMeasurement
+          ? observedAt === undefined
+            ? { ...threadMeasurements, ...measuredContext.usage }
+            : measuredContext.usage
           : threadUsage;
         const reuseTelemetry =
           sameSelection ||
