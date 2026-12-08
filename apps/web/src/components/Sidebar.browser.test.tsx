@@ -1480,7 +1480,7 @@ describe("PM sidebar redesign", () => {
 
   const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
 
-  it("removes resolved PM projects from Projects and renders leaderless projects on one line without folder icons", async () => {
+  it("keeps resolved PM projects out of the Threads section and renders leaderless projects on one line without folder icons", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -1536,7 +1536,7 @@ describe("PM sidebar redesign", () => {
     expect(folders).toHaveLength(1);
     expect(folders[0]?.textContent).toContain("uit-gwserver-setup");
     expect(folders[0]?.textContent).not.toContain("t3code");
-    await expect.element(screen.getByText("Projects", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Threads", { exact: true })).toBeVisible();
     const list = screen.container.querySelector("ul")!;
     expect(list.querySelector(".lucide-folder")).toBeNull();
     expect(list.querySelector('[data-testid="project-favicon"]')).toBeNull();
@@ -1947,7 +1947,7 @@ describe("PM sidebar redesign", () => {
 
 describe("sidebar folder ordering", () => {
   it.each([false, true])(
-    "renders lead rows, Pinned, and Projects above bottom-anchored shelves (withSnoozed=%s)",
+    "renders lead rows, Pinned, and Threads above bottom-anchored shelves (withSnoozed=%s)",
     async (withSnoozed) => {
       using stack = new DisposableStack();
       const previousSettings = getClientSettings();
@@ -2031,10 +2031,8 @@ describe("sidebar folder ordering", () => {
         expect.stringContaining("Zeta"),
       ]);
 
-      const projectsHeadings = [...list.children].filter(
-        (child) => child.textContent === "Projects",
-      );
-      expect(projectsHeadings).toHaveLength(1);
+      const threadsHeadings = [...list.children].filter((child) => child.textContent === "Threads");
+      expect(threadsHeadings).toHaveLength(1);
 
       // No bottom-dock spacer; only the first bottom shelf carries mt-auto.
       expect(list.querySelector("li[aria-hidden]")).toBeNull();
@@ -2059,7 +2057,7 @@ describe("sidebar folder ordering", () => {
         screen.getByText("Repo", { exact: true }).element(),
         screen.getByText("Pinned", { exact: true }).element(),
         screen.getByText(pinnedThread.title, { exact: true }).element(),
-        projectsHeadings[0]!,
+        threadsHeadings[0]!,
         folders[0]!,
         screen.getByText(generalThread.title, { exact: true }).element(),
         folders[1]!,
@@ -3483,7 +3481,7 @@ describe("PM sidebar hub", () => {
     expect(websiteFolder.querySelector("svg.lucide-folder")).toBeNull();
   });
 
-  it("does not jump to the Settled shelf on ArrowLeft from an unpinned settled PM lead under Projects", async () => {
+  it("does not jump to the Settled shelf on ArrowLeft from an unpinned settled PM lead under Threads", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
@@ -3639,7 +3637,7 @@ describe("PM sidebar hub", () => {
       "Pinned",
       "Pinned chat",
       "Pinned folder",
-      "Projects",
+      "Threads",
       "General",
     ];
     const elements = labels.map((label) =>
@@ -3829,7 +3827,7 @@ describe("PM sidebar hub", () => {
     await drag(row(desk), row(first));
     await drag(row(first), row(desk));
     await drag(row(second), row(plain));
-    await drag(row(second), screen.getByText("Projects", { exact: true }).element() as HTMLElement);
+    await drag(row(second), screen.getByText("Threads", { exact: true }).element() as HTMLElement);
     await drag(
       row(second),
       screen.container.querySelector<HTMLElement>('[data-sidebar-row="shelf:settled"]')!,
