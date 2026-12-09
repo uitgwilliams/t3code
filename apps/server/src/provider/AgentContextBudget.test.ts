@@ -151,10 +151,10 @@ const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
 it.effect("core orchestration and PR tools ask Claude Code to load them up front", () =>
   Effect.gen(function* () {
     const mcp = yield* McpServer.McpServer;
-    const alwaysLoad = mcp.tools
-      .filter(({ tool }) => tool._meta?.["anthropic/alwaysLoad"] !== undefined)
-      .map(({ tool }) => [tool.name, tool._meta]);
-    expect(alwaysLoad.map(([name]) => name).sort()).toEqual(
+    const alwaysLoad = mcp.tools.filter(
+      ({ tool }) => tool._meta?.["anthropic/alwaysLoad"] !== undefined,
+    );
+    expect(alwaysLoad.map(({ tool }) => tool.name).sort()).toEqual(
       [
         "delegate_task",
         "task_status",
@@ -172,7 +172,9 @@ it.effect("core orchestration and PR tools ask Claude Code to load them up front
         "send_to_user",
       ].sort(),
     );
-    expect(alwaysLoad.every(([, meta]) => meta?.["anthropic/alwaysLoad"] === true)).toBe(true);
+    expect(alwaysLoad.every(({ tool }) => tool._meta?.["anthropic/alwaysLoad"] === true)).toBe(
+      true,
+    );
   }).pipe(Effect.provide(layerAdvertisedTools)),
 );
 
