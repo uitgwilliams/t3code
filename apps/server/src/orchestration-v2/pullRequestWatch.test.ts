@@ -114,6 +114,17 @@ describe("evaluatePullRequestWatch", () => {
     );
   });
 
+  it("reports a new failure after an earlier failure and a pass after a rerun", () => {
+    const at = (checks: PullRequestCheck[]) => detail({ checks });
+    const green = at([check("lint", "success")]);
+    const passed = evaluatePullRequestWatch(watch(), green, noRemarks);
+    const failed = evaluatePullRequestWatch(passed.next, at([check("lint", "failure")]), noRemarks);
+    const pending = evaluatePullRequestWatch(failed.next, at([check("lint", "pending")]), noRemarks);
+    assert.deepEqual(evaluatePullRequestWatch(pending.next, green, noRemarks).changes.map((c) => c.kind), ["checks-passed"]);
+    const extra = evaluatePullRequestWatch(failed.next, at([check("lint", "failure"), check("test", "failure")]), noRemarks);
+    assert.deepEqual(extra.changes.map((c) => c.kind), ["checks-finished"]);
+  });
+
   it("does not report an existing conflict again just because the head changed", () => {
     const conflict = detail({ mergeability: "conflicting" });
     const first = evaluatePullRequestWatch(watch(), conflict, noRemarks);
@@ -157,7 +168,7 @@ describe("evaluatePullRequestWatch", () => {
     assert.deepEqual(evaluatePullRequestWatch(done.next, failed, noRemarks).changes, []);
     const rerun = evaluatePullRequestWatch(done.next, pending, noRemarks);
     assert.deepEqual(rerun.changes, []);
-    assert.deepEqual(evaluatePullRequestWatch(rerun.next, failed, noRemarks).changes, []);
+    assert.deepEqual(evaluatePullRequestWatch(rerun.next, failed, noRemarks).changes.map((c) => c.kind), ["checks-finished"]);
     const green = detail({ checks: [check("lint", "success"), check("test", "success")] });
     const passed = evaluatePullRequestWatch(rerun.next, green, noRemarks);
     assert.deepEqual(
@@ -519,12 +530,12 @@ describe("evaluatePullRequestWatch", () => {
     assert.deepEqual(done.changes, [{ kind: "checks-passed", count: 2, required: false }]);
   });
 
-  it("stays quiet while any check is pending or awaiting approval", () => {
+  it("reports finished failures even when another check awaits approval", () => {
     const pending = detail({ checks: [check("lint", "failure"), check("test", "pending")] });
     const first = evaluatePullRequestWatch(watch(), pending, noRemarks);
     assert.deepEqual(first.changes, []);
     const gated = detail({ checks: [check("lint", "failure"), check("CI", "action-required")] });
-    assert.deepEqual(evaluatePullRequestWatch(first.next, gated, noRemarks).changes, []);
+    assert.deepEqual(evaluatePullRequestWatch(first.next, gated, noRemarks).changes.map((c) => c.kind), ["checks-finished"]);
   });
 
   it("waits for all checks even when required checks have passed", () => {
@@ -828,7 +839,7 @@ describe("evaluatePullRequestWatch", () => {
     );
   });
 
-  it("records merge queue removals without waking", () => {
+  it("wakes for merge queue removals", () => {
     const green = detail({ checks: [check("test", "success")] });
     const watching = evaluatePullRequestWatch(watch(), green, noRemarks).next;
     const removed = detail({
@@ -840,7 +851,7 @@ describe("evaluatePullRequestWatch", () => {
       },
     });
     const first = evaluatePullRequestWatch(watching, removed, noRemarks);
-    assert.deepEqual(first.changes, []);
+    assert.deepEqual(first.changes.map((c) => c.kind), ["merge-queue-removed"]);
     assert.equal(first.next.mergeQueueRemovalId, "first");
     assert.deepEqual(evaluatePullRequestWatch(first.next, removed, noRemarks).changes, []);
   });
