@@ -156,6 +156,9 @@ it.effect("core orchestration and PR tools ask Claude Code to load them up front
     );
     expect(alwaysLoad.map(({ tool }) => tool.name).sort()).toEqual(
       [
+        "orchestrator_capabilities",
+        "t3_thread_read",
+        "pull_request_read",
         "delegate_task",
         "task_status",
         "task_cancel",

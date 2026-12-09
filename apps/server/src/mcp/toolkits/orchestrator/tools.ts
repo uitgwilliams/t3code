@@ -84,6 +84,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   failureMode: "return",
   dependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Get orchestration capabilities")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
@@ -266,6 +267,7 @@ const ThreadReadTool = Tool.make("t3_thread_read", {
   failureMode: "return",
   dependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Read a T3 thread")
   .annotate(Tool.Strict, true)
   .annotate(Tool.Readonly, false)
