@@ -73,6 +73,7 @@ const makeTestLayer = (
   wrapProjectionStore?: (
     store: ProjectionStore.ProjectionStoreV2Shape,
   ) => ProjectionStore.ProjectionStoreV2Shape,
+  adapters = [adapter],
 ) =>
   Layer.mergeAll(
     layerDatabase,
@@ -80,7 +81,7 @@ const makeTestLayer = (
     EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
     ProviderReplayHarness.layerWithRegistry(
       { name: "control-reads" },
-      ProviderAdapterRegistry.layerFromAdapters([adapter]),
+      ProviderAdapterRegistry.layerFromAdapters(adapters),
       {
         databaseLayer: layerDatabase,
         runEffectWorker: false,
@@ -89,6 +90,125 @@ const makeTestLayer = (
     ),
   );
 const layerTest = makeTestLayer();
+
+it.effect.each(
+  (["idle", "error", "archived", "closed"] as const).flatMap((status) =>
+    [false, true].map((queued) => ({ status, queued })),
+  ),
+)(
+  "switches back to a provider thread with status $status (queued: $queued)",
+  ({ status, queued }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:switch-handoff");
+      const now = yield* DateTime.now;
+      const otherSelection = { ...modelSelection, instanceId: ProviderInstanceId.make("other") };
+      const send = (key: string, selection: typeof modelSelection, text: string, defer = false) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`switch-handoff:${key}`),
+          threadId,
+          messageId: MessageId.make(`switch-handoff:${key}`),
+          modelSelection: selection,
+          text,
+          attachments: [],
+          dispatchMode: { type: defer ? "defer_start" : "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-switch-handoff"),
+        threadId,
+        projectId: ProjectId.make("project:switch-handoff"),
+        title: "Provider switch handoff",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("cap-switch-handoff"),
+        threadId,
+        handoffTokenCap: 1_024,
+      });
+      for (const [key, selection, prompt, providerThreadStatus] of [
+        ["first", modelSelection, "Initial request", status],
+        ["other", otherSelection, "Large request ".repeat(600), "idle"],
+      ] as const) {
+        yield* send(key, selection, prompt);
+        const projection = yield* projections.getThreadProjection(threadId);
+        const run = projection.runs.at(-1)!;
+        const providerThread = projection.providerThreads.find(
+          ({ id }) => id === run.providerThreadId,
+        )!;
+        yield* projections.apply({
+          id: EventId.make(`switch-handoff:thread:${key}`),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            ...providerThread,
+            status: providerThreadStatus,
+            nativeThreadRef: { driver: adapter.driver, nativeId: key, strength: "strong" },
+          },
+        });
+        if (queued && key === "other") {
+          yield* send("return", modelSelection, "Continue", true);
+          assert.equal(
+            (yield* projections.getThreadProjection(threadId)).runs.at(-1)?.status,
+            "queued",
+          );
+        }
+        yield* projections.apply({
+          id: EventId.make(`switch-handoff:completed:${key}`),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+        });
+      }
+      if (queued) {
+        const run = (yield* projections.getThreadProjection(threadId)).runs.at(-1)!;
+        yield* orchestrator.dispatch({
+          type: "queued-run.start",
+          commandId: CommandId.make("start-queued-switch-handoff"),
+          threadId,
+          runId: run.id,
+        });
+      } else {
+        yield* send("return", modelSelection, "Continue");
+      }
+      const projection = yield* projections.getThreadProjection(threadId);
+      const returningRun = projection.runs.at(-1)!;
+      assert.equal(returningRun.status, "starting");
+      assert.equal(returningRun.providerThreadId, projection.runs[0]?.providerThreadId);
+      const handoffs = projection.contextHandoffs.filter(
+        ({ targetRunId }) => targetRunId === returningRun.id,
+      );
+      if (status === "idle") {
+        assert.lengthOf(handoffs, 1);
+        assert.equal(handoffs[0]?.strategy, "delta_since_target_last_seen");
+        assert.deepEqual(handoffs[0]?.coveredRunOrdinals, { from: 2, to: 2 });
+        assert.equal(handoffs[0]?.history?.omittedItems, 1);
+      } else {
+        assert.deepEqual(handoffs, []);
+      }
+    }).pipe(
+      Effect.provide(
+        makeTestLayer(undefined, [
+          adapter,
+          { ...adapter, instanceId: ProviderInstanceId.make("other") },
+        ]),
+      ),
+    ),
+);
 
 it.effect.each(
   (["provider.switch", "thread.model-selection.set"] as const).flatMap((type) =>

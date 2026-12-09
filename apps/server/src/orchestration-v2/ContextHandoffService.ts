@@ -1,6 +1,7 @@
 import {
   type OrchestrationV2AppThread,
   OrchestrationV2ContextHandoff,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2TurnItem,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -109,6 +110,16 @@ export class ContextHandoffServiceV2 extends Context.Service<
   ContextHandoffServiceV2,
   ContextHandoffServiceV2Shape
 >()("t3/orchestration-v2/ContextHandoffService/ContextHandoffServiceV2") {}
+
+export function nativeHistoryUnavailable(
+  providerThread: Pick<OrchestrationV2ProviderThread, "status"> | undefined,
+): boolean {
+  return (
+    providerThread?.status === "error" ||
+    providerThread?.status === "archived" ||
+    providerThread?.status === "closed"
+  );
+}
 
 function compactText(text: string, maxLength = 240): string {
   const compacted = text.replace(/\s+/g, " ").trim();
