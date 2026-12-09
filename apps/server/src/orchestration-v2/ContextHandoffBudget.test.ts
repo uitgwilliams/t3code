@@ -671,6 +671,46 @@ describe("handoff delivery", () => {
     }),
   );
 
+  it.effect("retains overflow failure with a positive thread cap", () =>
+    Effect.gen(function* () {
+      const result = yield* deliverContextHandoffs({
+        handoffs: [handoff],
+        providerThread,
+        budget: 0,
+        threadHandoffCap: 3000,
+        capApplies: (item) => item.strategy === "full_thread_summary",
+        alreadyDeliveredItemIds: new Set(),
+        persist: () => Effect.void,
+      }).pipe(Effect.result);
+      assert.equal(result._tag, "Failure");
+    }),
+  );
+
+  it.effect("does not apply a summary cap to a separate delta", () =>
+    Effect.gen(function* () {
+      const delta = {
+        ...handoff,
+        id: ContextHandoffId.make("handoff:delta"),
+        strategy: "fork_delta_summary" as const,
+        history: {
+          ...handoff.history!,
+          messages: [message("item:delta", "assistant", "delta result")],
+        },
+      };
+      const result = yield* deliverContextHandoffs({
+        handoffs: [handoff, delta],
+        providerThread,
+        budget: 16000,
+        threadHandoffCap: 1,
+        capApplies: (item) => item.strategy === "full_thread_summary",
+        alreadyDeliveredItemIds: new Set(),
+        persist: () => Effect.void,
+      }).pipe(Effect.result);
+      assert.equal(result._tag, "Success");
+      if (result._tag === "Success") assert.include(result.success.context, "delta result");
+    }),
+  );
+
   it.effect("fails before delivery when even the coverage marker cannot fit", () =>
     Effect.gen(function* () {
       let calls = 0;

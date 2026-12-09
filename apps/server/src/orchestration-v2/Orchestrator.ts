@@ -3263,6 +3263,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 },
                 runs: projection.runs,
                 strategy: handoffStrategy,
+                handoffTokenCap: needsFullContext ? projection.thread.handoffTokenCap : undefined,
                 items: [
                   ...(needsFullContext && contextBoundary === 0
                     ? yield* readInheritedItems(projection.thread)
@@ -5699,6 +5700,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             ...(command.title === undefined ? {} : { title: command.title, titleRenamed: true }),
+            ...(command.handoffTokenCap === undefined
+              ? {}
+              : { handoffTokenCap: command.handoffTokenCap }),
             ...(command.limitRecovery === undefined ? {} : { limitRecovery }),
             ...(command.limitRecovery !== undefined &&
             limitRecovery?.snooze === true &&
@@ -7596,6 +7600,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           toProviderInstanceId: input.modelSelection.instanceId,
           coveredRunOrdinals: { from: Math.max(1, contextBoundary), to: targetRun.ordinal },
           strategy: "full_thread_summary",
+          handoffTokenCap: input.projection.thread.handoffTokenCap,
           items: yield* readHandoffItems(
             input.command.threadId,
             contextBoundary === 0
@@ -10234,6 +10239,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               strategy: providerSwitchNeedsFullContext
                 ? "full_thread_summary"
                 : "delta_since_target_last_seen",
+              handoffTokenCap: providerSwitchNeedsFullContext
+                ? projection.thread.handoffTokenCap
+                : undefined,
               items: providerSwitchItems,
               runs: projection.runs,
               createdAt: now,
