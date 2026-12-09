@@ -157,7 +157,7 @@ const threadConfiguration = Schema.Struct({
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
-    "Read a thread's provider, model, modes, and handoff token cap. Set `handoffTokenCap` to a nonnegative integer (0 disables handoff text), or null to restore the default. Set provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay.",
+    "Read settings; set `modelSelection` or `handoffTokenCap` (integer >=0; 0 disables handoff text; null resets). Omit `threadId` for this thread.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),

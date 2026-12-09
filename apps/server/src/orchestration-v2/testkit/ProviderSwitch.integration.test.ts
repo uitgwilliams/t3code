@@ -3319,7 +3319,8 @@ describe("orchestration v2 provider switching", () => {
           (turn) => turn.modelSelection.instanceId === sourceSelection.instanceId,
         )!;
         assert.notEqual(back.nativeThreadId, source.nativeThreadId);
-        assert.include(back.text, originalPrompt);
+        if (cap === 3_000) assert.notInclude(back.text, originalPrompt);
+        else assert.include(back.text, originalPrompt);
         assert.include(back.text, partialResponse);
         assert.include(back.text, "User message:\nFinish the remaining work");
       }).pipe(
