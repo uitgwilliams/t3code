@@ -126,6 +126,27 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
 });
 
 it.layer(layerTest)("ContextHandoffService token cap", (it) => {
+  it.effect("does not cap a fork delta when a thread summary cap is configured", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const handoff = yield* service.prepareProviderHandoff({
+        threadId: ThreadId.make("thread:legacy-context"),
+        targetRunId: RunId.make("run:handoff"),
+        transferId: null,
+        fromProviderThreadIds: [ProviderThreadId.make("provider-thread:source")],
+        toProviderThreadId: ProviderThreadId.make("provider-thread:target"),
+        fromProviderInstanceId: ProviderInstanceId.make("codex"),
+        toProviderInstanceId: ProviderInstanceId.make("claude"),
+        coveredRunOrdinals: { from: 1, to: 1 },
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+        strategy: "fork_delta_summary",
+        handoffTokenCap: 0,
+        items: [importedItem({ role: "user", id: "delta", text: "keep delta", ordinal: 1 })],
+      });
+      assert.include(handoff.summaryText, "keep delta");
+    }),
+  );
+
   it.effect("retains a long reply within the configured token cap", () =>
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;

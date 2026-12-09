@@ -2246,7 +2246,7 @@ describe("orchestration v2 provider switching", () => {
     ),
   );
 
-  it.live.each(["native", "legacy"] as const)(
+  it.live.each(["native", "legacy", "zero-cap"] as const)(
     "starts a replacement native thread as new after the resume fallback with %s attempts",
     (attempts) =>
       Effect.gen(function* () {
@@ -2311,7 +2311,7 @@ describe("orchestration v2 provider switching", () => {
             branch: null,
             worktreePath: null,
           });
-          if (attempts === "legacy") {
+          if (attempts === "zero-cap") {
             yield* orchestrator.dispatch({
               type: "thread.metadata.update",
               commandId: CommandId.make("resume-fallback:cap"),
@@ -2359,7 +2359,7 @@ describe("orchestration v2 provider switching", () => {
           assert.isFalse(turns[1]?.nativeThreadHasTurns);
           assert.equal(turns[2]?.nativeThreadId, turns[1]?.nativeThreadId);
           assert.isTrue(turns[2]?.nativeThreadHasTurns);
-          if (attempts === "legacy") {
+          if (attempts === "zero-cap") {
             assert.notInclude(turns[1]?.text ?? "", "Request 1");
             assert.notInclude(turns[1]?.text ?? "", "Recovered context");
           } else {
