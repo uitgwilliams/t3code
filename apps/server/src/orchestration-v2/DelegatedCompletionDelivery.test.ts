@@ -790,14 +790,16 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
       });
       const projection = yield* orchestrator.getThreadProjection(threadId);
       const message = projection.messages.find((candidate) => candidate.id === messageId)!;
-      assert.equal(message.text.includes(testCase.first), testCase.inlineFirst);
-      assert.equal(message.text.includes(testCase.second), testCase.inlineSecond);
-      const deferredTaskId = testCase.inlineFirst ? secondTaskId : firstTaskId;
-      assert.include(
-        message.text,
-        `Delegated task ${deferredTaskId} (Inspect regression) in child thread thread:inline-budget-child:${deferredTaskId} [${testCase.inlineFirst ? "cancelled" : "failed"}]`,
-      );
-      assert.include(message.text, `Use task_status with taskId ${deferredTaskId}`);
+      assert.isAtMost(Buffer.byteLength(message.text), 2_000);
+      assert.include(message.text, "truncated");
+      for (const id of [firstTaskId, secondTaskId]) {
+        assert.include(
+          message.text,
+          `t3-thread://v1/${encodeURIComponent(`thread:inline-budget-child:${id}`)}`,
+        );
+      }
+      assert.include(message.text, "t3_thread_read");
+      const deferredTaskId = secondTaskId;
       assert.deepEqual(message.delegatedCompletion?.taskIds, [firstTaskId, secondTaskId]);
       assert.equal(
         projection.subagents.find((candidate) => candidate.id === deferredTaskId)?.result,
