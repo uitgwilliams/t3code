@@ -3140,15 +3140,18 @@ const make = Effect.gen(function* () {
           : readTask(scope, taskId, false, true);
       }
       const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-      if (
-        input.target?.projectId !== undefined &&
-        input.target.projectId !== parent.thread.projectId
-      ) {
+      const crossProjectId =
+        input.target?.projectId !== undefined && input.target.projectId !== parent.thread.projectId
+          ? input.target.projectId
+          : undefined;
+      if (crossProjectId !== undefined && input.isolation !== "worktree") {
         return yield* failure(
           "invalid_request",
-          "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
+          "A task in another local project requires isolation 'worktree'.",
         );
       }
+      const destinationProject =
+        crossProjectId === undefined ? undefined : yield* requireProject(crossProjectId);
       const parentRun =
         ThreadManagementService.latestActiveRun(parent) ??
         (yield* backgroundSubagentRun(scope, parent.thread.id));
@@ -3171,10 +3174,13 @@ const make = Effect.gen(function* () {
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
       const target = yield* resolveTargetRechecking({
-        parent,
+        parent:
+          crossProjectId === undefined
+            ? parent
+            : { thread: { ...parent.thread, projectId: crossProjectId } },
         target: input.target,
         providers,
-        cwd: yield* parentWorkspaceCwd(parent),
+        cwd: destinationProject?.workspaceRoot ?? (yield* parentWorkspaceCwd(parent)),
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });
@@ -3188,7 +3194,18 @@ const make = Effect.gen(function* () {
         input.interactionMode,
       );
       let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-      if (
+      if (crossProjectId !== undefined && !isRetryOfAcceptedDelegation) {
+        const repositories = (yield* threadLaunch.isNonGitProject(crossProjectId))
+          ? yield* threadLaunch
+              .childWorktreeRepositories({ projectId: crossProjectId, parentWorktreePath: null })
+              .pipe(Effect.mapError((error) => failure("invalid_request", error.detail)))
+          : undefined;
+        workspaceStrategy = {
+          type: "worktree",
+          baseRef: "HEAD",
+          ...(repositories === undefined ? {} : { repositories }),
+        };
+      } else if (
         input.isolation === "worktree" &&
         !isRetryOfAcceptedDelegation &&
         (yield* threadLaunch.isNonGitProject(parent.thread.projectId))
@@ -3274,6 +3291,7 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
+              ...(crossProjectId === undefined ? {} : { projectId: crossProjectId }),
               task: taskPrompt(input),
               ...(title === undefined ? {} : { title }),
               modelSelection: target.modelSelection,

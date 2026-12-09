@@ -1527,6 +1527,13 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
         now,
       });
       const originRootId = NodeId.make(`${key}-origin-root`);
+      const targetProjectId = ProjectId.make(`${key}-target-project`);
+      yield* (yield* ProjectService.ProjectService).create({
+        commandId: CommandId.make(`${key}-target-project`),
+        projectId: targetProjectId,
+        title: "Target project",
+        workspaceRoot: `/workspace/${key}-target`,
+      });
       yield* sink.write({
         events: [
           {
@@ -1564,6 +1571,8 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
         parentThreadId: threadId,
         parentRunId: originRunId,
         parentNodeId: originRootId,
+        projectId: targetProjectId,
+        workspaceStrategy: { type: "worktree", baseRef: "HEAD" },
         task: "Keep working",
         modelSelection,
         runtimeMode: "full-access",
@@ -1573,6 +1582,10 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
       const seeded = yield* orchestrator.getThreadProjection(threadId);
       const origin = seeded.runs.find((run) => run.id === originRunId)!;
       const sibling = seeded.subagents.find((task) => task.id !== incomingTaskId)!;
+      assert.equal(
+        (yield* orchestrator.getThreadProjection(sibling.childThreadId!)).thread.projectId,
+        targetProjectId,
+      );
       yield* sink.write({
         events: [
           {
@@ -1731,6 +1744,10 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
       );
       const successorRuns = delivered.runs.filter(
         (run) => run.userMessageId === successor!.messageId,
+      );
+      assert.include(
+        delivered.messages.find((message) => message.id === successor!.messageId)!.text,
+        `Delegated task ${sibling.id} in child thread ${sibling.childThreadId} [completed]:`,
       );
       assert.equal(successorRuns.length, 1);
       assert.equal(successorRuns[0]?.status, "starting");
