@@ -3516,6 +3516,35 @@ it.layer(layerLegacyImportTest)("OrchestrationV2 legacy import", (it) => {
       });
       const updatedProjection = yield* threadManagement.getThreadProjection(metadataThreadId);
       assert.equal(updatedProjection.thread.title, "Updated after import");
+      yield* threadManagement.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("runtime-layer-legacy-handoff-cap"),
+        threadId: metadataThreadId,
+        handoffTokenCap: 3000,
+      } as never);
+      yield* maintenance.rebuild;
+      assert.equal(
+        (
+          (yield* threadManagement.getThreadProjection(metadataThreadId)).thread as unknown as {
+            handoffTokenCap?: number | null;
+          }
+        ).handoffTokenCap,
+        3000,
+      );
+      yield* threadManagement.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("runtime-layer-legacy-reset-handoff-cap"),
+        threadId: metadataThreadId,
+        handoffTokenCap: null,
+      } as never);
+      yield* maintenance.rebuild;
+      assert.isNull(
+        (
+          (yield* threadManagement.getThreadProjection(metadataThreadId)).thread as unknown as {
+            handoffTokenCap?: number | null;
+          }
+        ).handoffTokenCap,
+      );
       assert.deepEqual(
         updatedProjection.messages.map((message) => message.text),
         ["First imported question", "First imported answer", "Latest imported question"],

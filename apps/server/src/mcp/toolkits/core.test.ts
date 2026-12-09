@@ -778,6 +778,13 @@ it.effect("a read-only client reads threads and is refused every write before it
     });
     expect(declaredFailure(configure)).toMatchObject({ code: "capability_denied" });
     expect(dispatched).toEqual([]);
+
+    const configureHandoff = yield* call("t3_thread_configure", {
+      threadId: "other-project-thread",
+      handoffTokenCap: 0,
+    });
+    expect(declaredFailure(configureHandoff)).toMatchObject({ code: "capability_denied" });
+    expect(dispatched).toEqual([]);
   }).pipe(
     Effect.provide(
       layerThreadToolkit.pipe(
