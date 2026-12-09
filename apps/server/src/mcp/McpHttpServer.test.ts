@@ -1591,7 +1591,7 @@ it.effect(
           ["noForgeToken", scopeFor("noForgeToken", false)],
         ]);
         const serverLayer = McpHttpServer.layerMcpTransport(
-          McpHttpServer.layerPullRequestsToolkit,
+          Layer.mergeAll(McpHttpServer.layerPullRequestsToolkit, McpHttpServer.layerToolSearch),
         ).pipe(
           Layer.provide(ServerSettings.layerTest()),
           Layer.provide(
@@ -1682,19 +1682,22 @@ it.effect(
           ]),
         );
         const proxyTools = yield* listedTools("parentToken", true);
-        expect(proxyTools).toEqual(
-          expect.arrayContaining([
-            "pull_request_read",
-            "link_pull_request",
-            "watch_pull_request",
-            "unwatch_pull_request",
-          ]),
-        );
+        expect(proxyTools.sort()).toEqual([
+          "link_pull_request",
+          "pull_request_read",
+          "tool_call",
+          "tool_search",
+          "unwatch_pull_request",
+          "watch_pull_request",
+        ]);
         const noForgeProxyTools = yield* listedTools("noForgeToken", true);
-        expect(noForgeProxyTools).not.toContain("pull_request_read");
-        expect(noForgeProxyTools).toEqual(
-          expect.arrayContaining(["link_pull_request", "watch_pull_request"]),
-        );
+        expect(noForgeProxyTools.sort()).toEqual([
+          "link_pull_request",
+          "tool_call",
+          "tool_search",
+          "unwatch_pull_request",
+          "watch_pull_request",
+        ]);
         const noForgeTools = yield* listedTools("noForgeToken");
         expect(noForgeTools).toEqual(
           expect.arrayContaining(["link_pull_request", "watch_pull_request"]),
