@@ -252,12 +252,11 @@ export function evaluatePullRequestWatch(
     ...atLatest.map((remark) => remark.id),
   ];
 
-  // Like a failed check, a conflict or rebase a push did not resolve is news for the new head.
-  const toldConflict = !headMoved && watch.conflicting;
+  const toldConflict = watch.conflicting;
   if (watch.awaitingBaseline !== "all" && detail.mergeability === "conflicting" && !toldConflict) {
     changes.push({ kind: "conflicting" });
   }
-  const toldRebase = !headMoved && watch.rebaseRequired === true;
+  const toldRebase = watch.rebaseRequired === true;
   if (watch.awaitingBaseline !== "all" && detail.rebaseRequired === true && !toldRebase) {
     changes.push({ kind: "needs-rebase" });
   }
@@ -283,6 +282,51 @@ export function evaluatePullRequestWatch(
   // Null records an empty baseline; historical IDs are saved without waking the watch.
   const mergeQueueRemovalId = removal?.id ?? watch.mergeQueueRemovalId ?? null;
 
+  // Intermediate check states never wake the thread.
+  const reportedCheckOutcomes =
+    headMoved ||
+    checks.some((check) => check.status === "pending" && watch.failedChecks.includes(check.name))
+      ? []
+      : [
+          ...(watch.reportedCheckOutcomes ?? [
+            ...(watch.passed && watch.checksPending !== true ? (["passed"] as const) : []),
+            ...(watch.failedChecks.length > 0 && watch.checksPending !== true
+              ? (["failed"] as const)
+              : []),
+          ]),
+        ];
+  const complete =
+    detail.headSha !== undefined &&
+    checks.length > 0 &&
+    !unread &&
+    (failed.length > 0 || awaitingApproval.length === 0) &&
+    checks.every((check) => check.status !== "pending");
+  const outcome = failed.length > 0 ? "failed" : "passed";
+  const reportChecks =
+    complete && (!reportedCheckOutcomes.includes(outcome) || newlyFailed.length > 0);
+  if (complete) reportedCheckOutcomes.splice(0, reportedCheckOutcomes.length, outcome);
+  const checkKinds = new Set([
+    "checks-failed",
+    "checks-passed",
+    "checks-finished",
+    "checks-awaiting-approval",
+    "no-checks",
+  ]);
+  for (let i = changes.length - 1; i >= 0; i--) {
+    if (checkKinds.has(changes[i]!.kind)) changes.splice(i, 1);
+  }
+  if (reportChecks && (!checksBaseline || watch.checksPending === true)) {
+    if (failed.length > 0) {
+      changes.push({
+        kind: "checks-finished",
+        passed: checks.filter((check) => check.status === "success").length,
+        failing: failed,
+      });
+    } else {
+      changes.push({ kind: "checks-passed", count: checks.length, required: false });
+    }
+  }
+
   const commentsOnly = changes.length > 0 && changes.every((change) => change.kind === "remarks");
   const progress = headMoved || (changes.length > 0 && !commentsOnly);
   const wakes = (progress ? 0 : watch.wakes) + (commentsOnly ? 1 : 0);
@@ -292,6 +336,7 @@ export function evaluatePullRequestWatch(
       startedAt: watch.startedAt,
       headSha,
       failedChecks,
+      reportedCheckOutcomes,
       passed,
       passedChecks,
       owedChecks,
@@ -463,7 +508,7 @@ function changeLines(
 const SUMMARY: Record<PullRequestWatchChange["kind"], string> = {
   "checks-failed": "checks failed",
   "checks-passed": "checks passed",
-  "checks-finished": "checks finished",
+  "checks-finished": "checks failed",
   "checks-awaiting-approval": "checks await approval",
   remarks: "new comments",
   "no-checks": "no checks reported",
