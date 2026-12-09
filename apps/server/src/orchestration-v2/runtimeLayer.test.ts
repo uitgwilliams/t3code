@@ -4336,7 +4336,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       });
       assert.deepEqual(yield* watchOf, started);
 
-      const recorded = { ...started, headSha: "abc123", failedChecks: ["lint"], wakes: 1 };
+      const recorded = {
+        ...started,
+        headSha: "abc123",
+        failedChecks: ["lint"],
+        reportedCheckOutcomes: ["failed"] as const,
+        checksPending: false,
+        wakes: 1,
+      };
       yield* orchestrator.dispatch({
         type: "thread.pull-request-watch.sync",
         commandId: CommandId.make("pr-watch-record"),
@@ -4346,6 +4353,20 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         watch: recorded,
       });
       assert.deepEqual(yield* watchOf, recorded);
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request-watch.checks-reopen",
+        commandId: CommandId.make("pr-watch-checks-reopen"),
+        threadId,
+      });
+      assert.deepEqual((yield* watchOf)?.reportedCheckOutcomes, ["failed"]);
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request-watch.sync",
+        commandId: CommandId.make("pr-watch-record-again"),
+        threadId,
+        ...key,
+        startedAt: started.startedAt,
+        watch: recorded,
+      });
       assert.isTrue((yield* maintenance.rebuild).valid);
       assert.deepEqual(yield* watchOf, recorded);
 

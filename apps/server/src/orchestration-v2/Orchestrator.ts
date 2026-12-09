@@ -1026,9 +1026,8 @@ function withDelegatedTask(
 
 const withoutChecksAnswer = ({
   checksPending: _answer,
-  reportedCheckOutcomes: _outcomes,
   ...watch
-}: ThreadPullRequestWatch): ThreadPullRequestWatch => ({ ...watch, reportedCheckOutcomes: [] });
+}: ThreadPullRequestWatch): ThreadPullRequestWatch => watch;
 
 /**
  * Links stored before a forge's key canonicalization widened (a TanStack Source companion

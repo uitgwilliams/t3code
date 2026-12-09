@@ -269,7 +269,8 @@ describe("evaluatePullRequestWatch", () => {
     );
     assert.equal(failed.changes[0]?.kind, "checks-finished");
     const passed = evaluatePullRequestWatch(failed.next, green, noRemarks);
-    assert.deepEqual(passed.changes, []);
+    assert.deepEqual(passed.changes, [{ kind: "checks-passed", count: 1, required }]);
+    assert.deepEqual(evaluatePullRequestWatch(passed.next, green, noRemarks).changes, []);
     assert.deepEqual(
       evaluatePullRequestWatch(passed.next, { ...green, headSha: "bbbbbbbbbb" }, noRemarks).changes,
       [{ kind: "checks-passed", count: 1, required }],

@@ -304,7 +304,7 @@ export function evaluatePullRequestWatch(
   const outcome = failed.length > 0 ? "failed" : "passed";
   const reportChecks =
     complete && (!reportedCheckOutcomes.includes(outcome) || newlyFailed.length > 0);
-  if (complete && !reportedCheckOutcomes.includes(outcome)) reportedCheckOutcomes.push(outcome);
+  if (complete) reportedCheckOutcomes.splice(0, reportedCheckOutcomes.length, outcome);
   const checkKinds = new Set([
     "checks-failed",
     "checks-passed",
