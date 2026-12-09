@@ -1105,6 +1105,11 @@ it.each(["folder", "settled"] as const)(
       },
     };
     const threadRef = scopeThreadRef(lead.environmentId, lead.id);
+    const { projectExpandedById, setProjectExpanded } = useUiStateStore.getState();
+    using _expanded = {
+      [Symbol.dispose]: () => useUiStateStore.setState({ projectExpandedById }),
+    };
+    setProjectExpanded(`lead:${scopedThreadKey(threadRef)}`, false);
     const previousSettings = getClientSettings();
     using _settings = { [Symbol.dispose]: () => __setClientSettingsForTests(previousSettings) };
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: !settled });
