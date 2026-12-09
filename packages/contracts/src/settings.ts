@@ -616,6 +616,7 @@ export const ClientSettingsSchema = Schema.Struct({
   sidebarPmSortOrder: SidebarPmSortOrder.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_PM_SORT_ORDER)),
   ),
+  sidebarJumpHintsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   sidebarPmKeepInactiveAtBottom: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
   ),
@@ -2529,6 +2530,7 @@ export const ClientSettingsPatch = Schema.Struct({
   sidebarProjectSortOrder: Schema.optionalKey(SidebarProjectSortOrder),
   sidebarThreadSortOrder: Schema.optionalKey(SidebarThreadSortOrder),
   sidebarPmSortOrder: Schema.optionalKey(SidebarPmSortOrder),
+  sidebarJumpHintsEnabled: Schema.optionalKey(Schema.Boolean),
   sidebarPmKeepInactiveAtBottom: Schema.optionalKey(Schema.Boolean),
   timestampFormat: Schema.optionalKey(TimestampFormat),
   voiceMicrophone: Schema.optionalKey(Schema.String),

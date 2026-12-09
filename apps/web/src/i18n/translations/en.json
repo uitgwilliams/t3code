@@ -22939,5 +22939,9 @@
   "8a7fde7c3ead39fc": "Review guide ready",
   "6d7f7e9d1c304fbf": "Review guide failed",
   "3c0251c48f1b09b1": "Open guide",
-  "f105ebba00bd4f07": "Could not start a review guide"
+  "f105ebba00bd4f07": "Could not start a review guide",
+  "ca998fb34ecf2d91": "Sidebar jump hints",
+  "28c15fc326e47ffd": "Reset sidebar jump hints to default",
+  "44725e026ddf762b": "Show shortcut badges in the sidebar while holding the modifier key. Shortcuts still work when hidden.",
+  "9025bab20d44d60a": "shortcut keyboard modifier badges threads projects"
 }

@@ -717,15 +717,21 @@ function subscribeToThreadJumpHintInputs(listener: () => void): () => void {
 export function useThreadJumpHintsVisible(
   keybindings: ResolvedKeybindingsConfig,
   routeThreadRef: ScopedThreadRef | null,
+  enabled: boolean,
 ): boolean {
   return React.useSyncExternalStore(
     subscribeToThreadJumpHintInputs,
     () =>
       threadJumpModifierHold.getSnapshot() &&
-      shouldShowThreadJumpHintsForModifiers(shortcutModifierStore.getSnapshot(), keybindings, {
-        platform: navigator.platform,
-        context: threadShortcutContext(routeThreadRef),
-      }),
+      shouldShowThreadJumpHintsForModifiers(
+        shortcutModifierStore.getSnapshot(),
+        keybindings,
+        {
+          platform: navigator.platform,
+          context: threadShortcutContext(routeThreadRef),
+        },
+        enabled,
+      ),
   );
 }
 

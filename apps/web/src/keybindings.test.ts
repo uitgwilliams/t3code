@@ -276,6 +276,14 @@ describe("thread navigation helpers", () => {
         },
       ),
     );
+    assert.isFalse(
+      shouldShowThreadJumpHintsForModifiers(
+        event({ metaKey: true }),
+        DEFAULT_RESOLVED_KEYBINDINGS,
+        { platform: "MacIntel", context: { isDesktop: true } },
+        false,
+      ),
+    );
     assert.isTrue(
       shouldShowThreadJumpHintsForModifiers(
         event({ metaKey: true }),

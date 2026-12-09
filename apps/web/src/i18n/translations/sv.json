@@ -23074,5 +23074,9 @@
   "8a7fde7c3ead39fc": "Granskningsguiden är klar",
   "6d7f7e9d1c304fbf": "Granskningsguiden misslyckades",
   "3c0251c48f1b09b1": "Öppna guiden",
-  "f105ebba00bd4f07": "Kunde inte starta en granskningsguide"
+  "f105ebba00bd4f07": "Kunde inte starta en granskningsguide",
+  "ca998fb34ecf2d91": "Genvägstips i sidofältet",
+  "28c15fc326e47ffd": "Återställ genvägstips i sidofältet",
+  "44725e026ddf762b": "Visa genvägar i sidofältet medan modifierartangenten hålls ned. Genvägarna fungerar även när de är dolda.",
+  "9025bab20d44d60a": "genväg tangentbord modifierare märken trådar projekt"
 }

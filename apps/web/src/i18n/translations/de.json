@@ -23299,5 +23299,9 @@
   "8a7fde7c3ead39fc": "Review-Leitfaden bereit",
   "6d7f7e9d1c304fbf": "Review-Leitfaden fehlgeschlagen",
   "3c0251c48f1b09b1": "Leitfaden öffnen",
-  "f105ebba00bd4f07": "Review-Leitfaden konnte nicht gestartet werden"
+  "f105ebba00bd4f07": "Review-Leitfaden konnte nicht gestartet werden",
+  "ca998fb34ecf2d91": "Seitenleisten-Sprungmarken",
+  "28c15fc326e47ffd": "Sprungmarken der Seitenleiste zurücksetzen",
+  "44725e026ddf762b": "Tastenkürzel in der Seitenleiste beim Halten der Zusatztaste anzeigen. Die Tastenkürzel funktionieren auch ohne Anzeige.",
+  "9025bab20d44d60a": "Tastatur Tastenkürzel Zusatztaste Markierungen Threads Projekte"
 }

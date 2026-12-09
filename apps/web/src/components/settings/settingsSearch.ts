@@ -527,6 +527,12 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("sort PMs sidebar newest attention manual name")],
   },
   {
+    id: "sidebar-jump-hints",
+    title: msg("Sidebar jump hints"),
+    to: "/settings/general",
+    searchTerms: [msg("shortcut keyboard modifier badges threads projects")],
+  },
+  {
     id: "pm-inactive",
     title: msg("Keep inactive at bottom"),
     to: "/settings/general",
