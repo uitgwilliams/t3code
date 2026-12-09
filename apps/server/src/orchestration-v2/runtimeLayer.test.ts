@@ -6251,7 +6251,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect("records merge queue removals quietly across reactor restarts", () =>
+  it.effect("wakes once per merge queue removal across reactor restarts", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
@@ -6336,7 +6336,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const removals = messages.filter(
         (message) => message.notification?.summary === "#7: removed from merge queue",
       );
-      assert.lengthOf(removals, 0);
+      assert.lengthOf(removals, 2);
       assert.equal(
         (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch
           ?.mergeQueueRemovalId,

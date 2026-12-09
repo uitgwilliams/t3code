@@ -119,10 +119,24 @@ describe("evaluatePullRequestWatch", () => {
     const green = at([check("lint", "success")]);
     const passed = evaluatePullRequestWatch(watch(), green, noRemarks);
     const failed = evaluatePullRequestWatch(passed.next, at([check("lint", "failure")]), noRemarks);
-    const pending = evaluatePullRequestWatch(failed.next, at([check("lint", "pending")]), noRemarks);
-    assert.deepEqual(evaluatePullRequestWatch(pending.next, green, noRemarks).changes.map((c) => c.kind), ["checks-passed"]);
-    const extra = evaluatePullRequestWatch(failed.next, at([check("lint", "failure"), check("test", "failure")]), noRemarks);
-    assert.deepEqual(extra.changes.map((c) => c.kind), ["checks-finished"]);
+    const pending = evaluatePullRequestWatch(
+      failed.next,
+      at([check("lint", "pending")]),
+      noRemarks,
+    );
+    assert.deepEqual(
+      evaluatePullRequestWatch(pending.next, green, noRemarks).changes.map((c) => c.kind),
+      ["checks-passed"],
+    );
+    const extra = evaluatePullRequestWatch(
+      failed.next,
+      at([check("lint", "failure"), check("test", "failure")]),
+      noRemarks,
+    );
+    assert.deepEqual(
+      extra.changes.map((c) => c.kind),
+      ["checks-finished"],
+    );
   });
 
   it("does not report an existing conflict again just because the head changed", () => {
@@ -166,9 +180,16 @@ describe("evaluatePullRequestWatch", () => {
       ["checks-finished"],
     );
     assert.deepEqual(evaluatePullRequestWatch(done.next, failed, noRemarks).changes, []);
-    const rerun = evaluatePullRequestWatch(done.next, pending, noRemarks);
+    const rerun = evaluatePullRequestWatch(
+      done.next,
+      detail({ checks: [check("lint", "pending"), check("test", "success")] }),
+      noRemarks,
+    );
     assert.deepEqual(rerun.changes, []);
-    assert.deepEqual(evaluatePullRequestWatch(rerun.next, failed, noRemarks).changes.map((c) => c.kind), ["checks-finished"]);
+    assert.deepEqual(
+      evaluatePullRequestWatch(rerun.next, failed, noRemarks).changes.map((c) => c.kind),
+      ["checks-finished"],
+    );
     const green = detail({ checks: [check("lint", "success"), check("test", "success")] });
     const passed = evaluatePullRequestWatch(rerun.next, green, noRemarks);
     assert.deepEqual(
@@ -535,7 +556,10 @@ describe("evaluatePullRequestWatch", () => {
     const first = evaluatePullRequestWatch(watch(), pending, noRemarks);
     assert.deepEqual(first.changes, []);
     const gated = detail({ checks: [check("lint", "failure"), check("CI", "action-required")] });
-    assert.deepEqual(evaluatePullRequestWatch(first.next, gated, noRemarks).changes.map((c) => c.kind), ["checks-finished"]);
+    assert.deepEqual(
+      evaluatePullRequestWatch(first.next, gated, noRemarks).changes.map((c) => c.kind),
+      ["checks-finished"],
+    );
   });
 
   it("waits for all checks even when required checks have passed", () => {
@@ -660,7 +684,7 @@ describe("evaluatePullRequestWatch", () => {
     },
   );
 
-  it("does not repeat a failed outcome after a rerun on the same head", () => {
+  it("reports a failed outcome after a rerun on the same head", () => {
     const failed = detail({ checks: [check("labels", "failure"), check("test", "failure")] });
     const first = evaluatePullRequestWatch(watch(), failed, noRemarks);
     assert.deepEqual(
@@ -673,7 +697,10 @@ describe("evaluatePullRequestWatch", () => {
       noRemarks,
     );
     const done = detail({ checks: [check("labels", "failure"), check("test", "success")] });
-    assert.deepEqual(evaluatePullRequestWatch(running.next, done, noRemarks).changes, []);
+    assert.deepEqual(
+      evaluatePullRequestWatch(running.next, done, noRemarks).changes.map((c) => c.kind),
+      ["checks-finished"],
+    );
     assert.deepEqual(
       evaluatePullRequestWatch(
         running.next,
@@ -851,7 +878,10 @@ describe("evaluatePullRequestWatch", () => {
       },
     });
     const first = evaluatePullRequestWatch(watching, removed, noRemarks);
-    assert.deepEqual(first.changes.map((c) => c.kind), ["merge-queue-removed"]);
+    assert.deepEqual(
+      first.changes.map((c) => c.kind),
+      ["merge-queue-removed"],
+    );
     assert.equal(first.next.mergeQueueRemovalId, "first");
     assert.deepEqual(evaluatePullRequestWatch(first.next, removed, noRemarks).changes, []);
   });
