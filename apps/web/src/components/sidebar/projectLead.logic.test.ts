@@ -1,4 +1,5 @@
 import {
+  hideParentWorkingStatus,
   needsSubagentFamily,
   planThreadSubagents,
   sidebarSubagentOptions,
@@ -1106,4 +1107,20 @@ describe("ordinary thread subagent groups", () => {
     expect(display.visibleThreads).toEqual([]);
     expect(needsSubagentFamily(parent, display)).toBe(true);
   });
+});
+
+it("hides the expanded parent working status only for a visible working child", () => {
+  const runningChild = makeThreadFixture({
+    runtime: {
+      status: "running",
+      activeRunId: null,
+      providerInstanceId: worker.modelSelection.instanceId,
+      providerName: "Codex",
+      lastError: null,
+      updatedAt: now,
+    },
+  });
+  expect(hideParentWorkingStatus({ expanded: true, visibleThreads: [runningChild] })).toBe(true);
+  expect(hideParentWorkingStatus({ expanded: true, visibleThreads: [completed] })).toBe(false);
+  expect(hideParentWorkingStatus({ expanded: false, visibleThreads: [runningChild] })).toBe(false);
 });
