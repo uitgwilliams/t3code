@@ -9,6 +9,7 @@ import { assert, it, vi } from "@effect/vitest";
 import {
   CheckpointId,
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   type ModelSelection,
@@ -723,12 +724,10 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
   it.effect.each([
     {
       name: "combined results",
-      first: "a".repeat(10_000),
+      first: "😀".repeat(375) + "extra",
       second: "b".repeat(10_000),
-      inlineFirst: true,
-      inlineSecond: false,
     },
-  ])("uses task_status for $name beyond the inline budget", (testCase) =>
+  ])("truncates $name within the shared inline budget", (testCase) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const sink = yield* EventSink.EventSinkV2;
@@ -768,7 +767,16 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
             result,
             status,
             title: "Inspect regression",
-            childThreadId: ThreadId.make(`thread:inline-budget-child:${id}`),
+            childThreadId: null,
+            ...(id === firstTaskId
+              ? {
+                  remoteChild: {
+                    environmentId: EnvironmentId.make("remote-env"),
+                    threadId: ThreadId.make("remote-child"),
+                    label: "Remote",
+                  },
+                }
+              : {}),
           },
         })),
       });
@@ -792,18 +800,22 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
       const message = projection.messages.find((candidate) => candidate.id === messageId)!;
       assert.isAtMost(Buffer.byteLength(message.text), 2_000);
       assert.include(message.text, "truncated");
-      for (const id of [firstTaskId, secondTaskId]) {
-        assert.include(
-          message.text,
-          `t3-thread://v1/${encodeURIComponent(`thread:inline-budget-child:${id}`)}`,
-        );
-      }
+      assert.include(message.text, "t3-thread://v2/");
+      assert.include(message.text, "remote-env");
+      assert.include(message.text, `use task_status with taskId ${secondTaskId}`);
+      assert.notInclude(message.text, ":\n\n[truncated;");
+      assert.notInclude(message.text, "\uFFFD");
+      assert.notMatch(
+        message.text,
+        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u,
+      );
+      assert.equal(Buffer.byteLength(message.text.match(/😀+/u)?.[0] ?? ""), 1_500);
       assert.include(message.text, "t3_thread_read");
       const deferredTaskId = secondTaskId;
       assert.deepEqual(message.delegatedCompletion?.taskIds, [firstTaskId, secondTaskId]);
       assert.equal(
         projection.subagents.find((candidate) => candidate.id === deferredTaskId)?.result,
-        testCase.inlineFirst ? testCase.second : testCase.first,
+        testCase.second,
       );
     }),
   );

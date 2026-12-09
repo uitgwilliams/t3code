@@ -671,6 +671,7 @@ const ReadPullRequestTool = Tool.make("pull_request_read", {
   failure: PullRequestToolError,
   dependencies: forgeDependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Read pull request")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)

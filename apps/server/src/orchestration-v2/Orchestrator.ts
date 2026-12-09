@@ -1109,7 +1109,12 @@ function delegatedCompletionWakeDetail(
           excerpt += character;
           remainingBytes -= bytes;
         }
-        return `${label}:\n${excerpt}${excerpt.length < task.result.length ? "\n[truncated; use t3_thread_read for the full result]" : ""}`;
+        const fallback =
+          child === undefined
+            ? `use task_status with taskId ${taskId} for the full result`
+            : "use t3_thread_read for the full result";
+        const footer = excerpt.length < task.result.length ? `[truncated; ${fallback}]` : "";
+        return `${label}:\n${[excerpt, footer].filter(Boolean).join("\n")}`;
       }
       return `${label}. Use task_status with taskId ${taskId} to read the result.`;
     })

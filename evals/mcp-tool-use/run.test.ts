@@ -303,6 +303,15 @@ it("rebuilds the template from this checkout and sends a child T3's task prompt"
   assert.include(system[2], "model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.");
   const deferred = system[2]?.split("Load them first:\n")[1]?.split("\n\n")[0]?.split("\n") ?? [];
   assert.include(deferred, "Monitor");
+  assert.include(deferred, "mcp__t3-code__t3_thread_launch");
+  assert.include(
+    base.deferred.map((tool) => tool.name),
+    "mcp__t3-code__t3_thread_launch",
+  );
+  assert.notInclude(
+    base.nativeTools.map((tool) => tool.name),
+    "mcp__t3-code__t3_thread_launch",
+  );
   assert.notInclude(deferred, "mcp__t3-code__delegate_task");
   assert.include(
     base.nativeTools.map((tool) => tool.name),
