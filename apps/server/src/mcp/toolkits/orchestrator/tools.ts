@@ -98,6 +98,7 @@ const DelegateTaskTool = Tool.make("delegate_task", {
   failureMode: "return",
   dependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Delegate a child task")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true)
@@ -112,6 +113,7 @@ const TaskStatusTool = Tool.make("task_status", {
   failureMode: "return",
   dependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Get delegated task status")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
@@ -127,6 +129,7 @@ const TaskCancelTool = Tool.make("task_cancel", {
   failureMode: "return",
   dependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Cancel delegated task")
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
@@ -295,6 +298,7 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
   failureMode: "return",
   dependencies: sendDependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Send to a T3 thread")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);

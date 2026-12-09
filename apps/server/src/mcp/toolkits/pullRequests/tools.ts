@@ -335,6 +335,7 @@ const LinkPullRequestTool = Tool.make("link_pull_request", {
   failure: PullRequestToolError,
   dependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Link pull request to thread")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
@@ -428,6 +429,7 @@ const WatchPullRequestTool = Tool.make("watch_pull_request", {
   failure: PullRequestToolError,
   dependencies: watchDependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Watch pull request")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
@@ -441,6 +443,7 @@ const UnwatchPullRequestTool = Tool.make("unwatch_pull_request", {
   failure: PullRequestToolError,
   dependencies: watchDependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Stop watching pull request")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
@@ -721,6 +724,7 @@ const CreatePullRequestTool = Tool.make("pull_request_create", {
   failure: PullRequestToolError,
   dependencies: [...forgeDependencies, GitManager.GitManager],
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Create pull request")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
@@ -747,6 +751,7 @@ const UpdatePullRequestTool = Tool.make("pull_request_update", {
   failure: PullRequestToolError,
   dependencies: forgeDependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Update pull request")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
@@ -830,6 +835,7 @@ const MergePullRequestTool = Tool.make("pull_request_merge", {
   failure: PullRequestToolError,
   dependencies: forgeDependencies,
 })
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.Title, "Merge pull request")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, true)
