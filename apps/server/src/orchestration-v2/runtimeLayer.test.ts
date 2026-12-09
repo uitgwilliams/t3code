@@ -5287,7 +5287,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         { lint: "failure", test: "pending" },
         { lint: "failure", test: "failure" },
       ],
-      told: [[], ["test"]],
+      told: [[], ["lint", "test"]],
     },
     // Pending CI had no failure, so one the first read finds landed after the start.
     {
@@ -5297,10 +5297,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         { lint: "failure", test: "pending" },
         { lint: "failure", test: "failure" },
       ],
-      told: [["lint"], ["test"]],
+      told: [[], ["lint", "test"]],
     },
   ] as const)(
-    "reports only failures after a watch that starts on $label CI",
+    "reports the final failures after a watch that starts on $label CI",
     ({ label, atStart, reads, told }) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -5406,8 +5406,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           yield* worker.drain();
           const wakes = (yield* texts).slice(before);
           assert.equal(wakes.length, names.length === 0 ? 0 : 1);
-          // The finished section lists every failing check, so only the failed one counts here.
-          const failedSections = wakes.map((text) => text.split("- Every check has finished")[0]!);
+          const failedSections = wakes;
           for (const name of ["lint", "test"]) {
             assert.equal(
               failedSections.some((text) => text.includes(`  - ${name}`)),
@@ -5795,7 +5794,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   // regression: #23701 a head no check runs on never woke the watch
-  it.effect("wakes once when no checks report on the head, without saying they passed", () =>
+  it.effect("stays quiet when no checks report on the head", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const threadId = ThreadId.make("runtime-pull-request-watch-no-checks");
@@ -5875,10 +5874,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       });
 
       yield* anHourOfSweeps;
-      const told = yield* wakes;
-      assert.equal(told.length, 1, "one wake for a head with no checks");
-      assert.notMatch(told[0]!.text, /\bpass/i);
-      assert.notEqual(told[0]!.notification?.outcome, "completed");
+      assert.lengthOf(yield* wakes, 0);
 
       // An empty read on a head whose checks were seen is a failed read, not "no checks".
       headSha = "7777777777";
@@ -5888,7 +5884,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* reactor.sweep;
       checks = [];
       yield* anHourOfSweeps;
-      assert.equal((yield* wakes).length, 1);
+      assert.lengthOf(yield* wakes, 0);
 
       yield* orchestrator.dispatch({
         type: "thread.pull-request.watch",
@@ -6150,7 +6146,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each([true])(
-    "reads a quiet head when its no-checks notice comes due (fingerprint: %s)",
+    "reads a quiet head when its no-checks deadline comes due (fingerprint: %s)",
     (fingerprinted) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -6235,16 +6231,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 
         yield* TestClock.adjust("6 minutes");
         yield* sweep;
-        const told = yield* wakes;
-        assert.lengthOf(told, 1);
-        assert.include(told[0]!.text, "after 16 minutes");
+        assert.lengthOf(yield* wakes, 0);
 
-        // The notice clears the deadline, so the watch returns to its quiet cadence.
+        // The deadline clears, so the watch returns to its quiet cadence.
         const readsAfterNotice = reads;
         yield* TestClock.adjust("2 minutes");
         yield* sweep;
         assert.equal(reads, readsAfterNotice);
-        assert.lengthOf(yield* wakes, 1);
+        assert.lengthOf(yield* wakes, 0);
 
         yield* orchestrator.dispatch({
           type: "thread.pull-request.watch",
@@ -6257,7 +6251,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect("persists each merge queue removal wake across reactor restarts", () =>
+  it.effect("records merge queue removals quietly across reactor restarts", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
@@ -6342,11 +6336,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const removals = messages.filter(
         (message) => message.notification?.summary === "#7: removed from merge queue",
       );
-      assert.lengthOf(removals, 2);
-      for (const message of removals) {
-        assert.equal(message.notification?.outcome, "failed");
-        assert.include(message.text, "Required checks failed");
-      }
+      assert.lengthOf(removals, 0);
       assert.equal(
         (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch
           ?.mergeQueueRemovalId,
