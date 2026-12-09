@@ -552,6 +552,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   model: Schema.String,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  handoffTokenCap: Schema.optional(Schema.NullOr(NonNegativeInt)),
   linkedPullRequest: Schema.NullOr(ThreadLinkedPullRequest),
   /** Up to 5 open linked pull requests, watched first, on the first page only; list_thread_pull_requests pages all of them. */
   pullRequests: Schema.optional(Schema.Array(OrchestratorMcpThreadPullRequest)),

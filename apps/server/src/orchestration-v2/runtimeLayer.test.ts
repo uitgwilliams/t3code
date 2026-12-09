@@ -3521,7 +3521,7 @@ it.layer(layerLegacyImportTest)("OrchestrationV2 legacy import", (it) => {
         commandId: CommandId.make("runtime-layer-legacy-handoff-cap"),
         threadId: metadataThreadId,
         handoffTokenCap: 3000,
-      } as never);
+      });
       yield* maintenance.rebuild;
       assert.equal(
         (
@@ -3536,7 +3536,7 @@ it.layer(layerLegacyImportTest)("OrchestrationV2 legacy import", (it) => {
         commandId: CommandId.make("runtime-layer-legacy-reset-handoff-cap"),
         threadId: metadataThreadId,
         handoffTokenCap: null,
-      } as never);
+      });
       yield* maintenance.rebuild;
       assert.isNull(
         (

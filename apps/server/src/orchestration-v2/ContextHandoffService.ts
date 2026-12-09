@@ -74,6 +74,7 @@ export interface ContextHandoffServiceV2Shape {
     readonly threadId: ThreadId;
     /** Thread the items came from, when it is not `threadId` (a fork's source). */
     readonly sourceThreadId?: ThreadId;
+    readonly handoffTokenCap?: number | null | undefined;
     readonly targetRunId: RunId;
     readonly transferId: OrchestrationV2ContextHandoff["transferId"];
     readonly fromProviderThreadIds: ReadonlyArray<ProviderThreadId>;
@@ -513,6 +514,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
     )(function* (input: {
       readonly threadId: ThreadId;
       readonly sourceThreadId?: ThreadId;
+      readonly handoffTokenCap?: number | null | undefined;
       readonly targetRunId: RunId;
       readonly transferId: OrchestrationV2ContextHandoff["transferId"];
       readonly fromProviderThreadIds: ReadonlyArray<ProviderThreadId>;
@@ -565,7 +567,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
               ];
         }),
         coverage,
-        budget: historyBudget,
+        budget:
+          input.handoffTokenCap == null ? historyBudget : handoffByteCap(input.handoffTokenCap),
       });
       return {
         id: handoffId,
@@ -578,7 +581,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         strategy: input.strategy,
         status: "ready",
         summaryMessageId: null,
-        summaryText: renderHistory(selected.messages, selected.context),
+        summaryText:
+          input.handoffTokenCap === 0 ? "" : renderHistory(selected.messages, selected.context),
         history: {
           messages: selected.messages,
           coverage,

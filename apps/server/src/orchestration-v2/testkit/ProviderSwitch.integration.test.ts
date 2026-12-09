@@ -2317,7 +2317,7 @@ describe("orchestration v2 provider switching", () => {
               commandId: CommandId.make("resume-fallback:cap"),
               threadId,
               handoffTokenCap: 0,
-            } as never);
+            });
           }
           yield* runToCompletion(1);
           const providerThread = (yield* orchestrator.getThreadProjection(
@@ -3128,12 +3128,14 @@ describe("orchestration v2 provider switching", () => {
         ["cancelled", false, false, false, false, undefined],
         ["cancelled", true, true, false, false, undefined],
         ["failed", false, false, false, false, 0],
+        ["failed", true, false, false, false, 0],
+        ["failed", false, false, false, false, 1],
         ["failed", false, false, false, false, 3_000],
       ] as const
     ).map(
       ([status, queued, returning, native, broken, cap]) =>
         [
-          `${status}${broken ? " broken" : ""} context ${queued ? "through the queue" : "immediately"} to ${returning ? "a returning" : "a new"} provider via ${native ? "native history" : "text"}`,
+          `${status}${broken ? " broken" : ""} context ${queued ? "through the queue" : "immediately"} to ${returning ? "a returning" : "a new"} provider via ${native ? "native history" : "text"} with cap ${cap ?? "default"}`,
           { status, queued, returning, native, broken, cap },
         ] as const,
     ),
@@ -3150,7 +3152,7 @@ describe("orchestration v2 provider switching", () => {
       const generation = yield* Ref.make(0);
       const originalPrompt =
         "Keep the release marker violet and preserve the existing API." +
-        (cap === 3_000 ? "x".repeat(6_000) : "");
+        (cap === 3_000 ? "x".repeat(16_000) : "");
       const partialResponse = "I checked the API and found the release configuration.";
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters(
         (
@@ -3244,7 +3246,7 @@ describe("orchestration v2 provider switching", () => {
             commandId: CommandId.make("command:handoff:cap"),
             threadId,
             handoffTokenCap: cap,
-          } as never);
+          });
         }
         if (returning) {
           yield* dispatch("initial", "Earlier successful request.", CODEX_MODEL_SELECTION);
@@ -3282,7 +3284,7 @@ describe("orchestration v2 provider switching", () => {
         const delivered = (yield* Ref.get(capturedTurns)).at(-1)!;
         const history = yield* Ref.get(injectedHistory);
         const deliveredHistory = native ? yield* encodeJson(history) : delivered.text;
-        if (cap === 0) {
+        if (cap === 0 || cap === 1) {
           assert.notInclude(deliveredHistory, originalPrompt);
           assert.notInclude(deliveredHistory, partialResponse);
           return;

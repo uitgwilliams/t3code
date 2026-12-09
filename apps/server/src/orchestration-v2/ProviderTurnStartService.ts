@@ -872,6 +872,11 @@ export const layer: Layer.Layer<
       const isSideChatHandoff = (handoff: OrchestrationV2ContextHandoff) =>
         projection.thread.lineage.sideChat === true &&
         ContextHandoffService.isSideChatContextHandoff(handoff);
+      const capApplies = (handoff: OrchestrationV2ContextHandoff) =>
+        handoff.strategy === "full_thread_summary" &&
+        !projection.contextTransfers.some(
+          (transfer) => transfer.id === handoff.transferId && transfer.type === "fork",
+        );
       const handoffs = projection.contextHandoffs.filter(
         (handoff) =>
           !isSideChatHandoff(handoff) &&
@@ -1405,12 +1410,10 @@ export const layer: Layer.Layer<
         let candidate = cutTurn;
         candidate !== undefined &&
         session.nativeTurnKept !== undefined &&
-        !(yield* (
-          session
-            .nativeTurnKept({ providerThread, nativeTurnId: candidate.nativeTurnId })
-            // As when the turn ends: an unknown answer resends the request rather than losing it.
-            .pipe(Effect.orElseSucceed(() => false))
-        ));
+        !(yield* session
+          .nativeTurnKept({ providerThread, nativeTurnId: candidate.nativeTurnId })
+          // As when the turn ends: an unknown answer resends the request rather than losing it.
+          .pipe(Effect.orElseSucceed(() => false)));
         candidate = unsettledStoppedProviderTurn(
           { runs: projection.runs, providerTurns },
           candidate.run,
@@ -1813,6 +1816,7 @@ export const layer: Layer.Layer<
             toProviderInstanceId: run.providerInstanceId,
             coveredRunOrdinals: { from, to: Math.max(from, run.ordinal - 1) },
             strategy: "full_thread_summary",
+            handoffTokenCap: projection.thread.handoffTokenCap,
             runs: projection.runs,
             items: [
               ...(boundary === 0
@@ -2374,6 +2378,8 @@ export const layer: Layer.Layer<
           resumedRetryHandoff = yield* prepareRetryHandoff(context);
           const fits = yield* deliverContextHandoffs({
             handoffs: [...handoffs, ...resumedRetryHandoff.handoffs],
+            threadHandoffCap: projection.thread.handoffTokenCap,
+            capApplies,
             providerThread: { ...resumed.success, id: providerThread.id },
             budget: context.budget,
             deferInline: slashCommand,
@@ -2389,6 +2395,8 @@ export const layer: Layer.Layer<
           const handoff = rewoundHandoff ?? (yield* recoveryHandoff).handoff;
           const fitsFresh = yield* deliverContextHandoffs({
             handoffs: withRecoveryHandoff(handoff),
+            threadHandoffCap: projection.thread.handoffTokenCap,
+            capApplies,
             providerThread: freshThread,
             budget: freshContext.budget,
             alreadyDeliveredItemIds: freshContext.deliveredItemIds,
@@ -2801,6 +2809,8 @@ export const layer: Layer.Layer<
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
           const delivery = yield* deliverContextHandoffs({
             handoffs: [...effectiveHandoffs, ...retryHandoff.handoffs],
+            threadHandoffCap: projection.thread.handoffTokenCap,
+            capApplies,
             deferInline: compact || slashCommand,
             providerThread: targetThread,
             runId: run.id,

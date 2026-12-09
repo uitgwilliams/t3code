@@ -8,6 +8,7 @@ import { ContextHandoffBudgetError } from "@t3tools/provider-core/server/failure
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
+  handoffByteCap,
   historyCost,
   renderHistory,
   selectHistory,
@@ -33,6 +34,8 @@ export const withInlineContext = (context: string, userText: string): string =>
 export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextHandoffs")(
   function* <InjectError = never, PersistError = never, BudgetError = never>(input: {
     readonly handoffs: ReadonlyArray<OrchestrationV2ContextHandoff>;
+    readonly threadHandoffCap?: number | null | undefined;
+    readonly capApplies?: (handoff: OrchestrationV2ContextHandoff) => boolean;
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly runId?: RunId;
     readonly budget: number | Effect.Effect<number, BudgetError>;
@@ -46,13 +49,18 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     const nativeThreadId = input.providerThread.nativeThreadRef?.nativeId ?? undefined;
     const pending = input.handoffs.filter(
       (handoff) =>
-        nativeThreadId === undefined ||
-        handoff.delivery?.nativeThreadId !== nativeThreadId ||
-        handoff.delivery.status === "pending",
+        !(input.threadHandoffCap === 0 && input.capApplies?.(handoff)) &&
+        (nativeThreadId === undefined ||
+          handoff.delivery?.nativeThreadId !== nativeThreadId ||
+          handoff.delivery.status === "pending"),
     );
     if (pending.length === 0 || (input.deferInline && input.inject === undefined))
       return { context: "", delivered: Effect.void, unsent: Effect.void, inlineHandoffs: [] };
-    const budget = typeof input.budget === "number" ? input.budget : yield* input.budget;
+    const availableBudget = typeof input.budget === "number" ? input.budget : yield* input.budget;
+    const budget =
+      input.threadHandoffCap != null && pending.some((handoff) => input.capApplies?.(handoff))
+        ? Math.min(availableBudget, handoffByteCap(input.threadHandoffCap))
+        : availableBudget;
     let coverage = pending
       .map(
         (handoff) =>
@@ -93,7 +101,11 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       budget,
     });
     if (historyCost(selected.messages, selected.context) > budget) {
-      if (input.deferInline)
+      if (
+        (input.threadHandoffCap != null &&
+          pending.every((handoff) => input.capApplies?.(handoff))) ||
+        input.deferInline
+      )
         return { context: "", delivered: Effect.void, unsent: Effect.void, inlineHandoffs: [] };
       return yield* new ContextHandoffBudgetError();
     }
