@@ -1320,6 +1320,7 @@ export function decodeUnfinishedWorkflowRunsJson(
 
 export function decodeRepoWorkflowRunsJson(
   raw: string,
+  observedAt: number,
 ): Result.Result<ReadonlyArray<PullRequestRepoWorkflowRun> | null, DecodeFailure> {
   const decoded = decodeRepoWorkflowRuns(raw);
   if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
@@ -1328,6 +1329,8 @@ export function decodeRepoWorkflowRunsJson(
   const runs: PullRequestRepoWorkflowRun[] = [];
   for (const run of workflow_runs) {
     if (run.status !== "in_progress" && run.status !== "queued") continue;
+    const createdAt = Date.parse(run.created_at ?? "");
+    if (run.status === "queued" && observedAt - createdAt > 24 * 60 * 60 * 1_000) continue;
     const startedAt = Date.parse(run.run_started_at ?? "");
     const queuedAt = Date.parse(
       (run.run_attempt ?? 1) > 1 && run.status === "queued"
