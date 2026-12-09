@@ -1625,11 +1625,12 @@ it.effect(
           Layer.build,
         );
         const httpClient = yield* HttpClient.HttpClient;
-        const listedTools = (token: string) =>
+        const listedTools = (token: string, proxy = false) =>
           Effect.gen(function* () {
             const headers = {
               accept: "application/json, text/event-stream",
               authorization: `Bearer ${token}`,
+              ...(proxy ? { "t3-tool-exposure": "deferred-proxy" } : {}),
             };
             const initialize = yield* httpClient.post("/mcp", {
               headers,
@@ -1679,6 +1680,20 @@ it.effect(
             "ci_logs",
             "ci_rerun",
           ]),
+        );
+        const proxyTools = yield* listedTools("parentToken", true);
+        expect(proxyTools).toEqual(
+          expect.arrayContaining([
+            "pull_request_read",
+            "link_pull_request",
+            "watch_pull_request",
+            "unwatch_pull_request",
+          ]),
+        );
+        const noForgeProxyTools = yield* listedTools("noForgeToken", true);
+        expect(noForgeProxyTools).not.toContain("pull_request_read");
+        expect(noForgeProxyTools).toEqual(
+          expect.arrayContaining(["link_pull_request", "watch_pull_request"]),
         );
         const noForgeTools = yield* listedTools("noForgeToken");
         expect(noForgeTools).toEqual(
