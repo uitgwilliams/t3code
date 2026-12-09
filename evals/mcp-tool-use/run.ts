@@ -807,7 +807,10 @@ export const buildBase = (
     ],
     /** Tools ToolSearch loads: T3 tools from source, and native tools the template only names. */
     t3,
-    deferred: [...t3, ...nativeDeferred.map((name) => ({ name, ...nativeSchema(name) }))],
+    deferred: [
+      ...t3.filter((tool) => !alwaysLoaded.has(tool.name)),
+      ...nativeDeferred.map((name) => ({ name, ...nativeSchema(name) })),
+    ],
   };
 };
 
