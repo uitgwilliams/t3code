@@ -148,20 +148,34 @@ const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
 );
 
 // Claude Code loads these tools up front instead of behind ToolSearch, outside this budget.
-it.effect(
-  "only t3_background_wait, request_secret, and send_to_user ask Claude Code to load them up front",
-  () =>
-    Effect.gen(function* () {
-      const mcp = yield* McpServer.McpServer;
-      const alwaysLoad = mcp.tools
-        .filter(({ tool }) => tool._meta?.["anthropic/alwaysLoad"] !== undefined)
-        .map(({ tool }) => [tool.name, tool._meta]);
-      expect(alwaysLoad).toEqual([
-        ["t3_background_wait", { "anthropic/alwaysLoad": true }],
-        ["request_secret", { "anthropic/alwaysLoad": true }],
-        ["send_to_user", { "anthropic/alwaysLoad": true }],
-      ]);
-    }).pipe(Effect.provide(layerAdvertisedTools)),
+it.effect("core orchestration and PR tools ask Claude Code to load them up front", () =>
+  Effect.gen(function* () {
+    const mcp = yield* McpServer.McpServer;
+    const alwaysLoad = mcp.tools.filter(
+      ({ tool }) => tool._meta?.["anthropic/alwaysLoad"] !== undefined,
+    );
+    expect(alwaysLoad.map(({ tool }) => tool.name).sort()).toEqual(
+      [
+        "delegate_task",
+        "task_status",
+        "task_cancel",
+        "t3_background_wait",
+        "request_secret",
+        "t3_thread_send",
+        "t3_thread_organize",
+        "link_pull_request",
+        "watch_pull_request",
+        "unwatch_pull_request",
+        "pull_request_create",
+        "pull_request_update",
+        "pull_request_merge",
+        "send_to_user",
+      ].sort(),
+    );
+    expect(alwaysLoad.every(({ tool }) => tool._meta?.["anthropic/alwaysLoad"] === true)).toBe(
+      true,
+    );
+  }).pipe(Effect.provide(layerAdvertisedTools)),
 );
 
 // CI rejects a PR that raises any value above main's agentContextBudget.json, so growth

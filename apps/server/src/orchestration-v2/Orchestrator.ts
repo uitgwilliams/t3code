@@ -1,3 +1,4 @@
+import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import type {
   OrchestrationV2ThreadLinkMetadata,
   EnvironmentId,
@@ -1083,7 +1084,7 @@ function legacyPullRequestLink(
   );
 }
 
-const DELEGATED_RESULT_INLINE_BYTES = 16_000;
+const DELEGATED_RESULT_INLINE_BYTES = 1_500;
 
 function delegatedCompletionWakeDetail(
   taskIds: ReadonlyArray<string>,
@@ -1093,16 +1094,22 @@ function delegatedCompletionWakeDetail(
   return taskIds
     .map((taskId) => {
       const task = tasks.find((candidate) => candidate.id === taskId);
-      // A follow-up gets a fresh task id; the child thread links it to the task delegate_task returned.
-      const thread = task?.childThreadId == null ? "" : ` in child thread ${task.childThreadId}`;
+      const child =
+        task?.remoteChild ??
+        (task?.childThreadId == null
+          ? undefined
+          : { environmentId: null, threadId: task.childThreadId });
+      const thread = child === undefined ? "" : ` in child thread ${formatThreadLink(child)}`;
       const label = `Delegated task ${taskId}${task?.title == null ? "" : ` (${task.title})`}${thread}${task === undefined ? " reached a terminal state" : ` [${task.status}]`}`;
       if (task?.result != null) {
-        const detail = `${label}:\n${task.result}`;
-        const bytes = Buffer.byteLength(detail);
-        if (bytes <= remainingBytes) {
+        let excerpt = "";
+        for (const character of task.result) {
+          const bytes = Buffer.byteLength(character);
+          if (bytes > remainingBytes) break;
+          excerpt += character;
           remainingBytes -= bytes;
-          return detail;
         }
+        return `${label}:\n${excerpt}${excerpt.length < task.result.length ? "\n[truncated; use t3_thread_read for the full result]" : ""}`;
       }
       return `${label}. Use task_status with taskId ${taskId} to read the result.`;
     })

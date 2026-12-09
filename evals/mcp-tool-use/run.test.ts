@@ -302,16 +302,28 @@ it("rebuilds the template from this checkout and sends a child T3's task prompt"
   assert.equal(base.environment.cwd, "/home/user/app");
   assert.include(system[2], "model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.");
   const deferred = system[2]?.split("Load them first:\n")[1]?.split("\n\n")[0]?.split("\n") ?? [];
-  assert.includeMembers(deferred, ["Monitor", "mcp__t3-code__delegate_task"]);
+  assert.include(deferred, "Monitor");
+  assert.notInclude(deferred, "mcp__t3-code__delegate_task");
+  assert.include(
+    base.nativeTools.map((tool) => tool.name),
+    "mcp__t3-code__delegate_task",
+  );
+  assert.notInclude(
+    base.deferred.map((tool) => tool.name),
+    "mcp__t3-code__delegate_task",
+  );
   assert.notInclude(deferred, "mcp__t3-code__retired_tool");
   // A delegated child receives PR watch tools so PR-owner workers can watch their own PRs.
-  assert.include(deferred, "mcp__t3-code__watch_pull_request");
+  assert.notInclude(deferred, "mcp__t3-code__watch_pull_request");
   const child = buildBase(template, {
     model: "claude-sonnet-5-5",
     keepUserInstructions: false,
     subagent: true,
   });
-  assert.include(String(child.system[2]?.text), "mcp__t3-code__watch_pull_request");
+  assert.include(
+    child.nativeTools.map((tool) => tool.name),
+    "mcp__t3-code__watch_pull_request",
+  );
   assert.include(
     child.t3.map((tool) => tool.name),
     "mcp__t3-code__unwatch_pull_request",
