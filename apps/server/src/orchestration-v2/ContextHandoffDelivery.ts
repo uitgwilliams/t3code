@@ -57,10 +57,31 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     if (pending.length === 0 || (input.deferInline && input.inject === undefined))
       return { context: "", delivered: Effect.void, unsent: Effect.void, inlineHandoffs: [] };
     const availableBudget = typeof input.budget === "number" ? input.budget : yield* input.budget;
-    const budget =
-      input.threadHandoffCap != null && pending.some((handoff) => input.capApplies?.(handoff))
-        ? Math.min(availableBudget, handoffByteCap(input.threadHandoffCap))
-        : availableBudget;
+    const budget = availableBudget;
+    const capped = pending.map((handoff) => {
+      if (input.threadHandoffCap == null || !input.capApplies?.(handoff)) return handoff;
+      const cap = handoffByteCap(input.threadHandoffCap);
+      if (handoff.history === undefined) {
+        return {
+          ...handoff,
+          summaryText: Buffer.byteLength(handoff.summaryText) <= cap ? handoff.summaryText : "",
+        };
+      }
+      const selected = selectHistory({
+        messages: handoff.history.messages,
+        coverage: "",
+        budget: cap,
+      });
+      return {
+        ...handoff,
+        history: {
+          ...handoff.history,
+          messages: selected.messages,
+          omittedItems: handoff.history.omittedItems + selected.omittedItems,
+          omittedItemIds: [...(handoff.history.omittedItemIds ?? []), ...selected.omittedItemIds],
+        },
+      };
+    });
     let coverage = pending
       .map(
         (handoff) =>
@@ -75,7 +96,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       coverage = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. Recover an omitted item only when the request needs it, with t3_thread_read({threadId:"${input.providerThread.appThreadId ?? pending[0]!.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity. Items included below need no read.`;
     }
     const seen = new Set(input.alreadyDeliveredItemIds);
-    const messages = pending
+    const messages = capped
       .flatMap((handoff) => handoff.history?.messages ?? [])
       .filter((message) => {
         if (seen.has(message.itemId)) return false;
@@ -84,7 +105,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       })
       .map((message) => ({ ...message, text: quoteSlashCommands(message.text) }));
     const oldContext = quoteSlashCommands(
-      pending
+      capped
         .filter((handoff) => handoff.history === undefined)
         .map((handoff) => handoff.summaryText)
         .join("\n\n"),
@@ -96,20 +117,19 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     const selected = selectHistory({
       messages,
       coverage: fullCoverage,
-      omittedItems: pending.reduce((sum, handoff) => sum + (handoff.history?.omittedItems ?? 0), 0),
-      omittedItemIds: pending.flatMap((handoff) => handoff.history?.omittedItemIds ?? []),
+      omittedItems: capped.reduce((sum, handoff) => sum + (handoff.history?.omittedItems ?? 0), 0),
+      omittedItemIds: capped.flatMap((handoff) => handoff.history?.omittedItemIds ?? []),
       budget,
     });
     if (historyCost(selected.messages, selected.context) > budget) {
-      if (
-        (input.threadHandoffCap != null &&
-          pending.every((handoff) => input.capApplies?.(handoff))) ||
-        input.deferInline
-      )
+      if (input.deferInline)
         return { context: "", delivered: Effect.void, unsent: Effect.void, inlineHandoffs: [] };
       return yield* new ContextHandoffBudgetError();
     }
-    const omittedItemIds = new Set(selected.omittedItemIds);
+    const omittedItemIds = new Set([
+      ...selected.omittedItemIds,
+      ...capped.flatMap((handoff) => handoff.history?.omittedItemIds ?? []),
+    ]);
     const persist = (status: "pending" | "injected" | "inline") =>
       Effect.forEach(
         pending,
