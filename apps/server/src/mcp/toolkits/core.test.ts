@@ -822,6 +822,73 @@ it.effect("a read-only client reads threads and is refused every write before it
 );
 const dispatched: Array<string> = [];
 
+it.effect("configures and reads the handoff cap, validates it, and clears it", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    let cap: number | null = null;
+    const commands: Array<unknown> = [];
+    const call = (args: Record<string, unknown>) =>
+      server
+        .callTool({
+          name: "t3_thread_configure",
+          arguments: { threadId: "agent-thread", ...args },
+        })
+        .pipe(
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            clientScope("full-access"),
+          ),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(
+            ThreadManagement.ThreadManagementService,
+            ThreadManagement.ThreadManagementService.of({
+              getThreadShell: () =>
+                Effect.succeed({
+                  id: ThreadId.make("agent-thread"),
+                  projectId: "project",
+                  deletedAt: null,
+                } as never),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  thread: {
+                    id: ThreadId.make("agent-thread"),
+                    projectId: "project",
+                    modelSelection: { instanceId: "codex", model: "gpt-5" },
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    deletedAt: null,
+                    handoffTokenCap: cap,
+                  },
+                } as never),
+              dispatch: (command: { readonly handoffTokenCap?: number | null }) =>
+                Effect.sync(() => {
+                  commands.push(command);
+                  cap = command.handoffTokenCap ?? null;
+                  return { sequence: 7 } as never;
+                }),
+            } as never),
+          ),
+        );
+    for (const value of [0, 3000, null]) {
+      expect((yield* call({ handoffTokenCap: value })).isError).toBe(false);
+      expect((yield* call({})).structuredContent).toMatchObject({ handoffTokenCap: value });
+    }
+    for (const value of [-1, 1.5]) {
+      const result = yield* call({ handoffTokenCap: value }).pipe(Effect.result);
+      expect(result._tag === "Failure" || result.success.isError).toBe(true);
+    }
+    expect(commands).toHaveLength(3);
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+      ),
+    ),
+  ),
+);
+
 it.effect("only a full-access client may change a thread's own agent mode", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
@@ -1270,6 +1337,7 @@ it.effect("discovers workflow stop targets and requires orchestration capability
     const read = yield* readPage({});
     expect(read.isError).toBe(false);
     const result = yield* decodeThreadReadResult(read.structuredContent);
+    expect(result.thread.handoffTokenCap).toBe(3000);
     expect(result.items[0]?.subagentId).toBe(subagentId);
     expect(result.items.map((item) => item.position)).toEqual([5, 6, 7, 8, 9]);
     const previous = yield* readPage({ beforePosition: result.earlierPosition });
@@ -1302,7 +1370,13 @@ it.effect("discovers workflow stop targets and requires orchestration capability
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
             getProjectThreadRecords: () =>
-              Effect.succeed(McpToolAccessTestkit.idleThreadProjection(shell)),
+              Effect.succeed({
+                ...McpToolAccessTestkit.idleThreadProjection(shell),
+                thread: {
+                  ...McpToolAccessTestkit.idleThreadProjection(shell).thread,
+                  handoffTokenCap: 3000,
+                },
+              }),
             getRunCount: () => Effect.succeed(1),
             getTimelinePage: (_threadId, { limit, beforePosition }) => {
               const end = Math.min(10, beforePosition ?? 10);

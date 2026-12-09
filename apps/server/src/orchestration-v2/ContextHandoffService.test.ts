@@ -126,7 +126,7 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
 });
 
 it.layer(layerTest)("ContextHandoffService token cap", (it) => {
-  it.effect("does not cap a fork delta when a thread summary cap is configured", () =>
+  it.effect("does not cap a retry delta when a thread summary cap is configured", () =>
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;
       const handoff = yield* service.prepareProviderHandoff({
@@ -139,7 +139,7 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
         toProviderInstanceId: ProviderInstanceId.make("claude"),
         coveredRunOrdinals: { from: 1, to: 1 },
         createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
-        strategy: "fork_delta_summary",
+        strategy: "delta_since_target_last_seen",
         handoffTokenCap: 0,
         items: [importedItem({ role: "user", id: "delta", text: "keep delta", ordinal: 1 })],
       });
