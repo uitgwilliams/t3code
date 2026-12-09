@@ -3275,7 +3275,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 },
                 runs: projection.runs,
                 strategy: handoffStrategy,
-                handoffTokenCap: needsFullContext ? projection.thread.handoffTokenCap : undefined,
+                handoffTokenCap: projection.thread.handoffTokenCap,
                 items: [
                   ...(needsFullContext && contextBoundary === 0
                     ? yield* readInheritedItems(projection.thread)
@@ -10251,9 +10251,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               strategy: providerSwitchNeedsFullContext
                 ? "full_thread_summary"
                 : "delta_since_target_last_seen",
-              handoffTokenCap: providerSwitchNeedsFullContext
-                ? projection.thread.handoffTokenCap
-                : undefined,
+              handoffTokenCap: projection.thread.handoffTokenCap,
               items: providerSwitchItems,
               runs: projection.runs,
               createdAt: now,

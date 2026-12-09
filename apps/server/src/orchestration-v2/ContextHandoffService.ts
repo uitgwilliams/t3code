@@ -568,7 +568,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         }),
         coverage,
         budget:
-          input.strategy !== "full_thread_summary" || input.handoffTokenCap == null
+          input.handoffTokenCap == null
             ? historyBudget
             : Math.min(historyBudget, handoffByteCap(input.handoffTokenCap)),
       });
@@ -584,9 +584,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         status: "ready",
         summaryMessageId: null,
         summaryText:
-          input.strategy === "full_thread_summary" && input.handoffTokenCap === 0
-            ? ""
-            : renderHistory(selected.messages, selected.context),
+          input.handoffTokenCap === 0 ? "" : renderHistory(selected.messages, selected.context),
         history: {
           messages: selected.messages,
           coverage,
