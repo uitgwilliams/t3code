@@ -1,7 +1,16 @@
-import { isListedThreadLineage, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import {
+  isCompactionCommandMessage,
+  isListedThreadLineage,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
+  type RunAttemptId,
+} from "@t3tools/contracts";
 import { COMPACTION_SUGGESTION_MIN_TOKENS } from "@t3tools/shared/claudeCompaction";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { latestExecutedRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
+import { isActiveRun } from "./CommandPolicy.ts";
 
 // Claude Code's idleCompaction defaults to 200K and won't go below 100K. Below
 // that a cold re-read is cheap, so compacting mostly loses context for little
@@ -10,6 +19,8 @@ const MIN_CONTEXT_TOKENS = COMPACTION_SUGGESTION_MIN_TOKENS;
 // Start this long before the cache expires: enough for the session to resume
 // and send the compaction while the cache is still warm.
 const LEAD_MS = 2 * 60_000;
+const ANTIGRAVITY_COMPACTION_THRESHOLD = 135_000;
+const ANTIGRAVITY_COMPACTION_RETRY_INCREMENT = 25_000;
 
 export type IdleCompactionRecords = Pick<
   OrchestrationV2ThreadProjection,
@@ -23,63 +34,57 @@ export type IdleCompactionRecords = Pick<
   | "contextTransfers"
 >;
 
-/**
- * When an idle Claude thread should compact, or null when it should not. The
- * window ends when the prompt cache of Claude's last request expires (1h on
- * subscriptions, 5m on API keys); compacting after that pays a full uncached
- * read.
- */
-export function idleCompactionWindow(
+function idleCompactionSource(
   {
     thread,
     runs,
     messages,
     providerThreads,
-    providerTurns,
     runtimeRequests,
     turnItems,
     contextTransfers,
   }: IdleCompactionRecords,
   nowMs: number,
-): {
-  readonly runId: (typeof runs)[number]["id"];
-  readonly startMs: number;
-  readonly endMs: number;
-} | null {
+  driver: "claudeAgent" | "antigravity",
+) {
   if (thread.deletedAt !== null || thread.archivedAt !== null) return null;
   if (thread.settledAt !== null || thread.settledOverride === "settled") return null;
   if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
     return null;
   if (!isListedThreadLineage(thread.lineage)) return null;
   // A removed or steered queued message leaves a cancelled run that never started.
-  const latestRun = runs
-    .filter((run) => run.status !== "cancelled" || run.startedAt !== null)
-    .reduce<(typeof runs)[number] | null>(
-      (latest, run) => (latest === null || run.ordinal > latest.ordinal ? run : latest),
-      null,
-    );
+  const latestRun =
+    driver === "antigravity"
+      ? latestExecutedRun(runs)
+      : runs.reduce<OrchestrationV2Run | null>((latest, run) => {
+          if (run.status === "cancelled" && run.startedAt === null) return latest;
+          return latest === null || run.ordinal > latest.ordinal ? run : latest;
+        }, null);
   if (latestRun?.status !== "completed" || latestRun.completedAt === null) return null;
   const message = messages.find((candidate) => candidate.id === latestRun.userMessageId);
-  // Never compact a compaction, so one idle spell compacts at most once.
-  if (message === undefined || message.text.trim().toLowerCase() === "/compact") return null;
+  if (
+    message === undefined ||
+    (driver === "antigravity"
+      ? isCompactionCommandMessage(message)
+      : message.text.trim().toLowerCase() === "/compact")
+  )
+    return null;
   if (
     runtimeRequests.some((request) => request.status === "pending") ||
-    // A pending merge-back belongs to the user's next message.
     contextTransfers.some(
       (transfer) =>
-        transfer.type === "merge_back" &&
         transfer.targetThreadId === thread.id &&
-        transfer.status === "pending",
+        transfer.status === "pending" &&
+        (transfer.type === "merge_back" || driver === "antigravity"),
     ) ||
-    // Background work reports into the next turn; compaction would swallow it. A delegated
-    // child's result arrives later as its own message, so it does not count.
     derivePendingBackgroundWork({
       latestRun,
       runs,
       providerThreads,
-      turnItems: turnItems.filter(
-        (item) => item.type !== "subagent" || item.origin !== "app_owned",
-      ),
+      turnItems:
+        driver === "antigravity"
+          ? turnItems
+          : turnItems.filter((item) => item.type !== "subagent" || item.origin !== "app_owned"),
       activeProviderThreadId: thread.activeProviderThreadId,
     }).length > 0
   )
@@ -87,14 +92,24 @@ export function idleCompactionWindow(
   const providerThread = providerThreads.find(
     (candidate) => candidate.id === thread.activeProviderThreadId,
   );
-  // The thread's current selection receives the /compact, so it must still be this Claude session.
   if (
-    providerThread?.driver !== "claudeAgent" ||
+    providerThread?.driver !== driver ||
     providerThread.id !== latestRun.providerThreadId ||
     providerThread.providerInstanceId !== thread.providerInstanceId ||
     latestRun.providerInstanceId !== thread.providerInstanceId
   )
     return null;
+  return { latestRun, providerThread };
+}
+
+/**
+ * When an idle Claude thread should compact before its last request's prompt cache expires.
+ */
+export function idleCompactionWindow(records: IdleCompactionRecords, nowMs: number) {
+  const source = idleCompactionSource(records, nowMs, "claudeAgent");
+  if (source === null) return null;
+  const { latestRun, providerThread } = source;
+  const { providerTurns } = records;
   const usages = providerTurns
     .filter((turn) => turn.providerThreadId === providerThread.id && turn.tokenUsage !== undefined)
     .map((turn) => turn.tokenUsage!)
@@ -106,4 +121,78 @@ export function idleCompactionWindow(
   const endMs = expiresAt === undefined ? Number.NaN : Date.parse(expiresAt);
   if (!Number.isFinite(endMs) || nowMs >= endMs) return null;
   return { runId: latestRun.id, startMs: endMs - LEAD_MS, endMs };
+}
+
+export function antigravityCompactionCandidate(records: IdleCompactionRecords, nowMs: number) {
+  const source = idleCompactionSource(records, nowMs, "antigravity");
+  if (
+    source === null ||
+    records.thread.modelSelection.instanceId !== records.thread.providerInstanceId ||
+    records.runs.some((run) => run.status === "queued" || isActiveRun(run))
+  )
+    return null;
+  const { latestRun, providerThread } = source;
+  const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
+  if (
+    providerThread.status !== "idle" ||
+    latestRun.activeAttemptId === null ||
+    nativeThreadId == null
+  )
+    return null;
+
+  const turnsByAttempt = new Map<RunAttemptId, OrchestrationV2ProviderTurn>();
+  for (const turn of records.providerTurns) {
+    if (turn.providerThreadId !== providerThread.id || turn.runAttemptId === null) continue;
+    const previous = turnsByAttempt.get(turn.runAttemptId);
+    if (previous === undefined || turn.ordinal > previous.ordinal) {
+      turnsByAttempt.set(turn.runAttemptId, turn);
+    }
+  }
+  const completedUsage = (run: OrchestrationV2Run) => {
+    if (run.status !== "completed" || run.activeAttemptId === null) return undefined;
+    const turn = turnsByAttempt.get(run.activeAttemptId);
+    if (
+      turn?.status !== "completed" ||
+      (turn.nativeThreadRef !== undefined && turn.nativeThreadRef.nativeId !== nativeThreadId)
+    )
+      return undefined;
+    return turn.tokenUsage?.usedTokens;
+  };
+  const usedTokens = completedUsage(latestRun);
+  if (usedTokens === undefined || usedTokens < ANTIGRAVITY_COMPACTION_THRESHOLD) return null;
+
+  const lastAttempt = records.runs.reduce<OrchestrationV2Run | null>((latest, run) => {
+    const attempt = run.antigravityCompaction;
+    if (
+      attempt?.providerThreadId !== providerThread.id ||
+      attempt.nativeThreadId !== nativeThreadId
+    )
+      return latest;
+    return latest === null || run.ordinal > latest.ordinal ? run : latest;
+  }, null);
+  const attempted = lastAttempt?.antigravityCompaction;
+  if (attempted?.sourceRunId === latestRun.id) return null;
+  if (
+    lastAttempt !== null &&
+    attempted !== undefined &&
+    usedTokens < attempted.usedTokens + ANTIGRAVITY_COMPACTION_RETRY_INCREMENT &&
+    !records.runs.some(
+      (run) =>
+        (run.id === lastAttempt.id || runRanAfter(run, lastAttempt)) &&
+        (completedUsage(run) ?? ANTIGRAVITY_COMPACTION_THRESHOLD) <
+          ANTIGRAVITY_COMPACTION_THRESHOLD,
+    )
+  )
+    return null;
+
+  return {
+    source: {
+      sourceRunId: latestRun.id,
+      sourceAttemptId: latestRun.activeAttemptId,
+      providerThreadId: providerThread.id,
+      providerSessionId: providerThread.providerSessionId,
+      nativeThreadId,
+    },
+    usedTokens,
+  };
 }

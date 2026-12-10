@@ -904,7 +904,18 @@ export const OrchestrationV2RunOutput = Schema.Struct({
 });
 export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 
+const AntigravityCompactionSource = Schema.Struct({
+  sourceRunId: RunId,
+  sourceAttemptId: RunAttemptId,
+  providerThreadId: ProviderThreadId,
+  providerSessionId: Schema.NullOr(ProviderSessionId),
+  nativeThreadId: TrimmedNonEmptyString,
+});
+
 export const OrchestrationV2Run = Schema.Struct({
+  antigravityCompaction: Schema.optionalKey(
+    Schema.Struct({ ...AntigravityCompactionSource.fields, usedTokens: NonNegativeInt }),
+  ),
   id: RunId,
   threadId: ThreadId,
   ordinal: PositiveInt,
@@ -1653,7 +1664,11 @@ export const OrchestrationV2Notification = Schema.Struct({
 export type OrchestrationV2Notification = typeof OrchestrationV2Notification.Type;
 
 /** Why T3 Code compacted a thread on its own, on the `/compact` it sent. */
-export const OrchestrationV2IdleCompaction = Schema.Literals(["beforeCacheExpires", "onReturn"]);
+export const OrchestrationV2IdleCompaction = Schema.Literals([
+  "beforeCacheExpires",
+  "onReturn",
+  "contextThreshold",
+]);
 export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction.Type;
 
 export const OrchestrationV2ConversationMessage = Schema.Struct({
@@ -4028,6 +4043,7 @@ export const OrchestrationV2Command = Schema.Union([
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     senderThreadId: Schema.optional(ThreadId),
     linkedSender: Schema.optional(OrchestrationV2LinkedSender),
+    antigravityCompaction: Schema.optionalKey(AntigravityCompactionSource),
     idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
     /** Start a new provider session without the thread's earlier context. Never steers. */
     freshContext: Schema.optional(Schema.Boolean),
