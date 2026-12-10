@@ -226,6 +226,7 @@ interface OpenCodeTurnTokenUsageAccumulator {
   readonly partIds: Set<string>;
   readonly promptMessageIds: Set<string>;
   readonly assistantOwnershipByMessageId: Map<string, "owned" | "other" | "unknown">;
+  readonly assistantModels: Map<string, Set<string | null>>;
   readonly unresolvedStepsByMessageId: Map<string, Map<string, OpenCodeStepUsage>>;
   inputTokens: number;
   cachedInputTokens: number;
@@ -242,6 +243,7 @@ function makeOpenCodeTurnTokenUsageAccumulator(): OpenCodeTurnTokenUsageAccumula
     partIds: new Set(),
     promptMessageIds: new Set(),
     assistantOwnershipByMessageId: new Map(),
+    assistantModels: new Map(),
     unresolvedStepsByMessageId: new Map(),
     inputTokens: 0,
     cachedInputTokens: 0,
@@ -1389,6 +1391,23 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             ...(completedAt === null
               ? {}
               : {
+                  ...(() => {
+                    const models = [...turn.usage.assistantOwnershipByMessageId].flatMap(
+                      ([id, ownership]) =>
+                        ownership === "owned"
+                          ? [...(turn.usage.assistantModels.get(id) ?? [null])]
+                          : ownership === "unknown"
+                            ? [null]
+                            : [],
+                    );
+                    return turn.usage.complete &&
+                      turn.usage.unresolvedStepsByMessageId.size === 0 &&
+                      models.length > 0 &&
+                      models[0] !== null &&
+                      models.every((model) => model === models[0])
+                      ? { model: models[0] }
+                      : {};
+                  })(),
                   turnTokenUsage:
                     turn.usage.partIds.size === 0
                       ? {
@@ -2806,6 +2825,11 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     ? "owned"
                     : "other";
             usage.assistantOwnershipByMessageId.set(message.id, ownership);
+            const provider = message.providerID?.trim();
+            const model = message.modelID?.trim();
+            const models = usage.assistantModels.get(message.id) ?? new Set<string | null>();
+            models.add(provider && model ? `${provider}/${model}` : null);
+            usage.assistantModels.set(message.id, models);
             if (ownership !== "unknown") {
               if (ownership === "owned") {
                 for (const step of usage.unresolvedStepsByMessageId.get(message.id)?.values() ??

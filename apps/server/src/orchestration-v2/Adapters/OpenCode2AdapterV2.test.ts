@@ -2468,6 +2468,9 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         settled?.type === "provider_turn.updated" ? settled.providerTurn.turnTokenUsage : undefined;
       assert.deepInclude(usage, { usageStatus: "partial", inputTokens: 100, outputTokens: 10 });
       assert.notProperty(usage, "models");
+      assert.isUndefined(
+        settled?.type === "provider_turn.updated" ? settled.providerTurn.model : undefined,
+      );
     }),
   );
 
@@ -4095,40 +4098,82 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
-  it.effect("reports cache writes as cache creation, not only as input", () =>
-    Effect.gen(function* () {
-      const { runtime, thread } = yield* resumed([
-        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
-        promptAccepted,
-        event("session.step.ended", {
-          sessionID: SESSION,
-          assistantMessageID: "msg_0eb735d5b001oAFVeY5jz3WD4Z",
-          finish: "stop",
-          cost: 0,
-          tokens: { input: 1200, output: 40, reasoning: 0, cache: { read: 300, write: 2500 } },
-        }),
-        event("session.execution.succeeded", { sessionID: SESSION }),
-      ]);
-      const turn = yield* runtime.events.pipe(
-        Stream.filter(
-          (event) =>
-            event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
-        ),
-        Stream.runHead,
-        Effect.forkScoped,
-      );
-      yield* runtime.startTurn(turnInput(thread));
-      const settled = Option.getOrUndefined(yield* Fiber.join(turn));
-      assert.deepInclude(
-        settled?.type === "provider_turn.updated" ? settled.providerTurn.turnTokenUsage : undefined,
-        {
-          inputTokens: 1200 + 300 + 2500,
-          cachedInputTokens: 300,
-          cacheCreationTokens: 2500,
-          outputTokens: 40,
-        },
-      );
-    }),
+  it.effect.each(["single", "mixed", "zero"] as const)(
+    "reports cache writes and model identity (%s)",
+    (coverage) =>
+      Effect.gen(function* () {
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          ...(coverage === "zero"
+            ? []
+            : [
+                event("session.step.started", {
+                  sessionID: SESSION,
+                  assistantMessageID: "msg_0eb735d5b001oAFVeY5jz3WD4Z",
+                  agent: "build",
+                  model: { providerID: "opencode", id: "big-pickle", variant: "default" },
+                  started: 1,
+                }),
+              ]),
+          ...(coverage === "mixed"
+            ? [
+                event("session.step.started", {
+                  sessionID: SESSION,
+                  assistantMessageID: "msg_0eb735d5b001oAFVeY5jz3WD4Z",
+                  agent: "build",
+                  model: { providerID: "openai", id: "other", variant: "default" },
+                  started: 1,
+                }),
+              ]
+            : []),
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_0eb735d5b001oAFVeY5jz3WD4Z",
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 1200, output: 40, reasoning: 0, cache: { read: 300, write: 2500 } },
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const turn = yield* runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+          ),
+          Stream.runHead,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const settled = Option.getOrUndefined(yield* Fiber.join(turn));
+        assert.equal(
+          settled?.type === "provider_turn.updated" ? settled.providerTurn.model : undefined,
+          coverage === "single" ? "opencode/big-pickle" : undefined,
+        );
+        const models =
+          settled?.type === "provider_turn.updated"
+            ? settled.providerTurn.turnTokenUsage?.models
+            : undefined;
+        assert.deepEqual(
+          models,
+          coverage === "single"
+            ? ["opencode/big-pickle"]
+            : coverage === "mixed"
+              ? ["opencode/big-pickle", "openai/other"]
+              : undefined,
+        );
+        assert.deepInclude(
+          settled?.type === "provider_turn.updated"
+            ? settled.providerTurn.turnTokenUsage
+            : undefined,
+          {
+            inputTokens: 1200 + 300 + 2500,
+            cachedInputTokens: 300,
+            cacheCreationTokens: 2500,
+            outputTokens: 40,
+          },
+        );
+      }),
   );
 
   const ASSISTANT = "msg_0eb735d5b001oAFVeY5jz3WD4Z";

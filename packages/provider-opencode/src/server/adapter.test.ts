@@ -888,7 +888,7 @@ describe("OpenCodeAdapterV2", () => {
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
-  it.effect.each(["completed", "failed", "unavailable"] as const)(
+  it.effect.each(["completed", "failed", "unavailable", "ambiguous"] as const)(
     "normalizes OpenCode step usage for %s turns",
     (ending) =>
       Effect.gen(function* () {
@@ -959,10 +959,30 @@ describe("OpenCodeAdapterV2", () => {
                   role: "assistant",
                   time: { created: 1 },
                   parentID: promptId,
+                  providerID: "anthropic",
+                  modelID: "claude-sonnet",
                 },
               },
             }),
           );
+          if (ending === "ambiguous") {
+            yield* Effect.promise(() =>
+              nativeEvents.push({
+                type: "message.updated",
+                properties: {
+                  sessionID: "root",
+                  info: {
+                    id: "assistant",
+                    role: "assistant",
+                    time: { created: 1 },
+                    parentID: promptId,
+                    providerID: "openai",
+                    modelID: "other",
+                  },
+                },
+              }),
+            );
+          }
           yield* Effect.promise(() => nativeEvents.push(step("one")));
           yield* Effect.promise(() => nativeEvents.push(step("two")));
           yield* Effect.promise(() =>
@@ -1013,12 +1033,18 @@ describe("OpenCodeAdapterV2", () => {
         }
         const events = yield* Fiber.join(received);
         const completed = events.findLast((event) => event.type === "provider_turn.updated");
+        assert.equal(
+          completed?.providerTurn.model,
+          ending === "unavailable" || ending === "ambiguous"
+            ? undefined
+            : "anthropic/claude-sonnet",
+        );
         assert.deepEqual(
           completed?.providerTurn.turnTokenUsage,
           ending === "unavailable"
             ? { usageStatus: "unavailable", usageScope: "main_agent", hasSubagents: false }
             : {
-                usageStatus: ending === "completed" ? "complete" : "partial",
+                usageStatus: ending === "failed" ? "partial" : "complete",
                 usageScope: "main_agent",
                 inputTokens: 34,
                 cachedInputTokens: 6,
