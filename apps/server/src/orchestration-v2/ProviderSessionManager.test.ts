@@ -4761,7 +4761,7 @@ it.effect.each([
   { keptOpen: false, archive: "fails" },
   { keptOpen: false, archive: "hangs" },
 ] as const)(
-  "ProviderSessionManagerV2 archives an idle delegated child once its parent has the result (session kept open: $keptOpen, archive $archive)",
+  "ProviderSessionManagerV2 keeps a completed delegated child loaded for 30 minutes and until result delivery (session kept open: $keptOpen, archive $archive)",
   ({ keptOpen, archive }) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
@@ -4781,7 +4781,10 @@ it.effect.each([
           events: [yield* makeThreadCreatedEvent({ idAllocator, threadId: parentThreadId, now })],
         });
         let deliverPending: OrchestrationV2DomainEvent | undefined;
-        for (const delivery of ["pending", "delivered"] as const) {
+        const deliveries = keptOpen
+          ? (["pending", "delivered"] as const)
+          : (["delivered"] as const);
+        for (const delivery of deliveries) {
           const threadId = ThreadId.make(`thread-provider-session-manager-archive-${delivery}`);
           const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
           const taskId = idAllocator.derive.rootNode({ runId });
@@ -4884,7 +4887,11 @@ it.effect.each([
           yield* subscription.events.pipe(Stream.runHead);
         }
 
-        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("29 minutes");
+        assert.equal(yield* Queue.size(unloads), 0);
+        assert.isTrue(Option.isSome(yield* manager.get(providerSessionId)));
+
+        yield* TestClock.adjust("1 minute");
         assert.equal(yield* Queue.take(unloads), "archive:native-delivered");
         if (archive !== "succeeds") {
           if (archive === "hangs") yield* TestClock.adjust("10 seconds");
@@ -4892,11 +4899,14 @@ it.effect.each([
           assert.equal(yield* Queue.take(unloads), "unload:native-delivered");
           return;
         }
-        // The pending child stays loaded, and keeps the session open, until its parent takes the result.
-        yield* eventSink.write({ events: [deliverPending!] });
-        yield* TestClock.adjust("1 second");
-        assert.equal(yield* Queue.take(unloads), "archive:native-pending");
-        if (!keptOpen) assert.equal(yield* Queue.take(unloads), "close");
+        if (deliverPending !== undefined) {
+          assert.equal(yield* Queue.size(unloads), 0);
+          yield* eventSink.write({ events: [deliverPending] });
+          yield* TestClock.adjust("1 second");
+          assert.equal(yield* Queue.take(unloads), "archive:native-pending");
+        } else {
+          assert.equal(yield* Queue.take(unloads), "close");
+        }
       });
 
       yield* effect.pipe(

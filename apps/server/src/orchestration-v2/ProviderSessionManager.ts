@@ -97,6 +97,7 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 // A runtime that cannot restore its session comes back as a summary of the thread, so it stays longer.
 const NO_RESUME_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const DELEGATED_CHILD_ARCHIVE_GRACE_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
 const RELEASE_SCOPE_CLOSE_TIMEOUT_MS = 30 * 1000;
 /** Past adapters' own 10 s stop fallbacks, so they settle first when the provider answers at all. */
@@ -1895,19 +1896,20 @@ export const layerWithOptions = (
           const hasListeningAgentServer = runtimeProcessBound
             ? false
             : yield* hasListeningAgentServerFor(entry.attachedThreadIds);
-          const hasPendingWork =
-            hasPendingRuntimeWork ||
-            hasListeningAgentServer ||
-            // Closing now would skip the archive of a child whose parent has not taken its result.
-            Option.isSome(
-              yield* Effect.findFirst(entry.idleThreadUnloads.values(), ({ threadId }) =>
-                delegatedChildArchive(threadId).pipe(
-                  Effect.map((child) => child === "awaiting_delivery"),
-                ),
-              ),
-            );
-          if (hasPendingWork) {
-            const now = yield* Clock.currentTimeMillis;
+          let archiveAfterMs = 0;
+          let awaitingDelivery = false;
+          for (const { threadId } of entry.idleThreadUnloads.values()) {
+            const child = yield* delegatedChildArchive(threadId);
+            if (child === undefined) continue;
+            archiveAfterMs = Math.max(archiveAfterMs, child.archiveAfterMs);
+            awaitingDelivery ||= child.awaitingDelivery;
+          }
+          const now = yield* Clock.currentTimeMillis;
+          if (archiveAfterMs > now) {
+            yield* Effect.sleep(Duration.millis(archiveAfterMs - now));
+            return yield* releaseIfStillIdle(input);
+          }
+          if (hasPendingRuntimeWork || hasListeningAgentServer || awaitingDelivery) {
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
             // Closing the process would kill work that ends with it, so only cap pins it would survive.
             const processBound = runtimeProcessBound || hasListeningAgentServer;
@@ -2412,8 +2414,7 @@ export const layerWithOptions = (
         },
       );
 
-      // Provider clients list a delegated child as an ordinary conversation, so a
-      // finished one is archived once its parent has the result.
+      // Give the parent time for follow-up turns before hiding the child from provider clients.
       const delegatedChildArchive = Effect.fn("ProviderSessionManager.delegatedChildArchive")(
         function* (threadId: ThreadId) {
           const { thread, runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
@@ -2437,8 +2438,16 @@ export const layerWithOptions = (
             return undefined;
           }
           const delivery = task.completionDelivery?.state;
-          if (delivery === "pending" || delivery === "claimed") return "awaiting_delivery";
-          return delivery === "delivered" || delivery === "acknowledged" ? "ready" : undefined;
+          const awaitingDelivery = delivery === "pending" || delivery === "claimed";
+          if (!awaitingDelivery && delivery !== "delivered" && delivery !== "acknowledged") {
+            return undefined;
+          }
+          return {
+            awaitingDelivery,
+            archiveAfterMs:
+              DateTime.toEpochMillis(task.completedAt ?? task.updatedAt) +
+              DELEGATED_CHILD_ARCHIVE_GRACE_MS,
+          };
         },
         (effect) => effect.pipe(Effect.orElseSucceed(() => undefined)),
       );
@@ -2483,7 +2492,11 @@ export const layerWithOptions = (
                 return;
               }
               // An unattached child has no idle unload of its own, so archive a delivered one here.
-              const archive = (yield* delegatedChildArchive(ownerThreadId)) === "ready";
+              const child = yield* delegatedChildArchive(ownerThreadId);
+              const archive =
+                child !== undefined &&
+                !child.awaitingDelivery &&
+                child.archiveAfterMs <= (yield* Clock.currentTimeMillis);
               const unload = (archiveThread: boolean) =>
                 unloadThread({ providerThread, archive: archiveThread }).pipe(
                   Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
@@ -2554,11 +2567,13 @@ export const layerWithOptions = (
                 return { retryAfterMs: idleTimeoutFor(entry.runtime) };
               }
               const child = yield* delegatedChildArchive(input.threadId);
-              // Unloading now would miss the archive once the parent takes the result.
-              if (child === "awaiting_delivery") {
-                return { retryAfterMs: idleTimeoutFor(entry.runtime) };
+              if (child !== undefined) {
+                const remainingGraceMs = child.archiveAfterMs - (yield* Clock.currentTimeMillis);
+                if (remainingGraceMs > 0) return { retryAfterMs: remainingGraceMs };
+                // Unloading now would miss the archive once the parent takes the result.
+                if (child.awaitingDelivery) return { retryAfterMs: idleTimeoutFor(entry.runtime) };
               }
-              const archive = child === "ready";
+              const archive = child !== undefined;
               if (input.archiveOnly === true && !archive) return "skipped" as const;
               // null when skipped, otherwise whether this native thread is the app thread's loaded one.
               const unloadsLoadedThread = yield* Ref.modify(
@@ -2572,8 +2587,6 @@ export const layerWithOptions = (
                   ) {
                     return [null, current];
                   }
-                  const idleThreadUnloads = new Map(latest.idleThreadUnloads);
-                  idleThreadUnloads.delete(input.providerThreadId);
                   // A native thread a fresh session replaced is not what the app thread has loaded.
                   const isCurrent = isLoadKeyFor(
                     latest.loadedProviderThreadKeyByThread.get(input.threadId),
@@ -2587,7 +2600,6 @@ export const layerWithOptions = (
                   updated.set(key, {
                     ...latest,
                     loadedProviderThreadKeyByThread,
-                    idleThreadUnloads,
                   });
                   return [isCurrent, updated];
                 },
@@ -2609,6 +2621,14 @@ export const layerWithOptions = (
                         cause,
                       }).pipe(Effect.andThen(unload(false)))
                     : Effect.fail(cause),
+                ),
+                // Keep the entry visible so idle session release waits for the archive lock.
+                Effect.ensuring(
+                  updateIdleThreadUnload(
+                    input.providerSessionId,
+                    input.providerThreadId,
+                    (current) => (current === pending ? undefined : current),
+                  ),
                 ),
                 Effect.andThen(() =>
                   Ref.modify(sessions, (current) => {
