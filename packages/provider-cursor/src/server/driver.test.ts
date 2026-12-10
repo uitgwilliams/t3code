@@ -28,6 +28,7 @@ import * as Deferred from "effect/Deferred";
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
   handoffBudget,
+  handoffByteCap,
 } from "@t3tools/provider-core/server/handoffBudget";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
@@ -386,12 +387,12 @@ it.layer(layerTest)("CursorDriver", (it) => {
         beforeCatalog: {
           model: { id: "claude-opus-5-5", params: [{ id: "context", value: "1m" }] },
           window: 1_000_000,
-          allowance: 64_000,
+          allowance: handoffByteCap(DEFAULT_HANDOFF_TOKEN_CAP),
         },
         catalogDefault: {
           model: { id: "claude-opus-5-5", params: [{ id: "context", value: "1m" }] },
           window: 1_000_000,
-          allowance: 64_000,
+          allowance: handoffByteCap(DEFAULT_HANDOFF_TOKEN_CAP),
         },
         explicitWindow: {
           model: { id: "claude-opus-5-5", params: [{ id: "context", value: "500k" }] },

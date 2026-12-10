@@ -3251,7 +3251,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadId,
           providerInstanceId: queuedRun.providerInstanceId,
           capabilities: targetCapabilities,
-          strategy: needsFullContext ? "full_thread_summary" : "delta_context",
+          strategy:
+            needsFullContext || recoversNativeHistory ? "full_thread_summary" : "delta_context",
         });
       }
       const handoff =
@@ -3388,7 +3389,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const providerThread: OrchestrationV2ProviderThread = {
         ...deliveryProviderThread,
         providerSessionId,
-        status: deliveryProviderThread.status === "error" ? "error" : "not_loaded",
+        status: nativeHistoryUnavailable(deliveryProviderThread)
+          ? deliveryProviderThread.status
+          : "not_loaded",
         firstRunOrdinal: queuedProviderThread.firstRunOrdinal ?? ordinal,
         lastRunOrdinal: ordinal,
         handoffIds: appendContextHandoffId(
@@ -10229,7 +10232,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadId: command.threadId,
           providerInstanceId: modelSelection.instanceId,
           capabilities,
-          strategy: providerSwitchNeedsFullContext ? "full_thread_summary" : "delta_context",
+          strategy:
+            providerSwitchNeedsFullContext || recoversNativeHistory
+              ? "full_thread_summary"
+              : "delta_context",
         }),
       );
     }
@@ -10292,7 +10298,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : null;
     const providerThread: OrchestrationV2ProviderThread = {
       ...ensuredProviderThread,
-      status: ensuredProviderThread.status === "error" ? "error" : "active",
+      status: nativeHistoryUnavailable(ensuredProviderThread)
+        ? ensuredProviderThread.status
+        : "active",
       firstRunOrdinal: ensuredProviderThread.firstRunOrdinal ?? ordinal,
       lastRunOrdinal: ordinal,
       handoffIds: [

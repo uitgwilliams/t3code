@@ -199,11 +199,25 @@ it.effect.each(
         assert.equal(handoffs[0]?.history?.omittedItems, 1);
       } else {
         assert.deepEqual(handoffs, []);
+        assert.equal(
+          projection.providerThreads.find(({ id }) => id === returningRun.providerThreadId)?.status,
+          status,
+        );
       }
     }).pipe(
       Effect.provide(
         makeTestLayer(undefined, [
-          adapter,
+          {
+            ...adapter,
+            getCapabilities: () =>
+              Effect.succeed({
+                ...CodexProviderCapabilitiesV2,
+                context: {
+                  ...CodexProviderCapabilitiesV2.context,
+                  supportsDeltaHandoff: status === "idle",
+                },
+              }),
+          },
           { ...adapter, instanceId: ProviderInstanceId.make("other") },
         ]),
       ),

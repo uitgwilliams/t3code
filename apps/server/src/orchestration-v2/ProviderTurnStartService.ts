@@ -873,7 +873,8 @@ export const layer: Layer.Layer<
         projection.thread.lineage.sideChat === true &&
         ContextHandoffService.isSideChatContextHandoff(handoff);
       const capApplies = (handoff: OrchestrationV2ContextHandoff) =>
-        handoff.strategy === "full_thread_summary" &&
+        (handoff.strategy === "full_thread_summary" ||
+          (handoff.strategy === "delta_since_target_last_seen" && handoff.transferId != null)) &&
         !projection.contextTransfers.some(
           (transfer) => transfer.id === handoff.transferId && transfer.type === "fork",
         );
