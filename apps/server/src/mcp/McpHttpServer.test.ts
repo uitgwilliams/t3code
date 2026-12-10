@@ -1591,7 +1591,7 @@ it.effect(
           ["noForgeToken", scopeFor("noForgeToken", false)],
         ]);
         const serverLayer = McpHttpServer.layerMcpTransport(
-          McpHttpServer.layerPullRequestsToolkit,
+          Layer.mergeAll(McpHttpServer.layerPullRequestsToolkit, McpHttpServer.layerToolSearch),
         ).pipe(
           Layer.provide(ServerSettings.layerTest()),
           Layer.provide(
@@ -1625,11 +1625,12 @@ it.effect(
           Layer.build,
         );
         const httpClient = yield* HttpClient.HttpClient;
-        const listedTools = (token: string) =>
+        const listedTools = (token: string, proxy = false) =>
           Effect.gen(function* () {
             const headers = {
               accept: "application/json, text/event-stream",
               authorization: `Bearer ${token}`,
+              ...(proxy ? { "t3-tool-exposure": "deferred-proxy" } : {}),
             };
             const initialize = yield* httpClient.post("/mcp", {
               headers,
@@ -1680,6 +1681,23 @@ it.effect(
             "ci_rerun",
           ]),
         );
+        const proxyTools = yield* listedTools("parentToken", true);
+        expect(proxyTools.sort()).toEqual([
+          "link_pull_request",
+          "pull_request_read",
+          "tool_call",
+          "tool_search",
+          "unwatch_pull_request",
+          "watch_pull_request",
+        ]);
+        const noForgeProxyTools = yield* listedTools("noForgeToken", true);
+        expect(noForgeProxyTools.sort()).toEqual([
+          "link_pull_request",
+          "tool_call",
+          "tool_search",
+          "unwatch_pull_request",
+          "watch_pull_request",
+        ]);
         const noForgeTools = yield* listedTools("noForgeToken");
         expect(noForgeTools).toEqual(
           expect.arrayContaining(["link_pull_request", "watch_pull_request"]),
