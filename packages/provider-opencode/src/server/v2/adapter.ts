@@ -2512,12 +2512,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
       const window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       const lastStep = turn.lastStep;
+      const usage = turnTokenUsage(turn, terminal.status);
       yield* emitProviderTurn(turn, {
         ...turn.providerTurn,
         status: terminal.status,
         completedAt,
         ...(promptDropped ? { promptDropped: true } : {}),
-        turnTokenUsage: turnTokenUsage(turn, terminal.status),
+        ...(usage.models?.length === 1 ? { model: usage.models[0] } : {}),
+        turnTokenUsage: usage,
         ...(lastStep === undefined
           ? {}
           : {
