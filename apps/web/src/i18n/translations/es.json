@@ -23225,5 +23225,9 @@
   "8a7fde7c3ead39fc": "Guía de revisión lista",
   "6d7f7e9d1c304fbf": "Falló la guía de revisión",
   "3c0251c48f1b09b1": "Abrir guía",
-  "f105ebba00bd4f07": "No se pudo iniciar una guía de revisión"
+  "f105ebba00bd4f07": "No se pudo iniciar una guía de revisión",
+  "ca998fb34ecf2d91": "Indicadores de salto de la barra lateral",
+  "28c15fc326e47ffd": "Restablecer los indicadores de salto",
+  "44725e026ddf762b": "Muestra indicadores de atajos en la barra lateral al mantener pulsada la tecla modificadora. Los atajos siguen funcionando si se ocultan.",
+  "9025bab20d44d60a": "atajo teclado modificador indicadores hilos proyectos"
 }

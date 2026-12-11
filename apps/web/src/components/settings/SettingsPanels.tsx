@@ -562,6 +562,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.sidebarPmSortOrder !== DEFAULT_UNIFIED_SETTINGS.sidebarPmSortOrder
       ? [gt`PM order`]
       : []),
+    ...(settings.sidebarJumpHintsEnabled !== DEFAULT_UNIFIED_SETTINGS.sidebarJumpHintsEnabled
+      ? [gt`Sidebar jump hints`]
+      : []),
     ...(settings.sidebarPmKeepInactiveAtBottom !==
     DEFAULT_UNIFIED_SETTINGS.sidebarPmKeepInactiveAtBottom
       ? [gt`Keep inactive at bottom`]
@@ -766,6 +769,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       sidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
       sidebarProjectSortOrder: DEFAULT_UNIFIED_SETTINGS.sidebarProjectSortOrder,
       sidebarPmSortOrder: DEFAULT_UNIFIED_SETTINGS.sidebarPmSortOrder,
+      sidebarJumpHintsEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarJumpHintsEnabled,
       sidebarPmKeepInactiveAtBottom: DEFAULT_UNIFIED_SETTINGS.sidebarPmKeepInactiveAtBottom,
       sidebarWorkingShelfEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled,
       sidebarAutoSettleAfterDays: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
@@ -1064,6 +1068,35 @@ export function GeneralSettingsPanel() {
                 ))}
               </SelectPopup>
             </Select>
+          }
+        />
+        <SettingsRow
+          {...setting("sidebar-jump-hints")}
+          description={
+            <T>
+              Show shortcut badges in the sidebar while holding the modifier key. Shortcuts still
+              work when hidden.
+            </T>
+          }
+          resetAction={
+            settings.sidebarJumpHintsEnabled !==
+            DEFAULT_UNIFIED_SETTINGS.sidebarJumpHintsEnabled ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset sidebar jump hints to default`}
+                onClick={() =>
+                  updateSettings({
+                    sidebarJumpHintsEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarJumpHintsEnabled,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              aria-label={gt`Sidebar jump hints`}
+              checked={settings.sidebarJumpHintsEnabled}
+              onCheckedChange={(checked) => updateSettings({ sidebarJumpHintsEnabled: checked })}
+            />
           }
         />
         <SettingsRow

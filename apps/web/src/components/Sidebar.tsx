@@ -4115,7 +4115,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     threadByKey,
   ]);
 
-  const showJumpHints = useThreadJumpHintsVisible(keybindings, routeThreadRef);
+  const sidebarJumpHintsEnabled = useClientSettings((settings) => settings.sidebarJumpHintsEnabled);
+  const showJumpHints = useThreadJumpHintsVisible(
+    keybindings,
+    routeThreadRef,
+    sidebarJumpHintsEnabled,
+  );
   const draftJumpLabelById = showJumpHints
     ? new Map(
         listedDraftIds.flatMap((id) => {

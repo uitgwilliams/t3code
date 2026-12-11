@@ -24863,5 +24863,9 @@
   "8a7fde7c3ead39fc": "Przewodnik przeglądu gotowy",
   "6d7f7e9d1c304fbf": "Przewodnik przeglądu nie powiódł się",
   "3c0251c48f1b09b1": "Otwórz przewodnik",
-  "f105ebba00bd4f07": "Nie udało się rozpocząć przewodnika przeglądu"
+  "f105ebba00bd4f07": "Nie udało się rozpocząć przewodnika przeglądu",
+  "ca998fb34ecf2d91": "Wskazówki skrótów na pasku bocznym",
+  "28c15fc326e47ffd": "Przywróć domyślne wskazówki skrótów",
+  "44725e026ddf762b": "Pokazuj skróty na pasku bocznym po przytrzymaniu klawisza modyfikującego. Skróty działają także po ukryciu wskazówek.",
+  "9025bab20d44d60a": "skrót klawiatura modyfikator oznaczenia wątki projekty"
 }
