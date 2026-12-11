@@ -732,3 +732,11 @@ export function planSidebarLeadGroups(input: {
 
   return { byLead, memberKeys, staleProjects, warnings };
 }
+
+export function shouldHideExpandedParentStatus(
+  expanded: boolean,
+  hasVisibleChildStatus: boolean,
+  ownNeedsAttention: boolean,
+): boolean {
+  return expanded && hasVisibleChildStatus && !ownNeedsAttention;
+}

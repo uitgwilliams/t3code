@@ -25,6 +25,7 @@ import {
 } from "./sidebarAggregateRings.logic";
 import {
   projectLeadThreadKey,
+  shouldHideExpandedParentStatus,
   type LeadProjectThreadItem,
   type LeadSubagentNode,
   type LeadThread,
@@ -184,17 +185,20 @@ export function SidebarLeadGroup(props: {
       : { ...memberStates, [leadRowKey]: ownMemberState };
   }
 
-  const summary =
-    expanded && hasUnsettledSubthreads && !ownIsFailed && !ownNeedsInput ? null : (
-      // Remount when switching to the PM's own status so subthread exit ghosts don't linger.
-      <SidebarAggregateRings
-        key={expanded ? "own" : "aggregate"}
-        counts={headerCounts}
-        memberStates={headerMemberStates}
-        labelOverrides={headerLabelOverrides}
-        data-testid="sidebar-lead-summary"
-      />
-    );
+  const summary = shouldHideExpandedParentStatus(
+    expanded,
+    hasUnsettledSubthreads,
+    ownIsFailed || ownNeedsInput,
+  ) ? null : (
+    // Remount when switching to the PM's own status so subthread exit ghosts don't linger.
+    <SidebarAggregateRings
+      key={expanded ? "own" : "aggregate"}
+      counts={headerCounts}
+      memberStates={headerMemberStates}
+      labelOverrides={headerLabelOverrides}
+      data-testid="sidebar-lead-summary"
+    />
+  );
 
   const leadRow = props.renderLead({
     expanded,

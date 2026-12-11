@@ -3,7 +3,11 @@ import { useGT } from "gt-react";
 import { projectLeadThreadKey, type LeadSubagentNode, type LeadThread } from "./projectLead.logic";
 import { SidebarAggregateRings } from "./SidebarAggregateRings";
 import { SidebarSubagentMore, type SidebarSubagentRowDetails } from "./SidebarSubagentControls";
-import { needsSubagentFamily, type VisibleThreadSubagents } from "./threadSubagents.logic";
+import {
+  hideParentWorkingStatus,
+  needsSubagentFamily,
+  type VisibleThreadSubagents,
+} from "./threadSubagents.logic";
 import { useSidebarThreadFamily } from "./useSidebarThreadFamily";
 
 export function SidebarThreadSubagentGroup(props: {
@@ -37,6 +41,7 @@ export function SidebarThreadSubagentGroup(props: {
     <>
       {props.renderParent({
         expanded,
+        hideParentWorkingStatus: hideParentWorkingStatus(display),
         onToggle,
         inputSignatures: display.inputSignatures,
         viewedChildSignatures: display.viewedChildSignatures,

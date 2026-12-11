@@ -2202,7 +2202,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               <T>Regenerating title</T>
             </span>
           ) : null}
-          {folderLeadingStatus?.icon === "doneViewed" ? null : folderLeadingStatusIcon}
+          {folderLeadingStatus?.icon === "doneViewed" ||
+          (folderLeadingStatus?.icon === "working" && subagentDetails?.hideParentWorkingStatus)
+            ? null
+            : folderLeadingStatusIcon}
           {subagentSummary ?? (thread.activeSubagents.length === 0 ? subagentsBadge : null)}
           {renderTopLevelRightSlot(variant === "card" || isTransitioningRow, false)}
         </ThreadHoverCardTrigger>

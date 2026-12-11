@@ -1,3 +1,4 @@
+import { resolveLeadThreadListStatus } from "@t3tools/client-runtime/state/thread-status";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import {
   projectLeadThreadKey,
@@ -5,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/state/threads";
 import {
   buildSubagentNodes,
+  shouldHideExpandedParentStatus,
   type LeadSubagentNode,
   type LeadThread,
   visibleLeadHub,
@@ -110,4 +112,17 @@ export function sidebarSubagentOptions(node: LeadSubagentNode, parentDepth: numb
     finished: node.finished,
     awaitingSettle: node.awaitingSettle,
   };
+}
+
+export function hideParentWorkingStatus(
+  display: Pick<VisibleThreadSubagents, "expanded" | "visibleThreads">,
+): boolean {
+  return shouldHideExpandedParentStatus(
+    display.expanded,
+    display.visibleThreads.some((thread) => {
+      const status = resolveLeadThreadListStatus(thread);
+      return status === "working" || status === "preparing";
+    }),
+    false,
+  );
 }

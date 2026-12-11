@@ -7,6 +7,7 @@ import { LEAD_SUBAGENT_MAX_VISUAL_DEPTH, type VisibleLeadHub } from "./projectLe
 
 export interface SidebarSubagentRowDetails {
   readonly expanded: boolean;
+  readonly hideParentWorkingStatus: boolean;
   readonly onToggle: () => void;
   readonly summary: ReactNode;
   readonly inputSignatures: readonly string[];
