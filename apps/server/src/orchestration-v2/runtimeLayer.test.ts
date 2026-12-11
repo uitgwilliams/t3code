@@ -548,7 +548,13 @@ const layerTest = Layer.mergeAll(
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provide(
+    ServerSettings.layerTest({
+      providerInstances: {
+        [antigravityInstanceId]: { driver: "antigravity", enabled: true },
+      },
+    }),
+  ),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
@@ -10687,6 +10693,192 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         assert.deepEqual(after.thread.modelSelection, pickedSelection);
         assert.deepEqual(delivered.modelSelection, pickedSelection);
       }),
+  );
+
+  it.effect.each([
+    "idle",
+    "queued",
+    "active",
+    "request",
+    "delegated-result",
+    "changed-session",
+  ] as const)("serializes automatic Antigravity compaction when the thread is %s", (state) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make(`antigravity-compaction-${state}`);
+      const selection = { ...modelSelection, instanceId: antigravityInstanceId };
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make(`${threadId}:project`),
+        title: "Antigravity compaction",
+        modelSelection: selection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${threadId}:message`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:message`),
+        text: "First prompt",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const run = projection.runs[0]!;
+      const providerThread = projection.providerThreads[0]!;
+      const now = yield* DateTime.now;
+      const command = {
+        type: "message.dispatch",
+        commandId: CommandId.make(`server:idle-compact:${threadId}:${run.id}`),
+        messageId: MessageId.make(`idle-compact:${threadId}:${run.id}`),
+        threadId,
+        text: "/compact",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "server",
+        idleCompaction: "contextThreshold",
+        antigravityCompaction: {
+          sourceRunId: run.id,
+          sourceAttemptId: run.activeAttemptId!,
+          providerThreadId: providerThread.id,
+          providerSessionId: providerThread.providerSessionId,
+          nativeThreadId: "original-native-session",
+        },
+      } as const;
+      const base = { threadId, occurredAt: now };
+      const completed: OrchestrationV2Run = {
+        ...run,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+        ...(state === "delegated-result"
+          ? {
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 2,
+                delivery: {
+                  messageId: MessageId.make(`${threadId}:delegated-result`),
+                  generation: 1,
+                  taskIds: [NodeId.make(`${threadId}:delegated-task`)],
+                },
+              } as const,
+            }
+          : {}),
+      };
+      const seed: OrchestrationV2DomainEvent[] = [
+        {
+          ...base,
+          id: EventId.make(`${threadId}:active-thread`),
+          type: "thread.metadata-updated",
+          payload: { ...projection.thread, activeProviderThreadId: providerThread.id },
+        },
+        {
+          ...base,
+          id: EventId.make(`${threadId}:native`),
+          type: "provider-thread.updated",
+          payload: {
+            ...providerThread,
+            status: "idle",
+            updatedAt: now,
+            nativeThreadRef: {
+              driver: antigravityDriver,
+              nativeId: state === "changed-session" ? "replacement" : "original-native-session",
+              strength: "strong",
+            },
+          },
+        },
+        {
+          ...base,
+          id: EventId.make(`${threadId}:usage`),
+          type: "provider-turn.updated",
+          runId: run.id,
+          payload: {
+            id: ProviderTurnId.make(`${threadId}:turn`),
+            providerThreadId: providerThread.id,
+            runAttemptId: run.activeAttemptId,
+            nodeId: run.rootNodeId!,
+            ordinal: 1,
+            status: "completed",
+            nativeTurnRef: null,
+            startedAt: now,
+            completedAt: now,
+            tokenUsage: { usedTokens: 135_000, updatedAt: DateTime.formatIso(now) },
+          },
+        },
+        {
+          ...base,
+          id: EventId.make(`${threadId}:completed`),
+          type: "run.updated",
+          runId: run.id,
+          payload: completed,
+        },
+      ];
+      if (state === "queued" || state === "active") {
+        const next = RunId.make(`${threadId}:next`);
+        seed.push({
+          ...base,
+          id: EventId.make(`${threadId}:busy`),
+          type: "run.created",
+          runId: next,
+          payload: {
+            ...completed,
+            id: next,
+            ordinal: run.ordinal + 1,
+            status: state === "queued" ? "queued" : "running",
+            completedAt: null,
+          },
+        });
+      }
+      if (state === "request") {
+        seed.push({
+          ...base,
+          id: EventId.make(`${threadId}:pending`),
+          type: "runtime-request.updated",
+          nodeId: run.rootNodeId!,
+          payload: {
+            id: RuntimeRequestId.make(`${threadId}:request`),
+            nodeId: run.rootNodeId!,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: now,
+            resolvedAt: null,
+          },
+        });
+      }
+      yield* sink.write({ commandId: CommandId.make(`${threadId}:seed`), events: seed });
+
+      yield* orchestrator.dispatch(command);
+      const duplicate = yield* orchestrator.dispatch(command);
+      assert.isTrue(duplicate.replayed);
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const compactions = after.runs.filter(
+        (candidate) => candidate.userMessageId === command.messageId,
+      );
+      if (state === "idle") {
+        assert.lengthOf(compactions, 1);
+        assert.equal(compactions[0]!.providerThreadId, providerThread.id);
+        assert.deepEqual(compactions[0]!.antigravityCompaction, {
+          ...command.antigravityCompaction,
+          usedTokens: 135_000,
+        });
+      } else {
+        assert.lengthOf(compactions, 0);
+      }
+    }),
   );
 
   it.effect.each(["pause"])("refuses unsupported Antigravity goal controls: %s", (control) =>

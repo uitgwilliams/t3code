@@ -30,6 +30,7 @@ import {
   type ChatAttachment,
   CommandId,
   type GuestMessageId,
+  IDLE_COMPACTION_TEXT,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
   isOrchestrationV2WorkActive,
@@ -139,6 +140,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
+import { antigravityCompactionCandidate } from "./IdleCompaction.ts";
 import { redirectMessageId } from "./projectLeadRedirect.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import {
@@ -8247,10 +8249,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
 
-    // The service checked idleness before this command; a run or a delegated result that landed
-    // since makes the thread busy, and that turn refreshes the cache anyway.
-    if (
-      command.idleCompaction === "beforeCacheExpires" &&
+    // Recheck after serialization so a newly queued run or delegated result wins.
+    let antigravityCompaction: OrchestrationV2Run["antigravityCompaction"];
+    const automaticCompaction =
+      command.idleCompaction === "beforeCacheExpires" ||
+      command.idleCompaction === "contextThreshold";
+    const compactionBusy =
+      automaticCompaction &&
       projection.runs.some(
         (run) =>
           run.status === "queued" ||
@@ -8260,8 +8265,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             !projection.messages.some(
               (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
             )),
+      );
+    const compactionSource = command.antigravityCompaction;
+    if (
+      command.idleCompaction === "contextThreshold" &&
+      !compactionBusy &&
+      compactionSource !== undefined &&
+      command.createdBy === "agent" &&
+      command.creationSource === "server" &&
+      command.text === IDLE_COMPACTION_TEXT &&
+      command.attachments.length === 0 &&
+      command.dispatchMode.type === "start_immediately" &&
+      command.modelSelection === undefined &&
+      command.freshContext !== true &&
+      resolveProjectProviderInstanceEnabled(
+        yield* serverSettings.getSettings.pipe(Effect.orDie),
+        projection.thread.projectId,
+        projection.thread.providerInstanceId,
       )
     ) {
+      const { turnItems } = yield* loadProjectionForCommand(command, ["turnItems"], {
+        turnItemStatuses: ["pending", "running", "waiting"],
+      });
+      const candidate = antigravityCompactionCandidate(
+        { ...projection, turnItems },
+        DateTime.toEpochMillis(yield* DateTime.now),
+      );
+      if (
+        candidate !== null &&
+        candidate.source.sourceRunId === compactionSource.sourceRunId &&
+        candidate.source.sourceAttemptId === compactionSource.sourceAttemptId &&
+        candidate.source.providerThreadId === compactionSource.providerThreadId &&
+        candidate.source.providerSessionId === compactionSource.providerSessionId &&
+        candidate.source.nativeThreadId === compactionSource.nativeThreadId
+      ) {
+        antigravityCompaction = { ...candidate.source, usedTokens: candidate.usedTokens };
+      }
+    }
+    if (command.idleCompaction === "contextThreshold" && antigravityCompaction === undefined) {
+      return;
+    }
+    if (compactionBusy) {
       yield* emit(
         events,
         command,
@@ -9582,6 +9626,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
         providerThreadId,
+        ...(antigravityCompaction === undefined ? {} : { antigravityCompaction }),
         userMessageId: command.messageId,
         rootNodeId,
         activeAttemptId: attemptId,
@@ -18730,6 +18775,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           pendingRestartStop !== undefined ||
           isUnobservedAcknowledgement(command) ||
           command.type === "thread.background-work.settle" ||
+          (command.type === "message.dispatch" && command.idleCompaction === "contextThreshold") ||
           // A stale visit changes no read state.
           command.type === "thread.visit" ||
           // A read can answer a watch again before a push's reopen lands; nothing is left to clear.

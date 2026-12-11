@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ThreadProjection,
   NodeId,
   ProjectId,
+  RunAttemptId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
@@ -26,7 +27,11 @@ import * as IdleCompactionService from "./IdleCompactionService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
-import { idleCompactionWindow, type IdleCompactionRecords } from "./IdleCompaction.ts";
+import {
+  antigravityCompactionCandidate,
+  idleCompactionWindow,
+  type IdleCompactionRecords,
+} from "./IdleCompaction.ts";
 
 const NOW_MS = Date.parse("2026-10-19T12:00:00.000Z");
 const MINUTE_MS = 60_000;
@@ -147,6 +152,135 @@ function records(
   };
 }
 
+function antigravityRecords(usedTokens: number) {
+  const data = records({ usedTokens });
+  const driver = ProviderDriverKind.make("antigravity");
+  const instanceId = ProviderInstanceId.make("antigravity");
+  const modelSelection = { instanceId, model: "gemini" };
+  const attemptId = RunAttemptId.make("antigravity-attempt");
+  data.thread = { ...data.thread, providerInstanceId: instanceId, modelSelection };
+  data.runs = [
+    {
+      ...data.runs[0]!,
+      providerInstanceId: instanceId,
+      modelSelection,
+      activeAttemptId: attemptId,
+    },
+  ];
+  data.providerThreads = [
+    {
+      ...data.providerThreads[0]!,
+      driver,
+      providerInstanceId: instanceId,
+      nativeThreadRef: { driver, nativeId: "native-session", strength: "strong" },
+    },
+  ];
+  data.providerTurns = [{ ...data.providerTurns[0]!, runAttemptId: attemptId }];
+  return data;
+}
+
+describe("antigravityCompactionCandidate", () => {
+  it.each([
+    { usedTokens: 134_999, eligible: false },
+    { usedTokens: 135_000, eligible: true },
+  ])("checks the threshold at $usedTokens tokens", ({ usedTokens, eligible }) => {
+    expect(antigravityCompactionCandidate(antigravityRecords(usedTokens), NOW_MS) !== null).toBe(
+      eligible,
+    );
+  });
+
+  it("ignores failed, cancelled and compaction runs, and usage from other attempts or sessions", () => {
+    const data = antigravityRecords(135_000);
+    const run = data.runs[0]!;
+    for (const status of ["failed", "cancelled"] as const) {
+      expect(
+        antigravityCompactionCandidate({ ...data, runs: [{ ...run, status }] }, NOW_MS),
+      ).toBeNull();
+    }
+    expect(
+      antigravityCompactionCandidate(
+        {
+          ...data,
+          messages: [{ ...data.messages[0]!, text: " /COMPACT " }],
+        },
+        NOW_MS,
+      ),
+    ).toBeNull();
+    const turn = data.providerTurns[0]!;
+    expect(
+      antigravityCompactionCandidate(
+        {
+          ...data,
+          providerTurns: [{ ...turn, runAttemptId: RunAttemptId.make("old-attempt") }],
+        },
+        NOW_MS,
+      ),
+    ).toBeNull();
+    expect(
+      antigravityCompactionCandidate(
+        {
+          ...data,
+          providerTurns: [
+            {
+              ...turn,
+              nativeThreadRef: {
+                ...data.providerThreads[0]!.nativeThreadRef!,
+                nativeId: "old-session",
+              },
+            },
+          ],
+        },
+        NOW_MS,
+      ),
+    ).toBeNull();
+  });
+
+  it.each([
+    { later: [135_000], eligible: false },
+    { later: [159_999], eligible: false },
+    { later: [160_000], eligible: true },
+    { later: [134_999, 135_000], eligible: true },
+  ])(
+    "retries after a failed attempt only on growth or a new crossing: $later",
+    ({ later, eligible }) => {
+      const original = antigravityRecords(135_000);
+      const source = antigravityCompactionCandidate(original, NOW_MS)!;
+      const attempt = {
+        ...original.runs[0]!,
+        id: RunId.make("failed-compaction"),
+        ordinal: 2,
+        status: "failed" as const,
+        antigravityCompaction: { ...source.source, usedTokens: source.usedTokens },
+      };
+      const data = { ...original, runs: [...original.runs, attempt] };
+      for (const [index, usedTokens] of later.entries()) {
+        const run = {
+          ...original.runs[0]!,
+          id: RunId.make(`later-${index}`),
+          ordinal: index + 3,
+          activeAttemptId: RunAttemptId.make(`later-attempt-${index}`),
+          userMessageId: MessageId.make(`later-message-${index}`),
+        };
+        data.runs.push(run);
+        data.messages = [
+          ...data.messages,
+          { ...original.messages[0]!, id: run.userMessageId, runId: run.id },
+        ];
+        data.providerTurns = [
+          ...data.providerTurns,
+          {
+            ...original.providerTurns[0]!,
+            id: ProviderTurnId.make(`later-turn-${index}`),
+            runAttemptId: run.activeAttemptId,
+            tokenUsage: { usedTokens, updatedAt: DateTime.formatIso(at()) },
+          },
+        ];
+      }
+      expect(antigravityCompactionCandidate(data, NOW_MS) !== null).toBe(eligible);
+    },
+  );
+});
+
 describe("idleCompactionWindow", () => {
   it("skips small contexts, unknown expiry, other providers, switched threads, compactions, and side chats", () => {
     const cache = { cacheExpiresInMs: 60 * MINUTE_MS };
@@ -200,6 +334,7 @@ describe("IdleCompactionService", () => {
     { mode: "beforeCacheExpires", projectDisabled: true, reads: 0 },
     { mode: "beforeCacheExpires", driver: "codex", instance: "codex", reads: 0 },
     { mode: "beforeCacheExpires", unconfigured: true, reads: 1 },
+    { mode: "off", driver: "antigravity", instance: "antigravity", reads: 1 },
   ] as const)(
     "loads history only for eligible idle compaction: $mode/$override/$enabled/$projectDisabled/$instance/$unconfigured",
     (scenario) => {
@@ -215,7 +350,10 @@ describe("IdleCompactionService", () => {
           "instance" in test ? test.instance : "claudeAgent",
         );
         const driver = ProviderDriverKind.make("driver" in test ? test.driver : "claudeAgent");
-        const base = records({ cacheExpiresInMs: 2 * MINUTE_MS });
+        const base =
+          driver === "antigravity"
+            ? antigravityRecords(135_000)
+            : records({ cacheExpiresInMs: 2 * MINUTE_MS });
         const data: OrchestrationV2ThreadProjection = {
           ...base,
           thread: {
@@ -269,9 +407,18 @@ describe("IdleCompactionService", () => {
               occurredAt: at(),
               payload: data.runs[0]!,
             }),
-            dispatch: () =>
+            dispatch: (command) =>
               Effect.sync(() => {
                 dispatches++;
+                if (driver === "antigravity") {
+                  expect(command).toMatchObject({
+                    type: "message.dispatch",
+                    commandId: `server:idle-compact:${threadId}:${runId}`,
+                    messageId: `idle-compact:${threadId}:${runId}`,
+                    idleCompaction: "contextThreshold",
+                    antigravityCompaction: { sourceRunId: runId, providerThreadId },
+                  });
+                }
                 return { sequence: 1, storedEvents: [] };
               }),
           }),

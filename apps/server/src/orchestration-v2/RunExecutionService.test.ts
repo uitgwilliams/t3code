@@ -87,23 +87,24 @@ const layerTurnItemPositionsTest = Layer.mock(TurnItemPositionStore.TurnItemPosi
   allocate: () => Effect.succeed(1),
 });
 
-const layerRunExecutionTest = RunExecutionService.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      McpAppModelContext.layerEmpty,
-      PreviewAgentActivity.layer,
-      Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-      layerTurnItemPositionsTest,
-      mockEventSink({}),
-      IdAllocator.layer,
-      ThreadCommandExecutor.layer,
-      Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-        ingestNormalized: () => Effect.succeed([]),
-      }),
-      ServerSettings.layerTest(),
+const layerRunExecutionTest = (sink: Partial<EventSink.EventSinkV2["Service"]>) =>
+  RunExecutionService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        McpAppModelContext.layerEmpty,
+        PreviewAgentActivity.layer,
+        Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
+        layerTurnItemPositionsTest,
+        mockEventSink(sink),
+        IdAllocator.layer,
+        ThreadCommandExecutor.layer,
+        Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+          ingestNormalized: () => Effect.succeed([]),
+        }),
+        ServerSettings.layerTest(),
+      ),
     ),
-  ),
-);
+  );
 
 it.effect("routes shared-runtime events only to their owning root run", () =>
   Effect.gen(function* () {
@@ -887,9 +888,10 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
 );
 
 it.effect(
-  "dispatches only attachment-free compact commands through the native compaction path",
-  () =>
-    Effect.gen(function* () {
+  "routes compact commands and settles an unsupported compaction before the next prompt",
+  () => {
+    const settled: OrchestrationV2DomainEvent[] = [];
+    return Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       const calls: Array<string> = [];
       const attachment = ChatFileAttachment.make({
@@ -902,6 +904,7 @@ it.effect(
       const cases = [
         { text: " /compact ", attachments: [], expected: "compact" },
         { text: "/compact", attachments: [attachment], expected: "prompt" },
+        { text: "/compact", attachments: [], expected: "unsupported" },
         { text: "Continue the work", attachments: [], expected: "prompt" },
       ];
       for (const [index, testCase] of cases.entries()) {
@@ -917,10 +920,15 @@ it.effect(
               Effect.sync(() => {
                 calls.push("prompt");
               }),
-            compactThread: () =>
-              Effect.sync(() => {
-                calls.push("compact");
-              }),
+            driver: ProviderDriverKind.make("antigravity"),
+            ...(testCase.expected === "unsupported"
+              ? {}
+              : {
+                  compactThread: () =>
+                    Effect.sync(() => {
+                      calls.push("compact");
+                    }),
+                }),
           } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
           run: {
             id: RunId.make(`run:compact-routing:${index}`),
@@ -962,11 +970,27 @@ it.effect(
           },
         });
       }
-      assert.deepEqual(
-        calls,
-        cases.map((testCase) => testCase.expected),
+      assert.deepEqual(calls, ["compact", "prompt", "prompt"]);
+      const finalized = settled.filter((event) => event.type === "run.updated");
+      assert.lengthOf(finalized, 1);
+      assert.equal(finalized[0]!.payload.status, "failed");
+      assert.equal(finalized[0]!.payload.id, "run:compact-routing:2");
+      assert.equal(
+        settled.find((event) => event.type === "provider-thread.updated")?.payload.status,
+        "idle",
       );
-    }).pipe(Effect.provide(layerRunExecutionTest)),
+    }).pipe(
+      Effect.provide(
+        layerRunExecutionTest({
+          writeIfRunCurrent: ({ events }) =>
+            Effect.sync(() => {
+              settled.push(...events);
+              return { committed: true, storedEvents: [] };
+            }),
+        }),
+      ),
+    );
+  },
 );
 
 it.effect("starts the provider when checkpoint baseline capture fails", () =>
