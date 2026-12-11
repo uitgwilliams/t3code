@@ -729,6 +729,7 @@ export interface SidebarNestedHubOptions {
 }
 
 type SidebarThreadRowProps = {
+  threadsSection?: boolean | undefined;
   nested?: boolean | undefined;
   nestedHub?: SidebarNestedHubOptions | undefined;
   dimmed?: boolean | undefined;
@@ -1704,7 +1705,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         >
           <BotIcon aria-hidden className="size-3.5 shrink-0" />
         </SharedTooltipTrigger>
-      ) : (
+      ) : props.threadsSection ? null : (
         <span aria-hidden className="pointer-events-none inline-flex shrink-0 items-center">
           <SidebarProviderStack
             thread={thread}
@@ -2027,7 +2028,23 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   const isGeneralThread = props.nestedHub?.kind === "general_thread";
   const isProjectThread = props.nestedHub?.kind === "project_thread";
-  const regularThreadMarker = (
+  const providerMarker = (
+    <span
+      aria-hidden
+      data-testid="sidebar-thread-marker"
+      className="inline-flex size-3.5 shrink-0 items-center justify-center"
+    >
+      <SidebarProviderStack
+        thread={thread}
+        providerEntryByInstanceId={props.providerEntryByInstanceId}
+        iconClassName="size-3.5"
+        currentOnly
+      />
+    </span>
+  );
+  const regularThreadMarker = props.threadsSection ? (
+    providerMarker
+  ) : (
     <span
       aria-hidden
       data-testid="sidebar-thread-marker"
@@ -2137,6 +2154,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           inFolder &&
             (!isGeneralThread || props.nestedHub?.indentGeneralHost) &&
             "ms-5.5 border-s border-sidebar-border ps-1",
+          props.threadsSection &&
+            isGeneralThread &&
+            !props.nestedHub?.indentGeneralHost &&
+            "ms-5.5 border-s border-transparent ps-1",
           sortable?.isDragging && "relative z-20",
         )}
       >
@@ -2181,12 +2202,22 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             />
           }
         >
-          {subagentDetails ? (
-            <SidebarSubagentToggle details={subagentDetails} icon={null} alwaysVisible />
+          {props.threadsSection ? (
+            subagentDetails ? (
+              <SidebarSubagentToggle details={subagentDetails} icon={regularThreadMarker} />
+            ) : (
+              regularThreadMarker
+            )
           ) : (
-            <span aria-hidden className="size-3.5 shrink-0" />
+            <>
+              {subagentDetails ? (
+                <SidebarSubagentToggle details={subagentDetails} icon={null} alwaysVisible />
+              ) : (
+                <span aria-hidden className="size-3.5 shrink-0" />
+              )}
+              {regularThreadMarker}
+            </>
           )}
-          {regularThreadMarker}
           <div
             data-aggregate-title-slot={subagentDetails ? "" : undefined}
             className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
@@ -2276,19 +2307,32 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             !subagentDetails && "overflow-hidden",
           )}
         >
-          {nestedLeadingIcon}
+          {props.threadsSection ? (
+            subagentDetails ? (
+              <SidebarSubagentToggle details={subagentDetails} icon={regularThreadMarker} />
+            ) : (
+              regularThreadMarker
+            )
+          ) : (
+            nestedLeadingIcon
+          )}
           {depthChip}
           {draftIndicator}
           {threadTitle}
           {hostPressureIcon}
         </div>
+        {props.threadsSection
+          ? isGeneralThread || isProjectThread
+            ? folderLeadingStatusIcon
+            : leadOrChildStatusIcon
+          : null}
         {isRegeneratingTitle ? (
           <span role="status" className="sr-only">
             <T>Regenerating title</T>
           </span>
         ) : null}
         {dismissSubagentWoke}
-        {folderFallbackToggle}
+        {!props.threadsSection && folderFallbackToggle}
         {subagentSummary}
         {renderTopLevelRightSlot(false)}
       </ThreadHoverCardTrigger>

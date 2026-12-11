@@ -2726,8 +2726,15 @@ describe("PM sidebar hub", () => {
     expect(generalTreeRow.getAttribute("data-sidebar-parent")).toBe(
       generalToggle.getAttribute("data-sidebar-row"),
     );
-    expect(generalRow.getBoundingClientRect().left).toBeLessThan(
-      projectRow.getBoundingClientRect().left,
+    expect(
+      generalTreeRow
+        .querySelector<HTMLElement>('[data-testid="sidebar-thread-marker"]')!
+        .getBoundingClientRect().left,
+    ).toBe(
+      projectRow
+        .closest("[data-sidebar-row]")!
+        .querySelector<HTMLElement>('[data-testid="sidebar-thread-marker"]')!
+        .getBoundingClientRect().left,
     );
 
     await generalCompose.click({ force: true });
@@ -4969,7 +4976,8 @@ describe("PM sidebar hub", () => {
       const marker = folderRowEl.querySelector<HTMLElement>(
         '[data-testid="sidebar-thread-marker"]',
       )!;
-      expect(marker.querySelectorAll("svg")).toHaveLength(2);
+      expect(marker.querySelectorAll("svg")).toHaveLength(1);
+      expect(marker.querySelector(".lucide-message-circle")).toBeNull();
       expect(marker.querySelector(".grayscale")).toBeNull();
       const iconRect = marker.getBoundingClientRect();
       expect(iconRect.width).toBeGreaterThan(0);
@@ -5314,7 +5322,8 @@ describe("PM sidebar hub", () => {
 
     const age = rowEl.querySelector<HTMLElement>(".min-w-7.text-right")!;
     const marker = rowEl.querySelector<HTMLElement>('[data-testid="sidebar-thread-marker"]')!;
-    expect(marker.querySelectorAll("svg")).toHaveLength(2);
+    expect(marker.querySelectorAll("svg")).toHaveLength(1);
+    expect(marker.querySelector(".lucide-message-circle")).toBeNull();
     const iconRect = marker.getBoundingClientRect();
     expect(iconRect.width).toBeGreaterThan(0);
     expect(iconRect.right).toBeLessThanOrEqual(titleRect.left);
@@ -6164,22 +6173,21 @@ describe("ordinary thread subagents in the sidebar", () => {
       expect(row(deepest).querySelector('[data-testid="subagent-depth-chip"]')).toHaveTextContent(
         "L4",
       );
-      const parentIcon = parentRow.querySelector<SVGElement>(
-        "[data-testid=sidebar-thread-marker] .lucide-message-circle",
+      const parentIcon = parentRow.querySelector<HTMLElement>(
+        "[data-testid=sidebar-thread-marker]",
       )!;
-      const leafIcon = row(leaf).querySelector<SVGElement>(
-        "[data-testid=sidebar-thread-marker] .lucide-message-circle",
-      )!;
+      const leafIcon = row(leaf).querySelector<HTMLElement>("[data-testid=sidebar-thread-marker]")!;
       expect(parentIcon.getBoundingClientRect().left).toBe(leafIcon.getBoundingClientRect().left);
       if (layout === "single General") {
-        const pmMarker = row(pm).querySelector<HTMLElement>(
-          '[role="img"][aria-label^="Project lead"]',
-        )!;
-        expect(parentIcon.getBoundingClientRect().left).toBe(pmMarker.getBoundingClientRect().left);
+        expect(parentIcon.getBoundingClientRect().left).toBe(
+          row(pmWorker).getBoundingClientRect().left + 8,
+        );
       }
-      expect(row(worker).getBoundingClientRect().left + 8).toBe(
-        parentIcon.getBoundingClientRect().left + 5,
-      );
+      expect(
+        row(worker)
+          .querySelector<HTMLElement>('[data-testid="sidebar-thread-marker"]')!
+          .getBoundingClientRect().left,
+      ).toBe(parentIcon.getBoundingClientRect().left + 27);
       expect(row(worker).closest("li")?.querySelectorAll(".border-s")).toHaveLength(0);
       expect(parentTitle.element().getBoundingClientRect().left).toBe(
         leafTitle.element().getBoundingClientRect().left,
@@ -6203,10 +6211,10 @@ describe("ordinary thread subagents in the sidebar", () => {
       using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
       const toggle = () =>
         parentRow.querySelector<HTMLButtonElement>("[data-sidebar-expand-toggle]")!;
-      expect(getComputedStyle(toggle()).opacity).toBe("1");
+      expect(getComputedStyle(parentIcon).visibility).toBe("visible");
       await parentTitle.hover();
       expect(getComputedStyle(toggle()).opacity).toBe("1");
-      expect(getComputedStyle(parentIcon).visibility).toBe("visible");
+      expect(getComputedStyle(parentIcon).visibility).toBe("hidden");
       await screen.getByRole("button", { name: "Collapse subagents", exact: true }).click();
       expect(navigate).not.toHaveBeenCalled();
       expect(useUiStateStore.getState().projectExpandedById[`subagents:${parentKey}`]).toBe(false);
@@ -6291,10 +6299,13 @@ describe("ordinary thread subagents in the sidebar", () => {
       vi.mocked(useQuietThreadShells).mockReturnValue([parent, ...finishedWorkers]);
       await screen.rerender(sidebar("w-64"));
       const summary = screen.getByTestId("sidebar-subagent-summary");
-      const counts = summary.getByRole("img", { name: "2 failed, 3 done" });
-      await expect.element(counts).toBeVisible();
+      const failed = summary.getByRole("img", { name: "2 failed" });
+      const done = summary.getByRole("img", { name: "3 done" });
+      await expect.element(failed).toBeVisible();
+      await expect.element(done).toBeVisible();
       await parentTitle.hover();
-      await expect.element(counts).toBeVisible();
+      await expect.element(failed).toBeVisible();
+      await expect.element(done).toBeVisible();
 
       await summary.click();
       const child = finishedWorkers[0]!;

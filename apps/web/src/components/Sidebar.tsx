@@ -4616,6 +4616,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         inShelf = true,
                         hideHostIcon = false,
                         subagentDetails?: SidebarSubagentRowDetails,
+                        threadsSection = false,
                       ) => {
                         const threadKey = scopedThreadKey(
                           scopeThreadRef(thread.environmentId, thread.id),
@@ -4655,6 +4656,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             leadLabel={leadLabel}
                             leadDetails={leadDetails}
                             subagentDetails={subagentDetails}
+                            threadsSection={threadsSection}
                             leadRelated={leadRelated || nested || leadDetails !== undefined}
                             nestedUnderLeadTitle={nestedUnderLeadTitle}
                             layout={
@@ -4768,6 +4770,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         inShelf = true,
                         hideHostIcon = false,
                         generalHost?: { online: boolean; indent: boolean },
+                        threadsSection = false,
                       ) => {
                         const key = projectLeadThreadKey(thread);
                         const group = byLead.get(key);
@@ -4797,12 +4800,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               inShelf,
                               hideHostIcon,
                               details,
+                              threadsSection,
                             );
                           const display = subagentGroups.displayByParent.get(key);
                           if (!display) return renderParent();
                           const parentDepth = folderRow ? 1 : 0;
                           const subagentFolder =
-                            generalHost ?? (folderRow ? { online: true, indent: true } : undefined);
+                            threadsSection && folderRow
+                              ? { online: generalHost?.online ?? true, indent: true }
+                              : (generalHost ??
+                                (folderRow ? { online: true, indent: true } : undefined));
                           return (
                             <SidebarThreadSubagentGroup
                               key={key}
@@ -4826,6 +4833,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     ...sidebarSubagentOptions(node, parentDepth),
                                     generalHost: subagentFolder,
                                   },
+                                  false,
+                                  true,
+                                  false,
+                                  undefined,
+                                  threadsSection,
                                 )
                               }
                             />
@@ -5010,10 +5022,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     ? "settled"
                                     : "active";
                                 items.push(
-                                  renderLeadAwareRow(thread, section, hostParentRow, true, false, {
-                                    online: host.online,
-                                    indent: showHostHeader,
-                                  }),
+                                  renderLeadAwareRow(
+                                    thread,
+                                    section,
+                                    hostParentRow,
+                                    true,
+                                    false,
+                                    { online: host.online, indent: showHostHeader },
+                                    sidebarFolderSection(folder.group) !== "pinned",
+                                  ),
                                 );
                               }
                               const showHostMore = !host.collapsed && host.hiddenThreads.length > 0;
@@ -5090,6 +5107,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 true,
                                 singleShownHeaderHostId !== null &&
                                   thread.environmentId === singleShownHeaderHostId,
+                                undefined,
+                                sidebarFolderSection(folder.group) !== "pinned",
                               ),
                             );
                           }
@@ -5167,7 +5186,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           }
                           renderFolders("general");
                           for (const thread of unfolderedActiveThreads) {
-                            items.push(renderLeadAwareRow(thread, "active"));
+                            items.push(
+                              renderLeadAwareRow(
+                                thread,
+                                "active",
+                                undefined,
+                                true,
+                                false,
+                                undefined,
+                                true,
+                              ),
+                            );
                           }
                           renderFolders("project");
                           continue;
