@@ -103,7 +103,7 @@ export function SidebarSubagentMore(props: {
             aria-hidden
             className={cn("size-3.5 shrink-0", !showMore && "rotate-180")}
           />
-          <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center">
+          <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-1.5">
             <span data-aggregate-title className="min-w-0 truncate">
               {showMore
                 ? gt`${plural(
@@ -115,14 +115,14 @@ export function SidebarSubagentMore(props: {
                   )}`
                 : gt`Show less`}
             </span>
+            {showMore ? (
+              <SidebarAggregateRings
+                counts={hiddenLiveCounts}
+                memberStates={hiddenMemberStates}
+                data-testid={props.ringsTestId}
+              />
+            ) : null}
           </span>
-          {showMore ? (
-            <SidebarAggregateRings
-              counts={hiddenLiveCounts}
-              memberStates={hiddenMemberStates}
-              data-testid={props.ringsTestId}
-            />
-          ) : null}
         </button>,
         (props.depth ?? 1) - (props.generalHost ? 1 : 0),
       )}

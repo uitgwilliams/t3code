@@ -6216,9 +6216,17 @@ describe("ordinary thread subagents in the sidebar", () => {
       expect(screen.getByTestId("sidebar-subagent-summary").query()).toBeNull();
 
       const more = screen.getByRole("button", { name: /^Show 2 more\b/ });
-      expect(
-        more.element().querySelector('[data-testid="sidebar-subagent-more-rings"]'),
-      ).not.toBeNull();
+      const rings = more
+        .element()
+        .querySelector<HTMLElement>('[data-testid="sidebar-subagent-more-rings"]')!;
+      const label = more.element().querySelector<HTMLElement>("[data-aggregate-title]")!;
+      expect(rings.getBoundingClientRect().left - label.getBoundingClientRect().right).toBeCloseTo(
+        6,
+        0,
+      );
+      expect(rings.getBoundingClientRect().right).toBeLessThan(
+        more.element().getBoundingClientRect().right - 6,
+      );
       expect(
         parentRow.parentElement?.parentElement?.querySelectorAll(
           `[data-thread-item] [data-sidebar-parent="${parentKey}"]`,
