@@ -7,6 +7,7 @@ import ProjectScheduleHolderThread from "./G3Migrations/003_ProjectScheduleHolde
 import MessageAttachmentReferences from "./G3Migrations/004_MessageAttachmentReferences.ts";
 import ScheduledTaskModelRoute from "./G3Migrations/005_ScheduledTaskModelRoute.ts";
 import UnsettledSubagentParentIndex from "./G3Migrations/006_UnsettledSubagentParentIndex.ts";
+import NativeRequestReservations from "./G3Migrations/007_NativeRequestReservations.ts";
 
 type MigrationRow = { readonly id: number; readonly name: string };
 
@@ -20,6 +21,7 @@ export const g3MigrationEntries = [
   [4, "MessageAttachmentReferences", MessageAttachmentReferences],
   [5, "ScheduledTaskModelRoute", ScheduledTaskModelRoute],
   [6, "UnsettledSubagentParentIndex", UnsettledSubagentParentIndex],
+  [7, "NativeRequestReservations", NativeRequestReservations],
 ] as const;
 
 // G3 builds before g3_sql_migrations recorded ProjectLeadThread as upstream 121. That receipt stays

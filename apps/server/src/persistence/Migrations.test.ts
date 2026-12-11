@@ -216,6 +216,7 @@ describe("runMigrations", () => {
         [4, "MessageAttachmentReferences"],
         [5, "ScheduledTaskModelRoute"],
         [6, "UnsettledSubagentParentIndex"],
+        [7, "NativeRequestReservations"],
       ]);
 
       assert.deepStrictEqual(

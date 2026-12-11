@@ -18,6 +18,7 @@ import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -36,9 +37,11 @@ import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
+import * as NativeRequestReservation from "./NativeRequestReservation.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import type { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -110,6 +113,22 @@ export interface EventSinkV2Shape {
   readonly withProviderBatch: <A, E, R>(
     effect: Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, E | EventSinkV2Error, R>;
+
+  readonly createReservedNativeRequest: (
+    input: NativeRequestReservation.Create,
+  ) => Effect.Effect<
+    NativeRequestReservation.Binding,
+    NativeRequestReservation.ReservationError,
+    NativeRequestReservation.Authority | ServerEnvironmentIdentity
+  >;
+
+  readonly lookupReservedNativeRequest: (
+    input: NativeRequestReservation.Access,
+  ) => Effect.Effect<
+    NativeRequestReservation.Status | null,
+    NativeRequestReservation.ReservationError,
+    NativeRequestReservation.Authority | ServerEnvironmentIdentity
+  >;
 
   readonly write: (input: {
     /** Return no events if another thread owns this native session at commit time. */
@@ -1255,9 +1274,69 @@ const layerBase: Layer.Layer<
       threadViewers.isViewed,
     );
 
+    const createReservedNativeRequest: EventSinkV2Shape["createReservedNativeRequest"] = Effect.fn(
+      "EventSink.createReservedNativeRequest",
+    )(function* (input: NativeRequestReservation.Create) {
+      // A nested writer can return before its outer transaction commits.
+      if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) {
+        return yield* new NativeRequestReservation.ReservationError({ reason: "invalid-create" });
+      }
+      return yield* commitThenPublish(
+        [input.events[2].threadId],
+        Effect.gen(function* () {
+          const reservation = yield* NativeRequestReservation.authorize(input, "create");
+          if (reservation === null) {
+            return yield* new NativeRequestReservation.ReservationError({ reason: "denied" });
+          }
+          const prepared = yield* NativeRequestReservation.prepare(input, reservation).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.provide(Digest.layerWebCrypto),
+          );
+          if (prepared.existing !== undefined) {
+            return { binding: prepared.existing, events: [], outcomes: [] };
+          }
+          const normalized = yield* normalizeEvents(input.events);
+          const events = yield* eventStore.append({ events: normalized });
+          const creation = events.find(({ event }) => event.id === input.events[2].id);
+          if (creation === undefined) {
+            return yield* new NativeRequestReservation.ReservationError({ reason: "conflict" });
+          }
+          const outcomes = yield* applyStoredEvents(events);
+          const binding = yield* prepared.record(creation.sequence);
+          return { binding, events, outcomes };
+        }),
+        ({ events, outcomes }) => publishStoredEvents(events, outcomes),
+      ).pipe(
+        Effect.map(({ binding }) => binding),
+        Effect.mapError((error) =>
+          NativeRequestReservation.isReservationError(error)
+            ? error
+            : new NativeRequestReservation.ReservationError({ reason: "storage" }),
+        ),
+      );
+    });
+
+    const lookupReservedNativeRequest: EventSinkV2Shape["lookupReservedNativeRequest"] = Effect.fn(
+      "EventSink.lookupReservedNativeRequest",
+    )(function* (input: NativeRequestReservation.Access) {
+      return yield* sql
+        .withTransaction(
+          NativeRequestReservation.lookup(input).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ),
+        )
+        .pipe(
+          Effect.mapError(
+            () => new NativeRequestReservation.ReservationError({ reason: "storage" }),
+          ),
+        );
+    });
+
     return EventSinkV2.of({
       consumeProviderEvents: coordinator.consume,
       withProviderBatch,
+      createReservedNativeRequest,
+      lookupReservedNativeRequest,
       write: (input) =>
         writeEffect({ ...input, effects: [] }).pipe(
           Effect.mapError(
