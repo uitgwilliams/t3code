@@ -873,7 +873,8 @@ export const layer: Layer.Layer<
         projection.thread.lineage.sideChat === true &&
         ContextHandoffService.isSideChatContextHandoff(handoff);
       const capApplies = (handoff: OrchestrationV2ContextHandoff) =>
-        handoff.strategy === "full_thread_summary" &&
+        (handoff.strategy === "full_thread_summary" ||
+          (handoff.strategy === "delta_since_target_last_seen" && handoff.transferId != null)) &&
         !projection.contextTransfers.some(
           (transfer) => transfer.id === handoff.transferId && transfer.type === "fork",
         );
@@ -915,6 +916,7 @@ export const layer: Layer.Layer<
           cause: `Run ${runId} is missing its execution projection state.`,
         });
       }
+      const brokenNativeThread = ContextHandoffService.nativeHistoryUnavailable(providerThread);
       if (
         carriedSideChatHandoffs.length > 0 &&
         run.freshContext === true &&
@@ -1095,12 +1097,11 @@ export const layer: Layer.Layer<
                   },
             providerThreadUpdate: {
               ...providerThread,
-              status:
-                providerThread.status === "error"
-                  ? "error"
-                  : providerThread.nativeThreadRef === null
-                    ? "not_loaded"
-                    : "idle",
+              status: brokenNativeThread
+                ? providerThread.status
+                : providerThread.nativeThreadRef === null
+                  ? "not_loaded"
+                  : "idle",
               updatedAt: now,
             },
           });
@@ -1305,7 +1306,6 @@ export const layer: Layer.Layer<
         checkpointScope,
         sourceOrdinalWithinScope,
       });
-      const brokenNativeThread = providerThread.status === "error";
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
         brokenNativeThread &&
@@ -1387,12 +1387,11 @@ export const layer: Layer.Layer<
           },
           providerThreadUpdate: {
             ...providerThread,
-            status:
-              providerThread.status === "error"
-                ? "error"
-                : providerThread.nativeThreadRef === null
-                  ? "not_loaded"
-                  : "idle",
+            status: brokenNativeThread
+              ? providerThread.status
+              : providerThread.nativeThreadRef === null
+                ? "not_loaded"
+                : "idle",
             updatedAt: now,
           },
         });
@@ -2225,7 +2224,7 @@ export const layer: Layer.Layer<
             handoff.delivery?.status === "pending",
         );
         const rejectedHistory = yield* Effect.gen(function* () {
-          if (session.driver !== "codex") return false;
+          if (brokenNativeThread || session.driver !== "codex") return false;
           const acceptedAttemptIds = new Set(
             projection.providerTurns
               .filter(isDeliveredProviderTurn)
@@ -2283,7 +2282,7 @@ export const layer: Layer.Layer<
             }),
           ),
         );
-        if (rejectedHistory && (yield* hasPendingWork(providerThread))) {
+        if ((brokenNativeThread || rejectedHistory) && (yield* hasPendingWork(providerThread))) {
           return yield* failForPendingWork;
         }
         // A provider that cannot truncate rolls back into a fresh native session holding none of the kept turns.
@@ -2307,6 +2306,7 @@ export const layer: Layer.Layer<
         // A provider that hands back its loaded session cannot replace it, so it keeps resuming.
         // The turn-start read holds only this run's prompt; a schedule's runs are told by theirs.
         const mayReplaceSession =
+          !brokenNativeThread &&
           !slashCommand &&
           session.providerSession.capabilities.threads.canReplaceNativeThread === true;
         // Only runs since this session's previous run can count (see otherProviderRanSince).
@@ -2351,18 +2351,20 @@ export const layer: Layer.Layer<
             run,
           );
         const resumed = yield* Effect.result(
-          uncertainDelivery || nativeSessionLacksKeptTurns || rejectedHistory
+          brokenNativeThread || uncertainDelivery || nativeSessionLacksKeptTurns || rejectedHistory
             ? Effect.fail(
                 new ProviderAdapter.ProviderAdapterTurnStartError({
                   driver: session.driver,
                   threadId: projection.thread.id,
                   providerThreadId: providerThread.id,
                   runId,
-                  cause: uncertainDelivery
-                    ? "Uncertain native history injection"
-                    : nativeSessionLacksKeptTurns
-                      ? "Native session holds none of the kept conversation"
-                      : "Rejected native history",
+                  cause: brokenNativeThread
+                    ? "Native session history is unavailable"
+                    : uncertainDelivery
+                      ? "Uncertain native history injection"
+                      : nativeSessionLacksKeptTurns
+                        ? "Native session holds none of the kept conversation"
+                        : "Rejected native history",
                 }),
               )
             : session.resumeThread({
@@ -2431,17 +2433,19 @@ export const layer: Layer.Layer<
           driver: session.driver,
           providerThreadId: providerThread.id,
           runId,
-          reason: uncertainDelivery
-            ? "uncertain_history_delivery"
-            : nativeSessionLacksKeptTurns
-              ? "native_session_lacks_kept_turns"
-              : rejectedHistory
-                ? "rejected_native_history"
-                : resumed._tag === "Failure"
-                  ? "resume_failed"
-                  : returningFromOtherProvider
-                    ? "returning_from_other_provider"
-                    : "handoff_budget_exhausted",
+          reason: brokenNativeThread
+            ? "unavailable_native_history"
+            : uncertainDelivery
+              ? "uncertain_history_delivery"
+              : nativeSessionLacksKeptTurns
+                ? "native_session_lacks_kept_turns"
+                : rejectedHistory
+                  ? "rejected_native_history"
+                  : resumed._tag === "Failure"
+                    ? "resume_failed"
+                    : returningFromOtherProvider
+                      ? "returning_from_other_provider"
+                      : "handoff_budget_exhausted",
           errorTag:
             resumed._tag === "Failure"
               ? resumed.failure._tag

@@ -3131,15 +3131,18 @@ describe("orchestration v2 provider switching", () => {
         ["failed", true, false, false, false, 0],
         ["failed", false, false, false, false, 1],
         ["failed", false, false, false, false, 3_000],
+        ["failed", false, true, false, false, 0],
+        ["failed", false, true, false, false, undefined, "archived"],
+        ["failed", true, true, false, false, undefined, "closed"],
       ] as const
     ).map(
-      ([status, queued, returning, native, broken, cap]) =>
+      ([status, queued, returning, native, broken, cap, unavailableTarget]) =>
         [
-          `${status}${broken ? " broken" : ""} context ${queued ? "through the queue" : "immediately"} to ${returning ? "a returning" : "a new"} provider via ${native ? "native history" : "text"} with cap ${cap ?? "default"}`,
-          { status, queued, returning, native, broken, cap },
+          `${status}${broken ? " broken" : ""} context ${queued ? "through the queue" : "immediately"} to ${unavailableTarget ?? (returning ? "a returning" : "a new")} provider via ${native ? "native history" : "text"} with cap ${cap ?? "default"}`,
+          { status, queued, returning, native, broken, cap, unavailableTarget },
         ] as const,
     ),
-  )("hands off %s", ([, { status, queued, returning, native, broken, cap }]) =>
+  )("hands off %s", ([, { status, queued, returning, native, broken, cap, unavailableTarget }]) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace(`handoff-${status}-${queued}-${returning}`);
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
@@ -3254,6 +3257,23 @@ describe("orchestration v2 provider switching", () => {
         }
         yield* dispatch("source", originalPrompt, sourceSelection);
         yield* Deferred.await(started);
+        if (unavailableTarget !== undefined) {
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          const target = projection.providerThreads.find(
+            ({ id }) => id === projection.runs[0]?.providerThreadId,
+          )!;
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              {
+                id: EventId.make("returning-handoff:unavailable-target"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: yield* DateTime.now,
+                payload: { ...target, status: unavailableTarget },
+              },
+            ],
+          });
+        }
         if (queued) {
           yield* dispatch("target", "Continue", targetSelection, true);
           assert.equal(
@@ -3272,6 +3292,23 @@ describe("orchestration v2 provider switching", () => {
         const handoff = projection.contextHandoffs.find(
           (candidate) => candidate.id === targetRun.contextHandoffId,
         );
+        const turns = yield* Ref.get(capturedTurns);
+        const delivered = turns.at(-1)!;
+        if (unavailableTarget !== undefined) {
+          const targetHandoffs = projection.contextHandoffs.filter(
+            ({ targetRunId }) => targetRunId === targetRun.id,
+          );
+          assert.deepEqual(
+            targetHandoffs.map(({ strategy }) => strategy),
+            ["full_thread_summary"],
+          );
+          assert.deepEqual(targetHandoffs[0]?.coveredRunOrdinals, { from: 1, to: 2 });
+          assert.notEqual(delivered.nativeThreadId, turns[0]?.nativeThreadId);
+          assert.include(delivered.text, "Earlier successful request.");
+          assert.include(delivered.text, originalPrompt);
+          assert.include(delivered.text, partialResponse);
+          return;
+        }
         assert.isDefined(handoff);
         assert.equal(
           handoff?.strategy,
@@ -3281,10 +3318,14 @@ describe("orchestration v2 provider switching", () => {
           from: sourceOrdinal,
           to: sourceOrdinal,
         });
-        const delivered = (yield* Ref.get(capturedTurns)).at(-1)!;
         const history = yield* Ref.get(injectedHistory);
         const deliveredHistory = native ? yield* encodeJson(history) : delivered.text;
-        if (cap === 0 || cap === 1) {
+        if (cap === 0) {
+          assert.equal(delivered.text, "Continue");
+          assert.isUndefined(handoff?.delivery);
+          return;
+        }
+        if (cap === 1) {
           assert.notInclude(deliveredHistory, originalPrompt);
           assert.notInclude(deliveredHistory, partialResponse);
           return;
@@ -5822,6 +5863,8 @@ describe("orchestration v2 provider switching", () => {
 
   it.effect.each([
     "same-provider-retry",
+    "retry-with-zero-cap",
+    "retry-with-lowered-cap",
     "cancelled-dropped",
     "cancelled-by-restart",
     "switch-away-and-return",
@@ -5834,6 +5877,10 @@ describe("orchestration v2 provider switching", () => {
       const cutByRestart = variant === "cancelled-by-restart";
       const dropped = variant !== "persisted-failure" && !cutByRestart;
       const cancelled = variant === "cancelled-dropped" || cutByRestart;
+      const loweredCap =
+        variant === "retry-with-zero-cap" ? 0 : variant === "retry-with-lowered-cap" ? 1_024 : null;
+      const sourcePrompt =
+        "Build live draft b63" + (loweredCap === 1_024 ? " x".repeat(3_000) : "");
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
         makeTestAdapter({
           instanceId: CODEX_MODEL_SELECTION.instanceId,
@@ -5911,7 +5958,7 @@ describe("orchestration v2 provider switching", () => {
         // Run 1: establish native session on Codex.
         yield* send("Morning task", CODEX_MODEL_SELECTION);
         // Run 2: switch to Claude and do real work.
-        yield* send("Build live draft b63", CLAUDE_MODEL_SELECTION);
+        yield* send(sourcePrompt, CLAUDE_MODEL_SELECTION);
         // Run 3: switch back to Codex (delta handoff covering run 2); fails.
         const afterRun3 = yield* send("Resume after failure", CODEX_MODEL_SELECTION);
         const run3 = afterRun3.runs.find((run) => run.ordinal === 3)!;
@@ -5935,7 +5982,35 @@ describe("orchestration v2 provider switching", () => {
           assert.equal(run3Handoff?.delivery?.status, "inline");
         }
 
-        if (variant === "same-provider-retry" || variant === "cancelled-dropped" || cutByRestart) {
+        if (loweredCap !== null) {
+          assert.include((yield* Ref.get(capturedTurns)).at(-1)!.text, sourcePrompt);
+          yield* orchestrator.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("dropped-handoff:lower-cap"),
+            threadId: testThreadId,
+            handoffTokenCap: loweredCap,
+          });
+          const retried = yield* send("Resume", CODEX_MODEL_SELECTION);
+          const deliveredText = (yield* Ref.get(capturedTurns)).at(-1)!.text;
+          assert.notInclude(deliveredText, sourcePrompt);
+          assert.include(deliveredText, "Resume after failure");
+          assert.include(deliveredText, "User message:\nResume");
+          const switchDelivery = retried.contextHandoffs.find(
+            ({ id }) => id === run3Handoff!.id,
+          )?.delivery;
+          if (loweredCap === 0) {
+            assert.notInclude(deliveredText, "Afternoon Claude shipped b63 live draft.");
+            assert.isUndefined(switchDelivery);
+          } else {
+            assert.include(deliveredText, "Afternoon Claude shipped b63 live draft.");
+            assert.equal(switchDelivery?.status, "inline");
+            assert.isNotEmpty(switchDelivery?.omittedItemIds ?? []);
+          }
+        } else if (
+          variant === "same-provider-retry" ||
+          variant === "cancelled-dropped" ||
+          cutByRestart
+        ) {
           // Run 4: stay on Codex; must re-deliver run 2's handoff.
           const afterRun4 = yield* send("Resume", CODEX_MODEL_SELECTION);
           const turns = yield* Ref.get(capturedTurns);

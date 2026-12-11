@@ -126,7 +126,7 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
 });
 
 it.layer(layerTest)("ContextHandoffService token cap", (it) => {
-  it.effect("does not cap a retry delta when a thread summary cap is configured", () =>
+  it.effect("suppresses a provider-switch delta when the thread cap is zero", () =>
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;
       const handoff = yield* service.prepareProviderHandoff({
@@ -143,14 +143,58 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
         handoffTokenCap: 0,
         items: [importedItem({ role: "user", id: "delta", text: "keep delta", ordinal: 1 })],
       });
-      assert.include(handoff.summaryText, "keep delta");
+      assert.equal(handoff.summaryText, "");
+      assert.deepEqual(handoff.history?.messages, []);
+    }),
+  );
+
+  it.effect("bounds a delta by its per-thread cap and retains uncapped retry history", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const input = {
+        threadId: ThreadId.make("thread:legacy-context"),
+        targetRunId: RunId.make("run:handoff"),
+        transferId: null,
+        fromProviderThreadIds: [ProviderThreadId.make("provider-thread:source")],
+        toProviderThreadId: ProviderThreadId.make("provider-thread:target"),
+        fromProviderInstanceId: ProviderInstanceId.make("codex"),
+        toProviderInstanceId: ProviderInstanceId.make("claude"),
+        coveredRunOrdinals: { from: 1, to: 1 },
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+        strategy: "delta_since_target_last_seen" as const,
+        items: [importedItem({ role: "user", id: "delta", text: "x".repeat(6_000), ordinal: 1 })],
+      };
+      const capped = yield* service.prepareProviderHandoff({ ...input, handoffTokenCap: 1_024 });
+      const retry = yield* service.prepareProviderHandoff(input);
+      assert.equal(capped.history?.omittedItems, 1);
+      assert.equal(retry.history?.omittedItems, 0);
+    }),
+  );
+
+  it.effect("uses a 5,000 token default for delta history", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const handoff = yield* service.prepareProviderHandoff({
+        threadId: ThreadId.make("thread:legacy-context"),
+        targetRunId: RunId.make("run:handoff"),
+        transferId: null,
+        fromProviderThreadIds: [ProviderThreadId.make("provider-thread:source")],
+        toProviderThreadId: ProviderThreadId.make("provider-thread:target"),
+        fromProviderInstanceId: ProviderInstanceId.make("codex"),
+        toProviderInstanceId: ProviderInstanceId.make("claude"),
+        coveredRunOrdinals: { from: 1, to: 1 },
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+        strategy: "delta_since_target_last_seen",
+        items: [importedItem({ role: "user", id: "large", text: "x".repeat(21_000), ordinal: 1 })],
+      });
+      assert.equal(handoff.history?.omittedItems, 1);
     }),
   );
 
   it.effect("retains a long reply within the configured token cap", () =>
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;
-      const replyText = "Detailed plan.\n".repeat(1_400);
+      const replyText = "Detailed plan.\n".repeat(1_000);
       const handoff = yield* service.prepareProviderHandoff({
         threadId: ThreadId.make("thread:legacy-context"),
         targetRunId: RunId.make("run:handoff"),

@@ -160,6 +160,7 @@ import {
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import {
   ContextHandoffServiceV2,
+  nativeHistoryUnavailable,
   readForkHistoryItems,
   readInheritedHandoffItems,
   visibleConversationItems,
@@ -3216,6 +3217,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 run.ordinal <= latestHandoffRun.ordinal,
             );
       const needsFullContext = deliveryProviderThread.nativeThreadRef === null;
+      const recoversNativeHistory =
+        !needsFullContext && nativeHistoryUnavailable(deliveryProviderThread);
       const legacyImportItems =
         projection.thread.historyOrigin === "v1_import" && contextBoundary === 0
           ? yield* readHandoffItems(threadId, [null])
@@ -3224,7 +3227,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? ("full_thread_summary" as const)
         : ("delta_since_target_last_seen" as const);
       const transferId =
-        coveredRuns.length === 0
+        coveredRuns.length === 0 || recoversNativeHistory
           ? null
           : yield* idAllocator.allocate
               .contextTransfer({
@@ -3242,13 +3245,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     }),
                 ),
               );
-      if (transferId !== null) {
+      if (coveredRuns.length > 0) {
         yield* commandPolicy.ensureContextHandoff({
           commandId,
           threadId,
           providerInstanceId: queuedRun.providerInstanceId,
           capabilities: targetCapabilities,
-          strategy: needsFullContext ? "full_thread_summary" : "delta_context",
+          strategy:
+            needsFullContext || recoversNativeHistory ? "full_thread_summary" : "delta_context",
         });
       }
       const handoff =
@@ -3275,7 +3279,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 },
                 runs: projection.runs,
                 strategy: handoffStrategy,
-                handoffTokenCap: needsFullContext ? projection.thread.handoffTokenCap : undefined,
+                handoffTokenCap: projection.thread.handoffTokenCap,
                 items: [
                   ...(needsFullContext && contextBoundary === 0
                     ? yield* readInheritedItems(projection.thread)
@@ -3385,7 +3389,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const providerThread: OrchestrationV2ProviderThread = {
         ...deliveryProviderThread,
         providerSessionId,
-        status: deliveryProviderThread.status === "error" ? "error" : "not_loaded",
+        status: nativeHistoryUnavailable(deliveryProviderThread)
+          ? deliveryProviderThread.status
+          : "not_loaded",
         firstRunOrdinal: queuedProviderThread.firstRunOrdinal ?? ordinal,
         lastRunOrdinal: ordinal,
         handoffIds: appendContextHandoffId(
@@ -10190,8 +10196,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       targetProviderThread === undefined ||
       targetProviderThread.nativeThreadRef === null ||
       requiresFullProviderSwitchContext;
+    const recoversNativeHistory =
+      !providerSwitchNeedsFullContext && nativeHistoryUnavailable(targetProviderThread);
     const providerSwitchItems =
-      providerSwitchCoveredRuns.length === 0
+      providerSwitchCoveredRuns.length === 0 || recoversNativeHistory
         ? []
         : [
             ...(providerSwitchNeedsFullContext && contextBoundary === 0
@@ -10206,7 +10214,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )),
           ];
     const providerSwitchTransferId =
-      providerSwitchCoveredRuns.length === 0 || latestHandoffRun === undefined
+      providerSwitchCoveredRuns.length === 0 ||
+      recoversNativeHistory ||
+      latestHandoffRun === undefined
         ? null
         : yield* mapDispatchError(command)(
             idAllocator.allocate.contextTransfer({
@@ -10215,14 +10225,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               type: "provider_handoff",
             }),
           );
-    if (providerSwitchTransferId !== null) {
+    if (providerSwitchCoveredRuns.length > 0) {
       yield* mapDispatchError(command)(
         commandPolicy.ensureContextHandoff({
           commandId: command.commandId,
           threadId: command.threadId,
           providerInstanceId: modelSelection.instanceId,
           capabilities,
-          strategy: providerSwitchNeedsFullContext ? "full_thread_summary" : "delta_context",
+          strategy:
+            providerSwitchNeedsFullContext || recoversNativeHistory
+              ? "full_thread_summary"
+              : "delta_context",
         }),
       );
     }
@@ -10251,9 +10264,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               strategy: providerSwitchNeedsFullContext
                 ? "full_thread_summary"
                 : "delta_since_target_last_seen",
-              handoffTokenCap: providerSwitchNeedsFullContext
-                ? projection.thread.handoffTokenCap
-                : undefined,
+              handoffTokenCap: projection.thread.handoffTokenCap,
               items: providerSwitchItems,
               runs: projection.runs,
               createdAt: now,
@@ -10287,7 +10298,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : null;
     const providerThread: OrchestrationV2ProviderThread = {
       ...ensuredProviderThread,
-      status: ensuredProviderThread.status === "error" ? "error" : "active",
+      status: nativeHistoryUnavailable(ensuredProviderThread)
+        ? ensuredProviderThread.status
+        : "active",
       firstRunOrdinal: ensuredProviderThread.firstRunOrdinal ?? ordinal,
       lastRunOrdinal: ordinal,
       handoffIds: [
