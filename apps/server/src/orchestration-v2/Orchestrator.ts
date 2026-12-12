@@ -82,6 +82,8 @@ import {
   type ProviderSessionId,
   type ProviderThreadId,
   type ProviderDriverKind,
+  type SwitchApplyInput,
+  type SwitchRequestConflictError,
   RunId,
   RUN_STOPPED_BY_USER_REASON,
   RuntimeMode,
@@ -121,6 +123,7 @@ import {
   pendingBackgroundTurnItems,
   pullRequestWatchHoldsCompletion,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -137,6 +140,7 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import type * as SqlClient from "effect/sql/SqlClient";
 
 import * as ProjectStore from "./ProjectStore.ts";
 import { redirectMessageId } from "./projectLeadRedirect.ts";
@@ -234,7 +238,8 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
-import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
+import { ProviderSwitchPlanError, ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
+import * as SwitchFence from "./SwitchFence.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
@@ -498,6 +503,16 @@ export interface OrchestratorV2Shape {
   readonly dispatch: (
     command: DispatchCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
+  readonly readSwitchGeneration: SwitchFence.SwitchFence["Service"]["read"];
+  readonly advanceSwitchGeneration: SwitchFence.SwitchFence["Service"]["advance"];
+  readonly recordSwitchAck: SwitchFence.SwitchFence["Service"]["recordAck"];
+  readonly lookupSwitchReceipt: SwitchFence.SwitchFence["Service"]["lookup"];
+  readonly applySwitch: (
+    input: SwitchApplyInput,
+  ) => Effect.Effect<
+    SwitchFence.StoredSwitchReceipt,
+    SwitchRequestConflictError | SwitchFence.SwitchFenceStorageError
+  >;
   readonly autoArmLimitRecovery: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -715,6 +730,8 @@ export function threadHasUnfinishedWork(records: {
   );
 }
 
+const isProviderSwitchPlanError = Schema.is(ProviderSwitchPlanError);
+
 function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
   switch (command.type) {
     case "thread.create":
@@ -784,6 +801,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.handoff.update":
     case "thread.link-origin.adopt":
     case "provider.switch":
+    case "thread.switch.fenced":
       return command.threadId;
     case "delegated_task.request":
     case "delegated_task.remote.request":
@@ -1927,6 +1945,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
+  const switchFence = yield* SwitchFence.SwitchFence;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
@@ -2064,12 +2083,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const sessionHasBackgroundWork = Effect.fn("Orchestrator.sessionHasBackgroundWork")(function* (
     detaching: OrchestrationV2ThreadProjection["providerSessions"][number],
     providerThreads: OrchestrationV2ThreadProjection["providerThreads"],
+    inspectOnly = false,
   ) {
-    const session = yield* providerSessions
-      .get(detaching.id)
-      .pipe(Effect.orElseSucceed(() => Option.none()));
-    if (Option.isNone(session)) return false;
-    const runtime = session.value;
+    const lookup = yield* providerSessions
+      .get(detaching.id, inspectOnly ? { touchActivity: false } : undefined)
+      .pipe(Effect.result);
+    if (Result.isFailure(lookup)) return inspectOnly;
+    if (Option.isNone(lookup.success)) return false;
+    const runtime = lookup.success.value;
     const probes =
       !detaching.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
       runtime.hasPendingBackgroundWork !== undefined
@@ -2080,6 +2101,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ? [runtime.hasPendingBackgroundWorkForThread(providerThread)]
               : [],
           );
+    if (inspectOnly && probes.length === 0 && runtime.hasPendingBackgroundWork !== undefined) {
+      probes.push(runtime.hasPendingBackgroundWork);
+    }
     for (const probe of probes) {
       // A failed probe cannot confirm that the work ended.
       if (yield* probe.pipe(Effect.catchCause(() => Effect.succeed(true)))) return true;
@@ -4861,7 +4885,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.runtime-mode.set"
           | "thread.interaction-mode.set"
           | "thread.model-selection.set"
-          | "provider.switch";
+          | "provider.switch"
+          | "thread.switch.fenced";
       }
     >,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -5262,33 +5287,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const toolOverridesChanged =
       command.type === "thread.tool-overrides.set" &&
       !threadToolOverridesEqual(command.toolOverrides, thread.toolOverrides);
+    const targetSelection =
+      command.type === "thread.switch.fenced"
+        ? command.target
+        : command.type === "thread.model-selection.set" || command.type === "provider.switch"
+          ? command.modelSelection
+          : undefined;
     const needsProviderState =
       toolOverridesChanged ||
       command.type === "thread.runtime-mode.set" ||
-      command.type === "thread.model-selection.set" ||
-      command.type === "provider.switch" ||
+      targetSelection !== undefined ||
       command.type === "thread.archive" ||
       command.type === "thread.settle" ||
       workspaceSessionsDetach;
     const providerContext = needsProviderState
       ? yield* projectionStore
-          .getThreadProviderContext(
-            command.threadId,
-            command.type === "thread.model-selection.set" || command.type === "provider.switch"
-              ? command.modelSelection.instanceId
-              : undefined,
-          )
+          .getThreadProviderContext(command.threadId, targetSelection?.instanceId)
           .pipe(mapDispatchError(command))
       : null;
     const providerSwitchPlan =
-      command.type === "thread.model-selection.set" || command.type === "provider.switch"
+      targetSelection !== undefined
         ? yield* Effect.gen(function* () {
-            yield* providerAdapters.get(command.modelSelection.instanceId).pipe(
+            yield* providerAdapters.get(targetSelection.instanceId).pipe(
               Effect.mapError(
                 (cause) =>
                   new OrchestratorProviderAdapterError({
                     commandId: command.commandId,
-                    providerInstanceId: command.modelSelection.instanceId,
+                    providerInstanceId: targetSelection.instanceId,
                     cause,
                   }),
               ),
@@ -5296,10 +5321,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const plan = yield* providerSwitchService
               .plan({
                 projection: providerContext!,
-                targetModelSelection: command.modelSelection,
+                targetModelSelection: targetSelection,
               })
               .pipe(mapDispatchError(command));
-            if (plan.instanceChanged || plan.releaseProviderSessionIds.length > 0) {
+            if (
+              (command.type === "thread.model-selection.set" ||
+                command.type === "provider.switch") &&
+              (plan.instanceChanged || plan.releaseProviderSessionIds.length > 0)
+            ) {
               const projection = yield* loadProjectionForCommand(command, ["runs"], {
                 turnItemTypes: [],
               });
@@ -5340,6 +5369,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       command.type !== "thread.archive" &&
       command.type !== "thread.settle" &&
+      command.type !== "thread.switch.fenced" &&
       liveSessions.length > 0
     ) {
       // Detaching ends a started turn, which may never report completion. Only a workspace
@@ -6139,12 +6169,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return { ...thread, interactionMode: command.interactionMode, updatedAt: now };
         case "thread.model-selection.set":
         case "provider.switch":
+        case "thread.switch.fenced": {
+          const selection =
+            command.type === "thread.switch.fenced" ? command.target : command.modelSelection;
           return {
             ...thread,
-            providerInstanceId: command.modelSelection.instanceId,
-            modelSelection: command.modelSelection,
+            providerInstanceId: selection.instanceId,
+            modelSelection: selection,
             updatedAt: now,
           };
+        }
       }
     })();
     if (command.type === "thread.pull-request-watch.checks-reopen") {
@@ -6237,6 +6271,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? ("thread.model-selection-updated" as const)
             : ("thread.provider-switched" as const);
         case "provider.switch":
+        case "thread.switch.fenced":
           return "thread.provider-switched" as const;
       }
     })();
@@ -18141,6 +18176,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.interaction-mode.set":
       case "thread.model-selection.set":
       case "provider.switch":
+      case "thread.switch.fenced":
         yield* dispatchThreadMutation(command, events, effects);
         break;
       case "thread.metadata.update": {
@@ -18559,10 +18595,108 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     };
   });
 
+  const probeSwitchBackgroundWork: SwitchFence.BackgroundWorkProbe = Effect.fn(
+    "Orchestrator.probeSwitchBackgroundWork",
+  )(function* ({ providerSessions, providerThreads }) {
+    for (const session of providerSessions) {
+      if (session.status === "stopped" || session.status === "error") continue;
+      if (yield* sessionHasBackgroundWork(session, providerThreads, true)) return true;
+    }
+    return false;
+  });
+
+  const applySwitch: OrchestratorV2Shape["applySwitch"] = Effect.fn("Orchestrator.applySwitch")(
+    function (request) {
+      const command = {
+        ...request,
+        type: "thread.switch.fenced",
+        commandId: CommandId.make(`${SwitchFence.SWITCH_COMMAND_ID_PREFIX}${request.requestId}`),
+      } satisfies OrchestrationV2InternalCommand;
+
+      const commit = Effect.fn("Orchestrator.applySwitch.commit")(function* (
+        decision:
+          | { readonly rejection: SwitchFence.Rejection }
+          | { readonly plan: Effect.Success<ReturnType<typeof dispatchOnce>> },
+      ) {
+        const { events, effects } =
+          "plan" in decision ? decision.plan : { events: [], effects: [] };
+        yield* eventSink
+          .commitCommand({
+            commandId: command.commandId,
+            commandType: command.type,
+            threadId: request.threadId,
+            acceptedAt: events.at(-1)?.occurredAt ?? (yield* DateTime.now),
+            events,
+            effects,
+            switchFence: {
+              request,
+              ...("rejection" in decision
+                ? decision
+                : { probeBackgroundWork: probeSwitchBackgroundWork }),
+            },
+          })
+          .pipe(Effect.mapError((cause) => new SwitchFence.SwitchFenceStorageError({ cause })));
+        const receipt = yield* switchFence.matchReceipt(request);
+        if (receipt === null) {
+          return yield* new SwitchFence.SwitchFenceStorageError({
+            cause: "The switch receipt did not commit.",
+          });
+        }
+        return receipt;
+      });
+
+      const decide = Effect.gen(function* () {
+        const previous = yield* switchFence.matchReceipt(request);
+        if (previous !== null) return previous;
+        const guard = yield* switchFence.check(request, probeSwitchBackgroundWork);
+        if ("reason" in guard) return yield* commit({ rejection: guard });
+        const limit = yield* DispatchModeLimit;
+        if (limit !== undefined)
+          yield* refuseAboveDispatchModeLimit(command, request.threadId, guard.thread);
+        const planned = yield* dispatchOnce(command, [], undefined, undefined, undefined).pipe(
+          Effect.tap((plan) => refuseAboveRuntimeModeCeiling(command, plan.events)),
+          Effect.result,
+        );
+        if (Result.isFailure(planned)) {
+          const cause = planned.failure;
+          const unavailable =
+            cause._tag === "OrchestratorProviderAdapterError" ||
+            (cause._tag === "OrchestratorDispatchError" && isProviderSwitchPlanError(cause.cause));
+          return yield* commit({
+            rejection: { reason: unavailable ? "target_unavailable" : "internal" },
+          });
+        }
+        return yield* commit({ plan: planned.success });
+      });
+      return Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const result = yield* Effect.exit(
+            restore(threadDispatch.withLock(request.threadId, decide)),
+          );
+          if (Exit.isSuccess(result)) return result.value;
+          const error = Cause.findErrorOption(result.cause);
+          if (Option.isSome(error) && error.value._tag === "SwitchRequestConflictError") {
+            return yield* error.value;
+          }
+          // A failed transaction leaves no receipt. If it committed before cancellation, replay it.
+          const previous = yield* switchFence.matchReceipt(request);
+          return previous ?? (yield* commit({ rejection: { reason: "internal" } }));
+        }),
+      );
+    },
+  );
+
   const replayCommandReceipt = Effect.fn("orchestrationV2.dispatch.replayReceipt")(function* (
     command: OrchestrationV2ServerCommand,
     receipt: CommandReceiptV2,
   ) {
+    if (receipt.commandType === "thread.switch.fenced") {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The command id is reserved by a fenced switch.",
+      });
+    }
     if (receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,
@@ -18890,6 +19024,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+    if (committed.receipt.commandType === "thread.switch.fenced") {
+      return yield* replayCommandReceipt(command, committed.receipt);
+    }
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,
@@ -19016,6 +19153,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // dispatchCommandWithReceipt owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: DispatchCommand) {
+    if (command.type === "thread.switch.fenced") {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Fenced switches must use the switch apply operation.",
+      });
+    }
     // The latest stable run is the one with a checkpoint. Wait for a just-completed run's capture,
     // outside the locks its commit takes, so a fork right after a turn starts from that turn.
     if (
@@ -19838,6 +19982,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     dispatch: dispatchWithReceipt,
+    readSwitchGeneration: switchFence.read,
+    advanceSwitchGeneration: switchFence.advance,
+    recordSwitchAck: switchFence.recordAck,
+    lookupSwitchReceipt: switchFence.lookup,
+    applySwitch,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,
@@ -20099,7 +20248,10 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore
   | ThreadForkServiceV2
+  | SqlClient.SqlClient
 > = Layer.effect(OrchestratorV2, makeOrchestrator()).pipe(
   // Layers memoize by reference, so this is the tracker ThreadLaunchService holds workspaces in.
-  Layer.provide(Layer.merge(ThreadCommandExecutor.layer, WorktreeSetupTracker.layer)),
+  Layer.provide(
+    Layer.mergeAll(ThreadCommandExecutor.layer, WorktreeSetupTracker.layer, SwitchFence.layer),
+  ),
 );

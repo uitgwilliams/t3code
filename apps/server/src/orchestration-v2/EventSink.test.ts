@@ -2,9 +2,14 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EventId,
+  MessageId,
+  NodeId,
   ProjectId,
   ProviderInstanceId,
+  ProviderSessionId,
   RunId,
+  RuntimeRequestId,
+  SwitchWriterId,
   ThreadId,
   type OrchestrationV2AppThread,
 } from "@t3tools/contracts";
@@ -13,22 +18,57 @@ import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import { planProjectCommand } from "./ProjectCommands.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as SwitchFence from "./SwitchFence.ts";
 
+const layerProjectionStore = ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest));
 const layer = EventSink.layer.pipe(
   Layer.provideMerge(
-    Layer.merge(
+    Layer.mergeAll(
       EventStore.layer,
-      ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
+      layerProjectionStore,
+      SwitchFence.layer.pipe(Layer.provide(layerProjectionStore)),
+      EffectOutbox.layer,
     ),
   ),
-  Layer.provide(Sqlite.layerMemory),
+  Layer.provideMerge(Sqlite.layerMemory),
 );
+
+function makeThread(threadId: ThreadId, now: DateTime.Utc): OrchestrationV2AppThread {
+  const providerInstanceId = ProviderInstanceId.make("codex");
+  return {
+    id: threadId,
+    projectId: ProjectId.make("project"),
+    title: "Source",
+    createdBy: "user",
+    creationSource: "web",
+    providerInstanceId,
+    modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+    deletedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    snoozedUntil: null,
+    snoozedAt: null,
+    lastVisitedAt: null,
+  };
+}
 
 it.effect("rejects a planned fork whose source was deleted before it committed", () =>
   Effect.gen(function* () {
@@ -37,32 +77,7 @@ it.effect("rejects a planned fork whose source was deleted before it committed",
     const now = yield* DateTime.now;
     const sourceId = ThreadId.make("fork-source");
     const targetId = ThreadId.make("fork-target");
-    const providerInstanceId = ProviderInstanceId.make("codex");
-    const source: OrchestrationV2AppThread = {
-      id: sourceId,
-      projectId: ProjectId.make("project"),
-      title: "Source",
-      createdBy: "user",
-      creationSource: "web",
-      providerInstanceId,
-      modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      activeProviderThreadId: null,
-      lineage: { rootThreadId: sourceId, parentThreadId: null, relationshipToParent: null },
-      forkedFrom: null,
-      createdAt: now,
-      updatedAt: now,
-      archivedAt: null,
-      deletedAt: null,
-      settledOverride: null,
-      settledAt: null,
-      snoozedUntil: null,
-      snoozedAt: null,
-      lastVisitedAt: null,
-    };
+    const source = makeThread(sourceId, now);
     yield* sink.write({
       events: [
         {
@@ -151,5 +166,281 @@ it.effect("skips a project command's pre-commit write when a thread command owns
       })
       .pipe(Effect.flip);
     assert.isFalse(wrote);
+  }).pipe(Effect.provide(layer)),
+);
+
+const planSwitch = Effect.fn("EventSink.test.planSwitch")(function* () {
+  const sink = yield* EventSink.EventSinkV2;
+  const fence = yield* SwitchFence.SwitchFence;
+  const now = yield* DateTime.now;
+  const threadId = ThreadId.make("thread:transaction");
+  const thread = makeThread(threadId, now);
+  yield* sink.write({
+    events: [
+      {
+        id: EventId.make("switch-source"),
+        type: "thread.created",
+        threadId,
+        occurredAt: now,
+        payload: thread,
+      },
+    ],
+  });
+  for (const writerId of SwitchWriterId.literals)
+    yield* fence.recordAck({ writerId, generation: 0 });
+  const target = { ...thread.modelSelection, model: "new-model" };
+  const request = {
+    requestId: "transaction",
+    threadId,
+    expected: thread.modelSelection,
+    generation: 0,
+    target,
+  };
+  const commandId = CommandId.make("switch:transaction");
+  const planned = {
+    commandId,
+    threadId,
+    commandType: "thread.switch.fenced",
+    acceptedAt: now,
+    switchFence: { request, probeBackgroundWork: () => Effect.succeed(false) },
+    events: [
+      {
+        id: EventId.make("transaction:switched"),
+        type: "thread.provider-switched" as const,
+        threadId,
+        occurredAt: now,
+        payload: { ...thread, modelSelection: target },
+      },
+    ],
+    effects: [
+      {
+        id: "effect:switch:transaction:detach",
+        commandId,
+        threadId,
+        request: {
+          type: "provider-session.detach" as const,
+          providerSessionId: ProviderSessionId.make("old-session"),
+        },
+      },
+    ],
+  };
+  return { sink, fence, now, thread, planned, request };
+});
+
+const commitRaceReasons = [
+  "request_pending",
+  "generation_mismatch",
+  "source_mismatch",
+  "run_active",
+] as const;
+
+it.effect.each(commitRaceReasons)(
+  "I8: the fenced switch commit rejects %s when it is introduced after planning",
+  (reason) =>
+    Effect.gen(function* () {
+      const { sink, fence, now, planned, request, thread } = yield* planSwitch();
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      if (reason === "request_pending") {
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("pending-before-commit"),
+              type: "runtime-request.updated",
+              threadId: thread.id,
+              occurredAt: now,
+              payload: {
+                id: RuntimeRequestId.make("request:before-commit"),
+                nodeId: NodeId.make("node:before-commit"),
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "command",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+          ],
+        });
+      } else if (reason === "source_mismatch") {
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("source-changed-before-commit"),
+              type: "thread.provider-switched",
+              threadId: thread.id,
+              occurredAt: now,
+              payload: { ...thread, modelSelection: { ...thread.modelSelection, model: "other" } },
+            },
+          ],
+        });
+      } else if (reason === "run_active") {
+        const runId = RunId.make("run:before-commit");
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("run-started-before-commit"),
+              type: "run.created",
+              threadId: thread.id,
+              runId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId: thread.id,
+                ordinal: 1,
+                providerInstanceId: thread.providerInstanceId,
+                modelSelection: thread.modelSelection,
+                providerThreadId: null,
+                userMessageId: MessageId.make("message:before-commit"),
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: "running",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+      } else {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          CREATE TRIGGER advance_before_switch_guard
+          AFTER INSERT ON orchestration_command_receipts
+          WHEN NEW.command_id = 'switch:transaction'
+          BEGIN UPDATE orchestration_switch_fence SET generation = 1 WHERE id = 1; END
+        `;
+      }
+      const current = yield* projections.getThread(thread.id);
+      const sequence = yield* sink.latestSequence({ threadId: thread.id });
+      const result = yield* sink.commitCommand(planned);
+      assert.isFalse(result.committed);
+      assert.equal(result.receipt.status, "rejected");
+      assert.include(yield* fence.lookup(request), { state: "rejected", reason });
+      assert.deepEqual(yield* projections.getThread(thread.id), current);
+      assert.deepEqual(yield* outbox.listByCommandId(planned.commandId), []);
+      assert.equal(yield* sink.latestSequence({ threadId: thread.id }), sequence);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  "launchThread",
+  "rejected launchThread",
+  "project mutation",
+  "rejected project mutation",
+] as const)(
+  "rejects the reserved ID at the receipt boundary for %s and preserves the fenced switch",
+  (entryPoint) =>
+    Effect.gen(function* () {
+      const { sink, fence, now, planned, request, thread } = yield* planSwitch();
+      const sql = yield* SqlClient.SqlClient;
+      const { commandId } = planned;
+      yield* sql`
+        CREATE TRIGGER prevent_non_fenced_test_receipt
+        BEFORE INSERT ON orchestration_command_receipts
+        WHEN NEW.command_id = 'switch:transaction' AND NEW.command_type <> 'thread.switch.fenced'
+        BEGIN SELECT RAISE(ABORT, 'reserved ID reached receipt storage'); END
+      `;
+      const projectId = thread.projectId;
+      let commit: Effect.Effect<unknown, EventSink.EventSinkV2Error>;
+      switch (entryPoint) {
+        case "launchThread":
+          commit = sink.commitCommand({
+            commandId,
+            threadId: thread.id,
+            commandType: "thread.create",
+            acceptedAt: now,
+            events: [],
+            effects: [],
+          });
+          break;
+        case "rejected launchThread":
+          commit = sink.commitRejectedCommand({
+            commandId,
+            threadId: thread.id,
+            commandType: "thread.create",
+            rejectedAt: now,
+            error: "Launch was rejected",
+          });
+          break;
+        case "project mutation":
+          commit = sink.commitProjectCommand({
+            commandId,
+            projectId,
+            commandType: "project.delete",
+            acceptedAt: now,
+            event: {
+              eventId: EventId.make("project-deleted"),
+              aggregateKind: "project",
+              aggregateId: projectId,
+              type: "project.deleted",
+              occurredAt: DateTime.formatIso(now),
+              commandId,
+              causationEventId: null,
+              correlationId: commandId,
+              metadata: {},
+              payload: { projectId, deletedAt: DateTime.formatIso(now) },
+            },
+          });
+          break;
+        case "rejected project mutation":
+          commit = sink.commitRejectedProjectCommand({
+            commandId,
+            projectId,
+            commandType: "project.delete",
+            rejectedAt: now,
+            error: "Project mutation was rejected",
+          });
+          break;
+      }
+      assert.include(yield* commit.pipe(Effect.asVoid, Effect.flip), {
+        _tag: "EventSinkReservedCommandIdError",
+        commandId,
+      });
+      assert.isTrue((yield* sink.commitCommand(planned)).committed);
+      assert.include(yield* fence.lookup(request), {
+        state: "applied",
+        requestId: request.requestId,
+      });
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("I9: the receipt, projection and outbox commit together or roll back together", () =>
+  Effect.gen(function* () {
+    const { sink, fence, planned, request, thread } = yield* planSwitch();
+    const sql = yield* SqlClient.SqlClient;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const sequence = yield* sink.latestSequence({ threadId: thread.id });
+    yield* sql`
+      CREATE TRIGGER abort_switch_receipt BEFORE INSERT ON orchestration_switch_receipts
+      BEGIN SELECT RAISE(ABORT, 'switch commit failed'); END
+    `;
+    yield* sink.commitCommand(planned).pipe(Effect.flip);
+    assert.deepEqual(yield* fence.lookup(request), {
+      state: "unknown",
+      requestId: request.requestId,
+    });
+    assert.deepEqual(yield* projections.getThread(thread.id), thread);
+    assert.deepEqual(yield* outbox.listByCommandId(planned.commandId), []);
+    assert.equal(yield* sink.latestSequence({ threadId: thread.id }), sequence);
+    yield* sql`DROP TRIGGER abort_switch_receipt`;
+
+    const committed = yield* sink.commitCommand(planned);
+    assert.isTrue(committed.committed);
+    assert.equal(committed.receipt.status, "accepted");
+    assert.lengthOf(committed.storedEvents, 1);
+    const receipt = yield* fence.lookup(request);
+    assert.include(receipt, { state: "applied", sequence: committed.receipt.resultSequence });
+    assert.deepPropertyVal(receipt, "selection", request.target);
+    assert.deepPropertyVal(receipt, "previous", thread.modelSelection);
+    assert.deepEqual((yield* projections.getThread(thread.id)).modelSelection, request.target);
+    assert.deepEqual(
+      (yield* outbox.listByCommandId(planned.commandId)).map(({ request }) => request),
+      [planned.effects[0]!.request],
+    );
   }).pipe(Effect.provide(layer)),
 );

@@ -15,6 +15,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 
 import * as AttachmentClaims from "./AttachmentClaims.ts";
 import { isProviderSignOutPrompt } from "./CommandPolicy.ts";
+import { SWITCH_COMMAND_ID_PREFIX } from "./SwitchFence.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { UserInputBeforeAttachments } from "./UserInputProvenance.ts";
@@ -133,6 +134,17 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
   incoming: OrchestrationV2Command,
   sender: { readonly managesProviders: boolean },
 ) {
+  if (incoming.commandId.startsWith(SWITCH_COMMAND_ID_PREFIX)) {
+    return yield* new Orchestrator.OrchestratorCommandRejectedError({
+      commandId: incoming.commandId,
+      commandType: incoming.type,
+      cause: "Command IDs beginning with switch: are reserved for fenced switches.",
+    });
+  }
+  if (incoming.type === "prepared-run.retry") {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    return yield* launches.retryPreparation(incoming);
+  }
   const command =
     incoming.type === "message.dispatch"
       ? yield* withGuestAttachments(incoming)

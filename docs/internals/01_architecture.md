@@ -36,6 +36,15 @@ commands and decides events without doing I/O.
 projections, command receipts, and outbox effects in one database transaction, then notifies
 subscribers.
 
+The automation switch RPC records a payload-bound receipt in the switch transaction. It rechecks
+the generation, the full writer acknowledgement set, the expected selection, and thread activity
+before applying the planned events. A fenced target must change the provider instance or model.
+Setup advances the generation on every writer registration change because T3 has no view of
+Setup's registration. Holders of `providers:manage` assert writer ids when acknowledging a
+generation. Callers treat transport errors and unknown receipts as a hold. Retrying the same
+request id preserves the original decision, including a rejection. An applied receipt proves the
+selection committed. Provider session effects run later.
+
 The [effect worker](../../apps/server/src/orchestration-v2/EffectWorker.ts) runs side effects after
 commit and feeds results back as commands. A command acknowledgement therefore means intent
 committed, not that provider, checkpoint, or follow-up work finished. Never put external I/O in
