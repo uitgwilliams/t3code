@@ -64,7 +64,7 @@ import type {
   ThreadListV2Variant,
 } from "@t3tools/client-runtime/state/thread-list";
 import { shouldRecedeThreadListRow } from "@t3tools/client-runtime/state/thread-status";
-import { shouldFadeThreadRow } from "./thread-row-emphasis";
+import { shouldDimIdleThreadRow, shouldFadeThreadRow } from "./thread-row-emphasis";
 import type { HomeProjectScope } from "../home/homeThreadList";
 import {
   ProviderIcon,
@@ -1110,6 +1110,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly thread: EnvironmentThreadShell;
   readonly variant: ThreadListV2Variant;
   readonly leadKind?: ThreadListV2LeadKind | undefined;
+  readonly pmInactive?: boolean | undefined;
   readonly hasQueuedMessages?: boolean;
   readonly snoozed?: boolean;
   readonly pinned?: boolean;
@@ -2141,7 +2142,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
 
   const selectionHint = multiSelected ? gt`Deselects this thread.` : gt`Selects this thread.`;
   const rowBackgroundClassName = rowAppearance.className;
-  const dimmed = recede && status === "ready" && !multiSelected;
+  const dimmed =
+    !multiSelected &&
+    shouldDimIdleThreadRow({
+      recede,
+      status,
+      pmInactive: props.leadKind === undefined ? undefined : props.pmInactive,
+    });
   const cardStyle =
     multiSelected && !selected
       ? { ...rowAppearance.cardStyle, backgroundColor: theme["--color-thread-hover"] }

@@ -1300,9 +1300,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     props.leadDetails?.viewedChildSignatures ?? subagentDetails?.viewedChildSignatures,
   );
   const needsAttention = inputSignatures.length > 0 || leadNeedsAttention;
+  const canDimRow = !hasSelectedSurface && !props.sortable?.isDragging && !isFileDragOver;
   const dimmedRowClassName = "opacity-50 hover:opacity-100 focus-within:opacity-100";
-  const shouldDimIdleThread =
-    shouldRecede && status === "ready" && !hasSelectedSurface && !needsAttention;
+  const shouldDimIdleThread = shouldRecede && status === "ready" && !needsAttention;
   const dimmedThreadClassName = shouldDimIdleThread
     ? dimmedRowClassName
     : "opacity-55 hover:opacity-100 focus-visible:opacity-100";
@@ -2000,7 +2000,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 rowSurfaceClassName,
                 "flex h-8 items-center gap-1.5 px-2",
                 isIdleLead &&
-                  !hasSelectedSurface &&
+                  canDimRow &&
                   !isUnread &&
                   !isWoke &&
                   !needsAttention &&
@@ -2142,7 +2142,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   if (isRegularThread) {
     const inFolder = inFolderVariant || isGeneralThread;
-    const isDimmedRow = !hasSelectedSurface && (shouldDimIdleThread || props.dimmed === true);
+    const isDimmedRow = canDimRow && (shouldDimIdleThread || props.dimmed === true);
     return (
       <li
         data-thread-item={threadKey}
@@ -2230,7 +2230,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     const depth = props.nestedHub?.depth ?? 1;
     const visualDepth = Math.min(Math.max(depth, 1), LEAD_SUBAGENT_MAX_VISUAL_DEPTH);
     const isDimmedNested =
-      !hasSelectedSurface &&
+      canDimRow &&
       (shouldDimIdleThread || props.dimmed === true || props.nestedHub?.finished === true);
     const nestedLeadingIcon =
       isGeneralThread || isProjectThread ? folderLeadingSlot : leadOrChildStatusIcon;

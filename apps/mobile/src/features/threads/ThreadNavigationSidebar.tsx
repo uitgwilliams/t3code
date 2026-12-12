@@ -595,6 +595,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             thread={thread}
             variant={item.item.variant}
             leadKind={item.item.leadKind}
+            pmInactive={item.item.pmInactive}
             hasQueuedMessages={item.hasQueuedMessages}
             snoozed={item.item.snoozed}
             pinned={item.item.pinned}

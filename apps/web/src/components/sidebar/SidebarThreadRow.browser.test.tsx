@@ -368,6 +368,52 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     await expect.element(page.getByText("t3code", { exact: true })).toBeVisible();
   });
 
+  it.each(["lead", "regular", "nested"] as const)(
+    "restores the %s row during a sortable drag or file drag",
+    async (kind) => {
+      const thread = makeThreadFixture({
+        environmentId: LOCAL_ENV,
+        id: ThreadId.make("drag-idle"),
+        title: "Idle thread",
+      });
+      const renderRow = (isDragging: boolean) => (
+        <ul>
+          <SidebarThreadRow
+            {...makeRowProps(thread)}
+            leadDetails={
+              kind === "lead" ? makeLeadDetails({ hasLiveSubthreads: false }) : undefined
+            }
+            nested={kind === "nested"}
+            nestedHub={kind === "nested" ? { kind: "subagent", depth: 1 } : undefined}
+            sortable={{
+              isDragging,
+              listeners: undefined,
+              setNodeRef: vi.fn(),
+              transform: null,
+              transition: undefined,
+            }}
+            onFileDropThreads={vi.fn()}
+          />
+        </ul>
+      );
+      await using screen = await render(renderRow(false));
+      const row = screen.container.querySelector<HTMLElement>("[data-sidebar-row]")!;
+      expect(row).toHaveClass("opacity-50");
+
+      await screen.rerender(renderRow(true));
+      expect(row).toHaveClass("opacity-100");
+      expect(row).not.toHaveClass("opacity-50");
+
+      await screen.rerender(renderRow(false));
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(["fixture"], "fixture.txt"));
+      row.dispatchEvent(new DragEvent("dragenter", { bubbles: true, dataTransfer }));
+      await vi.waitFor(() => expect(row).not.toHaveClass("opacity-50"));
+      window.dispatchEvent(new DragEvent("dragend"));
+      await vi.waitFor(() => expect(row).toHaveClass("opacity-50"));
+    },
+  );
+
   it("truncates long PM titles before dropping summary counts, hides host icon on local PM, and shows jump kbd", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
@@ -737,11 +783,22 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
       hasPendingApprovals: true,
     });
+    const selectedIdlePm = {
+      ...activeIdlePm,
+      id: ThreadId.make("pm-ring-selected-idle"),
+      title: "Selected Idle PM",
+    };
+    const idleLeadDetails = makeLeadDetails({ hasLiveSubthreads: false });
 
     useThreadSelectionStore
       .getState()
       .toggleThread(
         scopedThreadKey(scopeThreadRef(selectedAttentionPm.environmentId, selectedAttentionPm.id)),
+      );
+    useThreadSelectionStore
+      .getState()
+      .toggleThread(
+        scopedThreadKey(scopeThreadRef(selectedIdlePm.environmentId, selectedIdlePm.id)),
       );
     stack.defer(() => useThreadSelectionStore.getState().clearSelection());
 
@@ -749,13 +806,13 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       <ul className="w-80">
         <SidebarThreadRow
           {...makeRowProps(inactiveAttentionPm)}
-          leadDetails={makeLeadDetails()}
+          leadDetails={idleLeadDetails}
           leadRelated
         />
         <SidebarThreadRow
           {...makeRowProps(activeIdlePm)}
           isActive
-          leadDetails={makeLeadDetails()}
+          leadDetails={idleLeadDetails}
           leadRelated
         />
         <SidebarThreadRow
@@ -767,6 +824,11 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
         <SidebarThreadRow
           {...makeRowProps(selectedAttentionPm)}
           leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps(selectedIdlePm)}
+          leadDetails={idleLeadDetails}
           leadRelated
         />
       </ul>,
@@ -781,6 +843,9 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     const activeIdleRow = rowFor(activeIdlePm.id);
     const activeAttentionRow = rowFor(activeAttentionPm.id);
     const selectedAttentionRow = rowFor(selectedAttentionPm.id);
+    expect(inactiveAttentionRow).not.toHaveClass("opacity-50");
+    expect(activeIdleRow).not.toHaveClass("opacity-50");
+    expect(rowFor(selectedIdlePm.id)).not.toHaveClass("opacity-50");
 
     for (const dark of [false, true]) {
       document.documentElement.classList.toggle("dark", dark);
@@ -1033,6 +1098,7 @@ describe("SidebarThreadRow project folder rows", () => {
           `li[data-thread-item$=":${thread.id}"]`,
         )!;
         const row = li.querySelector<HTMLElement>('[data-testid="sidebar-row-folder"]')!;
+        expect(row).not.toHaveClass("opacity-50");
         const badges = row.querySelectorAll<HTMLElement>(
           `[role="img"][aria-label="${expectedLabel}"]`,
         );
@@ -1250,6 +1316,7 @@ describe("SidebarThreadRow project folder rows", () => {
     const wokeRow = screen.container.querySelector<HTMLElement>(
       `li[data-thread-item$=":${wokeThread.id}"] [data-testid="sidebar-row-folder"]`,
     )!;
+    expect(wokeRow).not.toHaveClass("opacity-50");
     const dismissButton = wokeRow.querySelector<HTMLButtonElement>(
       'button[aria-label="Dismiss Woke notification"]',
     );
