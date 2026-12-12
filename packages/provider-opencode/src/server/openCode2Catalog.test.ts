@@ -66,7 +66,7 @@ const readCatalog = (
 describe("loadOpenCode2Catalog", () => {
   it.effect("names the provider each listed model came from", () =>
     Effect.gen(function* () {
-      const models = yield* readCatalog({
+      const { models } = yield* readCatalog({
         "/api/model": MODELS_BODY,
         "/api/provider": PROVIDERS_BODY,
       });
@@ -99,7 +99,7 @@ describe("loadOpenCode2Catalog", () => {
       const fiber = yield* Effect.forkChild(load);
       yield* TestClock.adjust("2 minutes");
 
-      assert.strictEqual((yield* Fiber.join(fiber)).length, 2);
+      assert.strictEqual((yield* Fiber.join(fiber)).models.length, 2);
     }),
   );
 });

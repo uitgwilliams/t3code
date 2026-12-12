@@ -14,6 +14,11 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 const decodeProviderStatusCache = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ServerProviderSchema),
 );
+const CacheObject = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown), {
+  space: 2,
+});
+const decodeCacheObject = Schema.decodeUnknownEffect(CacheObject);
+const encodeCacheObject = Schema.encodeEffect(CacheObject);
 
 const mergeProviderModels = (
   fallbackModels: ReadonlyArray<ServerProvider["models"][number]>,
@@ -141,3 +146,41 @@ export const writeProviderStatusCache = (input: {
     contents: `${JSON.stringify(cacheableProvider, null, 2)}\n`,
   });
 };
+
+export const invalidateOpenCodeCatalogReceipts = Effect.fn(
+  "providerStatusCache.invalidateOpenCodeCatalogReceipts",
+)(function* (cacheDir: string, ids?: ReadonlyArray<ProviderInstanceId>) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const files =
+    ids?.map((id) => `${id}.json`) ??
+    (yield* fs
+      .readDirectory(cacheDir)
+      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])))).filter(
+      (name) => name.endsWith(".json"),
+    );
+  yield* Effect.forEach(
+    files,
+    (file) =>
+      Effect.gen(function* () {
+        const filePath = path.join(cacheDir, file);
+        const raw = yield* fs
+          .readFileString(filePath)
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+        if (raw === undefined) return;
+        const provider = yield* decodeCacheObject(raw).pipe(Effect.option);
+        if (
+          provider._tag === "None" ||
+          provider.value.driver !== "opencode" ||
+          provider.value.catalogFetchedAt === undefined
+        )
+          return;
+        const { catalogFetchedAt: _catalogFetchedAt, ...previous } = provider.value;
+        yield* writeFileStringAtomically({
+          filePath,
+          contents: `${yield* encodeCacheObject(previous)}\n`,
+        });
+      }),
+    { concurrency: 4, discard: true },
+  );
+});

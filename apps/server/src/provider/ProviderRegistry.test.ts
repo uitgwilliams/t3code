@@ -1429,6 +1429,160 @@ it.layer(
       });
     });
 
+    it.effect("revokes the raw catalog receipt before replacing an OpenCode instance", () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const instanceId = ProviderInstanceId.make("opencode");
+        const driverKind = ProviderDriverKind.make("opencode");
+        const filePath = yield* resolveProviderStatusCachePath({
+          cacheDir: config.providerStatusCacheDir,
+          instanceId,
+        });
+        const readRaw = fs
+          .readFileString(filePath)
+          .pipe(
+            Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ServerProvider))),
+            Effect.orDie,
+          );
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const checkedAt = "2026-11-01T00:00:00.000Z";
+        const catalogFetchedAt = "2026-11-01T00:00:01.000Z";
+        const old: ServerProvider = {
+          instanceId,
+          driver: driverKind,
+          enabled: true,
+          installed: true,
+          status: "ready",
+          version: "2.2.7",
+          auth: { status: "authenticated" },
+          checkedAt,
+          catalogFetchedAt,
+          models: [
+            {
+              slug: "opencode-go/test-model",
+              name: "Test Model",
+              isCustom: false,
+              capabilities: createModelCapabilities({
+                optionDescriptors: [
+                  {
+                    id: "variant",
+                    label: "Reasoning",
+                    type: "select",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              }),
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        yield* writeProviderStatusCache({ filePath, provider: old });
+        const { catalogFetchedAt: _previousReceipt, ...base } = old;
+        const pending = { ...base, status: "warning" as const, installed: false, models: [] };
+        const entry = { driver: driverKind, enabled: true, config: { endpoint: "old" } };
+        let checks = 0;
+        let receiptAtReplacement: string | undefined;
+        const driver: AnyProviderDriver = {
+          driverKind,
+          configSchema: Schema.Struct({ endpoint: Schema.String }),
+          defaultConfig: () => entry.config,
+          metadata: { displayName: "OpenCode" },
+          create: (input) =>
+            Effect.gen(function* () {
+              const replacement = (input.config as typeof entry.config).endpoint === "new";
+              if (replacement) receiptAtReplacement = (yield* readRaw).catalogFetchedAt;
+              const current = yield* Ref.make<ServerProvider>(pending);
+              return {
+                instanceId,
+                driverKind,
+                enabled: true,
+                displayName: undefined,
+                continuationIdentity: { driverKind, continuationKey: "opencode:test" },
+                snapshot: {
+                  resolveMaintenance: () =>
+                    Effect.succeed(
+                      makeManualOnlyProviderMaintenanceCapabilities({
+                        provider: driverKind,
+                        packageName: null,
+                      }),
+                    ),
+                  getSnapshot: Ref.get(current),
+                  isAwaitingFirstCheck: Ref.get(current).pipe(
+                    Effect.map((value) => value === pending),
+                  ),
+                  refresh: Effect.gen(function* () {
+                    if (!replacement && ++checks === 2) {
+                      yield* Deferred.succeed(entered, undefined);
+                      yield* Deferred.await(release);
+                    }
+                    const checked = replacement
+                      ? {
+                          ...old,
+                          models: old.models.map((model) => ({ ...model, capabilities: null })),
+                        }
+                      : old;
+                    yield* Ref.set(current, checked);
+                    return checked;
+                  }),
+                  streamChanges: Stream.empty,
+                  applyUsageLimits: () => Effect.void,
+                },
+                orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+                textGeneration: {} as ProviderInstance["textGeneration"],
+              } satisfies ProviderInstance;
+            }),
+        };
+        const { registry: instances, mutator } =
+          yield* ProviderInstanceRegistry.makeProviderInstanceRegistry({
+            drivers: [driver],
+            configMap: { [instanceId]: entry },
+          }).pipe(Effect.provide(Layer.mock(SecretResolver.SecretResolver)({})));
+        yield* Effect.gen(function* () {
+          const registry = yield* ProviderRegistry.ProviderRegistry;
+          expect((yield* readRaw).catalogFetchedAt).toBeUndefined();
+          expect((yield* readRaw).models).toEqual(old.models);
+          yield* registry.refreshInstance(instanceId);
+          expect((yield* readRaw).catalogFetchedAt).toBe(catalogFetchedAt);
+          yield* mutator.reconcile({ [instanceId]: { ...entry, displayName: "Renamed" } });
+          expect((yield* readRaw).catalogFetchedAt).toBe(catalogFetchedAt);
+          const late = yield* registry.refreshInstance(instanceId).pipe(Effect.forkScoped);
+          yield* Deferred.await(entered);
+          yield* mutator.reconcile({ [instanceId]: { ...entry, config: { endpoint: "new" } } });
+          expect(receiptAtReplacement).toBeUndefined();
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(late);
+          expect((yield* readRaw).catalogFetchedAt).toBeUndefined();
+          yield* registry.refreshInstance(instanceId);
+          expect((yield* readRaw).catalogFetchedAt).toBe(catalogFetchedAt);
+          expect((yield* readRaw).models[0]?.capabilities).toBeNull();
+        }).pipe(
+          Effect.provide(
+            ProviderRegistry.layer.pipe(
+              Layer.provide(
+                Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, instances),
+              ),
+              Layer.provide(
+                Layer.succeed(
+                  ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                  mutator,
+                ),
+              ),
+            ),
+          ),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-go-catalog-receipt-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+    );
+
     it.effect.each([
       "replay",
       "in-flight missing",

@@ -22,6 +22,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -40,6 +41,7 @@ import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import {
   hydrateCachedProvider,
+  invalidateOpenCodeCatalogReceipts,
   isCachedProviderCorrelated,
   orderProviderSnapshots,
   readProviderStatusCache,
@@ -421,7 +423,11 @@ export const mergeProviderSnapshot = (
   }
   const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
   const { message: _uncheckedMessage, ...nextWithoutMessage } = nextProvider;
-  const models = mergeProviderModels(nextProvider, previousProvider.models, nextProvider.models);
+  // A receipt covers the listed model options, including options the live list removed.
+  const models =
+    nextProvider.catalogFetchedAt === undefined
+      ? mergeProviderModels(nextProvider, previousProvider.models, nextProvider.models)
+      : nextProvider.models;
   // Folder catalogs were compared with the old machine catalog, so every folder rescans.
   const previousWorkspaceSnapshots = Equal.equals(models, previousProvider.models)
     ? previousProvider.workspaceSnapshots
@@ -523,6 +529,16 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+
+    yield* (
+      instanceRegistry.registerCatalogReceiptInvalidator?.((ids) =>
+        invalidateOpenCodeCatalogReceipts(config.providerStatusCacheDir, ids).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.orDie,
+        ),
+      ) ?? Effect.void
+    );
 
     const changesPubSub = yield* Effect.acquireRelease(
       PubSub.unbounded<ReadonlyArray<ServerProvider>>(),
@@ -738,12 +754,7 @@ export const layer = Layer.effect(
         );
       }
     });
-    const syncProvider = Effect.fn("syncProvider")(function* (
-      provider: ServerProvider,
-      options?: {
-        readonly publish?: boolean;
-      },
-    ) {
+    const syncProvider = Effect.fn("syncProvider")(function* (provider: ServerProvider) {
       // Latest-version status cannot resolve a failed recommended-version install.
       if (provider.versionAdvisory?.status === "current") {
         yield* Ref.update(maintenanceActionStatesRef, (previous) => {
@@ -759,10 +770,19 @@ export const layer = Layer.effect(
           return next;
         });
       }
-      const providers = yield* upsertProviders([provider], options);
+      const providers = yield* upsertProviders([provider]);
       yield* refreshCompatibility;
       return providers;
     });
+    const syncInstanceProvider = (instance: ProviderInstance, provider: ServerProvider) => {
+      const sync = syncProvider(provider);
+      // A writer holding this lock finishes before invalidation. A retired writer cannot reenter.
+      return instance.driverKind === "opencode" && instanceRegistry.withCurrentInstance
+        ? instanceRegistry
+            .withCurrentInstance(instance, sync)
+            .pipe(Effect.filterOrElse(Predicate.isNotUndefined, () => Ref.get(providersRef)))
+        : sync;
+    };
 
     const setProviderMaintenanceActionState = Effect.fn("setProviderMaintenanceActionState")(
       function* (input: {
@@ -822,7 +842,7 @@ export const layer = Layer.effect(
       }
       const nextProvider = yield* probe;
       return yield* correlateSnapshotWithSource(providerSource, nextProvider).pipe(
-        Effect.flatMap(syncProvider),
+        Effect.flatMap((provider) => syncInstanceProvider(instance, provider)),
       );
     });
 
@@ -1157,7 +1177,11 @@ export const layer = Layer.effect(
             (previousProviders) => {
               const providers = previousProviders.map((provider) => {
                 if (!rebuiltInstanceIds.has(provider.instanceId)) return provider;
-                const { workspaceSnapshots: _workspaceSnapshots, ...machineSnapshot } = provider;
+                const {
+                  workspaceSnapshots: _workspaceSnapshots,
+                  catalogFetchedAt: _catalogFetchedAt,
+                  ...machineSnapshot
+                } = provider;
                 return machineSnapshot;
               });
               return [[previousProviders, providers] as const, providers];
@@ -1172,7 +1196,9 @@ export const layer = Layer.effect(
         for (const [, instance] of newlyAdded) {
           const source = buildSnapshotSource(instance);
           yield* Stream.runForEach(source.streamChanges, (provider) =>
-            correlateSnapshotWithSource(source, provider).pipe(Effect.flatMap(syncProvider)),
+            correlateSnapshotWithSource(source, provider).pipe(
+              Effect.flatMap((snapshot) => syncInstanceProvider(instance, snapshot)),
+            ),
           ).pipe(Effect.forkScoped);
           if (instance.workspaceRescans) {
             yield* Stream.runForEach(instance.workspaceRescans, (cwd) =>
@@ -1196,7 +1222,7 @@ export const layer = Layer.effect(
                 return yield* refreshCompatibility;
               }
               yield* correlateSnapshotWithSource(source, provider).pipe(
-                Effect.flatMap(syncProvider),
+                Effect.flatMap((snapshot) => syncInstanceProvider(instance, snapshot)),
               );
             }).pipe(Effect.ignoreCause({ log: true })),
           { concurrency: "unbounded", discard: true },
@@ -1217,7 +1243,7 @@ export const layer = Layer.effect(
                 previous?.displayName !== provider.displayName ||
                 previous?.accentColor !== provider.accentColor
               ) {
-                yield* syncProvider(provider);
+                yield* syncInstanceProvider(instance, provider);
               }
             }).pipe(Effect.ignoreCause({ log: true })),
           { concurrency: "unbounded", discard: true },
@@ -1274,7 +1300,9 @@ export const layer = Layer.effect(
     );
 
     yield* upsertProviders(
-      fallbackProviders.filter((_, index) => !awaitingBootInstances.has(bootInstances[index]!)),
+      fallbackProviders
+        .filter((_, index) => !awaitingBootInstances.has(bootInstances[index]!))
+        .map(({ catalogFetchedAt: _catalogFetchedAt, ...provider }) => provider),
       { publish: false },
     );
     const instanceChanges = yield* instanceRegistry.subscribeChanges;

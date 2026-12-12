@@ -44,6 +44,13 @@ export class ProviderInstanceRegistry extends Context.Service<
     /** streamChanges subscribes on consumption; use subscribeChanges before forking to avoid missing the next publish. */
     readonly streamChanges: Stream.Stream<void>;
     readonly subscribeChanges: Effect.Effect<PubSub.Subscription<void>, never, Scope.Scope>;
+    readonly registerCatalogReceiptInvalidator?: (
+      invalidate: (ids?: ReadonlyArray<ProviderInstanceId>) => Effect.Effect<void>,
+    ) => Effect.Effect<void, never, Scope.Scope>;
+    readonly withCurrentInstance?: <A>(
+      instance: ProviderInstance,
+      use: Effect.Effect<A>,
+    ) => Effect.Effect<A | undefined>;
   }
 >()("t3/provider/ProviderInstanceRegistry") {}
 
@@ -441,13 +448,16 @@ const makeReconcile = <R>(input: {
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly blockedReason: BlockedReason;
   readonly parentScope: Scope.Scope;
+  readonly invalidateCatalogReceipts: (
+    ids: ReadonlyArray<ProviderInstanceId>,
+  ) => Effect.Effect<void>;
 }): ((
   configMap: ProviderInstanceConfigMap,
   rebuild?: ReadonlySet<ProviderInstanceId>,
   deferSecrets?: boolean,
   carried?: ReadonlyMap<ProviderInstanceId, InstanceSecrets>,
 ) => Effect.Effect<void, never, R | SecretResolver.SecretResolver>) => {
-  const { state, driversById, blockedReason, parentScope } = input;
+  const { state, driversById, blockedReason, parentScope, invalidateCatalogReceipts } = input;
   return (configMap, rebuild = new Set(), deferSecrets = false, carried = new Map()) =>
     Effect.gen(function* () {
       const previousEntries = yield* Ref.get(state.entries);
@@ -476,6 +486,10 @@ const makeReconcile = <R>(input: {
       }
       const retiredIds = [...removedIds, ...replacedIds];
       if (retiredIds.length > 0) {
+        const catalogIds = retiredIds.filter(
+          (id) => previousEntries.get(id)?.entry.driver === "opencode",
+        );
+        if (catalogIds.length > 0) yield* invalidateCatalogReceipts(catalogIds);
         const remaining = new Map(previousEntries);
         for (const id of retiredIds) remaining.delete(id);
         yield* Ref.set(state.entries, remaining);
@@ -638,11 +652,15 @@ export const makeProviderInstanceRegistry = Effect.fn(
   yield* Effect.addFinalizer(() => PubSub.shutdown(changes));
 
   const state: RegistryState = { entries, unavailable, secretsUnreadable, changes };
+  let invalidateCatalogReceipts: (
+    ids: ReadonlyArray<ProviderInstanceId>,
+  ) => Effect.Effect<void> = () => Effect.void;
   const reconcileWithR = makeReconcile({
     state,
     driversById,
     blockedReason: input.blockedReason ?? (() => undefined),
     parentScope,
+    invalidateCatalogReceipts: (ids) => invalidateCatalogReceipts(ids),
   });
   const configMapRef = yield* Ref.make(input.configMap);
   const semaphore = yield* Semaphore.make(1);
@@ -791,6 +809,31 @@ export const makeProviderInstanceRegistry = Effect.fn(
     get subscribeChanges() {
       return PubSub.subscribe(changes);
     },
+    registerCatalogReceiptInvalidator: (invalidate) =>
+      Effect.acquireRelease(
+        semaphore.withPermit(
+          invalidate().pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                invalidateCatalogReceipts = invalidate;
+              }),
+            ),
+          ),
+        ),
+        () =>
+          Effect.sync(() => {
+            if (invalidateCatalogReceipts === invalidate)
+              invalidateCatalogReceipts = () => Effect.void;
+          }),
+      ),
+    withCurrentInstance: (instance, use) =>
+      semaphore.withPermit(
+        Ref.get(entries).pipe(
+          Effect.flatMap((current) =>
+            current.get(instance.instanceId)?.instance === instance ? use : Effect.undefined,
+          ),
+        ),
+      ),
   };
 
   const mutator: ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutatorShape = {

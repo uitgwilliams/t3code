@@ -19,8 +19,11 @@ const listProviders = (client: OpenCodeClient, directory: string | undefined) =>
 const readCatalog = <E>(
   client: OpenCodeClient,
   directory: string | undefined,
-  providers: Effect.Effect<ReadonlyArray<{ readonly id: string; readonly name: string }>, E>,
-): Effect.Effect<ReadonlyArray<OpenCode2Model>, OpenCodeRuntime.OpenCodeRuntimeError> =>
+  providers: Effect.Effect<
+    ReadonlyArray<{ readonly id: string; readonly name: string }> | undefined,
+    E
+  >,
+) =>
   Effect.all(
     {
       // Callers bound the read: a busy host can hold it past OpenCode's own activation wait.
@@ -30,8 +33,8 @@ const readCatalog = <E>(
     { concurrency: "unbounded" },
   ).pipe(
     Effect.map(({ models, providers }) => {
-      const providerNames = new Map(providers.map((provider) => [provider.id, provider.name]));
-      return models.map((model) => {
+      const providerNames = new Map(providers?.map((provider) => [provider.id, provider.name]));
+      const listed = models.map((model): OpenCode2Model => {
         const providerName = providerNames.get(model.providerID);
         const baseCost = model.cost.find((cost) => cost.tier === undefined);
         return {
@@ -46,6 +49,7 @@ const readCatalog = <E>(
           ...(baseCost ? { price: openCodePrice(baseCost) } : {}),
         };
       });
+      return { models: listed, providersListed: providers !== undefined };
     }),
     Effect.mapError(
       (cause) =>
@@ -62,12 +66,14 @@ export const loadOpenCode2Catalog = (client: OpenCodeClient, directory: string |
   readCatalog(
     client,
     directory,
-    listProviders(client, directory).pipe(Effect.orElseSucceed(() => [])),
+    listProviders(client, directory).pipe(Effect.orElseSucceed(() => undefined)),
   );
 
 /** Missing provider names would relabel every model, so a read nothing settles needs them. */
 export const loadOpenCode2DirectoryCatalog = Effect.fn(
   "OpenCodeRuntime.loadOpenCode2DirectoryCatalog",
 )((client: OpenCodeClient, directory: string | undefined) =>
-  readCatalog(client, directory, listProviders(client, directory)),
+  readCatalog(client, directory, listProviders(client, directory)).pipe(
+    Effect.map((result) => result.models),
+  ),
 );
