@@ -26,6 +26,7 @@ import type { LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { useIsFocused } from "@react-navigation/native";
 import {
+  use,
   useEffect,
   useId,
   useLayoutEffect,
@@ -59,6 +60,10 @@ import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import * as DateTime from "effect/DateTime";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { toServerClock } from "@t3tools/client-runtime/clock";
+import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import { useVisibleSecondClock } from "./use-visible-second-clock";
+import { ThreadMediaVisibleContext } from "./ThreadMarkdownVideo";
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -995,6 +1000,50 @@ function ThreadReadWorkLogLink(props: {
   );
 }
 
+function useProviderRetryLabel(
+  item: ThreadFeedActivity["projectedItem"]["item"],
+  environmentId: EnvironmentId,
+) {
+  const gt = useGT();
+  const messages = useMessages();
+  const retry = item.type === "error" ? item.retry : undefined;
+  const delay = retry?.retryDelayMs ?? 0;
+  const retryAt =
+    item.status === "running" && delay > 0 ? DateTime.toEpochMillis(item.updatedAt) + delay : null;
+  const visible = retryAt !== null && use(ThreadMediaVisibleContext);
+  const seconds = useVisibleSecondClock(visible, (nowMs) =>
+    retryAt === null
+      ? 0
+      : Math.max(0, Math.ceil((retryAt - toServerClock(environmentId, nowMs)) / 1_000)),
+  );
+  if (item.type !== "error" || retry === undefined) return null;
+  const progress =
+    retry.maxAttempts === null ? String(retry.attempt) : `${retry.attempt}/${retry.maxAttempts}`;
+  switch (item.status) {
+    case "running": {
+      const rateLimited =
+        /^(?:429|http[_-]?429)$/iu.test(item.failure.code ?? "") ||
+        /\b(?:http\s+|status:\s*)429\b|\b429 Too Many Requests\b/iu.test(item.failure.message);
+      const duration = seconds > 0 ? formatDuration(seconds * 1_000, messages) : null;
+      return rateLimited
+        ? duration === null
+          ? gt`Rate limited (429): retrying (${{ progress }})`
+          : gt`Rate limited (429): retrying in ${{ duration }} (${{ progress }})`
+        : duration === null
+          ? gt`Retrying provider (${{ progress }})`
+          : gt`Retrying provider in ${{ duration }} (${{ progress }})`;
+    }
+    case "completed":
+      return gt`Provider recovered (${{ progress }} retries)`;
+    case "failed":
+      return item.failure.class === "usage_limit"
+        ? gt`Usage limit reached after ${{ progress }} retries`
+        : gt`Provider error after ${{ progress }} retries`;
+    default:
+      return gt`Provider retry stopped (${{ progress }})`;
+  }
+}
+
 const ThreadWorkLogRow = function ThreadWorkLogRow(
   props: Omit<
     ThreadWorkLogProps,
@@ -1066,8 +1115,10 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
       : null,
   );
   const failureItem = row.projectedItem.item;
+  const retryLabel = useProviderRetryLabel(failureItem, props.environmentId);
   if (failureItem.type === "error" && failureItem.status === "failed") {
-    const warning = failureItem.failure.class === "usage_limit";
+    const usageLimit = failureItem.failure.class === "usage_limit";
+    const warning = usageLimit && failureItem.retry === undefined;
     const timestamp = new Date(row.createdAt);
     const resetAt = failureItem.failure.resetAt;
     // The reset time is the viewer's local time; naming the zone keeps it unambiguous.
@@ -1079,17 +1130,16 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
           minute: "2-digit",
         })} (${new Intl.DateTimeFormat().resolvedOptions().timeZone})`
       : null;
-    const label = warning
-      ? resetTime
-        ? gt`Usage limit reached. Retry after ${{ resetTime }}.`
-        : gt`Usage limit reached.`
-      : row.summary;
+    const label =
+      usageLimit && (warning || resetTime !== null)
+        ? resetTime
+          ? gt`Usage limit reached. Retry after ${{ resetTime }}.`
+          : gt`Usage limit reached.`
+        : (retryLabel ?? row.summary);
     const errorRow = (
       <WorkLogPressable
         accessibilityLabel={
-          warning
-            ? label
-            : gt`${{ summary: row.summary }}: ${{ message: failureItem.failure.message }}`
+          warning ? label : gt`${{ summary: label }}: ${{ message: failureItem.failure.message }}`
         }
         accessibilityHint={gt`Long press to copy.`}
         onLongPress={() => props.onCopyRow({ row, fetchedItem: null, isRead: false })}
@@ -1253,7 +1303,10 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     );
   const toolPresentation = resolveWorkEntryToolPresentation(row.workEntry, undefined, messages);
   const previewText =
-    readTitle ?? row.groupStandIn?.label ?? workEntryRowLabel(row.workEntry, false, messages);
+    retryLabel ??
+    readTitle ??
+    row.groupStandIn?.label ??
+    workEntryRowLabel(row.workEntry, false, messages);
   const answerPreview = row.workEntry.questionAnswer
     ? getQuestionAnswerPreview(
         row.workEntry.questionAnswer,
@@ -1262,14 +1315,20 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     : null;
   const accessiblePreview = [previewText, answerPreview].filter(Boolean).join(": ");
   const displayText =
-    readTitle ?? row.groupStandIn?.label ?? workEntryRowLabel(row.workEntry, expanded, messages);
+    retryLabel ??
+    readTitle ??
+    row.groupStandIn?.label ??
+    workEntryRowLabel(row.workEntry, expanded, messages);
   const isSystemNotice = row.projectedItem.item.type === "system_notice";
   const isUsageLimit =
     row.projectedItem.item.type === "error" &&
     row.projectedItem.item.failure.class === "usage_limit" &&
     row.projectedItem.item.status !== "completed";
   const iconIsDestructive =
-    !isSystemNotice && !isUsageLimit && (row.icon === "alert" || row.icon === "warning");
+    retryLabel === null &&
+    !isSystemNotice &&
+    !isUsageLimit &&
+    (row.icon === "alert" || row.icon === "warning");
   const failed = row.status === "failure";
   const toolIcon = row.workEntry.toolIcon ?? row.workEntry.toolSource?.icon ?? serverIcon;
   const icon = reasoning ? "brain" : (toolPresentation?.icon ?? workRowSymbolName(row.icon));
@@ -1348,7 +1407,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
         }}
         onLongPress={() => props.onCopyRow({ row, fetchedItem, isRead })}
       >
-        {row.live && !expanded ? (
+        {retryLabel === null && row.live && !expanded ? (
           <ShimmeringWorkContent
             environmentId={props.environmentId}
             icon={icon}

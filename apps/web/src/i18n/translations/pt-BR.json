@@ -6138,7 +6138,20 @@
   "6e4e458bf87aab2f": "Volte ao provedor e tente novamente.",
   "6201064c845571c1": "Reconecte-se ao ambiente e tente novamente.",
   "973ddef4f49f2163": "Dispositivo",
+  "b025a51b7ec53764": [
+    "Limite de solicitações atingido (429): tentando novamente (",
+    ["progress"],
+    ")"
+  ],
+  "d397d908995cf710": [
+    "Limite de solicitações atingido (429): nova tentativa em ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
   "8d7d4c2cb1e435e6": ["Tentando o provedor novamente (", ["progress"], ")"],
+  "ddb2723c2132b001": ["Nova tentativa com o provedor em ", ["duration"], " (", ["progress"], ")"],
   "bbcaa620cee86923": [
     [
       "attempt",
@@ -6170,8 +6183,6 @@
     ]
   ],
   "aa136a6a72e0aa8b": ["Novas tentativas no provedor interrompidas (", ["progress"], ")"],
-  "e30ed48a0b98a0ca": ["Tentando novamente em ", ["delay"], "ms."],
-  "6a566abbb26c0730": ["Tentando novamente em ", ["delay"], "s."],
   "47f95f4de9ad6ad4": "Thread criada",
   "087a8b438583ce99": "Pensando",
   "506b8c7398c3eba8": "Comando",

@@ -185,8 +185,6 @@ export function workEntryDisplayLabel(
   if (action === "read" && readPaths[0]) {
     return formatReadToolLabel(readPaths[0], readPaths.length - 1, resolve);
   }
-  const providerRetry =
-    entry.projectedItem?.item.type === "error" && entry.projectedItem.item.retry !== undefined;
   const item = entry.structuredPayload;
   const title =
     item?.type === "dynamic_tool"
@@ -195,7 +193,12 @@ export function workEntryDisplayLabel(
   if (title) return title;
   const compactDetail = entry.detail?.trim();
   const detailIsSearchOutput = isSearch && /[\r\n]/.test(compactDetail ?? "");
-  if (compactDetail && !providerRetry && action !== "read" && !detailIsSearchOutput) {
+  if (
+    compactDetail &&
+    !workEntryIsProviderRetry(entry) &&
+    action !== "read" &&
+    !detailIsSearchOutput
+  ) {
     return compactDetail;
   }
   const [firstPath] = entry.changedFiles ?? [];
@@ -218,6 +221,11 @@ export function workEntryDisplayLabel(
   }
   const heading = normalizeCompactToolLabel(entry.toolTitle || entry.label);
   return `${heading.charAt(0).toUpperCase()}${heading.slice(1)}`;
+}
+
+function workEntryIsProviderRetry(entry: WorkLogEntry): boolean {
+  const item = entry.projectedItem?.item;
+  return item?.type === "error" && item.retry !== undefined;
 }
 
 export function workEntryReadOutput(
@@ -1930,6 +1938,7 @@ export function deriveMessagesTimelineRows(
         isHiddenDeferredTurnAnchor(entry.entry) ||
         entry.entry.tone === "error" ||
         entry.entry.sourceActivityKind === "runtime.error" ||
+        workEntryIsProviderRetry(entry.entry) ||
         entry.entry.itemType === "system_notice" ||
         entry.entry.itemType === "notification" ||
         entry.entry.itemType === "todo_list" ||
@@ -2265,6 +2274,7 @@ export function deriveMessagesTimelineRows(
           timelineEntry.entry.toolLifecycleStatus === "failed") ||
         timelineEntry.entry.tone === "error" ||
         timelineEntry.entry.sourceActivityKind === "runtime.error" ||
+        workEntryIsProviderRetry(timelineEntry.entry) ||
         timelineEntry.entry.itemType === "system_notice" ||
         timelineEntry.entry.itemType === "notification" ||
         timelineEntry.entry.itemType === "todo_list" ||
@@ -2294,6 +2304,7 @@ export function deriveMessagesTimelineRows(
               nextEntry.entry.toolLifecycleStatus === "failed") ||
             nextEntry.entry.tone === "error" ||
             nextEntry.entry.sourceActivityKind === "runtime.error" ||
+            workEntryIsProviderRetry(nextEntry.entry) ||
             nextEntry.entry.itemType === "system_notice" ||
             nextEntry.entry.itemType === "notification" ||
             nextEntry.entry.itemType === "todo_list" ||

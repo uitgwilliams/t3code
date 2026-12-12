@@ -6095,7 +6095,16 @@
   "6e4e458bf87aab2f": "Gå tillbaka till leverantören och försök igen.",
   "6201064c845571c1": "Återanslut till miljön och försök igen.",
   "973ddef4f49f2163": "Enhet",
+  "b025a51b7ec53764": ["För många förfrågningar (429): försöker igen (", ["progress"], ")"],
+  "d397d908995cf710": [
+    "För många förfrågningar (429): nytt försök om ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
   "8d7d4c2cb1e435e6": ["Försöker igen med leverantören (", ["progress"], ")"],
+  "ddb2723c2132b001": ["Nytt försök hos leverantören om ", ["duration"], " (", ["progress"], ")"],
   "bbcaa620cee86923": [
     [
       "attempt",
@@ -6127,8 +6136,6 @@
     ]
   ],
   "aa136a6a72e0aa8b": ["Nya försök med leverantören stoppades (", ["progress"], ")"],
-  "e30ed48a0b98a0ca": ["Försöker igen om ", ["delay"], " ms."],
-  "6a566abbb26c0730": ["Försöker igen om ", ["delay"], " s."],
   "47f95f4de9ad6ad4": "Skapade tråd",
   "087a8b438583ce99": "Tänker",
   "506b8c7398c3eba8": "Kommando",

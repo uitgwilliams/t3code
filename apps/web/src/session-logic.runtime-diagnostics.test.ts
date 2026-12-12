@@ -2,7 +2,11 @@ import { RunId, ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3to
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveTimelineEntriesFromVisibleTurnItems } from "./session-logic";
+import {
+  deriveTimelineEntriesFromVisibleTurnItems,
+  providerErrorPresentation,
+  workEntryDisplayIndicatesToolFailure,
+} from "./session-logic";
 import {
   deriveMessagesTimelineRows,
   workEntryDisplayLabel,
@@ -28,8 +32,8 @@ const baseItem = {
   updatedAt: now,
 };
 
-function workEntry(item: OrchestrationV2TurnItem) {
-  const [entry] = deriveTimelineEntriesFromVisibleTurnItems({
+function timelineEntries(item: OrchestrationV2TurnItem) {
+  return deriveTimelineEntriesFromVisibleTurnItems({
     visibleTurnItems: [
       {
         position: 0,
@@ -41,6 +45,10 @@ function workEntry(item: OrchestrationV2TurnItem) {
     ],
     optimisticMessages: [],
   });
+}
+
+function workEntry(item: OrchestrationV2TurnItem) {
+  const [entry] = timelineEntries(item);
   if (entry?.kind !== "work") throw new Error("Expected a work-log entry");
   return entry.entry;
 }
@@ -69,17 +77,68 @@ describe("runtime diagnostics in the v2 work log", () => {
     expect(workEntryDisplayLabel(entry, undefined)).toBe(retainedMessage);
   });
 
-  it("keeps retry progress visible while retaining its diagnostic detail", () => {
-    const entry = workEntry(
-      errorItem({
-        title: "Provider retry",
+  it("shows a single non-fatal countdown for a rate limit until the retry resolves", () => {
+    const message = "exceeded retry limit, last status: 429 Too Many Requests";
+    const retry = { attempt: 1, maxAttempts: 5, retryDelayMs: 256_000 };
+    const item = errorItem({
+      title: "Provider retry",
+      status: "running",
+      startedAt: DateTime.makeUnsafe("2026-09-04T23:59:00.000Z"),
+      retry,
+      failure: {
+        class: "transport_error",
+        message,
+        code: "responseStreamDisconnected",
+        retryable: true,
+      },
+    });
+    const entry = workEntry(item);
+    const updatedAt = DateTime.toEpochMillis(now);
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: timelineEntries(item),
+      isWorking: true,
+      activeTurnStartedAt: entry.createdAt,
+      latestRun: {
+        runId: baseItem.runId,
         status: "running",
-        retry: { attempt: 2, maxAttempts: 5, retryDelayMs: 1_500 },
-      }),
+        startedAt: entry.createdAt,
+        completedAt: null,
+      },
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+
+    expect(
+      rows.filter(
+        (row) => "groupedEntries" in row && row.groupedEntries.some((work) => work.id === item.id),
+      ),
+    ).toMatchObject([{ kind: "work", groupedEntries: [{ id: item.id }] }]);
+    expect(workEntryDisplayLabel(entry, undefined)).toBe("Rate limited (429): retrying (1/5)");
+    expect(workEntryDisplayIndicatesToolFailure(entry)).toBe(false);
+    expect(providerErrorPresentation(item, undefined, updatedAt)).toEqual({
+      label: "Rate limited (429): retrying in 4m 16s (1/5)",
+      detail: message,
+    });
+    expect(providerErrorPresentation(item, undefined, updatedAt + 61_000).label).toBe(
+      "Rate limited (429): retrying in 3m 15s (1/5)",
+    );
+    expect(providerErrorPresentation(item, undefined, updatedAt + 256_000).label).toBe(
+      "Rate limited (429): retrying (1/5)",
     );
 
-    expect(workEntryDisplayLabel(entry, undefined)).toBe("Retrying provider (2/5)");
-    expect(entry.detail).toBe(`${retainedMessage} Retrying in 1.5s.`);
+    const recovered = workEntry({ ...item, status: "completed", retry: { ...retry, attempt: 2 } });
+    expect(workEntryDisplayLabel(recovered, undefined)).toBe("Provider recovered (2/5 retries)");
+    expect(workEntryDisplayIndicatesToolFailure(recovered)).toBe(false);
+
+    const failed = workEntry({
+      ...item,
+      status: "failed",
+      retry: { ...retry, attempt: 5 },
+      failure: { ...item.failure, class: "usage_limit", code: "max_retries", retryable: false },
+    });
+    expect(workEntryDisplayLabel(failed, undefined)).toBe("Usage limit reached after 5/5 retries");
+    expect(failed.tone).toBe("error");
+    expect(workEntryDisplayIndicatesToolFailure(failed)).toBe(true);
   });
 
   it("keeps a diagnostic separate from adjacent tool summaries", () => {

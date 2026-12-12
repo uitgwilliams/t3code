@@ -19,6 +19,7 @@ import {
 import { extractToolActivityPresentation } from "@t3tools/client-runtime/work-log/tool-presentation";
 import { classifyToolActivity, collectToolFilePaths } from "@t3tools/shared/toolActivity";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivityCopy";
+import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
 import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
 import type { McpAppReference } from "@t3tools/shared/mcpApp";
@@ -313,7 +314,9 @@ function projectedWorkEntryStatus(
 }
 
 function projectedWorkEntryTone(item: OrchestrationV2TurnItem): WorkLogEntry["tone"] {
-  if (item.type === "error") return "info";
+  if (item.type === "error") {
+    return item.status === "failed" && item.retry !== undefined ? "error" : "info";
+  }
   if (item.type === "reasoning") return "thinking";
   switch (item.type) {
     case "command_execution":
@@ -331,9 +334,18 @@ function projectedWorkEntryTone(item: OrchestrationV2TurnItem): WorkLogEntry["to
   }
 }
 
-function providerErrorPresentation(
-  item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
+type ProviderErrorItem = Extract<OrchestrationV2TurnItem, { readonly type: "error" }>;
+
+export function providerRetryAt(item: OrchestrationV2TurnItem | undefined): number | null {
+  if (item?.type !== "error" || item.status !== "running") return null;
+  const delay = item.retry?.retryDelayMs;
+  return delay == null || delay <= 0 ? null : DateTime.toEpochMillis(item.updatedAt) + delay;
+}
+
+export function providerErrorPresentation(
+  item: ProviderErrorItem,
   resolve: MessageResolver = m,
+  nowMs?: number,
 ): { readonly label: string; readonly detail: string } {
   if (item.retry === undefined) {
     return {
@@ -348,52 +360,60 @@ function providerErrorPresentation(
     item.retry.maxAttempts === null
       ? `${item.retry.attempt}`
       : `${item.retry.attempt}/${item.retry.maxAttempts}`;
+  if (item.status === "running") {
+    const rateLimited =
+      /^(?:429|http[_-]?429)$/iu.test(item.failure.code ?? "") ||
+      /\b(?:http\s+|status:\s*)429\b|\b429 Too Many Requests\b/iu.test(item.failure.message);
+    const retryAt = providerRetryAt(item);
+    const secondsUntilRetry =
+      retryAt === null || nowMs === undefined ? 0 : Math.ceil((retryAt - nowMs) / 1_000);
+    const duration =
+      secondsUntilRetry > 0 ? formatDuration(secondsUntilRetry * 1_000, resolve) : null;
+    const label = rateLimited
+      ? duration === null
+        ? resolve(msg`Rate limited (429): retrying (${{ progress }})`)
+        : resolve(msg`Rate limited (429): retrying in ${{ duration }} (${{ progress }})`)
+      : duration === null
+        ? resolve(msg`Retrying provider (${{ progress }})`)
+        : resolve(msg`Retrying provider in ${{ duration }} (${{ progress }})`);
+    return { label, detail: item.failure.message };
+  }
   const counts = { progress, attempt: item.retry.attempt };
   const label =
-    item.status === "running"
-      ? resolve(msg`Retrying provider (${{ progress }})`)
-      : item.status === "completed"
-        ? resolve(
-            msg`${plural(
-              { attempt: counts.attempt },
-              {
-                one: part`Provider recovered (${{ progress: counts.progress }} retries)`,
-                other: part`Provider recovered (${{ progress: counts.progress }} retries)`,
-              },
-            )}`,
-          )
-        : item.status === "failed"
-          ? item.failure.class === "usage_limit"
-            ? resolve(
-                msg`${plural(
-                  { attempt: counts.attempt },
-                  {
-                    one: part`Usage limit reached after ${{ progress: counts.progress }} retries`,
-                    other: part`Usage limit reached after ${{ progress: counts.progress }} retries`,
-                  },
-                )}`,
-              )
-            : resolve(
-                msg`${plural(
-                  { attempt: counts.attempt },
-                  {
-                    one: part`Provider error after ${{ progress: counts.progress }} retries`,
-                    other: part`Provider error after ${{ progress: counts.progress }} retries`,
-                  },
-                )}`,
-              )
-          : resolve(msg`Provider retry stopped (${{ progress }})`);
-  const retryDelay =
-    item.status === "running" && item.retry.retryDelayMs !== null && item.retry.retryDelayMs > 0
-      ? item.retry.retryDelayMs < 1_000
-        ? ` ${resolve(msg`Retrying in ${{ delay: item.retry.retryDelayMs }}ms.`)}`
-        : ` ${resolve(
-            msg`Retrying in ${{ delay: (item.retry.retryDelayMs / 1_000).toFixed(1).replace(/\.0$/u, "") }}s.`,
-          )}`
-      : "";
+    item.status === "completed"
+      ? resolve(
+          msg`${plural(
+            { attempt: counts.attempt },
+            {
+              one: part`Provider recovered (${{ progress: counts.progress }} retries)`,
+              other: part`Provider recovered (${{ progress: counts.progress }} retries)`,
+            },
+          )}`,
+        )
+      : item.status === "failed"
+        ? item.failure.class === "usage_limit"
+          ? resolve(
+              msg`${plural(
+                { attempt: counts.attempt },
+                {
+                  one: part`Usage limit reached after ${{ progress: counts.progress }} retries`,
+                  other: part`Usage limit reached after ${{ progress: counts.progress }} retries`,
+                },
+              )}`,
+            )
+          : resolve(
+              msg`${plural(
+                { attempt: counts.attempt },
+                {
+                  one: part`Provider error after ${{ progress: counts.progress }} retries`,
+                  other: part`Provider error after ${{ progress: counts.progress }} retries`,
+                },
+              )}`,
+            )
+        : resolve(msg`Provider retry stopped (${{ progress }})`);
   return {
     label,
-    detail: `${item.failure.message}${retryDelay}`,
+    detail: item.failure.message,
   };
 }
 
@@ -500,7 +520,9 @@ function projectedWorkEntry(
       return {
         ...common,
         ...presentation,
-        ...(item.failure.class === "usage_limit" && item.status !== "completed"
+        ...(item.failure.class === "usage_limit" &&
+        item.status !== "completed" &&
+        !(item.status === "failed" && item.retry !== undefined)
           ? { sourceActivityKind: "runtime.warning" }
           : item.retry === undefined
             ? { sourceActivityKind: "runtime.error" }
