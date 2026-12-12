@@ -99,7 +99,9 @@
         padding: 0 8px;
         border-radius: 6px;
         cursor: default;
-        transition: opacity 120ms, color 120ms;
+        transition:
+          opacity 120ms,
+          color 120ms;
       }
       .row.nest {
         padding-left: 24px;
@@ -236,67 +238,198 @@
   <body>
     <svg width="0" height="0" style="position: absolute">
       <defs>
-        <symbol id="lead" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="9" y="2" width="6" height="6" rx="1" /><rect x="2" y="16" width="6" height="6" rx="1" /><rect x="16" y="16" width="6" height="6" rx="1" /><path d="M12 8v4M5 16v-2h14v2" />
+        <symbol
+          id="lead"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="9" y="2" width="6" height="6" rx="1" />
+          <rect x="2" y="16" width="6" height="6" rx="1" />
+          <rect x="16" y="16" width="6" height="6" rx="1" />
+          <path d="M12 8v4M5 16v-2h14v2" />
         </symbol>
-        <symbol id="desk" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <symbol
+          id="desk"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
           <path d="M3 5h18v4H3zM5 9v10M19 9v10M8 13h8" />
         </symbol>
-        <symbol id="chat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <symbol
+          id="chat"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
           <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
         </symbol>
-        <symbol id="claude" viewBox="0 0 24 24" fill="none" stroke="#e0784f" stroke-width="2.6" stroke-linecap="round">
+        <symbol
+          id="claude"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="#e0784f"
+          stroke-width="2.6"
+          stroke-linecap="round"
+        >
           <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4" />
         </symbol>
         <symbol id="codex" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-          <circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3.2" />
+          <circle cx="12" cy="12" r="8" />
+          <circle cx="12" cy="12" r="3.2" />
         </symbol>
-        <symbol id="wait" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 3">
-          <circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+        <symbol
+          id="wait"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-dasharray="3 3"
+        >
+          <circle cx="12" cy="12" r="9" />
+          <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
         </symbol>
-        <symbol id="work" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="3.2 2.6">
+        <symbol
+          id="work"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-dasharray="3.2 2.6"
+        >
           <circle cx="12" cy="12" r="9" />
         </symbol>
       </defs>
     </svg>
 
     <template id="rows">
-      <div class="row idle"><span class="ic"><svg><use href="#desk" /></svg><span class="pb"><svg><use href="#claude" /></svg></span></span><span class="lbl">Desk</span><span class="age">46m</span></div>
-      <div class="row nest sel"><span class="ic"><svg><use href="#lead" /></svg><span class="pb"><svg><use href="#claude" /></svg></span></span><span class="lbl">Router</span><span class="age">2m</span></div>
-      <div class="row nest"><span class="ic"><svg><use href="#lead" /></svg><span class="pb"><svg><use href="#claude" /></svg></span></span><span class="lbl">Setup</span><svg class="st"><use href="#wait" /></svg><span class="age">37m</span></div>
-      <div class="row nest idle"><span class="ic"><svg><use href="#lead" /></svg><span class="pb"><svg><use href="#claude" /></svg></span></span><span class="lbl">G3</span><span class="age">1h</span></div>
-      <div class="row nest idle"><span class="ic"><svg><use href="#lead" /></svg><span class="pb"><svg><use href="#codex" /></svg></span></span><span class="lbl">UIT Rollout</span><span class="age">2h</span></div>
-      <div class="row nest idle"><span class="ic"><svg><use href="#lead" /></svg><span class="pb"><svg><use href="#codex" /></svg></span></span><span class="lbl">Mac Setup</span><span class="age">2h</span></div>
-      <div class="row nest idle HOV"><span class="ic"><svg><use href="#lead" /></svg><span class="pb"><svg><use href="#codex" /></svg></span></span><span class="lbl">Halo Dispatch</span><span class="age">2h</span></div>
+      <div class="row idle">
+        <span class="ic"
+          ><svg><use href="#desk" /></svg
+          ><span class="pb"
+            ><svg><use href="#claude" /></svg></span></span
+        ><span class="lbl">Desk</span><span class="age">46m</span>
+      </div>
+      <div class="row nest sel">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#claude" /></svg></span></span
+        ><span class="lbl">Router</span><span class="age">2m</span>
+      </div>
+      <div class="row nest">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#claude" /></svg></span></span
+        ><span class="lbl">Setup</span><svg class="st"><use href="#wait" /></svg
+        ><span class="age">37m</span>
+      </div>
+      <div class="row nest idle">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#claude" /></svg></span></span
+        ><span class="lbl">G3</span><span class="age">1h</span>
+      </div>
+      <div class="row nest idle">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#codex" /></svg></span></span
+        ><span class="lbl">UIT Rollout</span><span class="age">2h</span>
+      </div>
+      <div class="row nest idle">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#codex" /></svg></span></span
+        ><span class="lbl">Mac Setup</span><span class="age">2h</span>
+      </div>
+      <div class="row nest idle HOV">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#codex" /></svg></span></span
+        ><span class="lbl">Halo Dispatch</span><span class="age">2h</span>
+      </div>
       <div class="hdr">Threads</div>
       <div class="fold">⌄ General</div>
-      <div class="row"><span class="ic"><svg><use href="#chat" /></svg><span class="pb"><svg><use href="#codex" /></svg></span></span><span class="lbl m">Bryant Associates Inc - 27087 ticket</span><svg class="st"><use href="#wait" /></svg><span class="age">1m</span></div>
-      <div class="row child"><svg class="st work"><use href="#work" /></svg><span class="lbl m">Verify isolated Bryant Windows host</span><svg class="st"><use href="#codex" /></svg><span class="age">1m</span></div>
+      <div class="row">
+        <span class="ic"
+          ><svg><use href="#chat" /></svg
+          ><span class="pb"
+            ><svg><use href="#codex" /></svg></span></span
+        ><span class="lbl m">Bryant Associates Inc - 27087 ticket</span
+        ><svg class="st"><use href="#wait" /></svg><span class="age">1m</span>
+      </div>
+      <div class="row child">
+        <svg class="st work"><use href="#work" /></svg
+        ><span class="lbl m">Verify isolated Bryant Windows host</span
+        ><svg class="st"><use href="#codex" /></svg><span class="age">1m</span>
+      </div>
     </template>
 
     <div class="mock">
       <div class="sec">
         <h3>Before <span class="tag">current</span></h3>
-        <p>Idle rows only switch the label to regular weight + <code>text-muted-foreground</code>. Lead icon, provider badge and age stay full ink, so G3 / UIT Rollout / Mac Setup / Halo Dispatch read almost like Setup.</p>
+        <p>
+          Idle rows only switch the label to regular weight + <code>text-muted-foreground</code>.
+          Lead icon, provider badge and age stay full ink, so G3 / UIT Rollout / Mac Setup / Halo
+          Dispatch read almost like Setup.
+        </p>
         <div class="pair" data-opt="before"></div>
       </div>
 
       <div class="sec">
         <h3>A. Fade the whole idle row <span class="tag rec">recommended</span></h3>
-        <p>Idle row gets <code>opacity-50 hover:opacity-100 focus-visible:opacity-100</code>, the same pattern the existing <code>dimmed</code> rows already use (at 55%). One class, every child (icon, badge, label, age) recedes together. Halo Dispatch shown hovered.</p>
+        <p>
+          Idle row gets <code>opacity-50 hover:opacity-100 focus-visible:opacity-100</code>, the
+          same pattern the existing <code>dimmed</code> rows already use (at 55%). One class, every
+          child (icon, badge, label, age) recedes together. Halo Dispatch shown hovered.
+        </p>
         <div class="pair optA" data-opt="a"></div>
       </div>
 
       <div class="sec">
         <h3>B. Fade label + age, desaturate the badge</h3>
-        <p>Label and age drop to ~60% of <code>muted-foreground</code>; provider badge goes grayscale at 40%; the lead/desk icon keeps full ink so the column of icons stays a stable scan line. Halo Dispatch shown hovered.</p>
+        <p>
+          Label and age drop to ~60% of <code>muted-foreground</code>; provider badge goes grayscale
+          at 40%; the lead/desk icon keeps full ink so the column of icons stays a stable scan line.
+          Halo Dispatch shown hovered.
+        </p>
         <div class="pair optB" data-opt="b"></div>
       </div>
 
       <ul class="notes">
-        <li>Unchanged in both: selected (Router), waiting/working (Setup, Bryant and its child), unread, input/approval/request, failed. Hover and keyboard focus restore full contrast; selection never dims.</li>
-        <li>Inactive PM row = <code>isIdleLead</code>: not active, not selected, and <code>pmInactive</code> (PM urgency <code>idle</code>), else no live own status and no live subthreads. Inactive thread row = <code>shouldRecede</code> (<code>shouldRecedeThreadListRow</code>): status <code>ready</code>/<code>approval</code>, not unread, not woke, not active/selected.</li>
-        <li>Mobile (<code>thread-list-v2-items.tsx</code>, already imports <code>shouldRecedeThreadListRow</code>): A maps to <code>opacity: 0.5</code> on the row's Pressable when receded; B maps to <code>text-drawer-foreground-muted</code> at 60% plus a faded badge. No hover on touch, so pressed/selected restore.</li>
+        <li>
+          Unchanged in both: selected (Router), waiting/working (Setup, Bryant and its child),
+          unread, input/approval/request, failed. Hover and keyboard focus restore full contrast;
+          selection never dims.
+        </li>
+        <li>
+          Inactive PM row = <code>isIdleLead</code>: not active, not selected, and
+          <code>pmInactive</code> (PM urgency <code>idle</code>), else no live own status and no
+          live subthreads. Inactive thread row =
+          <code>shouldRecede</code> (<code>shouldRecedeThreadListRow</code>): status
+          <code>ready</code>/<code>approval</code>, not unread, not woke, not active/selected.
+        </li>
+        <li>
+          Mobile (<code>thread-list-v2-items.tsx</code>, already imports
+          <code>shouldRecedeThreadListRow</code>): A maps to <code>opacity: 0.5</code> on the row's
+          Pressable when receded; B maps to <code>text-drawer-foreground-muted</code> at 60% plus a
+          faded badge. No hover on touch, so pressed/selected restore.
+        </li>
       </ul>
     </div>
 
@@ -308,8 +441,7 @@
           const panel = document.createElement("div");
           panel.className = `sb ${theme}`;
           panel.innerHTML =
-            `<div class="theme">${theme}</div>` +
-            tpl.replace(" HOV", forceHover ? " hov" : "");
+            `<div class="theme">${theme}</div>` + tpl.replace(" HOV", forceHover ? " hov" : "");
           host.appendChild(panel);
         }
       }
