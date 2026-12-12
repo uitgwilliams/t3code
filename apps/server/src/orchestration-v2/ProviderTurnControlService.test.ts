@@ -183,6 +183,7 @@ function layerProjectionStore(
       getNextTurnItemOrdinal: () => Effect.die("unused ordinal read"),
       getTurnItem: () => Effect.die("unused turn item read"),
       getMessagesById: () => Effect.die("unused getMessagesById"),
+      getEarlyHumanPromptIds: () => Effect.die("unused getEarlyHumanPromptIds"),
       getThreadRecords: () => Effect.die("unused record read"),
       getRuntimeRequest: () => Effect.die("unused getRuntimeRequest"),
       getRunningTurnContext: () => Effect.die("unused getRunningTurnContext"),

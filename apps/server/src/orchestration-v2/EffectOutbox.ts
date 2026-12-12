@@ -142,6 +142,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     kind: Schema.Union([
       Schema.Struct({ type: Schema.Literal("initial"), messageId: MessageId }),
       Schema.Struct({ type: Schema.Literal("regenerate") }),
+      Schema.Struct({ type: Schema.Literal("refine"), messageId: MessageId }),
     ]),
   }),
   Schema.Struct({
@@ -250,6 +251,11 @@ export interface EffectOutboxV2Shape {
     threadId: ThreadId,
     messageId: MessageId,
   ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
+  /** Cancels a thread's unsettled background title refinements other than `keepEffectIds`. */
+  readonly cancelTitleRefinements: (input: {
+    readonly threadId: ThreadId;
+    readonly keepEffectIds: ReadonlyArray<string>;
+  }) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
   readonly cancelUnsettled: (input: {
     readonly threadId: ThreadId;
     readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
@@ -548,6 +554,30 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               : new EffectOutboxError({ operation: "list", cause }),
           ),
         ),
+      cancelTitleRefinements: Effect.fn("EffectOutbox.cancelTitleRefinements")(
+        function* ({ threadId, keepEffectIds }) {
+          const now = DateTime.formatIso(yield* DateTime.now);
+          const rows = yield* sql<{ readonly effect_id: string }>`
+            UPDATE orchestration_v2_effect_outbox
+            SET
+              status = 'cancelled',
+              lease_owner = NULL,
+              completed_at = ${now},
+              updated_at = ${now},
+              last_error = 'Superseded by a newer title.'
+            WHERE thread_id = ${threadId}
+              AND status IN ('pending', 'running')
+              AND effect_type = 'thread-title.generate'
+              AND json_extract(payload_json, '$.kind.type') = 'refine'
+              AND effect_id NOT IN ${sql.in(keepEffectIds.length === 0 ? [""] : keepEffectIds)}
+            RETURNING effect_id
+          `;
+          return rows.map(({ effect_id }) => effect_id);
+        },
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "cancel-title-refinements", cause }),
+        ),
+      ),
       firstSteer: (threadId, messageId) =>
         sql<EffectRow>`
           SELECT *

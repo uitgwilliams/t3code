@@ -28,7 +28,10 @@ import * as ProjectStore from "./ProjectStore.ts";
 import { forkInheritedRunOrdinals, ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
-import { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
+import {
+  formatThreadTitleContext,
+  MAX_THREAD_TITLE_ATTACHMENTS,
+} from "@t3tools/provider-core/server/threadTitleContext";
 
 export class ThreadTitleRegenerationService extends Context.Service<
   ThreadTitleRegenerationService,
@@ -38,7 +41,8 @@ export class ThreadTitleRegenerationService extends Context.Service<
       readonly requestId: CommandId;
       readonly kind:
         | { readonly type: "initial"; readonly messageId: MessageId }
-        | { readonly type: "regenerate" };
+        | { readonly type: "regenerate" }
+        | { readonly type: "refine"; readonly messageId: MessageId };
     }) => Effect.Effect<
       void,
       | OrchestratorV2Error
@@ -90,7 +94,7 @@ const make = Effect.gen(function* () {
   const complete = (input: {
     readonly threadId: ThreadId;
     readonly requestId: CommandId;
-    readonly kind: { readonly type: "initial" | "regenerate" };
+    readonly kind: { readonly type: "initial" | "regenerate" | "refine" };
     readonly outcome: Outcome;
   }) =>
     threads
@@ -166,7 +170,11 @@ const make = Effect.gen(function* () {
           ? { messageIds: [input.kind.messageId] }
           : { messageRoles: ["user", "assistant"] },
       );
-      if (projection.thread.titleRegeneration?.requestId !== input.requestId) {
+      if (
+        input.kind.type === "refine"
+          ? projection.thread.titleRegeneration != null || projection.thread.titleRenamed === true
+          : projection.thread.titleRegeneration?.requestId !== input.requestId
+      ) {
         return { status: "stale" as const };
       }
 
@@ -195,6 +203,24 @@ const make = Effect.gen(function* () {
         context = formatThreadTitleContext(
           projection.messages.filter((message) => !message.streaming),
         );
+      }
+      if (input.kind.type === "refine") {
+        const messageId = input.kind.messageId;
+        const screenshot = projection.messages
+          .find((message) => message.id === messageId)
+          ?.attachments.find((attachment) => attachment.type === "image");
+        if (
+          screenshot !== undefined &&
+          !context.attachments.some((attachment) => attachment.id === screenshot.id)
+        ) {
+          context = {
+            ...context,
+            attachments: [screenshot, ...context.attachments].slice(
+              0,
+              MAX_THREAD_TITLE_ATTACHMENTS,
+            ),
+          };
+        }
       }
       // A deleted source should not cost the fork its title.
       const inherited = yield* forkSource(projection.thread).pipe(
@@ -229,7 +255,7 @@ const make = Effect.gen(function* () {
         message: context.message,
         projectTitle: project.value.title,
         attachments: context.attachments,
-        ...(input.kind.type === "regenerate" ? { previousTitle: projection.thread.title } : {}),
+        ...(input.kind.type !== "initial" ? { previousTitle: projection.thread.title } : {}),
         ...(inherited === undefined ? {} : { forkSource: inherited }),
         instructions: settings.threadTitleInstructions,
         modelSelection: settings.textGenerationModelSelection,
@@ -237,12 +263,12 @@ const make = Effect.gen(function* () {
       });
       const generatedTitle = result.title.trim();
       return generatedTitle === "New thread" ||
-        (input.kind.type === "regenerate" && generatedTitle === projection.thread.title.trim())
+        (input.kind.type !== "initial" && generatedTitle === projection.thread.title.trim())
         ? { status: "unchanged" as const }
         : { status: "renamed" as const, title: result.title };
     }).pipe(
       Effect.retry({
-        times: input.kind.type === "initial" ? 2 : 0,
+        times: input.kind.type === "regenerate" ? 0 : 2,
         schedule: Schedule.exponential("2 seconds"),
         while: isRetryableFailure,
       }),
@@ -257,7 +283,11 @@ const make = Effect.gen(function* () {
       ),
     );
 
-    if (outcome.status === "stale") {
+    // A background refinement reports nothing, so only a new title is worth a command.
+    if (
+      outcome.status === "stale" ||
+      (input.kind.type === "refine" && outcome.status !== "renamed")
+    ) {
       return;
     }
     yield* complete({ ...input, outcome });

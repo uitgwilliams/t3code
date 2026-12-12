@@ -221,6 +221,8 @@ export interface EventSinkV2Shape {
       readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
       readonly reason: string;
     };
+    /** Cancels background title refinements queued before this command. */
+    readonly supersedeTitleRefinements?: boolean;
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
   }) => Effect.Effect<
@@ -915,13 +917,20 @@ const layerBase: Layer.Layer<
             error: null,
           };
           yield* commandReceipts.upsert(receipt);
-          const cancelledEffectIds =
-            input.cancelUnsettledEffects === undefined
+          const cancelledEffectIds = [
+            ...(input.cancelUnsettledEffects === undefined
               ? []
               : yield* effectOutbox.cancelUnsettled({
                   threadId: input.threadId,
                   ...input.cancelUnsettledEffects,
-                });
+                })),
+            ...(input.supersedeTitleRefinements === true
+              ? yield* effectOutbox.cancelTitleRefinements({
+                  threadId: input.threadId,
+                  keepEffectIds: input.effects.map((effect) => effect.id),
+                })
+              : []),
+          ];
           return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds };
         }),
         (result) =>

@@ -10,6 +10,7 @@ export type ThreadTitleMessage = {
 
 const MAX_CONTEXT = 8_000;
 const MAX_MESSAGE = 2_000;
+export const MAX_THREAD_TITLE_ATTACHMENTS = 4;
 const OMITTED = "[Earlier content truncated]\n\n";
 const TRUNCATED = "\n[Content truncated]\n";
 
@@ -101,7 +102,9 @@ export function formatThreadTitleContext(messages: ReadonlyArray<ThreadTitleMess
     message: `${truncated || retained.length < sections.length ? OMITTED : ""}${retained.map((section) => selected.get(section.index)).join("\n\n")}`,
     attachments: [
       ...(firstAttachment ? [firstAttachment] : []),
-      ...recentAttachments.slice(firstAttachment ? -3 : -4),
+      ...recentAttachments.slice(
+        firstAttachment ? 1 - MAX_THREAD_TITLE_ATTACHMENTS : -MAX_THREAD_TITLE_ATTACHMENTS,
+      ),
     ],
   };
 }

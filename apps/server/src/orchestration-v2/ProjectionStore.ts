@@ -207,6 +207,8 @@ export class ProjectionStoreReadError extends Schema.TaggedError<ProjectionStore
   }
 }
 
+export const APPROVAL_FEEDBACK_MESSAGE_ID_PREFIX = "approval-feedback:";
+
 export const ProjectionStoreV2Error = Schema.Union([
   ProjectionStoreSetupError,
   ProjectionStoreApplyEventError,
@@ -725,6 +727,11 @@ export interface ProjectionStoreV2Shape {
     readonly threadId: ThreadId;
     readonly itemId: TurnItemId;
   }) => Effect.Effect<OrchestrationV2TurnItem | null, ProjectionStoreV2Error>;
+  /** The thread's first prompts a person typed, oldest first (see Orchestrator isHumanPrompt). */
+  readonly getEarlyHumanPromptIds: (
+    threadId: ThreadId,
+    limit: number,
+  ) => Effect.Effect<ReadonlyArray<MessageId>, ProjectionStoreV2Error>;
   readonly getMessagesById: (
     threadId: ThreadId,
     messageIds: ReadonlyArray<MessageId>,
@@ -8487,6 +8494,32 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
       );
 
+    const getEarlyHumanPromptIds = Effect.fn("ProjectionStore.getEarlyHumanPromptIds")(
+      function* (threadId: ThreadId, limit: number) {
+        const rows = yield* sql<{ readonly message_id: MessageId }>`
+          SELECT message_id
+          FROM orchestration_v2_projection_messages
+          WHERE thread_id = ${threadId}
+            AND role = 'user'
+            AND json_extract(payload_json, '$.createdBy') = 'user'
+            AND json_extract(payload_json, '$.notification') IS NULL
+            AND json_extract(payload_json, '$.scheduledTaskId') IS NULL
+            AND json_extract(payload_json, '$.delegatedCompletion') IS NULL
+            AND substr(message_id, 1, ${APPROVAL_FEEDBACK_MESSAGE_ID_PREFIX.length})
+              != ${APPROVAL_FEEDBACK_MESSAGE_ID_PREFIX}
+            AND NOT (
+              COALESCE(json_array_length(payload_json, '$.attachments'), 0) = 0
+              AND lower(trim(json_extract(payload_json, '$.text'), ' ' || char(9, 10, 13)))
+                IN ('/compact', '/logout')
+            )
+          ORDER BY created_at ASC, message_id ASC
+          LIMIT ${limit}
+        `;
+        return rows.map((row) => row.message_id);
+      },
+      (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+    );
+
     const getMessagesById = Effect.fn("ProjectionStore.getMessagesById")(
       function* (threadId: ThreadId, messageIds: ReadonlyArray<MessageId>) {
         if (messageIds.length === 0)
@@ -12642,6 +12675,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),
+      getEarlyHumanPromptIds: readOnReader(getEarlyHumanPromptIds),
       getMessagesById: readOnReader(getMessagesById),
       getForkSourceRunIds: readOnReader(getForkSourceRunIds),
       getThreadRecords: (threadId, fields, filter) =>

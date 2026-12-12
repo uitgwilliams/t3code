@@ -212,6 +212,7 @@ import {
   threadsStartingWork,
 } from "./DispatchModeLimit.ts";
 import {
+  APPROVAL_FEEDBACK_MESSAGE_ID_PREFIX,
   applyToProjection,
   emptyProjection,
   threadShellFromProjection,
@@ -823,7 +824,8 @@ function pendingThreadTitleGenerationEffect(
   threadId: ThreadId,
   kind:
     | { readonly type: "initial"; readonly messageId: MessageId }
-    | { readonly type: "regenerate" },
+    | { readonly type: "regenerate" }
+    | { readonly type: "refine"; readonly messageId: MessageId },
 ): PendingOrchestrationEffectV2 {
   return {
     id: `effect:${commandId}:thread-title.generate`,
@@ -831,6 +833,27 @@ function pendingThreadTitleGenerationEffect(
     threadId,
     request: { type: "thread-title.generate", kind },
   };
+}
+
+// A screenshot in an early follow-up often names the subject the first prompt left vague.
+const EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES = 4;
+
+// Scheduled runs, notifications, delegated results and approval feedback are stored as user
+// messages too. Keep in sync with ProjectionStore.getEarlyHumanPromptIds.
+function isHumanPrompt(message: OrchestrationV2ConversationMessage): boolean {
+  return (
+    message.createdBy === "user" &&
+    !message.id.startsWith(APPROVAL_FEEDBACK_MESSAGE_ID_PREFIX) &&
+    message.notification === undefined &&
+    message.scheduledTaskId === undefined &&
+    message.delegatedCompletion === undefined &&
+    !isNativeMaintenanceCommand(message)
+  );
+}
+
+/** True when the incoming prompt is human prompt #2 through #4. */
+function isEarlyFollowUp(priorHumanPrompts: number): boolean {
+  return priorHumanPrompts >= 1 && priorHumanPrompts < EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES;
 }
 
 // Clients seed a new thread with its first message, and empty threads start as "New thread" or
@@ -4883,6 +4906,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} is deleted.`,
       });
     }
+    // A background refinement holds no client-visible marker. Renames, explicit regenerations
+    // and newer refinements cancel it in the outbox, so only an uncancelled one lands.
+    const landsBackgroundRefinement =
+      command.type === "thread.title.regeneration.complete" &&
+      command.title !== undefined &&
+      command.outcome === undefined &&
+      thread.titleRegeneration == null &&
+      thread.titleRenamed !== true &&
+      (yield* Effect.gen(function* () {
+        const effectId = `effect:${command.requestId}:thread-title.generate`;
+        const effect = Option.getOrUndefined(yield* effectOutbox.get(effectId));
+        return (
+          effect?.request.type === "thread-title.generate" &&
+          effect.request.kind.type === "refine" &&
+          effect.status !== "cancelled"
+        );
+      }).pipe(mapDispatchError(command)));
     if (
       command.type === "thread.pull-request.watch" &&
       command.watching &&
@@ -6114,6 +6154,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             updatedAt: thread.updatedAt,
           };
         case "thread.title.regeneration.complete":
+          if (landsBackgroundRefinement && command.title !== undefined) {
+            return { ...thread, title: command.title, titleRenamed: false, updatedAt: now };
+          }
           return thread.titleRegeneration?.requestId === command.requestId
             ? {
                 ...thread,
@@ -8057,6 +8100,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  /** Counts human prompts already on the thread, reading only until the refine window is full. */
+  const countEarlyHumanPrompts = Effect.fn("Orchestrator.countEarlyHumanPrompts")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    pendingUserMessages: ReadonlyArray<OrchestrationV2ConversationMessage>,
+  ) {
+    const stored = yield* projectionStore
+      .getEarlyHumanPromptIds(command.threadId, EARLY_IMAGE_TITLE_REFINE_MAX_USER_MESSAGES)
+      .pipe(mapDispatchError(command));
+    return new Set([
+      ...stored,
+      ...pendingUserMessages.filter(isHumanPrompt).map((message) => message.id),
+    ]).size;
+  });
+
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -8449,6 +8506,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       ]);
       projection = applyToProjection(projection, event);
+    } else if (
+      !isNativeMaintenanceCommand(command) &&
+      command.createdBy === "user" &&
+      !automaticWake &&
+      projection.thread.createdBy === "user" &&
+      projection.thread.titleRenamed !== true &&
+      // An explicit regeneration or the first title is already on its way and wins.
+      projection.thread.titleRegeneration == null &&
+      projection.thread.lineage.relationshipToParent !== "subagent" &&
+      command.attachments.some((attachment) => attachment.type === "image") &&
+      !userMessages.some((message) => message.id === command.messageId) &&
+      (yield* projectionStore
+        .getMessagesById(command.threadId, [command.messageId])
+        .pipe(mapDispatchError(command))).size === 0 &&
+      isEarlyFollowUp(yield* countEarlyHumanPrompts(command, userMessages))
+    ) {
+      // Silent: clients read `titleRegeneration` as an explicit regeneration in progress.
+      yield* Ref.update(effects, (existing) => [
+        ...existing,
+        pendingThreadTitleGenerationEffect(command.commandId, command.threadId, {
+          type: "refine",
+          messageId: command.messageId,
+        }),
+      ]);
     }
     let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
     // Native goal commands must not steer an existing turn.
@@ -13095,7 +13176,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const emitEvent = emit(events, command);
       const requestNode = context.node;
       if (command.feedback !== undefined) {
-        const messageId = MessageId.make(`approval-feedback:${command.requestId}`);
+        const messageId = MessageId.make(
+          `${APPROVAL_FEEDBACK_MESSAGE_ID_PREFIX}${command.requestId}`,
+        );
         // Record the reply for every client without dispatching a prompt to the parent agent.
         yield* emitEvent({
           type: "message.updated",
@@ -17918,6 +18001,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
         readonly reason: string;
       };
+      readonly supersedeTitleRefinements?: boolean;
       readonly updateDelegatedCompletionOnlyRunId?: RunId;
     },
     OrchestratorV2Error
@@ -18549,10 +18633,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
       });
     }
+    const plannedEffects = yield* Ref.get(effects);
+    const supersedeTitleRefinements =
+      (command.type === "thread.metadata.update" && command.title !== undefined) ||
+      plannedEffects.some((effect) => effect.request.type === "thread-title.generate");
     return {
       events: yield* Ref.get(events),
-      effects: yield* Ref.get(effects),
+      effects: plannedEffects,
       ...(cancelUnsettledEffects === undefined ? {} : { cancelUnsettledEffects }),
+      ...(supersedeTitleRefinements ? { supersedeTitleRefinements } : {}),
       ...(updateDelegatedCompletionOnlyRunId === undefined
         ? {}
         : { updateDelegatedCompletionOnlyRunId }),
@@ -18875,6 +18964,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.cancelUnsettledEffects === undefined
           ? {}
           : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
+        ...(plan.supersedeTitleRefinements === true ? { supersedeTitleRefinements: true } : {}),
         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
           ? {}
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
