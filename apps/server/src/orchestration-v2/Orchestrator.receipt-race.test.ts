@@ -5,6 +5,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  SwitchWriterId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -16,6 +17,7 @@ import * as Ref from "effect/Ref";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as SwitchFence from "./SwitchFence.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -36,6 +38,7 @@ const adapter = {
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerTest = Layer.mergeAll(
   layerDatabase,
+  SwitchFence.layer.pipe(Layer.provide(layerDatabase)),
   ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
   ProviderReplayHarness.layerWithRegistry(
     { name: "receipt-race" },
@@ -164,5 +167,106 @@ it.effect("a command id reused concurrently for two threads succeeds for only on
         winnerExit.value.storedEvents.map((stored) => stored.sequence),
       );
     }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+const prepareFencedSwitch = Effect.fn("receipt-race.test.prepareFencedSwitch")(function* () {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const fence = yield* SwitchFence.SwitchFence;
+  const threadId = ThreadId.make("thread:fenced-receipt-race");
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make("create:fenced-receipt-race"),
+    threadId,
+    projectId: ProjectId.make("project:receipt-race"),
+    title: "Fenced receipt race",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  const request = {
+    requestId: "blocked",
+    threadId,
+    expected: modelSelection,
+    generation: 0,
+    target: { ...modelSelection, model: "target-a" },
+  };
+  return { orchestrator, projections, fence, threadId, request };
+});
+
+const acknowledgeGeneration = Effect.fn("receipt-race.test.acknowledgeGeneration")(function* () {
+  const fence = yield* SwitchFence.SwitchFence;
+  for (const writerId of SwitchWriterId.literals)
+    yield* fence.recordAck({ writerId, generation: 0 });
+});
+
+it.effect("I10: replay preserves both rejection and acceptance without a second event", () =>
+  Effect.gen(function* () {
+    const { orchestrator, threadId, request } = yield* prepareFencedSwitch();
+    const before = yield* orchestrator.getThreadEventSequence(threadId);
+    const blocked = yield* orchestrator.applySwitch(request);
+    assert.include(blocked, { state: "rejected", reason: "writer_ack_missing" });
+    yield* acknowledgeGeneration();
+    assert.deepEqual(yield* orchestrator.applySwitch(request), blocked);
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), before);
+
+    const allowed = { ...request, requestId: "allowed" };
+    const applied = yield* orchestrator.applySwitch(allowed);
+    assert.propertyVal(applied, "state", "applied");
+    assert.deepEqual(yield* orchestrator.applySwitch(allowed), applied);
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), before + 1);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("I11: a different payload with the same id conflicts even on the same thread", () =>
+  Effect.gen(function* () {
+    const { orchestrator, projections, fence, threadId, request } = yield* prepareFencedSwitch();
+    yield* acknowledgeGeneration();
+    const applied = yield* orchestrator.applySwitch(request);
+    assert.propertyVal(applied, "state", "applied");
+    const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+    const conflict = yield* orchestrator
+      .applySwitch({
+        ...request,
+        target: { ...modelSelection, model: "different-payload" },
+      })
+      .pipe(Effect.flip);
+    assert.include(conflict, { _tag: "SwitchRequestConflictError", requestId: request.requestId });
+    assert.deepEqual(yield* fence.lookup(request), applied);
+    assert.deepEqual((yield* projections.getThread(threadId)).modelSelection, request.target);
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("I12: exactly one concurrent apply can switch away from a source", () =>
+  Effect.gen(function* () {
+    const { orchestrator, projections, threadId, request } = yield* prepareFencedSwitch();
+    yield* acknowledgeGeneration();
+    const before = yield* orchestrator.getThreadEventSequence(threadId);
+    const contenders = [
+      { ...request, requestId: "contender-a" },
+      { ...request, requestId: "contender-b", target: { ...modelSelection, model: "target-b" } },
+    ];
+    const receipts = yield* Effect.forEach(contenders, orchestrator.applySwitch, {
+      concurrency: "unbounded",
+    });
+    assert.lengthOf(
+      receipts.filter((receipt) => receipt.state === "applied"),
+      1,
+    );
+    assert.lengthOf(
+      receipts.filter((receipt) => receipt.state === "rejected"),
+      1,
+    );
+    const winner = receipts.find((receipt) => receipt.state === "applied")!;
+    const loser = receipts.find((receipt) => receipt.state === "rejected")!;
+    assert.equal(loser.reason, "source_mismatch");
+    assert.deepEqual((yield* projections.getThread(threadId)).modelSelection, winner.selection);
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), before + 1);
   }).pipe(Effect.provide(layerTest)),
 );

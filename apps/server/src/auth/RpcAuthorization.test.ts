@@ -606,3 +606,59 @@ it.effect("denies manual cleanup before the handler without settings permission"
     expect(handled).toBe(false);
   }),
 );
+
+it.effect("I13: an orchestration reader can inspect the switch fence but cannot mutate it", () =>
+  Effect.gen(function* () {
+    const tested = [
+      "orchestration.switch.generation.read",
+      "orchestration.switch.receipt.lookup",
+      "orchestration.switch.generation.advance",
+      "orchestration.switch.ack.record",
+      "orchestration.switch.apply",
+    ] as const;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+          !(tested as ReadonlyArray<string>).includes(tag),
+      ),
+    );
+    const handleMutation = Effect.die("The reader reached a switch mutation handler");
+    const client = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          group.toLayerHandler(tested[0], () =>
+            Effect.succeed({ generation: 0, writers: [], admitted: false }),
+          ),
+          group.toLayerHandler(tested[1], ({ requestId }) =>
+            Effect.succeed({ state: "unknown", requestId }),
+          ),
+          group.toLayerHandler(tested[2], () => handleMutation),
+          group.toLayerHandler(tested[3], () => handleMutation),
+          group.toLayerHandler(tested[4], () => handleMutation),
+          RpcAuthorization.layer([AuthOrchestrationReadScope]),
+        ),
+      ),
+    );
+    const requestId = "scoped-switch";
+    const instanceId = ProviderInstanceId.make("codex");
+    expect(yield* client[tested[0]]({})).toMatchObject({ generation: 0 });
+    expect(yield* client[tested[1]]({ requestId })).toEqual({ requestId, state: "unknown" });
+    const failures = yield* Effect.all([
+      client[tested[2]]({ expected: 0 }).pipe(Effect.flip),
+      client[tested[3]]({ writerId: "router-guard", generation: 0 }).pipe(Effect.flip),
+      client[tested[4]]({
+        requestId,
+        threadId: ThreadId.make("thread:scoped-switch"),
+        expected: { instanceId, model: "source" },
+        generation: 0,
+        target: { instanceId, model: "target" },
+      }).pipe(Effect.flip),
+    ]);
+    for (const failure of failures) {
+      expect(failure).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthOrchestrationOperateScope,
+      });
+    }
+  }),
+);

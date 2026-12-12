@@ -17,6 +17,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  SwitchWriterId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -44,6 +45,7 @@ import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as SwitchFence from "./SwitchFence.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -68,6 +70,7 @@ const adapter = {
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerTest = Layer.mergeAll(
   layerDatabase,
+  SwitchFence.layer.pipe(Layer.provide(layerDatabase)),
   ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
   EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
   ProviderReplayHarness.layerWithRegistry(
@@ -2990,4 +2993,127 @@ it.effect(
       }
       assert.equal(yield* captureReads, quietParent);
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  { reason: "source_mismatch", fixture: "instance" },
+  { reason: "source_mismatch", fixture: "model" },
+  { reason: "run_active", fixture: "running" },
+  { reason: "run_queued", fixture: "queued" },
+  { reason: "request_pending", fixture: "request" },
+  { reason: "background_work", fixture: "background" },
+] as const)("I6–I7: a fenced switch rejects $fixture as $reason", ({ reason, fixture }) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const fence = yield* SwitchFence.SwitchFence;
+    const threadId = ThreadId.make("thread:fenced-control");
+    const providerThreadId = ProviderThreadId.make("provider-thread:fenced-control");
+    const runId = RunId.make("run:fenced-control");
+    const nodeId = NodeId.make("node:fenced-control");
+    const now = yield* DateTime.now;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create:fenced-control"),
+      threadId,
+      projectId: ProjectId.make("project:fenced-control"),
+      title: "Fenced control",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    if (fixture === "running" || fixture === "queued") {
+      yield* projections.apply({
+        id: EventId.make("run:fenced-control"),
+        type: "run.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId: instanceId,
+          modelSelection,
+          providerThreadId,
+          userMessageId: MessageId.make("message:fenced-control"),
+          rootNodeId: nodeId,
+          activeAttemptId: null,
+          status: fixture,
+          requestedAt: now,
+          startedAt: fixture === "running" ? now : null,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+    } else if (fixture === "request") {
+      yield* projections.apply({
+        id: EventId.make("request:fenced-control"),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("request:fenced-control"),
+          nodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+    } else if (fixture === "background") {
+      yield* projections.apply({
+        id: EventId.make("background:fenced-control"),
+        type: "provider-thread.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: providerThreadId,
+          driver: adapter.driver,
+          providerInstanceId: instanceId,
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          pendingBackgroundTasks: [{ taskId: "background", kind: "background_task" }],
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+    }
+    for (const writerId of SwitchWriterId.literals)
+      yield* fence.recordAck({ writerId, generation: 0 });
+    const before = yield* projections.getThreadProjection(threadId);
+    const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+    const requestId = "fenced-control";
+    const receipt = yield* orchestrator.applySwitch({
+      requestId,
+      threadId,
+      expected: {
+        instanceId: fixture === "instance" ? ProviderInstanceId.make("wrong") : instanceId,
+        model: fixture === "model" ? "wrong" : modelSelection.model,
+      },
+      generation: 0,
+      target: { ...modelSelection, model: "target" },
+    });
+    assert.include(receipt, { state: "rejected", reason });
+    assert.deepEqual(yield* fence.lookup({ requestId }), receipt);
+    assert.deepEqual(yield* projections.getThreadProjection(threadId), before);
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+    assert.deepEqual(yield* outbox.listByCommandId(CommandId.make(`switch:${requestId}`)), []);
+  }).pipe(Effect.provide(layerTest)),
 );

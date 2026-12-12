@@ -217,3 +217,18 @@ it.effect("registers every migration file", () =>
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect("I14: upgrades a database at exactly 98 and seeds a blocked fence", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations({ toMigrationInclusive: 98 });
+    assert.strictEqual((yield* history).at(-1)?.[0], 98);
+    assert.deepEqual(yield* runMigrations(), [[99, "SwitchFence"]]);
+    assert.deepEqual(yield* sql`SELECT id, generation FROM orchestration_switch_fence`, [
+      { id: 1, generation: 0 },
+    ]);
+    assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_writer_acks`, []);
+    assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_receipts`, []);
+    assert.deepEqual(yield* runMigrations(), []);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
