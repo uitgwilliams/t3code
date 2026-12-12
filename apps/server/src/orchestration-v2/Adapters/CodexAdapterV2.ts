@@ -1479,6 +1479,7 @@ type CodexSteerUpdate = Extract<
 >;
 
 interface ActiveCodexTurnContext {
+  readonly requestedModel?: string;
   promptPending?: boolean;
   /**
    * Steers Codex acknowledged but has not recorded, by the client id sent with each.
@@ -2538,20 +2539,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
               readonly hasPrompt?: boolean;
               readonly startSent?: boolean;
+              readonly requestedModel?: string;
             }
           >(),
         );
         const turnWaiters = yield* Ref.make(new Map<string, Deferred.Deferred<void, never>>());
         const subagentThreads = yield* Ref.make(new Map<string, CodexSubagentThreadContext>());
         const subagentSelections = new Map<string, Omit<ModelSelection, "instanceId">>();
-        // A reroute names one turn; until new settings arrive, the thread's model is unknown.
+        // A reroute names one turn; until new settings arrive, a native child's model is unknown.
         const reroutedTurnModels = new Map<string, string>();
         const reroutedThreads = new Set<string>();
-        const reportedTurnModel = (nativeThreadId: string, nativeTurnId: string) => {
+        const executedTurnModel = (context: ActiveCodexTurnContext, nativeTurnId: string) => {
           const rerouted = reroutedTurnModels.get(nativeTurnId);
           reroutedTurnModels.delete(nativeTurnId);
           if (rerouted !== undefined) return rerouted;
-          return reroutedThreads.has(nativeThreadId)
+          if (context.subagent === null) return context.requestedModel;
+          const nativeThreadId = context.providerThread.nativeThreadRef?.nativeId;
+          return nativeThreadId == null || reroutedThreads.has(nativeThreadId)
             ? undefined
             : subagentSelections.get(nativeThreadId)?.model;
         };
@@ -2999,6 +3003,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const registerRootTurn = Effect.fn("CodexAdapterV2.registerRootTurn")(function* (input: {
           readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
           readonly hasPrompt?: boolean;
+          readonly requestedModel?: string;
           readonly nativeTurnId: string;
           readonly startedAt: DateTime.Utc;
           readonly waitForNativeStart?: boolean;
@@ -3016,6 +3021,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             nativeTurnId: input.nativeTurnId,
           });
           const context: ActiveCodexTurnContext = {
+            ...(input.requestedModel === undefined ? {} : { requestedModel: input.requestedModel }),
             ...(input.waitForNativeStart ? { nativeStartReady: yield* Deferred.make<void>() } : {}),
             ...(input.hasPrompt ? { promptPending: true } : {}),
             input: input.turnInput,
@@ -5823,6 +5829,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ...goalHold.context.input,
                   providerTurnOrdinal: goalHold.context.providerTurnOrdinal + 1,
                 },
+                ...(goalHold.context.requestedModel === undefined
+                  ? {}
+                  : { requestedModel: goalHold.context.requestedModel }),
                 nativeTurnId: payload.turn.id,
                 startedAt: codexTimestamp(payload.turn.startedAt),
               });
@@ -7680,7 +7689,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeThreadId != null &&
                 (goalsByNativeThread.get(nativeThreadId)?.status === "active" ||
                   (activation !== undefined && !activation.stopped));
-              const executedModel = reportedTurnModel(nativeThreadId ?? "", input.nativeTurnId);
+              const executedModel = executedTurnModel(input.context, input.nativeTurnId);
               const completedTurn: OrchestrationV2ProviderTurn = {
                 id: input.context.providerTurnId,
                 providerThreadId: input.context.providerThread.id,
@@ -8490,7 +8499,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
-            const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0, startSent: false };
+            const pendingTurn = {
+              turnInput,
+              hasPrompt: codexInput.length > 0,
+              startSent: false,
+              requestedModel: turnInput.modelSelection.model,
+            };
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
               updated.set(threadId, pendingTurn);

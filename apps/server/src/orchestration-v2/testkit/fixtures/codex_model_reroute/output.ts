@@ -15,7 +15,9 @@ export function assertCodexModelRerouteOutput(
     runStatuses: ["completed", "completed"],
   });
   const [first, second] = projectionFor(result, transcript.scenario).providerTurns;
-  // The reroute names the first turn only; without new settings the second turn's model is unknown.
+  // The reroute names the first turn only. The second turn requests Luna again.
+  assert.equal(first?.model, "gpt-6-astra");
   assert.deepEqual(first?.turnTokenUsage?.models, ["gpt-6-astra"]);
-  assert.notProperty(second?.turnTokenUsage, "models");
+  assert.equal(second?.model, "gpt-6-luna");
+  assert.deepEqual(second?.turnTokenUsage?.models, ["gpt-6-luna"]);
 }
