@@ -3458,6 +3458,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.deepEqual(completed.providerTurn.turnTokenUsage, {
           usageStatus: "complete",
           usageScope: "main_agent",
+          models: [CODEX_TEST_MODEL_SELECTION.model],
           hasSubagents: false,
           inputTokens: 10,
           cachedInputTokens: 2,
@@ -4834,14 +4835,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
-  it.effect.each([
-    { requested: "gpt-6.2-sol", reported: "gpt-6.2-sol", expected: "gpt-6.2-sol" },
-    { requested: "gpt-6.3-astra", reported: "gpt-6.3-astra", expected: "gpt-6.3-astra" },
-    { requested: "gpt-6.2-sol", reported: "gpt-6.3-astra", expected: "gpt-6.3-astra" },
-    { requested: "gpt-6.3-astra", reported: undefined, expected: "gpt-6.3-astra" },
-  ])(
-    "records the resumed Codex turn model ($requested, reported $reported)",
-    ({ requested, reported, expected }) =>
+  it.effect.each(["gpt-6.2-sol", "gpt-6.3-astra"])(
+    "records the requested Codex turn model %s after resuming a Sol thread",
+    (requested) =>
       Effect.gen(function* () {
         const scenario = "codex-resumed-turn-model";
         const nativeThreadId = "native-resumed-model-thread";
@@ -4897,7 +4893,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   id: 3,
                   result: {
                     thread: { id: nativeThreadId, updatedAt: 1782622450 },
-                    ...(reported === undefined ? {} : { model: reported }),
+                    model: "gpt-6.2-sol",
                   },
                 },
               },
@@ -4939,12 +4935,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         assert.deepEqual(
           providerTurns.map((turn) => turn.model),
-          [expected],
+          [requested],
         );
         // The run's executedModel is read from the provider turn for its active attempt.
         assert.equal(
           latestProviderTurnForAttempt(providerTurns, turnInput.attemptId)?.model,
-          expected,
+          requested,
         );
       }).pipe(
         Effect.scoped,

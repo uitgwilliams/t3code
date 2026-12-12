@@ -133,7 +133,7 @@ export function accumulateCodexTurnTokenUsage(
   }
 }
 
-/** `model` is the thread model Codex last reported, which a reroute replaces. */
+/** `model` is the model resolved for this turn, including any reroute Codex reported. */
 export function completeCodexTurnTokenUsage(
   state: CodexTurnTokenUsageState,
   turnId: string,
