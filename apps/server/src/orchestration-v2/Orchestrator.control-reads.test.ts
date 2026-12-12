@@ -70,7 +70,7 @@ const adapter = {
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerTest = Layer.mergeAll(
   layerDatabase,
-  SwitchFence.layer.pipe(Layer.provide(layerDatabase)),
+  SwitchFence.layer.pipe(Layer.provide(ProjectionStore.layer), Layer.provide(layerDatabase)),
   ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
   EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
   ProviderReplayHarness.layerWithRegistry(

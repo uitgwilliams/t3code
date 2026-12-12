@@ -17,6 +17,8 @@ import {
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
+  mcpClientScopes,
+  type AuthEnvironmentScope,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -607,7 +609,7 @@ it.effect("denies manual cleanup before the handler without settings permission"
   }),
 );
 
-it.effect("I13: an orchestration reader can inspect the switch fence but cannot mutate it", () =>
+it.effect("I13: only providers managers can mutate the switch fence", () =>
   Effect.gen(function* () {
     const tested = [
       "orchestration.switch.generation.read",
@@ -616,49 +618,87 @@ it.effect("I13: an orchestration reader can inspect the switch fence but cannot 
       "orchestration.switch.ack.record",
       "orchestration.switch.apply",
     ] as const;
+    expect(tested.every((method) => WsRpcGroup.requests.has(method))).toBe(true);
     const group = WsRpcGroup.omit(
       ...[...WsRpcGroup.requests.keys()].filter(
         (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
           !(tested as ReadonlyArray<string>).includes(tag),
       ),
     );
-    const handleMutation = Effect.die("The reader reached a switch mutation handler");
-    const client = yield* RpcTest.makeClient(group).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          group.toLayerHandler(tested[0], () =>
-            Effect.succeed({ generation: 0, writers: [], admitted: false }),
-          ),
-          group.toLayerHandler(tested[1], ({ requestId }) =>
-            Effect.succeed({ state: "unknown", requestId }),
-          ),
-          group.toLayerHandler(tested[2], () => handleMutation),
-          group.toLayerHandler(tested[3], () => handleMutation),
-          group.toLayerHandler(tested[4], () => handleMutation),
-          RpcAuthorization.layer([AuthOrchestrationReadScope]),
-        ),
+    const handled: string[] = [];
+    const state = { generation: 0, writers: [], admitted: false };
+    const handlers = Layer.mergeAll(
+      group.toLayerHandler(tested[0], () => Effect.succeed(state)),
+      group.toLayerHandler(tested[1], ({ requestId }) =>
+        Effect.succeed({ state: "unknown", requestId }),
+      ),
+      group.toLayerHandler(tested[2], () =>
+        Effect.sync(() => {
+          handled.push(tested[2]);
+          return { ...state, generation: 1 };
+        }),
+      ),
+      group.toLayerHandler(tested[3], () =>
+        Effect.sync(() => {
+          handled.push(tested[3]);
+          return state;
+        }),
+      ),
+      group.toLayerHandler(tested[4], ({ requestId, threadId, target }) =>
+        Effect.sync(() => {
+          handled.push(tested[4]);
+          return {
+            state: "applied" as const,
+            requestId,
+            threadId,
+            previous: { ...target, model: "source" },
+            selection: target,
+            generation: 0,
+            sequence: 1,
+            decidedAt: "2026-12-12T00:00:00.000Z",
+          };
+        }),
       ),
     );
+    const connect = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+      RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer(scopes))),
+      );
     const requestId = "scoped-switch";
     const instanceId = ProviderInstanceId.make("codex");
-    expect(yield* client[tested[0]]({})).toMatchObject({ generation: 0 });
-    expect(yield* client[tested[1]]({ requestId })).toEqual({ requestId, state: "unknown" });
-    const failures = yield* Effect.all([
-      client[tested[2]]({ expected: 0 }).pipe(Effect.flip),
-      client[tested[3]]({ writerId: "router-guard", generation: 0 }).pipe(Effect.flip),
-      client[tested[4]]({
-        requestId,
-        threadId: ThreadId.make("thread:scoped-switch"),
-        expected: { instanceId, model: "source" },
-        generation: 0,
-        target: { instanceId, model: "target" },
-      }).pipe(Effect.flip),
-    ]);
-    for (const failure of failures) {
-      expect(failure).toMatchObject({
-        _tag: "EnvironmentAuthorizationError",
-        requiredPermission: AuthOrchestrationOperateScope,
-      });
+    const apply = {
+      requestId,
+      threadId: ThreadId.make("thread:scoped-switch"),
+      expected: { instanceId, model: "source" },
+      generation: 0,
+      target: { instanceId, model: "target" },
+    };
+    for (const scopes of [
+      [AuthOrchestrationReadScope],
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      mcpClientScopes("full-access"),
+    ]) {
+      const client = yield* connect(scopes);
+      expect(yield* client[tested[0]]({})).toEqual(state);
+      expect(yield* client[tested[1]]({ requestId })).toEqual({ requestId, state: "unknown" });
+      const failures = yield* Effect.all([
+        client[tested[2]]({ expected: 0 }).pipe(Effect.flip),
+        client[tested[3]]({ writerId: "router-guard", generation: 0 }).pipe(Effect.flip),
+        client[tested[4]](apply).pipe(Effect.flip),
+      ]);
+      for (const failure of failures) {
+        expect(failure).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthProvidersManageScope,
+        });
+      }
+      expect(handled).toEqual([]);
     }
+
+    const manager = yield* connect([AuthOrchestrationReadScope, AuthProvidersManageScope]);
+    expect(yield* manager[tested[2]]({ expected: 0 })).toMatchObject({ generation: 1 });
+    expect(yield* manager[tested[3]]({ writerId: "router-guard", generation: 0 })).toEqual(state);
+    expect(yield* manager[tested[4]](apply)).toMatchObject({ state: "applied", requestId });
+    expect(handled).toEqual(tested.slice(2));
   }),
 );

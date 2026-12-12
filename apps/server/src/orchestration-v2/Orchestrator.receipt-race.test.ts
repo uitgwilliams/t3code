@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as SwitchFence from "./SwitchFence.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -38,7 +39,7 @@ const adapter = {
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerTest = Layer.mergeAll(
   layerDatabase,
-  SwitchFence.layer.pipe(Layer.provide(layerDatabase)),
+  SwitchFence.layer.pipe(Layer.provide(ProjectionStore.layer), Layer.provide(layerDatabase)),
   ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
   ProviderReplayHarness.layerWithRegistry(
     { name: "receipt-race" },
@@ -268,5 +269,60 @@ it.effect("I12: exactly one concurrent apply can switch away from a source", () 
     assert.equal(loser.reason, "source_mismatch");
     assert.deepEqual((yield* projections.getThread(threadId)).modelSelection, winner.selection);
     assert.equal(yield* orchestrator.getThreadEventSequence(threadId), before + 1);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  "mode limit",
+  "missing provider",
+  "existing command id",
+  "options-only target",
+] as const)("persists a rejection after a pre-commit $0 failure", (scenario) =>
+  Effect.gen(function* () {
+    const { orchestrator, projections, fence, threadId, request } = yield* prepareFencedSwitch();
+    yield* acknowledgeGeneration();
+    if (scenario === "existing command id") {
+      yield* orchestrator.dispatch({
+        type: "thread.interaction-mode.set",
+        commandId: CommandId.make(`switch:${request.requestId}`),
+        threadId,
+        interactionMode: "plan",
+      });
+    }
+    const input =
+      scenario === "missing provider"
+        ? {
+            ...request,
+            target: { ...request.target, instanceId: ProviderInstanceId.make("unavailable") },
+          }
+        : scenario === "options-only target"
+          ? {
+              ...request,
+              target: { ...request.expected, options: [{ id: "effort", value: "high" }] },
+            }
+          : request;
+    const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+    const attempted = orchestrator.applySwitch(input);
+    const receipt = yield* scenario === "mode limit"
+      ? attempted.pipe(
+          Effect.provideService(DispatchModeLimit, {
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+          }),
+        )
+      : attempted;
+    assert.include(receipt, {
+      state: "rejected",
+      reason:
+        scenario === "missing provider" || scenario === "options-only target"
+          ? "target_unavailable"
+          : "internal",
+    });
+    if (scenario === "options-only target") {
+      assert.propertyVal(receipt, "detail", "target equals expected selection");
+    }
+    assert.deepEqual(yield* fence.lookup(request), receipt);
+    assert.deepEqual((yield* projections.getThread(threadId)).modelSelection, request.expected);
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
   }).pipe(Effect.provide(layerTest)),
 );

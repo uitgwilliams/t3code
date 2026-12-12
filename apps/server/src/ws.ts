@@ -56,6 +56,7 @@ import {
   OrchestrationV2SearchThreadError,
   OrchestrationGetTurnDiffError,
   ORCHESTRATION_V2_WS_METHODS,
+  SWITCH_FENCE_WS_METHODS,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
@@ -1491,6 +1492,10 @@ export const layerWsRpc = (
       const deviceHostContext =
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
+      const switchFenceRpcErrors = {
+        SwitchFenceStorageError: () =>
+          Effect.die(new Error("Switch fence storage is unavailable.")),
+      };
       const random = yield* SecureRandom.SecureRandom;
       // RPC client ids are only unique within one socket; terminals share viewers across sockets.
       const terminalViewerPrefix = yield* random.uuidV4();
@@ -1986,6 +1991,20 @@ export const layerWsRpc = (
         [WS_METHODS.issueTrackersList]: () => issueTrackers.list,
         [WS_METHODS.issueTrackersConnect]: (input) => issueTrackers.connect(input),
         [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
+        [SWITCH_FENCE_WS_METHODS.readGeneration]: () =>
+          orchestrationEngine.readSwitchGeneration().pipe(Effect.catchTags(switchFenceRpcErrors)),
+        [SWITCH_FENCE_WS_METHODS.advanceGeneration]: (input) =>
+          orchestrationEngine
+            .advanceSwitchGeneration(input)
+            .pipe(Effect.catchTags(switchFenceRpcErrors)),
+        [SWITCH_FENCE_WS_METHODS.recordAck]: (input) =>
+          orchestrationEngine.recordSwitchAck(input).pipe(Effect.catchTags(switchFenceRpcErrors)),
+        [SWITCH_FENCE_WS_METHODS.apply]: (input) =>
+          orchestrationEngine.applySwitch(input).pipe(Effect.catchTags(switchFenceRpcErrors)),
+        [SWITCH_FENCE_WS_METHODS.lookupReceipt]: (input) =>
+          orchestrationEngine
+            .lookupSwitchReceipt(input)
+            .pipe(Effect.catchTags(switchFenceRpcErrors)),
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
           Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": command.commandId,

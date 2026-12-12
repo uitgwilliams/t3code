@@ -10,6 +10,8 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  type SwitchApplyInput,
+  type SwitchRejectionReason,
   NodeId,
   type ProjectId,
   ThreadId,
@@ -38,6 +40,26 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import * as SwitchFence from "./SwitchFence.ts";
+
+type SwitchFenceCommit = { readonly request: SwitchApplyInput } & (
+  | { readonly probeBackgroundWork: SwitchFence.BackgroundWorkProbe }
+  | { readonly rejection: SwitchFence.Rejection }
+);
+
+const switchRejectionDetails = {
+  generation_mismatch: "The switch fence generation changed.",
+  writer_ack_missing: "The switch fence is waiting for writer acknowledgements.",
+  source_mismatch: "The thread's selected provider instance or model changed.",
+  thread_not_found: "The thread is missing or deleted.",
+  thread_archived: "The thread is archived.",
+  run_active: "The thread has an active run.",
+  run_queued: "The thread has a queued run.",
+  request_pending: "The thread has a pending runtime request.",
+  background_work: "The thread has background work.",
+  target_unavailable: "The target provider or selection is unavailable.",
+  internal: "The fenced switch could not be planned or committed.",
+} satisfies Record<SwitchRejectionReason, string>;
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -196,6 +218,7 @@ export interface EventSinkV2Shape {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly commandType: string;
+    readonly switchFence?: SwitchFenceCommit;
     readonly acceptedAt: DateTime.Utc;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
@@ -272,6 +295,7 @@ const layerBase: Layer.Layer<
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+    const switchFence = yield* SwitchFence.SwitchFence;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
     const eventStore = yield* EventStore.EventStoreV2;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -760,11 +784,36 @@ const layerBase: Layer.Layer<
         return { receipt: existing.value, storedEvents };
       });
 
+    const recordSwitchRejection = Effect.fn("EventSink.recordSwitchRejection")(function* (
+      request: SwitchApplyInput,
+      rejection: SwitchFence.Rejection,
+      generation: number,
+    ) {
+      const detail = rejection.detail ?? switchRejectionDetails[rejection.reason];
+      const decidedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* switchFence.record(request, {
+        state: "rejected",
+        requestId: request.requestId,
+        threadId: request.threadId,
+        reason: rejection.reason,
+        detail,
+        generation,
+        decidedAt,
+      });
+      return detail;
+    });
+
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
       const result = yield* commitThenPublish(
         Effect.gen(function* () {
+          const fenced = input.switchFence;
+          if ((input.commandType === "thread.switch.fenced") !== (fenced !== undefined)) {
+            return yield* Effect.die(
+              "A fenced switch requires a commit guard on its own command type.",
+            );
+          }
           const reserved = yield* commandReceipts.insertIfAbsent({
             commandId: input.commandId,
             threadId: input.threadId,
@@ -775,6 +824,33 @@ const layerBase: Layer.Layer<
             error: null,
           });
           if (!reserved) {
+            if (fenced !== undefined) {
+              const prior = yield* commandReceipts.getByCommandId(input.commandId);
+              if (Option.isNone(prior) || prior.value.commandType !== input.commandType) {
+                // Project and thread commands both use the same command id namespace.
+                const rejection: SwitchFence.Rejection =
+                  "rejection" in fenced ? fenced.rejection : { reason: "internal" };
+                if ((yield* switchFence.lookup(fenced.request)).state === "unknown") {
+                  const { generation } = yield* switchFence.read();
+                  yield* recordSwitchRejection(fenced.request, rejection, generation);
+                }
+                const receipt: CommandReceiptStore.CommandReceiptV2 = {
+                  commandId: input.commandId,
+                  threadId: input.threadId,
+                  commandType: input.commandType,
+                  acceptedAt: input.acceptedAt,
+                  resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+                  status: "rejected",
+                  error: rejection.detail ?? switchRejectionDetails[rejection.reason],
+                };
+                return {
+                  receipt,
+                  storedEvents: [],
+                  committed: false as const,
+                  cancelledEffectIds: [],
+                };
+              }
+            }
             const existing = yield* existingCommandResult(input.commandId);
             return { ...existing, committed: false as const, cancelledEffectIds: [] };
           }
@@ -811,11 +887,54 @@ const layerBase: Layer.Layer<
             }
           }
 
+          // Provider ingestion can write a runtime request while the switch is being planned.
+          const guard =
+            fenced === undefined
+              ? undefined
+              : "rejection" in fenced
+                ? { ...fenced.rejection, generation: (yield* switchFence.read()).generation }
+                : yield* switchFence.check(fenced.request, fenced.probeBackgroundWork);
+          if (fenced !== undefined && guard !== undefined && "reason" in guard) {
+            const error = yield* recordSwitchRejection(fenced.request, guard, guard.generation);
+            const receipt: CommandReceiptStore.CommandReceiptV2 = {
+              commandId: input.commandId,
+              threadId: input.threadId,
+              commandType: input.commandType,
+              acceptedAt: input.acceptedAt,
+              resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+              status: "rejected",
+              error,
+            };
+            yield* commandReceipts.upsert(receipt);
+            return { receipt, storedEvents: [], committed: false as const, cancelledEffectIds: [] };
+          }
+
+          const events =
+            guard !== undefined && "thread" in guard
+              ? input.events.map((event) =>
+                  event.type === "thread.provider-switched"
+                    ? {
+                        ...event,
+                        payload: {
+                          ...guard.thread,
+                          providerInstanceId: event.payload.providerInstanceId,
+                          modelSelection: event.payload.modelSelection,
+                          updatedAt: DateTime.isGreaterThan(
+                            guard.thread.updatedAt,
+                            event.payload.updatedAt,
+                          )
+                            ? guard.thread.updatedAt
+                            : event.payload.updatedAt,
+                        },
+                      }
+                    : event,
+                )
+              : input.events;
           const runId = input.updateDelegatedCompletionOnlyRunId;
           const normalized = yield* normalizeEvents(
             runId === undefined
-              ? input.events
-              : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
+              ? events
+              : yield* updateDelegatedCompletionOnly(events, (id) => id === runId),
           );
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,
@@ -844,6 +963,24 @@ const layerBase: Layer.Layer<
             error: null,
           };
           yield* commandReceipts.upsert(receipt);
+          if (fenced !== undefined && guard !== undefined && "thread" in guard) {
+            const selected = storedEvents.find(
+              ({ event }) => event.type === "thread.provider-switched",
+            )?.event;
+            if (selected?.type !== "thread.provider-switched") {
+              return yield* Effect.die("A fenced switch must commit a provider selection.");
+            }
+            yield* switchFence.record(fenced.request, {
+              state: "applied",
+              requestId: fenced.request.requestId,
+              threadId: input.threadId,
+              previous: guard.thread.modelSelection,
+              selection: selected.payload.modelSelection,
+              generation: guard.generation,
+              sequence,
+              decidedAt: DateTime.formatIso(yield* DateTime.now),
+            });
+          }
           const cancelledEffectIds =
             input.cancelUnsettledEffects === undefined
               ? []
@@ -1258,7 +1395,7 @@ const layerBase: Layer.Layer<
         ),
     } satisfies EventSinkV2Shape);
   }),
-);
+).pipe(Layer.provide(SwitchFence.layer));
 
 /** Share the worker's outbox instance: enqueue wakeups are in-memory. */
 export const layerFromStores = layerBase;

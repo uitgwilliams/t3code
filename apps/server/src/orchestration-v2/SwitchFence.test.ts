@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as SwitchFence from "./SwitchFence.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -29,7 +30,7 @@ const request = {
   target: { instanceId, model: "target" },
 };
 const layer = Layer.merge(
-  SwitchFence.layer.pipe(Layer.provide(Sqlite.layerMemory)),
+  SwitchFence.layer.pipe(Layer.provide(ProjectionStore.layer), Layer.provide(Sqlite.layerMemory)),
   ProviderReplayHarness.layerWithRegistry(
     { name: "switch-fence" },
     ProviderAdapterRegistry.layerFromAdapters([]),
@@ -59,9 +60,7 @@ it.effect("I2: the closed registry needs all four distinct acknowledgements", ()
     for (const writerId of writers.slice(0, 3)) {
       yield* fence.recordAck({ writerId, generation: 0 });
     }
-    assert.throws(() =>
-      decodeAck({ writerId: "unregistered", generation: 0 }),
-    );
+    assert.throws(() => decodeAck({ writerId: "unregistered", generation: 0 }));
     const partial = yield* fence.read();
     assert.isFalse(partial.admitted);
     assert.lengthOf(
@@ -121,7 +120,11 @@ it.live("I5: generation and acknowledgements survive reopening the database", ()
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped();
     const database = path.join(directory, "fence.sqlite");
-    const reopen = () => SwitchFence.layer.pipe(Layer.provide(Sqlite.layerFromPath(database)));
+    const reopen = () =>
+      SwitchFence.layer.pipe(
+        Layer.provide(ProjectionStore.layer),
+        Layer.provide(Sqlite.layerFromPath(database)),
+      );
     const saved = yield* Effect.gen(function* () {
       const fence = yield* SwitchFence.SwitchFence;
       yield* fence.advance({ expected: 0 });

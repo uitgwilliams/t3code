@@ -1,4 +1,15 @@
 import {
+  SWITCH_FENCE_WS_METHODS,
+  SwitchAckRecordInput,
+  SwitchApplyInput,
+  SwitchGenerationAdvanceInput,
+  SwitchGenerationMismatch,
+  SwitchGenerationState,
+  SwitchReceipt,
+  SwitchReceiptLookupInput,
+  SwitchRequestConflictError,
+} from "./switchFence.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -1943,6 +1954,32 @@ const WsSubscribeDeviceStateRpc = Rpc.make(WS_METHODS.subscribeDeviceState, {
   stream: true,
 });
 
+const WsSwitchGenerationReadRpc = Rpc.make(SWITCH_FENCE_WS_METHODS.readGeneration, {
+  payload: Schema.Struct({}),
+  success: SwitchGenerationState,
+  error: EnvironmentAuthorizationError,
+});
+const WsSwitchGenerationAdvanceRpc = Rpc.make(SWITCH_FENCE_WS_METHODS.advanceGeneration, {
+  payload: SwitchGenerationAdvanceInput,
+  success: SwitchGenerationState,
+  error: Schema.Union([SwitchGenerationMismatch, EnvironmentAuthorizationError]),
+});
+const WsSwitchAckRecordRpc = Rpc.make(SWITCH_FENCE_WS_METHODS.recordAck, {
+  payload: SwitchAckRecordInput,
+  success: SwitchGenerationState,
+  error: Schema.Union([SwitchGenerationMismatch, EnvironmentAuthorizationError]),
+});
+const WsSwitchApplyRpc = Rpc.make(SWITCH_FENCE_WS_METHODS.apply, {
+  payload: SwitchApplyInput,
+  success: SwitchReceipt,
+  error: Schema.Union([SwitchRequestConflictError, EnvironmentAuthorizationError]),
+});
+const WsSwitchReceiptLookupRpc = Rpc.make(SWITCH_FENCE_WS_METHODS.lookupReceipt, {
+  payload: SwitchReceiptLookupInput,
+  success: SwitchReceipt,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsOrchestrationV2DispatchCommandRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
   payload: OrchestrationV2RpcSchemas.dispatchCommand.input,
   success: OrchestrationV2RpcSchemas.dispatchCommand.output,
@@ -2458,6 +2495,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeAuthAccessRpc,
   WsSubscribeResourceTelemetryRpc,
   WsOrchestrationV2DispatchCommandRpc,
+  WsSwitchGenerationReadRpc,
+  WsSwitchGenerationAdvanceRpc,
+  WsSwitchAckRecordRpc,
+  WsSwitchApplyRpc,
+  WsSwitchReceiptLookupRpc,
   WsOrchestrationV2GetWorkflowScriptRpc,
   WsOrchestrationV2GetNativeChildWorkRpc,
   WsOrchestrationV2StopWorkflowRpc,

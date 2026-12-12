@@ -26,7 +26,12 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 
 const layer = EventSink.layer.pipe(
   Layer.provideMerge(
-    Layer.mergeAll(EventStore.layer, ProjectionStore.layer, SwitchFence.layer, EffectOutbox.layer),
+    Layer.mergeAll(
+      EventStore.layer,
+      ProjectionStore.layer,
+      SwitchFence.layer.pipe(Layer.provide(ProjectionStore.layer)),
+      EffectOutbox.layer,
+    ),
   ),
   Layer.provideMerge(Sqlite.layerMemory),
 );
@@ -209,7 +214,13 @@ it.effect.each(["request_pending", "generation_mismatch"] as const)(
           ],
         });
       } else {
-        yield* fence.advance({ expected: 0 });
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          CREATE TRIGGER advance_before_switch_guard
+          AFTER INSERT ON orchestration_command_receipts
+          WHEN NEW.command_id = 'switch:transaction'
+          BEGIN UPDATE orchestration_switch_fence SET generation = 1 WHERE id = 1; END
+        `;
       }
       const sequence = yield* sink.latestSequence({ threadId: thread.id });
       const result = yield* sink.commitCommand(planned);
