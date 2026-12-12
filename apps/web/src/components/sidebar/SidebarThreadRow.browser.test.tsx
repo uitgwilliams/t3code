@@ -259,7 +259,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
           <ul className="w-80">
             <SidebarThreadRow
               {...makeRowProps(idlePm)}
-              leadDetails={makeLeadDetails()}
+              leadDetails={makeLeadDetails({ hasLiveSubthreads: false })}
               leadRelated
             />
             <SidebarThreadRow
@@ -313,8 +313,11 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     const hostIcon = idleRow.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
     const age = idleRow.querySelector<HTMLElement>(".min-w-7.text-right")!;
 
-    expect(title.className).toContain("font-semibold");
-    expect(idleRow.getAttribute("data-lead-idle")).toBeNull();
+    expect(title.className).toContain("font-normal");
+    expect(idleRow.getAttribute("data-lead-idle")).toBe("true");
+    expect(idleRow.classList.contains("opacity-50")).toBe(true);
+    expect(workingRow.classList.contains("opacity-50")).toBe(false);
+    expect(normalRowEl.classList.contains("opacity-50")).toBe(true);
     expect(leadMarker.querySelector("[data-lead-status-dot]")).toBeNull();
     expect(providerBadge.querySelector("svg")).not.toBeNull();
     // Provider icon is not shown a second time on the right side of the PM row.
