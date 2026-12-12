@@ -562,6 +562,7 @@ export function layerWithRegistry<Error>(
         layerCheckpointServiceProvided,
         CommandPolicy.layer,
         layerContextHandoffServiceProvided,
+        layerDatabase,
         layerPersistence,
         layerProvidedRegistry,
         layerContinuationRequests,

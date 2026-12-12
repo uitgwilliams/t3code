@@ -1,3 +1,4 @@
+import { SwitchApplyInput } from "./switchFence.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import { withCompactShellWire } from "./orchestrationV2ShellWire.ts";
@@ -4261,6 +4262,11 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("thread.switch.fenced"),
+    commandId: CommandId,
+    ...SwitchApplyInput.fields,
+  }),
   Schema.Struct({
     type: Schema.Literal("thread.linked-task.stop"),
     commandId: CommandId,

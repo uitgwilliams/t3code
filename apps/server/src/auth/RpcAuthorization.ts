@@ -25,6 +25,7 @@ import {
   AuthRelayWriteScope,
   AuthTerminalOperateScope,
   ORCHESTRATION_V2_WS_METHODS,
+  SWITCH_FENCE_WS_METHODS,
   type OrchestrationV2Command,
   type OrchestrationV2ThreadLaunchInput,
   AuthTerminalReadScope,
@@ -44,6 +45,11 @@ type WsRpcMethod = RpcGroup.Rpcs<typeof WsRpcGroup>["_tag"];
 
 export const RPC_REQUIRED_SCOPES = {
   ...CLIENT_GUARDED_RPC_SCOPES,
+  [SWITCH_FENCE_WS_METHODS.readGeneration]: AuthOrchestrationReadScope,
+  [SWITCH_FENCE_WS_METHODS.lookupReceipt]: AuthOrchestrationReadScope,
+  [SWITCH_FENCE_WS_METHODS.advanceGeneration]: AuthProvidersManageScope,
+  [SWITCH_FENCE_WS_METHODS.recordAck]: AuthProvidersManageScope,
+  [SWITCH_FENCE_WS_METHODS.apply]: AuthProvidersManageScope,
   [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: AuthOrchestrationReadScope,
