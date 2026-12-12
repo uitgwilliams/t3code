@@ -41,6 +41,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import { makeRawThreadShell, makeThreadShellFixture } from "../../test-fixtures";
 import { threadJumpTarget } from "../keyboard/threadKeyboardShortcuts";
+import { shouldDimIdleThreadRow } from "./thread-row-emphasis";
 import {
   buildThreadListV2Items,
   buildThreadListV2ListItems,
@@ -1032,6 +1033,18 @@ describe("threadListV2ListItemsAreEqual", () => {
     expect(threadListV2ListItemsAreEqual(first[1]!, reorderable[1]!)).toBe(false);
     expect(first[1]).toMatchObject({ type: "v2-thread", reorderSupported: false });
     expect(reorderable[1]).toMatchObject({ type: "v2-thread", reorderSupported: true });
+  });
+
+  it("refreshes an idle lead row when its workers start running", () => {
+    const row = build().find((item) => item.type === "v2-thread")!;
+    const idle = { ...row, item: { ...row.item, leadKind: "pm" as const, pmInactive: true } };
+    const working = { ...idle, item: { ...idle.item, pmInactive: false } };
+    expect(threadListV2ListItemsAreEqual(idle, working)).toBe(false);
+    const ownIdle = { recede: true, status: "ready" } as const;
+    expect(shouldDimIdleThreadRow({ ...ownIdle, pmInactive: idle.item.pmInactive })).toBe(true);
+    expect(shouldDimIdleThreadRow({ ...ownIdle, pmInactive: working.item.pmInactive })).toBe(false);
+    expect(shouldDimIdleThreadRow({ ...ownIdle, pmInactive: undefined })).toBe(true);
+    expect(shouldDimIdleThreadRow({ ...ownIdle, pmInactive: true, recede: false })).toBe(false);
   });
 });
 

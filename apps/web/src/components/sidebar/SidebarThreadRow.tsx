@@ -1300,6 +1300,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     props.leadDetails?.viewedChildSignatures ?? subagentDetails?.viewedChildSignatures,
   );
   const needsAttention = inputSignatures.length > 0 || leadNeedsAttention;
+  const canDimRow = !hasSelectedSurface && !props.sortable?.isDragging && !isFileDragOver;
+  const dimmedRowClassName = "opacity-50 hover:opacity-100 focus-within:opacity-100";
+  const shouldDimIdleThread = shouldRecede && status === "ready" && !needsAttention;
+  const dimmedThreadClassName = shouldDimIdleThread
+    ? dimmedRowClassName
+    : "opacity-55 hover:opacity-100 focus-visible:opacity-100";
   const inputFlashAttribute = inputFlash ? "true" : undefined;
   const rowSurfaceClassName = cn(
     "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -1990,7 +1996,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               aria-current={accessibility.current}
               data-testid={isCard ? "sidebar-row-card" : "sidebar-row-folder"}
               aria-busy={isRegeneratingTitle || undefined}
-              className={cn(rowSurfaceClassName, "flex h-8 items-center gap-1.5 px-2")}
+              className={cn(
+                rowSurfaceClassName,
+                "flex h-8 items-center gap-1.5 px-2",
+                isIdleLead &&
+                  canDimRow &&
+                  !isUnread &&
+                  !isWoke &&
+                  !needsAttention &&
+                  !leadOwnIsLive &&
+                  dimmedRowClassName,
+              )}
               onClick={handleClick}
               onPointerEnter={intentPrefetch.onPointerEnter}
               onPointerLeave={intentPrefetch.onPointerLeave}
@@ -2126,7 +2142,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   if (isRegularThread) {
     const inFolder = inFolderVariant || isGeneralThread;
-    const isDimmedRow = props.dimmed === true && !props.isActive && !isSelected;
+    const isDimmedRow = canDimRow && (shouldDimIdleThread || props.dimmed === true);
     return (
       <li
         data-thread-item={threadKey}
@@ -2169,7 +2185,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               className={cn(
                 rowSurfaceClassName,
                 "flex h-8 items-center gap-1.5 px-2",
-                isDimmedRow && "opacity-55 hover:opacity-100 focus-visible:opacity-100",
+                isDimmedRow && dimmedThreadClassName,
               )}
               onClick={handleClick}
               onPointerEnter={intentPrefetch.onPointerEnter}
@@ -2214,9 +2230,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     const depth = props.nestedHub?.depth ?? 1;
     const visualDepth = Math.min(Math.max(depth, 1), LEAD_SUBAGENT_MAX_VISUAL_DEPTH);
     const isDimmedNested =
-      (props.dimmed === true || props.nestedHub?.finished === true) &&
-      !props.isActive &&
-      !isSelected;
+      canDimRow &&
+      (shouldDimIdleThread || props.dimmed === true || props.nestedHub?.finished === true);
     const nestedLeadingIcon =
       isGeneralThread || isProjectThread ? folderLeadingSlot : leadOrChildStatusIcon;
     const depthChip =
@@ -2257,7 +2272,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             className={cn(
               rowSurfaceClassName,
               "@container/sidebar-row flex h-8 items-center gap-1.5 px-2",
-              isDimmedNested && "opacity-55 hover:opacity-100 focus-visible:opacity-100",
+              isDimmedNested && dimmedThreadClassName,
             )}
             onClick={handleClick}
             onPointerEnter={intentPrefetch.onPointerEnter}

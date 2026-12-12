@@ -751,6 +751,7 @@ export function threadListV2ListItemsAreEqual<P extends ThreadListPendingTask>(
         previous.item.thread === item.item.thread &&
         previous.item.variant === item.item.variant &&
         previous.item.leadKind === item.item.leadKind &&
+        previous.item.pmInactive === item.item.pmInactive &&
         previous.item.snoozed === item.item.snoozed &&
         previous.item.pinned === item.item.pinned &&
         previous.item.wokeAt === item.item.wokeAt &&
