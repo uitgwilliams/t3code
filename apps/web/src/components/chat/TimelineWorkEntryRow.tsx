@@ -13,6 +13,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { secondTick, toServerClock } from "@t3tools/client-runtime/clock";
 import { useSyncLayout } from "@legendapp/list/react";
 import { Link } from "@tanstack/react-router";
 import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
@@ -30,8 +31,19 @@ import {
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { claudeSkillInvocation } from "@t3tools/shared/toolActivity";
 import { msg, T, useGT, useMessages, Var, select, part } from "gt-react";
-import { memo, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
+  memo,
+  use,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
+import {
+  providerErrorPresentation,
+  providerRetryAt,
   workEntryDisplayIndicatesToolFailure,
   workEntrySignalsSevereFailure,
   workLogEntryIsToolLike,
@@ -397,6 +409,36 @@ export function ViewedImagesTimelineRow({
   );
 }
 
+const subscribeNever = () => () => undefined;
+
+function useVisibleRetryClock(
+  labelRef: RefObject<HTMLSpanElement | null>,
+  retryAt: number | null,
+  environmentId: EnvironmentId,
+) {
+  const [visible, setVisible] = useState(false);
+  const hasCountdown = retryAt !== null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribe only while the row intersects the viewport
+  useLayoutEffect(() => {
+    const label = labelRef.current;
+    if (!hasCountdown || !label) return;
+    const observer = new IntersectionObserver(([entry]) =>
+      setVisible(entry?.isIntersecting === true),
+    );
+    observer.observe(label);
+    return () => observer.disconnect();
+  }, [hasCountdown, labelRef]);
+  const getSnapshot = () =>
+    retryAt === null
+      ? undefined
+      : Math.min(retryAt, toServerClock(environmentId, secondTick.getSnapshot()));
+  return useSyncExternalStore(
+    hasCountdown && visible ? secondTick.subscribe : subscribeNever,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
 function WorkEntryLogRow(props: WorkEntryRowProps) {
   const { workEntry, workspaceRoot, displayLabel, groupAnchorKey } = props;
   const ctx = use(TimelineRowCtx);
@@ -436,15 +478,25 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const questionHeading = workEntry.questionAnswer
     ? getQuestionTextPreview(workEntry.questionAnswer)
     : "";
+  const item = workEntry.projectedItem?.item;
+  const labelRef = useRef<HTMLSpanElement>(null);
+  const retryNow = useVisibleRetryClock(
+    labelRef,
+    providerRetryAt(item),
+    ctx.activeThreadEnvironmentId,
+  );
+  const retryLabel =
+    item?.type === "error" && item.retry !== undefined
+      ? providerErrorPresentation(item, m, retryNow).label
+      : null;
   const previewText =
     isReasoning && expanded
       ? workEntry.toolLifecycleStatus === "inProgress"
         ? gt`Thinking`
         : gt`Thought`
-      : questionHeading || (displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot, m));
-  const item = workEntry.projectedItem?.item;
+      : questionHeading ||
+        (retryLabel ?? displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot, m));
   const labelOnly = item !== undefined && inspectorRepeatsLabel(item, previewText);
-  const labelRef = useRef<HTMLSpanElement>(null);
   const [labelCutOff, setLabelCutOff] = useState(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only layout knows whether the collapsed label fits
   useLayoutEffect(() => {
@@ -476,7 +528,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     );
   }
   if (item?.type === "error" && item.status === "failed") {
-    const warning = item.failure.class === "usage_limit";
+    const usageLimit = item.failure.class === "usage_limit";
+    const warning = usageLimit && item.retry === undefined;
     const resetAt = item.failure.resetAt;
     const verificationUrl = item.failure.verificationUrl;
     // The reset time is the viewer's local time; naming the zone keeps it
@@ -485,11 +538,12 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     const resetTime = resetAt
       ? `${formatUpcomingTimestamp(resetAt, timestampFormat, undefined, timeZone, m)} (${timeZone})`
       : null;
-    const label = warning
-      ? resetTime
-        ? gt`Usage limit reached. Retry after ${{ resetTime }}.`
-        : gt`Usage limit reached.`
-      : workEntry.label;
+    const label =
+      usageLimit && (warning || resetTime !== null)
+        ? resetTime
+          ? gt`Usage limit reached. Retry after ${{ resetTime }}.`
+          : gt`Usage limit reached.`
+        : (retryLabel ?? workEntry.label);
     const retryRunId =
       item.runId !== null &&
       retryableWorkspacePreparationRunIds.has(item.runId) &&

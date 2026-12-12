@@ -6852,7 +6852,22 @@
   "6e4e458bf87aab2f": "Wróć do dostawcy i spróbuj ponownie.",
   "6201064c845571c1": "Połącz się ponownie ze środowiskiem i spróbuj ponownie.",
   "973ddef4f49f2163": "Urządzenie",
+  "b025a51b7ec53764": ["Osiągnięto limit żądań (429): ponawianie próby (", ["progress"], ")"],
+  "d397d908995cf710": [
+    "Osiągnięto limit żądań (429): kolejna próba za ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
   "8d7d4c2cb1e435e6": ["Ponawianie dostawcy (", ["progress"], ")"],
+  "ddb2723c2132b001": [
+    "Kolejna próba połączenia z dostawcą za ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
   "bbcaa620cee86923": [
     [
       "attempt",
@@ -6890,8 +6905,6 @@
     ]
   ],
   "aa136a6a72e0aa8b": ["Zatrzymano ponawianie dostawcy (", ["progress"], ")"],
-  "e30ed48a0b98a0ca": ["Ponawianie za ", ["delay"], "ms."],
-  "6a566abbb26c0730": ["Ponawianie za ", ["delay"], "s."],
   "47f95f4de9ad6ad4": "Utworzono wątek",
   "087a8b438583ce99": "Myślenie",
   "506b8c7398c3eba8": "Polecenie",

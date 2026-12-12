@@ -6165,7 +6165,26 @@
   "6e4e458bf87aab2f": "Revenez chez le fournisseur et réessayez.",
   "6201064c845571c1": "Reconnectez-vous à l’environnement et réessayez.",
   "973ddef4f49f2163": "Appareil",
+  "b025a51b7ec53764": [
+    "Limite de requêtes atteinte (429) : nouvelle tentative (",
+    ["progress"],
+    ")"
+  ],
+  "d397d908995cf710": [
+    "Limite de requêtes atteinte (429) : nouvelle tentative dans ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
   "8d7d4c2cb1e435e6": ["Nouvelle tentative auprès du fournisseur (", ["progress"], ")"],
+  "ddb2723c2132b001": [
+    "Nouvelle tentative auprès du fournisseur dans ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
   "bbcaa620cee86923": [
     [
       "attempt",
@@ -6197,8 +6216,6 @@
     ]
   ],
   "aa136a6a72e0aa8b": ["Nouvelles tentatives auprès du fournisseur arrêtées (", ["progress"], ")"],
-  "e30ed48a0b98a0ca": ["Nouvelle tentative dans ", ["delay"], " ms."],
-  "6a566abbb26c0730": ["Nouvelle tentative dans ", ["delay"], " s."],
   "47f95f4de9ad6ad4": "Fil créé",
   "087a8b438583ce99": "Réflexion",
   "506b8c7398c3eba8": "Commande",

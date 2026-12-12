@@ -3176,9 +3176,27 @@ function useThreadFeedPresentation(
   const [feedCache] = useState(createThreadFeedCache);
   const messages = useMessages();
   const locale = useLocale();
+  const feedWithRetryRows = useMemo(
+    () =>
+      props.feed.map((entry) => {
+        if (entry.type !== "activity-group") return entry;
+        const isProviderRetry = (activity: (typeof entry.activities)[number]) => {
+          const item = activity.projectedItem.item;
+          return !activity.prominent && item.type === "error" && item.retry !== undefined;
+        };
+        if (!entry.activities.some(isProviderRetry)) return entry;
+        return {
+          ...entry,
+          activities: entry.activities.map((activity) =>
+            isProviderRetry(activity) ? { ...activity, prominent: true } : activity,
+          ),
+        };
+      }),
+    [props.feed],
+  );
   return appendPendingThreadMessages(
     deriveThreadFeedPresentation(
-      props.feed,
+      feedWithRetryRows,
       props.latestRun,
       expandedTurnIds,
       new Set(

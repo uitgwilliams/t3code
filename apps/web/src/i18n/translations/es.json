@@ -6138,7 +6138,16 @@
   "6e4e458bf87aab2f": "Vuelve al proveedor e inténtalo de nuevo.",
   "6201064c845571c1": "Vuelve a conectarte al entorno e inténtalo de nuevo.",
   "973ddef4f49f2163": "Dispositivo",
+  "b025a51b7ec53764": ["Límite de solicitudes alcanzado (429): reintentando (", ["progress"], ")"],
+  "d397d908995cf710": [
+    "Límite de solicitudes alcanzado (429): nuevo intento en ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
   "8d7d4c2cb1e435e6": ["Reintentando con el proveedor (", ["progress"], ")"],
+  "ddb2723c2132b001": ["Nuevo intento con el proveedor en ", ["duration"], " (", ["progress"], ")"],
   "bbcaa620cee86923": [
     [
       "attempt",
@@ -6170,8 +6179,6 @@
     ]
   ],
   "aa136a6a72e0aa8b": ["Se detuvieron los reintentos con el proveedor (", ["progress"], ")"],
-  "e30ed48a0b98a0ca": ["Reintentando en ", ["delay"], " ms."],
-  "6a566abbb26c0730": ["Reintentando en ", ["delay"], " s."],
   "47f95f4de9ad6ad4": "Hilo creado",
   "087a8b438583ce99": "Pensando",
   "506b8c7398c3eba8": "Comando",

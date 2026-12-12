@@ -6193,7 +6193,16 @@
   "6e4e458bf87aab2f": "Kehre zum Anbieter zurück und versuche es erneut.",
   "6201064c845571c1": "Verbinde dich erneut mit der Umgebung und versuche es noch einmal.",
   "973ddef4f49f2163": "Gerät",
+  "b025a51b7ec53764": ["Anfragelimit erreicht (429): neuer Versuch (", ["progress"], ")"],
+  "d397d908995cf710": [
+    "Anfragelimit erreicht (429): neuer Versuch in ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
   "8d7d4c2cb1e435e6": ["Anbieter wird erneut versucht (", ["progress"], ")"],
+  "ddb2723c2132b001": ["Neuer Versuch beim Anbieter in ", ["duration"], " (", ["progress"], ")"],
   "bbcaa620cee86923": [
     [
       "attempt",
@@ -6225,8 +6234,6 @@
     ]
   ],
   "aa136a6a72e0aa8b": ["Wiederholung beim Anbieter gestoppt (", ["progress"], ")"],
-  "e30ed48a0b98a0ca": ["Neuer Versuch in ", ["delay"], " ms."],
-  "6a566abbb26c0730": ["Neuer Versuch in ", ["delay"], " s."],
   "47f95f4de9ad6ad4": "Thread erstellt",
   "087a8b438583ce99": "Denkt nach",
   "506b8c7398c3eba8": "Befehl",

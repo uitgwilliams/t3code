@@ -13476,6 +13476,30 @@
   "e42976095384db57": [["label"], ", ", ["summary"]],
   "ae34c537dfc5679e": "Agent géré par le fournisseur",
   "dcdf040dcbb09692": "Relancer la préparation de l’espace de travail",
+  "b025a51b7ec53764": [
+    "Limite de requêtes atteinte (429) : nouvelle tentative (",
+    ["progress"],
+    ")"
+  ],
+  "d397d908995cf710": [
+    "Limite de requêtes atteinte (429) : nouvelle tentative dans ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
+  "8d7d4c2cb1e435e6": ["Nouvelle tentative auprès du fournisseur (", ["progress"], ")"],
+  "ddb2723c2132b001": [
+    "Nouvelle tentative auprès du fournisseur dans ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
+  "4272d66aac7e9701": ["Fournisseur de nouveau disponible (", ["progress"], " tentatives)"],
+  "3a62acab1dec0859": ["Limite d’utilisation atteinte après ", ["progress"], " tentatives"],
+  "d215d13b5edbe91f": ["Erreur du fournisseur après ", ["progress"], " tentatives"],
+  "aa136a6a72e0aa8b": ["Nouvelles tentatives auprès du fournisseur arrêtées (", ["progress"], ")"],
   "63023e9894d35df8": [["summary"], " : ", ["message"]],
   "7d74a624fd65f8a2": "Appuyez longuement pour copier.",
   "5bc8a1e94c73fec7": [["preview"], ", échec de l’appel d’outil"],

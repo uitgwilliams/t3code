@@ -14501,6 +14501,26 @@
   "e42976095384db57": [["label"], ", ", ["summary"]],
   "ae34c537dfc5679e": "Agent zarządzany przez dostawcę",
   "dcdf040dcbb09692": "Ponów przygotowanie obszaru roboczego",
+  "b025a51b7ec53764": ["Osiągnięto limit żądań (429): ponawianie próby (", ["progress"], ")"],
+  "d397d908995cf710": [
+    "Osiągnięto limit żądań (429): kolejna próba za ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
+  "8d7d4c2cb1e435e6": ["Ponawianie dostawcy (", ["progress"], ")"],
+  "ddb2723c2132b001": [
+    "Kolejna próba połączenia z dostawcą za ",
+    ["duration"],
+    " (",
+    ["progress"],
+    ")"
+  ],
+  "4272d66aac7e9701": ["Dostawca znów dostępny (ponowione próby: ", ["progress"], ")"],
+  "3a62acab1dec0859": ["Osiągnięto limit użycia (ponowione próby: ", ["progress"], ")"],
+  "d215d13b5edbe91f": ["Błąd dostawcy (ponowione próby: ", ["progress"], ")"],
+  "aa136a6a72e0aa8b": ["Zatrzymano ponawianie dostawcy (", ["progress"], ")"],
   "63023e9894d35df8": [["summary"], ": ", ["message"]],
   "7d74a624fd65f8a2": "Przytrzymaj, aby skopiować.",
   "5bc8a1e94c73fec7": [["preview"], ", wywołanie narzędzia nie powiodło się"],
