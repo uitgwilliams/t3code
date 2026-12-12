@@ -10,6 +10,7 @@ import {
   CheckpointId,
   CodexSettings,
   EnvironmentId,
+  latestProviderTurnForAttempt,
   MessageId,
   type ModelSelection,
   NodeId,
@@ -671,6 +672,7 @@ function codexReplayPreamble(input: {
   readonly nativeTurnId: string;
   readonly prompt: string;
   readonly sentPrompt?: string;
+  readonly turnModel?: string;
   readonly effort?: string;
   readonly interactionMode?: "plan" | "default";
   readonly turnPolicy?: Pick<
@@ -770,7 +772,7 @@ function codexReplayPreamble(input: {
           threadId: input.nativeThreadId,
           input: [{ type: "text", text: input.sentPrompt ?? input.prompt }],
           cwd: "/workspace",
-          model: "gpt-5.4",
+          model: input.turnModel ?? "gpt-5.4",
           approvalPolicy: "never",
           approvalsReviewer: "user",
           sandboxPolicy: { type: "dangerFullAccess" },
@@ -780,7 +782,7 @@ function codexReplayPreamble(input: {
           collaborationMode: {
             mode: input.interactionMode ?? "default",
             settings: {
-              model: "gpt-5.4",
+              model: input.turnModel ?? "gpt-5.4",
               ...(input.effort === undefined ? {} : { reasoning_effort: input.effort }),
             },
           },
@@ -4830,6 +4832,131 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ),
       ),
     ),
+  );
+
+  it.effect.each([
+    { requested: "gpt-6.2-sol", reported: "gpt-6.2-sol", expected: "gpt-6.2-sol" },
+    { requested: "gpt-6.3-astra", reported: "gpt-6.3-astra", expected: "gpt-6.3-astra" },
+    { requested: "gpt-6.2-sol", reported: "gpt-6.3-astra", expected: "gpt-6.3-astra" },
+    { requested: "gpt-6.3-astra", reported: undefined, expected: "gpt-6.3-astra" },
+  ])(
+    "records the resumed Codex turn model ($requested, reported $reported)",
+    ({ requested, reported, expected }) =>
+      Effect.gen(function* () {
+        const scenario = "codex-resumed-turn-model";
+        const nativeThreadId = "native-resumed-model-thread";
+        const nativeTurnId = "native-resumed-model-turn";
+        const prompt = "Continue.";
+        const preamble = codexReplayPreamble({
+          nativeThreadId,
+          nativeTurnId,
+          prompt,
+          turnModel: requested,
+        });
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario,
+            entries: [
+              ...preamble.slice(0, 5),
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "thread/settings/updated",
+                  params: {
+                    threadId: nativeThreadId,
+                    threadSettings: {
+                      model: "gpt-6.2-sol",
+                      modelProvider: "openai",
+                      cwd: "/workspace",
+                      approvalPolicy: "never",
+                      approvalsReviewer: "user",
+                      sandboxPolicy: { type: "dangerFullAccess" },
+                      collaborationMode: { mode: "default", settings: { model: "gpt-6.2-sol" } },
+                    },
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  id: 3,
+                  method: "thread/resume",
+                  params: {
+                    threadId: nativeThreadId,
+                    excludeTurns: true,
+                    sandbox: "danger-full-access",
+                    cwd: "/workspace",
+                    model: requested,
+                    config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 3,
+                  result: {
+                    thread: { id: nativeThreadId, updatedAt: 1782622450 },
+                    ...(reported === undefined ? {} : { model: reported }),
+                  },
+                },
+              },
+              ...preamble.slice(5, 7).map((entry) => withReplayRequestId(entry, 4)),
+              ...preamble.slice(7),
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          }),
+        );
+        const modelSelection = { ...CODEX_TEST_MODEL_SELECTION, model: requested };
+        const providerThread = yield* harness.runtime.resumeThread({
+          providerThread: harness.providerThread,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          modelSelection,
+        });
+        const turnInput = makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("resumed-model-attempt"),
+          text: prompt,
+        });
+        yield* harness.runtime.startTurn({ ...turnInput, modelSelection });
+        yield* harness.firstTerminal;
+
+        const providerTurns = harness.events.flatMap((event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "completed"
+            ? [event.providerTurn]
+            : [],
+        );
+        assert.deepEqual(
+          providerTurns.map((turn) => turn.model),
+          [expected],
+        );
+        // The run's executedModel is read from the provider turn for its active attempt.
+        assert.equal(
+          latestProviderTurnForAttempt(providerTurns, turnInput.attemptId)?.model,
+          expected,
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   // regression: a thread loaded without its effort ignored a higher turn/start effort
