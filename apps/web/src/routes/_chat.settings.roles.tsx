@@ -35,12 +35,20 @@ function RolesRoute() {
   return (
     <RolesSettingsPanel
       environmentId={environment.environmentId}
+      environmentLabel={environment.label}
       requestedScope={scope}
       hash={hash}
       selectScope={(scope) =>
-        void navigate({ search: (previous) => ({ ...previous, scope }), hash, resetScroll: false })
+        void navigate({
+          search: (previous) => ({ ...previous, scope }),
+          hash,
+          resetScroll: false,
+          hashScrollIntoView: false,
+        })
       }
-      selectAnchor={(hash) => void navigate({ search: true, hash, resetScroll: false })}
+      selectAnchor={(hash) =>
+        void navigate({ search: true, hash, resetScroll: false, hashScrollIntoView: false })
+      }
     />
   );
 }

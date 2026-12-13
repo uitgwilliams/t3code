@@ -54,21 +54,40 @@ export const ladderNote = msg(
   "Reference only. Generic ladders omit quota, custom evaluated rungs, standard Worker role-table Claude Sonnet, Codex authority main@xhigh fallback, and ranked escalation bounds.",
 );
 
-const roleTable = {
-  orchestrator: [
-    msg("Desk order: Claude Fable 5.2 medium → Claude Opus 5.5 medium → Gemini 4 Neon high."),
-    msg("Project lead order: Claude Opus 5.5 medium → Gemini 4 Neon medium."),
-  ],
-  worker: [
-    msg("Routine: Claude Sonnet 5.5, Codex Terra, and Gemini 4 Neon at medium."),
-    msg(
-      "Standard: Claude Sonnet 5.5 and Codex Sol at medium, Gemini 4 Neon at high. The router compares weekly room.",
-    ),
-    msg("Hard: Claude Opus 5.5 at medium, Codex Sol at high, and Gemini 4 Neon at xhigh."),
-    msg(
-      "Mechanical uses the legacy ladder. Small fixes, area reviews, reports, and result checks use their own role-table routes.",
-    ),
-  ],
+function roleTableAssignments(catalog: RoleRoutingView["catalog"], t: M) {
+  const claude = (tier: "mid" | "main" | "frontier") =>
+    catalog?.find((entry) => entry.provider === "claude" && entry.tier === tier)?.model ??
+    `Claude ${tier}`;
+  const codex = (tier: "mid" | "main") =>
+    catalog?.find((entry) => entry.provider === "codex" && entry.tier === tier)?.model ??
+    `Codex ${tier}`;
+
+  return {
+    orchestrator: [
+      t(
+        msg`Desk order: ${{ frontier: claude("frontier") }} (medium) → ${{ main: claude("main") }} (medium) → Gemini 4 Neon (high).`,
+      ),
+      t(msg`Project lead order: ${{ main: claude("main") }} (medium) → Gemini 4 Neon (medium).`),
+    ],
+    worker: [
+      t(
+        msg`Standard: ${{ claude: claude("mid") }} and ${{ codex: codex("main") }} at medium, Gemini 4 Neon at high. The router compares weekly room.`,
+      ),
+      t(
+        msg`Routine: ${{ claude: claude("mid") }}, ${{ codex: codex("mid") }}, and Gemini 4 Neon at medium.`,
+      ),
+      t(
+        msg`Hard: ${{ claude: claude("main") }} at medium, ${{ codex: codex("main") }} at high, and Gemini 4 Neon at xhigh.`,
+      ),
+    ],
+  };
+}
+
+const coordinatorAssignments: Readonly<Partial<Record<string, string>>> = {
+  "claude-then-neon": msg("Claude first, with Gemini 4 Neon fallback."),
+  "neon-then-claude": msg("Gemini 4 Neon first, with Claude fallback."),
+  "neon-then-codex": msg("Gemini 4 Neon first, with Codex fallback on qualifying skips."),
+  "codex-coordinator-recovery": msg("Codex coordinator recovery."),
 };
 
 const reviewRoutes = [
@@ -165,7 +184,8 @@ function targetLabel(target: Target, t: M) {
   return [provider, name, detail].filter(Boolean).join(" · ");
 }
 
-export function rolesForScope(scope: RoleRoutingScope, t: M) {
+export function rolesForScope(scope: RoleRoutingScope, catalog: RoleRoutingView["catalog"], t: M) {
+  const roleTable = roleTableAssignments(catalog, t);
   return CORE_ROUTING_ROLES.map((id) => {
     const rule = scope.rules[id];
     const strategy = rule && "strategy" in rule ? rule.strategy : undefined;
@@ -177,14 +197,33 @@ export function rolesForScope(scope: RoleRoutingScope, t: M) {
             targets.map((target) => `${author} → ${targetLabel(target, t)}`),
           )
         : [];
-    const configured = [
-      ...(strategy ? [strategy] : []),
-      ...targets,
-      ...strategyTargets,
-      ...(strategy === "role-table" && (id === "orchestrator" || id === "worker")
-        ? roleTable[id].map((text) => t(text))
-        : []),
-    ];
+    const summary = [...targets, ...strategyTargets];
+    const coordinatorAssignment = strategy ? coordinatorAssignments[strategy] : undefined;
+    if (strategy === "role-table" && (id === "orchestrator" || id === "worker")) {
+      summary.push(...roleTable[id]);
+    } else if (strategy === "author-keyed") {
+      summary.push(
+        t(
+          id === "alternate_reviewer"
+            ? msg("Independent fallback based on who authored the change.")
+            : msg("Strongest independent reviewer based on who authored the change."),
+        ),
+      );
+    } else if (strategy === "codex-neon-claude-failover") {
+      summary.push(t(msg("Codex → Gemini 4 Neon → Claude.")));
+    } else if (coordinatorAssignment) {
+      summary.push(t(coordinatorAssignment));
+    }
+    const configured = [...(strategy ? [strategy] : []), ...summary];
+    if (strategy === "role-table" && id === "worker") {
+      configured.push(
+        t(
+          msg(
+            "Mechanical uses the legacy ladder. Small fixes, area reviews, reports, and result checks use their own role-table routes.",
+          ),
+        ),
+      );
+    }
     if (id === "escalation") {
       configured.push(t(msg("Pre-cap canary: Codex frontier@high → main@xhigh for all builders.")));
       configured.push(
@@ -203,6 +242,7 @@ export function rolesForScope(scope: RoleRoutingScope, t: M) {
       id,
       label: t(roleNames[id]),
       configured,
+      summary: id === "escalation" ? configured : summary.length > 0 ? summary : configured,
       conditional: conditional[id].map((text) => t(text)),
       staticRules: staticRules.map((text) => t(text)),
     };

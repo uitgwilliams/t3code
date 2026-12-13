@@ -5135,12 +5135,37 @@
   "934b778815880442": "8. El historial de configuración solo muestra cambios estructurales.",
   "60bde472b0a3ea80": "9. No están disponibles los hashes vinculados a tareas o PR.",
   "8d034486d1431a8d": "Solo referencia. Las secuencias genéricas omiten cuotas, niveles personalizados evaluados, Claude Sonnet de la tabla estándar de Worker, la alternativa de autoridad Codex main@xhigh y los límites de escalamiento por clasificación.",
-  "c8d88e60e208661b": "Orden de Desk: Claude Fable 5.2 medium → Claude Opus 5.5 medium → Gemini 4 Neon high.",
-  "cc5e4369fc21a85e": "Orden del responsable de proyecto: Claude Opus 5.5 medium → Gemini 4 Neon medium.",
-  "4e56b33078cf2538": "Rutina: Claude Sonnet 5.5, Codex Terra y Gemini 4 Neon con medium.",
-  "e02ed49a58294982": "Estándar: Claude Sonnet 5.5 y Codex Sol con medium, Gemini 4 Neon con high. El enrutador compara la cuota semanal restante.",
-  "0a33d1130b37809c": "Difícil: Claude Opus 5.5 con medium, Codex Sol con high y Gemini 4 Neon con xhigh.",
-  "54ff5a2be6a22480": "El trabajo mecánico usa la secuencia anterior. Las correcciones pequeñas, las revisiones de área, los informes y las comprobaciones de resultados tienen rutas propias.",
+  "8735d7c563cfcc2d": [
+    "Orden de Desk: ",
+    ["frontier"],
+    " medium → ",
+    ["main"],
+    " medium → Gemini 4 Neon high."
+  ],
+  "16f2889742946265": [
+    "Orden del responsable de proyecto: ",
+    ["main"],
+    " medium → Gemini 4 Neon medium."
+  ],
+  "b090cfa9738d21f3": [
+    "Estándar: ",
+    ["claude"],
+    " y ",
+    ["codex"],
+    " con medium, Gemini 4 Neon con high. El enrutador compara la cuota semanal restante."
+  ],
+  "32d862dd555b97dd": ["Rutina: ", ["claude"], ", ", ["codex"], " y Gemini 4 Neon con medium."],
+  "f2cfbd0a94c7a7dd": [
+    "Difícil: ",
+    ["claude"],
+    " con medium, ",
+    ["codex"],
+    " con high y Gemini 4 Neon con xhigh."
+  ],
+  "4e49fd50e219b261": "Claude primero, con Gemini 4 Neon como alternativa.",
+  "1b6a4a87fa8af10d": "Gemini 4 Neon primero, con Claude como alternativa.",
+  "50d3f11e9a00db2f": "Gemini 4 Neon primero, con Codex como alternativa si se omite por un motivo válido.",
+  "de32217cd8af6c57": "Recuperación del coordinador con Codex.",
   "42b1fb59c6aedd1a": "Un proveedor OpenCode habilitado y listo puede asumir la revisión independiente del PR cuando ambos roles de revisión enrutan por autor.",
   "38165c545f2acdda": "Las revisiones de código y estándar requieren verificación en el catálogo activo a nivel main o superior. Mid solo sirve para documentación. Small no cumple ningún mínimo. Se excluye a todos los proveedores autores de cualquier ronda.",
   "dc19b9a08c0ecf5e": "Con current y Claude como primer orquestador, el enrutador libera la reserva del 85 % de Neon con una configuración válida, incluso si no coincide con la auditoría. Una configuración no válida mantiene la reserva activa.",
@@ -5166,6 +5191,10 @@
     ["max"],
     "]"
   ],
+  "53af4567332e1eff": "Revisor suplente independiente según quién haya creado el cambio.",
+  "48fae269c5d8a713": "Revisor independiente más fuerte según quién haya creado el cambio.",
+  "35783199497200e8": "Codex → Gemini 4 Neon → Claude.",
+  "54ff5a2be6a22480": "El trabajo mecánico usa la secuencia anterior. Las correcciones pequeñas, las revisiones de área, los informes y las comprobaciones de resultados tienen rutas propias.",
   "d00e7077d02d646a": "Canary antes del límite: Codex frontier@high → main@xhigh para todos los ejecutores.",
   "3d385dbafca21215": "En el límite: el trabajo de Claude usa Claude, el de Codex usa Codex y el de Neon usa Codex main@high → frontier@high.",
   "a3e908a74806ca79": "En el límite: Codex frontier@high → main@xhigh para todos los ejecutores.",

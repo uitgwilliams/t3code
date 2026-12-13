@@ -31,7 +31,7 @@ type Props = StaticScreenProps<
       readonly env?: string;
       readonly scope?: string;
       readonly role?: string;
-      readonly history?: boolean;
+      readonly history?: boolean | "1";
     }
   | undefined
 >;
@@ -124,9 +124,10 @@ export function SettingsRolesRouteScreen({ route }: Props) {
   const data = query.data;
   const selection = data && rolesSelection(data, scopeChoice ?? params?.scope, params?.role);
   const scope = selection && selection.scope;
-  const roles = scope ? rolesForScope(scope, m) : [];
+  const roles = scope ? rolesForScope(scope, data?.catalog ?? null, m) : [];
   const role = roles.find((role) => role.id === selection?.role);
   const jobs = scope ? openCodeJobs(scope, m) : [];
+  const showHistory = params?.history === true || params?.history === "1";
   const push = (details: { role?: string; history?: boolean }) =>
     navigation.dispatch(
       StackActions.push("SettingsRoles", {
@@ -136,7 +137,7 @@ export function SettingsRolesRouteScreen({ route }: Props) {
       }),
     );
   return (
-    <SettingsScreen title={params?.history ? gt`Config History` : (role?.label ?? gt`Roles`)}>
+    <SettingsScreen title={showHistory ? gt`Config History` : (role?.label ?? gt`Roles`)}>
       <ScreenScrollView
         className="flex-1"
         contentInsetAdjustmentBehavior="automatic"
@@ -167,7 +168,7 @@ export function SettingsRolesRouteScreen({ route }: Props) {
             ) : null}
             {data.snapshot.status === "available" && scope ? (
               <>
-                {!role && !params?.history ? (
+                {!role && !showHistory ? (
                   <ScrollView
                     horizontal
                     showsHorizontalScrollIndicator={false}
@@ -209,7 +210,7 @@ export function SettingsRolesRouteScreen({ route }: Props) {
                 </Card>
               </>
             ) : null}
-            {params?.history ? (
+            {showHistory ? (
               <Card title={gt`Config History`}>
                 {data.history === null || data.history.length === 0 ? (
                   <Lines
@@ -264,11 +265,7 @@ export function SettingsRolesRouteScreen({ route }: Props) {
                   <>
                     {roles.map((item) => (
                       <Card key={item.id} title={item.label}>
-                        <Lines
-                          values={
-                            item.id === "escalation" ? item.configured : item.configured.slice(0, 1)
-                          }
-                        />
+                        <Lines values={item.summary} />
                         <Control label={gt`Inspect role`} action={() => push({ role: item.id })} />
                       </Card>
                     ))}

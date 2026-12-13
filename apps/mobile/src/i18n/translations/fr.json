@@ -5158,12 +5158,37 @@
   "934b778815880442": "8. L’historique de configuration affiche uniquement les changements structurels.",
   "60bde472b0a3ea80": "9. Les hachages liés aux tâches ou aux PR sont indisponibles.",
   "8d034486d1431a8d": "À titre de référence. Les séquences génériques omettent les quotas, les paliers personnalisés évalués, Claude Sonnet de la table standard d’exécution, le repli d’autorité Codex main@xhigh et les bornes d’escalade classée.",
-  "c8d88e60e208661b": "Ordre de Desk : Claude Fable 5.2 medium → Claude Opus 5.5 medium → Gemini 4 Neon high.",
-  "cc5e4369fc21a85e": "Ordre du responsable de projet : Claude Opus 5.5 medium → Gemini 4 Neon medium.",
-  "4e56b33078cf2538": "Routine : Claude Sonnet 5.5, Codex Terra et Gemini 4 Neon en medium.",
-  "e02ed49a58294982": "Standard : Claude Sonnet 5.5 et Codex Sol en medium, Gemini 4 Neon en high. Le routeur compare le quota hebdomadaire restant.",
-  "0a33d1130b37809c": "Difficile : Claude Opus 5.5 en medium, Codex Sol en high et Gemini 4 Neon en xhigh.",
-  "54ff5a2be6a22480": "Les tâches mécaniques suivent l’ancienne séquence. Les petites corrections, les révisions de zone, les rapports et les vérifications de résultats suivent leurs propres routes.",
+  "8735d7c563cfcc2d": [
+    "Ordre de Desk : ",
+    ["frontier"],
+    " medium → ",
+    ["main"],
+    " medium → Gemini 4 Neon high."
+  ],
+  "16f2889742946265": [
+    "Ordre du responsable de projet : ",
+    ["main"],
+    " medium → Gemini 4 Neon medium."
+  ],
+  "b090cfa9738d21f3": [
+    "Standard : ",
+    ["claude"],
+    " et ",
+    ["codex"],
+    " en medium, Gemini 4 Neon en high. Le routeur compare le quota hebdomadaire restant."
+  ],
+  "32d862dd555b97dd": ["Routine : ", ["claude"], ", ", ["codex"], " et Gemini 4 Neon en medium."],
+  "f2cfbd0a94c7a7dd": [
+    "Difficile : ",
+    ["claude"],
+    " en medium, ",
+    ["codex"],
+    " en high et Gemini 4 Neon en xhigh."
+  ],
+  "4e49fd50e219b261": "Claude en priorité, avec Gemini 4 Neon en secours.",
+  "1b6a4a87fa8af10d": "Gemini 4 Neon en priorité, avec Claude en secours.",
+  "50d3f11e9a00db2f": "Gemini 4 Neon en priorité, avec repli sur Codex en cas d’exclusion répondant aux critères.",
+  "de32217cd8af6c57": "Récupération du coordinateur avec Codex.",
   "42b1fb59c6aedd1a": "Un fournisseur OpenCode activé et prêt peut assurer le contrôle indépendant du PR si les deux rôles de révision sont routés selon l’auteur.",
   "38165c545f2acdda": "Les contrôles de code et standard exigent une vérification du catalogue actif au niveau main ou supérieur. Mid suffit uniquement pour la documentation. Small est toujours insuffisant. Tout fournisseur auteur d’une des étapes est exclu.",
   "dc19b9a08c0ecf5e": "Avec current et Claude comme premier orchestrateur, le routeur libère la réserve Neon de 85 % si la configuration est valide, y compris en cas d’écart d’audit. Une configuration invalide maintient la réserve.",
@@ -5189,6 +5214,10 @@
     ["max"],
     "]"
   ],
+  "53af4567332e1eff": "Réviseur suppléant indépendant choisi selon l’auteur de la modification.",
+  "48fae269c5d8a713": "Meilleur réviseur indépendant choisi selon l’auteur de la modification.",
+  "35783199497200e8": "Codex → Gemini 4 Neon → Claude.",
+  "54ff5a2be6a22480": "Les tâches mécaniques suivent l’ancienne séquence. Les petites corrections, les révisions de zone, les rapports et les vérifications de résultats suivent leurs propres routes.",
   "d00e7077d02d646a": "Canary avant le plafond : Codex frontier@high → main@xhigh pour tous les agents d’exécution.",
   "3d385dbafca21215": "Au plafond : les travaux Claude utilisent Claude, les travaux Codex utilisent Codex et les travaux Neon utilisent Codex main@high → frontier@high.",
   "a3e908a74806ca79": "Au plafond : Codex frontier@high → main@xhigh pour tous les agents d’exécution.",

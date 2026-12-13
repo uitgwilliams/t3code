@@ -55,6 +55,7 @@ const Rule = Schema.Union([
       "legacy-builder-keyed",
       "ranked",
       "claude-then-neon",
+      "codex-neon-claude-failover",
       "neon-then-claude",
       "neon-then-codex",
       "codex-coordinator-recovery",
