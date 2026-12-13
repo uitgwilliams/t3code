@@ -1500,19 +1500,6 @@ export const OrchestrationV2ProviderTurn = Schema.Struct({
 });
 export type OrchestrationV2ProviderTurn = typeof OrchestrationV2ProviderTurn.Type;
 
-export function preserveProviderTurnTokenUsage(
-  next: OrchestrationV2ProviderTurn,
-  previous: OrchestrationV2ProviderTurn | undefined,
-): OrchestrationV2ProviderTurn {
-  if (
-    next.tokenUsage !== undefined ||
-    next.tokenUsageCleared === true ||
-    previous?.tokenUsage === undefined
-  )
-    return next;
-  return { ...next, tokenUsage: previous.tokenUsage };
-}
-
 export function isDeliveredProviderTurn(
   turn: Pick<OrchestrationV2ProviderTurn, "promptDropped">,
 ): boolean {

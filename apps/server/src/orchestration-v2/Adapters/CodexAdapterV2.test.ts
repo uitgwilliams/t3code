@@ -1671,6 +1671,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 params: {
                   threadId: nativeThreadId,
                   excludeTurns: true,
+                  sandbox: "danger-full-access",
                   cwd: "/workspace",
                   model: "gpt-5.4",
                   config: CodexAdapterV2.CODEX_THREAD_CONFIG,
@@ -11156,7 +11157,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         threadId: nativeThreadId,
         excludeTurns: true,
         sandbox: "danger-full-access",
-        cwd: CODEX_TEST_RUNTIME_POLICY.cwd,
+        cwd: "/archived-project",
         model: CODEX_TEST_MODEL_SELECTION.model,
         config: CodexAdapterV2.CODEX_THREAD_CONFIG,
       };
@@ -11250,7 +11251,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
       const snapshot = yield* harness.runtime.rollbackThread({
         providerThread: harness.providerThread,
-        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        runtimePolicy: { ...CODEX_TEST_RUNTIME_POLICY, cwd: "/archived-project" },
         target: {
           type: "provider_turn",
           checkpointId: CheckpointId.make("checkpoint-archived-rollback"),

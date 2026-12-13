@@ -544,6 +544,7 @@ export const ORCHESTRATOR_MCP_THREAD_LIST_SUMMARY_KEYS = [
   "snoozed",
   "snoozedUntil",
   "pinned",
+  "group",
   "blockedOnThreadWait",
   "parentThreadId",
   "relationshipToParent",

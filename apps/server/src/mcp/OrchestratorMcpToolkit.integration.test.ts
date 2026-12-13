@@ -749,10 +749,12 @@ describe("orchestrator MCP toolkit", () => {
         expect(
           messageReads.filter((query) => query.includes("$.notification.source.kind")),
         ).toHaveLength(1);
-        // The earlier delegated run is not this run's work, so no thread-wide pending read runs.
-        expect(
-          messageReads.filter((query) => !query.includes("$.notification.source.kind")),
-        ).toHaveLength(0);
+        // The pending-work guard reads once before selection and again to validate the chosen run.
+        const pendingWorkReads = messageReads.filter(
+          (query) => !query.includes("$.notification.source.kind"),
+        );
+        expect(pendingWorkReads).toHaveLength(2);
+        expect(pendingWorkReads[1]).toBe(pendingWorkReads[0]);
         const parentlessRead = yield* invoke(
           "t3_thread_read",
           {
@@ -783,8 +785,9 @@ describe("orchestrator MCP toolkit", () => {
           });
           const tailPage = yield* decodeThreadRead(tail.structuredContent);
           expect(tailPage.items).toMatchObject([
-            { text: result.slice(textOffset), textTruncated: false, nextTextOffset: null },
+            { text: result.slice(textOffset), textTruncated: false },
           ]);
+          expect(tailPage.items[0]?.nextTextOffset).toBeUndefined();
           const status = yield* invoke("task_status", { taskId: queuedFollowup.taskId });
           expect(status.structuredContent).not.toHaveProperty("summaryAlreadyRead");
           expect(status.structuredContent).toMatchObject({ status: "completed", summary: result });

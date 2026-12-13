@@ -2854,11 +2854,12 @@ it.effect("a scratch folder whose Git check recovers after the snapshot reaches 
         namedProjectsRoot: process.cwd(),
       }),
       Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
-      Layer.mock(ServerEnvironment.ServerEnvironment)({
+      Layer.succeed(ServerEnvironment.ServerEnvironment, {
+        getEnvironmentId: Effect.succeed(EnvironmentId.make("config-scratch-test")),
         getDescriptor: Effect.succeed({
           environmentId: EnvironmentId.make("config-scratch-test"),
           label: "Config scratch test",
-          platform: { os: "linux", arch: "x64" },
+          platform: { os: "linux", arch: "x64" } as const,
           serverVersion: "0.0.0",
           capabilities: { repositoryIdentity: false },
         }),
