@@ -6,6 +6,7 @@ import { T, useGT, Var } from "gt-react";
 import { memo } from "react";
 
 import { cn } from "~/lib/utils";
+import { textDirection } from "~/textDirection";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import { useClientSettings } from "../../hooks/useSettings";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
@@ -99,6 +100,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         type="button"
         data-aggregate-row
         data-sidebar-row={rowId}
+        data-project-folder={group.projectKey}
         aria-expanded={!collapsed}
         onClick={() => props.onToggle(group)}
         onContextMenu={(event) => {
@@ -109,7 +111,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             contextMenuSourceOf(event),
           );
         }}
-        className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-thread-move-over:bg-sidebar-row-hover data-thread-move-over:ring-1 data-thread-move-over:ring-inset data-thread-move-over:ring-primary/70"
       >
         <ChevronDownIcon
           aria-hidden
@@ -123,6 +125,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           <span
             data-aggregate-title
             className="min-w-0 truncate text-sm font-medium text-sidebar-foreground/90"
+            dir={textDirection(group.displayName)}
           >
             {group.displayName}
           </span>

@@ -20,6 +20,7 @@ import type {
   PullRequestMergeCapabilities,
   PullRequestMergeMethod,
   PullRequestMergeQueueRemoval,
+  PullRequestMergeQueueEntry,
   PullRequestOmittedFileStat,
   PullRequestMergeability,
   PullRequestReaction,
@@ -48,7 +49,9 @@ import type { ProviderChangeRequestSummary } from "@t3tools/source-control-core/
 import type * as GitHubSchema from "../../schema/github.graphql.ts";
 import {
   PullRequestSummary,
-  PullRequestSummaryRepositoryPullRequestPullRequest,
+  PullRequestSummaryFields,
+  PullRequestSummaryWithStacks,
+  PullRequestSummaryWithStacksRepositoryPullRequestPullRequest,
   type PullRequestWatchFingerprintRepositoryPullRequestPullRequest as WatchedPullRequest,
 } from "./pullRequestBatches.graphql.ts";
 import {
@@ -56,7 +59,9 @@ import {
   PageInfo as ListingPageInfo,
   PullRequestList,
   PullRequestRow,
+  PullRequestRowStack,
   PullRequestSearch,
+  PullRequestSearchWithStacks,
   StatusCheckRollup,
   StatusContextStateCount,
 } from "./pullRequestListings.graphql.ts";
@@ -407,6 +412,7 @@ export interface GitHubPullRequestDetail extends GitHubPullRequestListItem {
   readonly checks: ReadonlyArray<PullRequestCheck>;
   readonly autoMergeEnabled?: boolean;
   readonly autoMergeMethod?: PullRequestMergeMethod;
+  readonly mergeQueue?: PullRequestMergeQueueEntry;
 }
 
 export interface GitHubWorkflowRunApproval {
@@ -534,11 +540,40 @@ function toMergeMethod(value: string | null | undefined): PullRequestMergeMethod
   }
 }
 
+const MERGE_QUEUE_STATES = {
+  QUEUED: "queued",
+  AWAITING_CHECKS: "awaiting-checks",
+  MERGEABLE: "mergeable",
+  UNMERGEABLE: "unmergeable",
+  LOCKED: "locked",
+} as const satisfies Record<GitHubSchema.MergeQueueEntryState, PullRequestMergeQueueEntry["state"]>;
+
+interface MergeQueueEntryFields {
+  readonly state: GitHubSchema.MergeQueueEntryState;
+  readonly position: number;
+}
+
+// GitHub can enqueue a ready pull request without creating an auto-merge request.
+function autoMergeFields(
+  raw: Pick<DetailFields, "autoMergeRequest" | "isInMergeQueue" | "mergeQueueEntry">,
+) {
+  const autoMergeMethod = toMergeMethod(raw.autoMergeRequest?.mergeMethod);
+  const entry = raw.isInMergeQueue ? raw.mergeQueueEntry : null;
+  return {
+    ...(raw.autoMergeRequest === undefined
+      ? {}
+      : { autoMergeEnabled: raw.autoMergeRequest !== null || raw.isInMergeQueue === true }),
+    ...(autoMergeMethod === undefined ? {} : { autoMergeMethod }),
+    ...(entry
+      ? { mergeQueue: { state: MERGE_QUEUE_STATES[entry.state], position: entry.position } }
+      : {}),
+  };
+}
+
 export function toPullRequestActionSummary(
   raw: PullRequestActionSummary | null | undefined,
 ): ProviderChangeRequestSummary | undefined {
   if (raw == null) return undefined;
-  const autoMergeMethod = toMergeMethod(raw.autoMergeRequest?.mergeMethod);
   return {
     number: raw.number,
     title: raw.title,
@@ -552,8 +587,7 @@ export function toPullRequestActionSummary(
     closedAt: trimmed(raw.closedAt),
     author: toActor(raw.author),
     headSha: raw.headRefOid,
-    autoMergeEnabled: raw.autoMergeRequest !== null,
-    ...(autoMergeMethod === undefined ? {} : { autoMergeMethod }),
+    ...autoMergeFields(raw),
   };
 }
 
@@ -855,10 +889,11 @@ interface DetailFields extends ListItemFields {
     | { readonly mergeMethod?: string | null | undefined }
     | null
     | undefined;
+  readonly isInMergeQueue?: boolean | undefined;
+  readonly mergeQueueEntry?: MergeQueueEntryFields | null | undefined;
 }
 
 function toDetail(raw: DetailFields): GitHubPullRequestDetail {
-  const autoMergeMethod = toMergeMethod(raw.autoMergeRequest?.mergeMethod);
   return {
     ...toListItem(raw),
     ...(typeof raw.isCrossRepository === "boolean"
@@ -871,10 +906,7 @@ function toDetail(raw: DetailFields): GitHubPullRequestDetail {
     mergedAt: trimmed(raw.mergedAt),
     closedAt: trimmed(raw.closedAt),
     checks: toChecks(raw.statusCheckRollup),
-    ...(raw.autoMergeRequest === undefined
-      ? {}
-      : { autoMergeEnabled: raw.autoMergeRequest !== null }),
-    ...(autoMergeMethod === undefined ? {} : { autoMergeMethod }),
+    ...autoMergeFields(raw),
   };
 }
 
@@ -910,10 +942,15 @@ const LenientPullRequestRow = Schema.Struct({
 });
 
 const LenientSummarizedPullRequest = Schema.Struct({
-  ...PullRequestSummaryRepositoryPullRequestPullRequest.fields,
+  ...PullRequestSummaryFields.fields,
   commits: LenientRollupCommits,
 });
 type SummarizedPullRequest = typeof LenientSummarizedPullRequest.Type;
+
+const LenientSummarizedPullRequestWithStacks = Schema.Struct({
+  ...PullRequestSummaryWithStacksRepositoryPullRequestPullRequest.fields,
+  commits: LenientRollupCommits,
+});
 
 export const LenientPullRequestSummary = GraphQL.query(PullRequestSummary.name, {
   document: PullRequestSummary.template ?? PullRequestSummary.document,
@@ -925,11 +962,25 @@ export const LenientPullRequestSummary = GraphQL.query(PullRequestSummary.name, 
   }),
 });
 
+export const LenientPullRequestSummaryWithStacks = GraphQL.query(
+  PullRequestSummaryWithStacks.name,
+  {
+    document: PullRequestSummaryWithStacks.template ?? PullRequestSummaryWithStacks.document,
+    variables: PullRequestSummaryWithStacks.variables,
+    result: Schema.Struct({
+      repository: Schema.NullOr(
+        Schema.Struct({ pullRequest: Schema.NullOr(LenientSummarizedPullRequestWithStacks) }),
+      ),
+    }),
+  },
+);
+
 const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeWorkflowRuns = decodeJsonResult(RawWorkflowRunsSchema);
 const decodeRepoWorkflowRuns = decodeJsonResult(RawRepoWorkflowRunsSchema);
 const decodeFileEntry = Schema.decodeUnknownExit(RawPullRequestFileSchema);
 const decodeRow = Schema.decodeUnknownExit(LenientPullRequestRow);
+const decodeRowStack = Schema.decodeUnknownExit(PullRequestRowStack);
 
 /** Decode rows individually so one invalid node cannot blank the entire listing. */
 const LenientRows = Schema.Struct({
@@ -940,6 +991,12 @@ const LenientRows = Schema.Struct({
 export const LenientPullRequestSearch = GraphQL.query(PullRequestSearch.name, {
   document: PullRequestSearch.document,
   variables: PullRequestSearch.variables,
+  result: Schema.Struct({ search: LenientRows }),
+});
+
+export const LenientPullRequestSearchWithStacks = GraphQL.query(PullRequestSearchWithStacks.name, {
+  document: PullRequestSearchWithStacks.document,
+  variables: PullRequestSearchWithStacks.variables,
   result: Schema.Struct({ search: LenientRows }),
 });
 
@@ -983,7 +1040,8 @@ function toRow(
   const decodedNode = decodeRow(entry);
   if (!Exit.isSuccess(decodedNode)) return null;
   const node = decodedNode.value;
-  const stack = toStackMembership(node);
+  const decodedStack = decodeRowStack(entry);
+  const stack = Exit.isSuccess(decodedStack) ? toStackMembership(decodedStack.value) : undefined;
   const reviewRequests = nodesOf(node.reviewRequests).flatMap(
     (request): ReadonlyArray<ReviewRequestFields> => {
       const reviewer = request.requestedReviewer;
@@ -1103,7 +1161,9 @@ export interface GitHubPullRequestSummary {
   readonly stack?: PullRequestStackMembership | null;
 }
 
-export function toPullRequestSummary(pr: SummarizedPullRequest): GitHubPullRequestSummary {
+export function toPullRequestSummary(
+  pr: SummarizedPullRequest & Parameters<typeof toStackMembership>[0],
+): GitHubPullRequestSummary {
   return {
     number: pr.number,
     title: pr.title,

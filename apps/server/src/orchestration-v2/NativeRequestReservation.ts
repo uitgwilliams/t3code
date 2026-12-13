@@ -96,6 +96,7 @@ export class ReservationError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("NativeRequestReservationError", {
   reason: Schema.Literals(["denied", "invalid-create", "conflict", "storage"]),
+  cause: Schema.optional(Schema.Defect()),
 }) {
   override get message() {
     return "Could not reconcile the native request reservation.";

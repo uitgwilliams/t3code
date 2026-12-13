@@ -2,7 +2,6 @@ import { applyThreadPullRequestLinkUpdate } from "../threadPullRequests.ts";
 import {
   applyOrchestrationV2ThreadVisit,
   isQueuedProviderThreadPlaceholder,
-  preserveProviderTurnTokenUsage,
 } from "@t3tools/contracts";
 import type {
   MessageId,
@@ -23,6 +22,7 @@ import {
 import {
   createOrchestrationV2TurnItemVisibility,
   isOrchestrationV2TurnItemVisible,
+  withPreviousProviderTurnUsage,
 } from "@t3tools/shared/orchestrationV2Timeline";
 
 export type ApplyOrchestrationV2ProjectionEventOptions = {
@@ -325,7 +325,7 @@ export function applyOrchestrationV2ProjectionEvent(
 
   const partialTimeline = options?.partialTimeline === true;
   const latestLocalTurnOrdinal = options?.latestLocalTurnOrdinal;
-  const base = { ...projection, updatedAt: event.occurredAt };
+  const base = event.cleanup === true ? projection : { ...projection, updatedAt: event.occurredAt };
   switch (event.type) {
     case "thread.pull-request-link-updated":
       return {
@@ -420,16 +420,17 @@ export function applyOrchestrationV2ProjectionEvent(
           ),
         ),
       };
+    // Session lifecycle is not activity, as on the server.
     case "provider-session.attached":
     case "provider-session.updated":
       return {
-        ...base,
-        providerSessions: upsertEntity(base.providerSessions, event.payload),
+        ...projection,
+        providerSessions: upsertEntity(projection.providerSessions, event.payload),
       };
     case "provider-session.detached":
       return {
-        ...base,
-        providerSessions: base.providerSessions.filter(
+        ...projection,
+        providerSessions: projection.providerSessions.filter(
           (session) => session.id !== event.payload.providerSessionId,
         ),
       };
@@ -448,10 +449,7 @@ export function applyOrchestrationV2ProjectionEvent(
         ...base,
         providerTurns: upsertEntity(
           base.providerTurns,
-          preserveProviderTurnTokenUsage(
-            event.payload,
-            base.providerTurns.find((turn) => turn.id === event.payload.id),
-          ),
+          withPreviousProviderTurnUsage(base.providerTurns, event.payload),
         ),
       };
     case "runtime-request.updated":

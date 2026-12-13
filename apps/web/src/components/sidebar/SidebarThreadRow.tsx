@@ -12,6 +12,7 @@ import {
   displayWorkerTitle,
   LEAD_SUBAGENT_MAX_VISUAL_DEPTH,
 } from "./projectLead.logic";
+import { formatModelSlugName } from "@t3tools/shared/model";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { isDeskProject } from "@t3tools/client-runtime/state/threads";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
@@ -127,6 +128,7 @@ import {
   animateSidebarLayoutChanges,
   resolveSidebarRowAccessibility,
   type SidebarDropVerb,
+  type SidebarSection,
   resolveThreadLastVisitedAt,
   resolveWorkingStartedAt,
   useRetainedValue,
@@ -222,8 +224,10 @@ export function JumpHintBadge(props: { label: string }) {
   );
 }
 
+// The hint stacks over the slot's hidden contents, so the slot keeps their width and the row
+// does not shift under the pointer when the hint is narrower (⌘N on macOS).
 export const JUMP_HINT_SLOT_CLASS_NAME =
-  "[&>:not([data-jump-hint])]:invisible [&>:not([data-jump-hint])]:absolute";
+  "grid justify-items-end [&>*]:col-start-1 [&>*]:row-start-1 [&>:not([data-jump-hint])]:invisible";
 
 function WorkingDuration(props: { environmentId: EnvironmentId; startedAt: string | null }) {
   const startedMs = props.startedAt !== null ? Date.parse(props.startedAt) : Number.NaN;
@@ -410,7 +414,12 @@ function SidebarThreadTooltip({
                 className="size-3 shrink-0"
               />
             ) : null}
-            <div className="min-w-0 truncate text-foreground/75">{projectDisplayName}</div>
+            <div
+              className="min-w-0 truncate text-foreground/75"
+              dir={textDirection(projectDisplayName)}
+            >
+              {projectDisplayName}
+            </div>
           </div>
         ) : null}
         {environmentLabel ? (
@@ -616,8 +625,14 @@ export function sidebarCardHeightRem(input: {
 
 // useSortable memoizes on its `disabled` object, so a fresh one per render
 // re-renders every row and marker on each sidebar update.
+/**
+ * The offset of the group heading being dragged, set on each of its member rows. The heading
+ * writes it in the commit that moves it, so the group moves in one frame. On the list, each move
+ * would restyle every row.
+ */
+export const SIDEBAR_GROUP_DRAG_OFFSET = "--sidebar-group-drag-y";
 export const SIDEBAR_SORTABLE_DRAG_DISABLED = { draggable: true } as const;
-const SIDEBAR_SORTABLE_DRAG_ENABLED = { draggable: false } as const;
+export const SIDEBAR_SORTABLE_DRAG_ENABLED = { draggable: false } as const;
 
 // Takes the row's props rather than a render function: a closure from the
 // sidebar body is new on every sidebar render, which rebuilt the bag and
@@ -647,7 +662,9 @@ export function SortableThreadRow(
   const bag = {
     listeners,
     setNodeRef,
-    transform: contextDrag ? null : transform,
+    // A drag gives every row a zero offset when it finds its first target. Null keeps the rows
+    // that stay in place from rendering again.
+    transform: contextDrag || (transform?.y === 0 && transform.scaleY === 1) ? null : transform,
     transition: contextDrag && isDragging ? "transform 150ms ease-out" : transition,
     isDragging: isDragging && !contextDrag,
   };
@@ -739,11 +756,22 @@ type SidebarThreadRowProps = {
   thread: SidebarThreadSummary;
   // "folder" is a one-line row inside a boring sidebar project folder;
   // "folder-multiline" adds the card's top and bottom line items under it.
-  variant: "card" | "slim" | "folder" | "folder-multiline";
+  // "outline" is a row under a thread group.
+  variant: "card" | "slim" | "folder" | "folder-multiline" | "outline";
+  /** Outline rows: the last row ends the group's connector line. */
+  lastInGroup?: boolean | undefined;
+  /** The heading of this row's group is being dragged, and the row moves with it. */
+  followsGroupDrag?: boolean | undefined;
+  /** While this row is dragged: whether the drop puts it in a group. Null when it is not dragged. */
+  dragInGroup?: boolean | null | undefined;
+  /** Outline rows: the open thread is in this group. */
+  activeGroup?: boolean | undefined;
   layout: SidebarRowLayout;
   navigationKey?: string | undefined;
   leadRelated?: boolean;
   navigationParent?: string | undefined;
+  /** Read by the list motion, which fades a row that moves into or out of Working. */
+  section?: SidebarSection | undefined;
   variantAction: SidebarSweepAction;
   settlementSupported: boolean;
   snoozeSupported: boolean;
@@ -1116,7 +1144,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   );
   const modelLabel = selectedModel
     ? getTriggerDisplayModelName(selectedModel, providerEntry?.driverKind)
-    : thread.modelSelection.model;
+    : formatModelSlugName(thread.modelSelection.model);
 
   const projectIconFallbacks = props.projectIconFallbacks ?? [];
   const detailsTooltip = (
@@ -1314,6 +1342,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       !props.nested &&
       !props.leadDetails &&
       "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-secondary-label",
+    props.isActive &&
+      "forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2",
     needsAttention && !isFileDragOver && !props.sortable?.isDragging
       ? hasSelectedSurface
         ? "sidebar-row-attention-selected text-sidebar-foreground"
@@ -1335,12 +1365,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     ? {
         ref: sortable.setNodeRef,
         style: {
-          transform: CSS.Translate.toString(sortable.transform),
-          transition: sortable.transition,
+          transform: props.followsGroupDrag
+            ? `translate3d(0, var(${SIDEBAR_GROUP_DRAG_OFFSET}, 0px), 0)`
+            : CSS.Translate.toString(sortable.transform),
+          transition: props.followsGroupDrag ? "none" : sortable.transition,
           // A zero-height boundary also makes dnd-kit scale the source to
           // zero. Only projected peers use scaleY as a visibility sentinel.
           visibility:
-            !sortable.isDragging && sortable.transform?.scaleY === 0
+            !sortable.isDragging && !props.followsGroupDrag && sortable.transform?.scaleY === 0
               ? ("hidden" as const)
               : undefined,
         },
@@ -1380,7 +1412,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       onCommit={() => onCommitRename(threadRef, renamingTitle)}
       onCancel={onCancelRename}
       // Card lines clip their overflow, so only padded slim and folder rows can let the frame bleed.
-      className={variant === "card" ? undefined : "-mx-1"}
+      // Stretched, so a spacer on the title's line cannot take half the field.
+      className={cn("min-w-0 flex-1", variant !== "card" && "-mx-1")}
     />
   ) : (
     <span
@@ -1396,10 +1429,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             ? cn(
                 "truncate",
                 shouldRecede
-                  ? "text-foreground/75 group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground"
+                  ? "text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground"
                   : status === "failed" && !isUnread && !isWoke
-                    ? "text-foreground/95"
-                    : "text-foreground",
+                    ? "text-sidebar-foreground/95"
+                    : "text-sidebar-foreground",
               )
             : cn(
                 "truncate",
@@ -1971,6 +2004,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     return (
       <li
         data-thread-item={threadKey}
+        data-sidebar-section={props.section}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
@@ -2141,21 +2175,42 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const dismissSubagentWoke = subagentDetails && folderLeadingStatusIcon ? dismissFolderWoke : null;
 
   if (isRegularThread) {
+    const outline = variant === "outline";
     const inFolder = inFolderVariant || isGeneralThread;
     const isDimmedRow = canDimRow && (shouldDimIdleThread || props.dimmed === true);
     return (
       <li
         data-thread-item={threadKey}
+        data-sidebar-section={props.section}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
           "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)]",
           inFolder &&
+            !outline &&
             (!isGeneralThread || props.nestedHub?.indentGeneralHost) &&
             "ms-5.5 border-s border-sidebar-border ps-1",
           sortable?.isDragging && "relative z-20",
+          props.followsGroupDrag && "z-20 bg-sidebar",
+          (props.dragInGroup ?? outline) && "ps-5",
+          outline && "relative",
         )}
       >
+        {outline && props.dragInGroup !== false ? (
+          <span
+            aria-hidden
+            className={cn(
+              "pointer-events-none absolute start-3 -top-px bottom-0 w-2",
+              "text-sidebar-foreground",
+              props.activeGroup ? "opacity-40" : "opacity-20",
+            )}
+          >
+            {props.lastInGroup ? null : (
+              <span className="absolute inset-y-0 start-0 w-px bg-current" />
+            )}
+            <span className="absolute start-0 top-0 h-[calc(--spacing(4.5)+1px)] w-full rounded-es border-s border-b border-current" />
+          </span>
+        ) : null}
         <ThreadHoverCardTrigger
           card={detailsTooltip}
           disabled={isRenaming || snoozeMenuOpen || sortable?.isDragging || props.preview}
@@ -2175,11 +2230,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               aria-label={accessibility.label}
               aria-current={accessibility.current}
               data-testid={
-                inFolder
-                  ? "sidebar-row-folder"
-                  : variant === "card"
-                    ? "sidebar-row-card"
-                    : "sidebar-row-slim"
+                outline
+                  ? "sidebar-row-outline"
+                  : inFolder
+                    ? "sidebar-row-folder"
+                    : variant === "card"
+                      ? "sidebar-row-card"
+                      : "sidebar-row-slim"
               }
               aria-busy={isRegeneratingTitle || undefined}
               className={cn(
@@ -2311,6 +2368,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     return (
       <li
         data-thread-item={threadKey}
+        data-sidebar-section={props.section}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(

@@ -116,6 +116,8 @@ describe("V2 preview upgrade", () => {
         [131, "WorkflowRunResultPreviews"],
         [132, "DropCommandReceiptSequenceIndex"],
         [133, "StripStoredToolOutputImageBytes"],
+        [134, "RefreshLinkLabelSearchText"],
+        [135, "ScheduledTaskGateScript"],
         ...g3Migrations,
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
@@ -273,6 +275,8 @@ describe("V2 preview upgrade", () => {
         [131, "WorkflowRunResultPreviews"],
         [132, "DropCommandReceiptSequenceIndex"],
         [133, "StripStoredToolOutputImageBytes"],
+        [134, "RefreshLinkLabelSearchText"],
+        [135, "ScheduledTaskGateScript"],
         ...g3Migrations,
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

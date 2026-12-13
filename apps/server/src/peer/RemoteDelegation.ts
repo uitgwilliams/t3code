@@ -274,6 +274,7 @@ const make = Effect.gen(function* () {
       const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; any failed read is reported as thread not found
             new OrchestratorMcpFailure({
               code: "thread_not_found",
               message: "The calling thread was not found.",
@@ -633,7 +634,9 @@ const make = Effect.gen(function* () {
 
   /**
    * New peers stop the named run and its watch work. Older peers can cancel a queued run
-   * by id, or Stop the thread as before.
+   * (or one too old to be listed that is not the thread's active run) by id, or Stop the
+   * thread as `stopThere` does. A run whose status cannot be read fails the stop rather
+   * than stopping the whole thread.
    */
   const stopTaskThere = (
     scope: ThreadScope,
@@ -656,10 +659,11 @@ const make = Effect.gen(function* () {
             from?.taskOwnedPullRequestWatches === true &&
             from.environmentId === scope.environmentId &&
             from.threadId === scope.thread.threadId;
-          const queued = read.recentRuns.some(
-            (run) => run.runId === runId && run.status === "queued",
-          );
-          if (!scoped && !queued) return stopThere(scope, remote, key, reason);
+          const runScoped =
+            read.recentRuns.find((run) => run.runId === runId)?.status === "queued" ||
+            (read.thread.activeRunId !== runId &&
+              !read.recentRuns.some((run) => run.runId === runId));
+          if (!scoped && !runScoped) return stopThere(scope, remote, key, reason);
           return forwarding
             .interruptThread(scope, remote.environmentId, {
               threadId: remote.threadId,
@@ -958,9 +962,9 @@ const make = Effect.gen(function* () {
       return yield* settled(parentThreadId, taskId);
     }
     if (!isTerminal(waited.status)) return false;
-    // A later run's answer there may be another open follow-up's, or its restart, which no run id
-    // here names; concurrent sends may record here out of their order there. Then this task's
-    // answer is its own run's latest restart, the one waited on.
+    // A peer without `runScopedThreadWait` names the thread's latest answer, which may be another
+    // open follow-up's run or its restart, and no run id here names a restart. While another task
+    // shares the thread, this task's answer is then its own run's latest restart, the one waited on.
     const sharedThread =
       waited.resultRun !== undefined &&
       waited.resultRun.linkedWatchResult !== true &&
@@ -979,7 +983,11 @@ const make = Effect.gen(function* () {
                 DateTime.isGreaterThan(other.completedAt, recordedAt)),
           );
         }),
-      ));
+      )) &&
+      // A lookup that fails is retried with the wait rather than read as an older peer.
+      !(yield* links
+        .resolve(remote.environmentId)
+        .pipe(Effect.map((peer) => peer.capabilities.runScopedThreadWait === true)));
     const resultRun =
       waited.resultRun !== undefined && !sharedThread
         ? waited.resultRun

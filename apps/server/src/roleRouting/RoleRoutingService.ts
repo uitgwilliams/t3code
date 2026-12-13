@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Native execFile and open flags enforce the router read boundary.
+// oxlint-disable effecttsgo/node-builtin-import -- Native execFile and open flags enforce the router read boundary.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";

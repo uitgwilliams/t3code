@@ -42,7 +42,7 @@ import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentU
 import { m } from "../i18n/messages";
 
 const MAX_UPLOADS_PER_ENVIRONMENT = 3;
-const UPLOAD_STALL_MS = 60_000;
+const UPLOAD_STALL_TIMEOUT_MS = 5 * 60_000;
 
 interface AttachmentUploadStore {
   readonly uploadsByImageId: Readonly<Record<string, AttachmentUploadState>>;
@@ -154,24 +154,17 @@ function uploadBytes(input: {
   const xhr = new XMLHttpRequest();
   return new Promise<void>((resolve, reject) => {
     xhr.open("POST", input.url, true);
-    let bytesSent = 0;
     const abort = () => xhr.abort();
-    const onStall = () => {
-      reject(new Error(m(msg("Upload timed out"))));
-      abort();
-    };
-    let timer = setTimeout(onStall, UPLOAD_STALL_MS);
     const cleanup = () => {
-      clearTimeout(timer);
       input.signal.removeEventListener("abort", abort);
     };
+    xhr.timeout = UPLOAD_STALL_TIMEOUT_MS;
     xhr.setRequestHeader("Content-Type", input.mimeType);
+    const startedAt = performance.now();
     xhr.upload.addEventListener("progress", (event) => {
-      if (event.loaded > bytesSent) {
-        bytesSent = event.loaded;
-        clearTimeout(timer);
-        timer = setTimeout(onStall, UPLOAD_STALL_MS);
-      }
+      // `timeout` counts from the start of the request. Moving it forward with each progress
+      // event lets a large file take as long as it needs and still ends one that stops moving.
+      xhr.timeout = Math.ceil(performance.now() - startedAt) + UPLOAD_STALL_TIMEOUT_MS;
       if (event.lengthComputable && event.total > 0) {
         input.onProgress(event.loaded / event.total);
       }
