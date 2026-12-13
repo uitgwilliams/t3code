@@ -157,6 +157,8 @@ function uploadBytes(input: {
     let bytesSent = 0;
     const abort = () => xhr.abort();
     const onStall = () => {
+      cleanup();
+      input.onTransportFailure();
       reject(new Error(m(msg("Upload timed out"))));
       abort();
     };
@@ -186,10 +188,6 @@ function uploadBytes(input: {
     xhr.addEventListener("error", () => {
       input.onTransportFailure();
       reject(new Error(m(msg("Upload failed"))));
-    });
-    xhr.addEventListener("timeout", () => {
-      input.onTransportFailure();
-      reject(new Error(m(msg("Upload timed out"))));
     });
     xhr.addEventListener("abort", () => reject(new Error(m(msg("Upload cancelled")))));
     xhr.addEventListener("loadend", cleanup);

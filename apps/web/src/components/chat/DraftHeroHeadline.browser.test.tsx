@@ -79,4 +79,5 @@ it("starting without a project moves focus to the newly mounted General trigger"
     expect(trigger?.textContent).toBe("General");
     expect(document.activeElement).toBe(trigger);
   });
+  await expect.element(page.getByRole("combobox", { name: "General" })).toHaveFocus();
 });

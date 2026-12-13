@@ -235,7 +235,6 @@ it("allows keyboard Send immediately even when Stop replaced the primary button"
   );
   await using screen = await render(view());
   using _timers = fakeTimers();
-
   await act(() =>
     (
       screen.getByRole("button", { name: "Stop generation" }).element() as HTMLButtonElement

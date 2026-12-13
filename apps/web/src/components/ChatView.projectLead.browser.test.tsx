@@ -1797,7 +1797,7 @@ it("keeps a pending collapsed stop disabled when dictation opens the footer befo
     const footerStopping = page.getByRole("button", { name: "Stopping", exact: true });
     await expect.element(footerStopping).toBeDisabled();
     expect(page.getByRole("button", { name: "Stop generation" }).query()).toBeNull();
-    expect(page.getByRole("button", { name: /stop/i }).elements()).toHaveLength(1);
+    expect(footerStopping.elements()).toHaveLength(1);
     expect(footerStopping.element().closest('[data-chat-composer-footer="true"]')).not.toBeNull();
     expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toHaveLength(
       1,

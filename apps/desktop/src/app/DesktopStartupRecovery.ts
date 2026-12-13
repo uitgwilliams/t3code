@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - Recovery checks the native database with a read-only SQLite connection.
 import * as NodeSqlite from "node:sqlite";
 
 import type { DesktopUpdateState } from "@t3tools/contracts";

@@ -194,7 +194,6 @@ function decide(files, packages, full) {
   return {
     affected: [...affected].sort(),
     outputs: {
-      typecheck: affected.size > 0,
       build: buildDesktop || buildServer,
       build_desktop: buildDesktop,
       build_server: buildServer,

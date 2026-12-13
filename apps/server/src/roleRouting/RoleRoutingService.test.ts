@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - SHA-256 builds an accepted router ranking fixture.
+// oxlint-disable effecttsgo/node-builtin-import -- SHA-256 builds an accepted router ranking fixture.
 import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "@effect/vitest";
@@ -49,18 +49,16 @@ describe("RoleRoutingService", () => {
     Effect.gen(function* () {
       for (const supported of [false, true]) {
         const calls: string[] = [];
-        const result = yield* Effect.gen(function* () {
-          const service = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
-            Effect.sync(() => {
-              calls.push(command);
-              if (command === "capabilities")
-                return { schema: 1, capabilities: supported ? ["show-read-only"] : [] };
-              if (command === "snapshot") return "policy banner\n" + JSON.stringify(show);
-              return null;
-            }),
-          );
-          return yield* service.read;
-        });
+        const service = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
+          Effect.sync(() => {
+            calls.push(command);
+            if (command === "capabilities")
+              return { schema: 1, capabilities: supported ? ["show-read-only"] : [] };
+            if (command === "snapshot") return "policy banner\n" + JSON.stringify(show);
+            return null;
+          }),
+        );
+        const result = yield* service.read;
         expect(calls.includes("snapshot")).toBe(supported);
         expect(result.snapshot).toEqual({
           status: "unavailable",

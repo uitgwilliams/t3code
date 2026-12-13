@@ -1,4 +1,10 @@
-// @effect-diagnostics globalDate:off -- list rows read the wall clock for labels and snooze menus.
+// oxlint-disable effecttsgo/global-date -- list rows read the wall clock for labels and snooze menus.
+import {
+  threadGroupRows,
+  groupRowsEqual,
+  type ThreadGroupRow,
+  adjacentGroupMembers,
+} from "./threadGroups.ts";
 import {
   isListedThreadLineage,
   type EnvironmentId,
@@ -211,42 +217,61 @@ export function resolveThreadListV2SwipeActions(input: {
   };
 }
 
-// Nested keeps iOS menus short: UIKit scrolls a taller menu, and that scroll
-// cancels press-drag-release selection.
+function submenuOrSingle<A extends ThreadListMenuAction>(
+  group: { readonly id: string; readonly title: string; readonly image: string },
+  children: readonly ThreadListMenuGroup<A>[],
+): ThreadListMenuGroup<A>[] {
+  return children.length <= 1 ? [...children] : [{ ...group, subactions: [...children] }];
+}
+
+// Keeps row menus short on both platforms; on iOS a taller menu scrolls and
+// cancels press-drag-release selection, and on Android it covers the screen.
 export function layoutThreadListV2RowMenuActions<A extends ThreadListMenuAction>(
   input: {
-    readonly nested: boolean;
     readonly direct: readonly A[];
-    readonly reorder: readonly A[];
-    readonly pin: readonly A[];
-    readonly secondary: readonly A[];
+    readonly secondary?: readonly A[];
+    readonly organize?: readonly A[];
+    readonly handOff?: readonly A[];
+    readonly trailing?: readonly A[];
+    readonly destructive?: readonly A[];
   },
   resolve: M = mFallback,
 ): ThreadListMenuGroup<A>[] {
-  if (!input.nested) {
-    return [...input.direct, ...input.reorder, ...input.pin, ...input.secondary];
-  }
+  const moreSubactions: ThreadListMenuGroup<A>[] = [
+    ...(input.secondary ?? []),
+    ...submenuOrSingle(
+      {
+        id: "organize-menu",
+        title: resolve(
+          msg({ context: "submenu of thread actions that move or arrange a thread" })`Organize`,
+        ),
+        image: "folder",
+      },
+      input.organize ?? [],
+    ),
+    ...submenuOrSingle(
+      {
+        id: "hand-off-menu",
+        title: resolve(
+          msg({ context: "submenu for moving a thread to another machine or person" })`Hand off`,
+        ),
+        image: "arrow.up.right",
+      },
+      input.handOff ?? [],
+    ),
+    ...(input.trailing ?? []),
+  ];
   return [
     ...input.direct,
-    ...input.pin,
-    {
-      id: "more",
-      title: resolve(msg({ context: "menu that holds more thread actions" })`More`),
-      image: "ellipsis.circle",
-      subactions: [
-        ...(input.reorder.length > 1
-          ? [
-              {
-                id: "arrange-menu",
-                title: resolve(msg({ context: "submenu for reordering threads" })`Arrange`),
-                image: "arrow.up.arrow.down",
-                subactions: [...input.reorder],
-              },
-            ]
-          : input.reorder),
-        ...input.secondary,
-      ],
-    },
+    ...submenuOrSingle(
+      {
+        id: "more",
+        title: resolve(msg({ context: "menu that holds more thread actions" })`More`),
+        image: "ellipsis.circle",
+      },
+      moreSubactions,
+    ),
+    ...(input.destructive ?? []),
   ];
 }
 
@@ -356,12 +381,18 @@ export function getThreadListV2OrderedSection(input: {
   const ordered =
     input.section === "pinned"
       ? sortPinnedThreadsByOrderKey(threads)
-      : sortActiveThreadsByOrderKey(threads);
+      : sortActiveThreadsByOrderKey(threads, undefined, visible);
   const pending =
     input.pendingOrder?.section === input.section
       ? reconcilePendingThreadOrder(input.pendingOrder, ordered)
       : null;
-  return applyPendingThreadOrder(ordered, input.section, pending);
+  // Moves plan against the visible order, which keeps group members together.
+  return [
+    ...adjacentGroupMembers(
+      applyPendingThreadOrder(ordered, input.section, pending),
+      input.section !== "pinned",
+    ),
+  ];
 }
 
 export type ThreadListV2LeadKind = "desk" | "pm";
@@ -390,7 +421,7 @@ export interface ThreadListV2ProjectFolder {
   readonly canShowLess: boolean;
 }
 
-function resolveProjectFolderDot(
+export function resolveProjectFolderDot(
   threads: ReadonlyArray<ThreadListRowStatusInput>,
 ): ProjectFolderDot | null {
   let hasFailed = false;
@@ -464,6 +495,7 @@ export function buildProjectFolderSections(input: {
 export interface ThreadListV2Item {
   readonly leadKind?: ThreadListV2LeadKind;
   readonly pmInactive?: boolean;
+  readonly outline?: ThreadGroupRow | undefined;
   readonly thread: EnvironmentThreadShell;
   readonly variant: ThreadListV2Variant;
   readonly snoozed: boolean;
@@ -749,6 +781,7 @@ export function threadListV2ListItemsAreEqual<P extends ThreadListPendingTask>(
         previous.type === "v2-thread" &&
         previous.key === item.key &&
         previous.item.thread === item.item.thread &&
+        groupRowsEqual(previous.item.outline, item.item.outline) &&
         previous.item.variant === item.item.variant &&
         previous.item.leadKind === item.item.leadKind &&
         previous.item.pmInactive === item.item.pmInactive &&
@@ -1117,15 +1150,17 @@ export function buildThreadListV2Items(input: {
   const leadThreads = new Set(leadItems.map(({ thread }) => thread));
   const withoutLeads = (threads: readonly EnvironmentThreadShell[]) =>
     leadThreads.size ? threads.filter((thread) => !leadThreads.has(thread)) : threads;
-  const orderedPinned = applyPendingThreadOrder(
-    withoutLeads(partition.pinnedThreads),
-    "pinned",
-    pending,
+  // A pending reorder can split a group, so its members are put back together.
+  const orderedPinned = adjacentGroupMembers(
+    applyPendingThreadOrder(withoutLeads(partition.pinnedThreads), "pinned", pending),
   );
   const orderedActive =
     projectFolders !== null || workingShelfEnabled
       ? withoutLeads(partition.activeThreads)
-      : applyPendingThreadOrder(withoutLeads(partition.activeThreads), "active", pending);
+      : adjacentGroupMembers(
+          applyPendingThreadOrder(withoutLeads(partition.activeThreads), "active", pending),
+          true,
+        );
   const selectedThreadKey = input.selectedThreadKey ?? null;
   const shelves = deriveThreadListShelves({
     workingThreads: withoutLeads(partition.workingThreads),
@@ -1145,11 +1180,16 @@ export function buildThreadListV2Items(input: {
   const push = (
     threads: ReadonlyArray<EnvironmentThreadShell>,
     shape: Pick<ThreadListV2Item, "variant" | "snoozed" | "pinned">,
+    loaded = threads,
   ) => {
+    const outlines = shape.variant === "folder" ? null : threadGroupRows(threads, loaded);
     for (const thread of threads) {
       items.push({
         thread,
+        outline: outlines?.get(thread),
         ...shape,
+        // A pinned group brings its unpinned members into Pinned.
+        pinned: shape.pinned && thread.pinnedAt != null,
         wokeAt: shape.variant !== "slim" ? resolveThreadListV2WokeAt(thread, { now }) : null,
         isLast: false,
       });
@@ -1174,7 +1214,11 @@ export function buildThreadListV2Items(input: {
   const snoozedShelfHeaderIndex = shelves.snoozedCount > 0 ? items.length : null;
   push(shelves.visibleSnoozedThreads, { variant: "slim", snoozed: true, pinned: false });
   const settledShelfHeaderIndex = shelves.settledCount > 0 ? items.length : null;
-  push(shelves.renderedSettledThreads, { variant: "slim", snoozed: false, pinned: false });
+  push(
+    shelves.renderedSettledThreads,
+    { variant: "slim", snoozed: false, pinned: false },
+    partition.settledThreads,
+  );
   const last = items.at(-1);
   if (last) {
     items[items.length - 1] = { ...last, isLast: true };

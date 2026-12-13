@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - SQLite must be opened with native read-only flags.
 import * as NodeSqlite from "node:sqlite";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";

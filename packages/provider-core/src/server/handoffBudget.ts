@@ -31,11 +31,14 @@ export function latestNativeContextUsage(
   const turnRun = (turn: OrchestrationV2ThreadProjection["providerTurns"][number]) => {
     if (turn.providerThreadId !== providerThread.id || turn.runAttemptId === null) return undefined;
     const attempt = attempts.get(turn.runAttemptId);
-    return attempt?.nativeThreadId === nativeId &&
-      attempt.providerThreadId === providerThread.id &&
-      attempt.rootNodeId === turn.nodeId
-      ? runs.get(attempt.runId)
-      : undefined;
+    if (
+      attempt?.nativeThreadId !== nativeId ||
+      attempt.providerThreadId !== providerThread.id ||
+      attempt.rootNodeId !== turn.nodeId
+    )
+      return undefined;
+    const run = runs.get(attempt.runId);
+    return run === undefined || run.status === "rolled_back" ? undefined : run;
   };
   let resetOrdinal = -Infinity;
   for (const turn of projection.providerTurns) {
