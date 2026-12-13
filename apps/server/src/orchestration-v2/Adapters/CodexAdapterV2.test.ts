@@ -11228,9 +11228,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ],
       });
       const configReads: Array<unknown> = [];
+      const resumeRequests: Array<unknown> = [];
       const harness = yield* makeCodexReplayHarness(transcript, undefined, (method, params) =>
         Effect.sync(() => {
           if (method === "config/read") configReads.push(params);
+          if (method === "thread/resume") resumeRequests.push(params);
         }),
       );
       const now = yield* DateTime.now;
@@ -11251,7 +11253,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
       const snapshot = yield* harness.runtime.rollbackThread({
         providerThread: harness.providerThread,
-        runtimePolicy: { ...CODEX_TEST_RUNTIME_POLICY, cwd: "/archived-project" },
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
         target: {
           type: "provider_turn",
           checkpointId: CheckpointId.make("checkpoint-archived-rollback"),
@@ -11263,8 +11265,18 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
       assert.equal(snapshot.providerThread.nativeThreadRef?.nativeId, nativeThreadId);
       assert.deepEqual(snapshot.providerThread.nativeConversationHeadRef, firstTurn.nativeTurnRef);
-      // The resume reads the servers of the thread's own project.
+      // The resume reads the servers and cwd of the thread's own saved project while preserving sandbox policy.
       assert.deepEqual(configReads.at(-1), { cwd: "/archived-project", includeLayers: false });
+      assert.deepEqual(resumeRequests.at(-1), {
+        threadId: nativeThreadId,
+        excludeTurns: true,
+        sandbox: "danger-full-access",
+        cwd: "/archived-project",
+        config: {
+          ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+          "shell_environment_policy.set.T3CODE_THREAD_ID": harness.threadId,
+        },
+      });
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 

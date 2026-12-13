@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId, ScheduledTaskId } from "@t3tools/contracts";
 
 import { Provider, Story, Thread } from "../Story.ts";
 
@@ -139,4 +139,54 @@ describe("Spec: Provider Switch & Context Handoff", () => {
       );
     },
   );
+
+  it.effect("resumes the user's session after a scheduled fresh run on another provider", () => {
+    const t1 = Thread.ref("scheduled-other-provider");
+    const claudeNativeThreadId = `native:claude:${t1}`;
+    return story(
+      Story.when(Thread.create(t1, { modelSelection: claudeModel })),
+      Story.when(Thread.queue(t1, "user-first", { modelSelection: claudeModel })),
+      Story.turnStarts(t1, "user-first", {
+        provider: claude,
+        model: claudeModel.model,
+        nativeThreadId: claudeNativeThreadId,
+      }),
+      Story.emit(Provider.assistantMessage(t1, "Claude first answer")),
+      Story.emit(Provider.turnCompleted(t1)),
+
+      // A scheduled fresh run executes on Codex as a side conversation.
+      Story.when(
+        Thread.queue(t1, "scheduled", {
+          modelSelection: codexModel,
+          scheduledTaskId: ScheduledTaskId.make("scheduled-other-provider"),
+          freshContext: true,
+        }),
+      ),
+      Story.call(claude.unloadThread, { threadId: t1 }),
+      Story.succeed(claude.unloadThread),
+      Story.turnStarts(t1, /scheduled/, {
+        provider: codex,
+        model: codexModel.model,
+      }),
+      Story.emit(Provider.assistantMessage(t1, "Codex scheduled answer")),
+      Story.emit(Provider.turnCompleted(t1)),
+
+      // Returning to Claude resumes the user's session rather than replacing it with a handoff.
+      Story.when(Thread.queue(t1, "user-second", { modelSelection: claudeModel })),
+      Story.turnStarts(t1, "user-second", {
+        provider: claude,
+        model: claudeModel.model,
+        nativeThreadId: claudeNativeThreadId,
+      }),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["completed", "completed", "completed"]),
+      Story.projection(t1, (p) => {
+        const claudeThread = p.providerThreads.find(
+          (thread) => thread.providerInstanceId === claudeModel.instanceId,
+        );
+        assert.equal(claudeThread?.nativeThreadRef?.nativeId, claudeNativeThreadId);
+        assert.isEmpty(p.contextHandoffs);
+      }),
+    );
+  });
 });

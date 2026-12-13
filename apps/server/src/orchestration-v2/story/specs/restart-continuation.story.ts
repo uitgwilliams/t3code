@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import { ProviderInstanceId, ScheduledTaskId } from "@t3tools/contracts";
 
 import { Provider, Story, Thread } from "../Story.ts";
 
@@ -26,6 +27,10 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
         Story.emit(Provider.turnCompleted(t1)),
 
         Story.runs(t1, ["cancelled", "completed"]),
+        Story.projection(t1, (p) => {
+          const continuation = p.messages.find((m) => m.id === p.runs[1]?.userMessageId);
+          assert.isUndefined(continuation?.preserveThreadModelSelection);
+        }),
       );
     },
   );
@@ -123,4 +128,79 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
       }),
     );
   });
+
+  it.effect(
+    "discovers and continues an interrupted scheduled run on its routed provider instance while preserving the thread's model selection",
+    () => {
+      const claudeModel = {
+        instanceId: ProviderInstanceId.make("claude"),
+        model: "claude-sonnet-4-6",
+      };
+      const routedCodexModel = {
+        instanceId: ProviderInstanceId.make("codexRouted"),
+        model: "gpt-6-routed",
+      };
+      const routedAutoContinueStory = Story.make({
+        name: "restart-continuation-routed-on",
+        continueThreadsAfterServerUpdate: true,
+        defaultModel: claudeModel,
+        providers: {
+          claude: { driver: "claudeAgent" },
+          codexRouted: { driver: "codex" },
+        },
+      });
+      const { codexRouted } = routedAutoContinueStory.providers;
+      const t1 = Thread.ref("restart-routed-schedule");
+      return routedAutoContinueStory(
+        Story.when(Thread.create(t1, { modelSelection: claudeModel })),
+        Story.when(
+          Thread.send(t1, "Run scheduled task", {
+            modelSelection: routedCodexModel,
+            scheduledTaskId: ScheduledTaskId.make("schedule:routed-restart"),
+            preserveThreadModelSelection: true,
+          }),
+        ),
+        Story.turnStarts(t1, /Run scheduled task/, {
+          provider: codexRouted,
+          model: routedCodexModel.model,
+        }),
+        Story.projection(t1, (p) => {
+          assert.deepEqual(p.thread.modelSelection, claudeModel);
+          assert.equal(p.thread.providerInstanceId, claudeModel.instanceId);
+          assert.equal(p.runs[0]?.providerInstanceId, routedCodexModel.instanceId);
+        }),
+
+        // Server restarts while the routed scheduled run is active on another provider instance.
+        Story.reconcile("startup"),
+        Story.turnStarts(t1, undefined, {
+          provider: codexRouted,
+          model: routedCodexModel.model,
+        }),
+        Story.projection(t1, (p) => {
+          assert.deepEqual(p.thread.modelSelection, claudeModel);
+          assert.equal(p.thread.providerInstanceId, claudeModel.instanceId);
+          assert.deepEqual(p.runs[1]?.modelSelection, routedCodexModel);
+          const continuation = p.messages.find((m) => m.id === p.runs[1]?.userMessageId);
+          assert.strictEqual(continuation?.preserveThreadModelSelection, true);
+        }),
+
+        // A second restart still discovers and continues on the routed provider instance.
+        Story.advance("1 second"),
+        Story.reconcile("startup"),
+        Story.turnStarts(t1, undefined, {
+          provider: codexRouted,
+          model: routedCodexModel.model,
+        }),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["cancelled", "cancelled", "completed"]),
+        Story.projection(t1, (p) => {
+          assert.deepEqual(p.thread.modelSelection, claudeModel);
+          assert.equal(p.thread.providerInstanceId, claudeModel.instanceId);
+          assert.deepEqual(p.runs[2]?.modelSelection, routedCodexModel);
+          const continuation = p.messages.find((m) => m.id === p.runs[2]?.userMessageId);
+          assert.strictEqual(continuation?.preserveThreadModelSelection, true);
+        }),
+      );
+    },
+  );
 });

@@ -10802,19 +10802,26 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 });
               }
               // thread/revert requires the thread loaded in this app-server; resume after restart or idle release.
+              // Resume with the thread's saved cwd when known so project MCP servers match the loaded session.
               if (!loaded) {
                 const mcpServerNames = yield* readMcpServerNames(
-                  threadInput.runtimePolicy?.cwd ?? cwd,
+                  cwd ?? threadInput.runtimePolicy?.cwd,
                 );
                 const asyncCompaction = yield* backgroundCompactionEnabled;
+                const resumeRuntimePolicy =
+                  threadInput.runtimePolicy === undefined
+                    ? undefined
+                    : cwd === undefined
+                      ? threadInput.runtimePolicy
+                      : { ...threadInput.runtimePolicy, cwd };
                 yield* resumeNativeThread(threadId, {
                   backgroundCompaction: asyncCompaction,
                   threadId: threadInput.providerThread.appThreadId,
                   mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
                   mcpServerNames,
-                  ...(threadInput.runtimePolicy === undefined
+                  ...(resumeRuntimePolicy === undefined
                     ? {}
-                    : { runtimePolicy: threadInput.runtimePolicy }),
+                    : { runtimePolicy: resumeRuntimePolicy }),
                 });
               }
               const response = yield* ensureInitialized.pipe(

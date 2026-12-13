@@ -179,7 +179,11 @@ export const reconcile = (
 export const turnStarts = (
   threadId: ThreadId,
   text?: string | RegExp,
-  options: { readonly provider?: ProviderOps; readonly model?: string } = {},
+  options: {
+    readonly provider?: ProviderOps;
+    readonly model?: string;
+    readonly nativeThreadId?: string | RegExp;
+  } = {},
 ): ReadonlyArray<Step> => {
   const { startTurn } = options.provider ?? anyProvider;
   return [
@@ -187,6 +191,7 @@ export const turnStarts = (
       threadId,
       ...(text === undefined ? {} : { text }),
       ...(options.model === undefined ? {} : { model: options.model }),
+      ...(options.nativeThreadId === undefined ? {} : { nativeThreadId: options.nativeThreadId }),
     }),
     succeed(startTurn),
     emit(ProviderEvents.turnRunning(threadId)),
