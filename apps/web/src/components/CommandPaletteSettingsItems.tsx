@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { mFallback, useGT, useMessages } from "gt-react";
 import { SettingsIcon } from "lucide-react";
@@ -8,7 +9,10 @@ import {
   SETTINGS_NAV_LABELS,
   SETTINGS_SECTION_LABELS,
 } from "./settings/settingsSearch";
-import { useAvailableSettingsSearchItems } from "./settings/useAvailableSettingsSearchItems";
+import {
+  useAvailableSettingsSearchItems,
+  useRolesDestination,
+} from "./settings/useAvailableSettingsSearchItems";
 
 const NO_SETTINGS_ITEMS: ReadonlyArray<CommandPaletteActionItem> = [];
 
@@ -19,12 +23,14 @@ const NO_SETTINGS_ITEMS: ReadonlyArray<CommandPaletteActionItem> = [];
  */
 export function useCommandPaletteSettingsItems(
   searching: boolean,
+  activeEnvironmentId?: EnvironmentId,
 ): ReadonlyArray<CommandPaletteActionItem> {
   const gt = useGT();
   const messages = useMessages();
   const navigate = useNavigate();
   const pathname = useLocation({ select: (location) => location.pathname });
-  const availableSettingsSearchItems = useAvailableSettingsSearchItems();
+  const roles = useRolesDestination(activeEnvironmentId);
+  const availableSettingsSearchItems = useAvailableSettingsSearchItems(roles.supported);
   if (!searching) return NO_SETTINGS_ITEMS;
   return settingsForThisPlatform(availableSettingsSearchItems).map((item) => ({
     kind: "action",
@@ -43,6 +49,7 @@ export function useCommandPaletteSettingsItems(
     run: async () => {
       await navigate({
         to: item.to,
+        ...(item.to === "/settings/roles" ? { search: roles.search } : {}),
         hash: item.targetId ?? item.id,
         replace: pathname === item.to,
         hashScrollIntoView: false,

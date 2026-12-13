@@ -183,6 +183,7 @@ vi.mock("../state/query", async (original) => ({
   },
 }));
 vi.mock("./settings/useAvailableSettingsSearchItems", () => ({
+  useRolesDestination: () => ({ supported: false, search: {} }),
   useAvailableSettingsSearchItems: () => [],
 }));
 

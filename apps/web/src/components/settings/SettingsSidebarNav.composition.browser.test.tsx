@@ -15,6 +15,7 @@ function setup(items: ReadonlyArray<SettingsSearchItem> = [THEME_ITEM]) {
 }
 
 vi.mock("./useAvailableSettingsSearchItems", () => ({
+  useRolesDestination: () => ({ supported: false, search: {} }),
   useAvailableSettingsSearchItems: () => settingsSearch.items,
   useHasSecretProvidersEnvironment: () => false,
   useHasMcpGatewayEnvironment: () => false,
