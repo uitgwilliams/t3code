@@ -194,11 +194,7 @@ describe("buildProjectGroups", () => {
       },
       bracketed,
     );
-    expect(groups.map((group) => group.label)).toEqual([
-      "[No project]",
-      "Sketches",
-      "[No project]",
-    ]);
+    expect(groups.map((group) => group.label)).toEqual(["[General]", "Sketches", "[General]"]);
   });
 
   it("preserves every physical clone as a selectable member in repository modes", () => {
