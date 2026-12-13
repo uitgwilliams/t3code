@@ -113,7 +113,11 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
       </SettingsScopeNotice>
     );
   }
-  if (SETTINGS_DEVICE_ONLY_PATHS.has(pathname) || pathname === "/settings/projects") {
+  if (
+    SETTINGS_DEVICE_ONLY_PATHS.has(pathname) ||
+    pathname === "/settings/projects" ||
+    pathname === "/settings/roles"
+  ) {
     return children;
   }
   if (scope.kind === "unavailable")
@@ -182,11 +186,19 @@ function SettingsRouteLayout() {
   const navigate = Route.useNavigate();
   const router = useRouter();
   const pathname = useRenderedSettingsPathname();
+  const rolesEnvironment = useLocation({
+    select: (location) =>
+      pathname === "/settings/roles" && typeof location.search.env === "string"
+        ? location.search.env
+        : undefined,
+  });
+  const scopeSearch = rolesEnvironment === undefined ? rawSearch : { machine: rolesEnvironment };
   return (
     <SettingsScopeProvider
-      search={rawSearch}
+      search={scopeSearch}
       singleEnvironment={
         pathname === "/settings/providers" ||
+        pathname === "/settings/roles" ||
         pathname === "/settings/secrets" ||
         pathname === "/settings/tools"
       }

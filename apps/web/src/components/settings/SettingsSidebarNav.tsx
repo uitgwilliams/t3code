@@ -66,6 +66,7 @@ import {
   useAvailableSettingsSearchItems,
   useHasMcpGatewayEnvironment,
   useHasSecretProvidersEnvironment,
+  useRolesDestination,
 } from "./useAvailableSettingsSearchItems";
 import { handleSettingsSectionKeyDown } from "./settingsSectionNavigation";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
@@ -106,6 +107,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/keybindings": KeyboardIcon,
   "/settings/snap-shot": SnapShotIcon,
   "/settings/providers": BotIcon,
+  "/settings/roles": ShieldCheckIcon,
   "/settings/tools": PlugIcon,
   "/settings/threads": MessagesSquareIcon,
   "/settings/browser": GlobeIcon,
@@ -151,10 +153,12 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const [compactSearchOpen, setCompactSearchOpen] = useState(false);
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const [scrollActiveResult, setScrollActiveResult] = useState(true);
-  const searchableItems = useAvailableSettingsSearchItems();
+  const roles = useRolesDestination();
+  const searchableItems = useAvailableSettingsSearchItems(roles.supported);
   const navGroups = settingsNavGroups(
     useHasSecretProvidersEnvironment(),
     useHasMcpGatewayEnvironment(),
+    roles.supported,
   );
   const results = searchSettings(query, searchableItems, m);
   const isSearching = query.trim().length > 0;
@@ -214,6 +218,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const handleSectionClick = (to: SettingsPath) => {
     void navigate({
       to,
+      ...(to === "/settings/roles" ? { search: roles.search } : {}),
       hash: "",
       replace: true,
       hashScrollIntoView: false,
@@ -236,6 +241,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     }
     void navigate({
       to: item.to,
+      ...(item.to === "/settings/roles" ? { search: roles.search } : {}),
       hash: targetId,
       replace: true,
       hashScrollIntoView: false,

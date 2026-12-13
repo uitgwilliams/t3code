@@ -267,6 +267,11 @@ function useSettingsIndexSections(): SettingsListSection[] {
       title: gt`Agents`,
       rows: [
         serverPage("SettingsProviderAccounts", "person.crop.circle", gt`Providers`),
+        ...(selectedTargets.some(
+          (entry) => entry.serverConfig.environment.capabilities.roleRouting?.read === true,
+        )
+          ? [page("SettingsRoles", "person.2", gt`Roles`)]
+          : []),
         serverPage("SettingsThreads", "text.bubble", gt`Threads`),
         page("SettingsScheduledTasks", "clock", gt`Scheduled tasks`),
       ],

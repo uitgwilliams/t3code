@@ -37,6 +37,7 @@ import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { managedUpdateMirror, readUpdateMirror } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as RoleRouting from "../roleRouting/RoleRoutingService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
 import { isWsl, resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
@@ -203,6 +204,7 @@ const makeIdentity = Effect.gen(function* () {
 
 /** @public */
 export const make = Effect.gen(function* () {
+  const roleRouting = yield* RoleRouting.RoleRoutingService;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig.ServerConfig;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
@@ -421,10 +423,13 @@ export const make = Effect.gen(function* () {
           updateMirrorChanges: SubscriptionRef.changes(updateMirror),
         }),
     getDescriptor: Effect.gen(function* () {
-      const [{ label: machineLabel, machine }, { agentActivityPublishing, alwaysOn }, name] =
-        yield* Effect.all([Fiber.join(hostMetadataFiber), runtimeFields, environmentName], {
-          concurrency: "unbounded",
-        });
+      const [{ label: machineLabel, machine }, { agentActivityPublishing, alwaysOn }, name, roles] =
+        yield* Effect.all(
+          [Fiber.join(hostMetadataFiber), runtimeFields, environmentName, roleRouting.capabilities],
+          {
+            concurrency: "unbounded",
+          },
+        );
       return {
         ...baseDescriptor,
         label: name || machineLabel,
@@ -434,7 +439,11 @@ export const make = Effect.gen(function* () {
           ...(machine === null ? {} : { machine }),
         },
         ...(alwaysOn === undefined ? {} : { alwaysOn }),
-        capabilities: { ...baseDescriptor.capabilities, agentActivityPublishing },
+        capabilities: {
+          ...baseDescriptor.capabilities,
+          agentActivityPublishing,
+          ...(roles.read ? { roleRouting: roles } : {}),
+        },
       };
     }),
   });
@@ -443,6 +452,6 @@ export const make = Effect.gen(function* () {
 export const layerIdentity = Layer.effect(ServerEnvironmentIdentity, makeIdentity);
 
 export const layer = Layer.effect(ServerEnvironment, make).pipe(
-  Layer.provideMerge(layerIdentity),
+  Layer.provideMerge(Layer.merge(layerIdentity, RoleRouting.layer)),
   Layer.provide(Layer.merge(ProcessRunner.layer, FetchHttpClient.layer)),
 );

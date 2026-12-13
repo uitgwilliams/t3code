@@ -1,0 +1,203 @@
+// @effect-diagnostics nodeBuiltinImport:off - Compare stored audit values in memory before projecting counts.
+import {
+  CORE_ROUTING_ROLES,
+  OPENCODE_ROUTING_ROLES,
+  RoleRoutingCatalogEntry,
+  RoleRoutingHistoryEntry,
+  RoleRoutingLadder,
+  RoleRoutingRules,
+  RoleRoutingScope,
+  type RoleRoutingView,
+} from "@t3tools/contracts";
+import * as NodeUtil from "node:util";
+import * as Schema from "effect/Schema";
+import * as DateTime from "effect/DateTime";
+
+export const record = (value: unknown): Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+
+const hash = /^[a-f0-9]{64}$/;
+const readScope = Schema.decodeUnknownOption(RoleRoutingScope);
+const readRules = Schema.decodeUnknownOption(RoleRoutingRules);
+const readHistoryEntry = Schema.decodeUnknownOption(RoleRoutingHistoryEntry);
+const readCatalogEntry = Schema.decodeUnknownOption(RoleRoutingCatalogEntry);
+const readLadder = Schema.decodeUnknownOption(RoleRoutingLadder);
+
+export const formatEastern = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  dateStyle: "medium",
+  timeStyle: "long",
+});
+
+export function projectSnapshot(
+  value: unknown,
+  boards: ReadonlyMap<string, string> | null,
+): RoleRoutingView["snapshot"] {
+  const invalidResponse = { status: "unavailable", reason: "invalid-response" } as const;
+  const data = record(value);
+  if (
+    data.schema !== 1 ||
+    data.readOnly !== true ||
+    typeof data.revision !== "number" ||
+    !Number.isSafeInteger(data.revision) ||
+    data.revision < 0
+  )
+    return invalidResponse;
+  const rawScopes = record(data.scopes);
+  const scopes: RoleRoutingScope[] = [];
+  const projectOrchestrator = record(record(rawScopes.project).resolved).orchestrator;
+  const strategy = record(projectOrchestrator).strategy;
+  const cutover = strategy === "codex-coordinator-recovery" || strategy === "neon-then-codex";
+  for (const [id, raw] of Object.entries(rawScopes)) {
+    const entry = record(raw);
+    const resolved = { ...record(entry.resolved) };
+    for (const role of OPENCODE_ROUTING_ROLES) {
+      const targets = resolved[role];
+      if (Array.isArray(targets)) {
+        resolved[role] = targets.map((input: unknown) => {
+          const { provider, model, effort } = record(input);
+          return { provider, model, variant: effort };
+        });
+      }
+    }
+    const rules = readRules(resolved);
+    if (
+      rules._tag === "None" ||
+      CORE_ROUTING_ROLES.some((role) => rules.value[role] === undefined) ||
+      typeof entry.roles_sha256 !== "string" ||
+      !hash.test(entry.roles_sha256)
+    )
+      return invalidResponse;
+    const label = boards?.get(id);
+    const scope = readScope({
+      id,
+      ...(label ? { label } : {}),
+      source: entry.source === "inherited" ? "inherited-project" : entry.source,
+      preset: entry.preset,
+      hashPrefix: entry.roles_sha256.slice(0, 8),
+      inheritsCoordinator:
+        entry.source === "explicit-board-snapshot" &&
+        cutover &&
+        !Object.hasOwn(record(entry.overrides), "orchestrator"),
+      rules: rules.value,
+    });
+    if (scope._tag === "None") return invalidResponse;
+    scopes.push(scope.value);
+  }
+  if (!scopes.some((scope) => scope.id === "general")) return invalidResponse;
+  const projects = scopes.find((scope) => scope.id === "project");
+  if (projects && boards) {
+    for (const [id, label] of boards) {
+      if (!Object.hasOwn(rawScopes, id)) {
+        scopes.push({ ...projects, id, label, source: "inherited-project" });
+      }
+    }
+  }
+
+  const rawDesk = record(data.desk);
+  const deskScope = scopes.find(
+    (scope) =>
+      scope.id === rawDesk.scope &&
+      record(rawScopes[scope.id]).roles_sha256 === rawDesk.roles_sha256,
+  );
+  const general = scopes.find((scope) => scope.id === "general");
+  const derivedDesk =
+    data.desk === undefined && data.host === "server"
+      ? cutover && !Object.hasOwn(record(record(rawScopes.general).overrides), "orchestrator")
+        ? projects
+        : general
+      : undefined;
+  const deskSource = deskScope ?? derivedDesk;
+  const desk = deskSource && { scope: deskSource.id, hashPrefix: deskSource.hashPrefix };
+  return {
+    status: "available",
+    revision: data.revision,
+    handEdited: data.handEdited === true,
+    invalid: Array.isArray(data.reasons) && data.reasons.includes("roles-invalid"),
+    scopes,
+    ...(desk ? { desk } : {}),
+  };
+}
+
+export function projectHistory(value: unknown): RoleRoutingView["history"] {
+  const rows = record(value).history;
+  if (!Array.isArray(rows)) return null;
+  return rows.flatMap((entry: unknown) => {
+    const row = record(entry);
+    if (
+      row.event !== "prepare" ||
+      row.file !== "config" ||
+      row.scope === "rank" ||
+      typeof row.at !== "number" ||
+      DateTime.make(row.at * 1000)._tag === "None"
+    )
+      return [];
+    const diff = record(row.diff);
+    const from = record(diff.from);
+    const to = record(diff.to);
+    const previous = record(from.overrides);
+    const next = record(to.overrides);
+    const overrides = { added: 0, changed: 0, cleared: 0 };
+    for (const role of [...CORE_ROUTING_ROLES, ...OPENCODE_ROUTING_ROLES]) {
+      if (!Object.hasOwn(previous, role) && Object.hasOwn(next, role)) overrides.added++;
+      else if (Object.hasOwn(previous, role) && !Object.hasOwn(next, role)) overrides.cleared++;
+      else if (!NodeUtil.isDeepStrictEqual(previous[role], next[role])) overrides.changed++;
+    }
+    const isPreset = (preset: unknown) => preset === "current" || preset === "neon-orch";
+    const presetChange =
+      isPreset(from.preset) && isPreset(to.preset) && from.preset !== to.preset
+        ? { from: from.preset, to: to.preset }
+        : undefined;
+    const decoded = readHistoryEntry({
+      auditId: row.id,
+      scope: row.scope,
+      revision: row.revision,
+      actorKind: row.actor,
+      timestampEt: formatEastern.format(row.at * 1000),
+      operationSummary:
+        diff.from === null
+          ? "created"
+          : diff.to === null
+            ? "cleared"
+            : presetChange
+              ? "preset"
+              : "updated",
+      ...(presetChange ? { presetChange } : {}),
+      overrides,
+    });
+    return decoded._tag === "Some" ? [decoded.value] : [];
+  });
+}
+
+export function projectCatalog(value: unknown): RoleRoutingView["catalog"] {
+  const { tiers, sources } = record(value);
+  if (!Object.hasOwn(record(tiers), "codex") && !Object.hasOwn(record(tiers), "claude"))
+    return null;
+  return (["codex", "claude"] as const).flatMap((provider) => {
+    const reportedSource = record(sources)[provider];
+    const source =
+      reportedSource === "builtin"
+        ? "builtin"
+        : typeof reportedSource === "string" && reportedSource.startsWith("/")
+          ? "live"
+          : "unavailable";
+    return Object.entries(record(record(tiers)[provider])).flatMap(([tier, model]) => {
+      const decoded = readCatalogEntry({ provider, tier, model, source });
+      return decoded._tag === "Some" ? [decoded.value] : [];
+    });
+  });
+}
+
+export function projectLadders(value: unknown): RoleRoutingView["ladders"] {
+  const ladders = record(value).ladders;
+  if (!Object.hasOwn(record(ladders), "codex") && !Object.hasOwn(record(ladders), "claude"))
+    return null;
+  return (["codex", "claude"] as const).flatMap((provider) =>
+    Object.entries(record(record(ladders)[provider])).flatMap(([kind, rungs]) => {
+      const decoded = readLadder({ provider, class: kind, rungs });
+      return decoded._tag === "Some" ? [decoded.value] : [];
+    }),
+  );
+}

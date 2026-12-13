@@ -28,6 +28,7 @@ export type SettingsPath =
   | "/settings/keybindings"
   | "/settings/snap-shot"
   | "/settings/providers"
+  | "/settings/roles"
   | "/settings/tools"
   | "/settings/threads"
   | "/settings/browser"
@@ -68,6 +69,7 @@ export interface SettingsSearchItem {
   readonly cloudOnly?: boolean;
   readonly environmentOnly?: boolean;
   readonly providerSettingsOnly?: boolean;
+  readonly roleRoutingOnly?: boolean;
   readonly localBackendManagementOnly?: boolean;
   readonly localEnvironmentOnly?: boolean;
   readonly primaryEnvironmentOnly?: boolean;
@@ -86,6 +88,7 @@ export interface SettingsSearchAvailability {
   readonly hasCloudPublicConfig: boolean;
   readonly hasEnvironment: boolean;
   readonly hasProviderSettingsEnvironment: boolean;
+  readonly hasRolesEnvironment?: boolean;
   readonly canManageLocalBackend: boolean;
   readonly isWslSettingsRowVisible: boolean;
   readonly hasThreadAutoSettlement: boolean;
@@ -110,6 +113,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/keybindings": msg("Keybindings"),
   "/settings/snap-shot": msg("SnapShots"),
   "/settings/providers": msg("Providers"),
+  "/settings/roles": msg("Roles"),
   "/settings/threads": msg("Threads"),
   "/settings/browser": msg("Browser"),
   "/settings/devices": msg("Devices"),
@@ -159,6 +163,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
     heading: msg("Agents"),
     paths: [
       "/settings/providers",
+      "/settings/roles",
       "/settings/tools",
       "/settings/threads",
       "/settings/browser",
@@ -188,25 +193,26 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
 export function settingsNavGroups(
   hasSecretProvidersEnvironment: boolean,
   hasMcpGatewayEnvironment: boolean,
+  hasRolesEnvironment = false,
 ) {
-  return NAV_GROUPS_BY_AVAILABILITY[
-    `${hasSecretProvidersEnvironment ? 1 : 0}${hasMcpGatewayEnvironment ? 1 : 0}`
-  ]!;
+  const key =
+    Number(hasSecretProvidersEnvironment) * 4 +
+    Number(hasMcpGatewayEnvironment) * 2 +
+    Number(hasRolesEnvironment);
+  return NAV_GROUPS_BY_AVAILABILITY[key]!;
 }
 
-const navGroupsWithout = (hidden: ReadonlySet<string>) =>
+const NAV_GROUPS_BY_AVAILABILITY = Array.from({ length: 8 }, (_, flags) =>
   ALL_SETTINGS_NAV_GROUPS.map((group) => ({
     ...group,
-    paths: group.paths.filter((path) => !hidden.has(path)),
-  }));
-
-/** Built once per combination, so the sidebar gets a stable list. */
-const NAV_GROUPS_BY_AVAILABILITY: Readonly<Record<string, ReturnType<typeof navGroupsWithout>>> = {
-  "11": navGroupsWithout(new Set()),
-  "10": navGroupsWithout(new Set(["/settings/tools"])),
-  "01": navGroupsWithout(new Set(["/settings/secrets"])),
-  "00": navGroupsWithout(new Set(["/settings/secrets", "/settings/tools"])),
-};
+    paths: group.paths.filter(
+      (path) =>
+        (path !== "/settings/secrets" || (flags & 4) !== 0) &&
+        (path !== "/settings/tools" || (flags & 2) !== 0) &&
+        (path !== "/settings/roles" || (flags & 1) !== 0),
+    ),
+  })),
+);
 
 export function keybindingSearchAnchorId<Command extends KeybindingCommand>(command: Command) {
   return `keybinding-${command}` as const;
@@ -1183,6 +1189,62 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "roles",
+    title: msg("Roles"),
+    to: "/settings/roles",
+    targetId: "roles",
+    roleRoutingOnly: true,
+  },
+  {
+    id: "roles-history",
+    title: msg("Roles · Config History"),
+    to: "/settings/roles",
+    targetId: "history",
+    roleRoutingOnly: true,
+  },
+  {
+    id: "roles-orchestrator",
+    title: msg("Roles · Orchestrator"),
+    to: "/settings/roles",
+    targetId: "role-orchestrator",
+    roleRoutingOnly: true,
+  },
+  {
+    id: "roles-worker",
+    title: msg("Roles · Worker"),
+    to: "/settings/roles",
+    targetId: "role-worker",
+    roleRoutingOnly: true,
+  },
+  {
+    id: "roles-reviewer",
+    title: msg("Roles · Reviewer"),
+    to: "/settings/roles",
+    targetId: "role-reviewer",
+    roleRoutingOnly: true,
+  },
+  {
+    id: "roles-alternate-reviewer",
+    title: msg("Roles · Alternate reviewer"),
+    to: "/settings/roles",
+    targetId: "role-alternate_reviewer",
+    roleRoutingOnly: true,
+  },
+  {
+    id: "roles-escalation",
+    title: msg("Roles · Escalation"),
+    to: "/settings/roles",
+    targetId: "role-escalation",
+    roleRoutingOnly: true,
+  },
+  {
+    id: "roles-cu",
+    title: msg("Roles · Computer use"),
+    to: "/settings/roles",
+    targetId: "role-cu",
+    roleRoutingOnly: true,
+  },
+  {
     id: "usage-providers",
     title: msg("Usage providers"),
     to: "/settings/providers",
@@ -1662,6 +1724,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/snap-shot": null,
   "/settings/keybindings": null,
   "/settings/providers": null,
+  "/settings/roles": null,
   "/settings/threads": null,
   "/settings/browser": null,
   "/settings/devices": null,
@@ -1803,6 +1866,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.cloudOnly || availability.hasCloudPublicConfig) &&
       (!item.environmentOnly || availability.hasEnvironment) &&
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&
+      (!item.roleRoutingOnly || availability.hasRolesEnvironment === true) &&
       (!item.localBackendManagementOnly || availability.canManageLocalBackend) &&
       (!item.localEnvironmentOnly || !availability.localEnvironmentDisabled) &&
       (!item.primaryEnvironmentOnly || availability.hasPrimaryEnvironment === true) &&
