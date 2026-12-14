@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { part, plural, useGT } from "gt-react";
 import { ChevronDownIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
-import { SidebarAggregateRings } from "./SidebarAggregateRings";
+import { SidebarShowMoreStatusIcons } from "./SidebarAggregateRings";
 import { LEAD_SUBAGENT_MAX_VISUAL_DEPTH, type VisibleLeadHub } from "./projectLead.logic";
 
 export interface SidebarSubagentRowDetails {
@@ -81,7 +81,7 @@ export function SidebarSubagentMore(props: {
   readonly generalHost?: { readonly indent: boolean } | undefined;
 }) {
   const gt = useGT();
-  const { hiddenCount, canShowLess, hiddenLiveCounts, hiddenMemberStates } = props.display;
+  const { hiddenCount, canShowLess, hiddenLiveCounts } = props.display;
   const showMore = hiddenCount > 0;
   if (!showMore && !canShowLess) return null;
   return (
@@ -104,7 +104,7 @@ export function SidebarSubagentMore(props: {
             aria-hidden
             className={cn("size-3.5 shrink-0", !showMore && "rotate-180")}
           />
-          <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center">
+          <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-2">
             <span data-aggregate-title className="min-w-0 truncate">
               {showMore
                 ? gt`${plural(
@@ -116,14 +116,13 @@ export function SidebarSubagentMore(props: {
                   )}`
                 : gt`Show less`}
             </span>
+            {showMore ? (
+              <SidebarShowMoreStatusIcons
+                counts={hiddenLiveCounts}
+                data-testid={props.ringsTestId}
+              />
+            ) : null}
           </span>
-          {showMore ? (
-            <SidebarAggregateRings
-              counts={hiddenLiveCounts}
-              memberStates={hiddenMemberStates}
-              data-testid={props.ringsTestId}
-            />
-          ) : null}
         </button>,
         (props.depth ?? 1) - (props.generalHost ? 1 : 0),
       )}

@@ -186,13 +186,16 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   await expect.element(screen.getByText("Project thread 0")).not.toBeInTheDocument();
   await expect.element(screen.getByText("Finished worker")).not.toBeInTheDocument();
 
-  // "Show 5 more" row displays ONLY hidden live rings (1 working, 1 waiting), not hidden done/idle rows.
+  // "Show 5 more" row displays one combined live ring (1 working, 1 waiting), not hidden done/idle rows.
   const moreRings = screen.getByTestId("sidebar-lead-more-rings");
   await expect.element(moreRings).toBeVisible();
-  expect(moreRings.element().querySelector('[role="img"][aria-label="1 working"]')).not.toBeNull();
-  expect(moreRings.element().querySelector('[role="img"][aria-label="1 waiting"]')).not.toBeNull();
-  expect(moreRings.element().querySelector('[role="img"][aria-label="1 needs input"]')).toBeNull();
-  expect(moreRings.element().querySelector('[role="img"][aria-label="1 done"]')).toBeNull();
+  expect(
+    moreRings.element().querySelector('[role="img"][aria-label="1 working, 1 waiting"]'),
+  ).not.toBeNull();
+  expect(
+    moreRings.element().querySelector('[data-show-more-ring="working-waiting"]'),
+  ).not.toBeNull();
+  expect(moreRings.element().querySelector("[data-show-more-needs-input]")).toBeNull();
 
   await screen.getByRole("button", { name: /^Show 5 more/ }).click();
   expect(

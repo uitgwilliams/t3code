@@ -3739,7 +3739,7 @@ describe("PM sidebar hub", () => {
     expect(generalToggle.lastElementChild?.textContent).toBe("");
     expect(generalToggle.querySelector("svg.lucide-folder")).toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
-    expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).not.toBeNull();
+    expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).toBeNull();
 
     const websiteFolder = folders[1]!;
     const websiteToggle = websiteFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;

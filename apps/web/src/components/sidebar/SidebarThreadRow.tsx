@@ -2178,17 +2178,27 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         <TopStatusIcon icon={folderLeadingStatus.icon} className="size-3.5" />
       </SharedTooltipTrigger>
     );
+  const visibleFolderLeadingStatusIcon =
+    subagentDetails === undefined ||
+    showParentStatus({
+      expanded: subagentDetails.expanded,
+      hasUnsettledSubthreads: subagentDetails.hasUnsettledSubthreads,
+      icon: folderLeadingStatus?.icon ?? null,
+    })
+      ? folderLeadingStatusIcon
+      : null;
   const folderLeadingSlot =
-    subagentDetails && folderLeadingStatusIcon ? (
-      <SidebarSubagentToggle details={subagentDetails} icon={folderLeadingStatusIcon} />
+    subagentDetails && visibleFolderLeadingStatusIcon ? (
+      <SidebarSubagentToggle details={subagentDetails} icon={visibleFolderLeadingStatusIcon} />
     ) : (
-      folderLeadingStatusIcon
+      visibleFolderLeadingStatusIcon
     );
   const folderFallbackToggle =
-    subagentDetails && !folderLeadingStatusIcon ? (
+    subagentDetails && !visibleFolderLeadingStatusIcon ? (
       <SidebarSubagentToggle details={subagentDetails} icon={null} />
     ) : null;
-  const dismissSubagentWoke = subagentDetails && folderLeadingStatusIcon ? dismissFolderWoke : null;
+  const dismissSubagentWoke =
+    subagentDetails && visibleFolderLeadingStatusIcon ? dismissFolderWoke : null;
 
   if (isRegularThread) {
     const outline = variant === "outline";

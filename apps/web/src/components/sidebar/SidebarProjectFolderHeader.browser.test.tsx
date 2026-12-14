@@ -125,7 +125,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     ).toBeLessThanOrEqual(7);
   });
 
-  it("shows the host icon inline on the single line only for non-local hosts", async () => {
+  it("shows the host icon inline on the single line only for non-local remote hosts and omits laptop", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -157,7 +157,8 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
           collapsed={false}
           hosts={[
             { id: LOCAL_ENV, name: "uit-gwserver", kind: "server" },
-            { id: REMOTE_ENV, name: "uit-gwmbp", kind: "laptop" },
+            { id: "env-laptop", name: "uit-gwmbp", kind: "laptop" },
+            { id: REMOTE_ENV, name: "uit-macstudio", kind: "desktop" },
           ]}
           allThreads={[t1]}
           onToggle={vi.fn()}
@@ -171,7 +172,10 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     const name = screen.getByText("mac-app", { exact: true }).element();
     expect(button.getBoundingClientRect().height).toBeLessThanOrEqual(36);
     expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
-    const remoteHost = button.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
+    expect(button.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
+    const remoteHost = button.querySelector<HTMLElement>(
+      '[role="img"][aria-label="uit-macstudio"]',
+    )!;
     expect(remoteHost).not.toBeNull();
     expect(Math.abs(centerY(remoteHost) - centerY(button))).toBeLessThanOrEqual(4);
     // Host icon sits inline right before the project name, not among counts/time on the right.
@@ -272,7 +276,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
           collapsed
           hosts={[
             { id: LOCAL_ENV, name: "uit-gwserver", kind: "server" },
-            { id: REMOTE_ENV, name: "uit-gwmbp", kind: "laptop" },
+            { id: REMOTE_ENV, name: "uit-gwmbp", kind: "desktop" },
           ]}
           allThreads={[t1]}
           onToggle={vi.fn()}

@@ -358,8 +358,8 @@ import {
 } from "./sidebar/SidebarProjectFolderHeader";
 import {
   createSidebarWidthStore,
-  SidebarAggregateRings,
   SidebarMeasuredWidthProvider,
+  SidebarShowMoreStatusIcons,
 } from "./sidebar/SidebarAggregateRings";
 import { summarizeThreadStatusesForAggregate } from "./sidebar/sidebarAggregateRings.logic";
 import {
@@ -5074,7 +5074,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                       />
                                       <span
                                         data-aggregate-title-slot
-                                        className="flex min-w-0 flex-1 items-center"
+                                        className="flex min-w-0 flex-1 items-center gap-2"
                                       >
                                         <span data-aggregate-title className="min-w-0 truncate">
                                           {showHostMore
@@ -5087,16 +5087,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                               )}`
                                             : gt`Show less`}
                                         </span>
+                                        {showHostMore ? (
+                                          <SidebarShowMoreStatusIcons
+                                            counts={
+                                              summarizeThreadStatusesForAggregate(
+                                                host.hiddenThreads,
+                                                { liveOnly: true },
+                                              ).counts
+                                            }
+                                            data-testid="sidebar-general-host-more-rings"
+                                          />
+                                        ) : null}
                                       </span>
-                                      {showHostMore ? (
-                                        <SidebarAggregateRings
-                                          {...summarizeThreadStatusesForAggregate(
-                                            host.hiddenThreads,
-                                            { liveOnly: true },
-                                          )}
-                                          data-testid="sidebar-general-host-more-rings"
-                                        />
-                                      ) : null}
                                     </button>
                                   </li>,
                                 );
@@ -5145,7 +5147,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   />
                                   <span
                                     data-aggregate-title-slot
-                                    className="flex min-w-0 flex-1 items-center"
+                                    className="flex min-w-0 flex-1 items-center gap-2"
                                   >
                                     <span data-aggregate-title className="min-w-0 truncate">
                                       {showMore
@@ -5158,16 +5160,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                           )}`
                                         : gt`Show less`}
                                     </span>
+                                    {showMore ? (
+                                      <SidebarShowMoreStatusIcons
+                                        counts={
+                                          summarizeThreadStatusesForAggregate(
+                                            folder.hiddenThreads,
+                                            { liveOnly: true },
+                                          ).counts
+                                        }
+                                        data-testid="sidebar-project-folder-more-rings"
+                                      />
+                                    ) : null}
                                   </span>
-                                  {showMore ? (
-                                    <SidebarAggregateRings
-                                      {...summarizeThreadStatusesForAggregate(
-                                        folder.hiddenThreads,
-                                        { liveOnly: true },
-                                      )}
-                                      data-testid="sidebar-project-folder-more-rings"
-                                    />
-                                  ) : null}
                                 </button>
                               </li>,
                             );
