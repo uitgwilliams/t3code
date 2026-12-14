@@ -154,11 +154,11 @@ export const invalidateOpenCodeCatalogReceipts = Effect.fn(
   const path = yield* Path.Path;
   const files =
     ids?.map((id) => `${id}.json`) ??
-    (yield* fs
-      .readDirectory(cacheDir)
-      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])))).filter(
-      (name) => name.endsWith(".json"),
-    );
+    (yield* fs.readDirectory(cacheDir).pipe(
+      Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])),
+      Effect.tapError(Effect.logError),
+      Effect.orElseSucceed(() => []),
+    )).filter((name) => name.endsWith(".json"));
   yield* Effect.forEach(
     files,
     (file) =>
@@ -180,7 +180,7 @@ export const invalidateOpenCodeCatalogReceipts = Effect.fn(
           filePath,
           contents: `${yield* encodeCacheObject(previous)}\n`,
         });
-      }),
+      }).pipe(Effect.tapError(Effect.logError), Effect.ignore),
     { concurrency: 4, discard: true },
   );
 });

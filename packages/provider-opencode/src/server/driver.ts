@@ -874,7 +874,7 @@ export const OpenCodeDriver: ProviderDriver<
           );
     const loadWorkspaceForCwd = (cwd: string) => withOpenCode1Client(cwd, loadWorkspaceInventory);
 
-    const refreshGoModels = (version: string) =>
+    const refreshGoModels = Effect.fn("OpenCodeDriver.refreshGoModels")((version: string) =>
       ((parseSemver(version)?.major ?? 0) >= 2
         ? openCode2Server.withConnection((connection) =>
             connection.version !== version
@@ -901,7 +901,8 @@ export const OpenCodeDriver: ProviderDriver<
       ).pipe(
         Effect.timeout("30 seconds"),
         Effect.orElseSucceed(() => Option.none<ReadonlyArray<ServerProviderModel>>()),
-      );
+      ),
+    );
 
     const serverUrl = effectiveConfig.serverUrl.trim();
     const afterUpdate =
@@ -971,11 +972,16 @@ export const OpenCodeDriver: ProviderDriver<
             return publishSnapshot(
               refreshed !== undefined &&
                 refreshed.catalogFetchedAt > (watched.catalogFetchedAt ?? watched.checkedAt)
-                ? { ...watched, ...refreshed }
+                ? {
+                    ...watched,
+                    ...refreshed,
+                    message: `OpenCode ${watched.version} lists ${refreshed.models.length} model${refreshed.models.length === 1 ? "" : "s"}.`,
+                  }
                 : watched,
             );
           }),
         );
+        // Healthy managed Go instances refresh at most every 20 minutes, subject to the 30-second timeout and background-activity setting.
         const refreshIfDue = Effect.gen(function* () {
           const current = yield* getSnapshot;
           if (
@@ -987,9 +993,13 @@ export const OpenCodeDriver: ProviderDriver<
           )
             return;
           const now = yield* DateTime.now;
+          const lastFetchedAt = [refreshed?.catalogFetchedAt, current.catalogFetchedAt]
+            .filter((timestamp) => timestamp !== undefined)
+            .sort()
+            .at(-1);
           if (
-            current.catalogFetchedAt !== undefined &&
-            DateTime.toEpochMillis(now) - Date.parse(current.catalogFetchedAt) <
+            lastFetchedAt !== undefined &&
+            DateTime.toEpochMillis(now) - Date.parse(lastFetchedAt) <
               Duration.toMillis(GO_CATALOG_REFRESH_AGE)
           )
             return;
@@ -1007,7 +1017,7 @@ export const OpenCodeDriver: ProviderDriver<
             models: models.value,
             catalogFetchedAt: DateTime.formatIso(yield* DateTime.now),
           };
-          yield* publish;
+          if (!Equal.equals(current.models, models.value)) yield* publish;
         });
         return Effect.all(
           [

@@ -68,6 +68,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
+  invalidateOpenCodeCatalogReceipts,
   readProviderStatusCache,
   resolveProviderStatusCachePath,
   writeProviderStatusCache,
@@ -790,6 +791,12 @@ it.layer(
         provider,
       );
 
+      const withDefault = { ...provider, models: [{ ...machineModel, isDefault: true }] };
+      const received = ProviderRegistry.mergeProviderSnapshot(withDefault, {
+        ...provider,
+        catalogFetchedAt: "2026-03-25T00:01:00.000Z",
+      });
+      assert.equal(received.models[0]?.isDefault, true);
       const unchanged = ProviderRegistry.mergeProviderSnapshot(withCatalog, provider);
       assert.deepStrictEqual(
         unchanged.workspaceSnapshots?.map((snapshot) => snapshot.cwd),
@@ -1479,6 +1486,10 @@ it.layer(
           slashCommands: [],
           skills: [],
         };
+        yield* writeProviderStatusCache({ filePath, provider: old });
+        yield* fs.makeDirectory(`${config.providerStatusCacheDir}/stray.json`);
+        yield* invalidateOpenCodeCatalogReceipts(config.providerStatusCacheDir);
+        expect((yield* readRaw).catalogFetchedAt).toBeUndefined();
         yield* writeProviderStatusCache({ filePath, provider: old });
         const { catalogFetchedAt: _previousReceipt, ...base } = old;
         const pending = { ...base, status: "warning" as const, installed: false, models: [] };

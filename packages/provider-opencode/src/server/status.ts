@@ -853,7 +853,8 @@ export const withOpenCode2Catalog = (
   snapshot.version === null ||
   snapshot.status === "error" ||
   snapshot.status === "disabled" ||
-  catalog.fetchedAt <= (snapshot.catalogFetchedAt ?? snapshot.checkedAt)
+  catalog.fetchedAt <=
+    (snapshot.catalogFetchedAt ?? (snapshot.models.length > 0 ? snapshot.checkedAt : ""))
     ? snapshot
     : {
         ...snapshot,

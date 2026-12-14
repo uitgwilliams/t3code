@@ -15,7 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { beforeEach } from "vite-plus/test";
-import { settingsSecretLiteral } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, settingsSecretLiteral } from "@t3tools/contracts";
 
 import { OpenCodeSettings } from "../settings.ts";
 import type { ProviderCompatibilityLookup } from "@t3tools/provider-core/server/compatibility";
@@ -25,6 +25,7 @@ import {
   checkOpenCodeProviderStatus,
   makeOpenCode2CatalogWatch,
   makeOpenCode2ModelLoader,
+  withOpenCode2Catalog,
   type OpenCode2Model,
 } from "./status.ts";
 import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
@@ -756,6 +757,20 @@ it.layer(layerTest)("checkOpenCodeProviderStatus with configured server URL", (i
       );
 
       NodeAssert.equal(snapshot.status, "warning");
+      const listed = withOpenCode2Catalog(
+        {
+          ...snapshot,
+          instanceId: ProviderInstanceId.make("opencode"),
+          driver: ProviderDriverKind.make("opencode"),
+          checkedAt: "2026-01-01T00:00:01.000Z",
+        },
+        settings,
+        {
+          fetchedAt: "2026-01-01T00:00:00.000Z",
+          models: [{ providerID: "opencode-go", id: "test", name: "Test", variants: [] }],
+        },
+      );
+      NodeAssert.equal(listed.models.length, 1);
       NodeAssert.equal(snapshot.version, "2.0.18");
       NodeAssert.equal("installedVersion" in snapshot, false);
       NodeAssert.deepEqual(snapshot.supportedRuntimeModes, [

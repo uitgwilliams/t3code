@@ -405,9 +405,24 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           initialReads,
         );
 
+        const publicationsBeforeUnchangedRefresh = changes.length;
+        yield* TestClock.adjust("1 minute");
+        const unchangedReads = requested.filter((path) => path === "/api/provider").length;
+        assert.isAbove(unchangedReads, initialReads);
+        assert.strictEqual(changes.length, publicationsBeforeUnchangedRefresh);
+        assert.strictEqual(
+          (yield* go.snapshot.getSnapshot).catalogFetchedAt,
+          initial.catalogFetchedAt,
+        );
+        yield* TestClock.adjust("19 minutes");
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/provider").length,
+          unchangedReads,
+        );
+
         change = "failed";
         yield* TestClock.adjust("1 minute");
-        assert.isAbove(requested.filter((path) => path === "/api/provider").length, initialReads);
+        assert.isAbove(requested.filter((path) => path === "/api/provider").length, unchangedReads);
         assert.strictEqual(
           (yield* go.snapshot.getSnapshot).catalogFetchedAt,
           initial.catalogFetchedAt,

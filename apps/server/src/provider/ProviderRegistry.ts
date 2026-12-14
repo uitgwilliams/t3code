@@ -320,7 +320,8 @@ const mergeProviderModels = (
   previousModels: ReadonlyArray<ServerProvider["models"][number]>,
   nextModels: ReadonlyArray<ServerProvider["models"][number]>,
 ): ReadonlyArray<ServerProvider["models"][number]> => {
-  const shouldRetainMissingModels = shouldRetainMissingProviderModels(provider);
+  const shouldRetainMissingModels =
+    provider.catalogFetchedAt === undefined && shouldRetainMissingProviderModels(provider);
   const updateRequiredSlugs = new Set(provider.updateRequiredModels?.map((model) => model.slug));
   const unavailableSubProviders = new Set(
     provider.subProviders?.flatMap((subProvider) =>
@@ -347,7 +348,9 @@ const mergeProviderModels = (
       return model;
     }
     const capabilities =
-      !hasModelCapabilities(model) && hasModelCapabilities(previousModel)
+      provider.catalogFetchedAt === undefined &&
+      !hasModelCapabilities(model) &&
+      hasModelCapabilities(previousModel)
         ? previousModel.capabilities
         : retainSelectDefaults(model.capabilities, previousModel.capabilities);
     const retainDefault = preserveDefault && previousModel.isDefault === true;
@@ -423,11 +426,7 @@ export const mergeProviderSnapshot = (
   }
   const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
   const { message: _uncheckedMessage, ...nextWithoutMessage } = nextProvider;
-  // A receipt covers the listed model options, including options the live list removed.
-  const models =
-    nextProvider.catalogFetchedAt === undefined
-      ? mergeProviderModels(nextProvider, previousProvider.models, nextProvider.models)
-      : nextProvider.models;
+  const models = mergeProviderModels(nextProvider, previousProvider.models, nextProvider.models);
   // Folder catalogs were compared with the old machine catalog, so every folder rescans.
   const previousWorkspaceSnapshots = Equal.equals(models, previousProvider.models)
     ? previousProvider.workspaceSnapshots
@@ -535,7 +534,6 @@ export const layer = Layer.effect(
         invalidateOpenCodeCatalogReceipts(config.providerStatusCacheDir, ids).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
-          Effect.orDie,
         ),
       ) ?? Effect.void
     );
@@ -774,7 +772,10 @@ export const layer = Layer.effect(
       yield* refreshCompatibility;
       return providers;
     });
-    const syncInstanceProvider = (instance: ProviderInstance, provider: ServerProvider) => {
+    const syncInstanceProvider = Effect.fn("ProviderRegistry.syncInstanceProvider")((
+      instance: ProviderInstance,
+      provider: ServerProvider,
+    ) => {
       const sync = syncProvider(provider);
       // A writer holding this lock finishes before invalidation. A retired writer cannot reenter.
       return instance.driverKind === "opencode" && instanceRegistry.withCurrentInstance
@@ -782,7 +783,7 @@ export const layer = Layer.effect(
             .withCurrentInstance(instance, sync)
             .pipe(Effect.filterOrElse(Predicate.isNotUndefined, () => Ref.get(providersRef)))
         : sync;
-    };
+    });
 
     const setProviderMaintenanceActionState = Effect.fn("setProviderMaintenanceActionState")(
       function* (input: {
