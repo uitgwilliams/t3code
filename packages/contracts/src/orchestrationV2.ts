@@ -1691,7 +1691,19 @@ export type OrchestrationV2Notification = typeof OrchestrationV2Notification.Typ
 export const OrchestrationV2IdleCompaction = Schema.Literals(["beforeCacheExpires", "onReturn"]);
 export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction.Type;
 
+const DirectOwnerProvenance = Schema.Struct({
+  verified: Schema.Literal(true),
+  environmentId: EnvironmentId,
+  sessionId: TrimmedNonEmptyString,
+  authKind: Schema.Literals(["ownerUi", "pairedDevice"]),
+  rootAuthKind: Schema.Literal("ownerUi"),
+  ownerAncestryVerified: Schema.Literal(true),
+  transportClass: Schema.Literals(["direct_local", "direct_tailscale"]),
+  contentSha256: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+});
+
 export const OrchestrationV2ConversationMessage = Schema.Struct({
+  directOwnerProvenance: Schema.optionalKey(DirectOwnerProvenance),
   notification: Schema.optional(OrchestrationV2Notification),
   ...OrchestrationV2CreationFields,
   scheduledTaskId: Schema.optional(ScheduledTaskId),
@@ -2172,6 +2184,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     linkedSender: Schema.optional(OrchestrationV2LinkedSender),
     idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
     workflowScript: OrchestrationV2ConversationMessage.fields.workflowScript,
+    directOwnerProvenance: OrchestrationV2ConversationMessage.fields.directOwnerProvenance,
     freshContext: OrchestrationV2Run.fields.freshContext,
     inputIntent: OrchestrationV2UserMessageInputIntent,
     text: Schema.String,
@@ -3261,6 +3274,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     linkedSender: Schema.optional(OrchestrationV2LinkedSender),
     idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
     workflowScript: OrchestrationV2ConversationMessage.fields.workflowScript,
+    directOwnerProvenance: OrchestrationV2ConversationMessage.fields.directOwnerProvenance,
     freshContext: OrchestrationV2Run.fields.freshContext,
     inputIntent: OrchestrationV2UserMessageInputIntent,
     text: Schema.String,
@@ -4648,7 +4662,11 @@ const OrchestrationV2InternalCommand = Schema.Union([
 ]);
 export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalCommand.Type;
 
-export type OrchestrationV2ServerCommand = OrchestrationV2Command | OrchestrationV2InternalCommand;
+type QueuedRunEdit = Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>;
+export type OrchestrationV2ServerCommand =
+  | Exclude<OrchestrationV2Command, QueuedRunEdit>
+  | (QueuedRunEdit & { readonly editedByAgent?: true })
+  | OrchestrationV2InternalCommand;
 
 export const ORCHESTRATION_V2_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",

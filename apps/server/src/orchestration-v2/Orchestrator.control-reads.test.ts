@@ -1,8 +1,11 @@
 import * as NodeSqlite from "node:sqlite";
+import * as Digest from "effect/crypto/Digest";
+import * as Hex from "effect/encoding/Hex";
 
 import { assert, it } from "@effect/vitest";
 import {
   AuthSessionId,
+  EnvironmentId,
   CommandId,
   MessageId,
   EventId,
@@ -80,6 +83,7 @@ const makeTestLayer = (
 ) =>
   Layer.mergeAll(
     layerDatabase,
+    NodeCrypto.layerDigest,
     SwitchFence.layer.pipe(
       Layer.provide(ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest))),
       Layer.provide(layerDatabase),
@@ -2415,7 +2419,13 @@ it.effect("explicit settle clears snooze atomically and stays idempotent after r
   }).pipe(Effect.provide(layerTest)),
 );
 
-const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
+const checkQueueAndStopReads = ({
+  type,
+  editedByAgent,
+}: {
+  type: "thread.stop" | "run.interrupt";
+  editedByAgent: boolean;
+}) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -2471,7 +2481,12 @@ const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
         threadId,
         messageId: MessageId.make(`message:long-history-reads:${name}`),
         // A compacting target lets promote skip it without a live provider session.
-        text: name === "active" ? "/compact" : `Request ${name}`,
+        text:
+          name === "active"
+            ? "/compact"
+            : name === "queued"
+              ? "Request queued ☕"
+              : `Request ${name}`,
         attachments: [],
         dispatchMode: { type: "defer_start" },
         createdBy: "user",
@@ -2682,9 +2697,38 @@ const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
     const observed = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       effect.pipe(Effect.provideService(Statement.CurrentTransformer, observe));
 
-    yield* observed(dispatch("queued"));
+    const directOwner = {
+      verified: true,
+      environmentId: EnvironmentId.make("environment:owner-provenance"),
+      sessionId: AuthSessionId.make("session:verified-owner"),
+      authKind: "ownerUi",
+      rootAuthKind: "ownerUi",
+      ownerAncestryVerified: true,
+      transportClass: "direct_local",
+    } as const;
+    yield* observed(
+      dispatch("queued").pipe(
+        Effect.provideService(Orchestrator.DirectOwnerMessageContext, directOwner),
+      ),
+    );
     const walks = yield* historyWalks("message.dispatch");
-    const queuedRun = (yield* projections.getThreadProjection(threadId)).runs.at(-1)!;
+    const queuedProjection = yield* projections.getThreadProjection(threadId);
+    const queuedRun = queuedProjection.runs.at(-1)!;
+    const queuedMessage = queuedProjection.messages.find(
+      (message) => message.runId === queuedRun.id,
+    )!;
+    const [stored] = yield* sql<{ readonly payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ${queuedMessage.id}
+    `;
+    assert.deepEqual(JSON.parse(stored!.payload_json).directOwnerProvenance, {
+      ...directOwner,
+      contentSha256: Hex.encode(
+        yield* (yield* Digest.Digest).digest(
+          Digest.sha256,
+          new TextEncoder().encode('{"attachmentIds":[],"text":"Request queued \\u2615"}'),
+        ),
+      ),
+    });
     assert.equal(queuedRun.status, "queued");
     yield* observed(
       orchestrator.dispatch({
@@ -2693,9 +2737,16 @@ const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
         threadId,
         runId: queuedRun.id,
         text: "Request queued, edited",
+        ...(editedByAgent ? { editedByAgent: true as const } : {}),
       }),
     );
     walks.push(...(yield* historyWalks("queued-run.edit")));
+    const edited = yield* projections.getThreadProjection(threadId);
+    const editedMessage = edited.messages.find((message) => message.id === queuedMessage.id);
+    assert.equal(editedMessage?.text, "Request queued, edited");
+    assert.equal(editedMessage?.createdBy, editedByAgent ? "agent" : "user");
+    assert.equal(editedMessage?.creationSource, editedByAgent ? "mcp" : "web");
+    assert.notProperty(editedMessage, "directOwnerProvenance");
     yield* observed(
       orchestrator.dispatch({
         type: "queued-message.promote-to-steer",
@@ -2706,6 +2757,11 @@ const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
       }),
     );
     walks.push(...(yield* historyWalks("queued-message.promote-to-steer")));
+    const promoted = yield* projections.getThreadProjection(threadId);
+    assert.notProperty(
+      promoted.messages.find((message) => message.id === queuedMessage.id),
+      "directOwnerProvenance",
+    );
     yield* dispatch("cancelled");
     const cancelledRun = (yield* projections.getThreadProjection(threadId)).runs.at(-1)!;
     assert.equal(cancelledRun.status, "queued");
@@ -2762,8 +2818,11 @@ const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
     assert.deepEqual(walks, [], walks.join("\n"));
   }).pipe(Effect.provide(layerTest));
 
-it.effect.each(["run.interrupt"] as const)(
-  "queue commands and %s do not walk a long thread's history",
+it.effect.each([
+  { type: "run.interrupt", editedByAgent: false },
+  { type: "run.interrupt", editedByAgent: true },
+] as const)(
+  "queue commands and $type do not walk a long thread's history (agent edit: $editedByAgent)",
   checkQueueAndStopReads,
 );
 

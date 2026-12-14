@@ -659,10 +659,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const cliSession = yield* serverAuth.authenticateHttpRequest(
           makeBearerRequest(cli.access_token),
         );
-        const pairBy = Effect.fnUntraced(function* (issuer: EnvironmentAuth.AuthenticatedSession) {
+        const pairBy = Effect.fnUntraced(function* (
+          issuer: EnvironmentAuth.AuthenticatedSession,
+          issuedOverDirectTransport = true,
+        ) {
           const pairing = yield* serverAuth.issuePairingCredential(
             { label: "T3 Code Desktop" },
             issuer,
+            undefined,
+            { issuedOverDirectTransport },
           );
           const paired = yield* exchange(pairing.credential);
           return yield* serverAuth.authenticateHttpRequest(makeBearerRequest(paired.access_token));
@@ -705,6 +710,48 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           },
         } as never);
         const connectPair = yield* pairBy(connect);
+        const connectSecondHop = yield* pairBy(connectPair);
+        const connectThirdHop = yield* pairBy(connectSecondHop);
+        const indirectOwnerPair = yield* pairBy(ownerPair, false);
+        const indirectOwnerSecondHop = yield* pairBy(indirectOwnerPair);
+        const legacyOwner = {
+          ...owner,
+          provenance: { authKind: "ownerUi", agentOriginated: false },
+        } as const;
+        const legacyPaired = {
+          ...ownerPair,
+          provenance: {
+            authKind: "pairedDevice",
+            agentOriginated: false,
+            pairedBy: { sessionId: owner.sessionId, authKind: "ownerUi" },
+          },
+        } as const;
+        for (const [session, rootAuthKind, verified] of [
+          [owner, "ownerUi", true],
+          [ownerPair, "ownerUi", true],
+          [secondHop, "ownerUi", true],
+          [indirectOwnerPair, "ownerUi", false],
+          [indirectOwnerSecondHop, "ownerUi", false],
+          [agent, "agentToken", false],
+          [agentPair, "agentToken", false],
+          [yield* pairBy(agentPair), "agentToken", false],
+          [cliSession, "cliPairing", false],
+          [cliPair, "cliPairing", false],
+          [yield* pairBy(cliPair), "cliPairing", false],
+          [legacyPair, "unknown", false],
+          [yield* pairBy(legacyPair), "unknown", false],
+          [yield* pairBy(legacyOwner), "ownerUi", false],
+          [yield* pairBy(legacyPaired), "pairedDevice", false],
+          [connect, "connectDevice", false],
+          [connectPair, "connectDevice", false],
+          [connectSecondHop, "connectDevice", false],
+          [connectThirdHop, "connectDevice", false],
+        ] as const) {
+          expect(session.provenance).toMatchObject({
+            rootAuthKind,
+            ownerAncestryVerified: verified,
+          });
+        }
         for (const [session, provenance] of [
           [owner, { authKind: "ownerUi", agentOriginated: false }],
           [agent, { authKind: "agentToken", agentOriginated: true }],
@@ -775,7 +822,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             "rpc",
           );
           expect(websocket.sessionId).toBe(session.sessionId);
-          expect(websocket.provenance).toEqual(provenance);
+          if (provenance === undefined) {
+            expect(websocket.provenance).toBeUndefined();
+          } else {
+            expect(websocket.provenance).toMatchObject(provenance);
+            expect(websocket.provenance).toEqual(session.provenance);
+          }
         }
       }).pipe(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),

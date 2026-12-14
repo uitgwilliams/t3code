@@ -532,10 +532,15 @@ export const layer = HttpApiBuilder.group(
             if (bindToSessionKey && !session.proofKeyThumbprint) {
               return yield* failEnvironmentInvalidRequest("session_key_required");
             }
+            const request = yield* HttpServerRequest.HttpServerRequest;
             return yield* serverAuth.issuePairingCredential(
               args.payload,
               session,
               bindToSessionKey ? session.proofKeyThumbprint : undefined,
+              {
+                issuedOverDirectTransport:
+                  EnvironmentAuth.directOwnerTransport(request) !== undefined,
+              },
             );
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
