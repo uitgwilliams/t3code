@@ -3900,7 +3900,8 @@ export const layerWsRpc = (
             maxFiles: config.traceMaxFiles,
           }),
         [WS_METHODS.serverGetProcessDiagnostics]: (_input) => processDiagnostics.read,
-        [WS_METHODS.roleRoutingGetView]: () => roleRouting.read,
+        [WS_METHODS.roleRoutingGetView]: (input) => roleRouting.read(input),
+        [WS_METHODS.roleRoutingValidateDraft]: (input) => roleRouting.validateDraft(input),
         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           processResourceMonitor.readHistory(input),

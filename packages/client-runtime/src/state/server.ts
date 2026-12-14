@@ -2297,6 +2297,10 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.roleRoutingGetView,
       idleTtlMs: 0,
     }),
+    validateRolesDraft: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:validate-roles-draft",
+      tag: WS_METHODS.roleRoutingValidateDraft,
+    }),
     hostResources: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:server:host-resources",
       idleTtlMs: 0,
