@@ -98,7 +98,6 @@ describe("RPC authorization scopes", () => {
       WS_METHODS.roleRoutingSetPreset,
       WS_METHODS.roleRoutingResetScope,
       WS_METHODS.roleRoutingRollback,
-      WS_METHODS.roleRoutingAcceptRank,
     ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthProvidersManageScope);
     }

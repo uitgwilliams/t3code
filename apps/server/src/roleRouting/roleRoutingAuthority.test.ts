@@ -1,4 +1,10 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Inspect the native writer's temporary FIFO and directory.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import { vi } from "vite-plus/test";
 import { createRoleRoutingWriter } from "./roleRoutingAuthority.ts";
 
 const verify = `
@@ -46,14 +52,79 @@ const input = {
 } as const;
 const owner = { sessionId: "owner-session", transportClass: "direct_local" } as const;
 
-it("signs a verified operation and hands the router an unlinked read-only private FIFO", async () => {
-  const writer = createRoleRoutingWriter("python3", ["-c", verify, "positive"]);
-  const output = await writer(input, owner, AbortSignal.timeout(10_000), 1_790_000_000_000);
-  expect(output).toEqual({ exitCode: 0, stdout: { revision: 7, mode: 0o600 } });
-});
+const now = 1_790_000_000_000;
+const fs = NodeFS.promises;
 
-it.each(["plain-pipe", "linked-fifo"])("rejects a %s in the fake router", async (fixture) => {
-  const writer = createRoleRoutingWriter("python3", ["-c", verify, fixture]);
-  const output = await writer(input, owner, AbortSignal.timeout(10_000), 1_790_000_000_000);
-  expect(output).toEqual({ exitCode: 4, stdout: { error: "caller_unauthorized" } });
-});
+async function tempDirectory() {
+  const directory = await fs.mkdtempDisposable(NodePath.join(NodeOS.tmpdir(), "roles-test-"));
+  vi.stubEnv("TMPDIR", directory.path);
+  return {
+    path: directory.path,
+    async [Symbol.asyncDispose]() {
+      vi.unstubAllEnvs();
+      await directory.remove();
+    },
+  };
+}
+
+it.live("signs a verified operation and hands the router an unlinked read-only private FIFO", () =>
+  Effect.promise(async (signal) => {
+    const writer = createRoleRoutingWriter("python3", ["-c", verify, "positive"]);
+    const output = await writer(input, owner, signal, now);
+    expect(output).toEqual({ exitCode: 0, stdout: { revision: 7, mode: 0o600 } });
+  }),
+);
+
+it.live.each(["plain-pipe", "linked-fifo"])("rejects a %s in the fake router", (fixture) =>
+  Effect.promise(async (signal) => {
+    const writer = createRoleRoutingWriter("python3", ["-c", verify, fixture]);
+    const output = await writer(input, owner, signal, now);
+    expect(output).toEqual({ exitCode: 4, stdout: { error: "caller_unauthorized" } });
+  }),
+);
+
+it.live.each([
+  {
+    condition: "the Router dies from a signal",
+    script: "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
+  },
+  {
+    condition: "Router stdout exceeds 256 KiB",
+    script: "import json; print(json.dumps({'revision': 7, 'padding': 'x' * (256 * 1024)}))",
+  },
+])("returns no result and removes the authority directory when $condition", ({ script }) =>
+  Effect.promise(async (signal) => {
+    await using temp = await tempDirectory();
+    const writer = createRoleRoutingWriter("python3", ["-c", script]);
+    expect(await writer(input, owner, signal, now)).toBeNull();
+    expect(await fs.readdir(temp.path)).toEqual([]);
+  }),
+);
+
+it.live("removes a non-private authority directory before returning early", () =>
+  Effect.promise(async (signal) => {
+    await using temp = await tempDirectory();
+    const { lstat } = fs;
+    using _lstat = vi.spyOn(fs, "lstat").mockImplementationOnce(async (directory) => {
+      await fs.chmod(directory, 0o755);
+      return lstat(directory);
+    });
+    const writer = createRoleRoutingWriter("python3", ["-c", 'print("{}")']);
+    expect(await writer(input, owner, signal, now)).toBeNull();
+    expect(await fs.readdir(temp.path)).toEqual([]);
+  }),
+);
+
+it.live("removes the FIFO and authority directory when opening the FIFO fails", () =>
+  Effect.promise(async (signal) => {
+    await using temp = await tempDirectory();
+    const openError = new Error("Cannot open fixture FIFO");
+    using _open = vi.spyOn(fs, "open").mockImplementationOnce(async (path) => {
+      expect((await fs.lstat(path)).isFIFO()).toBe(true);
+      throw openError;
+    });
+    const writer = createRoleRoutingWriter("python3", ["-c", 'print("{}")']);
+    await expect(writer(input, owner, signal, now)).rejects.toBe(openError);
+    expect(await fs.readdir(temp.path)).toEqual([]);
+  }),
+);

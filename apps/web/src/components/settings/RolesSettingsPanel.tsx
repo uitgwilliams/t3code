@@ -323,8 +323,7 @@ function writeResult(
     typeof error === "object" &&
     error !== null &&
     "_tag" in error &&
-    (error._tag === "RoleRoutingRevisionConflictError" ||
-      error._tag === "RoleRoutingRankConflictError")
+    error._tag === "RoleRoutingRevisionConflictError"
   )
     return "conflict";
   return "failed";

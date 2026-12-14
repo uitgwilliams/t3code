@@ -128,7 +128,6 @@ describe("command permissions", () => {
     WS_METHODS.roleRoutingSetPreset,
     WS_METHODS.roleRoutingResetScope,
     WS_METHODS.roleRoutingRollback,
-    WS_METHODS.roleRoutingAcceptRank,
   ])("requires a direct owner session and providers:manage for %s", (method) =>
     Effect.gen(function* () {
       const registry = yield* setup;

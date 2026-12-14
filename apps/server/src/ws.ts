@@ -3935,10 +3935,6 @@ export const layerWsRpc = (
           roleRouting
             .rollback(input)
             .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
-        [WS_METHODS.roleRoutingAcceptRank]: (input) =>
-          roleRouting
-            .acceptRank(input)
-            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           processResourceMonitor.readHistory(input),

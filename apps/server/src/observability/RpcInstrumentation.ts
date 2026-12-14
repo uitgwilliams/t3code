@@ -122,7 +122,6 @@ const RPC_AGGREGATES = {
   [WS_METHODS.roleRoutingSetPreset]: "server",
   [WS_METHODS.roleRoutingResetScope]: "server",
   [WS_METHODS.roleRoutingRollback]: "server",
-  [WS_METHODS.roleRoutingAcceptRank]: "server",
   [WS_METHODS.serverGetHostResources]: "server",
   [WS_METHODS.serverGetProcessResourceHistory]: "server",
   [WS_METHODS.serverGetResourceTelemetryHistory]: "server",

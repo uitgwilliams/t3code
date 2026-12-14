@@ -68,12 +68,13 @@ export function projectBindings(value: unknown): RoleRoutingView["activeBindings
   if (input.schema !== 1 || input.readOnly !== true || !Array.isArray(input.bindings))
     return undefined;
   const validScope = Schema.is(RoleRoutingScope.fields.id);
-  return input.bindings.flatMap((raw: unknown) => {
+  const bindings: Array<NonNullable<RoleRoutingView["activeBindings"]>[number]> = [];
+  for (const raw of input.bindings as ReadonlyArray<unknown>) {
     const { roles_scope: scope, roles_sha256: digest } = record(raw);
-    return validScope(scope) && typeof digest === "string" && hash.test(digest)
-      ? [{ scope, hashPrefix: digest.slice(0, 8) }]
-      : [];
-  });
+    if (!validScope(scope) || typeof digest !== "string" || !hash.test(digest)) return undefined;
+    bindings.push({ scope, hashPrefix: digest.slice(0, 8) });
+  }
+  return bindings;
 }
 
 export function projectSnapshot(

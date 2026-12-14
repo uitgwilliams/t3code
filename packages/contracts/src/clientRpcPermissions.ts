@@ -23,7 +23,6 @@ const roleRoutingMutations: ReadonlySet<string> = new Set([
   WS_METHODS.roleRoutingSetPreset,
   WS_METHODS.roleRoutingResetScope,
   WS_METHODS.roleRoutingRollback,
-  WS_METHODS.roleRoutingAcceptRank,
 ]);
 
 export function isRoleRoutingMutation(method: string): boolean {
@@ -55,7 +54,6 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.roleRoutingSetPreset]: AuthProvidersManageScope,
   [WS_METHODS.roleRoutingResetScope]: AuthProvidersManageScope,
   [WS_METHODS.roleRoutingRollback]: AuthProvidersManageScope,
-  [WS_METHODS.roleRoutingAcceptRank]: AuthProvidersManageScope,
   [WS_METHODS.pullRequestsRunAction]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsUpdate]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsComment]: AuthSourceControlWriteScope,

@@ -1,6 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- SHA-256 builds an accepted router ranking fixture.
 import * as NodeCrypto from "node:crypto";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "@effect/vitest";
 import { makeRoleRouting, type RoleRoutingCommand } from "./RoleRoutingService.ts";
 import {
@@ -51,6 +54,28 @@ const show = {
   },
   desk: { scope: "general", roles_sha256: scope.roles_sha256 },
 };
+
+const historyRow = {
+  event: "prepare",
+  scope: "general",
+  file: "config",
+  revision: 6,
+  at: 1700000000,
+  actor: "system",
+  diff: { from: null, to: { preset: "current", overrides: {} } },
+};
+
+const presetInput = {
+  scope: "general",
+  preset: "current",
+  expectRevision: 6,
+  reason: "Fixture",
+} as const;
+
+const owner = Effect.provideService(RoleRoutingWriterIdentity, {
+  sessionId: "owner",
+  transportClass: "direct_local",
+});
 
 const catalogWithAvailability = {
   tiers: {
@@ -191,43 +216,63 @@ const projectOptionsResponse = {
 };
 
 describe("RoleRoutingService", () => {
-  it.effect("maps Router exit 3 to config and rank conflicts", () =>
+  it.effect("maps Router exit 3 to a config revision conflict", () =>
     Effect.gen(function* () {
       const service = yield* makeRoleRouting(
         "/missing-roles-fixtures",
         () => Effect.succeed(null),
-        async (command) => ({
+        async () => ({
           exitCode: 3,
-          stdout:
-            command.operation === "accept-rank"
-              ? { error: "roles-rank-conflict" }
-              : { error: "roles-revision-conflict", detail: "9" },
+          stdout: { error: "roles-revision-conflict", detail: "9" },
         }),
       );
-      const owner = <A, E>(effect: Effect.Effect<A, E>) =>
-        effect.pipe(
-          Effect.provideService(RoleRoutingWriterIdentity, {
-            sessionId: "owner",
-            transportClass: "direct_local",
+      expect(yield* service.setPreset(presetInput).pipe(owner, Effect.flip)).toMatchObject({
+        _tag: "RoleRoutingRevisionConflictError",
+        currentRevision: 9,
+      });
+    }),
+  );
+
+  it.effect("maps Router exit 4 to a caller authorization error", () =>
+    Effect.gen(function* () {
+      const service = yield* makeRoleRouting(
+        "/missing-roles-fixtures",
+        () => Effect.succeed(null),
+        async () => ({ exitCode: 4, stdout: { error: "caller_unauthorized" } }),
+      );
+      expect(yield* service.setPreset(presetInput).pipe(owner, Effect.flip)).toMatchObject({
+        _tag: "RoleRoutingWriteError",
+        code: "caller_unauthorized",
+      });
+    }),
+  );
+
+  it.effect("aborts the Router write at 10 seconds and reports it unavailable", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<AbortSignal>();
+      const service = yield* makeRoleRouting(
+        "/missing-roles-fixtures",
+        () => Effect.succeed(null),
+        (_command, _identity, signal) =>
+          new Promise<never>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            Deferred.doneUnsafe(started, Effect.succeed(signal));
           }),
-        );
-      const refusals = yield* Effect.all([
-        Effect.flip(
-          owner(
-            service.setPreset({
-              scope: "general",
-              preset: "current",
-              expectRevision: 6,
-              reason: "Fixture",
-            }),
-          ),
-        ),
-        Effect.flip(owner(service.acceptRank({ proposalSha256: "a".repeat(64) }))),
-      ]);
-      expect(refusals).toEqual([
-        expect.objectContaining({ _tag: "RoleRoutingRevisionConflictError", currentRevision: 9 }),
-        expect.objectContaining({ _tag: "RoleRoutingRankConflictError" }),
-      ]);
+      );
+      const writing = yield* service
+        .setPreset(presetInput)
+        .pipe(owner, Effect.flip, Effect.forkChild);
+      const signal = yield* Deferred.await(started);
+      yield* TestClock.adjust(9_999);
+      expect(writing.pollUnsafe()).toBeUndefined();
+      expect(signal.aborted).toBe(false);
+      yield* TestClock.adjust(1);
+      expect(writing.pollUnsafe()).toBeDefined();
+      expect(yield* Fiber.join(writing)).toMatchObject({
+        _tag: "RoleRoutingWriteError",
+        code: "roles-write-unavailable",
+      });
+      expect(signal.aborted).toBe(true);
     }),
   );
 
@@ -333,6 +378,134 @@ describe("RoleRoutingService", () => {
         expect(result.providerAvailability).toBeNull();
       }
     }),
+  );
+
+  it.effect(
+    "gates active bindings on the advertised capability and isolates binding failures",
+    () =>
+      Effect.gen(function* () {
+        const binding = { roles_scope: board, roles_sha256: show.scopes[board].roles_sha256 };
+        const bindings = { schema: 1, readOnly: true, bindings: [binding] };
+        const calls: RoleRoutingCommand[] = [];
+        const read = Effect.fn("RoleRoutingService.testReadBindings")(function* (
+          advertised: boolean,
+          output: { exitCode: number; stdout: unknown },
+        ) {
+          const service = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
+            Effect.sync(() => {
+              if (command.kind === "capabilities") {
+                return {
+                  exitCode: 0,
+                  stdout: {
+                    schema: 1,
+                    capabilities: ["show-read-only", ...(advertised ? ["bindings-read-only"] : [])],
+                  },
+                };
+              }
+              if (command.kind === "snapshot") return { exitCode: 0, stdout: show };
+              if (command.kind === "history")
+                return { exitCode: 0, stdout: { history: [{ ...historyRow, id: "history-id" }] } };
+              if (command.kind === "catalog")
+                return { exitCode: 0, stdout: catalogWithAvailability };
+              if (command.kind === "bindings") {
+                calls.push(command);
+                return output;
+              }
+              return null;
+            }),
+          );
+          return yield* service.read({});
+        });
+
+        const valid = { exitCode: 0, stdout: bindings };
+        const withoutBindings = yield* read(false, valid);
+        expect(calls).toEqual([]);
+        expect(withoutBindings).not.toHaveProperty("activeBindings");
+        expect(withoutBindings).toMatchObject({
+          snapshot: { status: "available", revision: 6 },
+          history: [{ auditId: "history-id" }],
+        });
+        expect(withoutBindings.catalog).not.toBeNull();
+        expect(yield* read(true, valid)).toEqual({
+          ...withoutBindings,
+          activeBindings: [{ scope: board, hashPrefix: "abcdef01" }],
+        });
+        expect(yield* read(true, { exitCode: 0, stdout: { ...bindings, bindings: [] } })).toEqual({
+          ...withoutBindings,
+          activeBindings: [],
+        });
+        for (const output of [
+          { exitCode: 2, stdout: bindings },
+          {
+            exitCode: 0,
+            stdout: { ...bindings, bindings: [binding, { ...binding, roles_sha256: "bad" }] },
+          },
+        ]) {
+          expect(yield* read(true, output)).toEqual(withoutBindings);
+        }
+        expect(calls).toHaveLength(4);
+      }),
+  );
+
+  it.effect(
+    "merges the selected scope's latest history and uses it to decide what can be restored",
+    () =>
+      Effect.gen(function* () {
+        const general = { ...historyRow, id: "1".repeat(32), revision: 2 };
+        const previous = { ...historyRow, id: "2".repeat(32), scope: board, revision: 3 };
+        const latest = { ...previous, id: "3".repeat(32), revision: 4 };
+        const project = { ...historyRow, id: "4".repeat(32), scope: "project", revision: 5 };
+        const nonRestorable = { ...latest, before_scope_entry: { invalid: true } };
+        for (const { global, scoped, ids, lastAuditId } of [
+          {
+            global: [general, previous, project],
+            scoped: latest,
+            ids: [general.id, previous.id, latest.id, project.id],
+            lastAuditId: latest.id,
+          },
+          {
+            global: [general, previous, latest, project],
+            scoped: latest,
+            ids: [general.id, previous.id, latest.id, project.id],
+            lastAuditId: latest.id,
+          },
+          {
+            global: [general, previous, project],
+            scoped: nonRestorable,
+            ids: [general.id, previous.id, nonRestorable.id, project.id],
+            lastAuditId: undefined,
+          },
+        ]) {
+          const scopes: string[] = [];
+          const service = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
+            Effect.sync(() => {
+              if (command.kind === "capabilities") {
+                return {
+                  exitCode: 0,
+                  stdout: { schema: 1, capabilities: ["show-read-only", "plan"] },
+                };
+              }
+              if (command.kind === "snapshot") return { exitCode: 0, stdout: show };
+              if (command.kind === "history") return { exitCode: 0, stdout: { history: global } };
+              if (command.kind === "scope-history") {
+                scopes.push(command.scope);
+                return { exitCode: 0, stdout: { history: [scoped] } };
+              }
+              return null;
+            }),
+          );
+          const view = yield* service.read({ scope: board });
+          expect(scopes).toEqual([board]);
+          expect(view.history?.map(({ auditId }) => auditId)).toEqual(ids);
+          expect(view.snapshot.status).toBe("available");
+          if (view.snapshot.status !== "available") return;
+          expect(view.snapshot.scopes.map(({ id, lastAuditId }) => [id, lastAuditId])).toEqual([
+            ["general", general.id],
+            ["project", project.id],
+            [board, lastAuditId],
+          ]);
+        }
+      }),
   );
 
   it.effect(
@@ -653,48 +826,104 @@ describe("RoleRoutingService", () => {
     });
   });
 
-  it("reuses router hashes and projects the OpenCode variant", () => {
-    const active = projectSnapshot(show, new Map([["project:inherited", "Inherited board"]]));
+  it("reuses Router hashes and projects explicit entries, inheritance, and the OpenCode variant", () => {
+    const opencodeOverride = show.scopes[board].resolved.opencode_mechanical;
+    const active = projectSnapshot(
+      {
+        ...show,
+        scopes: {
+          ...show.scopes,
+          [board]: { ...show.scopes[board], overrides: { opencode_mechanical: opencodeOverride } },
+          "project:router-inherited": { ...show.scopes.project, source: "inherited" },
+        },
+      },
+      new Map([["project:discovered", "Discovered board"]]),
+    );
     expect(active).toMatchObject({
       status: "available",
       desk: { scope: "general", hashPrefix: "12345678" },
       scopes: [
-        { id: "general", hashPrefix: "12345678" },
+        {
+          id: "general",
+          hashPrefix: "12345678",
+          explicitEntry: { preset: "current", overrides: {} },
+        },
         { id: "project", hashPrefix: "12345678" },
         { id: board, hashPrefix: "abcdef01", rules: { opencode_mechanical: [{ variant: "low" }] } },
-        { id: "project:inherited", source: "inherited-project", hashPrefix: "12345678" },
+        { id: "project:router-inherited", source: "inherited-project", explicitEntry: null },
+        { id: "project:discovered", source: "inherited-project", explicitEntry: null },
       ],
+    });
+    if (active.status !== "available") return;
+    expect(active.scopes.find(({ id }) => id === board)?.explicitEntry).toEqual({
+      preset: "current",
+      overrides: {
+        opencode_mechanical: [
+          { provider: "opencode", model: "opencode-go/example", variant: "low" },
+        ],
+      },
     });
   });
 
-  it("returns only committed config history and counts changes without their values", () => {
+  it("projects committed history with explicit restore entries, a diff fallback, and a redacted GUI actor", () => {
     const row = {
+      ...historyRow,
       id: "audit-id",
-      event: "prepare",
-      scope: "general",
-      file: "config",
-      revision: 6,
-      at: 1700000000,
-      actor: "system",
       reason: "private",
       file_sha256: "private",
       diff: { from: null, to: { preset: "current", overrides: { worker: ["private"] } } },
     };
-    expect(
-      projectHistory({
-        history: [row, { ...row, scope: "rank", file: "rank" }, { ...row, event: "abort" }],
-      }),
-    ).toEqual([
+    const fallback = { ...historyRow, id: "a".repeat(32), scope: board };
+    const explicit = {
+      ...historyRow,
+      id: "b".repeat(32),
+      revision: 7,
+      scope: board,
+      actor: "g3-gui:private-session-id",
+      diff: { from: scope, to: scope },
+      before_scope_entry: { preset: "neon-orch", overrides: {} },
+      after_scope_entry: null,
+    };
+    const history = projectHistory({
+      history: [
+        row,
+        { ...row, scope: "rank", file: "rank" },
+        { ...row, event: "abort" },
+        fallback,
+        explicit,
+      ],
+    });
+    const defaults = {
+      scope: "general",
+      revision: 6,
+      actorKind: "system",
+      timestampEt: "Nov 14, 2023, 5:13:20 PM EST",
+      operationSummary: "created",
+      overrides: { added: 0, changed: 0, cleared: 0 },
+    };
+    expect(history).toEqual([
       {
-        auditId: "audit-id",
-        scope: "general",
-        revision: 6,
-        actorKind: "system",
-        timestampEt: "Nov 14, 2023, 5:13:20 PM EST",
-        operationSummary: "created",
+        ...defaults,
+        auditId: row.id,
         overrides: { added: 1, changed: 0, cleared: 0 },
       },
+      {
+        ...defaults,
+        auditId: fallback.id,
+        scope: board,
+        restore: { before: null, after: { preset: "current", overrides: {} } },
+      },
+      {
+        ...defaults,
+        auditId: explicit.id,
+        revision: explicit.revision,
+        scope: board,
+        actorKind: "gui",
+        operationSummary: "updated",
+        restore: { before: { preset: "neon-orch", overrides: {} }, after: null },
+      },
     ]);
+    expect(JSON.stringify(history)).not.toContain("private-session-id");
   });
 
   it("requires the private payload hash and committed rank receipt before showing rank metadata", () => {

@@ -66,11 +66,9 @@ import {
   RoleRoutingSetPresetInput,
   RoleRoutingResetScopeInput,
   RoleRoutingRollbackInput,
-  RoleRoutingAcceptRankInput,
   RoleRoutingWriteResult,
   RoleRoutingWriteError,
   RoleRoutingRevisionConflictError,
-  RoleRoutingRankConflictError,
   RoleRoutingValidateDraftInput,
   RoleRoutingValidateDraftResult,
   RoleRoutingView,
@@ -703,7 +701,6 @@ export const WS_METHODS = {
   roleRoutingSetPreset: "roleRouting.setPreset",
   roleRoutingResetScope: "roleRouting.resetScope",
   roleRoutingRollback: "roleRouting.rollback",
-  roleRoutingAcceptRank: "roleRouting.acceptRank",
   serverGetHostResources: "server.getHostResources",
   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
   serverGetResourceTelemetryHistory: "server.getResourceTelemetryHistory",
@@ -1351,16 +1348,6 @@ const WsRoleRoutingRollbackRpc = Rpc.make(WS_METHODS.roleRoutingRollback, {
     EnvironmentAuthorizationError,
     RoleRoutingWriteError,
     RoleRoutingRevisionConflictError,
-  ]),
-});
-
-const WsRoleRoutingAcceptRankRpc = Rpc.make(WS_METHODS.roleRoutingAcceptRank, {
-  payload: RoleRoutingAcceptRankInput,
-  success: Schema.Void,
-  error: Schema.Union([
-    EnvironmentAuthorizationError,
-    RoleRoutingWriteError,
-    RoleRoutingRankConflictError,
   ]),
 });
 
@@ -2911,7 +2898,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsRoleRoutingSetPresetRpc,
   WsRoleRoutingResetScopeRpc,
   WsRoleRoutingRollbackRpc,
-  WsRoleRoutingAcceptRankRpc,
   WsServerGetProcessResourceHistoryRpc,
   WsServerGetResourceTelemetryHistoryRpc,
   WsServerRetryResourceTelemetryRpc,

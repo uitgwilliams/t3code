@@ -2317,10 +2317,6 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:role-routing-rollback",
       tag: WS_METHODS.roleRoutingRollback,
     }),
-    acceptRoleRoutingRank: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:server:role-routing-acceptRank",
-      tag: WS_METHODS.roleRoutingAcceptRank,
-    }),
     hostResources: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:server:host-resources",
       idleTtlMs: 0,

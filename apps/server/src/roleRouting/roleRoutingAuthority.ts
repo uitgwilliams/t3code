@@ -2,7 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
+import type * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
@@ -10,6 +10,7 @@ import * as Context from "effect/Context";
 
 const mkfifo = NodeUtil.promisify(NodeChildProcess.execFile);
 const maxStdoutBytes = 256 * 1024;
+const fs = NodeFS.promises;
 
 export interface RoleRoutingWriterIdentity {
   readonly sessionId: string;
@@ -22,9 +23,9 @@ export const RoleRoutingWriterIdentity = Context.Reference<RoleRoutingWriterIden
 );
 
 export interface RoleRoutingWriteCommand {
-  readonly operation: "set" | "preset" | "reset" | "rollback" | "accept-rank";
+  readonly operation: "set" | "preset" | "reset" | "rollback";
   readonly scope: string;
-  readonly expect: number | string;
+  readonly expect: number;
   readonly payload: unknown;
   readonly args: ReadonlyArray<string>;
   readonly stdin?: Readonly<Record<string, unknown>>;
@@ -108,18 +109,18 @@ export function createRoleRoutingWriter(file = "uit-roles", prefixArgs: readonly
     const uid = process.getuid?.();
     if (uid === undefined || !NodeFS.constants.O_NOFOLLOW || !NodeFS.constants.O_NONBLOCK)
       return null;
-    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-roles-"));
+    const directory = await fs.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-roles-"));
     const path = NodePath.join(directory, "authority");
     let reader: NodeFSP.FileHandle | undefined;
     let writer: NodeFSP.FileHandle | undefined;
     let removed = false;
     try {
-      const directoryInfo = await NodeFSP.lstat(directory);
+      const directoryInfo = await fs.lstat(directory);
       if (directoryInfo.uid !== uid || (directoryInfo.mode & 0o7777) !== 0o700) return null;
       await mkfifo("/usr/bin/mkfifo", ["-m", "0600", path], { signal });
       const flags = NodeFS.constants.O_NONBLOCK | NodeFS.constants.O_NOFOLLOW;
-      reader = await NodeFSP.open(path, NodeFS.constants.O_RDONLY | flags);
-      writer = await NodeFSP.open(path, NodeFS.constants.O_WRONLY | flags);
+      reader = await fs.open(path, NodeFS.constants.O_RDONLY | flags);
+      writer = await fs.open(path, NodeFS.constants.O_WRONLY | flags);
       const readInfo = await reader.stat();
       const writeInfo = await writer.stat();
       if (
@@ -130,8 +131,8 @@ export function createRoleRoutingWriter(file = "uit-roles", prefixArgs: readonly
         readInfo.dev !== writeInfo.dev
       )
         return null;
-      await NodeFSP.unlink(path);
-      await NodeFSP.rmdir(directory);
+      await fs.unlink(path);
+      await fs.rmdir(directory);
       removed = true;
       if ((await reader.stat()).nlink !== 0) return null;
       if ((await writer.write(key)).bytesWritten !== key.length) return null;
@@ -168,8 +169,8 @@ export function createRoleRoutingWriter(file = "uit-roles", prefixArgs: readonly
     } finally {
       await Promise.allSettled([reader?.close(), writer?.close()]);
       if (!removed) {
-        await NodeFSP.unlink(path).catch(() => undefined);
-        await NodeFSP.rmdir(directory).catch(() => undefined);
+        await fs.unlink(path).catch(() => undefined);
+        await fs.rmdir(directory).catch(() => undefined);
       }
     }
   };

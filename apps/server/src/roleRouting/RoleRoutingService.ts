@@ -10,11 +10,9 @@ import {
   type RoleRoutingSetPresetInput,
   type RoleRoutingResetScopeInput,
   type RoleRoutingRollbackInput,
-  type RoleRoutingAcceptRankInput,
   type RoleRoutingWriteResult,
   RoleRoutingWriteError,
   RoleRoutingRevisionConflictError,
-  RoleRoutingRankConflictError,
   type RoleRoutingCapabilities,
   type RoleRoutingInput,
   type RoleRoutingValidateDraftInput,
@@ -283,9 +281,6 @@ export class RoleRoutingService extends Context.Service<
       RoleRoutingWriteResult,
       RoleRoutingWriteError | RoleRoutingRevisionConflictError
     >;
-    readonly acceptRank: (
-      input: RoleRoutingAcceptRankInput,
-    ) => Effect.Effect<void, RoleRoutingWriteError | RoleRoutingRankConflictError>;
     readonly validateDraft: (
       input: RoleRoutingValidateDraftInput,
     ) => Effect.Effect<RoleRoutingValidateDraftResult>;
@@ -651,23 +646,6 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     );
   });
 
-  const acceptRank = Effect.fn("RoleRoutingService.acceptRank")(function* ({
-    proposalSha256,
-  }: RoleRoutingAcceptRankInput) {
-    const output = yield* write({
-      operation: "accept-rank",
-      scope: "rank",
-      expect: proposalSha256,
-      payload: { proposal_sha256: proposalSha256 },
-      args: ["rank", "--json", "--accept", proposalSha256],
-    });
-    if (output?.exitCode === 3) return yield* new RoleRoutingRankConflictError({});
-    if (output?.exitCode !== 0) return yield* writeError(output);
-    if (record(output.stdout).sha256 !== proposalSha256) {
-      return yield* new RoleRoutingWriteError({ code: "roles-write-unavailable" });
-    }
-  });
-
   return RoleRoutingService.of({
     capabilities,
     read,
@@ -676,7 +654,6 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     setPreset,
     resetScope,
     rollback,
-    acceptRank,
   });
 });
 
