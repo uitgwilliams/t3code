@@ -98,6 +98,9 @@ export const RoleRoutingRules = Schema.Struct(
     Schema.optionalKey<typeof Rule>
   >,
 );
+const ScopeEntry = Schema.Struct({ preset: Preset, overrides: RoleRoutingRules });
+const AuditId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/));
+
 export const RoleRoutingScope = Schema.Struct({
   id: RoleRoutingScopeId,
   label: Schema.optionalKey(Schema.String),
@@ -111,6 +114,8 @@ export const RoleRoutingScope = Schema.Struct({
   hashPrefix: Schema.String.check(Schema.isPattern(/^[a-f0-9]{8}$/)),
   inheritsCoordinator: Schema.Boolean,
   rules: RoleRoutingRules,
+  lastAuditId: Schema.optionalKey(AuditId),
+  explicitEntry: Schema.optionalKey(Schema.NullOr(ScopeEntry)),
 });
 export type RoleRoutingScope = typeof RoleRoutingScope.Type;
 
@@ -206,6 +211,12 @@ export const RoleRoutingHistoryEntry = Schema.Struct({
     }),
   ),
   overrides: Schema.Struct({ added: Schema.Int, changed: Schema.Int, cleared: Schema.Int }),
+  restore: Schema.optionalKey(
+    Schema.Struct({
+      before: Schema.NullOr(ScopeEntry),
+      after: Schema.NullOr(ScopeEntry),
+    }),
+  ),
 });
 
 export const RoleRoutingInput = Schema.Struct({
@@ -271,7 +282,6 @@ export const RoleRoutingValidateDraftResult = Schema.Union([
 export type RoleRoutingValidateDraftResult = typeof RoleRoutingValidateDraftResult.Type;
 
 const Sha256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
-const AuditId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/));
 const Revision = Schema.Int.check(
   Schema.isGreaterThanOrEqualTo(0),
   Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
@@ -316,6 +326,26 @@ export class RoleRoutingWriteError extends Schema.TaggedError<RoleRoutingWriteEr
 ) {}
 
 const roleRoutingViewBaseFields = {
+  writeSupported: Schema.optionalKey(Schema.Literal(true)),
+  activeBindings: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        scope: RoleRoutingScopeId,
+        hashPrefix: RoleRoutingScope.fields.hashPrefix,
+      }),
+    ),
+  ),
+  autoAdoptEvents: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        scope: RoleRoutingScopeId,
+        role: Schema.Literals(ROUTING_ROLES),
+        fromModel: Identifier,
+        toModel: Identifier,
+        timestampEt: Schema.String,
+      }),
+    ),
+  ),
   snapshot: Schema.Union([
     Schema.Struct({
       status: Schema.Literal("unavailable"),

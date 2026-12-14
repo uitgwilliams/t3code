@@ -12,6 +12,7 @@ import {
   serializeDraftConfig,
 } from "./roleRoutingProjection.ts";
 import { verifyRank } from "./roleRoutingRank.ts";
+import { RoleRoutingWriterIdentity } from "./roleRoutingAuthority.ts";
 
 const rules = {
   orchestrator: { strategy: "role-table" },
@@ -190,6 +191,116 @@ const projectOptionsResponse = {
 };
 
 describe("RoleRoutingService", () => {
+  it.effect("maps Router exit 3 to config and rank conflicts", () =>
+    Effect.gen(function* () {
+      const service = yield* makeRoleRouting(
+        "/missing-roles-fixtures",
+        () => Effect.succeed(null),
+        async (command) => ({
+          exitCode: 3,
+          stdout:
+            command.operation === "accept-rank"
+              ? { error: "roles-rank-conflict" }
+              : { error: "roles-revision-conflict", detail: "9" },
+        }),
+      );
+      const owner = <A, E>(effect: Effect.Effect<A, E>) =>
+        effect.pipe(
+          Effect.provideService(RoleRoutingWriterIdentity, {
+            sessionId: "owner",
+            transportClass: "direct_local",
+          }),
+        );
+      const refusals = yield* Effect.all([
+        Effect.flip(
+          owner(
+            service.setPreset({
+              scope: "general",
+              preset: "current",
+              expectRevision: 6,
+              reason: "Fixture",
+            }),
+          ),
+        ),
+        Effect.flip(owner(service.acceptRank({ proposalSha256: "a".repeat(64) }))),
+      ]);
+      expect(refusals).toEqual([
+        expect.objectContaining({ _tag: "RoleRoutingRevisionConflictError", currentRevision: 9 }),
+        expect.objectContaining({ _tag: "RoleRoutingRankConflictError" }),
+      ]);
+    }),
+  );
+
+  it.effect("plans Undo against just the selected scope and restores inherited settings", () =>
+    Effect.gen(function* () {
+      const auditId = "1".repeat(32);
+      const state = {
+        revision: 6,
+        liveRolesSha256: scope.roles_sha256,
+        scopes: new Map([
+          ["general", show.scopes.general],
+          [board, show.scopes[board]],
+        ]),
+      };
+      const service = yield* makeRoleRouting(
+        "/missing-roles-fixtures",
+        (command) =>
+          Effect.sync(() => {
+            expect(command).toEqual({
+              kind: "plan-rollback",
+              scope: board,
+              auditId,
+              expectRevision: 6,
+              reason: "Undo fixture",
+            });
+            return {
+              exitCode: 0,
+              stdout: {
+                rollback_of: auditId,
+                rollback_scope: board,
+                revision: 7,
+                diff: { from: scope, to: null },
+              },
+            };
+          }),
+        async (command) => {
+          expect(command).toMatchObject({
+            operation: "rollback",
+            scope: board,
+            expect: 6,
+            payload: { target_audit_id: auditId, before_scope_entry: null },
+            args: [
+              "rollback",
+              "--json",
+              "--scope",
+              board,
+              "--expect-revision",
+              "6",
+              "--reason=Undo fixture",
+              "--to-audit-id",
+              auditId,
+            ],
+          });
+          state.scopes.delete(command.scope);
+          state.revision++;
+          return { exitCode: 0, stdout: { revision: state.revision } };
+        },
+      );
+      const result = yield* service
+        .rollback({ scope: board, auditId, expectRevision: 6, reason: "Undo fixture" })
+        .pipe(
+          Effect.provideService(RoleRoutingWriterIdentity, {
+            sessionId: "owner",
+            transportClass: "direct_tailscale",
+          }),
+        );
+      expect(result.revision).toBe(7);
+      expect(state.scopes.has(board)).toBe(false);
+      expect(state.scopes.get("general")).toEqual(show.scopes.general);
+      expect(state.liveRolesSha256).toBe(scope.roles_sha256);
+    }),
+  );
+
   it.effect("only reads a snapshot when the capability advertises the read-only CLI", () =>
     Effect.gen(function* () {
       for (const supported of [false, true]) {

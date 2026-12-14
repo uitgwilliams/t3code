@@ -13,8 +13,8 @@ import {
   type RoleRoutingAcceptRankInput,
   type RoleRoutingWriteResult,
   RoleRoutingWriteError,
-  type RoleRoutingRevisionConflictError,
-  type RoleRoutingRankConflictError,
+  RoleRoutingRevisionConflictError,
+  RoleRoutingRankConflictError,
   type RoleRoutingCapabilities,
   type RoleRoutingInput,
   type RoleRoutingValidateDraftInput,
@@ -28,6 +28,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
+  projectBindings,
   projectCatalog,
   projectHistory,
   projectLadders,
@@ -54,6 +55,9 @@ export type RoleRoutingCommand =
   | { readonly kind: "snapshot" }
   | { readonly kind: "history" }
   | { readonly kind: "history-probe" }
+  | { readonly kind: "scope-history"; readonly scope: string }
+  | { readonly kind: "bindings" }
+  | ({ readonly kind: "plan-rollback" } & RoleRoutingRollbackInput)
   | { readonly kind: "rank-receipt" }
   | { readonly kind: "catalog"; readonly withAvailability: boolean }
   | { readonly kind: "ladders" }
@@ -65,6 +69,36 @@ const COMMAND_TIMEOUT_MS = 2500;
 const CAPABILITIES_CACHE_TTL_MS = 60_000;
 const validScopeId = Schema.is(RoleRoutingScopeId);
 
+const rollbackArgs = ({ scope, expectRevision, reason, auditId }: RoleRoutingRollbackInput) =>
+  [
+    "--json",
+    "--scope",
+    scope,
+    "--expect-revision",
+    String(expectRevision),
+    "--reason=" + reason,
+    "--to-audit-id",
+    auditId,
+  ] as const;
+
+function writeError(output: RoleRoutingCommandOutput | null) {
+  const error = record(output?.stdout).error;
+  return new RoleRoutingWriteError({
+    code:
+      typeof error === "string" && /^[a-zA-Z0-9][\w-]{0,63}$/.test(error)
+        ? error
+        : "roles-write-unavailable",
+  });
+}
+
+function revisionConflict(output: RoleRoutingCommandOutput) {
+  const detail = record(output.stdout).detail;
+  const revision = typeof detail === "string" && /^\d+$/.test(detail) ? Number(detail) : null;
+  return new RoleRoutingRevisionConflictError({
+    currentRevision: Number.isSafeInteger(revision) ? revision : null,
+  });
+}
+
 function commandArgs(command: RoleRoutingCommand): readonly [string, ...string[]] | null {
   switch (command.kind) {
     case "capabilities":
@@ -75,6 +109,12 @@ function commandArgs(command: RoleRoutingCommand): readonly [string, ...string[]
       return ["uit-roles", "history", "--json", "--limit", "100"];
     case "history-probe":
       return ["uit-roles", "history", "--json", "--limit", "1"];
+    case "scope-history":
+      return ["uit-roles", "history", "--json", "--scope", command.scope, "--limit", "1"];
+    case "bindings":
+      return ["uit-roles", "bindings", "--read-only", "--json"];
+    case "plan-rollback":
+      return ["uit-roles", "plan", "rollback", ...rollbackArgs(command)];
     case "rank-receipt":
       return ["uit-roles", "history", "--json", "--scope", "rank", "--limit", "1"];
     case "catalog":
@@ -96,9 +136,15 @@ function runCommand(command: RoleRoutingCommand): Effect.Effect<RoleRoutingComma
   const spec = commandArgs(command);
   if (spec === null) return Effect.succeed(null);
   const [file, ...args] = spec;
-  if (command.kind === "validate-draft") {
+  if (command.kind === "validate-draft" || command.kind === "plan-rollback") {
     return Effect.tryPromise({
-      try: (signal) => runRouterWithStdin(file, args, command.payload, signal),
+      try: (signal) =>
+        runRouterWithStdin(
+          file,
+          args,
+          command.kind === "validate-draft" ? command.payload : "",
+          signal,
+        ),
       catch: () => null,
     }).pipe(
       Effect.timeoutOption(`${COMMAND_TIMEOUT_MS} millis`),
@@ -301,6 +347,8 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     const result = {
       snapshotRead: list?.includes("show-read-only") ?? false,
       catalogOptions: list?.includes("catalog-options") ?? false,
+      plan: list?.includes("plan") ?? false,
+      bindings: list?.includes("bindings-read-only") ?? false,
     };
     if (list !== null) {
       const now = yield* Clock.currentTimeMillis;
@@ -362,19 +410,30 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     const requestedScope = input.scope;
     const prefetchGeneralOptions =
       routerCaps.catalogOptions && (requestedScope === undefined || requestedScope === "general");
-    const [active, history, catalogResult, ladders, providerSwitches, ranking, generalOptions] =
-      yield* Effect.all(
-        [
-          readSnapshot(routerCaps.snapshotRead),
-          runJson({ kind: "history" }).pipe(Effect.map(projectHistory)),
-          readCatalog(routerCaps.catalogOptions),
-          runJson({ kind: "ladders" }).pipe(Effect.map(projectLadders)),
-          providers,
-          rank(),
-          prefetchGeneralOptions ? readOptions("general") : Effect.succeed(null),
-        ],
-        { concurrency: "unbounded" },
-      );
+    const [
+      active,
+      history,
+      catalogResult,
+      ladders,
+      providerSwitches,
+      ranking,
+      generalOptions,
+      bindings,
+    ] = yield* Effect.all(
+      [
+        readSnapshot(routerCaps.snapshotRead),
+        runJson({ kind: "history" }).pipe(Effect.map(projectHistory)),
+        readCatalog(routerCaps.catalogOptions),
+        runJson({ kind: "ladders" }).pipe(Effect.map(projectLadders)),
+        providers,
+        rank(),
+        prefetchGeneralOptions ? readOptions("general") : Effect.succeed(null),
+        routerCaps.bindings
+          ? runJson({ kind: "bindings" }).pipe(Effect.map(projectBindings))
+          : Effect.undefined,
+      ],
+      { concurrency: "unbounded" },
+    );
     let options: RoleRoutingView["options"] = generalOptions;
     if (routerCaps.catalogOptions && !prefetchGeneralOptions) {
       const targetScope =
@@ -388,9 +447,39 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
         options = yield* readOptions("general");
       }
     }
+    let snapshot = active;
+    let allHistory = history;
+    if (active.status === "available" && routerCaps.plan) {
+      const lastByScope = new Map<string, string>();
+      for (const row of history ?? []) {
+        if (row.restore) lastByScope.set(row.scope, row.auditId);
+      }
+      const selectedScope = active.scopes.find(({ id }) => id === requestedScope)?.id ?? "general";
+      if (!lastByScope.has(selectedScope)) {
+        const latest = yield* runJson({ kind: "scope-history", scope: selectedScope }).pipe(
+          Effect.map(projectHistory),
+        );
+        const row = latest?.at(-1);
+        if (row?.scope === selectedScope && row.restore) {
+          lastByScope.set(selectedScope, row.auditId);
+          if (!history?.some(({ auditId }) => auditId === row.auditId)) {
+            allHistory = [row, ...(history ?? [])].toSorted((a, b) => a.revision - b.revision);
+          }
+        }
+      }
+      snapshot = {
+        ...active,
+        scopes: active.scopes.map((scope) => {
+          const lastAuditId = lastByScope.get(scope.id);
+          return lastAuditId ? { ...scope, lastAuditId } : scope;
+        }),
+      };
+    }
     return {
-      snapshot: active,
-      history,
+      snapshot,
+      history: allHistory,
+      ...(routerCaps.plan ? { writeSupported: true as const } : {}),
+      ...(bindings === undefined ? {} : { activeBindings: bindings }),
       catalog: catalogResult.catalog,
       providerAvailability: catalogResult.providerAvailability,
       options,
@@ -445,23 +534,17 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
         orElse: () => Effect.fail(new RoleRoutingWriteError({ code: "roles-write-unavailable" })),
       }),
     );
-    const result = record(output?.stdout);
-    if (output?.exitCode !== 0) {
-      return yield* new RoleRoutingWriteError({
-        code:
-          typeof result.error === "string" && /^[\w-]{1,64}$/.test(result.error)
-            ? result.error
-            : "roles-write-unavailable",
-      });
-    }
-    return result;
+    return output;
   });
 
   const writeConfig = Effect.fn("RoleRoutingService.writeConfig")(function* (
     command: RoleRoutingWriteCommand,
     expectRevision: number,
   ) {
-    const { revision } = yield* write(command);
+    const output = yield* write(command);
+    if (output?.exitCode === 3) return yield* revisionConflict(output);
+    if (output?.exitCode !== 0) return yield* writeError(output);
+    const { revision } = record(output.stdout);
     if (revision !== expectRevision + 1) {
       return yield* new RoleRoutingWriteError({ code: "roles-write-unavailable" });
     }
@@ -533,17 +616,52 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     );
   });
 
+  const rollback = Effect.fn("RoleRoutingService.rollback")(function* (
+    input: RoleRoutingRollbackInput,
+  ) {
+    if ((yield* RoleRoutingWriterIdentity) === undefined) {
+      return yield* new RoleRoutingWriteError({ code: "caller_unauthorized" });
+    }
+    const output = yield* readCommand({ kind: "plan-rollback", ...input });
+    if (output?.exitCode === 3) return yield* revisionConflict(output);
+    if (output?.exitCode !== 0) return yield* writeError(output);
+
+    const plan = record(output.stdout);
+    const diff = record(plan.diff);
+    const { auditId, expectRevision, scope } = input;
+    if (
+      plan.rollback_of !== auditId ||
+      plan.rollback_scope !== scope ||
+      plan.revision !== expectRevision + 1 ||
+      !Object.hasOwn(diff, "to")
+    ) {
+      return yield* new RoleRoutingWriteError({ code: "roles-rollback-evidence-missing" });
+    }
+    return yield* writeConfig(
+      {
+        operation: "rollback",
+        scope,
+        expect: expectRevision,
+        payload: { target_audit_id: auditId, before_scope_entry: diff.to },
+        args: ["rollback", ...rollbackArgs(input)],
+      },
+      expectRevision,
+    );
+  });
+
   const acceptRank = Effect.fn("RoleRoutingService.acceptRank")(function* ({
     proposalSha256,
   }: RoleRoutingAcceptRankInput) {
-    const result = yield* write({
+    const output = yield* write({
       operation: "accept-rank",
       scope: "rank",
       expect: proposalSha256,
       payload: { proposal_sha256: proposalSha256 },
       args: ["rank", "--json", "--accept", proposalSha256],
     });
-    if (result.sha256 !== proposalSha256) {
+    if (output?.exitCode === 3) return yield* new RoleRoutingRankConflictError({});
+    if (output?.exitCode !== 0) return yield* writeError(output);
+    if (record(output.stdout).sha256 !== proposalSha256) {
       return yield* new RoleRoutingWriteError({ code: "roles-write-unavailable" });
     }
   });
@@ -555,9 +673,7 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     setRole,
     setPreset,
     resetScope,
-    rollback: Effect.fn("RoleRoutingService.rollback")(() =>
-      Effect.fail(new RoleRoutingWriteError({ code: "roles-write-unavailable" })),
-    ),
+    rollback,
     acceptRank,
   });
 });
