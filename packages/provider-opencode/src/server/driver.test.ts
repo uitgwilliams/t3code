@@ -436,7 +436,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         const modelsBeforeUpdate = requested.filter((path) => path === "/api/model").length;
 
         change = "updated";
-        yield* TestClock.adjust("5 minutes");
+        yield* TestClock.adjust("305 seconds");
         const updated = yield* go.snapshot.getSnapshot;
         assert.strictEqual(updated.checkedAt, initial.checkedAt);
         assert.strictEqual(
