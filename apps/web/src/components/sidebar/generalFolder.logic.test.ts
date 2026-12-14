@@ -47,6 +47,54 @@ describe("generalFolder.logic", () => {
   const serverEnv = EnvironmentId.make("env-server");
   const macEnv = EnvironmentId.make("env-macbook");
 
+  it("orders General host threads by the selected thread sort", () => {
+    const project = makeProject({ id: "general", title: "General", environmentId: serverEnv });
+    const [group] = consolidateGeneralFolderGroups(
+      buildSidebarProjectSnapshots({
+        projects: [project],
+        groupScratchProjects: true,
+        scratchProjectLabel: "No project",
+        settings: DEFAULT_GROUPING_SETTINGS,
+        primaryEnvironmentId: serverEnv,
+        resolveEnvironmentLabel: () => "Server",
+      }),
+      serverEnv,
+    );
+    const older = makeThreadFixture({
+      id: ThreadId.make("parent"),
+      environmentId: serverEnv,
+      projectId: project.id,
+      createdAt: "2026-01-01T00:00:00Z",
+      latestUserAuthoredMessageAt: "2026-01-03T00:00:00Z",
+    });
+    const newer = makeThreadFixture({
+      id: ThreadId.make("plain"),
+      environmentId: serverEnv,
+      projectId: project.id,
+      createdAt: "2025-12-31T00:00:00Z",
+      latestUserAuthoredMessageAt: "2026-01-04T00:00:00Z",
+    });
+    const input = {
+      group: group!,
+      resolvedLeadProjectKeys: new Set<string>(),
+      folderThreads: [older, newer],
+      allEnvironmentThreads: [older, newer],
+      environmentLabelById: new Map([[serverEnv, "Server"]]),
+      environmentMachineById: new Map([[serverEnv, "server" as const]]),
+      connectedEnvironmentIds: new Set([serverEnv]),
+      primaryEnvironmentId: serverEnv,
+      collapsed: false,
+      showAllHostKeys: new Set<string>(),
+      routeRowThreadKey: null,
+    };
+    expect(
+      planGeneralHostSections({ ...input, sortOrder: "updated_at" })?.[0]?.threads.map((t) => t.id),
+    ).toEqual([newer.id, older.id]);
+    expect(
+      planGeneralHostSections({ ...input, sortOrder: "created_at" })?.[0]?.threads.map((t) => t.id),
+    ).toEqual([older.id, newer.id]);
+  });
+
   it("identifies General groups across regular, renamed, and scratch-titled projects", () => {
     expect(isGeneralFolderGroup({ displayName: "General" })).toBe(true);
     expect(isGeneralFolderGroup({ displayName: "Général", isScratch: true })).toBe(true);

@@ -1,6 +1,10 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
+import {
+  resolveThreadActivityTimestamp,
+  sortThreads,
+} from "@t3tools/client-runtime/state/thread-sort";
+import type { SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import type { EnvironmentId, EnvironmentMachineKind, ScopedProjectRef } from "@t3tools/contracts";
 
 import type {
@@ -315,6 +319,7 @@ export function planGeneralHostSections(input: {
   readonly group: SidebarProjectSnapshot;
   readonly resolvedLeadProjectKeys: ReadonlySet<string>;
   readonly folderThreads: readonly EnvironmentThreadShell[];
+  readonly sortOrder?: SidebarThreadSortOrder;
   readonly allEnvironmentThreads: readonly EnvironmentThreadShell[];
   readonly environmentLabelById: ReadonlyMap<EnvironmentId, string>;
   readonly environmentMachineById: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
@@ -368,7 +373,10 @@ export function planGeneralHostSections(input: {
 
   const entries: GeneralHostSection[] = [];
   for (const [environmentId, project] of membersByEnv) {
-    const allThreads = threadsByEnv.get(environmentId) ?? [];
+    const unsortedThreads = threadsByEnv.get(environmentId) ?? [];
+    const allThreads = input.sortOrder
+      ? sortThreads(unsortedThreads, input.sortOrder)
+      : unsortedThreads;
     if (allThreads.length === 0) continue;
 
     const label =
