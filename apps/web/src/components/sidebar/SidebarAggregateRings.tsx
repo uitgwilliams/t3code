@@ -2,7 +2,6 @@ import {
   createContext,
   useContext,
   useEffect,
-  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -294,7 +293,6 @@ export function SidebarShowMoreButton(props: {
   readonly onClick: () => void;
 }) {
   const gt = useGT();
-  const descriptionId = useId();
   const summary = props.showMore && props.counts ? summarizeShowMoreStatus(props.counts) : null;
   const hasStatus = summary !== null && (summary.hasNeedsInput || summary.ringSegments.length > 0);
   const statusLabel = hasStatus
@@ -309,7 +307,6 @@ export function SidebarShowMoreButton(props: {
       data-aggregate-row
       data-sidebar-row={props["data-sidebar-row"]}
       data-sidebar-parent={props["data-sidebar-parent"]}
-      aria-describedby={statusLabel ? descriptionId : undefined}
       onClick={props.onClick}
       className={props.className}
     >
@@ -351,16 +348,7 @@ export function SidebarShowMoreButton(props: {
     </button>
   );
 
-  return (
-    <>
-      {statusLabel ? <SharedTooltipTrigger render={button} label={statusLabel} /> : button}
-      {statusLabel ? (
-        <span id={descriptionId} className="sr-only">
-          {statusLabel}
-        </span>
-      ) : null}
-    </>
-  );
+  return statusLabel ? <SharedTooltipTrigger render={button} label={statusLabel} /> : button;
 }
 
 export function SidebarAggregateRings(props: {

@@ -115,6 +115,7 @@ import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { planSidebarLeadGroups } from "./sidebar/projectLead.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
+import { SharedTooltipProvider } from "./ui/shared-tooltip";
 import { Sidebar as SidebarFrame, SidebarProvider } from "./ui/sidebar";
 
 vi.mock(import("../state/olderSettledShelf"), async (original) => {
@@ -2527,9 +2528,11 @@ describe("PM sidebar hub", () => {
     ]);
 
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <SharedTooltipProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </SharedTooltipProvider>,
     );
 
     // PM row uses LeadIcon, displays "G3" (no "PM" text) while keeping real title accessible.
@@ -2573,6 +2576,7 @@ describe("PM sidebar hub", () => {
 
     const moreButton = screen.getByRole("button", { name: "Show 6 more", exact: true });
     await expect.element(moreButton).toBeVisible();
+    await userEvent.hover(moreButton);
     await expect.element(moreButton).toHaveAccessibleDescription("1 working");
     const moreRings = screen.getByTestId("sidebar-lead-more-rings");
     await expect.element(moreRings).toBeVisible();
