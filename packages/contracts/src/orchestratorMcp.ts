@@ -203,7 +203,10 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   target: Schema.optional(
     Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
   ),
-  title: Schema.optional(OrchestratorMcpTitle),
+  title: Schema.optional(OrchestratorMcpTitle).annotate({
+    description:
+      "Short task title. Do not add the model, provider or effort as a label; T3 shows them from thread metadata. Keep such a name only when it is the subject of the task.",
+  }),
   role: Schema.optional(OrchestratorMcpTaskRole),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
