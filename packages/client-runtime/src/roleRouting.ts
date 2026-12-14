@@ -406,12 +406,18 @@ export function rolesForScope(scope: RoleRoutingScope, catalog: RoleRoutingView[
   });
 }
 
-export function openCodeJobs(scope: RoleRoutingScope, t: M) {
+export function openCodeJobs(
+  scope: RoleRoutingScope,
+  t: M,
+  options: RoleRoutingView["options"] = null,
+) {
+  const scopeOptions = options !== null && options.scope === scope.id ? options.roles : null;
   return OPENCODE_ROUTING_ROLES.flatMap((id) => {
-    const targets = scope.rules[id];
-    return targets && !("strategy" in targets)
-      ? [{ id, targets: targets.map((target) => targetLabel(target, t)) }]
-      : [];
+    const rule = scope.rules[id];
+    const targets =
+      rule && !("strategy" in rule) ? rule.map((target) => targetLabel(target, t)) : [];
+    const hasEligibleTargets = (scopeOptions?.[id]?.targets.length ?? 0) > 0;
+    return targets.length > 0 || hasEligibleTargets ? [{ id, targets }] : [];
   });
 }
 

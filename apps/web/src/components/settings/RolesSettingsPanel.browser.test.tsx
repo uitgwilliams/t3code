@@ -107,6 +107,23 @@ const sampleView: RoleRoutingView = {
           },
         ],
       },
+      opencode_mechanical: {
+        strategies: [],
+        targets: [
+          {
+            kind: "exact",
+            provider: "opencode",
+            model: "opencode-go/kimi-k3.1-pro",
+            resolvedModel: "opencode-go/kimi-k3.1-pro",
+            tier: null,
+            label: "opencode-go/kimi-k3.1-pro",
+            offeredEfforts: ["low", "high", "max"],
+            defaultRange: null,
+            availability: "unknown",
+            availabilityNote: "cached-quota-unavailable",
+          },
+        ],
+      },
     },
   },
   ladders: [],
@@ -157,6 +174,7 @@ it("renders Gemini catalog tiers, eligible @tier and pinned options, cached avai
   await expect
     .element(screen.getByText("Claude · Claude Opus 5.5 (claude-opus-5-5)"))
     .toBeVisible();
+  await expect.element(screen.getByText("OpenCode · opencode-go/kimi-k3.1-pro")).toBeVisible();
   await expect.element(screen.getByRole("button", { name: /^Save/i })).not.toBeInTheDocument();
   await expect.element(screen.getByRole("button", { name: /Undo/i })).not.toBeInTheDocument();
 

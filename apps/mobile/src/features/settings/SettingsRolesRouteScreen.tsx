@@ -603,7 +603,7 @@ export function SettingsRolesRouteScreen({ route }: Props) {
   const scope = selection && selection.scope;
   const roles = scope ? rolesForScope(scope, data?.catalog ?? null, m) : [];
   const role = roles.find((item) => item.id === selection?.role);
-  const jobs = scope ? openCodeJobs(scope, m) : [];
+  const jobs = scope ? openCodeJobs(scope, m, data?.options ?? null) : [];
   const showHistory = params?.history === true || params?.history === "1";
   const availability = data ? providerAvailabilityBadges(data, m) : null;
   const push = (details: { role?: string; history?: boolean }) =>
@@ -756,13 +756,14 @@ export function SettingsRolesRouteScreen({ route }: Props) {
                     ))}
                     {jobs.length > 0 && scope ? (
                       <Card title={gt`OpenCode job roles`}>
-                        {scope.source === "inherited-project" ? (
+                        {scope.source === "inherited-project" &&
+                        jobs.some((job) => job.targets.length > 0) ? (
                           <Lines values={[gt`Inherited from Projects`]} />
                         ) : null}
                         {jobs.map((job) => (
                           <View key={job.id} className="gap-2">
                             <Text className="font-semibold text-foreground">{job.id}</Text>
-                            <Lines values={job.targets} />
+                            {job.targets.length > 0 ? <Lines values={job.targets} /> : null}
                             {data.options ? (
                               <EligibleOptionsDetails
                                 data={data}

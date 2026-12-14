@@ -9,6 +9,7 @@ import {
   formatStrategyRequirement,
   formatValidationError,
   initialRoleDraft,
+  openCodeJobs,
   providerAvailabilityBadges,
   resolveRoleRoutingCache,
   roleEligibleOptions,
@@ -321,5 +322,50 @@ describe("roleRouting presentation and draft helpers", () => {
     expect(formatValidationError({ code: "roles-codex-orchestrator", detail: "@main" }, t)).toBe(
       "Codex cannot be assigned as an explicit Orchestrator target. (roles-codex-orchestrator: @main)",
     );
+  });
+
+  it("includes OpenCode roles with eligible targets even on a default scope without a rule", () => {
+    const { opencode_mechanical: _omitted, ...defaultRules } = baseScope.rules;
+    const generalScope: RoleRoutingScope = {
+      ...baseScope,
+      id: "general",
+      source: "general",
+      rules: defaultRules,
+    };
+    const openCodeTarget = r1View.options!.roles.opencode_mechanical!.targets[0]!;
+    const generalOptions: NonNullable<RoleRoutingView["options"]> = {
+      scope: "general",
+      roles: {
+        opencode_mechanical: { strategies: [], targets: [openCodeTarget] },
+        opencode_routine: { strategies: [], targets: [] },
+      },
+    };
+
+    expect(openCodeJobs(generalScope, t, generalOptions)).toEqual([
+      { id: "opencode_mechanical", targets: [] },
+    ]);
+    expect(openCodeJobs(generalScope, t, r1View.options)).toEqual([]);
+    expect(openCodeJobs(generalScope, t, null)).toEqual([]);
+    expect(openCodeJobs(baseScope, t, null)).toEqual([
+      {
+        id: "opencode_mechanical",
+        targets: ["opencode · opencode-go/kimi-k3.1-pro · Variant: high"],
+      },
+    ]);
+    expect(
+      openCodeJobs(baseScope, t, {
+        scope: "project",
+        roles: {
+          opencode_mechanical: { strategies: [], targets: [openCodeTarget] },
+          opencode_standard: { strategies: [], targets: [openCodeTarget] },
+        },
+      }),
+    ).toEqual([
+      {
+        id: "opencode_mechanical",
+        targets: ["opencode · opencode-go/kimi-k3.1-pro · Variant: high"],
+      },
+      { id: "opencode_standard", targets: [] },
+    ]);
   });
 });

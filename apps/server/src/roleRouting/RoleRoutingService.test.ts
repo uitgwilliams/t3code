@@ -443,7 +443,67 @@ describe("RoleRoutingService", () => {
           status: "unavailable",
           reason: "router-gap-draft-validation",
         });
+        const cachedDirectResult = yield* directService.validateDraft({
+          scope: "general",
+          preset: "current",
+          overrides: { worker: [{ provider: "claude", model: "@mid", effort: null }] },
+        });
+        expect(cachedDirectResult).toEqual({
+          status: "unavailable",
+          reason: "router-gap-draft-validation",
+        });
         expect(directCalls.map((call) => call.kind)).toEqual(["validate-draft"]);
+
+        for (const badCapabilities of [
+          null,
+          { exitCode: 0, stdout: { schema: 1, capabilities: "invalid" } },
+          { exitCode: 0, stdout: { schema: 2, capabilities: [] } },
+        ] as const) {
+          const probeCalls: RoleRoutingCommand[] = [];
+          const service = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
+            Effect.sync(() => {
+              probeCalls.push(command);
+              if (command.kind === "capabilities") return badCapabilities;
+              if (command.kind === "validate-draft")
+                return { exitCode: 0, stdout: { valid: true } };
+              return null;
+            }),
+          );
+          yield* service.read({});
+          const result = yield* service.validateDraft({
+            scope: "general",
+            preset: "current",
+            overrides: { worker: [{ provider: "claude", model: "@mid", effort: null }] },
+          });
+          expect(result).toEqual({ status: "valid", errors: [] });
+          expect(probeCalls.some((call) => call.kind === "validate-draft")).toBe(true);
+        }
+
+        let validateAttempts = 0;
+        const transientValidateService = yield* makeRoleRouting(
+          "/missing-roles-fixtures",
+          (command) =>
+            Effect.sync(() => {
+              if (command.kind !== "validate-draft") return null;
+              validateAttempts += 1;
+              return validateAttempts === 1 ? null : { exitCode: 0, stdout: { valid: true } };
+            }),
+        );
+        expect(
+          yield* transientValidateService.validateDraft({
+            scope: "general",
+            preset: "current",
+            overrides: { worker: [{ provider: "claude", model: "@mid", effort: null }] },
+          }),
+        ).toEqual({ status: "unavailable", reason: "invalid-response" });
+        expect(
+          yield* transientValidateService.validateDraft({
+            scope: "general",
+            preset: "current",
+            overrides: { worker: [{ provider: "claude", model: "@mid", effort: null }] },
+          }),
+        ).toEqual({ status: "valid", errors: [] });
+        expect(validateAttempts).toBe(2);
       }),
   );
 

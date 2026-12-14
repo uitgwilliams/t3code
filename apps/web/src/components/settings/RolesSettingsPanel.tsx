@@ -764,7 +764,7 @@ export function RolesSettingsContent(props: {
   const selection = data && rolesSelection(data, props.requestedScope, requestedRole);
   const scope = selection && selection.scope;
   const assignments = scope ? rolesForScope(scope, data?.catalog ?? null, m) : [];
-  const jobs = scope ? openCodeJobs(scope, m) : [];
+  const jobs = scope ? openCodeJobs(scope, m, data?.options ?? null) : [];
   return (
     <SettingsPageContainer>
       <SettingsSection
@@ -907,13 +907,14 @@ export function RolesSettingsContent(props: {
                       ) : null}
                       {jobs.length > 0 && scope ? (
                         <RoleCard title={gt`OpenCode job roles`}>
-                          {scope.source === "inherited-project" ? (
+                          {scope.source === "inherited-project" &&
+                          jobs.some((job) => job.targets.length > 0) ? (
                             <Lines values={[gt`Inherited from Projects`]} />
                           ) : null}
                           {jobs.map((job) => (
                             <div key={job.id} className="space-y-2">
                               <h4 className="text-sm font-medium">{job.id}</h4>
-                              <Lines values={job.targets} />
+                              {job.targets.length > 0 ? <Lines values={job.targets} /> : null}
                               {data.options ? (
                                 <EligibleOptionsDetails
                                   data={data}

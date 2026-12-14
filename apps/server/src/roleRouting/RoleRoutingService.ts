@@ -298,16 +298,23 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
   const readRouterCapabilities = Effect.gen(function* () {
     const value = yield* runJson({ kind: "capabilities" });
     const { schema, capabilities } = record(value);
-    const list = schema === 1 && Array.isArray(capabilities) ? capabilities : [];
+    const list =
+      schema === 1 &&
+      Array.isArray(capabilities) &&
+      capabilities.every((item: unknown): item is string => typeof item === "string")
+        ? capabilities
+        : null;
     const result = {
-      snapshotRead: list.includes("show-read-only"),
-      catalogOptions: list.includes("catalog-options"),
+      snapshotRead: list?.includes("show-read-only") ?? false,
+      catalogOptions: list?.includes("catalog-options") ?? false,
     };
-    const now = yield* Clock.currentTimeMillis;
-    cachedCatalogOptions = {
-      supported: result.catalogOptions,
-      expiresAt: now + CAPABILITIES_CACHE_TTL_MS,
-    };
+    if (list !== null) {
+      const now = yield* Clock.currentTimeMillis;
+      cachedCatalogOptions = {
+        supported: result.catalogOptions,
+        expiresAt: now + CAPABILITIES_CACHE_TTL_MS,
+      };
+    }
     return result;
   });
   const readCatalog = (withAvailability: boolean) =>
@@ -421,7 +428,7 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     if (result.status === "unavailable" && result.reason === "router-gap-draft-validation") {
       cachedCatalogOptions = {
         supported: false,
-        expiresAt: now + CAPABILITIES_CACHE_TTL_MS,
+        expiresAt: (yield* Clock.currentTimeMillis) + CAPABILITIES_CACHE_TTL_MS,
       };
     }
     return result;
