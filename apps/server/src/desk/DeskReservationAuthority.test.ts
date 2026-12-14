@@ -28,15 +28,30 @@ const deskThreadId = ThreadId.make("desk-thread");
 const pmThreadId = ThreadId.make("pm-thread");
 const projectId = ProjectId.make("pm-project");
 const ownerGeneration = "a".repeat(32);
-const policy = () => ({ allows: () => true, ownerGeneration: () => ownerGeneration });
 const dependencies = Layer.merge(
   DeskFence.layer(environmentId),
   Evidence.layer(environmentId, "boot"),
 );
-const layer = Authority.layer({ environmentId, serverInstanceId: "boot", policy }).pipe(
-  Layer.provideMerge(dependencies),
-  Layer.provideMerge(Sqlite.layerMemory),
-);
+const makeLayer = (policy: Parameters<typeof Authority.layer>[0]["policy"]) =>
+  Authority.layer({ environmentId, serverInstanceId: "boot", policy }).pipe(
+    Layer.provideMerge(dependencies),
+    Layer.provideMerge(Sqlite.layerMemory),
+  );
+const layer = makeLayer(() => ({ allows: () => true, ownerGeneration: () => ownerGeneration }));
+
+const seedAuthority = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    UPDATE g3_desk_generation_fence SET environment_id = ${environmentId}, project_id = 'desk-project',
+      active_thread_id = ${deskThreadId}, desk_generation = 1, last_idempotency_key = 'bootstrap'
+  `;
+  yield* sql`INSERT INTO projection_projects
+    (project_id, title, workspace_root, scripts_json, created_at, updated_at, lead_thread_id)
+    VALUES (${projectId}, 'Project', '/fixture', '[]', 'now', 'now', ${pmThreadId})`;
+  yield* sql`INSERT INTO orchestration_v2_projection_threads
+    (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, payload_json, created_at, updated_at)
+    VALUES (${pmThreadId}, ${projectId}, 'PM', 'instance', 'full-access', 'default', '{"lineage":{"parentThreadId":null}}', 'now', 'now')`;
+});
 
 it.effect.each([
   { driver: "codex", responseCapability: "message", nativeRequestId: "async:question" },
@@ -83,16 +98,7 @@ it.effect.each([
         invocationId: "invoke",
         envelopeSha256: deskSha256(canonicalDeskJson(reservation)),
       } as const;
-      yield* sql`
-      UPDATE g3_desk_generation_fence SET environment_id = ${environmentId}, project_id = 'desk-project',
-        active_thread_id = ${deskThreadId}, desk_generation = 1, last_idempotency_key = 'bootstrap'
-    `;
-      yield* sql`INSERT INTO projection_projects
-      (project_id, title, workspace_root, scripts_json, created_at, updated_at, lead_thread_id)
-      VALUES (${projectId}, 'Project', '/fixture', '[]', 'now', 'now', ${pmThreadId})`;
-      yield* sql`INSERT INTO orchestration_v2_projection_threads
-      (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, payload_json, created_at, updated_at)
-      VALUES (${pmThreadId}, ${projectId}, 'PM', 'instance', 'full-access', 'default', '{"lineage":{"parentThreadId":null}}', 'now', 'now')`;
+      yield* seedAuthority;
       yield* sql`INSERT INTO orchestration_v2_projection_runs
       (run_id, thread_id, status, provider_thread_id, provider, provider_instance_id, payload_json, ordinal, requested_at)
       VALUES ('run', ${pmThreadId}, 'running', 'provider', 'instance', 'instance', '{"activeAttemptId":"attempt"}', 1, 'now')`;
@@ -254,3 +260,62 @@ it.effect.each([
       );
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect("does not mint secret create or lookup grants when secret admission is disabled", () => {
+  let secretsEnabled = false;
+  const authorityLayer = makeLayer(() => ({
+    allows: (_projectId, kind) => kind !== "secret_request" || secretsEnabled,
+    ownerGeneration: () => ownerGeneration,
+  }));
+
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const auth = yield* Authority.DeskReservationAuthority;
+    const now = yield* Clock.currentTimeMillis;
+    yield* seedAuthority;
+    const reservation = {
+      schema: 1,
+      handoffKey: "secret-key",
+      itemId: "item",
+      cardKind: "secret_request",
+      environmentId,
+      projectId,
+      pmThreadId,
+      ownerGeneration,
+      deskThreadId,
+      deskGeneration: 1,
+      expiresAt: DateTime.formatIso(DateTime.makeUnsafe(now + 120_000)),
+      consumerThreadId: pmThreadId,
+      label: "Deployment credential",
+      reasonSha256: deskSha256("deployment"),
+      delivery: "secretRef",
+      fields: [{ id: "credential", label: "Credential" }],
+    } as const satisfies DeskReservation;
+    const caller = { callerRole: "pm", callerThreadId: pmThreadId } as const;
+    const create = {
+      ...caller,
+      operation: "create",
+      reservationId: reservation.handoffKey,
+      invocationId: "invoke",
+      envelopeSha256: deskSha256(canonicalDeskJson(reservation)),
+      reservation,
+    } as const;
+
+    assert.propertyVal(yield* Effect.flip(auth.issue(create)), "cause", "desk_opt_in_disabled");
+    assert.deepEqual(yield* sql`SELECT grant_id FROM g3_desk_reservation_grants`, []);
+
+    secretsEnabled = true;
+    const grant = yield* auth.issue(create);
+    // Simulate a reservation consumed before secret admission was disabled.
+    yield* sql`UPDATE g3_desk_reservation_grants SET consumed_at_ms = ${now}
+      WHERE grant_id = ${grant.grantId}`;
+    secretsEnabled = false;
+    const lookupError = yield* auth
+      .issue({ ...caller, operation: "lookup", reservationId: reservation.handoffKey })
+      .pipe(Effect.match({ onFailure: ({ code }) => code, onSuccess: () => null }));
+    assert.strictEqual(lookupError, "reservation_grant_denied");
+    assert.deepEqual(yield* sql`SELECT grant_id FROM g3_desk_reservation_grants`, [
+      { grant_id: grant.grantId },
+    ]);
+  }).pipe(Effect.provide(authorityLayer));
+});

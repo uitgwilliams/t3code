@@ -392,6 +392,12 @@ export const layer = (options: {
     `;
         if (row !== undefined) {
           if (!owner(row.pm_thread_id)) return yield* deny;
+          if (
+            row.card_kind === "secret_request" &&
+            policy()?.allows(row.project_id, row.card_kind) !== true
+          ) {
+            return yield* deny;
+          }
           if (row.retention_until_ms <= now)
             return yield* new DeskError({ code: "reservation_purged" });
           return { ...row, envelope_json: null };
