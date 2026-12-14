@@ -450,22 +450,24 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     let snapshot = active;
     let allHistory = history;
     if (active.status === "available" && routerCaps.plan) {
-      const lastByScope = new Map<string, string>();
+      const lastByScope = new Map<string, string | undefined>();
       for (const row of history ?? []) {
-        if (row.restore) lastByScope.set(row.scope, row.auditId);
+        lastByScope.set(row.scope, row.restore ? row.auditId : undefined);
       }
       const selectedScope = active.scopes.find(({ id }) => id === requestedScope)?.id ?? "general";
-      if (!lastByScope.has(selectedScope)) {
-        const latest = yield* runJson({ kind: "scope-history", scope: selectedScope }).pipe(
-          Effect.map(projectHistory),
-        );
-        const row = latest?.at(-1);
-        if (row?.scope === selectedScope && row.restore) {
-          lastByScope.set(selectedScope, row.auditId);
-          if (!history?.some(({ auditId }) => auditId === row.auditId)) {
-            allHistory = [row, ...(history ?? [])].toSorted((a, b) => a.revision - b.revision);
-          }
-        }
+      const latest = yield* runJson({ kind: "scope-history", scope: selectedScope }).pipe(
+        Effect.map(projectHistory),
+      );
+      const row = latest?.at(-1);
+      lastByScope.set(
+        selectedScope,
+        row?.scope === selectedScope && row.restore ? row.auditId : undefined,
+      );
+      if (
+        row?.scope === selectedScope &&
+        !history?.some(({ auditId }) => auditId === row.auditId)
+      ) {
+        allHistory = [row, ...(history ?? [])].toSorted((a, b) => a.revision - b.revision);
       }
       snapshot = {
         ...active,
