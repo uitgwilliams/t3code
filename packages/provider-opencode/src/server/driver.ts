@@ -1011,13 +1011,15 @@ export const OpenCodeDriver: ProviderDriver<
             ) <= 0
           )
             return;
+          const fetchedAt = DateTime.formatIso(yield* DateTime.now);
           const models = yield* refreshGoModels(current.version);
           if (models._tag === "None") return;
           refreshed = {
             models: models.value,
-            catalogFetchedAt: DateTime.formatIso(yield* DateTime.now),
+            catalogFetchedAt: fetchedAt,
           };
-          if (!Equal.equals(current.models, models.value)) yield* publish;
+          if (!Equal.equals(current.models, models.value) || current.catalogFetchedAt !== fetchedAt)
+            yield* publish;
         });
         return Effect.all(
           [

@@ -409,11 +409,8 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         yield* TestClock.adjust("1 minute");
         const unchangedReads = requested.filter((path) => path === "/api/provider").length;
         assert.isAbove(unchangedReads, initialReads);
-        assert.strictEqual(changes.length, publicationsBeforeUnchangedRefresh);
-        assert.strictEqual(
-          (yield* go.snapshot.getSnapshot).catalogFetchedAt,
-          initial.catalogFetchedAt,
-        );
+        const unchangedPublications = changes.length;
+        const unchangedFetchedAt = (yield* go.snapshot.getSnapshot).catalogFetchedAt;
         yield* TestClock.adjust("19 minutes");
         assert.strictEqual(
           requested.filter((path) => path === "/api/provider").length,
@@ -423,20 +420,16 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         change = "failed";
         yield* TestClock.adjust("1 minute");
         assert.isAbove(requested.filter((path) => path === "/api/provider").length, unchangedReads);
-        assert.strictEqual(
-          (yield* go.snapshot.getSnapshot).catalogFetchedAt,
-          initial.catalogFetchedAt,
-        );
+        assert.isAbove(unchangedPublications, publicationsBeforeUnchangedRefresh);
+        assert.isAbove(Date.parse(unchangedFetchedAt!), Date.parse(initial.catalogFetchedAt!));
+        assert.strictEqual((yield* go.snapshot.getSnapshot).catalogFetchedAt, unchangedFetchedAt);
         change = "empty";
         yield* TestClock.adjust("5 minutes");
-        assert.strictEqual(
-          (yield* go.snapshot.getSnapshot).catalogFetchedAt,
-          initial.catalogFetchedAt,
-        );
+        assert.strictEqual((yield* go.snapshot.getSnapshot).catalogFetchedAt, unchangedFetchedAt);
         const modelsBeforeUpdate = requested.filter((path) => path === "/api/model").length;
 
         change = "updated";
-        yield* TestClock.adjust("305 seconds");
+        yield* TestClock.adjust("5 minutes");
         const updated = yield* go.snapshot.getSnapshot;
         assert.strictEqual(updated.checkedAt, initial.checkedAt);
         assert.strictEqual(
