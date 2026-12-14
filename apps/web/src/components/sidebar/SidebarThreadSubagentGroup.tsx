@@ -37,6 +37,7 @@ export function SidebarThreadSubagentGroup(props: {
     <>
       {props.renderParent({
         expanded,
+        hasUnsettledSubthreads,
         onToggle,
         inputSignatures: display.inputSignatures,
         viewedChildSignatures: display.viewedChildSignatures,

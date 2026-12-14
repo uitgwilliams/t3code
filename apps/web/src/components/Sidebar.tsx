@@ -5033,10 +5033,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     ? "settled"
                                     : "active";
                                 folderItems.push(
-                                  renderLeadAwareRow(thread, section, hostParentRow, true, false, {
-                                    online: host.online,
-                                    indent: showHostHeader,
-                                  }),
+                                  renderLeadAwareRow(
+                                    thread,
+                                    section,
+                                    hostParentRow,
+                                    true,
+                                    showHostHeader,
+                                    {
+                                      online: host.online,
+                                      indent: showHostHeader,
+                                    },
+                                  ),
                                 );
                               }
                               const showHostMore = !host.collapsed && host.hiddenThreads.length > 0;

@@ -2591,10 +2591,10 @@ describe("PM sidebar hub", () => {
     await userEvent.keyboard("{ArrowDown}");
     expect(document.activeElement).toBe(nestedUnderProjectThread);
 
-    // Retention: finished in-process subagent (3m ago) stays at bottom with dimmed check + BotIcon; 6m-ago one drops.
+    // Retention: finished in-process subagent (3m ago) stays at bottom with dimmed check and provider icon; 6m-ago one drops.
     const recentRow = rowOf(recentInProcess);
     expect(recentRow.getAttribute("data-dimmed")).toBe("true");
-    expect(recentRow.querySelector('[data-testid="in-process-subagent-bot-icon"]')).not.toBeNull();
+    expect(recentRow.querySelector('[data-testid="sidebar-row-provider"]')).not.toBeNull();
     const awaitingRow = rowOf(awaitingSettleWorker);
     expect(awaitingRow.getAttribute("data-dimmed")).toBe("true");
     expect(awaitingRow.querySelector('[data-testid="subagent-to-settle-chip"]')?.textContent).toBe(
@@ -6104,7 +6104,7 @@ describe("sidebar folder and General host nesting", () => {
     const serverRow = screen.container.querySelector<HTMLElement>(
       `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(serverEnv, serverAppThread.id))}"]`,
     )!;
-    expect(macRow.querySelector('[role="img"][aria-label="MacBook"]') !== null).toBe(automatic);
+    expect(macRow.querySelector('[role="img"][aria-label="MacBook"]')).toBeNull();
     expect(serverRow.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
   });
 
@@ -6442,9 +6442,7 @@ describe("ordinary thread subagents in the sidebar", () => {
         ),
       ).toHaveLength(3);
       await more.click();
-      expect(
-        row(retainedBot).querySelector('[data-testid="in-process-subagent-bot-icon"]'),
-      ).not.toBeNull();
+      expect(row(retainedBot).querySelector('[data-testid="sidebar-row-provider"]')).not.toBeNull();
       expect(row(deep).querySelector('[data-testid="subagent-to-settle-chip"]')).not.toBeNull();
       await screen.getByRole("button", { name: "Show less", exact: true }).click();
       expect(row(retainedBot)).toBeNull();

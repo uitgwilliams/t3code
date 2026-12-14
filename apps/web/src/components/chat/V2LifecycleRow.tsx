@@ -316,8 +316,10 @@ export function EnvironmentSubagentAvatar({
   providerInstanceId,
   driver,
   remote,
+  hideUnknown,
   ...props
 }: {
+  hideUnknown?: boolean;
   environmentId: EnvironmentId;
   providerInstanceId: ProviderInstanceId;
   driver?: ProviderDriverKind | undefined;
@@ -362,10 +364,12 @@ export function EnvironmentSubagentAvatar({
     (providers) =>
       providers?.find((provider) => provider.instanceId === providerInstanceId)?.iconUrl,
   );
+  const resolvedDriver = providerDriver ?? (remote === undefined ? driver : undefined);
+  if (hideUnknown && resolvedDriver === undefined) return null;
   return (
     <SubagentAvatar
       {...props}
-      driver={providerDriver ?? (remote === undefined ? driver : undefined)}
+      driver={resolvedDriver}
       displayName={displayName}
       iconUrl={iconUrl}
       accentColor={accentColor}

@@ -13,6 +13,16 @@ import { leaderlessMemberProjects } from "../Sidebar.logic";
 const GENERAL_HOST_PREVIEW_COUNT = 10;
 const GENERAL_PROJECT_TITLE = "General";
 
+export function generalThreadAgeTimestamp(thread: EnvironmentThreadShell): string {
+  const sentAt =
+    thread.latestUserAuthoredMessageAt === undefined
+      ? thread.latestRun?.requestedAt
+      : thread.latestUserAuthoredMessageAt;
+  const created = Date.parse(thread.createdAt);
+  const sent = sentAt == null ? NaN : Date.parse(sentAt);
+  return Number.isFinite(sent) && sent > created ? sentAt! : thread.createdAt;
+}
+
 export function isGeneralProject(project: Pick<Project, "title" | "isScratch">): boolean {
   return project.isScratch === true || project.title === GENERAL_PROJECT_TITLE;
 }

@@ -119,7 +119,7 @@ function makeRowProps(thread: SidebarThreadSummary) {
     readOpensPullRequestsInRightPanel: () => false,
     jumpLabel: null,
     environmentLabel: "uit-gwmbp",
-    environmentMachine: "laptop" as const,
+    environmentMachine: "desktop" as const,
     project: {
       id: thread.projectId,
       environmentId: thread.environmentId,
@@ -1125,7 +1125,7 @@ describe("SidebarThreadRow project folder rows", () => {
         expect(li.getBoundingClientRect().bottom - rowRect.bottom).toBeLessThanOrEqual(1);
         // Right slot shows relative time rather than duplicating status text.
         expect(row.textContent).not.toContain(expectedLabel);
-        expect(row.textContent).toContain("m");
+        expect(row.querySelector(".min-w-7")?.textContent).toBeTruthy();
       }
       expect(idleRow.querySelector('[role="img"]')).toBeNull();
       expect(idleRow.querySelector("svg.lucide-message-circle")).not.toBeNull();
@@ -1347,7 +1347,7 @@ describe("SidebarThreadRow project folder rows", () => {
     expect(wokeProps.onThreadClick).not.toHaveBeenCalled();
   });
 
-  it("hides the duplicate inline host icon when hideHostIcon is set, keeps it in the hover tooltip, and keeps it visible otherwise", async () => {
+  it("hides laptop host icons on folder rows while keeping the host label in the tooltip", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -1409,7 +1409,7 @@ describe("SidebarThreadRow project folder rows", () => {
     )!;
 
     expect(hiddenRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
-    expect(visibleRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).not.toBeNull();
+    expect(visibleRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
 
     await userEvent.hover(hiddenRow);
     await expect.element(page.getByText("uit-gwmbp", { exact: true })).toBeVisible();
@@ -1791,7 +1791,7 @@ describe("SidebarThreadRow host icon placement and default host", () => {
                 layout={DEFAULT_THREAD_CARD_LAYOUT}
                 isPinned={isPinned}
                 environmentLabel="uit-gwmbp"
-                environmentMachine="laptop"
+                environmentMachine="desktop"
               />
             </ul>
           </SharedTooltipProvider>
@@ -1879,7 +1879,7 @@ describe("SidebarThreadRow host icon placement and default host", () => {
               {...makeRowProps(macThread)}
               variant="folder"
               environmentLabel="uit-gwmbp"
-              environmentMachine="laptop"
+              environmentMachine="desktop"
             />
           </ul>
         </SharedTooltipProvider>
