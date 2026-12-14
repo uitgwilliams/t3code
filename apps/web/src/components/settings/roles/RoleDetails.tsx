@@ -11,7 +11,9 @@ import {
   type rolesForScope,
 } from "@t3tools/client-runtime/state/server";
 import { useGT, useMessages } from "gt-react";
+import { useState } from "react";
 import { AvailabilityBadge, Lines } from "./ModelChips";
+import { resolveOptionsStatus } from "./rolesRedesign.logic";
 import type { CoreRoleId } from "./types";
 
 export function ReferenceLadders({
@@ -119,24 +121,46 @@ export function EligibleOptionsDetails({
   data,
   scopeId,
   roleId,
+  isQueryPending = false,
 }: {
   readonly data: RoleRoutingView;
   readonly scopeId: string;
   readonly roleId: RoleRoutingRole;
+  readonly isQueryPending?: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
-  if (data.options === null) {
+  const status = resolveOptionsStatus({
+    options: data.options,
+    scopeId,
+    roleId,
+    isQueryPending,
+  });
+  if (status === "unavailable") {
     return (
       <p className="text-sm text-muted-foreground">
         {gt`Eligible options unavailable on this router version.`}
       </p>
     );
   }
-  if (data.options.scope !== scopeId) {
+  if (status === "loading") {
     return (
       <p role="status" className="text-sm text-muted-foreground">
         {gt`Updating eligible options for this scope…`}
+      </p>
+    );
+  }
+  if (status === "scope-unavailable") {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {gt`Eligible options are unavailable for this scope.`}
+      </p>
+    );
+  }
+  if (status === "missing-role" || !data.options) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {gt`No eligible options reported for this role.`}
       </p>
     );
   }
@@ -185,49 +209,65 @@ export function RoleCardDisclosure({
   data,
   scopeId,
   role,
+  isQueryPending = false,
 }: {
   readonly data: RoleRoutingView;
   readonly scopeId: string;
   readonly role: ReturnType<typeof rolesForScope>[number];
+  readonly isQueryPending?: boolean;
 }) {
   const gt = useGT();
+  const [open, setOpen] = useState(false);
   return (
-    <details className="mt-2.5 border-t border-border/60 pt-2 text-xs">
-      <summary className="cursor-pointer text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
-        {gt`Conditional routes, eligible models and ladders`}
-      </summary>
-      <div className="mt-3 space-y-4">
-        <section className="space-y-1">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {gt`Conditional runtime routes`}
-          </h4>
-          <Lines values={role.conditional} />
-        </section>
-        <section className="space-y-2">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {gt`Eligible options`}
-          </h4>
-          <EligibleOptionsDetails data={data} scopeId={scopeId} roleId={role.id} />
-        </section>
-        <section className="space-y-1">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {gt`Generic class ladders`}
-          </h4>
-          <ReferenceLadders data={data} role={role.id} />
-        </section>
-        <section className="space-y-2">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {gt`Model catalog and provider switches`}
-          </h4>
-          <CatalogDetails data={data} role={role.id} />
-        </section>
-        <section className="space-y-1">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {gt`Static routing rules`}
-          </h4>
-          <Lines values={role.staticRules} />
-        </section>
-      </div>
-    </details>
+    <div className="mt-2.5 border-t border-border/60 pt-2 text-xs">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+        className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+      >
+        <span>{gt`Conditional routes, eligible models and ladders`}</span>
+        <span aria-hidden="true">{open ? "▴" : "▾"}</span>
+      </button>
+      {open ? (
+        <div className="mt-3 space-y-4">
+          <section className="space-y-1">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              {gt`Conditional runtime routes`}
+            </h4>
+            <Lines values={role.conditional} />
+          </section>
+          <section className="space-y-2">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              {gt`Eligible options`}
+            </h4>
+            <EligibleOptionsDetails
+              data={data}
+              scopeId={scopeId}
+              roleId={role.id}
+              isQueryPending={isQueryPending}
+            />
+          </section>
+          <section className="space-y-1">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              {gt`Generic class ladders`}
+            </h4>
+            <ReferenceLadders data={data} role={role.id} />
+          </section>
+          <section className="space-y-2">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              {gt`Model catalog and provider switches`}
+            </h4>
+            <CatalogDetails data={data} role={role.id} />
+          </section>
+          <section className="space-y-1">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              {gt`Static routing rules`}
+            </h4>
+            <Lines values={role.staticRules} />
+          </section>
+        </div>
+      ) : null}
+    </div>
   );
 }

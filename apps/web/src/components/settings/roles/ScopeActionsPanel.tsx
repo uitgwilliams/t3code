@@ -153,15 +153,18 @@ export function ScopeActionsPanel({
   const [reason, setReason] = useState("");
   const [preset, setPreset] = useState(scope.preset);
   const [status, setStatus] = useState<WriteStatus>("idle");
+  const [pendingAction, setPendingAction] = useState<"preset" | "reset" | null>(null);
   const [showUndo, setShowUndo] = useState(false);
 
   const apply = async (action: "preset" | "reset") => {
     const input = { scope: scope.id, expectRevision: revision, reason: reason.trim() };
     setStatus("saving");
+    setPendingAction(action);
     const outcome =
       action === "preset"
         ? await writes.setPreset?.({ ...input, preset })
         : await writes.resetScope?.(input);
+    setPendingAction(null);
     setStatus(outcome ?? "failed");
     if (outcome === "saved") setReason("");
   };
@@ -196,7 +199,9 @@ export function ScopeActionsPanel({
                 disabled={!reason.trim()}
                 onClick={() => void apply("preset")}
               >
-                {gt`Apply preset`}
+                {status === "saving" && pendingAction === "preset"
+                  ? gt`Applying preset…`
+                  : gt`Apply preset`}
               </Button>
             ) : null}
             {writes.resetScope ? (
@@ -206,7 +211,9 @@ export function ScopeActionsPanel({
                 disabled={!reason.trim()}
                 onClick={() => void apply("reset")}
               >
-                {gt`Reset scope`}
+                {status === "saving" && pendingAction === "reset"
+                  ? gt`Resetting scope…`
+                  : gt`Reset scope`}
               </Button>
             ) : null}
             {undo && writes.rollback ? (

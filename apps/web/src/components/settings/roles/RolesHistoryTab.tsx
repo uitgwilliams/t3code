@@ -47,12 +47,13 @@ export function RolesHistoryTab({
         <table className="w-full border-collapse text-left text-sm">
           <thead>
             <tr className="border-b border-border text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
-              <th className="px-4 py-2.5">{gt`Rev`}</th>
-              <th className="px-3 py-2.5">{gt`When (Eastern)`}</th>
-              <th className="px-3 py-2.5">{gt`Scope`}</th>
-              <th className="px-3 py-2.5">{gt`Change`}</th>
-              <th className="px-3 py-2.5">{gt`Detail`}</th>
-              <th className="px-4 py-2.5 text-right">
+              <th scope="col" className="px-4 py-2.5">{gt`Rev`}</th>
+              <th scope="col" className="px-3 py-2.5">{gt`When (Eastern)`}</th>
+              <th scope="col" className="px-3 py-2.5">{gt`Actor`}</th>
+              <th scope="col" className="px-3 py-2.5">{gt`Scope`}</th>
+              <th scope="col" className="px-3 py-2.5">{gt`Change`}</th>
+              <th scope="col" className="px-3 py-2.5">{gt`Detail`}</th>
+              <th scope="col" className="px-4 py-2.5 text-right">
                 <span className="sr-only">{gt`Actions`}</span>
               </th>
             </tr>
@@ -74,6 +75,9 @@ export function RolesHistoryTab({
                     </td>
                     <td className="whitespace-nowrap px-3 py-3 text-muted-foreground">
                       {row?.timestampEt ?? "-"}
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-3 text-muted-foreground">
+                      {row?.actorKind ?? "-"}
                     </td>
                     <td className="whitespace-nowrap px-3 py-3 text-foreground">
                       {target ? scopeLabel(target, m) : (row?.scope ?? "-")}
@@ -102,7 +106,7 @@ export function RolesHistoryTab({
                   snapshotRevision !== undefined &&
                   writes?.rollback ? (
                     <tr className="border-t border-border/60 bg-muted/10">
-                      <td colSpan={6} className="px-4 py-3">
+                      <td colSpan={7} className="px-4 py-3">
                         <RestoreScopePanel
                           row={row}
                           scope={target}

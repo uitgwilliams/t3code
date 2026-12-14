@@ -273,7 +273,15 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
     editor.getByRole("textbox", { name: "Reason" }),
     "Use the coordinator fallback",
   );
-  await userEvent.click(editor.getByRole("button", { name: "Save role" }));
+  const applyButton = editor.getByRole("button", { name: "Apply role" });
+  await expect.element(applyButton).toBeDisabled();
+
+  await userEvent.click(editor.getByRole("button", { name: "Review plan" }));
+  await expect.element(dialog.getByText("Live now")).toBeVisible();
+  await expect.element(dialog.getByText("After apply")).toBeVisible();
+  await expect.element(applyButton).toBeEnabled();
+
+  await userEvent.click(applyButton);
   await expect
     .element(
       dialog.getByText(
@@ -295,6 +303,12 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
   await expect
     .element(dialog.getByRole("combobox", { name: "Draft strategy" }))
     .toHaveValue("neon-then-codex");
+  await expect
+    .element(
+      dialog.getByText("Configuration revision changed. Review the plan again before applying."),
+    )
+    .toBeVisible();
+  await expect.element(applyButton).toBeDisabled();
 });
 
 it("collapses inherited boards in the scope rail and highlights board snapshot overrides", async () => {
@@ -378,4 +392,239 @@ it("collapses inherited boards in the scope rail and highlights board snapshot o
   await userEvent.click(screen.getByText("2 boards inherit Projects"));
   await userEvent.click(screen.getByRole("button", { name: "G3" }));
   expect(selectScope).toHaveBeenCalledWith("project:g3");
+});
+
+it("keeps preset table Edit actions unclipped at 390 px, labels inherited coordinators, and mounts disclosures lazily", async () => {
+  if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  const projectScope = sampleView.snapshot.scopes.find((scope) => scope.id === "project")!;
+  const boardView: RoleRoutingView = {
+    ...sampleView,
+    writeSupported: true,
+    snapshot: {
+      ...sampleView.snapshot,
+      scopes: [
+        ...sampleView.snapshot.scopes,
+        {
+          id: "project:router",
+          label: "Router",
+          source: "explicit-board-snapshot",
+          preset: "current",
+          hashPrefix: "a96baaaa",
+          inheritsCoordinator: true,
+          rules: {
+            ...projectScope.rules,
+            opencode_mechanical: [
+              { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", variant: "low" },
+            ],
+          },
+          explicitEntry: {
+            preset: "current",
+            overrides: {
+              opencode_mechanical: [
+                { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", variant: "low" },
+              ],
+            },
+          },
+        },
+        {
+          id: "project:g3",
+          label: "G3",
+          source: "inherited-project",
+          preset: "current",
+          hashPrefix: "abcdef01",
+          inheritsCoordinator: true,
+          rules: projectScope.rules,
+        },
+      ],
+    },
+  };
+
+  await page.viewport(390, 844);
+  try {
+    await using screen = await render(
+      <RolesSettingsContent
+        environmentLabel="uit-gwserver"
+        requestedScope="project:router"
+        hash=""
+        data={boardView}
+        error={null}
+        denied={false}
+        canValidateDraft={true}
+        onRefresh={vi.fn()}
+        onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+        writes={{
+          setRole: vi.fn(async () => "saved" as const),
+          setPreset: vi.fn(async () => "saved" as const),
+        }}
+        selectScope={vi.fn()}
+        selectAnchor={vi.fn()}
+      />,
+    );
+
+    await expect
+      .element(screen.getByText(/own snapshot; coordinator follows Projects/))
+      .toBeVisible();
+    await expect.element(screen.getByText("Inherited from Projects (1)")).toBeVisible();
+    await expect.element(screen.getByText("Same as preset current (5)")).toBeVisible();
+    await expect.element(screen.getByText("from Projects")).toBeVisible();
+
+    // Closed disclosures must not mount hidden catalog entries
+    await expect
+      .element(page.getByText(/gemini-pro-orchestrator-neon · orchestrator/))
+      .not.toBeInTheDocument();
+
+    // Every Edit button in the stacked compact list must fit inside the 390 px viewport
+    const editButtons = Array.from(document.querySelectorAll("button")).filter(
+      (button) => button.textContent?.trim() === "Edit",
+    );
+    expect(editButtons.length).toBeGreaterThan(1);
+    for (const button of editButtons) {
+      const rect = button.getBoundingClientRect();
+      expect(rect.width).toBeGreaterThan(0);
+      expect(rect.right).toBeLessThanOrEqual(window.innerWidth);
+    }
+
+    // Inherited board exposes Scope actions, per-role Edit, and banner role picker
+    await screen.rerender(
+      <RolesSettingsContent
+        environmentLabel="uit-gwserver"
+        requestedScope="project:g3"
+        hash=""
+        data={boardView}
+        error={null}
+        denied={false}
+        canValidateDraft={true}
+        onRefresh={vi.fn()}
+        onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+        writes={{
+          setRole: vi.fn(async () => "saved" as const),
+          setPreset: vi.fn(async () => "saved" as const),
+        }}
+        selectScope={vi.fn()}
+        selectAnchor={vi.fn()}
+      />,
+    );
+
+    await expect.element(screen.getByRole("button", { name: "Scope actions ▾" })).toBeVisible();
+    await userEvent.selectOptions(
+      screen.getByRole("combobox", { name: "Role to override or validate" }),
+      "opencode_mechanical",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Add override for G3" }));
+    await expect
+      .element(page.getByRole("dialog").getByText(/OpenCode mechanical · G3/))
+      .toBeVisible();
+  } finally {
+    await page.viewport(1280, 720);
+  }
+});
+
+it("renders desktop history actor, Desk resolution hash, unavailable snapshot reads, and completed missing-options state", async () => {
+  if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  const historyView: RoleRoutingView = {
+    ...sampleView,
+    history: [
+      {
+        auditId: "audit-1",
+        revision: 6,
+        timestampEt: "2026-12-14 14:00 ET",
+        scope: "project",
+        actorKind: "gui",
+        operationSummary: "updated",
+        overrides: { added: 1, changed: 0, cleared: 0 },
+      },
+    ],
+  };
+
+  await page.viewport(1280, 720);
+  await using screen = await render(
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope="general"
+      hash=""
+      data={historyView}
+      error={null}
+      denied={false}
+      canValidateDraft={true}
+      isQueryPending={false}
+      onRefresh={vi.fn()}
+      onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+      selectScope={vi.fn()}
+      selectAnchor={vi.fn()}
+    />,
+  );
+
+  // Desk resolution hash is shown in Live header
+  await expect.element(screen.getByText(/Desk resolves from general/)).toBeVisible();
+  await expect.element(screen.getByText("12345678").first()).toBeVisible();
+
+  // History desktop table shows Actor column and actorKind
+  await screen.rerender(
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope="general"
+      hash="#history"
+      data={historyView}
+      error={null}
+      denied={false}
+      canValidateDraft={true}
+      isQueryPending={false}
+      onRefresh={vi.fn()}
+      onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+      selectScope={vi.fn()}
+      selectAnchor={vi.fn()}
+    />,
+  );
+  await expect.element(screen.getByRole("table").getByText("Actor")).toBeVisible();
+  await expect.element(screen.getByRole("cell", { name: "gui" })).toBeVisible();
+
+  // Completed options response for a different scope does not stay stuck on "Updating..."
+  await screen.rerender(
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope="general"
+      hash="#role-orchestrator"
+      data={historyView}
+      error={null}
+      denied={false}
+      canValidateDraft={true}
+      isQueryPending={false}
+      onRefresh={vi.fn()}
+      onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+      selectScope={vi.fn()}
+      selectAnchor={vi.fn()}
+    />,
+  );
+  await expect
+    .element(
+      page
+        .getByRole("dialog")
+        .getByText("Eligible options are unavailable for this scope.")
+        .first(),
+    )
+    .toBeVisible();
+
+  // Unavailable snapshot still renders Escalation ranking snapshot and Router gaps
+  await screen.rerender(
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope="general"
+      hash=""
+      data={{
+        ...historyView,
+        snapshot: { status: "unavailable", reason: "router-gap-pure-read-only-show" },
+      }}
+      error={null}
+      denied={false}
+      canValidateDraft={false}
+      isQueryPending={false}
+      onRefresh={vi.fn()}
+      onValidateDraft={vi.fn(async () => null)}
+      selectScope={vi.fn()}
+      selectAnchor={vi.fn()}
+    />,
+  );
+  await expect.element(screen.getByText("Escalation ranking snapshot")).toBeVisible();
+  await expect.element(screen.getByText("No accepted ranking snapshot.")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Router gaps" })).toBeVisible();
 });

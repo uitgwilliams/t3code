@@ -70,24 +70,33 @@ export function explicitOverrideRoleIds(scope: RoleRoutingScope): readonly RoleR
   return roles;
 }
 
-export function roleStrategyLabel(scope: RoleRoutingScope, roleId: RoleRoutingRole): string {
+const strategyDisplayLabels: Readonly<Record<string, string>> = {
+  "role-table": msg("role table"),
+  "author-keyed": msg("author-keyed"),
+  "legacy-builder-keyed": msg("legacy, builder-keyed"),
+};
+
+const orderedTargetsLabel = msg("ordered targets");
+const notSetLabel = msg("not set");
+
+export function strategyLabel(strategy: string, resolve: M): string {
+  const label = strategyDisplayLabels[strategy];
+  return label !== undefined ? resolve(label) : strategy;
+}
+
+export function roleStrategyLabel(
+  scope: RoleRoutingScope,
+  roleId: RoleRoutingRole,
+  resolve: M,
+): string {
   const rule = scope.rules[roleId];
   if (rule && "strategy" in rule) {
-    switch (rule.strategy) {
-      case "role-table":
-        return "role table";
-      case "author-keyed":
-        return "author-keyed";
-      case "legacy-builder-keyed":
-        return "legacy, builder-keyed";
-      default:
-        return rule.strategy;
-    }
+    return strategyLabel(rule.strategy, resolve);
   }
   if (rule && !("strategy" in rule)) {
-    return "ordered targets";
+    return resolve(orderedTargetsLabel);
   }
-  return "not set";
+  return resolve(notSetLabel);
 }
 
 const openCodeRoleLabels: Readonly<Partial<Record<RoleRoutingRole, string>>> = {

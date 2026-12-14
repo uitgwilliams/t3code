@@ -30,14 +30,20 @@ import {
 } from "~/components/ui/sheet";
 import { cn } from "~/lib/utils";
 import { CatalogDetails, EligibleOptionsDetails } from "./RoleDetails";
+import {
+  draftValidationSignature,
+  getReviewedPlanStatus,
+  resolveOptionsStatus,
+  type DraftValidationView,
+} from "./rolesRedesign.logic";
 import { ChangeReason, SaveStatus } from "./ScopeActionsPanel";
-import { roleStrategyLabel, type CoreRoleId, type RoleWrites, type WriteStatus } from "./types";
-
-type DraftValidationView =
-  | { readonly status: "idle" }
-  | { readonly status: "checking" }
-  | { readonly status: "failed" }
-  | { readonly status: "done"; readonly result: RoleRoutingValidateDraftResult };
+import {
+  roleStrategyLabel,
+  strategyLabel,
+  type CoreRoleId,
+  type RoleWrites,
+  type WriteStatus,
+} from "./types";
 
 function RoleDraftEditor({
   canValidate,
@@ -46,6 +52,7 @@ function RoleDraftEditor({
   data,
   roleId,
   inheritedBoardNames,
+  isQueryPending,
   onSave,
   onRefresh,
   onClose,
@@ -58,6 +65,7 @@ function RoleDraftEditor({
   readonly data: RoleRoutingView;
   readonly roleId: RoleRoutingRole;
   readonly inheritedBoardNames: readonly string[];
+  readonly isQueryPending: boolean;
   readonly onSave?: RoleWrites["setRole"];
   readonly onRefresh: () => void;
   readonly onClose: () => void;
@@ -83,12 +91,38 @@ function RoleDraftEditor({
   const validationState: DraftValidationView =
     validation.key === draftKey ? validation.state : { status: "idle" };
 
-  if (data.options === null || data.options.scope !== scope.id || !roleOptions) {
+  const optionsStatus = resolveOptionsStatus({
+    options: data.options,
+    scopeId: scope.id,
+    roleId,
+    isQueryPending,
+  });
+
+  if (optionsStatus === "unavailable") {
     return (
       <p className="text-sm text-muted-foreground">
-        {data.options === null
-          ? gt`Eligible options unavailable on this router version.`
-          : gt`Updating eligible options for this scope…`}
+        {gt`Eligible options unavailable on this router version.`}
+      </p>
+    );
+  }
+  if (optionsStatus === "loading") {
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        {gt`Updating eligible options for this scope…`}
+      </p>
+    );
+  }
+  if (optionsStatus === "scope-unavailable") {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {gt`Eligible options are unavailable for this scope.`}
+      </p>
+    );
+  }
+  if (optionsStatus === "missing-role" || !data.options || !roleOptions) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {gt`No eligible options reported for this role.`}
       </p>
     );
   }
@@ -97,6 +131,15 @@ function RoleDraftEditor({
   if (!eligible) return null;
 
   const optionByKey = new Map(roleOptions.targets.map((target) => [roleOptionKey(target), target]));
+  const currentInput = buildValidateDraftInput(scope, roleId, draft);
+  const currentSignature = draftValidationSignature(currentInput);
+  const currentRevision = data.snapshot.status === "available" ? data.snapshot.revision : null;
+  const planStatus = getReviewedPlanStatus({
+    validation: validationState,
+    currentSignature,
+    currentRevision,
+  });
+  const hasReviewedPlan = planStatus === "current";
 
   const updateDraft = (next: RoleDraftState) => {
     setDraftState({ key: draftKey, draft: next });
@@ -108,37 +151,32 @@ function RoleDraftEditor({
     const pending = { key: draftKey, state: { status: "checking" } } as const;
     setValidation(pending);
     const input = buildValidateDraftInput(scope, roleId, draft);
+    const reviewedSignature = draftValidationSignature(input);
+    const reviewedRevision = data.snapshot.status === "available" ? data.snapshot.revision : null;
     const result = await onValidateDraft(input);
     const next: DraftValidationView =
-      result !== null ? { status: "done", result } : { status: "failed" };
+      result !== null
+        ? { status: "done", result, reviewedSignature, reviewedRevision }
+        : { status: "failed" };
     setValidation((previous) => (previous === pending ? { key: draftKey, state: next } : previous));
   };
 
-  const runSave = async () => {
-    if (!onSave || data.snapshot.status !== "available" || !reason.trim()) return;
-    const input = buildValidateDraftInput(scope, roleId, draft);
-    const rule = input.overrides[roleId];
+  const runApply = async () => {
+    if (!onSave || !hasReviewedPlan || currentRevision === null || !reason.trim()) return;
+    const rule = currentInput.overrides[roleId];
     if (!rule) return;
     setSaveStatus("saving");
-    const result = await onValidateDraft(input);
-    setValidation({
-      key: draftKey,
-      state: result === null ? { status: "failed" } : { status: "done", result },
-    });
-    if (result?.status !== "valid") {
-      setSaveStatus("idle");
-      return;
-    }
     const outcome = await onSave({
       scope: scope.id,
       role: roleId,
       rule,
       reason: reason.trim(),
-      expectRevision: data.snapshot.revision,
+      expectRevision: currentRevision,
     });
     setSaveStatus(outcome);
     if (outcome === "saved") {
       setDraftState(null);
+      setValidation({ key: draftKey, state: { status: "idle" } });
       setReason("");
     }
   };
@@ -157,16 +195,11 @@ function RoleDraftEditor({
         )
       : undefined;
 
-  const activeStep =
-    saveStatus === "saved"
-      ? 3
-      : validationState.status === "done" && validationState.result.status === "valid"
-        ? 2
-        : 1;
+  const activeStep = saveStatus === "saved" ? 3 : hasReviewedPlan ? 2 : 1;
 
   const afterApplySummary =
     draft.mode === "strategy"
-      ? draft.strategy
+      ? strategyLabel(draft.strategy, m)
       : draft.targets.length === 0
         ? gt`No targets`
         : draft.targets
@@ -254,11 +287,11 @@ function RoleDraftEditor({
                 className="mt-1 block min-h-9 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground"
               >
                 {currentStrategyMissing ? (
-                  <option value={draft.strategy}>{draft.strategy}</option>
+                  <option value={draft.strategy}>{strategyLabel(draft.strategy, m)}</option>
                 ) : null}
                 {strategyChoices.map((name) => (
                   <option key={name} value={name}>
-                    {name}
+                    {strategyLabel(name, m)}
                   </option>
                 ))}
               </select>
@@ -457,7 +490,13 @@ function RoleDraftEditor({
             disabled={!canValidate || validationState.status === "checking"}
             onClick={() => void runValidate()}
           >
-            {validationState.status === "checking" ? gt`Validating…` : gt`Validate draft`}
+            {validationState.status === "checking"
+              ? gt`Validating…`
+              : onSave
+                ? hasReviewedPlan
+                  ? gt`Re-check plan`
+                  : gt`Review plan`
+                : gt`Validate draft`}
           </Button>
           <Button
             variant="ghost"
@@ -477,29 +516,35 @@ function RoleDraftEditor({
           </p>
         ) : validationState.status === "done" ? (
           validationState.result.status === "valid" ? (
-            <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3">
-              <p role="status" className="text-sm font-medium text-success-foreground">
-                {gt`Draft is valid for this scope.`}
+            hasReviewedPlan ? (
+              <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3">
+                <p role="status" className="text-sm font-medium text-success-foreground">
+                  {gt`Draft is valid for this scope.`}
+                </p>
+                {onSave ? (
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <div className="rounded-md border border-border bg-background p-2 text-xs">
+                      <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        {gt`Live now`}
+                      </p>
+                      <p className="break-words text-foreground">
+                        {roleStrategyLabel(scope, roleId, m)}
+                      </p>
+                    </div>
+                    <div className="rounded-md border border-border bg-background p-2 text-xs">
+                      <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        {gt`After apply`}
+                      </p>
+                      <p className="break-words text-foreground">{afterApplySummary}</p>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : planStatus === "stale-revision" ? (
+              <p role="status" className="text-xs text-warning-foreground">
+                {gt`Configuration revision changed. Review the plan again before applying.`}
               </p>
-              {onSave ? (
-                <div className="grid gap-2 sm:grid-cols-2">
-                  <div className="rounded-md border border-border bg-background p-2 text-xs">
-                    <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
-                      {gt`Live now`}
-                    </p>
-                    <p className="break-words text-foreground">
-                      {roleStrategyLabel(scope, roleId)}
-                    </p>
-                  </div>
-                  <div className="rounded-md border border-border bg-background p-2 text-xs">
-                    <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
-                      {gt`After apply`}
-                    </p>
-                    <p className="break-words text-foreground">{afterApplySummary}</p>
-                  </div>
-                </div>
-              ) : null}
-            </div>
+            ) : null
           ) : validationState.result.status === "invalid" ? (
             <ul role="alert" className="space-y-1 text-sm text-destructive">
               {validationState.result.errors.map((error) => (
@@ -538,10 +583,12 @@ function RoleDraftEditor({
               <Button
                 variant="default"
                 size="sm"
-                disabled={!canValidate || !reason.trim() || validationState.status === "checking"}
-                onClick={() => void runSave()}
+                disabled={
+                  !hasReviewedPlan || !reason.trim() || validationState.status === "checking"
+                }
+                onClick={() => void runApply()}
               >
-                {saveStatus === "saving" ? gt`Saving…` : gt`Save role`}
+                {saveStatus === "saving" ? gt`Applying…` : gt`Apply role`}
               </Button>
               <Button variant="ghost" size="sm" onClick={onClose}>
                 {saveStatus === "saved" ? gt`Done` : gt`Cancel`}
@@ -562,6 +609,7 @@ export function RoleEditorSheet({
   data,
   inheritedBoardNames,
   canValidateDraft,
+  isQueryPending = false,
   onValidateDraft,
   onSave,
   onRefresh,
@@ -574,6 +622,7 @@ export function RoleEditorSheet({
   readonly data: RoleRoutingView;
   readonly inheritedBoardNames: readonly string[];
   readonly canValidateDraft: boolean;
+  readonly isQueryPending?: boolean;
   readonly onValidateDraft: (
     input: RoleRoutingValidateDraftInput,
   ) => Promise<RoleRoutingValidateDraftResult | null>;
@@ -618,6 +667,7 @@ export function RoleEditorSheet({
             data={data}
             roleId={roleId}
             inheritedBoardNames={inheritedBoardNames}
+            isQueryPending={isQueryPending}
             onSave={onSave}
             onRefresh={onRefresh}
             onClose={onClose}
@@ -626,7 +676,12 @@ export function RoleEditorSheet({
             <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               {gt`Eligible options`}
             </h4>
-            <EligibleOptionsDetails data={data} scopeId={scope.id} roleId={roleId} />
+            <EligibleOptionsDetails
+              data={data}
+              scopeId={scope.id}
+              roleId={roleId}
+              isQueryPending={isQueryPending}
+            />
           </section>
           {isCoreRole ? (
             <section className="space-y-2 border-t border-border pt-4">

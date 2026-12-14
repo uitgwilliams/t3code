@@ -41,6 +41,7 @@ export function RolesSettingsContent(props: {
   error: string | null;
   denied: boolean;
   canValidateDraft: boolean;
+  isQueryPending?: boolean;
   onRefresh: () => void;
   writes?: RoleWrites;
   onValidateDraft: (
@@ -213,6 +214,7 @@ export function RolesSettingsContent(props: {
                   writes={writes}
                   undo={undo}
                   canValidateDraft={props.canValidateDraft}
+                  isQueryPending={props.isQueryPending ?? false}
                   onSelectScope={handleSelectScope}
                   onOpenRoleEditor={openRoleEditor}
                   onRefresh={props.onRefresh}
@@ -229,6 +231,7 @@ export function RolesSettingsContent(props: {
                 data={data}
                 inheritedBoardNames={inheritedBoardNames}
                 canValidateDraft={props.canValidateDraft}
+                isQueryPending={props.isQueryPending ?? false}
                 onValidateDraft={props.onValidateDraft}
                 onSave={writes?.setRole}
                 onRefresh={props.onRefresh}
@@ -334,6 +337,7 @@ export function RolesSettingsPanel(props: {
       error={query.error}
       denied={denied}
       canValidateDraft={canValidateDraft}
+      isQueryPending={query.isPending}
       onRefresh={query.refresh}
       {...(writes ? { writes } : {})}
       onValidateDraft={async (input) => {
