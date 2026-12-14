@@ -15,8 +15,22 @@ export const OPENCODE_ROUTING_ROLES = [
   "opencode_hard",
   "opencode_advisory",
 ] as const;
+export const ROUTING_ROLES = [...CORE_ROUTING_ROLES, ...OPENCODE_ROUTING_ROLES] as const;
 
-type Role = (typeof CORE_ROUTING_ROLES)[number] | (typeof OPENCODE_ROUTING_ROLES)[number];
+export type RoleRoutingRole = (typeof ROUTING_ROLES)[number];
+
+const STRATEGY_NAMES = [
+  "role-table",
+  "author-keyed",
+  "legacy-builder-keyed",
+  "ranked",
+  "claude-then-neon",
+  "codex-neon-claude-failover",
+  "neon-then-claude",
+  "neon-then-codex",
+  "codex-coordinator-recovery",
+] as const;
+type StrategyName = (typeof STRATEGY_NAMES)[number];
 
 export const RoleRoutingCapabilities = Schema.Struct({
   read: Schema.Boolean,
@@ -26,10 +40,24 @@ export const RoleRoutingCapabilities = Schema.Struct({
   providerSwitches: Schema.Boolean,
   rankMetadata: Schema.Boolean,
   quotaTelemetry: Schema.Boolean,
+  optionsRead: Schema.optionalKey(Schema.Boolean),
+  draftValidation: Schema.optionalKey(Schema.Boolean),
 });
 
 const Effort = Schema.Literals(["low", "medium", "high", "xhigh"]);
+const EffortRange = Schema.Struct({ default: Effort, min: Effort, max: Effort });
 const Tier = Schema.Literals(["small", "mid", "main", "frontier", "neon"]);
+const CatalogTier = Schema.Literals(["small", "mid", "main", "frontier", "neon", "orchestrator"]);
+const OptionTier = Schema.Literals([
+  "small",
+  "mid",
+  "main",
+  "frontier",
+  "neon",
+  "orchestrator",
+  "cu",
+  "review",
+]);
 const Identifier = Schema.String.check(
   Schema.isPattern(/^[a-zA-Z0-9@][a-zA-Z0-9_.@:-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9_.@:-]*)?$/),
   Schema.isMaxLength(128),
@@ -37,29 +65,21 @@ const Identifier = Schema.String.check(
 export const RoleRoutingScopeId = Schema.String.check(
   Schema.isPattern(/^(?:general|project(?::[a-zA-Z0-9:%._-]{1,200})?)$/),
 );
+export type RoleRoutingScopeId = typeof RoleRoutingScopeId.Type;
+
+const Preset = Schema.Literals(["current", "neon-orch"]);
+const Strategy = Schema.Literals(STRATEGY_NAMES);
 const Target = Schema.Struct({
   provider: Schema.Literals(["codex", "claude", "gemini", "opencode", "opencode-go"]),
   model: Schema.optionalKey(Identifier),
   tier: Schema.optionalKey(Tier),
-  effort: Schema.optionalKey(
-    Schema.NullOr(Schema.Struct({ default: Effort, min: Effort, max: Effort })),
-  ),
+  effort: Schema.optionalKey(Schema.NullOr(EffortRange)),
   variant: Schema.optionalKey(Schema.NullOr(Identifier)),
 });
 const Rule = Schema.Union([
   Schema.Array(Target).check(Schema.isMinLength(1), Schema.isMaxLength(4)),
   Schema.Struct({
-    strategy: Schema.Literals([
-      "role-table",
-      "author-keyed",
-      "legacy-builder-keyed",
-      "ranked",
-      "claude-then-neon",
-      "codex-neon-claude-failover",
-      "neon-then-claude",
-      "neon-then-codex",
-      "codex-coordinator-recovery",
-    ]),
+    strategy: Strategy,
     targets: Schema.optionalKey(
       Schema.Record(
         Schema.Literals(["codex", "claude", "gemini"]),
@@ -70,12 +90,10 @@ const Rule = Schema.Union([
 ]);
 
 export const RoleRoutingRules = Schema.Struct(
-  Object.fromEntries(
-    [...CORE_ROUTING_ROLES, ...OPENCODE_ROUTING_ROLES].map((role) => [
-      role,
-      Schema.optionalKey(Rule),
-    ]),
-  ) as Record<Role, Schema.optionalKey<typeof Rule>>,
+  Object.fromEntries(ROUTING_ROLES.map((role) => [role, Schema.optionalKey(Rule)])) as Record<
+    RoleRoutingRole,
+    Schema.optionalKey<typeof Rule>
+  >,
 );
 export const RoleRoutingScope = Schema.Struct({
   id: RoleRoutingScopeId,
@@ -86,22 +104,74 @@ export const RoleRoutingScope = Schema.Struct({
     "explicit-board-snapshot",
     "inherited-project",
   ]),
-  preset: Schema.Literals(["current", "neon-orch"]),
+  preset: Preset,
   hashPrefix: Schema.String.check(Schema.isPattern(/^[a-f0-9]{8}$/)),
   inheritsCoordinator: Schema.Boolean,
   rules: RoleRoutingRules,
 });
 export type RoleRoutingScope = typeof RoleRoutingScope.Type;
 
-const CatalogProvider = Schema.Literals(["codex", "claude"]);
+const CatalogProvider = Schema.Literals(["codex", "claude", "gemini"]);
+const LadderProvider = Schema.Literals(["codex", "claude"]);
+const AvailabilityStatus = Schema.Literals(["available", "unavailable", "unknown"]);
+export type RoleRoutingAvailabilityStatus = typeof AvailabilityStatus.Type;
+
 export const RoleRoutingCatalogEntry = Schema.Struct({
   provider: CatalogProvider,
-  tier: Tier,
+  tier: CatalogTier,
   model: Identifier,
   source: Schema.Literals(["live", "builtin", "unavailable"]),
+  efforts: Schema.optionalKey(Schema.NullOr(Schema.Array(Effort))),
 });
-export const RoleRoutingLadder = Schema.Struct({
+export const RoleRoutingProviderAvailability = Schema.Struct({
   provider: CatalogProvider,
+  availability: AvailabilityStatus,
+  availabilityNote: Schema.NullOr(Identifier),
+});
+export type RoleRoutingProviderAvailability = typeof RoleRoutingProviderAvailability.Type;
+
+export const RoleRoutingOptionTarget = Schema.Struct({
+  kind: Schema.Literals(["tier", "exact"]),
+  provider: Schema.Literals(["codex", "claude", "gemini", "opencode"]),
+  model: Identifier,
+  resolvedModel: Identifier,
+  tier: Schema.NullOr(OptionTier),
+  label: Schema.String.check(Schema.isMaxLength(160)),
+  offeredEfforts: Schema.NullOr(Schema.Array(Identifier)),
+  defaultRange: Schema.NullOr(EffortRange),
+  availability: AvailabilityStatus,
+  availabilityNote: Schema.NullOr(Identifier),
+});
+export type RoleRoutingOptionTarget = typeof RoleRoutingOptionTarget.Type;
+
+const StrategyRequirements = Schema.Struct(
+  Object.fromEntries(
+    STRATEGY_NAMES.map((name) => [
+      name,
+      Schema.optionalKey(Schema.String.check(Schema.isMaxLength(256))),
+    ]),
+  ) as Record<StrategyName, Schema.optionalKey<Schema.String>>,
+);
+
+export const RoleRoutingRoleOptions = Schema.Struct({
+  strategies: Schema.Array(Strategy),
+  targets: Schema.Array(RoleRoutingOptionTarget),
+  strategyRequirements: Schema.optionalKey(StrategyRequirements),
+});
+export type RoleRoutingRoleOptions = typeof RoleRoutingRoleOptions.Type;
+
+export const RoleRoutingScopeOptions = Schema.Struct({
+  scope: RoleRoutingScopeId,
+  roles: Schema.Struct(
+    Object.fromEntries(
+      ROUTING_ROLES.map((role) => [role, Schema.optionalKey(RoleRoutingRoleOptions)]),
+    ) as Record<RoleRoutingRole, Schema.optionalKey<typeof RoleRoutingRoleOptions>>,
+  ),
+});
+export type RoleRoutingScopeOptions = typeof RoleRoutingScopeOptions.Type;
+
+export const RoleRoutingLadder = Schema.Struct({
+  provider: LadderProvider,
   class: Schema.Literals([
     "mechanical",
     "routine",
@@ -124,14 +194,75 @@ export const RoleRoutingHistoryEntry = Schema.Struct({
   operationSummary: Schema.Literals(["preset", "created", "cleared", "updated"]),
   presetChange: Schema.optionalKey(
     Schema.Struct({
-      from: Schema.Literals(["current", "neon-orch"]),
-      to: Schema.Literals(["current", "neon-orch"]),
+      from: Preset,
+      to: Preset,
     }),
   ),
   overrides: Schema.Struct({ added: Schema.Int, changed: Schema.Int, cleared: Schema.Int }),
 });
 
-export const RoleRoutingInput = Schema.Struct({});
+export const RoleRoutingInput = Schema.Struct({
+  scope: Schema.optionalKey(RoleRoutingScopeId),
+});
+export type RoleRoutingInput = typeof RoleRoutingInput.Type;
+
+const DraftEffortRange = Schema.Struct({
+  default: Identifier,
+  min: Identifier,
+  max: Identifier,
+});
+export const RoleRoutingDraftTarget = Schema.Struct({
+  provider: Identifier,
+  model: Identifier,
+  effort: Schema.optionalKey(Schema.NullOr(DraftEffortRange)),
+  variant: Schema.optionalKey(Schema.NullOr(Identifier)),
+});
+export type RoleRoutingDraftTarget = typeof RoleRoutingDraftTarget.Type;
+
+export const RoleRoutingDraftRule = Schema.Union([
+  Schema.Array(RoleRoutingDraftTarget).check(Schema.isMaxLength(8)),
+  Schema.Struct({
+    strategy: Identifier,
+  }),
+]);
+export type RoleRoutingDraftRule = typeof RoleRoutingDraftRule.Type;
+
+export const RoleRoutingValidateDraftInput = Schema.Struct({
+  scope: RoleRoutingScopeId,
+  preset: Preset,
+  overrides: Schema.Struct(
+    Object.fromEntries(
+      ROUTING_ROLES.map((role) => [role, Schema.optionalKey(RoleRoutingDraftRule)]),
+    ) as Record<RoleRoutingRole, Schema.optionalKey<typeof RoleRoutingDraftRule>>,
+  ),
+});
+export type RoleRoutingValidateDraftInput = typeof RoleRoutingValidateDraftInput.Type;
+
+export const RoleRoutingValidationError = Schema.Struct({
+  code: Identifier,
+  detail: Schema.String.check(Schema.isMaxLength(512)),
+});
+export type RoleRoutingValidationError = typeof RoleRoutingValidationError.Type;
+
+export const RoleRoutingValidateDraftResult = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("valid"),
+    errors: Schema.Array(RoleRoutingValidationError).check(Schema.isMaxLength(0)),
+  }),
+  Schema.Struct({
+    status: Schema.Literal("invalid"),
+    errors: Schema.Array(RoleRoutingValidationError).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(16),
+    ),
+  }),
+  Schema.Struct({
+    status: Schema.Literal("unavailable"),
+    reason: Schema.Literals(["router-gap-draft-validation", "invalid-response"]),
+  }),
+]);
+export type RoleRoutingValidateDraftResult = typeof RoleRoutingValidateDraftResult.Type;
+
 export const RoleRoutingView = Schema.Struct({
   snapshot: Schema.Union([
     Schema.Struct({
@@ -154,6 +285,8 @@ export const RoleRoutingView = Schema.Struct({
   ]),
   history: Schema.NullOr(Schema.Array(RoleRoutingHistoryEntry)),
   catalog: Schema.NullOr(Schema.Array(RoleRoutingCatalogEntry)),
+  providerAvailability: Schema.NullOr(Schema.Array(RoleRoutingProviderAvailability)),
+  options: Schema.NullOr(RoleRoutingScopeOptions),
   ladders: Schema.NullOr(Schema.Array(RoleRoutingLadder)),
   providerSwitches: Schema.NullOr(Schema.Array(Schema.Literals(["codex", "claude"]))),
   rank: Schema.Union([

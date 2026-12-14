@@ -1,49 +1,73 @@
+import { useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationReadScope,
+  RoleRoutingScopeId,
   type EnvironmentId,
+  type RoleRoutingRole,
+  type RoleRoutingScope,
+  type RoleRoutingValidateDraftInput,
+  type RoleRoutingValidateDraftResult,
   type RoleRoutingView,
 } from "@t3tools/contracts";
 import {
+  activeRouterGaps,
+  buildValidateDraftInput,
+  draftTargetFromOption,
+  formatValidationError,
+  initialRoleDraft,
+  isOpenCodeRoutingRole,
   ladderNote,
   openCodeJobs,
+  providerAvailabilityBadges,
   providersOffNote,
+  roleEligibleOptions,
   roleLadders,
+  roleOptionKey,
   rolesCatalog,
   rolesForScope,
   rolesHistory,
   rolesSelection,
   rolesTiming,
-  routerGaps,
   scopeLabel,
   scopeSources,
+  type RoleAvailabilityBadge,
+  type RoleDraftState,
+  type RoleOptionPresentation,
 } from "@t3tools/client-runtime/state/server";
+import * as Schema from "effect/Schema";
 import { useGT, useMessages } from "gt-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { cn } from "~/lib/utils";
 import { useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
 import { useEnvironmentScopeDenied } from "~/state/session";
-import { cn } from "~/lib/utils";
+import { useAtomCommand } from "~/state/use-atom-command";
 import { SettingsPageContainer, SettingsSection } from "./settingsLayout";
+
+const isValidScopeId = Schema.is(RoleRoutingScopeId);
 
 function RoleButton({
   children,
   onClick,
   selected,
   expanded,
+  disabled,
 }: {
   children: ReactNode;
   onClick: () => void;
   selected?: boolean | undefined;
   expanded?: boolean | undefined;
+  disabled?: boolean | undefined;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       aria-pressed={selected}
       aria-expanded={expanded}
       className={cn(
-        "min-h-11 min-w-11 max-w-full rounded-md border px-3 text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring",
+        "min-h-11 min-w-11 max-w-full rounded-md border px-3 text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50",
         selected
           ? "border-primary bg-primary text-primary-foreground hover:bg-primary/90"
           : "border-border hover:bg-accent",
@@ -51,6 +75,23 @@ function RoleButton({
     >
       {children}
     </button>
+  );
+}
+
+function AvailabilityBadge({ badge }: { readonly badge: RoleAvailabilityBadge }) {
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium",
+        badge.status === "available"
+          ? "border-success/35 bg-success/10 text-success-foreground"
+          : badge.status === "unavailable"
+            ? "border-destructive/35 bg-destructive/10 text-destructive"
+            : "border-border bg-muted text-muted-foreground",
+      )}
+    >
+      {badge.summary}
+    </span>
   );
 }
 
@@ -113,20 +154,499 @@ function ReferenceLadders({ data, role }: { data: RoleRoutingView; role?: RoleId
 function CatalogDetails({ data, role }: { data: RoleRoutingView; role?: RoleId }) {
   const gt = useGT();
   const m = useMessages();
+  const availability = providerAvailabilityBadges(data, m);
   return (
-    <Lines
-      values={[
-        gt`Availability: Unknown (no non-mutating quota or eligibility read).`,
-        ...(data.catalog === null ? [gt`Codex and Claude catalog unavailable.`] : []),
-        ...rolesCatalog(data, m, role),
-        data.providerSwitches === null
-          ? gt`Configured provider switches unavailable.`
-          : data.providerSwitches.length === 0
-            ? gt`No providers configured off.`
-            : gt`Configured off: ${{ providers: data.providerSwitches.join(", ") }}`,
-        m(providersOffNote),
-      ]}
-    />
+    <div className="space-y-2">
+      {availability ? (
+        <div className="space-y-1">
+          <p className="text-xs font-medium text-muted-foreground">
+            {gt`Cached availability (read-only)`}
+          </p>
+          <ul className="flex flex-wrap gap-2">
+            {availability.map((item) => (
+              <li key={item.provider} className="flex items-center gap-1.5 text-xs">
+                <span className="font-medium text-foreground">{item.providerLabel}</span>
+                <AvailabilityBadge badge={item.badge} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      <Lines
+        values={[
+          ...(availability === null
+            ? [gt`Availability: Unknown (no non-mutating quota or eligibility read).`]
+            : []),
+          ...(data.catalog === null ? [gt`Model catalog unavailable.`] : []),
+          ...rolesCatalog(data, m, role),
+          data.providerSwitches === null
+            ? gt`Configured provider switches unavailable.`
+            : data.providerSwitches.length === 0
+              ? gt`No providers configured off.`
+              : gt`Configured off: ${{ providers: data.providerSwitches.join(", ") }}`,
+          m(providersOffNote),
+        ]}
+      />
+    </div>
+  );
+}
+
+function OptionGroup({
+  title,
+  items,
+  emptyText,
+}: {
+  readonly title: string;
+  readonly items: readonly RoleOptionPresentation[];
+  readonly emptyText: string;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <h5 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{title}</h5>
+      {items.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{emptyText}</p>
+      ) : (
+        <ul className="space-y-1.5">
+          {items.map((item) => (
+            <li
+              key={item.key}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 px-2.5 py-1.5 text-sm"
+            >
+              <div className="min-w-0">
+                <p className="break-words font-medium text-foreground">{item.primary}</p>
+                <p className="break-words text-xs text-muted-foreground">{item.detail}</p>
+              </div>
+              <AvailabilityBadge badge={item.availability} />
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function EligibleOptionsDetails({
+  data,
+  scopeId,
+  roleId,
+}: {
+  readonly data: RoleRoutingView;
+  readonly scopeId: string;
+  readonly roleId: RoleRoutingRole;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  if (data.options === null) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {gt`Eligible options unavailable on this router version.`}
+      </p>
+    );
+  }
+  if (data.options.scope !== scopeId) {
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        {gt`Updating eligible options for this scope…`}
+      </p>
+    );
+  }
+  const eligible = roleEligibleOptions(data.options, roleId, m);
+  if (!eligible) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {gt`No eligible options reported for this role.`}
+      </p>
+    );
+  }
+  return (
+    <div className="space-y-3">
+      {eligible.strategies.length > 0 ? (
+        <div className="space-y-1">
+          <h5 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+            {gt`Strategies`}
+          </h5>
+          <ul className="space-y-1 text-sm text-muted-foreground">
+            {eligible.strategies.map((strategy) => (
+              <li key={strategy.id} className="break-words">
+                <span className="font-medium text-foreground">{strategy.id}</span>
+                {strategy.requirement ? `: ${strategy.requirement}` : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {!isOpenCodeRoutingRole(roleId) ? (
+        <OptionGroup
+          title={gt`Auto-adopt (@tier)`}
+          items={eligible.tierTargets}
+          emptyText={gt`No symbolic tier targets available in the current catalog.`}
+        />
+      ) : null}
+      <OptionGroup
+        title={gt`Pinned models`}
+        items={eligible.pinnedTargets}
+        emptyText={gt`No pinned model targets available in the current catalog.`}
+      />
+    </div>
+  );
+}
+
+type DraftValidationView =
+  | { readonly status: "idle" }
+  | { readonly status: "checking" }
+  | { readonly status: "failed" }
+  | { readonly status: "done"; readonly result: RoleRoutingValidateDraftResult };
+
+function ReadOnlyDraftValidator({
+  canValidate,
+  onValidateDraft,
+  scope,
+  data,
+  roleId,
+}: {
+  readonly canValidate: boolean;
+  readonly onValidateDraft: (
+    input: RoleRoutingValidateDraftInput,
+  ) => Promise<RoleRoutingValidateDraftResult | null>;
+  readonly scope: RoleRoutingScope;
+  readonly data: RoleRoutingView;
+  readonly roleId: RoleRoutingRole;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const roleOptions = data.options?.scope === scope.id ? data.options.roles[roleId] : undefined;
+  const openCode = isOpenCodeRoutingRole(roleId);
+  const draftKey = `${scope.id}:${scope.hashPrefix}:${roleId}`;
+  const [draftState, setDraftState] = useState<{
+    readonly key: string;
+    readonly draft: RoleDraftState;
+  }>(() => ({
+    key: draftKey,
+    draft: initialRoleDraft(scope, roleId, roleOptions),
+  }));
+  const [validation, setValidation] = useState<{
+    readonly key: string;
+    readonly state: DraftValidationView;
+  }>({ key: draftKey, state: { status: "idle" } });
+
+  const draft =
+    draftState.key === draftKey ? draftState.draft : initialRoleDraft(scope, roleId, roleOptions);
+  const validationState: DraftValidationView =
+    validation.key === draftKey ? validation.state : { status: "idle" };
+
+  if (data.options === null || data.options.scope !== scope.id || !roleOptions) {
+    return null;
+  }
+
+  const eligible = roleEligibleOptions(data.options, roleId, m);
+  if (!eligible) return null;
+
+  const optionByKey = new Map(roleOptions.targets.map((target) => [roleOptionKey(target), target]));
+
+  const updateDraft = (next: RoleDraftState) => {
+    setDraftState({ key: draftKey, draft: next });
+    setValidation({ key: draftKey, state: { status: "idle" } });
+  };
+
+  const runValidate = async () => {
+    const pending = { key: draftKey, state: { status: "checking" } } as const;
+    setValidation(pending);
+    const input = buildValidateDraftInput(scope, roleId, draft);
+    const result = await onValidateDraft(input);
+    const next: DraftValidationView =
+      result !== null ? { status: "done", result } : { status: "failed" };
+    setValidation((previous) => (previous === pending ? { key: draftKey, state: next } : previous));
+  };
+
+  const strategyChoices = roleOptions.strategies;
+  const currentStrategyMissing =
+    draft.mode === "strategy" && !strategyChoices.includes(draft.strategy as never);
+
+  return (
+    <section className="space-y-3 rounded-lg border border-border/80 bg-muted/20 p-3">
+      <div className="space-y-1">
+        <h4 className="text-sm font-medium">{gt`Draft validation (read-only)`}</h4>
+        <p className="text-xs text-muted-foreground">
+          {gt`Check a candidate rule against the live router without saving changes.`}
+        </p>
+      </div>
+      {strategyChoices.length > 0 ? (
+        <div className="flex flex-wrap gap-2">
+          <RoleButton
+            selected={draft.mode === "strategy"}
+            onClick={() =>
+              updateDraft({
+                mode: "strategy",
+                strategy: draft.mode === "strategy" ? draft.strategy : strategyChoices[0]!,
+              })
+            }
+          >
+            {gt`Strategy`}
+          </RoleButton>
+          <RoleButton
+            selected={draft.mode === "targets"}
+            onClick={() =>
+              updateDraft({
+                mode: "targets",
+                targets:
+                  draft.mode === "targets"
+                    ? draft.targets
+                    : roleOptions.targets[0]
+                      ? [draftTargetFromOption(roleOptions.targets[0], openCode)]
+                      : [],
+              })
+            }
+          >
+            {gt`Ordered targets (1–4)`}
+          </RoleButton>
+        </div>
+      ) : null}
+
+      {draft.mode === "strategy" ? (
+        <div className="space-y-1.5">
+          <label className="block text-xs font-medium text-muted-foreground">
+            {gt`Strategy`}
+            <select
+              aria-label={gt`Draft strategy`}
+              value={draft.strategy}
+              onChange={(event) => updateDraft({ mode: "strategy", strategy: event.target.value })}
+              className="mt-1 block w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm text-foreground"
+            >
+              {currentStrategyMissing ? (
+                <option value={draft.strategy}>{draft.strategy}</option>
+              ) : null}
+              {strategyChoices.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
+          {roleOptions.strategyRequirements?.[
+            draft.strategy as keyof typeof roleOptions.strategyRequirements
+          ] ? (
+            <p className="text-xs text-muted-foreground">
+              {
+                roleOptions.strategyRequirements[
+                  draft.strategy as keyof typeof roleOptions.strategyRequirements
+                ]
+              }
+            </p>
+          ) : null}
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {draft.targets.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              {gt`No targets selected. Add a target or validate to see the router error.`}
+            </p>
+          ) : null}
+          {draft.targets.map((target, index) => {
+            const key = roleOptionKey(target);
+            const matchedOption = optionByKey.get(key);
+            const offered = matchedOption?.offeredEfforts ?? null;
+            return (
+              <div
+                key={target.id}
+                className="space-y-2 rounded-md border border-border/70 bg-background p-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    {gt`Target #${{ number: index + 1 }}`}
+                  </span>
+                  <div className="flex flex-wrap gap-1">
+                    <RoleButton
+                      disabled={index === 0}
+                      onClick={() => {
+                        const next = [...draft.targets];
+                        const [moved] = next.splice(index, 1);
+                        if (moved) next.splice(index - 1, 0, moved);
+                        updateDraft({ mode: "targets", targets: next });
+                      }}
+                    >
+                      {gt`Up`}
+                    </RoleButton>
+                    <RoleButton
+                      disabled={index === draft.targets.length - 1}
+                      onClick={() => {
+                        const next = [...draft.targets];
+                        const [moved] = next.splice(index, 1);
+                        if (moved) next.splice(index + 1, 0, moved);
+                        updateDraft({ mode: "targets", targets: next });
+                      }}
+                    >
+                      {gt`Down`}
+                    </RoleButton>
+                    <RoleButton
+                      onClick={() => {
+                        updateDraft({
+                          mode: "targets",
+                          targets: draft.targets.filter((_, itemIndex) => itemIndex !== index),
+                        });
+                      }}
+                    >
+                      {gt`Remove`}
+                    </RoleButton>
+                  </div>
+                </div>
+                <select
+                  aria-label={gt`Target #${{ number: index + 1 }} model`}
+                  value={key}
+                  onChange={(event) => {
+                    const selected = optionByKey.get(event.target.value);
+                    if (!selected) return;
+                    const next = draft.targets.map((item, itemIndex) =>
+                      itemIndex === index ? draftTargetFromOption(selected, openCode) : item,
+                    );
+                    updateDraft({ mode: "targets", targets: next });
+                  }}
+                  className="block w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm text-foreground"
+                >
+                  {!matchedOption ? (
+                    <option value={key}>{`${target.provider} · ${target.model}`}</option>
+                  ) : null}
+                  {eligible.tierTargets.length > 0 ? (
+                    <optgroup label={gt`Auto-adopt (@tier)`}>
+                      {eligible.tierTargets.map((item) => (
+                        <option key={item.key} value={item.key}>
+                          {`${item.primary} (${item.availability.label})`}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                  {eligible.pinnedTargets.length > 0 ? (
+                    <optgroup label={gt`Pinned models`}>
+                      {eligible.pinnedTargets.map((item) => (
+                        <option key={item.key} value={item.key}>
+                          {`${item.primary} (${item.availability.label})`}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                </select>
+                {offered === null ? (
+                  <p className="text-xs text-muted-foreground">{gt`Effort: null`}</p>
+                ) : openCode ? (
+                  <label className="block text-xs text-muted-foreground">
+                    {gt`Variant`}
+                    <select
+                      aria-label={gt`Target #${{ number: index + 1 }} variant`}
+                      value={target.variant ?? ""}
+                      onChange={(event) => {
+                        const next = draft.targets.map((item, itemIndex) =>
+                          itemIndex === index
+                            ? { ...item, variant: event.target.value || null }
+                            : item,
+                        );
+                        updateDraft({ mode: "targets", targets: next });
+                      }}
+                      className="mt-1 block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm text-foreground"
+                    >
+                      {offered.map((variant) => (
+                        <option key={variant} value={variant}>
+                          {variant}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : offered.length > 0 && target.effort !== null ? (
+                  <div className="grid grid-cols-3 gap-2">
+                    {(["min", "default", "max"] as const).map((bound) => (
+                      <label key={bound} className="block text-xs text-muted-foreground">
+                        {bound === "min"
+                          ? gt`Min effort`
+                          : bound === "default"
+                            ? gt`Default effort`
+                            : gt`Max effort`}
+                        <select
+                          aria-label={
+                            bound === "min"
+                              ? gt`Target #${{ number: index + 1 }} min effort`
+                              : bound === "default"
+                                ? gt`Target #${{ number: index + 1 }} default effort`
+                                : gt`Target #${{ number: index + 1 }} max effort`
+                          }
+                          value={target.effort![bound]}
+                          onChange={(event) => {
+                            const next = draft.targets.map((item, itemIndex) =>
+                              itemIndex === index && item.effort !== null
+                                ? {
+                                    ...item,
+                                    effort: { ...item.effort, [bound]: event.target.value },
+                                  }
+                                : item,
+                            );
+                            updateDraft({ mode: "targets", targets: next });
+                          }}
+                          className="mt-1 block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm text-foreground"
+                        >
+                          {offered.map((level) => (
+                            <option key={level} value={level}>
+                              {level}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+          <RoleButton
+            disabled={draft.targets.length >= 4 || roleOptions.targets.length === 0}
+            onClick={() => {
+              const first = roleOptions.targets[0];
+              if (!first) return;
+              updateDraft({
+                mode: "targets",
+                targets: [...draft.targets, draftTargetFromOption(first, openCode)],
+              });
+            }}
+          >
+            {gt`Add fallback target`}
+          </RoleButton>
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-2">
+        <RoleButton
+          disabled={!canValidate || validationState.status === "checking"}
+          onClick={() => void runValidate()}
+        >
+          {validationState.status === "checking" ? gt`Validating…` : gt`Validate draft`}
+        </RoleButton>
+        <RoleButton onClick={() => updateDraft(initialRoleDraft(scope, roleId, roleOptions))}>
+          {gt`Reset draft`}
+        </RoleButton>
+      </div>
+
+      {validationState.status === "failed" ? (
+        <p role="alert" className="text-sm text-destructive">
+          {gt`Could not validate draft on this environment.`}
+        </p>
+      ) : validationState.status === "done" ? (
+        validationState.result.status === "valid" ? (
+          <p role="status" className="text-sm text-success-foreground">
+            {gt`Draft is valid for this scope.`}
+          </p>
+        ) : validationState.result.status === "invalid" ? (
+          <ul role="alert" className="space-y-1 text-sm text-destructive">
+            {validationState.result.errors.map((error) => (
+              <li key={`${error.code}:${error.detail}`} className="break-words">
+                {formatValidationError(error, m)}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p role="status" className="text-sm text-muted-foreground">
+            {validationState.result.reason === "router-gap-draft-validation"
+              ? gt`Draft validation is unavailable on this router version.`
+              : gt`The router did not return a valid draft validation response.`}
+          </p>
+        )
+      ) : null}
+    </section>
   );
 }
 
@@ -135,11 +655,19 @@ function revealInspection(header: HTMLElement | null) {
 }
 
 function RoleAssignmentCard({
+  canValidateDraft,
+  onValidateDraft,
+  scope,
   data,
   role,
   open,
   selectAnchor,
 }: {
+  canValidateDraft: boolean;
+  onValidateDraft: (
+    input: RoleRoutingValidateDraftInput,
+  ) => Promise<RoleRoutingValidateDraftResult | null>;
+  scope: RoleRoutingScope;
   data: RoleRoutingView;
   role: ReturnType<typeof rolesForScope>[number];
   open: boolean;
@@ -171,6 +699,17 @@ function RoleAssignmentCard({
                   ]}
                 />
               </section>
+              <section className="space-y-2">
+                <h4 className="text-sm font-medium">{gt`Eligible options`}</h4>
+                <EligibleOptionsDetails data={data} scopeId={scope.id} roleId={role.id} />
+              </section>
+              <ReadOnlyDraftValidator
+                canValidate={canValidateDraft}
+                onValidateDraft={onValidateDraft}
+                scope={scope}
+                data={data}
+                roleId={role.id}
+              />
               <section className="space-y-1">
                 <h4 className="text-sm font-medium">{gt`Generic class ladders`}</h4>
                 <ReferenceLadders data={data} role={role.id} />
@@ -197,22 +736,24 @@ function RoleAssignmentCard({
   );
 }
 
-export function RolesSettingsPanel(props: {
-  environmentId: EnvironmentId;
+export function RolesSettingsContent(props: {
   environmentLabel: string;
   requestedScope: string | undefined;
   hash: string;
+  data: RoleRoutingView | null;
+  error: string | null;
+  denied: boolean;
+  canValidateDraft: boolean;
+  onRefresh: () => void;
+  onValidateDraft: (
+    input: RoleRoutingValidateDraftInput,
+  ) => Promise<RoleRoutingValidateDraftResult | null>;
   selectScope: (scope: string) => void;
   selectAnchor: (hash: string) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
-  const denied = useEnvironmentScopeDenied(props.environmentId, AuthOrchestrationReadScope);
-  const query = useEnvironmentQuery(
-    denied ? null : serverEnvironment.roles({ environmentId: props.environmentId, input: {} }),
-    m,
-  );
-  const data = query.data;
+  const data = props.data;
   const hash = props.hash.replace(/^#/, "");
   const requestedRole = hash.startsWith("role-") ? hash.slice(5) : undefined;
   const selection = data && rolesSelection(data, props.requestedScope, requestedRole);
@@ -230,7 +771,7 @@ export function RolesSettingsPanel(props: {
         <div className="space-y-4 px-3 sm:px-4">
           {!data ? (
             <p role="status" className="text-sm text-muted-foreground">
-              {query.error || denied
+              {props.error || props.denied
                 ? gt`Could not read Roles from this environment.`
                 : gt`Loading Roles…`}
             </p>
@@ -245,7 +786,7 @@ export function RolesSettingsPanel(props: {
                   selected={hash === "history"}
                   onClick={() => props.selectAnchor("history")}
                 >{gt`Config History`}</RoleButton>
-                <RoleButton onClick={query.refresh}>{gt`Refresh`}</RoleButton>
+                <RoleButton onClick={props.onRefresh}>{gt`Refresh`}</RoleButton>
               </nav>
               {selection?.scopeFallback ? (
                 <p
@@ -343,30 +884,45 @@ export function RolesSettingsPanel(props: {
                           />
                         </RoleCard>
                       ) : null}
-                      <div className="grid gap-3 xl:grid-cols-2">
-                        {assignments.map((role) => (
-                          <RoleAssignmentCard
-                            key={role.id}
-                            data={data}
-                            role={role}
-                            open={selection?.role === role.id}
-                            selectAnchor={props.selectAnchor}
-                          />
-                        ))}
-                      </div>
-                      {jobs.length > 0 ? (
+                      {scope ? (
+                        <div className="grid gap-3 xl:grid-cols-2">
+                          {assignments.map((role) => (
+                            <RoleAssignmentCard
+                              key={role.id}
+                              canValidateDraft={props.canValidateDraft}
+                              onValidateDraft={props.onValidateDraft}
+                              scope={scope}
+                              data={data}
+                              role={role}
+                              open={selection?.role === role.id}
+                              selectAnchor={props.selectAnchor}
+                            />
+                          ))}
+                        </div>
+                      ) : null}
+                      {jobs.length > 0 && scope ? (
                         <RoleCard title={gt`OpenCode job roles`}>
-                          {scope?.source === "inherited-project" ? (
+                          {scope.source === "inherited-project" ? (
                             <Lines values={[gt`Inherited from Projects`]} />
                           ) : null}
                           {jobs.map((job) => (
-                            <div key={job.id}>
+                            <div key={job.id} className="space-y-2">
                               <h4 className="text-sm font-medium">{job.id}</h4>
                               <Lines values={job.targets} />
+                              {data.options ? (
+                                <EligibleOptionsDetails
+                                  data={data}
+                                  scopeId={scope.id}
+                                  roleId={job.id}
+                                />
+                              ) : null}
                             </div>
                           ))}
                         </RoleCard>
                       ) : null}
+                      <RoleCard title={gt`Model catalog and provider switches`}>
+                        <CatalogDetails data={data} />
+                      </RoleCard>
                     </>
                   )}
                   <RoleCard title={gt`Escalation ranking snapshot`}>
@@ -388,7 +944,7 @@ export function RolesSettingsPanel(props: {
                   <details className="rounded-xl border border-border px-4">
                     <summary className="min-h-11 cursor-pointer py-3 text-sm font-medium">{gt`Router gaps`}</summary>
                     <div className="pb-4">
-                      <Lines values={routerGaps.map((text) => m(text))} />
+                      <Lines values={activeRouterGaps(data, m)} />
                     </div>
                   </details>
                 </>
@@ -398,5 +954,63 @@ export function RolesSettingsPanel(props: {
         </div>
       </SettingsSection>
     </SettingsPageContainer>
+  );
+}
+
+export function RolesSettingsPanel(props: {
+  environmentId: EnvironmentId;
+  environmentLabel: string;
+  requestedScope: string | undefined;
+  hash: string;
+  selectScope: (scope: string) => void;
+  selectAnchor: (hash: string) => void;
+}) {
+  const m = useMessages();
+  const denied = useEnvironmentScopeDenied(props.environmentId, AuthOrchestrationReadScope);
+  const canValidateDraft = useAtomValue(
+    serverEnvironment.validateRolesDraft.permissionAtom(props.environmentId),
+  );
+  const validateDraft = useAtomCommand(serverEnvironment.validateRolesDraft, {
+    reportFailure: false,
+  });
+  const queryScope =
+    props.requestedScope && isValidScopeId(props.requestedScope) ? props.requestedScope : undefined;
+  const query = useEnvironmentQuery(
+    denied
+      ? null
+      : serverEnvironment.roles({
+          environmentId: props.environmentId,
+          input: queryScope ? { scope: queryScope } : {},
+        }),
+    m,
+  );
+  const [cached, setCached] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly data: RoleRoutingView;
+  } | null>(null);
+  if (
+    query.data !== null &&
+    (cached === null || cached.environmentId !== props.environmentId || cached.data !== query.data)
+  ) {
+    setCached({ environmentId: props.environmentId, data: query.data });
+  }
+  const data = query.data ?? (cached?.environmentId === props.environmentId ? cached.data : null);
+  return (
+    <RolesSettingsContent
+      environmentLabel={props.environmentLabel}
+      requestedScope={props.requestedScope}
+      hash={props.hash}
+      data={data}
+      error={query.error}
+      denied={denied}
+      canValidateDraft={canValidateDraft}
+      onRefresh={query.refresh}
+      onValidateDraft={async (input) => {
+        const response = await validateDraft({ environmentId: props.environmentId, input });
+        return response._tag === "Success" ? response.value : null;
+      }}
+      selectScope={props.selectScope}
+      selectAnchor={props.selectAnchor}
+    />
   );
 }

@@ -1,11 +1,17 @@
 import {
   CORE_ROUTING_ROLES,
   OPENCODE_ROUTING_ROLES,
+  ROUTING_ROLES,
   RoleRoutingCatalogEntry,
   RoleRoutingHistoryEntry,
   RoleRoutingLadder,
+  RoleRoutingProviderAvailability,
   RoleRoutingRules,
   RoleRoutingScope,
+  RoleRoutingScopeOptions,
+  RoleRoutingValidationError,
+  type RoleRoutingValidateDraftInput,
+  type RoleRoutingValidateDraftResult,
   type RoleRoutingView,
 } from "@t3tools/contracts";
 import * as NodeUtil from "node:util";
@@ -22,7 +28,12 @@ const readScope = Schema.decodeUnknownOption(RoleRoutingScope);
 const readRules = Schema.decodeUnknownOption(RoleRoutingRules);
 const readHistoryEntry = Schema.decodeUnknownOption(RoleRoutingHistoryEntry);
 const readCatalogEntry = Schema.decodeUnknownOption(RoleRoutingCatalogEntry);
+const readProviderAvailability = Schema.decodeUnknownOption(RoleRoutingProviderAvailability);
+const readScopeOptions = Schema.decodeUnknownOption(RoleRoutingScopeOptions);
+const readValidationError = Schema.decodeUnknownOption(RoleRoutingValidationError);
 const readLadder = Schema.decodeUnknownOption(RoleRoutingLadder);
+const openCodeRoles = new Set<string>(OPENCODE_ROUTING_ROLES);
+const catalogProviders = ["codex", "claude", "gemini"] as const;
 
 export const formatEastern = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
@@ -171,22 +182,116 @@ export function projectHistory(value: unknown): RoleRoutingView["history"] {
 }
 
 export function projectCatalog(value: unknown): RoleRoutingView["catalog"] {
-  const { tiers, sources } = record(value);
-  if (!Object.hasOwn(record(tiers), "codex") && !Object.hasOwn(record(tiers), "claude"))
-    return null;
-  return (["codex", "claude"] as const).flatMap((provider) => {
+  const { tiers, sources, tier_efforts: tierEfforts } = record(value);
+  const tierMap = record(tiers);
+  if (!catalogProviders.some((provider) => Object.hasOwn(tierMap, provider))) return null;
+  return catalogProviders.flatMap((provider) => {
     const reportedSource = record(sources)[provider];
     const source =
-      reportedSource === "builtin"
+      provider !== "gemini" && reportedSource === "builtin"
         ? "builtin"
         : typeof reportedSource === "string" && reportedSource.startsWith("/")
           ? "live"
           : "unavailable";
-    return Object.entries(record(record(tiers)[provider])).flatMap(([tier, model]) => {
-      const decoded = readCatalogEntry({ provider, tier, model, source });
+    const providerEfforts = record(record(tierEfforts)[provider]);
+    return Object.entries(record(tierMap[provider])).flatMap(([tier, model]) => {
+      const hasEfforts = Object.hasOwn(providerEfforts, tier);
+      const decoded = readCatalogEntry({
+        provider,
+        tier,
+        model,
+        source,
+        ...(hasEfforts ? { efforts: providerEfforts[tier] } : {}),
+      });
       return decoded._tag === "Some" ? [decoded.value] : [];
     });
   });
+}
+
+export function projectProviderAvailability(
+  value: unknown,
+): RoleRoutingView["providerAvailability"] {
+  const raw = record(value).availability;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const entries = catalogProviders.flatMap((provider) => {
+    if (!Object.hasOwn(raw, provider)) return [];
+    const item = record((raw as Record<string, unknown>)[provider]);
+    const decoded = readProviderAvailability({
+      provider,
+      availability: item.availability,
+      availabilityNote: item.availabilityNote ?? null,
+    });
+    return decoded._tag === "Some" ? [decoded.value] : [];
+  });
+  return entries.length > 0 ? entries : null;
+}
+
+export function projectOptions(value: unknown, expectedScope: string): RoleRoutingView["options"] {
+  const data = record(value);
+  if (data.schema !== 1 || data.scope !== expectedScope) return null;
+  const rawRoles = data.roles;
+  if (rawRoles === null || typeof rawRoles !== "object" || Array.isArray(rawRoles)) return null;
+  const projectedRoles: Record<string, unknown> = {};
+  for (const role of ROUTING_ROLES) {
+    if (Object.hasOwn(rawRoles, role)) {
+      projectedRoles[role] = (rawRoles as Record<string, unknown>)[role];
+    }
+  }
+  const decoded = readScopeOptions({ scope: data.scope, roles: projectedRoles });
+  return decoded._tag === "Some" ? decoded.value : null;
+}
+
+export function serializeDraftConfig(input: RoleRoutingValidateDraftInput): string {
+  const overrides: Record<string, unknown> = {};
+  for (const role of ROUTING_ROLES) {
+    const rule = input.overrides[role];
+    if (rule === undefined) continue;
+    if ("strategy" in rule) {
+      overrides[role] = { strategy: rule.strategy };
+    } else if (openCodeRoles.has(role)) {
+      overrides[role] = rule.map((target) => ({
+        provider: target.provider,
+        model: target.model,
+        effort: target.variant ?? null,
+      }));
+    } else {
+      overrides[role] = rule.map((target) => ({
+        provider: target.provider,
+        model: target.model,
+        effort: target.effort ?? null,
+      }));
+    }
+  }
+  return JSON.stringify({
+    schema: 1,
+    revision: 0,
+    scopes: {
+      [input.scope]: {
+        preset: input.preset,
+        overrides,
+      },
+    },
+  });
+}
+
+export function projectValidateDraft(
+  result: { readonly exitCode: number; readonly stdout: unknown } | null,
+): RoleRoutingValidateDraftResult {
+  if (result === null) return { status: "unavailable", reason: "invalid-response" };
+  const data = record(result.stdout);
+  if (result.exitCode === 0 && data.valid === true) {
+    return { status: "valid", errors: [] };
+  }
+  if (result.exitCode !== 0) {
+    const decoded = readValidationError({
+      code: data.error,
+      detail: typeof data.detail === "string" ? data.detail.slice(0, 512) : "",
+    });
+    if (decoded._tag === "Some") {
+      return { status: "invalid", errors: [decoded.value] };
+    }
+  }
+  return { status: "unavailable", reason: "invalid-response" };
 }
 
 export function projectLadders(value: unknown): RoleRoutingView["ladders"] {

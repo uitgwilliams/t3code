@@ -1,7 +1,14 @@
 import {
   CORE_ROUTING_ROLES,
   OPENCODE_ROUTING_ROLES,
+  type RoleRoutingAvailabilityStatus,
+  type RoleRoutingDraftRule,
+  type RoleRoutingOptionTarget,
+  type RoleRoutingRole,
+  type RoleRoutingRoleOptions,
   type RoleRoutingScope,
+  type RoleRoutingValidateDraftInput,
+  type RoleRoutingValidationError,
   type RoleRoutingView,
 } from "@t3tools/contracts";
 import { msg, type M } from "gt-i18n";
@@ -9,6 +16,11 @@ import { msg, type M } from "gt-i18n";
 type CoreRole = (typeof CORE_ROUTING_ROLES)[number];
 type Rule = NonNullable<RoleRoutingScope["rules"][CoreRole]>;
 type Target = Extract<Rule, readonly unknown[]>[number];
+const openCodeRoleSet = new Set<string>(OPENCODE_ROUTING_ROLES);
+
+export function isOpenCodeRoutingRole(role: RoleRoutingRole): boolean {
+  return openCodeRoleSet.has(role);
+}
 
 const roleNames = {
   orchestrator: msg("Orchestrator"),
@@ -38,17 +50,104 @@ export const rolesTiming = [
   ),
 ];
 
-export const routerGaps = [
-  msg("1. Pure read-only show is required for active snapshots."),
-  msg("2. Read-only quota and pacing telemetry is unavailable."),
-  msg("3. The router has no read-only rank command."),
-  msg("4. Evaluated model eligibility and effort rungs are unavailable."),
-  msg("5. Per-PR review gate qualification is unavailable."),
-  msg("6. Complete evaluated escalation ladders are unavailable."),
-  msg("7. Inherited boards require readable host board metadata."),
-  msg("8. Config history exposes only structural changes."),
-  msg("9. Bound task and PR hashes are unavailable."),
-];
+const routerGapItems = [
+  { id: 1, text: msg("1. Pure read-only show is required for active snapshots.") },
+  { id: 2, text: msg("2. Read-only quota and pacing telemetry is unavailable.") },
+  { id: 3, text: msg("3. The router has no read-only rank command.") },
+  { id: 4, text: msg("4. Evaluated model eligibility and effort rungs are unavailable.") },
+  { id: 5, text: msg("5. Per-PR review gate qualification is unavailable.") },
+  { id: 6, text: msg("6. Complete evaluated escalation ladders are unavailable.") },
+  { id: 7, text: msg("7. Inherited boards require readable host board metadata.") },
+  { id: 8, text: msg("8. Config history exposes only structural changes.") },
+  { id: 9, text: msg("9. Bound task and PR hashes are unavailable.") },
+] as const;
+
+export function activeRouterGaps(data: RoleRoutingView, t: M) {
+  return routerGapItems
+    .filter((gap) => {
+      if (gap.id === 2 && data.providerAvailability !== null) return false;
+      if (gap.id === 4 && data.options !== null) return false;
+      return true;
+    })
+    .map((gap) => t(gap.text));
+}
+
+const availabilityStatusLabels = {
+  available: msg("Available"),
+  unavailable: msg("Unavailable"),
+  unknown: msg("Unknown"),
+} satisfies Record<RoleRoutingAvailabilityStatus, string>;
+
+const availabilityNoteLabels: Readonly<Partial<Record<string, string>>> = {
+  "cached-quota-unavailable": msg("Cached quota unavailable"),
+  "off-in-routing": msg("Switched off in routing"),
+  "quota-hold": msg("Quota hold active"),
+  "catalog-unavailable": msg("Catalog unavailable"),
+  "catalog-not-ready": msg("Catalog not ready"),
+  "quota-exhausted": msg("Quota exhausted"),
+  "provider-capped": msg("Provider capped"),
+  "disabled-in-t3": msg("Disabled in T3"),
+  "model-pool-full": msg("Model pool full"),
+};
+
+const providerLabels: Readonly<Partial<Record<string, string>>> = {
+  codex: "Codex",
+  claude: "Claude",
+  gemini: "Gemini",
+  opencode: "OpenCode",
+};
+
+const validationErrorLabels: Readonly<Partial<Record<string, string>>> = {
+  "roles-codex-orchestrator": msg("Codex cannot be assigned as an explicit Orchestrator target."),
+  "roles-orchestrator-only": msg(
+    "This Gemini orchestrator model is restricted to the Orchestrator role.",
+  ),
+  "roles-tier-unavailable": msg("This symbolic tier is unavailable in the current catalog."),
+  "roles-target-unavailable": msg("This model is unavailable in the current catalog."),
+  "roles-orchestrator-tier": msg(
+    "Orchestrator targets must use main, frontier, neon, or orchestrator tier.",
+  ),
+  "roles-escalation-provider": msg("Gemini targets are not eligible for Escalation."),
+  "roles-target-requires-grant": msg("This target requires a separate Desk authorization grant."),
+  "roles-effort-unavailable": msg("The selected effort or variant is not offered by this model."),
+  "roles-effort-invalid": msg("Effort bounds must satisfy min ≤ default ≤ max with valid levels."),
+  "roles-strategy-scope": msg("Coordinator cutover strategies require the server Projects scope."),
+  "roles-target-invalid": msg("Target provider or model is invalid for this role."),
+  "roles-request-invalid": msg("Draft validation request is invalid."),
+  "roles-state-invalid": msg("Draft violates routing configuration rules."),
+};
+
+export interface RoleAvailabilityBadge {
+  readonly status: RoleRoutingAvailabilityStatus;
+  readonly label: string;
+  readonly note: string | null;
+  readonly summary: string;
+}
+
+export function formatRoleAvailability(
+  status: RoleRoutingAvailabilityStatus,
+  note: string | null,
+  t: M,
+): RoleAvailabilityBadge {
+  const label = t(availabilityStatusLabels[status]);
+  const noteKey = note ? availabilityNoteLabels[note] : undefined;
+  const formattedNote = note ? (noteKey ? t(noteKey) : note) : null;
+  return {
+    status,
+    label,
+    note: formattedNote,
+    summary: formattedNote ? `${label} · ${formattedNote}` : label,
+  };
+}
+
+export function providerAvailabilityBadges(data: RoleRoutingView, t: M) {
+  if (data.providerAvailability === null) return null;
+  return data.providerAvailability.map((entry) => ({
+    provider: entry.provider,
+    providerLabel: providerLabels[entry.provider] ?? entry.provider,
+    badge: formatRoleAvailability(entry.availability, entry.availabilityNote, t),
+  }));
+}
 
 export const ladderNote = msg(
   "Reference only. Generic ladders omit quota, custom evaluated rungs, standard Worker role-table Claude Sonnet, Codex authority main@xhigh fallback, and ranked escalation bounds.",
@@ -274,8 +373,15 @@ export function rolesHistory(history: NonNullable<RoleRoutingView["history"]>, t
 }
 
 export function rolesCatalog(data: RoleRoutingView, t: M, role?: CoreRole) {
-  const entries = (data.catalog ?? []).map(({ model, tier, source }) => {
+  const availabilityByProvider = new Map(
+    (data.providerAvailability ?? []).map((entry) => [
+      entry.provider,
+      formatRoleAvailability(entry.availability, entry.availabilityNote, t).summary,
+    ]),
+  );
+  const entries = (data.catalog ?? []).map(({ provider, model, tier, source, efforts }) => {
     const origin = t(msg`Catalog: ${{ source }}`);
+    const effortNote = efforts === null ? t(msg("Effort: null")) : "";
     const floor =
       role === "reviewer" || role === "alternate_reviewer"
         ? tier === "small"
@@ -284,8 +390,28 @@ export function rolesCatalog(data: RoleRoutingView, t: M, role?: CoreRole) {
             ? t(msg("Docs-only floor only (mid). Code and standard gates require main."))
             : ""
         : "";
-    return [model, tier, origin, floor].filter(Boolean).join(" · ");
+    const availability = availabilityByProvider.get(provider) ?? "";
+    return [
+      providerLabels[provider] ?? provider,
+      model,
+      tier,
+      origin,
+      effortNote,
+      availability,
+      floor,
+    ]
+      .filter(Boolean)
+      .join(" · ");
   });
+  const hasGemini = (data.catalog ?? []).some((entry) => entry.provider === "gemini");
+  if (hasGemini) return entries;
+  const geminiAvailability = availabilityByProvider.get("gemini");
+  if (geminiAvailability) {
+    return [
+      ...entries,
+      `Gemini · ${t(msg("Catalog status: unavailable."))} · ${geminiAvailability}`,
+    ];
+  }
   return [
     ...entries,
     ...["gemini-4-neon", "gemini-pro-orchestrator-neon"].map(
@@ -293,6 +419,191 @@ export function rolesCatalog(data: RoleRoutingView, t: M, role?: CoreRole) {
         `${model} · ${t(msg("Static transport definition. Catalog status: unavailable."))}`,
     ),
   ];
+}
+
+export interface RoleOptionPresentation {
+  readonly key: string;
+  readonly target: RoleRoutingOptionTarget;
+  readonly primary: string;
+  readonly detail: string;
+  readonly availability: RoleAvailabilityBadge;
+}
+
+export interface RoleEligibleOptionsPresentation {
+  readonly scope: string;
+  readonly strategies: readonly { readonly id: string; readonly requirement?: string }[];
+  readonly tierTargets: readonly RoleOptionPresentation[];
+  readonly pinnedTargets: readonly RoleOptionPresentation[];
+}
+
+export function roleOptionKey(target: {
+  readonly provider: string;
+  readonly model: string;
+}): string {
+  return `${target.provider}:${target.model}`;
+}
+
+export function roleEligibleOptions(
+  options: RoleRoutingView["options"],
+  role: RoleRoutingRole,
+  t: M,
+): RoleEligibleOptionsPresentation | null {
+  if (options === null) return null;
+  const roleOptions = options.roles[role];
+  if (!roleOptions) return null;
+  const openCode = isOpenCodeRoutingRole(role);
+  const formatOption = (target: RoleRoutingOptionTarget): RoleOptionPresentation => {
+    const provider = providerLabels[target.provider] ?? target.provider;
+    const primary =
+      target.kind === "tier"
+        ? `${provider} · ${target.model} → ${target.resolvedModel}`
+        : target.label !== target.model
+          ? `${provider} · ${target.label} (${target.model})`
+          : `${provider} · ${target.model}`;
+    const detail =
+      target.offeredEfforts === null
+        ? t(msg("Effort: null"))
+        : target.offeredEfforts.length === 0
+          ? t(msg("No offered efforts"))
+          : openCode
+            ? t(msg`Variants: ${{ variants: target.offeredEfforts.join(", ") }}`)
+            : t(msg`Efforts: ${{ efforts: target.offeredEfforts.join(", ") }}`);
+    return {
+      key: roleOptionKey(target),
+      target,
+      primary,
+      detail,
+      availability: formatRoleAvailability(target.availability, target.availabilityNote, t),
+    };
+  };
+  const requirements = roleOptions.strategyRequirements;
+  return {
+    scope: options.scope,
+    strategies: roleOptions.strategies.map((id) => {
+      const requirement = requirements?.[id];
+      return requirement !== undefined ? { id, requirement } : { id };
+    }),
+    tierTargets: roleOptions.targets.filter((target) => target.kind === "tier").map(formatOption),
+    pinnedTargets: roleOptions.targets
+      .filter((target) => target.kind === "exact")
+      .map(formatOption),
+  };
+}
+
+export interface RoleDraftEffortRange {
+  readonly min: string;
+  readonly default: string;
+  readonly max: string;
+}
+
+let nextDraftTargetCounter = 0;
+function nextDraftTargetId(): string {
+  nextDraftTargetCounter += 1;
+  return `draft-target-${nextDraftTargetCounter}`;
+}
+
+export interface RoleDraftTargetItem {
+  readonly id: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly effort: RoleDraftEffortRange | null;
+  readonly variant: string | null;
+}
+
+export type RoleDraftState =
+  | { readonly mode: "strategy"; readonly strategy: string }
+  | { readonly mode: "targets"; readonly targets: readonly RoleDraftTargetItem[] };
+
+export function draftTargetFromOption(
+  option: RoleRoutingOptionTarget,
+  openCode: boolean,
+): RoleDraftTargetItem {
+  if (openCode) {
+    return {
+      id: nextDraftTargetId(),
+      provider: option.provider,
+      model: option.model,
+      effort: null,
+      variant: option.offeredEfforts?.[0] ?? null,
+    };
+  }
+  return {
+    id: nextDraftTargetId(),
+    provider: option.provider,
+    model: option.model,
+    effort: option.defaultRange ? { ...option.defaultRange } : null,
+    variant: null,
+  };
+}
+
+export function initialRoleDraft(
+  scope: RoleRoutingScope,
+  role: RoleRoutingRole,
+  roleOptions?: RoleRoutingRoleOptions,
+): RoleDraftState {
+  const rule = scope.rules[role];
+  const openCode = isOpenCodeRoutingRole(role);
+  if (rule && "strategy" in rule) {
+    return { mode: "strategy", strategy: rule.strategy };
+  }
+  if (rule && !("strategy" in rule)) {
+    return {
+      mode: "targets",
+      targets: rule.map((target) => ({
+        id: nextDraftTargetId(),
+        provider: target.provider,
+        model: target.model ?? (target.tier ? `@${target.tier}` : ""),
+        effort: openCode ? null : target.effort ? { ...target.effort } : null,
+        variant: openCode ? (target.variant ?? null) : null,
+      })),
+    };
+  }
+  if (roleOptions?.strategies[0]) {
+    return { mode: "strategy", strategy: roleOptions.strategies[0] };
+  }
+  if (roleOptions?.targets[0]) {
+    return {
+      mode: "targets",
+      targets: [draftTargetFromOption(roleOptions.targets[0], openCode)],
+    };
+  }
+  return { mode: "targets", targets: [] };
+}
+
+export function buildValidateDraftInput(
+  scope: Pick<RoleRoutingScope, "id" | "preset">,
+  role: RoleRoutingRole,
+  draft: RoleDraftState,
+): RoleRoutingValidateDraftInput {
+  const openCode = isOpenCodeRoutingRole(role);
+  const rule: RoleRoutingDraftRule =
+    draft.mode === "strategy"
+      ? { strategy: draft.strategy }
+      : draft.targets.map((target) =>
+          openCode
+            ? {
+                provider: target.provider,
+                model: target.model,
+                ...(target.variant !== null ? { variant: target.variant } : { variant: null }),
+              }
+            : {
+                provider: target.provider,
+                model: target.model,
+                effort: target.effort,
+              },
+        );
+  return {
+    scope: scope.id,
+    preset: scope.preset,
+    overrides: { [role]: rule },
+  };
+}
+
+export function formatValidationError(error: RoleRoutingValidationError, t: M): string {
+  const messageKey = validationErrorLabels[error.code];
+  const base = messageKey ? t(messageKey) : error.code;
+  const suffix = error.detail ? `${error.code}: ${error.detail}` : error.code;
+  return base === error.code ? suffix : `${base} (${suffix})`;
 }
 
 export function roleLadders(data: RoleRoutingView, role?: CoreRole) {
