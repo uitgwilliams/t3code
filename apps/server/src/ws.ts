@@ -308,6 +308,7 @@ import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import { RoleRoutingService } from "./roleRouting/RoleRoutingService.ts";
+import { RoleRoutingWriterIdentity } from "./roleRouting/roleRoutingAuthority.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { commandFeatureUsage, featureUsage } from "./telemetry/FeatureUsage.ts";
@@ -3918,11 +3919,26 @@ export const layerWsRpc = (
         [WS_METHODS.serverGetProcessDiagnostics]: (_input) => processDiagnostics.read,
         [WS_METHODS.roleRoutingGetView]: (input) => roleRouting.read(input),
         [WS_METHODS.roleRoutingValidateDraft]: (input) => roleRouting.validateDraft(input),
-        [WS_METHODS.roleRoutingSetRole]: (input) => roleRouting.setRole(input),
-        [WS_METHODS.roleRoutingSetPreset]: (input) => roleRouting.setPreset(input),
-        [WS_METHODS.roleRoutingResetScope]: (input) => roleRouting.resetScope(input),
-        [WS_METHODS.roleRoutingRollback]: (input) => roleRouting.rollback(input),
-        [WS_METHODS.roleRoutingAcceptRank]: (input) => roleRouting.acceptRank(input),
+        [WS_METHODS.roleRoutingSetRole]: (input) =>
+          roleRouting
+            .setRole(input)
+            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+        [WS_METHODS.roleRoutingSetPreset]: (input) =>
+          roleRouting
+            .setPreset(input)
+            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+        [WS_METHODS.roleRoutingResetScope]: (input) =>
+          roleRouting
+            .resetScope(input)
+            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+        [WS_METHODS.roleRoutingRollback]: (input) =>
+          roleRouting
+            .rollback(input)
+            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+        [WS_METHODS.roleRoutingAcceptRank]: (input) =>
+          roleRouting
+            .acceptRank(input)
+            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           processResourceMonitor.readHistory(input),
@@ -4950,6 +4966,7 @@ export const layer = Layer.unwrap(
       "/ws",
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
+        const directOwnerTransport = EnvironmentAuth.directOwnerTransport(request);
         const url = requestUrl(request);
         if (Option.isNone(url) || !hasCompatibleOrchestrationProtocol(url.value)) {
           return HttpServerResponse.jsonUnsafe(
@@ -4994,21 +5011,26 @@ export const layer = Layer.unwrap(
             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol, { ackWindow })),
             Effect.provide(
               Layer.merge(
-                RpcAuthorization.layer(session.scopes, (method, payload) => {
-                  // Anonymous product signal: the feature and its enum variant,
-                  // credited to the connecting client's surface only.
-                  const usage = featureUsage(method, payload);
-                  return usage === undefined
-                    ? Effect.void
-                    : analytics
-                        .record("feature.used", {
-                          ...usage,
-                          ...(clientAnalyticsProps.surface === undefined
-                            ? {}
-                            : { surface: clientAnalyticsProps.surface }),
-                        })
-                        .pipe(Effect.ignore);
-                }),
+                RpcAuthorization.layer(
+                  session.scopes,
+                  (method, payload) => {
+                    // Anonymous product signal: the feature and its enum variant,
+                    // credited to the connecting client's surface only.
+                    const usage = featureUsage(method, payload);
+                    return usage === undefined
+                      ? Effect.void
+                      : analytics
+                          .record("feature.used", {
+                            ...usage,
+                            ...(clientAnalyticsProps.surface === undefined
+                              ? {}
+                              : { surface: clientAnalyticsProps.surface }),
+                          })
+                          .pipe(Effect.ignore);
+                  },
+                  directOwnerTransport !== undefined &&
+                    EnvironmentAuth.verifiedOwnerAuthKind(session.provenance) !== undefined,
+                ),
                 rpcInstrumentationLayer,
               ),
             ),
@@ -5029,7 +5051,7 @@ export const layer = Layer.unwrap(
                     ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
                   }
                 : undefined,
-              EnvironmentAuth.directOwnerTransport(request),
+              directOwnerTransport,
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.

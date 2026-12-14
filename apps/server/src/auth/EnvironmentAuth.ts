@@ -1075,6 +1075,10 @@ export const make = Effect.gen(function* () {
             ...authScopeResponse(session.scopes),
             sessionMethod: session.method,
             sessionId: session.sessionId,
+            ...(verifiedOwnerAuthKind(session.provenance) !== undefined &&
+            directOwnerTransport(request) !== undefined
+              ? { roleRoutingWrite: true as const }
+              : {}),
             ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
           }) satisfies AuthSessionState,
       ),

@@ -2,6 +2,7 @@ import {
   CLIENT_GUARDED_RPC_SCOPES,
   type DeviceListInput,
   clientRpcRequiredScopes,
+  isRoleRoutingMutation,
   containsSecretReference,
   authScopeRequiredResponse,
   AssetCreateUrlInput,
@@ -397,11 +398,20 @@ const requiredScopesForRpcCall = (
 export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
+  roleRoutingWrite = false,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
+    if (isRoleRoutingMutation(rpc._tag) && !roleRoutingWrite) {
+      return Effect.fail(
+        new EnvironmentAuthorizationError({
+          message: "Roles changes require a verified owner session on a direct connection.",
+          ...authScopeRequiredResponse(AuthProvidersManageScope),
+        }),
+      );
+    }
     return onAuthorized === undefined
       ? effect
       : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));

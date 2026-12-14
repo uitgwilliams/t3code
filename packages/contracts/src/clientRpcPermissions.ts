@@ -18,6 +18,18 @@ import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS } from "./rpc.ts";
 import { SWITCH_FENCE_WS_METHODS } from "./switchFence.ts";
 
+const roleRoutingMutations: ReadonlySet<string> = new Set([
+  WS_METHODS.roleRoutingSetRole,
+  WS_METHODS.roleRoutingSetPreset,
+  WS_METHODS.roleRoutingResetScope,
+  WS_METHODS.roleRoutingRollback,
+  WS_METHODS.roleRoutingAcceptRank,
+]);
+
+export function isRoleRoutingMutation(method: string): boolean {
+  return roleRoutingMutations.has(method);
+}
+
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,

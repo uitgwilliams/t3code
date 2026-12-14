@@ -124,6 +124,42 @@ describe("command permissions", () => {
   );
 
   it.effect.each([
+    WS_METHODS.roleRoutingSetRole,
+    WS_METHODS.roleRoutingSetPreset,
+    WS_METHODS.roleRoutingResetScope,
+    WS_METHODS.roleRoutingRollback,
+    WS_METHODS.roleRoutingAcceptRank,
+  ])("requires a direct owner session and providers:manage for %s", (method) =>
+    Effect.gen(function* () {
+      const registry = yield* setup;
+      const command = createCommandPermissions(runtime, method);
+      for (const [permitted, directOwner] of [
+        [false, true],
+        [true, false],
+        [true, true],
+      ] as const) {
+        const scopes = permitted ? [AuthProvidersManageScope] : [AuthOrchestrationReadScope];
+        registry.set(
+          sessions(env),
+          AsyncResult.success({
+            ...grant(true),
+            scopes,
+            permissions: scopes,
+            ...(directOwner ? { roleRoutingWrite: true as const } : {}),
+          }),
+        );
+        const allowed = permitted && directOwner;
+        expect(registry.get(command.permissionAtom(env))).toBe(allowed);
+        if (allowed) yield* command.authorize(registry, env);
+        else
+          expect((yield* command.authorize(registry, env).pipe(Effect.flip))._tag).toBe(
+            "EnvironmentAuthorizationError",
+          );
+      }
+    }),
+  );
+
+  it.effect.each([
     {
       method: WS_METHODS.serverCheckSecretSource,
       scopes: [AuthSettingsWriteScope, AuthProvidersManageScope],

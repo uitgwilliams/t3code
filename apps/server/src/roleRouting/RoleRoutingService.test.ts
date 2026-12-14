@@ -387,7 +387,7 @@ describe("RoleRoutingService", () => {
   );
 
   it.effect(
-    "handles unsupported draft validation via cached getView capabilities or validate exit and exposes no mutations",
+    "handles unsupported draft validation via cached getView capabilities or validate exit",
     () =>
       Effect.gen(function* () {
         const cachedCalls: RoleRoutingCommand[] = [];
@@ -400,11 +400,6 @@ describe("RoleRoutingService", () => {
             return null;
           }),
         );
-        expect(Object.keys(cachedService).toSorted()).toEqual([
-          "capabilities",
-          "read",
-          "validateDraft",
-        ]);
         yield* cachedService.read({});
         const callsAfterRead = cachedCalls.length;
         const cachedResult = yield* cachedService.validateDraft({

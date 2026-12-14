@@ -36,9 +36,17 @@ import {
   projectSnapshot,
   projectValidateDraft,
   record,
+  routerRule,
   serializeDraftConfig,
 } from "./roleRoutingProjection.ts";
 import { verifyRank } from "./roleRoutingRank.ts";
+import {
+  createRoleRoutingWriter,
+  RoleRoutingWriterIdentity,
+  runRouterWithStdin,
+  type RoleRoutingWriteCommand,
+  type RoleRoutingCommandOutput,
+} from "./roleRoutingAuthority.ts";
 
 type Capabilities = typeof RoleRoutingCapabilities.Type;
 export type RoleRoutingCommand =
@@ -52,13 +60,7 @@ export type RoleRoutingCommand =
   | { readonly kind: "options"; readonly scope: string }
   | { readonly kind: "validate-draft"; readonly payload: string };
 
-export interface RoleRoutingCommandOutput {
-  readonly exitCode: number;
-  readonly stdout: unknown;
-}
-
 const DRAFT_CONFIG_LIMIT_BYTES = 16 * 1024;
-const VALIDATE_STDOUT_LIMIT_BYTES = 256 * 1024;
 const COMMAND_TIMEOUT_MS = 2500;
 const CAPABILITIES_CACHE_TTL_MS = 60_000;
 const validScopeId = Schema.is(RoleRoutingScopeId);
@@ -90,58 +92,13 @@ function commandArgs(command: RoleRoutingCommand): readonly [string, ...string[]
   }
 }
 
-function runCommandWithStdin(
-  file: string,
-  args: readonly string[],
-  payload: string,
-  signal: AbortSignal,
-): Promise<RoleRoutingCommandOutput | null> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (value: RoleRoutingCommandOutput | null) => {
-      if (settled) return;
-      settled = true;
-      resolve(value);
-    };
-    const child = NodeChildProcess.spawn(file, args, {
-      signal,
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    child.stdout.on("data", (chunk: Buffer) => {
-      totalBytes += chunk.length;
-      if (totalBytes > VALIDATE_STDOUT_LIMIT_BYTES) {
-        child.kill("SIGKILL");
-        finish(null);
-        return;
-      }
-      chunks.push(chunk);
-    });
-    child.stdin.on("error", () => {
-      // Ignore EPIPE if uit-roles exits before consuming all stdin.
-    });
-    child.on("error", () => finish(null));
-    child.on("close", (code) => {
-      if (code === null) return finish(null);
-      try {
-        const text = Buffer.concat(chunks).toString("utf8");
-        finish({ exitCode: code, stdout: JSON.parse(text) });
-      } catch {
-        finish(null);
-      }
-    });
-    child.stdin.end(payload, "utf8");
-  });
-}
-
 function runCommand(command: RoleRoutingCommand): Effect.Effect<RoleRoutingCommandOutput | null> {
   const spec = commandArgs(command);
   if (spec === null) return Effect.succeed(null);
   const [file, ...args] = spec;
   if (command.kind === "validate-draft") {
     return Effect.tryPromise({
-      try: (signal) => runCommandWithStdin(file, args, command.payload, signal),
+      try: (signal) => runRouterWithStdin(file, args, command.payload, signal),
       catch: () => null,
     }).pipe(
       Effect.timeoutOption(`${COMMAND_TIMEOUT_MS} millis`),
@@ -292,6 +249,7 @@ export class RoleRoutingService extends Context.Service<
 export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
   home: string,
   readCommand: (command: RoleRoutingCommand) => Effect.Effect<RoleRoutingCommandOutput | null>,
+  writeCommand?: ReturnType<typeof createRoleRoutingWriter>,
 ) {
   const config = NodePath.join(home, ".config", "uit-agent");
   const state = NodePath.join(home, ".local", "state", "uit-agent");
@@ -469,21 +427,142 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     }
     return result;
   });
-  const writeUnavailable = () =>
-    Effect.fail(new RoleRoutingWriteError({ code: "roles-write-unavailable" }));
+  const write = Effect.fn("RoleRoutingService.write")(function* (command: RoleRoutingWriteCommand) {
+    const writer = yield* RoleRoutingWriterIdentity;
+    if (writer === undefined) {
+      return yield* new RoleRoutingWriteError({ code: "caller_unauthorized" });
+    }
+    if (writeCommand === undefined) {
+      return yield* new RoleRoutingWriteError({ code: "roles-write-unavailable" });
+    }
+    const now = yield* Clock.currentTimeMillis;
+    const output = yield* Effect.tryPromise({
+      try: (signal) => writeCommand(command, writer, signal, now),
+      catch: () => new RoleRoutingWriteError({ code: "roles-write-unavailable" }),
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: "10 seconds",
+        orElse: () => Effect.fail(new RoleRoutingWriteError({ code: "roles-write-unavailable" })),
+      }),
+    );
+    const result = record(output?.stdout);
+    if (output?.exitCode !== 0) {
+      return yield* new RoleRoutingWriteError({
+        code:
+          typeof result.error === "string" && /^[\w-]{1,64}$/.test(result.error)
+            ? result.error
+            : "roles-write-unavailable",
+      });
+    }
+    return result;
+  });
+
+  const writeConfig = Effect.fn("RoleRoutingService.writeConfig")(function* (
+    command: RoleRoutingWriteCommand,
+    expectRevision: number,
+  ) {
+    const { revision } = yield* write(command);
+    if (revision !== expectRevision + 1) {
+      return yield* new RoleRoutingWriteError({ code: "roles-write-unavailable" });
+    }
+    return { revision };
+  });
+
+  const setRole = Effect.fn("RoleRoutingService.setRole")(function* (
+    input: RoleRoutingSetRoleInput,
+  ) {
+    const rule = routerRule(input.role, input.rule);
+    const { role, scope, expectRevision, reason } = input;
+    return yield* writeConfig(
+      {
+        operation: "set",
+        scope,
+        expect: expectRevision,
+        payload: { role, rule },
+        args: ["set", "--json"],
+        stdin: {
+          role,
+          scope,
+          expectRevision,
+          reason,
+          ...(Array.isArray(rule) ? { targets: rule } : rule),
+        },
+      },
+      expectRevision,
+    );
+  });
+
+  const setPreset = Effect.fn("RoleRoutingService.setPreset")(function* (
+    input: RoleRoutingSetPresetInput,
+  ) {
+    const { preset, scope, expectRevision } = input;
+    return yield* writeConfig(
+      {
+        operation: "preset",
+        scope,
+        expect: expectRevision,
+        payload: { preset },
+        args: ["preset", "--json"],
+        stdin: input,
+      },
+      expectRevision,
+    );
+  });
+
+  const resetScope = Effect.fn("RoleRoutingService.resetScope")(function* (
+    input: RoleRoutingResetScopeInput,
+  ) {
+    const { scope, expectRevision, reason } = input;
+    return yield* writeConfig(
+      {
+        operation: "reset",
+        scope,
+        expect: expectRevision,
+        payload: { reset: true },
+        args: [
+          "reset",
+          "--json",
+          "--scope",
+          scope,
+          "--expect-revision",
+          String(expectRevision),
+          "--reason=" + reason,
+        ],
+      },
+      expectRevision,
+    );
+  });
+
+  const acceptRank = Effect.fn("RoleRoutingService.acceptRank")(function* ({
+    proposalSha256,
+  }: RoleRoutingAcceptRankInput) {
+    const result = yield* write({
+      operation: "accept-rank",
+      scope: "rank",
+      expect: proposalSha256,
+      payload: { proposal_sha256: proposalSha256 },
+      args: ["rank", "--json", "--accept", proposalSha256],
+    });
+    if (result.sha256 !== proposalSha256) {
+      return yield* new RoleRoutingWriteError({ code: "roles-write-unavailable" });
+    }
+  });
+
   return RoleRoutingService.of({
     capabilities,
     read,
     validateDraft,
-    setRole: writeUnavailable,
-    setPreset: writeUnavailable,
-    resetScope: writeUnavailable,
-    rollback: writeUnavailable,
-    acceptRank: writeUnavailable,
+    setRole,
+    setPreset,
+    resetScope,
+    rollback: Effect.fn("RoleRoutingService.rollback")(() =>
+      Effect.fail(new RoleRoutingWriteError({ code: "roles-write-unavailable" })),
+    ),
+    acceptRank,
   });
 });
 
 export const layer = Layer.effect(
   RoleRoutingService,
-  Effect.suspend(() => makeRoleRouting(NodeOS.homedir(), runCommand)),
+  Effect.suspend(() => makeRoleRouting(NodeOS.homedir(), runCommand, createRoleRoutingWriter())),
 );

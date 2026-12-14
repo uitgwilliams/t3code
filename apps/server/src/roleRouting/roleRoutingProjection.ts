@@ -241,26 +241,23 @@ export function projectOptions(value: unknown, expectedScope: string): RoleRouti
   return decoded._tag === "Some" ? decoded.value : null;
 }
 
+export function routerRule(
+  role: (typeof ROUTING_ROLES)[number],
+  rule: NonNullable<RoleRoutingValidateDraftInput["overrides"][(typeof ROUTING_ROLES)[number]]>,
+) {
+  if ("strategy" in rule) return { strategy: rule.strategy };
+  return rule.map((target) => ({
+    provider: target.provider,
+    model: target.model,
+    effort: openCodeRoles.has(role) ? (target.variant ?? null) : (target.effort ?? null),
+  }));
+}
+
 export function serializeDraftConfig(input: RoleRoutingValidateDraftInput): string {
   const overrides: Record<string, unknown> = {};
   for (const role of ROUTING_ROLES) {
     const rule = input.overrides[role];
-    if (rule === undefined) continue;
-    if ("strategy" in rule) {
-      overrides[role] = { strategy: rule.strategy };
-    } else if (openCodeRoles.has(role)) {
-      overrides[role] = rule.map((target) => ({
-        provider: target.provider,
-        model: target.model,
-        effort: target.variant ?? null,
-      }));
-    } else {
-      overrides[role] = rule.map((target) => ({
-        provider: target.provider,
-        model: target.model,
-        effort: target.effort ?? null,
-      }));
-    }
+    if (rule !== undefined) overrides[role] = routerRule(role, rule);
   }
   return JSON.stringify({
     schema: 1,
