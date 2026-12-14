@@ -715,7 +715,7 @@ export function isRoleRoutingGapsCompleteMatch(gaps: RoleRoutingGapsSection | un
   ) {
     return false;
   }
-  const { summary, roleComparisons } = gaps;
+  const { summary, roleComparisons, items, trials } = gaps;
   if (
     summary.openItems !== 0 ||
     summary.gaps !== 0 ||
@@ -726,6 +726,19 @@ export function isRoleRoutingGapsCompleteMatch(gaps: RoleRoutingGapsSection | un
     summary.activeTrials !== 0 ||
     summary.matches !== roleComparisons.length
   ) {
+    return false;
+  }
+  if (
+    !roleComparisons.every(
+      (comparison) => comparison.status === "match" && comparison.error === null,
+    )
+  ) {
+    return false;
+  }
+  if (!items.every((item) => item.status === "match")) {
+    return false;
+  }
+  if (!trials.every((trial) => trial.status === "match")) {
     return false;
   }
   return roleRoutingUnhealthySources(gaps).length === 0;

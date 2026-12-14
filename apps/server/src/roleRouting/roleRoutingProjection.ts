@@ -358,8 +358,11 @@ export function projectLadders(value: unknown): RoleRoutingView["ladders"] {
   );
 }
 
+const ISO_TIMESTAMP_WITH_OFFSET =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
 function formatEasternIso(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
+  if (typeof raw !== "string" || !ISO_TIMESTAMP_WITH_OFFSET.test(raw)) return null;
   const parsed = DateTime.make(raw);
   if (parsed._tag === "None") return null;
   return formatEastern.format(DateTime.toEpochMillis(parsed.value));
@@ -615,11 +618,12 @@ export function projectGaps(
       evidence,
     });
   }
-  const liveRevision = Object.hasOwn(data, "liveRevision")
-    ? data.liveRevision
-    : Object.hasOwn(data, "live_revision")
-      ? data.live_revision
-      : null;
+  const hasLiveRevision =
+    Object.hasOwn(data, "liveRevision") || Object.hasOwn(data, "live_revision");
+  if (!hasLiveRevision) {
+    return { status: "unavailable", reason: "invalid-response" };
+  }
+  const liveRevision = Object.hasOwn(data, "liveRevision") ? data.liveRevision : data.live_revision;
   const decoded = readGapsSection({
     status: data.status,
     degraded: data.degraded,

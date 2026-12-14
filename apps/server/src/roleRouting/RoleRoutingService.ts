@@ -368,36 +368,14 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     }
     return result;
   });
-  const cachedCatalog = new Map<
-    boolean,
-    {
-      readonly result: {
-        readonly catalog: RoleRoutingView["catalog"];
-        readonly providerAvailability: RoleRoutingView["providerAvailability"];
-      };
-      readonly expiresAt: number;
-    }
-  >();
   const readCatalog = Effect.fn("RoleRoutingService.readCatalog")(function* (
     withAvailability: boolean,
   ) {
-    const now = yield* Clock.currentTimeMillis;
-    const hit = cachedCatalog.get(withAvailability);
-    if (hit !== undefined && hit.expiresAt > now) {
-      return hit.result;
-    }
     const value = yield* runJson({ kind: "catalog", withAvailability });
-    const result = {
+    return {
       catalog: projectCatalog(value),
       providerAvailability: withAvailability ? projectProviderAvailability(value) : null,
     };
-    if (result.catalog !== null) {
-      cachedCatalog.set(withAvailability, {
-        result,
-        expiresAt: (yield* Clock.currentTimeMillis) + CAPABILITIES_CACHE_TTL_MS,
-      });
-    }
-    return result;
   });
   const readOptions = (scope: string) =>
     runJson({ kind: "options", scope }).pipe(Effect.map((value) => projectOptions(value, scope)));

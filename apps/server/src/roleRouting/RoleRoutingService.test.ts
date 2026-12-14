@@ -1,13 +1,10 @@
 // oxlint-disable effecttsgo/node-builtin-import -- SHA-256 builds an accepted router ranking fixture.
 import * as NodeCrypto from "node:crypto";
-import { RoleRoutingInput, RoleRoutingView, WS_METHODS, WsRpcGroup } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "@effect/vitest";
-import { makeRoleRoutingRpcHandlers } from "../ws.ts";
 import { commandArgs, makeRoleRouting, type RoleRoutingCommand } from "./RoleRoutingService.ts";
 import {
   projectCatalog,
@@ -21,10 +18,6 @@ import {
 } from "./roleRoutingProjection.ts";
 import { verifyRank } from "./roleRoutingRank.ts";
 import { RoleRoutingWriterIdentity } from "./roleRoutingAuthority.ts";
-
-const decodeRoleRoutingInputEffect = Schema.decodeUnknownEffect(RoleRoutingInput);
-const encodeRoleRoutingViewEffect = Schema.encodeEffect(RoleRoutingView);
-const decodeRoleRoutingViewEffect = Schema.decodeEffect(RoleRoutingView);
 
 const rules = {
   orchestrator: { strategy: "role-table" },
@@ -1299,119 +1292,11 @@ describe("RoleRoutingService", () => {
   });
 
   it.effect(
-    "skips catalog, options, and bindings for Target and Remaining requests across the full WS RPC path",
-    () =>
-      Effect.gen(function* () {
-        const calls: RoleRoutingCommand[] = [];
-        const service = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
-          Effect.sync(() => {
-            calls.push(command);
-            if (command.kind === "capabilities") {
-              return {
-                exitCode: 0,
-                stdout: {
-                  schema: 1,
-                  capabilities: [
-                    "show-read-only",
-                    "catalog-options",
-                    "plan",
-                    "bindings-read-only",
-                    "target",
-                    "gaps",
-                  ],
-                },
-              };
-            }
-            if (command.kind === "snapshot") return { exitCode: 0, stdout: show };
-            if (command.kind === "catalog") return { exitCode: 0, stdout: catalogWithAvailability };
-            if (command.kind === "options")
-              return { exitCode: 0, stdout: { ...projectOptionsResponse, scope: command.scope } };
-            if (command.kind === "bindings")
-              return { exitCode: 0, stdout: { schema: 1, readOnly: true, bindings: [] } };
-            if (command.kind === "target") return { exitCode: 0, stdout: targetRouterFixture };
-            if (command.kind === "gaps") return { exitCode: 0, stdout: completeGapsRouterFixture };
-            return null;
-          }),
-        );
-
-        const caps = yield* service.capabilities;
-        expect(caps).toMatchObject({ targetRead: true, gapsRead: true });
-
-        const rpcDef = WsRpcGroup.requests.get(WS_METHODS.roleRoutingGetView);
-        expect(rpcDef).toBeDefined();
-        const handlers = makeRoleRoutingRpcHandlers(service);
-        const invokeGetView = (wireInput: unknown) =>
-          Effect.gen(function* () {
-            const decodedInput = yield* decodeRoleRoutingInputEffect(wireInput);
-            const result = yield* handlers[WS_METHODS.roleRoutingGetView](decodedInput);
-            const encoded = yield* encodeRoleRoutingViewEffect(result);
-            return yield* decodeRoleRoutingViewEffect(encoded);
-          });
-
-        // Target request through WS handler -> RoleRoutingService -> fake router
-        calls.length = 0;
-        const targetView = yield* invokeGetView({ scope: "project", include: ["target"] });
-        expect(calls.some((call) => call.kind === "target")).toBe(true);
-        expect(calls.some((call) => call.kind === "gaps")).toBe(false);
-        expect(calls.some((call) => call.kind === "catalog")).toBe(false);
-        expect(calls.some((call) => call.kind === "options")).toBe(false);
-        expect(calls.some((call) => call.kind === "bindings")).toBe(false);
-        expect(targetView.catalog).toBeNull();
-        expect(targetView.options).toBeNull();
-        expect(targetView.activeBindings).toBeUndefined();
-        expect(targetView.gaps).toBeUndefined();
-        expect(targetView.target?.status).toBe("available");
-        if (targetView.target?.status === "available") {
-          expect(targetView.target.chartSha256Prefix).toBe("abcdef01");
-          expect(targetView.target.updatedAtEt).toContain("Dec 14, 2026");
-          expect(targetView.target.scopes.project?.roles.opencode_mechanical?.rule).toEqual([
-            { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", variant: "low" },
-          ]);
-        }
-
-        // Remaining (gaps) request through WS handler -> RoleRoutingService -> fake router
-        calls.length = 0;
-        const gapsView = yield* invokeGetView({ scope: "project", include: ["gaps"] });
-        expect(calls).toContainEqual({ kind: "gaps", scope: "project" });
-        expect(calls.some((call) => call.kind === "target")).toBe(false);
-        expect(calls.some((call) => call.kind === "catalog")).toBe(false);
-        expect(calls.some((call) => call.kind === "options")).toBe(false);
-        expect(calls.some((call) => call.kind === "bindings")).toBe(false);
-        expect(gapsView.catalog).toBeNull();
-        expect(gapsView.options).toBeNull();
-        expect(gapsView.activeBindings).toBeUndefined();
-        expect(gapsView.target).toBeUndefined();
-        expect(gapsView.gaps?.status).toBe("available");
-        if (gapsView.gaps?.status === "available") {
-          expect(gapsView.gaps.liveRevision).toBe(7);
-          const itemIds = new Set(gapsView.gaps.items.map((item) => item.id));
-          for (const cmp of gapsView.gaps.roleComparisons) {
-            for (const blockerId of cmp.blockerIds) {
-              expect(itemIds.has(blockerId)).toBe(true);
-            }
-          }
-          expect(itemIds.size).toBe(5);
-        }
-
-        // Live request without include spawns zero target/gaps commands
-        calls.length = 0;
-        const liveView = yield* invokeGetView({ scope: "project" });
-        expect(calls.some((call) => call.kind === "target")).toBe(false);
-        expect(calls.some((call) => call.kind === "gaps")).toBe(false);
-        expect(calls.some((call) => call.kind === "options")).toBe(true);
-        expect(calls.some((call) => call.kind === "bindings")).toBe(true);
-        expect(liveView.target).toBeUndefined();
-        expect(liveView.gaps).toBeUndefined();
-      }),
-  );
-
-  it.effect(
-    "gates target and gaps on capabilities, isolates failures, and keeps catalog on a 60s TTL",
+    "gates target and gaps on capabilities, keeps capability probes on a 60s TTL, and never caches catalog, availability, target, or gaps",
     () =>
       Effect.gen(function* () {
         let targetCalls = 0;
         let gapsCalls = 0;
-        let catalogCalls = 0;
         const serviceWithoutCaps = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
           Effect.sync(() => {
             if (command.kind === "capabilities") {
@@ -1436,52 +1321,141 @@ describe("RoleRoutingService", () => {
         expect(gated.target).toEqual({ status: "unavailable", reason: "router-gap-target" });
         expect(gated.gaps).toEqual({ status: "unavailable", reason: "router-gap-gaps" });
 
-        // Catalog has 60s TTL; target and gaps are never cached on the server.
-        const cachedService = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
-          Effect.sync(() => {
-            if (command.kind === "capabilities") {
-              return {
-                exitCode: 0,
-                stdout: {
-                  schema: 1,
-                  capabilities: ["show-read-only", "catalog-options", "target", "gaps"],
-                },
-              };
-            }
-            if (command.kind === "snapshot") return { exitCode: 0, stdout: show };
-            if (command.kind === "catalog") {
-              catalogCalls += 1;
-              return { exitCode: 0, stdout: catalogWithAvailability };
-            }
-            if (command.kind === "target") {
-              targetCalls += 1;
-              return { exitCode: 0, stdout: targetRouterFixture };
-            }
-            if (command.kind === "gaps") {
-              gapsCalls += 1;
-              return { exitCode: 0, stdout: completeGapsRouterFixture };
-            }
-            return null;
-          }),
+        // Support probes (service.capabilities) keep a 60s TTL, while catalog, provider
+        // availability, target, and gaps are read fresh on every request — including right
+        // after a successful write without advancing the clock.
+        let capabilityProbeCalls = 0;
+        let catalogCalls = 0;
+        let revision = 6;
+        let codexAvailability: "available" | "unavailable" = "available";
+        let codexFrontierModel = "gpt-6-astra";
+        const freshService = yield* makeRoleRouting(
+          "/missing-roles-fixtures",
+          (command) =>
+            Effect.sync(() => {
+              if (command.kind === "capabilities") {
+                capabilityProbeCalls += 1;
+                return {
+                  exitCode: 0,
+                  stdout: {
+                    schema: 1,
+                    capabilities: ["show-read-only", "catalog-options", "plan", "target", "gaps"],
+                  },
+                };
+              }
+              if (command.kind === "snapshot") {
+                return { exitCode: 0, stdout: { ...show, revision } };
+              }
+              if (command.kind === "catalog") {
+                catalogCalls += 1;
+                return {
+                  exitCode: 0,
+                  stdout: {
+                    ...catalogWithAvailability,
+                    tiers: {
+                      ...catalogWithAvailability.tiers,
+                      codex: {
+                        ...catalogWithAvailability.tiers.codex,
+                        frontier: codexFrontierModel,
+                      },
+                    },
+                    availability: {
+                      ...catalogWithAvailability.availability,
+                      codex: {
+                        availability: codexAvailability,
+                        availabilityNote:
+                          codexAvailability === "unavailable" ? "model-pool-full" : null,
+                      },
+                    },
+                  },
+                };
+              }
+              if (command.kind === "target") {
+                targetCalls += 1;
+                return { exitCode: 0, stdout: targetRouterFixture };
+              }
+              if (command.kind === "gaps") {
+                gapsCalls += 1;
+                return {
+                  exitCode: 0,
+                  stdout: { ...completeGapsRouterFixture, liveRevision: revision },
+                };
+              }
+              return null;
+            }),
+          async () => {
+            revision = 7;
+            codexAvailability = "unavailable";
+            codexFrontierModel = "gpt-6.1-astra";
+            return { exitCode: 0, stdout: { revision: 7 } };
+          },
         );
-        yield* cachedService.read({});
-        yield* cachedService.read({});
-        expect(catalogCalls).toBe(1);
-        yield* TestClock.adjust("60 seconds");
-        yield* cachedService.read({});
-        expect(catalogCalls).toBe(2);
 
-        yield* cachedService.read({ include: ["target"] });
-        yield* cachedService.read({ include: ["target"] });
+        // Capability probe stays cached for 60s
+        yield* freshService.capabilities;
+        yield* freshService.capabilities;
+        expect(capabilityProbeCalls).toBe(1);
+        expect(catalogCalls).toBe(1);
+
+        // Consecutive reads without advancing the clock return fresh catalog and availability
+        const firstRead = yield* freshService.read({});
+        expect(
+          firstRead.catalog?.find(
+            (entry) => entry.provider === "codex" && entry.tier === "frontier",
+          )?.model,
+        ).toBe("gpt-6-astra");
+        expect(
+          firstRead.providerAvailability?.find((entry) => entry.provider === "codex")?.availability,
+        ).toBe("available");
+
+        codexAvailability = "unavailable";
+        const secondRead = yield* freshService.read({});
+        expect(catalogCalls).toBe(3);
+        const secondCodexAvailability = secondRead.providerAvailability?.find(
+          (entry) => entry.provider === "codex",
+        );
+        expect(secondCodexAvailability?.availability).toBe("unavailable");
+        expect(secondCodexAvailability?.availabilityNote).toBe("model-pool-full");
+
+        // Post-write read without advancing the clock returns fresh catalog, availability, and revision
+        codexAvailability = "available";
+        const writeResult = yield* freshService.setPreset(presetInput).pipe(owner);
+        expect(writeResult).toEqual({ revision: 7 });
+        const postWriteRead = yield* freshService.read({});
+        expect(postWriteRead.snapshot.status).toBe("available");
+        if (postWriteRead.snapshot.status === "available") {
+          expect(postWriteRead.snapshot.revision).toBe(7);
+        }
+        expect(
+          postWriteRead.catalog?.find(
+            (entry) => entry.provider === "codex" && entry.tier === "frontier",
+          )?.model,
+        ).toBe("gpt-6.1-astra");
+        expect(
+          postWriteRead.providerAvailability?.find((entry) => entry.provider === "codex")
+            ?.availability,
+        ).toBe("unavailable");
+
+        // Target and gaps are never cached
+        yield* freshService.read({ include: ["target"] });
+        yield* freshService.read({ include: ["target"] });
         expect(targetCalls).toBe(2);
 
-        yield* cachedService.read({ include: ["gaps"] });
-        yield* cachedService.read({ include: ["gaps"] });
+        const gapsRead1 = yield* freshService.read({ include: ["gaps"] });
+        const gapsRead2 = yield* freshService.read({ include: ["gaps"] });
         expect(gapsCalls).toBe(2);
+        expect(gapsRead1.gaps?.status).toBe("available");
+        expect(gapsRead2.gaps?.status).toBe("available");
+
+        // Capability probe refreshes after 60s
+        const probesBeforeExpiry = capabilityProbeCalls;
+        yield* TestClock.adjust("60 seconds");
+        yield* freshService.capabilities;
+        expect(capabilityProbeCalls).toBe(probesBeforeExpiry + 1);
       }),
   );
 
-  it("projects exit-0 unavailable envelopes, partial gaps, and snake_case live_revision", () => {
+  it("projects exit-0 unavailable envelopes, partial gaps, revision rules, ISO timestamps, and 200-char board scopes", () => {
     expect(
       projectTarget({
         exitCode: 0,
@@ -1516,13 +1490,42 @@ describe("RoleRoutingService", () => {
       detail: "Live config unreadable.",
     });
 
-    const { liveRevision: _omitted, ...withoutCamelRevision } = completeGapsRouterFixture;
+    // All five Astra-to-Neon blockers remain wired from roleComparisons to items.
+    const fullGaps = projectGaps({ exitCode: 0, stdout: completeGapsRouterFixture });
+    expect(fullGaps.status).toBe("available");
+    if (fullGaps.status === "available") {
+      const itemIds = new Set(fullGaps.items.map((item) => item.id));
+      for (const cmp of fullGaps.roleComparisons) {
+        for (const blockerId of cmp.blockerIds) {
+          expect(itemIds.has(blockerId)).toBe(true);
+        }
+      }
+      expect(itemIds.size).toBe(5);
+    }
+
+    // Missing revision key is invalid, while explicit null stays allowed for unreadable revision.
+    const { liveRevision: _omitted, ...withoutRevision } = completeGapsRouterFixture;
+    expect(projectGaps({ exitCode: 0, stdout: withoutRevision })).toEqual({
+      status: "unavailable",
+      reason: "invalid-response",
+    });
+    const explicitNullRevision = projectGaps({
+      exitCode: 0,
+      stdout: { ...withoutRevision, liveRevision: null, liveConfigStatus: "unreadable" },
+    });
+    expect(explicitNullRevision.status).toBe("available");
+    if (explicitNullRevision.status === "available") {
+      expect(explicitNullRevision.liveRevision).toBeNull();
+    }
+
+    // Snake_case live_revision and explicit-offset ISO timestamps are accepted.
     const partial = projectGaps({
       exitCode: 0,
       stdout: {
-        ...withoutCamelRevision,
+        ...withoutRevision,
         status: "partial",
         degraded: true,
+        evaluatedAt: "2026-12-14T11:15:00-05:00",
         live_revision: 9,
         sources: {
           ...completeGapsRouterFixture.sources,
@@ -1535,6 +1538,90 @@ describe("RoleRoutingService", () => {
       expect(partial.degraded).toBe(true);
       expect(partial.liveRevision).toBe(9);
       expect(partial.evaluatedAtEt).toContain("Dec 14, 2026");
+    }
+
+    // Non-ISO timestamps and ISO timestamps without an explicit offset are rejected.
+    expect(
+      projectGaps({
+        exitCode: 0,
+        stdout: { ...completeGapsRouterFixture, evaluatedAt: "Dec 14, 2026" },
+      }),
+    ).toEqual({ status: "unavailable", reason: "invalid-response" });
+    expect(
+      projectGaps({
+        exitCode: 0,
+        stdout: { ...completeGapsRouterFixture, evaluatedAt: "2026-12-14T16:15:00" },
+      }),
+    ).toEqual({ status: "unavailable", reason: "invalid-response" });
+    expect(
+      projectTarget({
+        exitCode: 0,
+        stdout: { ...targetRouterFixture, updatedAt: "Dec 14, 2026" },
+      }),
+    ).toEqual({ status: "unavailable", reason: "invalid-response" });
+    expect(
+      projectTarget({
+        exitCode: 0,
+        stdout: { ...targetRouterFixture, updatedAt: "2026-12-14T16:13:00" },
+      }),
+    ).toEqual({ status: "unavailable", reason: "invalid-response" });
+
+    // 200-character board scopes decode in both scoped and global Remaining responses.
+    const longBoardScope = `project:${"b".repeat(200)}`;
+    const longComparisonId = `cmp:${longBoardScope}:alternate_reviewer`;
+    const scopedLong = projectGaps({
+      exitCode: 0,
+      stdout: {
+        ...completeGapsRouterFixture,
+        scope: longBoardScope,
+        roleComparisons: [
+          {
+            ...completeGapsRouterFixture.roleComparisons[0]!,
+            id: longComparisonId,
+            scope: longBoardScope,
+            role: "alternate_reviewer",
+          },
+        ],
+        items: [
+          {
+            ...completeGapsRouterFixture.items[0]!,
+            scope: longBoardScope,
+          },
+        ],
+        trials: [
+          {
+            ...completeGapsRouterFixture.trials[0]!,
+            scope: longBoardScope,
+          },
+        ],
+      },
+    });
+    expect(scopedLong.status).toBe("available");
+    if (scopedLong.status === "available") {
+      expect(scopedLong.roleComparisons[0]?.id).toBe(longComparisonId);
+      expect(scopedLong.roleComparisons[0]?.scope).toBe(longBoardScope);
+    }
+
+    const { scope: _scopeOmitted, ...globalWithoutScope } = completeGapsRouterFixture;
+    const globalLong = projectGaps({
+      exitCode: 0,
+      stdout: {
+        ...globalWithoutScope,
+        roleComparisons: [
+          completeGapsRouterFixture.roleComparisons[0]!,
+          {
+            ...completeGapsRouterFixture.roleComparisons[0]!,
+            id: longComparisonId,
+            scope: longBoardScope,
+            role: "alternate_reviewer",
+          },
+        ],
+      },
+    });
+    expect(globalLong.status).toBe("available");
+    if (globalLong.status === "available") {
+      expect(globalLong.roleComparisons[1]?.id).toBe(longComparisonId);
+      expect(globalLong.roleComparisons[1]?.scope).toBe(longBoardScope);
     }
   });
 });

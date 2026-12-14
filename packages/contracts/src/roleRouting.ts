@@ -73,6 +73,17 @@ export const RoleRoutingScopeId = Schema.String.check(
 );
 export type RoleRoutingScopeId = typeof RoleRoutingScopeId.Type;
 
+export const RoleRoutingScopeWithDeskId = Schema.String.check(
+  Schema.isPattern(/^(?:general|desk|project(?::[a-zA-Z0-9:%._-]{1,200})?)$/),
+);
+export type RoleRoutingScopeWithDeskId = typeof RoleRoutingScopeWithDeskId.Type;
+
+const RoleRoutingGapComparisonId = Schema.String.check(
+  Schema.isPattern(
+    /^cmp:(?:general|desk|project(?::[a-zA-Z0-9:%._-]{1,200})?):[a-zA-Z0-9][a-zA-Z0-9_.@:-]{0,127}$/,
+  ),
+);
+
 const Preset = Schema.Literals(["current", "neon-orch"]);
 const Strategy = Schema.Literals(STRATEGY_NAMES);
 const Target = Schema.Struct({
@@ -441,7 +452,7 @@ export type RoleRoutingTargetProtectedFallback = typeof RoleRoutingTargetProtect
 export const RoleRoutingTargetScope = Schema.Struct({
   label: Schema.String,
   source: Identifier,
-  inheritedFrom: Schema.optionalKey(Schema.NullOr(Identifier)),
+  inheritedFrom: Schema.optionalKey(Schema.NullOr(RoleRoutingScopeWithDeskId)),
   roles: Schema.Record(Identifier, RoleRoutingTargetRole),
   workClasses: Schema.optionalKey(Schema.Record(Identifier, RoleRoutingTargetWorkClass)),
   gateMatrix: Schema.optionalKey(Schema.Array(RoleRoutingTargetGateRow)),
@@ -456,7 +467,7 @@ export const RoleRoutingTargetTrial = Schema.Struct({
   model: Identifier,
   effort: Schema.NullOr(Identifier),
   role: Identifier,
-  scope: Schema.optionalKey(Schema.NullOr(Identifier)),
+  scope: Schema.optionalKey(Schema.NullOr(RoleRoutingScopeWithDeskId)),
   trialKind: Identifier,
   safePathSteps: Schema.optionalKey(Schema.Array(Schema.String)),
   decisionRule: RoleRoutingDecisionRule,
@@ -485,7 +496,7 @@ export const RoleRoutingTargetSection = Schema.Union([
     updatedAtEt: Schema.String,
     invariants: Schema.Array(Schema.String),
     decisions: Schema.Array(RoleRoutingTargetDecision),
-    scopes: Schema.Record(Identifier, RoleRoutingTargetScope),
+    scopes: Schema.Record(RoleRoutingScopeWithDeskId, RoleRoutingTargetScope),
     trials: Schema.Array(RoleRoutingTargetTrial),
     backlogItems: Schema.Array(RoleRoutingTargetBacklogItem),
   }),
@@ -516,8 +527,8 @@ export const RoleRoutingGapsSummary = Schema.Struct({
 export type RoleRoutingGapsSummary = typeof RoleRoutingGapsSummary.Type;
 
 export const RoleRoutingGapRoleComparison = Schema.Struct({
-  id: Identifier,
-  scope: Identifier,
+  id: RoleRoutingGapComparisonId,
+  scope: RoleRoutingScopeWithDeskId,
   role: Identifier,
   status: RoleRoutingGapStatus,
   liveSummary: Schema.String,
@@ -550,7 +561,7 @@ export const RoleRoutingGapActivationCardEvidence = Schema.Struct({
 export type RoleRoutingGapActivationCardEvidence = typeof RoleRoutingGapActivationCardEvidence.Type;
 
 export const RoleRoutingGapCanaryReceipt = Schema.Struct({
-  scope: Identifier,
+  scope: RoleRoutingScopeWithDeskId,
   receiptId: Identifier,
   targetModel: Identifier,
   targetEffort: Schema.NullOr(Identifier),
@@ -585,7 +596,7 @@ export const RoleRoutingGapItem = Schema.Struct({
   blockerKind: Schema.NullOr(RoleRoutingGapBlockerKind),
   backlog: Schema.Boolean,
   ownerRepo: Schema.NullOr(Identifier),
-  scope: Schema.NullOr(Identifier),
+  scope: Schema.NullOr(RoleRoutingScopeWithDeskId),
   role: Schema.NullOr(Identifier),
   dependsOn: Schema.Array(Identifier),
   refs: Schema.Array(RoleRoutingRef),
@@ -629,7 +640,7 @@ export const RoleRoutingGapTrial = Schema.Struct({
   model: Identifier,
   effort: Schema.NullOr(Identifier),
   role: Identifier,
-  scope: Schema.NullOr(Identifier),
+  scope: Schema.NullOr(RoleRoutingScopeWithDeskId),
   trialKind: Identifier,
   status: RoleRoutingGapStatus,
   summary: Schema.String,

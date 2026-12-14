@@ -2133,6 +2133,23 @@ export function createServerEnvironmentAtoms<R, E>(
     },
   });
 
+  const rolesGapsWriteGeneration = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make(0).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`environment-data:server:roles-gaps-write-generation:${environmentId}`),
+    ),
+  );
+  const bumpRolesGapsWriteGeneration = (
+    target: { readonly environmentId: EnvironmentId },
+    registry: AtomRegistry.AtomRegistry,
+  ) =>
+    Effect.sync(() => {
+      registry.update(
+        rolesGapsWriteGeneration(target.environmentId),
+        (generation) => generation + 1,
+      );
+    });
+
   return {
     configValueAtom,
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
@@ -2310,6 +2327,7 @@ export function createServerEnvironmentAtoms<R, E>(
     rolesGaps: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:server:roles-gaps",
       idleTtlMs: 0,
+      refreshTrigger: ({ environmentId }) => rolesGapsWriteGeneration(environmentId),
       execute: (input: { readonly scope?: RoleRoutingScopeId }) =>
         request(WS_METHODS.roleRoutingGetView, {
           ...(input.scope !== undefined ? { scope: input.scope } : {}),
@@ -2323,18 +2341,22 @@ export function createServerEnvironmentAtoms<R, E>(
     setRoleRoutingRole: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:role-routing-setRole",
       tag: WS_METHODS.roleRoutingSetRole,
+      onSuccess: bumpRolesGapsWriteGeneration,
     }),
     setRoleRoutingPreset: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:role-routing-setPreset",
       tag: WS_METHODS.roleRoutingSetPreset,
+      onSuccess: bumpRolesGapsWriteGeneration,
     }),
     resetRoleRoutingScope: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:role-routing-resetScope",
       tag: WS_METHODS.roleRoutingResetScope,
+      onSuccess: bumpRolesGapsWriteGeneration,
     }),
     rollbackRoleRouting: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:role-routing-rollback",
       tag: WS_METHODS.roleRoutingRollback,
+      onSuccess: bumpRolesGapsWriteGeneration,
     }),
     hostResources: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:server:host-resources",

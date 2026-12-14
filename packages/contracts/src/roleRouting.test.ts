@@ -651,5 +651,79 @@ describe("RoleRoutingView mixed-version compatibility", () => {
         degraded: true,
       }),
     ).toThrow();
+
+    // 200-character board scopes decode in scoped and global Remaining sections, while 201 fails.
+    const longBoardScope = `project:${"a".repeat(200)}`;
+    const tooLongBoardScope = `project:${"a".repeat(201)}`;
+    const longComparisonId = `cmp:${longBoardScope}:alternate_reviewer`;
+    expect(decodeInput({ scope: longBoardScope, include: ["gaps"] })).toEqual({
+      scope: longBoardScope,
+      include: ["gaps"],
+    });
+    expect(() => decodeInput({ scope: tooLongBoardScope, include: ["gaps"] })).toThrow();
+
+    const scopedLongGaps: RoleRoutingGapsSection = {
+      ...gapsSection,
+      roleComparisons: [
+        {
+          ...gapsSection.roleComparisons[0]!,
+          id: longComparisonId,
+          scope: longBoardScope,
+          role: "alternate_reviewer",
+        },
+      ],
+      items: [
+        {
+          ...gapsSection.items[3]!,
+          scope: longBoardScope,
+          evidence: {
+            ...gapsSection.items[3]!.evidence!,
+            canary: {
+              ...gapsSection.items[3]!.evidence!.canary!,
+              observed: 1,
+              verifiedReceipts: [
+                {
+                  scope: longBoardScope,
+                  receiptId: "rcpt-200-char-board",
+                  targetModel: "gpt-6.3-astra",
+                  targetEffort: "medium",
+                  fallbackVerified: true,
+                  verifiedAtEt: "Dec 14, 2026, 11:15:00 AM EST",
+                },
+              ],
+            },
+          },
+        },
+      ],
+      trials: [{ ...gapsSection.trials[0]!, scope: longBoardScope }],
+    };
+    expect(decodeGapsSection(scopedLongGaps)).toEqual(scopedLongGaps);
+
+    const globalWithLongBoardGaps: RoleRoutingGapsSection = {
+      ...gapsSection,
+      roleComparisons: [
+        gapsSection.roleComparisons[0]!,
+        {
+          ...gapsSection.roleComparisons[0]!,
+          id: longComparisonId,
+          scope: longBoardScope,
+          role: "alternate_reviewer",
+        },
+      ],
+    };
+    expect(decodeGapsSection(globalWithLongBoardGaps)).toEqual(globalWithLongBoardGaps);
+
+    expect(() =>
+      decodeGapsSection({
+        ...scopedLongGaps,
+        roleComparisons: [
+          {
+            ...scopedLongGaps.roleComparisons[0]!,
+            id: `cmp:${tooLongBoardScope}:alternate_reviewer`,
+            scope: tooLongBoardScope,
+          },
+        ],
+      }),
+    ).toThrow();
   });
 });
