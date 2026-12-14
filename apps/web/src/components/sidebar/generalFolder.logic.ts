@@ -1,6 +1,7 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  getThreadSortTimestamp,
   resolveThreadActivityTimestamp,
   sortThreads,
 } from "@t3tools/client-runtime/state/thread-sort";
@@ -16,6 +17,14 @@ import { leaderlessMemberProjects } from "../Sidebar.logic";
 
 const GENERAL_HOST_PREVIEW_COUNT = 10;
 const GENERAL_PROJECT_TITLE = "General";
+
+export function generalThreadAgeTimestamp(
+  thread: EnvironmentThreadShell,
+  sortOrder: SidebarThreadSortOrder,
+): string | null {
+  const timestamp = getThreadSortTimestamp(thread, sortOrder);
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
+}
 
 export function isGeneralProject(project: Pick<Project, "title" | "isScratch">): boolean {
   return project.isScratch === true || project.title === GENERAL_PROJECT_TITLE;

@@ -1,3 +1,4 @@
+import { generalThreadAgeTimestamp } from "./generalFolder.logic";
 import {
   sidebarNestedRails,
   SidebarSubagentToggle,
@@ -56,7 +57,6 @@ import {
   AlarmClockIcon,
   AlarmClockOffIcon,
   ArrowRightLeftIcon,
-  BotIcon,
   CheckIcon,
   CircleAlertIcon,
   CircleCheckIcon,
@@ -280,6 +280,7 @@ function SidebarSubagentStack(props: { thread: SidebarThreadSummary }) {
           environmentId={props.thread.environmentId}
           providerInstanceId={agent.providerInstanceId}
           driver={agent.driver}
+          hideUnknown
           remote={agent.remoteChild}
           className="size-4 ring-1"
           iconClassName="size-2.5"
@@ -499,7 +500,6 @@ function SidebarThreadTooltip({
         ) : null}
         {thread.activeSubagents.length > 0 ? (
           <div className="flex min-w-0 items-center gap-2">
-            <BotIcon aria-hidden className="size-3 shrink-0 text-info" />
             <div className="min-w-0 truncate text-foreground/75">
               {gt`${plural(
                 { count: thread.activeSubagents.length },
@@ -941,6 +941,7 @@ function SidebarRowDefaultAwareHostIcon(props: {
 export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
   const gt = useGT();
   const messages = useMessages();
+  const threadSortOrder = useClientSettings((settings) => settings.sidebarThreadSortOrder);
   const {
     isRenaming,
     onCancelRename,
@@ -1548,7 +1549,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         side="top"
         label={subagentsLabel}
       >
-        <BotIcon aria-hidden className="size-3.5 shrink-0 text-icon-muted" />
         {runningSubagents}
       </SharedTooltipTrigger>
     ) : null;
@@ -1702,7 +1702,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       timestamp={
         variantAction === "unsettle"
           ? resolveSettledThreadTimestamp(thread)
-          : resolveThreadActivityTimestamp(thread)
+          : props.nestedHub?.kind === "general_thread"
+            ? generalThreadAgeTimestamp(thread, threadSortOrder)
+            : resolveThreadActivityTimestamp(thread)
       }
     />
   );
@@ -1729,22 +1731,31 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           <T>to settle</T>
         </SharedTooltipTrigger>
       ) : null}
-      {isFinishedInProcessSubagent ? (
+      {isFinishedInProcessSubagent && providerEntry !== null ? (
         <SharedTooltipTrigger
           render={
             <span
               role="img"
-              data-testid="in-process-subagent-bot-icon"
+              data-testid="sidebar-row-provider"
               aria-label={gt`In-process subagent`}
-              className="pointer-events-auto inline-flex shrink-0 items-center text-sidebar-muted-foreground"
+              className="pointer-events-auto inline-flex shrink-0 items-center"
             />
           }
           label={gt`In-process subagent (no thread). Drops ~5 min after finishing`}
         >
-          <BotIcon aria-hidden className="size-3.5 shrink-0" />
+          <SidebarProviderStack
+            thread={thread}
+            providerEntryByInstanceId={props.providerEntryByInstanceId}
+            iconClassName="opacity-90"
+            currentOnly
+          />
         </SharedTooltipTrigger>
       ) : (
-        <span aria-hidden className="pointer-events-none inline-flex shrink-0 items-center">
+        <span
+          aria-hidden
+          data-testid="sidebar-row-provider"
+          className="pointer-events-none inline-flex shrink-0 items-center"
+        >
           <SidebarProviderStack
             thread={thread}
             providerEntryByInstanceId={props.providerEntryByInstanceId}

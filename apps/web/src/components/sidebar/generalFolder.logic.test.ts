@@ -9,6 +9,7 @@ import {
   consolidateGeneralFolderGroups,
   isGeneralFolderGroup,
   planGeneralHostSections,
+  generalThreadAgeTimestamp,
   planGeneralNewThread,
   resolveGeneralNewThreadTarget,
   resolveGeneralPinTargetMembers,
@@ -87,6 +88,13 @@ describe("generalFolder.logic", () => {
       showAllHostKeys: new Set<string>(),
       routeRowThreadKey: null,
     };
+    expect(
+      generalThreadAgeTimestamp(
+        { ...older, latestRun: { ...older.latestRun!, completedAt: "2026-01-05T00:00:00Z" } },
+        "updated_at",
+      ),
+    ).toBe("2026-01-03T00:00:00.000Z");
+    expect(generalThreadAgeTimestamp(older, "created_at")).toBe("2026-01-01T00:00:00.000Z");
     expect(
       planGeneralHostSections({ ...input, sortOrder: "updated_at" })?.[0]?.threads.map((t) => t.id),
     ).toEqual([newer.id, older.id]);
