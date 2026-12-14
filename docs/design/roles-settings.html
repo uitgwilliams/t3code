@@ -1,0 +1,1288 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Settings → Roles mock</title>
+    <style>
+      :root {
+        --bg: #1b1c1e;
+        --side: #161719;
+        --card: #242528;
+        --card2: #2a2b2e;
+        --line: #3b3c40;
+        --text: #ececee;
+        --muted: #a3a4a9;
+        --primary: #4a74ea;
+        --notice: #1e2230;
+        --noticeline: #2c3a63;
+        --warn: #e0a83e;
+        --ok: #4cc38a;
+        --bad: #ef6b73;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #0f1011;
+        color: var(--text);
+        font:
+          14px/1.45 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          Roboto,
+          Helvetica,
+          Arial,
+          sans-serif;
+      }
+      button,
+      select,
+      input {
+        font: inherit;
+        color: inherit;
+      }
+      button {
+        cursor: pointer;
+        background: transparent;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        min-height: 32px;
+        padding: 4px 11px;
+        font-weight: 500;
+      }
+      button:hover {
+        background: #313236;
+      }
+      button:focus-visible,
+      summary:focus-visible,
+      [tabindex]:focus-visible {
+        outline: 2px solid var(--primary);
+        outline-offset: 1px;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .primary {
+        background: var(--primary);
+        border-color: var(--primary);
+        color: #fff;
+      }
+      .primary:hover {
+        background: #3f66d4;
+      }
+      .ghost {
+        border-color: transparent;
+        color: var(--muted);
+      }
+      .link {
+        border: 0;
+        padding: 0;
+        min-height: 0;
+        color: #8fabff;
+        font-weight: 500;
+      }
+      .link:hover {
+        background: none;
+        text-decoration: underline;
+      }
+      select,
+      input {
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        padding: 6px 9px;
+        min-height: 32px;
+      }
+      /* mock chrome */
+      .mockbar {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        background: #0f1011;
+        border-bottom: 1px solid var(--line);
+        padding: 10px 18px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px 22px;
+        align-items: center;
+      }
+      .mockbar b {
+        font-size: 13px;
+      }
+      .seg {
+        display: inline-flex;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 2px;
+        gap: 2px;
+      }
+      .seg button {
+        border: 0;
+        border-radius: 6px;
+        min-height: 28px;
+        padding: 2px 11px;
+        color: var(--muted);
+      }
+      .seg button.on {
+        background: #3a3b40;
+        color: var(--text);
+      }
+      .seg.opt button.on {
+        background: var(--primary);
+        color: #fff;
+      }
+      .mockbar label {
+        color: var(--muted);
+        font-size: 12px;
+        display: flex;
+        gap: 7px;
+        align-items: center;
+      }
+      .wrap {
+        padding: 18px;
+      }
+      .blurb {
+        max-width: 1280px;
+        margin: 0 0 12px;
+        color: var(--muted);
+      }
+      .blurb b {
+        color: var(--text);
+      }
+      h2.fr {
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: var(--muted);
+        margin: 18px 0 8px;
+      }
+      .scroller {
+        overflow-x: auto;
+        padding-bottom: 6px;
+      }
+      .desktop {
+        width: 1280px;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        overflow: hidden;
+        display: flex;
+        position: relative;
+        min-height: 760px;
+      }
+      .snav {
+        width: 196px;
+        flex: none;
+        background: var(--side);
+        border-right: 1px solid var(--line);
+        padding: 14px 8px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .snav div {
+        padding: 6px 10px;
+        border-radius: 7px;
+      }
+      .snav .on {
+        background: #2c2d31;
+        color: var(--text);
+      }
+      .page {
+        flex: 1;
+        min-width: 0;
+        padding: 18px 26px 40px;
+      }
+      .phones {
+        display: flex;
+        gap: 28px;
+        flex-wrap: wrap;
+        align-items: flex-start;
+      }
+      .phone {
+        width: 390px;
+        height: 780px;
+        border: 8px solid #2e2f33;
+        border-radius: 40px;
+        background: var(--bg);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      .phone .top {
+        padding: 12px 14px 8px;
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        justify-content: space-between;
+      }
+      .phone .body {
+        overflow-y: auto;
+        padding: 12px;
+        flex: 1;
+      }
+      .phone button {
+        min-height: 44px;
+      }
+      .cap {
+        color: var(--muted);
+        font-size: 12px;
+        margin: 8px 0 0;
+        text-align: center;
+        width: 390px;
+      }
+      /* app bits */
+      .hostline {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .hostline .pill {
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        padding: 3px 10px;
+        color: var(--text);
+      }
+      .titlerow {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin: 16px 0 4px;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0;
+      }
+      .tabs {
+        display: flex;
+        gap: 20px;
+        border-bottom: 1px solid var(--line);
+        margin: 8px 0 12px;
+      }
+      .tabs button {
+        border: 0;
+        border-bottom: 2px solid transparent;
+        border-radius: 0;
+        padding: 8px 1px;
+        color: var(--muted);
+        min-height: 36px;
+      }
+      .tabs button:hover {
+        background: none;
+        color: var(--text);
+      }
+      .tabs button.on {
+        color: var(--text);
+        border-bottom-color: var(--primary);
+      }
+      .tabs .count {
+        font-size: 11px;
+        background: #3a3b40;
+        border-radius: 9px;
+        padding: 0 6px;
+        margin-left: 5px;
+      }
+      .notice {
+        background: var(--notice);
+        border: 1px solid var(--noticeline);
+        border-radius: 9px;
+        padding: 8px 12px;
+        font-size: 13px;
+        margin-bottom: 14px;
+      }
+      .notice summary {
+        cursor: pointer;
+        list-style: none;
+        display: flex;
+        gap: 8px;
+        justify-content: space-between;
+      }
+      .notice summary span:last-child {
+        color: #8fabff;
+        white-space: nowrap;
+      }
+      .notice p {
+        margin: 7px 0 0;
+        color: var(--muted);
+      }
+      .warnbox {
+        border: 1px solid #6b5426;
+        background: #2b2417;
+        border-radius: 9px;
+        padding: 8px 12px;
+        font-size: 13px;
+        margin-bottom: 12px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 11px;
+        padding: 13px 14px;
+        min-width: 0;
+      }
+      .card h3 {
+        margin: 0;
+        font-size: 14px;
+      }
+      .ch {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 9px;
+        flex-wrap: wrap;
+      }
+      .ch .sp {
+        flex: 1;
+      }
+      .muted {
+        color: var(--muted);
+      }
+      .small {
+        font-size: 12px;
+      }
+      .badge {
+        display: inline-block;
+        font-size: 11px;
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        padding: 0 7px;
+        color: var(--muted);
+        white-space: nowrap;
+        line-height: 18px;
+      }
+      .badge.own {
+        border-color: #4a74ea88;
+        background: #4a74ea22;
+        color: #a9bfff;
+      }
+      .badge.ok {
+        border-color: #4cc38a66;
+        background: #4cc38a18;
+        color: var(--ok);
+      }
+      .badge.warn {
+        border-color: #e0a83e66;
+        background: #e0a83e18;
+        color: var(--warn);
+      }
+      .badge.bad {
+        border-color: #ef6b7366;
+        background: #ef6b7318;
+        color: var(--bad);
+      }
+      .chain {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px;
+      }
+      .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        border: 1px solid var(--line);
+        background: var(--card2);
+        border-radius: 7px;
+        padding: 2px 8px;
+        font-size: 12.5px;
+        white-space: nowrap;
+      }
+      .chip i {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        display: inline-block;
+      }
+      .chip em {
+        font-style: normal;
+        color: var(--muted);
+      }
+      .arr {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .lbl {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--muted);
+        margin: 10px 0 5px;
+      }
+      .lbl:first-child {
+        margin-top: 0;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      th,
+      td {
+        text-align: left;
+        vertical-align: top;
+        padding: 7px 8px;
+        border-top: 1px solid var(--line);
+        font-size: 13px;
+      }
+      th {
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        border-top: 0;
+      }
+      .tbl td:first-child {
+        white-space: nowrap;
+        font-weight: 600;
+      }
+      details.more {
+        margin-top: 9px;
+        font-size: 12.5px;
+      }
+      details.more summary {
+        cursor: pointer;
+        color: var(--muted);
+      }
+      details.more ul {
+        margin: 6px 0 0;
+        padding-left: 18px;
+        color: var(--muted);
+      }
+      .cols {
+        display: flex;
+        gap: 18px;
+        align-items: flex-start;
+      }
+      .rail {
+        width: 214px;
+        flex: none;
+      }
+      .rail .grp {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        margin: 4px 8px 5px;
+      }
+      .sc {
+        display: block;
+        width: 100%;
+        text-align: left;
+        border: 0;
+        padding: 7px 10px;
+        margin-bottom: 2px;
+        border-radius: 8px;
+      }
+      .sc.on {
+        background: #31333a;
+        box-shadow: inset 3px 0 var(--primary);
+      }
+      .sc .n {
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+        align-items: center;
+      }
+      .sc .s {
+        display: block;
+        font-size: 11.5px;
+        color: var(--muted);
+        font-weight: 400;
+      }
+      .sc.child {
+        margin-left: 14px;
+        width: calc(100% - 14px);
+      }
+      .inh {
+        margin: 8px 0 0 14px;
+        border: 1px dashed var(--line);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+      }
+      .inh summary {
+        cursor: pointer;
+      }
+      .main {
+        flex: 1;
+        min-width: 0;
+      }
+      .scopehead {
+        display: flex;
+        gap: 12px;
+        align-items: flex-start;
+        margin-bottom: 12px;
+        flex-wrap: wrap;
+      }
+      .scopehead h2 {
+        margin: 0;
+        font-size: 16px;
+      }
+      .scopehead .sp {
+        flex: 1;
+      }
+      .crumbs {
+        font-size: 12.5px;
+        color: var(--muted);
+        margin-top: 3px;
+      }
+      .crumbs b {
+        color: var(--text);
+        font-weight: 600;
+      }
+      .grid2 {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+      }
+      .span2 {
+        grid-column: 1/-1;
+      }
+      .stack {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .sheet {
+        position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        width: 470px;
+        background: #202124;
+        border-left: 1px solid var(--line);
+        box-shadow: -18px 0 30px #0008;
+        padding: 18px;
+        overflow-y: auto;
+        z-index: 5;
+      }
+      .steps {
+        display: flex;
+        gap: 6px;
+        font-size: 12px;
+        color: var(--muted);
+        margin: 8px 0 12px;
+      }
+      .steps span {
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        padding: 1px 9px;
+      }
+      .steps span.on {
+        color: var(--text);
+        border-color: var(--primary);
+      }
+      .trow {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        margin-bottom: 6px;
+      }
+      .trow select.m {
+        flex: 1;
+        min-width: 0;
+      }
+      .diff {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .diff > div {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 8px;
+        background: var(--bg);
+      }
+      .stat {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 12px;
+      }
+      .stat div {
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        padding: 6px 12px;
+        min-width: 92px;
+      }
+      .stat b {
+        display: block;
+        font-size: 18px;
+      }
+      .stat span {
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      .matrix {
+        table-layout: fixed;
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 11px;
+        overflow: hidden;
+        border-collapse: separate;
+        border-spacing: 0;
+      }
+      .matrix th,
+      .matrix td {
+        border-top: 1px solid var(--line);
+        padding: 11px 12px;
+      }
+      .matrix thead th {
+        border-top: 0;
+        background: var(--card2);
+        text-transform: none;
+        letter-spacing: 0;
+        color: var(--text);
+        font-size: 13px;
+        vertical-align: top;
+      }
+      .matrix tbody th {
+        text-transform: none;
+        letter-spacing: 0;
+        color: var(--text);
+        font-size: 13px;
+      }
+      .matrix td.same {
+        color: var(--muted);
+        font-size: 12.5px;
+      }
+      .matrix td.diffc {
+        box-shadow: inset 3px 0 var(--primary);
+        background: #4a74ea12;
+      }
+      .matrix tr.exp td,
+      .matrix tr.exp th {
+        background: var(--bg);
+      }
+      .scopepick {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+        margin-bottom: 12px;
+      }
+      .empty {
+        border: 1px dashed var(--line);
+        border-radius: 11px;
+        padding: 30px;
+        text-align: center;
+        color: var(--muted);
+      }
+      .note {
+        max-width: 1280px;
+        border: 1px solid var(--line);
+        border-radius: 11px;
+        padding: 14px 18px;
+        margin-top: 16px;
+        background: #17181a;
+      }
+      .note h3 {
+        margin: 0 0 6px;
+        font-size: 14px;
+      }
+      .note ul {
+        margin: 0;
+        padding-left: 18px;
+      }
+      .listbtn {
+        display: flex;
+        width: 100%;
+        text-align: left;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 8px;
+        background: var(--card);
+        border-radius: 10px;
+        padding: 9px 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="mockbar" id="bar"></div>
+    <div class="wrap" id="root"></div>
+    <script>
+      const S = {
+        opt: "A",
+        who: "owner",
+        newer: true,
+        view: "live",
+        scope: "project",
+        tscope: "project",
+        row: null,
+        edit: null,
+        step: 1,
+        conflict: false,
+        bview: "all",
+        phoneRole: "orchestrator",
+        phoneScope: "router",
+      };
+
+      const C = {
+        claude: "#d97757",
+        codex: "#5fb3a1",
+        gemini: "#7c9cff",
+        opencode: "#c9a0ff",
+        any: "#888",
+      };
+      const m = (p, n, e) =>
+        `<span class="chip"><i style="background:${C[p]}"></i>${n}${e ? ` <em>· ${e}</em>` : ""}</span>`;
+      const fable = (e) => m("claude", "Fable 5.2", e),
+        opus = (e) => m("claude", "Opus 5.5", e),
+        son = (e) => m("claude", "Sonnet 5.5", e),
+        sol = (e) => m("codex", "Sol 6.2", e),
+        terra = (e) => m("codex", "Terra 6.1", e),
+        neon = (e) => m("gemini", "Gemini 4 Neon", e);
+      const flash = m("opencode", "DeepSeek V4.1 Flash", "low");
+      const chain = (a) => `<span class="chain">${a.join('<span class="arr">→</span>')}</span>`;
+      const set = (a) => `<span class="chain">${a.join("")}</span>`;
+
+      /* real live data, uit-roles revision 6 (read 2026-12-14) */
+      const BOARDS = ["G3", "Setup", "Mac Setup", "UIT Rollout", "Halo Dispatch"];
+      const SCOPES = {
+        general: {
+          name: "General",
+          hash: "836c00c5",
+          sub: "Desk resolves here",
+          preset: "current",
+          crumbs: "Preset <b>current</b> → <b>General</b> → Desk",
+          kind: "Host scope · no overrides",
+        },
+        project: {
+          name: "Projects",
+          hash: "836c00c5",
+          sub: "Default for 5 boards",
+          preset: "current",
+          crumbs:
+            "Preset <b>current</b> → <b>Projects</b> → G3, Setup, Mac Setup, UIT Rollout, Halo Dispatch",
+          kind: "Projects default · no overrides",
+        },
+        router: {
+          name: "Router",
+          hash: "a96baaaa",
+          sub: "1 override",
+          preset: "current",
+          crumbs:
+            "Preset <b>current</b> → <b>Router</b> (own snapshot, does not follow later Projects edits)",
+          kind: "Board snapshot · overrides OpenCode mechanical",
+        },
+      };
+      const ROLES = [
+        ["orchestrator", "Orchestrator"],
+        ["worker", "Worker"],
+        ["reviewer", "Reviewer"],
+        ["alternate_reviewer", "Alternate reviewer"],
+        ["escalation", "Escalation"],
+        ["cu", "Computer use"],
+      ];
+      const STRAT = {
+        orchestrator: "role table",
+        worker: "role table",
+        reviewer: "author-keyed",
+        alternate_reviewer: "author-keyed",
+        escalation: "legacy, builder-keyed",
+        cu: "ordered targets",
+      };
+      const WORK = [
+        ["Standard", son("medium"), sol("medium"), neon("high")],
+        ["Routine", son("medium"), terra("medium"), neon("medium")],
+        ["Hard", opus("medium"), sol("high"), neon("xhigh")],
+      ];
+      const workTable = () =>
+        `<table class="tbl"><thead><tr><th>Class</th><th>Claude</th><th>Codex</th><th>Neon</th></tr></thead><tbody>${WORK.map((w) => `<tr><td>${w[0]}</td><td>${w[1]}</td><td>${w[2]}</td><td>${w[3]}</td></tr>`).join("")}</tbody></table><div class="small muted" style="margin-top:6px">Candidates per class, not a fallback order (the router compares weekly room). Mechanical uses the legacy ladder.</div>`;
+      function body(role, sc) {
+        if (role === "orchestrator")
+          return `<div class="lbl">Desk order</div>${chain([fable("medium"), opus("medium"), neon("high")])}<div class="lbl">Project lead order</div>${chain([opus("medium"), neon("medium")])}<div class="small muted" style="margin-top:7px">One role table, the same in every scope. General threads compare weekly room across Claude, Gemini and Codex.</div>`;
+        if (role === "worker") return workTable();
+        if (role === "reviewer")
+          return `<div>Strongest reviewer that authored no round.</div><div class="small muted">All three providers authored: hold and ask by question card.</div>`;
+        if (role === "alternate_reviewer")
+          return `<div>Independent fallback, chosen by who authored the change.</div>`;
+        if (role === "escalation")
+          return `<div class="lbl">Pre-cap canary and at cap, all builders</div>${chain([m("codex", "Codex frontier", "high"), m("codex", "Codex main", "xhigh")])}`;
+        return chain([m("codex", "Codex @cu"), neon(), opus("medium")]);
+      }
+      const details = (role) =>
+        `<details class="more"><summary>Conditional routes, eligible models and ladders</summary><ul>${{ orchestrator: ["Coordinator recovery, Neon-first recovery and the Claude-held latch can route to Codex.", "Codex is prohibited in explicit Orchestrator target lists."], worker: ["On current with a Claude-first orchestrator, the 85% Neon reserve is released."], reviewer: ["An opted-in OpenCode provider may supply the gate when both review roles are author-keyed.", "Code and standard gates need main tier or higher."], alternate_reviewer: ["Same review routes as Reviewer."], escalation: ["The stored target list is ignored by the escalation runtime."], cu: ["Neon reserve rule applies."] }[role].map((x) => `<li>${x}</li>`).join("")}<li>Eligible options, catalog and generic ladders open here (same content as today's Inspect role).</li></ul></details>`;
+      const owner = () => S.who === "owner";
+      const btnEdit = (role, sc) =>
+        owner() ? `<button data-a="edit" data-v="${role}|${sc}">Edit</button>` : "";
+      const roleCard = (id, name, sc, span) =>
+        `<section class="card ${span ? "span2" : ""}"><div class="ch"><h3>${name}</h3><span class="badge">${STRAT[id]}</span><span class="sp"></span>${btnEdit(id, sc)}</div>${body(id, sc)}${details(id)}</section>`;
+
+      const notice = () =>
+        `<details class="notice"><summary><span>Saved rules apply to <b>new work</b> at its first routed pick. Running and linked work keeps its model.</span><span>How timing works ▾</span></summary><p>Linked work, including queued fixes and reviews, keeps its task or PR binding unless explicitly rebound. Fixed schedules and open threads do not switch on save. Routed schedules resolve when they fire.</p><p>Hashes belong to live scopes. A binding preserves rules; availability and coordinator policy can still change before the next pick.</p></details>`;
+
+      const tabs = (phone) =>
+        `<div class="tabs" role="tablist">${[
+          ["live", "Live"],
+          ["target", "Target"],
+          ["gaps", "Remaining"],
+          ["history", "History"],
+        ]
+          .map(
+            ([v, l]) =>
+              `<button class="${S.view === v ? "on" : ""}" data-a="view" data-v="${v}">${l}${v === "gaps" && S.newer ? '<span class="count">12</span>' : ""}</button>`,
+          )
+          .join("")}</div>`;
+      const header =
+        () => `<div class="hostline">Applying settings for <span class="pill">All projects ▾</span> on <span class="pill">uit-gwserver ▾</span></div>
+<div class="titlerow"><div><h1>Roles</h1><div class="muted small">Model routing on uit-gwserver · config revision 6${S.who === "viewer" ? ' · <span class="badge">Read-only</span>' : ""}</div></div><button data-a="noop" title="Refresh">↻ Refresh</button></div>`;
+
+      /* ---------- history (real, Eastern) ---------- */
+      const HIST = [
+        [
+          6,
+          "Scope snapshot created",
+          "Router",
+          "Dec 11, 6:58 PM",
+          "preset current · 1 override added",
+          "router",
+        ],
+        [5, "Preset switched", "General", "Dec 8, 8:14 PM", "neon-orch → current"],
+        [
+          4,
+          "Preset switched",
+          "Projects",
+          "Dec 8, 8:14 PM",
+          "neon-orch → current · 1 override cleared",
+        ],
+        [
+          3,
+          "Scope updated",
+          "Projects",
+          "Dec 7, 10:56 PM",
+          "preset neon-orch · 1 override added (Alternate reviewer)",
+        ],
+        [2, "Scope snapshot created", "General", "Dec 6, 11:27 AM", "preset neon-orch"],
+        [1, "Scope snapshot created", "Projects", "Dec 6, 11:27 AM", "preset neon-orch"],
+      ];
+      function history(phone) {
+        return `<div class="card"><table><thead><tr>${phone ? "<th>Change</th>" : "<th>Rev</th><th>When (Eastern)</th><th>Scope</th><th>Change</th><th>Detail</th><th></th>"}</tr></thead><tbody>${HIST.map((h) => (phone ? `<tr><td><b>${h[1]}</b> · ${h[2]}<div class="small muted">#${h[0]} · ${h[3]} ET · Graham</div><div class="small muted">${h[4]}</div></td></tr>` : `<tr><td>#${h[0]}</td><td>${h[3]} ET</td><td>${h[2]}</td><td>${h[1]}</td><td class="muted">${h[4]}</td><td style="text-align:right">${owner() ? `<button data-a="restore" data-v="${h[0]}">${h[0] === 6 ? "Undo" : "Restore…"}</button>` : ""}</td></tr>${S.row === "h" + h[0] && owner() ? `<tr><td colspan="6"><div class="diff"><div><div class="lbl">Current scope</div>${h[0] === 6 ? "current + OpenCode mechanical: " + flash : "current, no overrides"}</div><div><div class="lbl">After restore</div>${h[0] === 6 ? "Reverts to inheriting Projects." : "As recorded before revision " + h[0]}</div></div><div class="trow" style="margin-top:8px"><input style="flex:1" placeholder="Reason (required)"><button class="primary">Restore scope</button></div></td></tr>` : ""}`)).join("")}</tbody></table></div>`;
+      }
+
+      /* ---------- target / remaining (example data from views spec) ---------- */
+      const need = (what) =>
+        `<div class="empty"><b>${what} requires a newer router.</b><p>This router advertises show-read-only, catalog-options, plan and bindings-read-only. It does not yet advertise ${what === "Target configuration" ? "target" : "gaps"}.</p>${what !== "Target configuration" ? '<p>Fallback: today\'s static "Router gaps" list shows here.</p>' : ""}</div>`;
+      const exNote = `<div class="warnbox">Example data from the views spec. Today's router shows the "requires a newer router" state (switch "Router" in the mock bar).</div>`;
+      const astra = (e) => m("codex", "Astra 6.3", e);
+      function targetBody(sc, phone) {
+        if (!S.newer) return need("Target configuration");
+        const t = {
+          desk: [
+            ["Orchestrator", chain([astra("medium"), neon("high")]), "5 blockers"],
+            ["Result check", chain([fable("medium"), opus("medium"), neon("high")]), ""],
+          ],
+          project: [
+            ["Orchestrator", chain([astra("medium"), neon("medium")]), "4 blockers"],
+            ["Worker", "Class-keyed role table (below)", ""],
+            ["Reviewer", "Author-keyed independent gate", "1 staged"],
+            ["Alternate reviewer", "Author-keyed fallback", ""],
+            ["Escalation", "Ranked, from accepted snapshot", "staged"],
+            ["Computer use", chain([m("codex", "Codex @cu"), neon(), opus("medium")]), ""],
+            ["OpenCode mechanical", flash, "canary held"],
+          ],
+          general: [
+            ["Orchestrator", "Quota-aware across Claude, Codex, Neon", ""],
+            ["Other roles", '<span class="muted">Inherit Projects target</span>', ""],
+          ],
+        }[sc];
+        const rows = `<div class="card"><table><tbody>${t.map((r) => (phone ? `<tr><td><b>${r[0]}</b>${r[2] ? ` <span class="badge warn">${r[2]}</span>` : ""}<div style="margin-top:4px">${r[1]}</div></td></tr>` : `<tr><td style="width:190px"><b>${r[0]}</b></td><td>${r[1]}</td><td style="text-align:right">${r[2] ? `<button class="link" data-a="view" data-v="gaps">${r[2]} →</button>` : ""}</td></tr>`)).join("")}</tbody></table></div>`;
+        const extra =
+          sc === "project"
+            ? `<div class="card"><div class="ch"><h3>Independent PR gate by author</h3></div><table class="tbl"><thead><tr><th>Authored by</th><th>Gate</th><th>Fallback</th></tr></thead><tbody><tr><td>Claude</td><td>Codex main · high</td><td>Neon high</td></tr><tr><td>Codex</td><td>Claude main · high</td><td>Neon high</td></tr><tr><td>Neon</td><td>Codex main · high</td><td>Claude main · high</td></tr><tr><td>Any two</td><td>The third</td><td><span class="muted">Hold</span></td></tr><tr><td>All three</td><td><span class="badge warn">Hold, ask Graham</span></td><td></td></tr></tbody></table></div>`
+            : "";
+        return `<div class="notice">Target design only. Live configuration stays <b>current</b> until activated through approved paths.</div><div class="stack">${rows}${extra}</div>`;
+      }
+      function gapsBody(phone) {
+        if (!S.newer) return need("The Remaining view");
+        const pill = (s) =>
+          `<span class="badge ${{ match: "ok", blocked: "bad", staged: "warn", trial: "own" }[s] || ""}">${s}</span>`;
+        const cmp = [
+          ["Desk", "Orchestrator", "blocked", "role table", "Astra → Neon"],
+          ["Projects", "Orchestrator", "blocked", "role table", "Astra → Neon"],
+          ["Projects", "Worker", "trial", "role table", "role table + trials"],
+          ["Projects", "Reviewer", "staged", "author-keyed", "author-keyed"],
+          ["Projects", "Escalation", "staged", "legacy, builder-keyed", "ranked"],
+          ["Projects", "Computer use", "match", "@cu → Neon → Opus", "same"],
+        ];
+        const items = [
+          ["blocker", "Reviewed routing change for Astra primary, Neon backup", "engineering"],
+          ["blocker", "Codex-orchestrator guard exception", "engineering"],
+          ["blocker", "Desk grant updated for a Neon fallback", "engineering"],
+          ["trial", "Live Astra canary (0 of 2 verified)", "trial pending"],
+          ["blocker", "Activation card (awaiting Desk card)", "needs Graham"],
+        ];
+        return (
+          exNote +
+          `<div class="stat"><div><b>12</b><span>Open items</span></div><div><b>2</b><span>Blocked roles</span></div><div><b>5</b><span>Active trials</span></div><div><b>1</b><span>Needs Graham</span></div></div>
+ <div class="stack"><div class="card"><div class="ch"><h3>Live vs target</h3></div><table><tbody>${cmp.map((c) => (phone ? `<tr><td><b>${c[0]} · ${c[1]}</b> ${pill(c[2])}<div class="small muted">${c[3]} ⇒ ${c[4]}</div></td></tr>` : `<tr><td>${c[0]}</td><td><b>${c[1]}</b></td><td>${pill(c[2])}</td><td class="muted">${c[3]}</td><td class="arr">⇒</td><td>${c[4]}</td></tr>`)).join("")}</tbody></table></div>
+ <div class="card"><div class="ch"><h3>Blockers and changes</h3></div><table><tbody>${items.map((i) => `<tr><td>${i[1]}<div class="small muted">${i[0]} · ${i[2]}</div></td></tr>`).join("")}</tbody></table><details class="more"><summary>7 more open · resolved items collapsed</summary></details></div>
+ <div class="card"><div class="ch"><h3>Trials and canaries</h3></div><table><tbody>${[
+   ["DeepSeek Flash mechanical", "0 / 4 verified pairs"],
+   ["Kimi protected review", "0 / 4 verified reviews"],
+   ["Neon selector", "daily trial slots"],
+   ["Neon hard build", "0 / 4 verified pairs"],
+   ["Astra orchestrator canary", "0 / 2 canaries"],
+ ]
+   .map((t) => `<tr><td>${t[0]}</td><td class="muted">${t[1]}</td></tr>`)
+   .join("")}</tbody></table></div>
+ <details class="card"><summary>Source health · 2 absent (Desk Astra grant, escalation ranking)</summary></details></div>`
+        );
+      }
+
+      /* ---------- editor (owner only, G1b) ---------- */
+      function editor() {
+        const [role, sc] = S.edit.split("|"),
+          name = (ROLES.find((r) => r[0] === role) || [0, "OpenCode mechanical"])[1],
+          sname = SCOPES[sc] ? SCOPES[sc].name : sc;
+        const opts = [
+          "Claude · Opus 5.5",
+          "Gemini 4 Neon",
+          "Claude · Sonnet 5.5",
+          "Codex · @main → Sol 6.2",
+        ];
+        const row = (n, i) =>
+          `<div class="trow"><span class="muted small">${i + 1}</span><select class="m">${opts.map((o) => `<option ${o === n ? "selected" : ""}>${o}</option>`).join("")}</select><select title="Effort (min / default / max under More)"><option>medium</option><option>high</option><option>xhigh</option></select><button title="Move up" ${i ? "" : "disabled"}>↑</button><button title="Remove">✕</button></div>`;
+        return `<div class="ch"><h3>Edit ${name} · ${sname}</h3><span class="sp"></span><button class="ghost" data-a="close">Close</button></div>
+ <div class="small muted">Applies to new unbound work only.</div>
+ <div class="steps"><span class="${S.step === 1 ? "on" : ""}">1 Draft</span><span class="${S.step === 2 ? "on" : ""}">2 Review plan</span><span class="${S.step === 3 ? "on" : ""}">3 Applied</span></div>
+ ${S.conflict ? `<div class="warnbox"><b>Roles changed elsewhere.</b> Review the reloaded configuration before trying again. <button data-a="reload">Reload Roles</button></div>` : ""}
+ ${
+   S.step === 1
+     ? `<div class="seg" style="margin-bottom:10px"><button>Strategy</button><button class="on">Ordered targets (1–4)</button></div>${row("Claude · Opus 5.5", 0)}${row("Gemini 4 Neon", 1)}<button>+ Add fallback</button><div style="margin-top:14px;display:flex;gap:8px"><button class="primary" data-a="step" data-v="2">Check draft and review plan</button><button class="ghost" data-a="close">Discard</button></div>`
+     : S.step === 2
+       ? `<span class="badge ok">Draft is valid for this scope</span><div class="diff" style="margin-top:10px"><div><div class="lbl">Live now</div>${STRAT[role] || "ordered targets"}</div><div><div class="lbl">After apply</div>${chain([opus("medium"), neon("medium")])}</div></div><div class="small muted" style="margin:8px 0">${sc === "project" ? "Also changes what G3, Setup, Mac Setup, UIT Rollout and Halo Dispatch resolve to." : "Changes " + sname + " only."} Expected revision 6.</div><label class="small muted">Reason (required)<input style="display:block;width:100%" placeholder="Why this change"></label><div style="margin-top:10px;display:flex;gap:8px"><button class="primary" data-a="step" data-v="3">Apply</button><button data-a="step" data-v="1">Back</button></div><p class="small"><button class="link" data-a="conflict">Show the conflict state</button></p>`
+       : `<span class="badge ok">Roles updated</span><p>Revision 7 is live for new work.</p><button data-a="close">Done</button> <button data-a="close">Undo this change</button>`
+ }`;
+      }
+      const scopeActions = (sc) =>
+        owner() ? `<button data-a="scopeact" data-v="${sc}">Scope actions ▾</button>` : "";
+      const scopeActionBox = (sc) =>
+        owner() && S.row === "act"
+          ? `<div class="card" style="margin-bottom:12px"><div class="trow"><label class="small muted">Preset</label><select><option>current</option><option>neon-orch</option></select><input style="flex:1" placeholder="Reason (required)"><button disabled>Apply preset</button><button disabled>Reset scope</button>${sc === "router" ? "<button>Undo last change</button>" : ""}</div></div>`
+          : "";
+
+      /* ---------- Option A ---------- */
+      function rail() {
+        const item = (k, n, s, badge, child) =>
+          `<button class="sc ${child ? "child" : ""} ${(S.view === "target" ? S.tscope : S.scope) === k ? "on" : ""}" data-a="${S.view === "target" ? "tscope" : "scope"}" data-v="${k}"><span class="n"><span>${n}</span>${badge || ""}</span><span class="s">${s}</span></button>`;
+        if (S.view === "target")
+          return `<nav class="rail" aria-label="Target scope"><div class="grp">Target scopes</div>${item("desk", "Desk", "Target only")}${item("general", "General", "Orchestrator only")}${item("project", "Projects", "All boards inherit")}</nav>`;
+        const inherited = BOARDS.includes(S.scope);
+        return `<nav class="rail" aria-label="Routing scope"><div class="grp">Scopes with own rules</div>
+ ${item("general", "General", "Desk resolves here")}
+ ${item("project", "Projects", "Default for boards")}
+ ${item("router", "Router", "Board snapshot", '<span class="badge own">1 override</span>', true)}
+ <details class="inh" ${inherited ? "open" : ""}><summary><b>5 boards</b> inherit Projects</summary><div class="small muted" style="margin:4px 0">No rules of their own. Pick one to see what it resolves to.</div>${BOARDS.map((b) => `<div><button class="link" data-a="scope" data-v="${b}">${b}</button>${S.scope === b ? " ◂" : ""}</div>`).join("")}</details></nav>`;
+      }
+      function liveA() {
+        const inh = BOARDS.includes(S.scope),
+          key = inh ? "project" : S.scope,
+          sc = SCOPES[key];
+        const head = `<div class="scopehead"><div><h2>${inh ? S.scope : sc.name} <span class="badge ${key === "router" ? "own" : ""}">${inh ? "inherits Projects" : sc.kind}</span></h2><div class="crumbs">${inh ? `Preset <b>current</b> → <b>Projects</b> → <b>${S.scope}</b>` : sc.crumbs}</div><div class="crumbs">Live scope hash <code>${sc.hash}</code> · active work bindings unavailable (router reports a binding conflict)</div></div><span class="sp"></span>${inh ? "" : scopeActions(key)}</div>`;
+        const inhBar = inh
+          ? `<div class="warnbox" style="border-color:var(--noticeline);background:var(--notice)">${S.scope} has no rules of its own. These are Projects' rules, live. ${owner() ? `<button class="link" data-a="scope" data-v="project">Edit in Projects</button> · <button class="link" data-a="edit" data-v="orchestrator|${S.scope}">Add an override for ${S.scope}…</button>` : ""}</div>`
+          : "";
+        let cards;
+        if (key === "router") {
+          cards = `<div class="lbl">Overrides (1)</div><section class="card" style="border-color:#4a74ea88"><div class="ch"><h3>OpenCode mechanical</h3><span class="badge own">override</span><span class="sp"></span>${btnEdit("opencode_mechanical", "router")}</div>${chain([flash])}<div class="small muted" style="margin-top:6px">Synthetic canary in Router only.</div></section>
+  <div class="lbl" style="margin-top:14px">Same as preset current (${ROLES.length})</div><div class="card"><table class="tbl"><tbody>${ROLES.map(([id, n]) => `<tr><td style="width:170px">${n}</td><td><span class="badge">${STRAT[id]}</span></td><td style="text-align:right"><button class="ghost" data-a="expand" data-v="${id}">${S.row === id ? "Hide" : "Show"}</button>${btnEdit(id, "router")}</td></tr>${S.row === id ? `<tr><td></td><td colspan="2">${body(id, "project")}</td></tr>` : ""}`).join("")}</tbody></table></div>`;
+        } else {
+          const k = inh ? S.scope : key,
+            card = ([id, n], span) => {
+              const h = roleCard(id, n, key, span);
+              return inh ? h.replace(/<button data-a="edit"[^>]*>Edit<\/button>/, "") : h;
+            };
+          cards = `<div class="grid2">${card(ROLES[0])}${card(ROLES[5])}${card(ROLES[1], true)}${card(ROLES[2])}${card(ROLES[3])}${card(ROLES[4], true)}</div>`;
+        }
+        return (
+          head +
+          scopeActionBox(key) +
+          inhBar +
+          cards +
+          `<details class="card" style="margin-top:12px"><summary>Model catalog, provider switches and escalation ranking</summary></details>`
+        );
+      }
+      function desktopA() {
+        let main;
+        if (S.view === "live")
+          main = `<div class="cols">${rail()}<div class="main">${notice()}${liveA()}</div></div>`;
+        else if (S.view === "target")
+          main = `<div class="cols">${rail()}<div class="main">${S.newer ? exNote : ""}${targetBody(S.tscope)}</div></div>`;
+        else if (S.view === "gaps")
+          main = `<div class="cols">${rail()}<div class="main">${gapsBody()}</div></div>`;
+        else main = history();
+        return `${header()}${tabs()}${main}`;
+      }
+
+      /* ---------- Option B ---------- */
+      function liveB() {
+        const cell = {
+          orchestrator: [body("orchestrator"), null],
+          worker: [
+            WORK.map(
+              (w) =>
+                `<div style="margin-bottom:6px"><div class="small muted">${w[0]}</div>${set([w[1], w[2], w[3]])}</div>`,
+            ).join(""),
+            null,
+          ],
+          reviewer: ["Strongest non-author", null],
+          alternate_reviewer: ["Author-keyed fallback", null],
+          escalation: [
+            chain([m("codex", "Codex frontier", "high"), m("codex", "Codex main", "xhigh")]),
+            null,
+          ],
+          cu: [chain([m("codex", "Codex @cu"), neon(), opus("medium")]), null],
+        };
+        const only = S.bview === "diff";
+        const rows = ROLES.concat([["opencode_mechanical", "OpenCode mechanical"]])
+          .filter((r) => !only || r[0] === "opencode_mechanical")
+          .map(([id, n]) => {
+            const oc = id === "opencode_mechanical",
+              c = oc ? ['<span class="muted">Not set</span>', null] : cell[id];
+            const eb = (sc) =>
+              owner()
+                ? ` <button class="ghost small" data-a="edit" data-v="${id}|${sc}">Edit</button>`
+                : "";
+            const pr = oc
+              ? `<td class="same">Not set${eb("project")}</td>`
+              : c[1]
+                ? `<td>${c[1]}${eb("project")}</td>`
+                : `<td class="same">Same as General${eb("project")}</td>`;
+            const rt = oc
+              ? `<td class="diffc">${flash} <span class="badge own">override</span>${eb("router")}</td>`
+              : `<td class="same">Same as Projects${eb("router")}</td>`;
+            return (
+              `<tr><th>${n}<div><span class="badge">${oc ? "job role" : STRAT[id]}</span></div><button class="link small" data-a="expand" data-v="${id}">${S.row === id ? "Hide details ▴" : "Details ▾"}</button></th><td>${c[0]}${oc ? "" : eb("general")}</td>${pr}${rt}</tr>` +
+              (S.row === id
+                ? `<tr class="exp"><th></th><td colspan="3">${oc ? "DeepSeek Flash mechanical canary, Router board only." : details(id).replace('<details class="more">', '<details class="more" open>')}</td></tr>`
+                : "") +
+              (S.edit && S.edit.startsWith(id + "|")
+                ? `<tr class="exp"><th></th><td colspan="3"><div style="max-width:560px">${editor()}</div></td></tr>`
+                : "")
+            );
+          })
+          .join("");
+        const col = (k, n, extra) =>
+          `<th><div style="display:flex;justify-content:space-between;gap:6px"><span>${n}</span>${scopeActions(k)}</div><div class="small muted" style="font-weight:400">${extra}<br><code>${SCOPES[k].hash}</code></div></th>`;
+        return (
+          notice() +
+          `<div class="scopepick"><div class="seg"><button class="${only ? "" : "on"}" data-a="bview" data-v="all">All roles</button><button class="${only ? "on" : ""}" data-a="bview" data-v="diff">Differences only</button></div><span class="muted small">Blue bar = the scope's own override. Active work bindings unavailable (router reports a binding conflict).</span></div>${scopeActionBox("project")}
+ <table class="matrix"><colgroup><col style="width:170px"><col style="width:37%"><col><col style="width:22%"></colgroup><thead><tr><th>Role</th>${col("general", "General", "Preset current · Desk resolves here")}${col("project", "Projects", `<details><summary>+5 boards inherit</summary>${BOARDS.join(", ")}<br>Each resolves to this column exactly.</details>`)}${col("router", "Router", "Board snapshot · 1 override")}</tr></thead><tbody>${rows}</tbody></table>
+ <details class="card" style="margin-top:12px"><summary>Model catalog, provider switches and escalation ranking</summary></details>`
+        );
+      }
+      function desktopB() {
+        const col =
+          S.view === "target"
+            ? `<div class="scopepick"><label class="muted small">Scope</label><select data-a="tsel">${[
+                ["desk", "Desk"],
+                ["general", "General"],
+                ["project", "Projects (all boards)"],
+              ]
+                .map(
+                  ([k, n]) =>
+                    `<option value="${k}" ${S.tscope === k ? "selected" : ""}>${n}</option>`,
+                )
+                .join("")}</select></div>`
+            : "";
+        const main =
+          S.view === "live"
+            ? liveB()
+            : S.view === "target"
+              ? col + (S.newer ? exNote : "") + targetBody(S.tscope)
+              : S.view === "gaps"
+                ? gapsBody()
+                : history();
+        return `${header()}${tabs()}${main}`;
+      }
+
+      /* ---------- phone (read-only) ---------- */
+      function phoneFrame(title, back, html) {
+        return `<div class="phone"><div class="top"><span class="muted">${back || "‹ Settings"}</span><b>${title}</b><span class="badge">Read-only</span></div><div class="body">${html}</div></div>`;
+      }
+      const ro = (f) => {
+        const w = S.who;
+        S.who = "viewer";
+        const h = f();
+        S.who = w;
+        return h;
+      };
+      function phones() {
+        return ro(() => {
+          const t = tabs(true);
+          if (S.view !== "live") {
+            const b =
+              S.view === "target"
+                ? `<div class="scopepick"><select data-a="tsel" style="width:100%;min-height:44px">${[
+                    ["desk", "Desk"],
+                    ["general", "General"],
+                    ["project", "Projects (all boards)"],
+                  ]
+                    .map(
+                      ([k, n]) =>
+                        `<option value="${k}" ${S.tscope === k ? "selected" : ""}>${n}</option>`,
+                    )
+                    .join("")}</select></div>${targetBody(S.tscope, true)}`
+                : S.view === "gaps"
+                  ? gapsBody(true)
+                  : history(true);
+            return `<div>${phoneFrame("Roles", "", t + b)}<div class="cap">Same four views; pushed stack screens in the native app</div></div>`;
+          }
+          if (S.opt === "A") {
+            const row = (k, n, s, badge) =>
+              `<button class="listbtn" data-a="pscope" data-v="${k}"><span><b>${n}</b><span class="small muted" style="display:block">${s}</span></span><span>${badge || ""} ›</span></button>`;
+            const list =
+              t +
+              notice() +
+              `<div class="lbl">Scopes with own rules</div>${row("general", "General", "Desk resolves here")}${row("project", "Projects", "Default for boards")}${row("router", "Router", "Board snapshot", '<span class="badge own">1 override</span>')}<details class="inh" style="margin:0"><summary style="min-height:32px"><b>5 boards</b> inherit Projects</summary>${BOARDS.map((b) => row("project", b, "Resolves to Projects · 836c00c5")).join("")}</details>`;
+            const k = S.phoneScope,
+              sc = SCOPES[k];
+            const det =
+              `<div class="crumbs" style="margin-bottom:10px">${sc.crumbs}<br><code>${sc.hash}</code></div>` +
+              (k === "router"
+                ? `<div class="lbl">Overrides (1)</div><section class="card" style="border-color:#4a74ea88;margin-bottom:12px"><div class="ch"><h3>OpenCode mechanical</h3></div>${flash}</section><div class="lbl">Same as preset current</div>${ROLES.map(([id, n]) => `<details class="card" style="margin-bottom:8px"><summary><b>${n}</b> <span class="badge">${STRAT[id]}</span></summary><div style="margin-top:8px">${mobileBody(id, "project")}</div></details>`).join("")}`
+                : `<div class="stack">${ROLES.map(([id, n]) => `<section class="card"><div class="ch"><h3>${n}</h3><span class="badge">${STRAT[id]}</span></div>${mobileBody(id, k)}</section>`).join("")}</div>`);
+            return `<div>${phoneFrame("Roles", "", list)}<div class="cap">1 · Scope list</div></div><div>${phoneFrame(sc.name, "‹ Roles", det)}<div class="cap">2 · Scope (tap a scope on the left)</div></div>`;
+          }
+          const list =
+            t +
+            notice() +
+            ROLES.concat([["opencode_mechanical", "OpenCode mechanical"]])
+              .map(
+                ([id, n]) =>
+                  `<button class="listbtn" data-a="prole" data-v="${id}"><b>${n}</b><span>${id === "opencode_mechanical" ? '<span class="badge own">Router only</span>' : '<span class="badge">same everywhere</span>'} ›</span></button>`,
+              )
+              .join("") +
+            `<div class="small muted">General · Projects · Router. 5 more boards inherit Projects.</div>`;
+          const id = S.phoneRole,
+            name =
+              id === "opencode_mechanical"
+                ? "OpenCode mechanical"
+                : ROLES.find((r) => r[0] === id)[1];
+          const sec = (n, s, h, own) =>
+            `<section class="card" style="margin-bottom:10px;${own ? "border-color:#4a74ea88" : ""}"><div class="ch"><h3>${n}</h3><span class="small muted">${s}</span></div>${h}</section>`;
+          const det =
+            id === "opencode_mechanical"
+              ? sec("Router", "override", flash, true) +
+                sec("General, Projects and 5 boards", "", "<span class='muted'>Not set</span>")
+              : sec("All scopes", "identical", mobileBody(id, "project"));
+          return `<div>${phoneFrame("Roles", "", list)}<div class="cap">1 · Role list</div></div><div>${phoneFrame(name, "‹ Roles", det)}<div class="cap">2 · Role across scopes (tap a role on the left)</div></div>`;
+        });
+      }
+      function mobileBody(id, sc) {
+        if (id !== "worker")
+          return body(id, sc).replace('class="chain"', 'class="chain" style="row-gap:6px"');
+        return WORK.map(
+          (w) =>
+            `<div style="margin-bottom:8px"><div class="small muted">${w[0]}</div>${set([w[1], w[2], w[3]])}</div>`,
+        ).join("");
+      }
+
+      /* ---------- shell ---------- */
+      const BLURB = {
+        A: "<b>Option A: scope rail + role cards.</b> Pick a scope on the left, read its roles on the right. Best for “what does this board use?” and for editing one scope.",
+        B: "<b>Option B: one column, role × scope table.</b> All scopes with their own rules side by side. Best for “where do they differ?”",
+      };
+      const NOTES = {
+        A: [
+          "Three rows of same-looking buttons become: underline view tabs, a left scope rail, and one Refresh button by the title.",
+          "Only General, Projects and Router are scopes. The five inheriting boards are one collapsed line; each can still be opened to see what it resolves to.",
+          "Router shows its 1 override first; everything else is a compact list.",
+          "Models are chips (arrow = ordered fallback); worker classes are a table with no arrows because the router picks by weekly room.",
+          "Revision appears once under the title, scope hash once in the scope header. The timing box is one line with a disclosure.",
+          "Owner: Edit per role opens a right-hand panel (draft → review plan → apply with reason). Preset, reset and undo live in Scope actions; restore in History. Read-only viewers see none of it.",
+        ],
+        B: [
+          "No scope navigation in Live: the three scopes with own rules are columns, inherited boards are a note under Projects.",
+          "“Same as …” replaces repeated model lists, so the one real difference today (Router’s OpenCode job) stands out; “Differences only” filters to it.",
+          "Denser than A and needs no switching, but columns get tight if more boards gain overrides (beyond about 4, this needs a column picker).",
+          "Owner: Edit in each cell opens the editor inline under the row. Preset, reset and undo sit in each column header.",
+          "Phone flips it: role list first, then that role across scopes.",
+        ],
+      };
+      function render() {
+        const seg = (a, cur, list, cls = "") =>
+          `<div class="seg ${cls}">${list.map(([v, l]) => `<button class="${cur === v ? "on" : ""}" data-a="${a}" data-v="${v}">${l}</button>`).join("")}</div>`;
+        document.getElementById("bar").innerHTML = `<b>Settings → Roles mock</b>${seg(
+          "opt",
+          S.opt,
+          [
+            ["A", "Option A"],
+            ["B", "Option B"],
+          ],
+          "opt",
+        )}<label>Viewer ${seg("who", S.who, [
+          ["owner", "Owner"],
+          ["viewer", "Read-only / Connect"],
+        ])}</label><label>Router ${seg("newer", S.newer ? "y" : "n", [
+          ["y", "Newer (target + gaps)"],
+          ["n", "Today's"],
+        ])}</label>`;
+        const sheet =
+          S.opt === "A" && S.edit && owner() ? `<aside class="sheet">${editor()}</aside>` : "";
+        document.getElementById("root").innerHTML =
+          `<p class="blurb">${BLURB[S.opt]}</p><h2 class="fr">Desktop · 1280px</h2><div class="scroller"><div class="desktop"><div class="snav">${["General", "Keybindings", "Providers", "Roles", "Source Control", "Connections", "Archived"].map((x) => `<div class="${x === "Roles" ? "on" : ""}">${x}</div>`).join("")}</div><div class="page">${S.opt === "A" ? desktopA() : desktopB()}</div>${sheet}</div></div>
+ <h2 class="fr">Phone · 390px · always read-only</h2><div class="phones">${phones()}</div>
+ <div class="note"><h3>Option ${S.opt}: what changed vs today</h3><ul>${NOTES[S.opt].map((n) => `<li>${n}</li>`).join("")}</ul></div>`;
+      }
+      document.addEventListener("click", (e) => {
+        const b = e.target.closest("button[data-a]");
+        if (!b) return;
+        const a = b.dataset.a,
+          v = b.dataset.v;
+        if (a === "opt") {
+          S.opt = v;
+          S.edit = null;
+          S.row = null;
+        } else if (a === "who") {
+          S.who = v;
+          S.edit = null;
+          S.row = null;
+        } else if (a === "newer") S.newer = v === "y";
+        else if (a === "view") {
+          S.view = v;
+          S.edit = null;
+          S.row = null;
+        } else if (a === "scope") {
+          S.scope = v;
+          S.edit = null;
+          S.row = null;
+        } else if (a === "tscope") S.tscope = v;
+        else if (a === "bview") S.bview = v;
+        else if (a === "expand") S.row = S.row === v ? null : v;
+        else if (a === "edit") {
+          S.edit = v;
+          S.step = 1;
+          S.conflict = false;
+        } else if (a === "close") S.edit = null;
+        else if (a === "step") {
+          S.step = +v;
+          S.conflict = false;
+        } else if (a === "conflict") {
+          S.conflict = true;
+          S.step = 1;
+        } else if (a === "reload") S.conflict = false;
+        else if (a === "restore") S.row = S.row === "h" + v ? null : "h" + v;
+        else if (a === "scopeact") S.row = S.row === "act" ? null : "act";
+        else if (a === "pscope") S.phoneScope = v;
+        else if (a === "prole") S.phoneRole = v;
+        else return;
+        render();
+      });
+      document.addEventListener("change", (e) => {
+        if (e.target.dataset.a === "tsel") {
+          S.tscope = e.target.value;
+          render();
+        }
+      });
+      render();
+    </script>
+  </body>
+</html>

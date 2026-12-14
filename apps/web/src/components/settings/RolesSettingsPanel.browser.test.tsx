@@ -4,7 +4,7 @@ import {
   type RoleRoutingView,
 } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { RolesSettingsContent } from "./RolesSettingsPanel";
 
@@ -162,37 +162,37 @@ it("renders Gemini catalog tiers, eligible @tier and pinned options, cached avai
     />,
   );
 
+  const dialog = page.getByRole("dialog");
   await expect
-    .element(screen.getByText(/gemini-pro-orchestrator-neon · orchestrator/).first())
+    .element(dialog.getByText(/gemini-pro-orchestrator-neon · orchestrator/).first())
     .toBeVisible();
   await expect
-    .element(screen.getByText("Unavailable · Switched off in routing").first())
+    .element(dialog.getByText("Unavailable · Switched off in routing").first())
     .toBeVisible();
   await expect
-    .element(screen.getByText("Gemini · @orchestrator → gemini-pro-orchestrator-neon"))
+    .element(dialog.getByText("Gemini · @orchestrator → gemini-pro-orchestrator-neon"))
     .toBeVisible();
   await expect
-    .element(screen.getByText("Claude · Claude Opus 5.5 (claude-opus-5-5)"))
+    .element(dialog.getByText("Claude · Claude Opus 5.5 (claude-opus-5-5)"))
     .toBeVisible();
-  await expect.element(screen.getByText("OpenCode · opencode-go/kimi-k3.1-pro")).toBeVisible();
-  await expect.element(screen.getByRole("button", { name: /^Save/i })).not.toBeInTheDocument();
-  await expect.element(screen.getByRole("button", { name: /Undo/i })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: /^Save/i })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: /Undo/i })).not.toBeInTheDocument();
 
-  await userEvent.click(screen.getByRole("button", { name: "Validate draft" }));
+  await userEvent.click(dialog.getByRole("button", { name: "Validate draft" }));
   expect(onValidateDraft).toHaveBeenCalledWith({
     scope: "project",
     preset: "current",
     overrides: { orchestrator: { strategy: "role-table" } },
   });
   await expect
-    .element(screen.getByRole("alert"))
+    .element(dialog.getByRole("alert"))
     .toHaveTextContent(
       "Coordinator cutover strategies require the server Projects scope. (roles-strategy-scope: coordinator cutover strategies require the server project scope)",
     );
 
   nextResult = { status: "valid", errors: [] };
-  await userEvent.click(screen.getByRole("button", { name: "Ordered targets (1–4)" }));
-  await userEvent.click(screen.getByRole("button", { name: "Validate draft" }));
+  await userEvent.click(dialog.getByRole("button", { name: "Ordered targets (1–4)" }));
+  await userEvent.click(dialog.getByRole("button", { name: "Validate draft" }));
   expect(onValidateDraft).toHaveBeenLastCalledWith({
     scope: "project",
     preset: "current",
@@ -200,7 +200,11 @@ it("renders Gemini catalog tiers, eligible @tier and pinned options, cached avai
       orchestrator: [{ provider: "gemini", model: "@orchestrator", effort: null }],
     },
   });
-  await expect.element(screen.getByText("Draft is valid for this scope.")).toBeVisible();
+  await expect.element(dialog.getByText("Draft is valid for this scope.")).toBeVisible();
+
+  await userEvent.click(dialog.getByRole("button", { name: "Close" }));
+  await userEvent.click(screen.getByRole("button", { name: "OpenCode job roles" }));
+  await expect.element(screen.getByText("OpenCode · opencode-go/kimi-k3.1-pro")).toBeVisible();
 
   await screen.rerender(
     <RolesSettingsContent
@@ -221,7 +225,7 @@ it("renders Gemini catalog tiers, eligible @tier and pinned options, cached avai
     .element(screen.getByText("Could not read Roles from this environment."))
     .toBeVisible();
   await expect
-    .element(screen.getByText("Gemini · @orchestrator → gemini-pro-orchestrator-neon"))
+    .element(page.getByText("Gemini · @orchestrator → gemini-pro-orchestrator-neon"))
     .not.toBeInTheDocument();
 });
 
@@ -259,11 +263,10 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
   };
 
   await using screen = await render(renderRoles(6, "abcdef01"));
-  const editor = screen.getByRole("group").filter({
-    has: screen.getByRole("combobox", { name: "Draft strategy" }),
-  });
+  const dialog = page.getByRole("dialog");
+  const editor = dialog.getByRole("group");
   await userEvent.selectOptions(
-    screen.getByRole("combobox", { name: "Draft strategy" }),
+    dialog.getByRole("combobox", { name: "Draft strategy" }),
     "neon-then-codex",
   );
   await userEvent.type(
@@ -273,7 +276,7 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
   await userEvent.click(editor.getByRole("button", { name: "Save role" }));
   await expect
     .element(
-      screen.getByText(
+      dialog.getByText(
         "Roles changed elsewhere. Review the reloaded configuration before trying again.",
       ),
     )
@@ -290,6 +293,89 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
     .element(editor.getByRole("textbox", { name: "Reason" }))
     .toHaveValue("Use the coordinator fallback");
   await expect
-    .element(screen.getByRole("combobox", { name: "Draft strategy" }))
+    .element(dialog.getByRole("combobox", { name: "Draft strategy" }))
     .toHaveValue("neon-then-codex");
+});
+
+it("collapses inherited boards in the scope rail and highlights board snapshot overrides", async () => {
+  if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  const projectScope = sampleView.snapshot.scopes.find((scope) => scope.id === "project")!;
+  const multiScopeView: RoleRoutingView = {
+    ...sampleView,
+    writeSupported: true,
+    snapshot: {
+      ...sampleView.snapshot,
+      scopes: [
+        ...sampleView.snapshot.scopes,
+        {
+          id: "project:router",
+          label: "Router",
+          source: "explicit-board-snapshot",
+          preset: "current",
+          hashPrefix: "a96baaaa",
+          inheritsCoordinator: false,
+          rules: {
+            ...projectScope.rules,
+            opencode_mechanical: [
+              { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", variant: "low" },
+            ],
+          },
+          explicitEntry: {
+            preset: "current",
+            overrides: {
+              opencode_mechanical: [
+                { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", variant: "low" },
+              ],
+            },
+          },
+        },
+        {
+          id: "project:g3",
+          label: "G3",
+          source: "inherited-project",
+          preset: "current",
+          hashPrefix: "abcdef01",
+          inheritsCoordinator: false,
+          rules: projectScope.rules,
+        },
+        {
+          id: "project:setup",
+          label: "Setup",
+          source: "inherited-project",
+          preset: "current",
+          hashPrefix: "abcdef01",
+          inheritsCoordinator: false,
+          rules: projectScope.rules,
+        },
+      ],
+    },
+  };
+
+  const selectScope = vi.fn();
+  await using screen = await render(
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope="project:router"
+      hash=""
+      data={multiScopeView}
+      error={null}
+      denied={false}
+      canValidateDraft={true}
+      onRefresh={vi.fn()}
+      onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+      writes={{ setRole: vi.fn(async () => "saved" as const) }}
+      selectScope={selectScope}
+      selectAnchor={vi.fn()}
+    />,
+  );
+
+  await expect.element(screen.getByText("2 boards inherit Projects")).toBeVisible();
+  await expect.element(screen.getByText("1 override")).toBeVisible();
+  await expect.element(screen.getByText("Overrides (1)")).toBeVisible();
+  await expect.element(screen.getByText("opencode-go/deepseek-v4.1-flash")).toBeVisible();
+  await expect.element(screen.getByText("Same as preset current (6)")).toBeVisible();
+
+  await userEvent.click(screen.getByText("2 boards inherit Projects"));
+  await userEvent.click(screen.getByRole("button", { name: "G3" }));
+  expect(selectScope).toHaveBeenCalledWith("project:g3");
 });
