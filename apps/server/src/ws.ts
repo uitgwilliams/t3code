@@ -3918,6 +3918,11 @@ export const layerWsRpc = (
         [WS_METHODS.serverGetProcessDiagnostics]: (_input) => processDiagnostics.read,
         [WS_METHODS.roleRoutingGetView]: (input) => roleRouting.read(input),
         [WS_METHODS.roleRoutingValidateDraft]: (input) => roleRouting.validateDraft(input),
+        [WS_METHODS.roleRoutingSetRole]: (input) => roleRouting.setRole(input),
+        [WS_METHODS.roleRoutingSetPreset]: (input) => roleRouting.setPreset(input),
+        [WS_METHODS.roleRoutingResetScope]: (input) => roleRouting.resetScope(input),
+        [WS_METHODS.roleRoutingRollback]: (input) => roleRouting.rollback(input),
+        [WS_METHODS.roleRoutingAcceptRank]: (input) => roleRouting.acceptRank(input),
         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           processResourceMonitor.readHistory(input),

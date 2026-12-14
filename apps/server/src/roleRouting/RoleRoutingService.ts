@@ -6,6 +6,15 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import {
   RoleRoutingScopeId,
+  type RoleRoutingSetRoleInput,
+  type RoleRoutingSetPresetInput,
+  type RoleRoutingResetScopeInput,
+  type RoleRoutingRollbackInput,
+  type RoleRoutingAcceptRankInput,
+  type RoleRoutingWriteResult,
+  RoleRoutingWriteError,
+  type RoleRoutingRevisionConflictError,
+  type RoleRoutingRankConflictError,
   type RoleRoutingCapabilities,
   type RoleRoutingInput,
   type RoleRoutingValidateDraftInput,
@@ -247,6 +256,33 @@ export class RoleRoutingService extends Context.Service<
   {
     readonly capabilities: Effect.Effect<Capabilities>;
     readonly read: (input: RoleRoutingInput) => Effect.Effect<RoleRoutingView>;
+    readonly setRole: (
+      input: RoleRoutingSetRoleInput,
+    ) => Effect.Effect<
+      RoleRoutingWriteResult,
+      RoleRoutingWriteError | RoleRoutingRevisionConflictError
+    >;
+    readonly setPreset: (
+      input: RoleRoutingSetPresetInput,
+    ) => Effect.Effect<
+      RoleRoutingWriteResult,
+      RoleRoutingWriteError | RoleRoutingRevisionConflictError
+    >;
+    readonly resetScope: (
+      input: RoleRoutingResetScopeInput,
+    ) => Effect.Effect<
+      RoleRoutingWriteResult,
+      RoleRoutingWriteError | RoleRoutingRevisionConflictError
+    >;
+    readonly rollback: (
+      input: RoleRoutingRollbackInput,
+    ) => Effect.Effect<
+      RoleRoutingWriteResult,
+      RoleRoutingWriteError | RoleRoutingRevisionConflictError
+    >;
+    readonly acceptRank: (
+      input: RoleRoutingAcceptRankInput,
+    ) => Effect.Effect<void, RoleRoutingWriteError | RoleRoutingRankConflictError>;
     readonly validateDraft: (
       input: RoleRoutingValidateDraftInput,
     ) => Effect.Effect<RoleRoutingValidateDraftResult>;
@@ -433,7 +469,18 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     }
     return result;
   });
-  return RoleRoutingService.of({ capabilities, read, validateDraft });
+  const writeUnavailable = () =>
+    Effect.fail(new RoleRoutingWriteError({ code: "roles-write-unavailable" }));
+  return RoleRoutingService.of({
+    capabilities,
+    read,
+    validateDraft,
+    setRole: writeUnavailable,
+    setPreset: writeUnavailable,
+    resetScope: writeUnavailable,
+    rollback: writeUnavailable,
+    acceptRank: writeUnavailable,
+  });
 });
 
 export const layer = Layer.effect(

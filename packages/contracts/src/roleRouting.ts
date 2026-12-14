@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
-import { ForwardCompatibleArray } from "./baseSchemas.ts";
+import { ForwardCompatibleArray, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const CORE_ROUTING_ROLES = [
   "orchestrator",
@@ -269,6 +269,51 @@ export const RoleRoutingValidateDraftResult = Schema.Union([
   }),
 ]);
 export type RoleRoutingValidateDraftResult = typeof RoleRoutingValidateDraftResult.Type;
+
+const Sha256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+const AuditId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/));
+const Revision = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(0),
+  Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+);
+const WriteFields = {
+  scope: RoleRoutingScopeId,
+  expectRevision: Revision,
+  reason: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+};
+export const RoleRoutingSetRoleInput = Schema.Struct({
+  ...WriteFields,
+  role: Schema.Literals(ROUTING_ROLES),
+  rule: RoleRoutingDraftRule,
+});
+export const RoleRoutingSetPresetInput = Schema.Struct({ ...WriteFields, preset: Preset });
+export const RoleRoutingResetScopeInput = Schema.Struct(WriteFields);
+export const RoleRoutingRollbackInput = Schema.Struct({ ...WriteFields, auditId: AuditId });
+export const RoleRoutingAcceptRankInput = Schema.Struct({ proposalSha256: Sha256 });
+
+export type RoleRoutingSetRoleInput = typeof RoleRoutingSetRoleInput.Type;
+export type RoleRoutingSetPresetInput = typeof RoleRoutingSetPresetInput.Type;
+export type RoleRoutingResetScopeInput = typeof RoleRoutingResetScopeInput.Type;
+export type RoleRoutingRollbackInput = typeof RoleRoutingRollbackInput.Type;
+export type RoleRoutingAcceptRankInput = typeof RoleRoutingAcceptRankInput.Type;
+
+export const RoleRoutingWriteResult = Schema.Struct({ revision: Revision });
+export type RoleRoutingWriteResult = typeof RoleRoutingWriteResult.Type;
+
+export class RoleRoutingRevisionConflictError extends Schema.TaggedError<RoleRoutingRevisionConflictError>()(
+  "RoleRoutingRevisionConflictError",
+  { currentRevision: Schema.NullOr(Revision) },
+) {}
+
+export class RoleRoutingRankConflictError extends Schema.TaggedError<RoleRoutingRankConflictError>()(
+  "RoleRoutingRankConflictError",
+  {},
+) {}
+
+export class RoleRoutingWriteError extends Schema.TaggedError<RoleRoutingWriteError>()(
+  "RoleRoutingWriteError",
+  { code: Identifier },
+) {}
 
 const roleRoutingViewBaseFields = {
   snapshot: Schema.Union([
