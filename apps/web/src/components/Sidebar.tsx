@@ -359,7 +359,7 @@ import {
 import {
   createSidebarWidthStore,
   SidebarMeasuredWidthProvider,
-  SidebarShowMoreStatusIcons,
+  SidebarShowMoreButton,
 } from "./sidebar/SidebarAggregateRings";
 import { summarizeThreadStatusesForAggregate } from "./sidebar/sidebarAggregateRings.logic";
 import {
@@ -4895,7 +4895,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 },
                               )
                             }
-                            renderProjectThread={(item, parentRowKey) =>
+                            renderProjectThread={(item, parentRowKey, options) =>
                               renderThreadRow(
                                 item.thread,
                                 item.thread.settledOverride === "settled" ? "settled" : "active",
@@ -4907,6 +4907,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 {
                                   kind: "project_thread",
                                   depth: 1,
+                                  expandedWithVisibleSubagents:
+                                    options.expandedWithVisibleSubagents,
                                 },
                               )
                             }
@@ -5057,49 +5059,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     key={`general-host-more:${hostKey}`}
                                     className="ms-5.5 list-none border-s border-sidebar-border ps-1"
                                   >
-                                    <button
-                                      type="button"
-                                      data-aggregate-row
+                                    <SidebarShowMoreButton
+                                      showMore={showHostMore}
+                                      hiddenCount={host.hiddenThreads.length}
+                                      counts={
+                                        showHostMore
+                                          ? summarizeThreadStatusesForAggregate(
+                                              host.hiddenThreads,
+                                              { liveOnly: true },
+                                            ).counts
+                                          : undefined
+                                      }
+                                      ringsTestId="sidebar-general-host-more-rings"
                                       data-sidebar-row={`${folderRow}:${host.environmentId}:more`}
                                       data-sidebar-parent={hostParentRow}
                                       onClick={() => toggleGeneralHostShowAll(hostKey)}
                                       className={REVEAL_ROW_CLASS_NAME}
-                                    >
-                                      <ChevronDownIcon
-                                        aria-hidden
-                                        className={cn(
-                                          "size-4 shrink-0",
-                                          !showHostMore && "rotate-180",
-                                        )}
-                                      />
-                                      <span
-                                        data-aggregate-title-slot
-                                        className="flex min-w-0 flex-1 items-center gap-2"
-                                      >
-                                        <span data-aggregate-title className="min-w-0 truncate">
-                                          {showHostMore
-                                            ? gt`${plural(
-                                                { count: host.hiddenThreads.length },
-                                                {
-                                                  one: part`Show ${{ count: host.hiddenThreads.length }} more`,
-                                                  other: part`Show ${{ count: host.hiddenThreads.length }} more`,
-                                                },
-                                              )}`
-                                            : gt`Show less`}
-                                        </span>
-                                        {showHostMore ? (
-                                          <SidebarShowMoreStatusIcons
-                                            counts={
-                                              summarizeThreadStatusesForAggregate(
-                                                host.hiddenThreads,
-                                                { liveOnly: true },
-                                              ).counts
-                                            }
-                                            data-testid="sidebar-general-host-more-rings"
-                                          />
-                                        ) : null}
-                                      </span>
-                                    </button>
+                                    />
                                   </li>,
                                 );
                               }
@@ -5131,48 +5107,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 key={`project-folder-more:${folder.group.projectKey}`}
                                 className="ms-5.5 list-none border-s border-sidebar-border ps-1"
                               >
-                                <button
-                                  type="button"
-                                  data-aggregate-row
+                                <SidebarShowMoreButton
+                                  showMore={showMore}
+                                  hiddenCount={folder.hiddenThreads.length}
+                                  counts={
+                                    showMore
+                                      ? summarizeThreadStatusesForAggregate(folder.hiddenThreads, {
+                                          liveOnly: true,
+                                        }).counts
+                                      : undefined
+                                  }
+                                  ringsTestId="sidebar-project-folder-more-rings"
                                   data-sidebar-row={`${folderRow}:more`}
                                   data-sidebar-parent={folderRow}
                                   onClick={() =>
                                     toggleProjectFolderShowAll(folder.group.projectKey)
                                   }
                                   className={REVEAL_ROW_CLASS_NAME}
-                                >
-                                  <ChevronDownIcon
-                                    aria-hidden
-                                    className={cn("size-4 shrink-0", !showMore && "rotate-180")}
-                                  />
-                                  <span
-                                    data-aggregate-title-slot
-                                    className="flex min-w-0 flex-1 items-center gap-2"
-                                  >
-                                    <span data-aggregate-title className="min-w-0 truncate">
-                                      {showMore
-                                        ? gt`${plural(
-                                            { count: folder.hiddenThreads.length },
-                                            {
-                                              one: part`Show ${{ count: folder.hiddenThreads.length }} more`,
-                                              other: part`Show ${{ count: folder.hiddenThreads.length }} more`,
-                                            },
-                                          )}`
-                                        : gt`Show less`}
-                                    </span>
-                                    {showMore ? (
-                                      <SidebarShowMoreStatusIcons
-                                        counts={
-                                          summarizeThreadStatusesForAggregate(
-                                            folder.hiddenThreads,
-                                            { liveOnly: true },
-                                          ).counts
-                                        }
-                                        data-testid="sidebar-project-folder-more-rings"
-                                      />
-                                    ) : null}
-                                  </span>
-                                </button>
+                                />
                               </li>,
                             );
                           }

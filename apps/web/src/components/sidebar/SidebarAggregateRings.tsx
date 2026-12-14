@@ -2,6 +2,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -10,6 +11,7 @@ import {
 import { shallow } from "zustand/vanilla/shallow";
 import { part, plural, useGT } from "gt-react";
 import {
+  ChevronDownIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
@@ -280,46 +282,84 @@ function ShowMoreCombinedRing(props: { readonly segments: readonly ShowMoreRingS
   );
 }
 
-export function SidebarShowMoreStatusIcons(props: {
-  readonly counts: AggregateRingCounts;
-  readonly className?: string | undefined;
-  readonly "data-testid"?: string | undefined;
+export function SidebarShowMoreButton(props: {
+  readonly showMore: boolean;
+  readonly hiddenCount: number;
+  readonly counts?: AggregateRingCounts | undefined;
+  readonly ringsTestId?: string | undefined;
+  readonly chevronClassName?: string | undefined;
+  readonly className: string;
+  readonly "data-sidebar-row": string;
+  readonly "data-sidebar-parent": string;
+  readonly onClick: () => void;
 }) {
   const gt = useGT();
-  const summary = summarizeShowMoreStatus(props.counts);
-  if (!summary.hasNeedsInput && summary.ringSegments.length === 0) return null;
+  const descriptionId = useId();
+  const summary = props.showMore && props.counts ? summarizeShowMoreStatus(props.counts) : null;
+  const hasStatus = summary !== null && (summary.hasNeedsInput || summary.ringSegments.length > 0);
+  const statusLabel = hasStatus
+    ? summary.tooltipItems
+        .map((item) => formatAggregateRingLabel(gt, item.kind, item.count))
+        .join(", ")
+    : null;
 
-  const tooltipLabel = summary.tooltipItems
-    .map((item) => formatAggregateRingLabel(gt, item.kind, item.count))
-    .join(", ");
+  const button = (
+    <button
+      type="button"
+      data-aggregate-row
+      data-sidebar-row={props["data-sidebar-row"]}
+      data-sidebar-parent={props["data-sidebar-parent"]}
+      aria-describedby={statusLabel ? descriptionId : undefined}
+      onClick={props.onClick}
+      className={props.className}
+    >
+      <ChevronDownIcon
+        aria-hidden
+        className={cn(props.chevronClassName ?? "size-4 shrink-0", !props.showMore && "rotate-180")}
+      />
+      <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-2">
+        <span data-aggregate-title className="min-w-0 truncate">
+          {props.showMore
+            ? gt`${plural(
+                { count: props.hiddenCount },
+                {
+                  one: part`Show ${{ count: props.hiddenCount }} more`,
+                  other: part`Show ${{ count: props.hiddenCount }} more`,
+                },
+              )}`
+            : gt`Show less`}
+        </span>
+        {hasStatus ? (
+          <span
+            aria-hidden
+            data-testid={props.ringsTestId ?? "sidebar-show-more-status-icons"}
+            className="inline-flex shrink-0 items-center gap-1.5"
+          >
+            {summary.hasNeedsInput ? (
+              <MessageCircleQuestionIcon
+                aria-hidden
+                data-show-more-needs-input
+                className={cn("size-3.5 shrink-0", RING_TONE_CLASS_NAME.needsInput)}
+              />
+            ) : null}
+            {summary.ringSegments.length > 0 ? (
+              <ShowMoreCombinedRing segments={summary.ringSegments} />
+            ) : null}
+          </span>
+        ) : null}
+      </span>
+    </button>
+  );
 
   return (
-    <span
-      data-testid={props["data-testid"] ?? "sidebar-show-more-status-icons"}
-      className={cn("inline-flex shrink-0 items-center", props.className)}
-    >
-      <SharedTooltipTrigger
-        render={
-          <span
-            role="img"
-            aria-label={tooltipLabel}
-            className="inline-flex shrink-0 items-center gap-1.5"
-          />
-        }
-        label={tooltipLabel}
-      >
-        {summary.hasNeedsInput ? (
-          <MessageCircleQuestionIcon
-            aria-hidden
-            data-show-more-needs-input
-            className={cn("size-3.5 shrink-0", RING_TONE_CLASS_NAME.needsInput)}
-          />
-        ) : null}
-        {summary.ringSegments.length > 0 ? (
-          <ShowMoreCombinedRing segments={summary.ringSegments} />
-        ) : null}
-      </SharedTooltipTrigger>
-    </span>
+    <>
+      {statusLabel ? <SharedTooltipTrigger render={button} label={statusLabel} /> : button}
+      {statusLabel ? (
+        <span id={descriptionId} className="sr-only">
+          {statusLabel}
+        </span>
+      ) : null}
+    </>
   );
 }
 
