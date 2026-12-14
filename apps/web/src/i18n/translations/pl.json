@@ -562,6 +562,7 @@
   "1b6a4a87fa8af10d": "Najpierw Gemini 4 Neon, z Claude jako modelem zapasowym.",
   "50d3f11e9a00db2f": "Najpierw Gemini 4 Neon, z Codex jako modelem zapasowym w przypadku kwalifikujących się pominięć.",
   "de32217cd8af6c57": "Odzyskiwanie koordynatora z Codex.",
+  "fa94fa92d61a8e96": "Wymaga istniejącej polityki koordynatora serwera oraz autoryzacji przełączania awaryjnego.",
   "42b1fb59c6aedd1a": "Włączony i gotowy dostawca OpenCode może przejąć niezależną bramkę PR, gdy obie role recenzji są routowane według autora.",
   "38165c545f2acdda": "Bramki PR dla kodu i standardowe wymagają weryfikacji w aktualnym katalogu na poziomie main lub wyższym. Mid wystarcza tylko dla dokumentacji. Small nie spełnia żadnego progu. Każdy dostawca będący autorem w którejkolwiek rundzie jest wykluczony.",
   "dc19b9a08c0ecf5e": "Przy current i pierwszeństwie Claude router zwalnia rezerwę 85% Neon dla poprawnej konfiguracji, nawet z rozbieżnością audytu. Nieprawidłowa konfiguracja utrzymuje rezerwę.",

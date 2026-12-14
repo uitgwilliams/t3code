@@ -5287,6 +5287,7 @@
   "1b6a4a87fa8af10d": "Gemini 4 Neon primeiro, com Claude como alternativa.",
   "50d3f11e9a00db2f": "Gemini 4 Neon primeiro, com Codex como alternativa quando o motivo para ignorá-lo atender aos requisitos.",
   "de32217cd8af6c57": "Recuperação do coordenador com Codex.",
+  "fa94fa92d61a8e96": "Exige a política de coordenador do servidor existente e a autorização de failover.",
   "42b1fb59c6aedd1a": "Um provedor OpenCode habilitado e pronto pode assumir o gate independente do PR quando ambos os papéis de revisão roteiam por autor.",
   "38165c545f2acdda": "Gates de código e padrão exigem verificação no catálogo ativo de main ou superior. Mid só atende à documentação. Small não atende a nenhum mínimo. Todos os provedores que atuaram como autores são excluídos entre rodadas.",
   "dc19b9a08c0ecf5e": "Com current e Claude em primeiro lugar, o roteador libera a reserva de 85% do Neon se a configuração for válida, inclusive se houver divergência de auditoria. Uma configuração inválida mantém a reserva.",
@@ -12743,7 +12744,6 @@
     },
     " na página de login."
   ],
-  "bf5e0a0512e5d273": "Opções elegíveis",
   "d83d08e91784e505": "Opções elegíveis indisponíveis nesta versão do roteador.",
   "abbbcfd99fa5a2c1": "Atualizando opções elegíveis para este escopo…",
   "c6c26fddb7afdcac": "Nenhuma opção elegível informada para esta função.",
@@ -12752,6 +12752,7 @@
   "8fe293a2b7bdcfe1": "Nenhum destino de camada simbólica disponível no catálogo atual.",
   "7b425a4cf6b37b8c": "Modelos fixados",
   "914fcddc83bf34a4": "Nenhum destino de modelo fixado disponível no catálogo atual.",
+  "bf5e0a0512e5d273": "Opções elegíveis",
   "2e80cfcbfbdd4ee5": "Validação de rascunho (somente leitura)",
   "a66d00372cefeffc": "Verifique uma regra candidata contra o roteador ativo sem salvar alterações.",
   "1425ee00256979db": "Estratégia",

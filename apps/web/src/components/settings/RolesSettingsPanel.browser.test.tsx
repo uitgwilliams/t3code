@@ -183,4 +183,26 @@ it("renders Gemini catalog tiers, eligible @tier and pinned options, cached avai
     },
   });
   await expect.element(screen.getByText("Draft is valid for this scope.")).toBeVisible();
+
+  await screen.rerender(
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope="project"
+      hash="#role-orchestrator"
+      data={sampleView}
+      error={null}
+      denied={true}
+      canValidateDraft={false}
+      onRefresh={vi.fn()}
+      onValidateDraft={onValidateDraft}
+      selectScope={vi.fn()}
+      selectAnchor={vi.fn()}
+    />,
+  );
+  await expect
+    .element(screen.getByText("Could not read Roles from this environment."))
+    .toBeVisible();
+  await expect
+    .element(screen.getByText("Gemini · @orchestrator → gemini-pro-orchestrator-neon"))
+    .not.toBeInTheDocument();
 });

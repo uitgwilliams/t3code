@@ -535,6 +535,7 @@
   "1b6a4a87fa8af10d": "Gemini 4 Neon primero, con Claude como alternativa.",
   "50d3f11e9a00db2f": "Gemini 4 Neon primero, con Codex como alternativa si se omite por un motivo válido.",
   "de32217cd8af6c57": "Recuperación del coordinador con Codex.",
+  "fa94fa92d61a8e96": "Requiere la política de coordinador del servidor existente y la autorización de conmutación por error.",
   "42b1fb59c6aedd1a": "Un proveedor OpenCode habilitado y listo puede asumir la revisión independiente del PR cuando ambos roles de revisión enrutan por autor.",
   "38165c545f2acdda": "Las revisiones de código y estándar requieren verificación en el catálogo activo a nivel main o superior. Mid solo sirve para documentación. Small no cumple ningún mínimo. Se excluye a todos los proveedores autores de cualquier ronda.",
   "dc19b9a08c0ecf5e": "Con current y Claude como primer orquestador, el enrutador libera la reserva del 85 % de Neon con una configuración válida, incluso si no coincide con la auditoría. Una configuración no válida mantiene la reserva activa.",

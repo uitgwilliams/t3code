@@ -5280,6 +5280,7 @@
   "1b6a4a87fa8af10d": "Gemini 4 Neon zuerst, mit Claude als Ausweichmodell.",
   "50d3f11e9a00db2f": "Gemini 4 Neon zuerst, mit Codex als Ausweichmodell bei passenden Ausschlussgründen.",
   "de32217cd8af6c57": "Koordinator-Wiederherstellung mit Codex.",
+  "fa94fa92d61a8e96": "Erfordert die bestehende Server-Koordinatorrichtlinie und Failover-Autorisierung.",
   "42b1fb59c6aedd1a": "Ein aktivierter, bereiter OpenCode-Anbieter kann das unabhängige PR-Prüfgate übernehmen, wenn beide Prüfrollen nach Autor routen.",
   "38165c545f2acdda": "Code- und Standard-PR-Prüfungen erfordern einen live verifizierten Katalog auf Stufe main oder höher. Mid genügt nur für Dokumentation. Small genügt nie. Alle Anbieter, die in einer Runde Beiträge verfasst haben, sind ausgeschlossen.",
   "dc19b9a08c0ecf5e": "Mit current und Claude an erster Stelle gibt der Router die 85-%-Neon-Reserve bei gültiger Konfiguration frei, auch bei gültiger Konfiguration mit Audit-Abweichung. Bei ungültiger Konfiguration bleibt die Reserve aktiv.",
@@ -12793,7 +12794,6 @@
     },
     " auf der Anmeldeseite ein."
   ],
-  "bf5e0a0512e5d273": "Zulässige Optionen",
   "d83d08e91784e505": "Zulässige Optionen sind in dieser Router-Version nicht verfügbar.",
   "abbbcfd99fa5a2c1": "Zulässige Optionen für diesen Bereich werden aktualisiert…",
   "c6c26fddb7afdcac": "Keine zulässigen Optionen für diese Rolle gemeldet.",
@@ -12802,6 +12802,7 @@
   "8fe293a2b7bdcfe1": "Keine symbolischen Stufenziele im aktuellen Katalog verfügbar.",
   "7b425a4cf6b37b8c": "Angeheftete Modelle",
   "914fcddc83bf34a4": "Keine angehefteten Modellziele im aktuellen Katalog verfügbar.",
+  "bf5e0a0512e5d273": "Zulässige Optionen",
   "2e80cfcbfbdd4ee5": "Entwurfsprüfung (schreibgeschützt)",
   "a66d00372cefeffc": "Prüfe eine Regelkandidatin gegen den aktiven Router, ohne Änderungen zu speichern.",
   "1425ee00256979db": "Strategie",

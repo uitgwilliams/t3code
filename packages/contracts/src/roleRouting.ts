@@ -1,4 +1,7 @@
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
+
+import { ForwardCompatibleArray } from "./baseSchemas.ts";
 
 export const CORE_ROUTING_ROLES = [
   "orchestrator",
@@ -123,6 +126,10 @@ export const RoleRoutingCatalogEntry = Schema.Struct({
   source: Schema.Literals(["live", "builtin", "unavailable"]),
   efforts: Schema.optionalKey(Schema.NullOr(Schema.Array(Effort))),
 });
+export type RoleRoutingCatalogEntry = typeof RoleRoutingCatalogEntry.Type;
+
+const isLegacyCatalogEntry = (entry: RoleRoutingCatalogEntry): boolean =>
+  (entry.provider === "codex" || entry.provider === "claude") && entry.tier !== "orchestrator";
 export const RoleRoutingProviderAvailability = Schema.Struct({
   provider: CatalogProvider,
   availability: AvailabilityStatus,
@@ -263,7 +270,7 @@ export const RoleRoutingValidateDraftResult = Schema.Union([
 ]);
 export type RoleRoutingValidateDraftResult = typeof RoleRoutingValidateDraftResult.Type;
 
-export const RoleRoutingView = Schema.Struct({
+const roleRoutingViewBaseFields = {
   snapshot: Schema.Union([
     Schema.Struct({
       status: Schema.Literal("unavailable"),
@@ -284,9 +291,6 @@ export const RoleRoutingView = Schema.Struct({
     }),
   ]),
   history: Schema.NullOr(Schema.Array(RoleRoutingHistoryEntry)),
-  catalog: Schema.NullOr(Schema.Array(RoleRoutingCatalogEntry)),
-  providerAvailability: Schema.NullOr(Schema.Array(RoleRoutingProviderAvailability)),
-  options: Schema.NullOr(RoleRoutingScopeOptions),
   ladders: Schema.NullOr(Schema.Array(RoleRoutingLadder)),
   providerSwitches: Schema.NullOr(Schema.Array(Schema.Literals(["codex", "claude"]))),
   rank: Schema.Union([
@@ -297,5 +301,67 @@ export const RoleRoutingView = Schema.Struct({
       expiresEt: Schema.String,
     }),
   ]),
+};
+
+/**
+ * Older servers omit `providerAvailability`, `options`, and `extendedCatalog`.
+ * Older clients decode `catalog` with only Codex/Claude and non-orchestrator tiers,
+ * so Gemini and `orchestrator`-tier entries travel in `extendedCatalog` on the wire.
+ * Decoded, every catalog entry lives in `catalog`, and missing new fields default to `null`.
+ */
+const RoleRoutingViewWire = Schema.Struct({
+  ...roleRoutingViewBaseFields,
+  catalog: Schema.NullOr(ForwardCompatibleArray(RoleRoutingCatalogEntry)),
+  extendedCatalog: Schema.optionalKey(ForwardCompatibleArray(RoleRoutingCatalogEntry)),
+  providerAvailability: Schema.optionalKey(
+    Schema.NullOr(ForwardCompatibleArray(RoleRoutingProviderAvailability)),
+  ),
+  options: Schema.optionalKey(Schema.NullOr(RoleRoutingScopeOptions)),
 });
+
+const RoleRoutingViewDecoded = Schema.Struct({
+  ...roleRoutingViewBaseFields,
+  catalog: Schema.NullOr(Schema.Array(RoleRoutingCatalogEntry)),
+  providerAvailability: Schema.NullOr(Schema.Array(RoleRoutingProviderAvailability)),
+  options: Schema.NullOr(RoleRoutingScopeOptions),
+});
+
+export const RoleRoutingView = RoleRoutingViewWire.pipe(
+  Schema.decodeTo(
+    Schema.toType(RoleRoutingViewDecoded),
+    SchemaTransformation.transform<
+      typeof RoleRoutingViewDecoded.Type,
+      typeof RoleRoutingViewWire.Type
+    >({
+      decode: ({ extendedCatalog, providerAvailability, options, catalog, ...rest }) => ({
+        ...rest,
+        catalog:
+          catalog === null && extendedCatalog === undefined
+            ? null
+            : [...(catalog ?? []), ...(extendedCatalog ?? [])],
+        providerAvailability: providerAvailability ?? null,
+        options: options ?? null,
+      }),
+      encode: ({ catalog, providerAvailability, options, ...rest }) => {
+        if (catalog === null) {
+          return {
+            ...rest,
+            catalog: null,
+            providerAvailability,
+            options,
+          };
+        }
+        const legacyCatalog = catalog.filter(isLegacyCatalogEntry);
+        const extendedCatalog = catalog.filter((entry) => !isLegacyCatalogEntry(entry));
+        return {
+          ...rest,
+          catalog: legacyCatalog,
+          ...(extendedCatalog.length > 0 ? { extendedCatalog } : {}),
+          providerAvailability,
+          options,
+        };
+      },
+    }),
+  ),
+);
 export type RoleRoutingView = typeof RoleRoutingView.Type;

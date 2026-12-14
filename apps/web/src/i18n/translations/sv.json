@@ -526,6 +526,7 @@
   "1b6a4a87fa8af10d": "Gemini 4 Neon först, med Claude som reserv.",
   "50d3f11e9a00db2f": "Gemini 4 Neon först, med Codex som reserv vid kvalificerade undantag.",
   "de32217cd8af6c57": "Koordinatoråterställning med Codex.",
+  "fa94fa92d61a8e96": "Kräver den befintliga serverns koordinatorpolicy och behörighet för växling vid fel.",
   "42b1fb59c6aedd1a": "En aktiverad och redo OpenCode-leverantör kan ta den oberoende PR-granskningen när båda granskningsrollerna routas efter författare.",
   "38165c545f2acdda": "Kodgranskningar och standardgranskningar av PR kräver verifiering i aktuell katalog på main eller högre. Mid räcker endast för dokumentation. Small uppfyller inga krav. Alla leverantörer som varit författare i någon omgång utesluts.",
   "dc19b9a08c0ecf5e": "Med current och Claude först frigör routern 85 % Neon-reserv när konfigurationen är giltig, även om den avviker från granskningsloggen. En ogiltig konfiguration behåller reserven.",

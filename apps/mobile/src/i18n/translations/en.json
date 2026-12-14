@@ -5203,6 +5203,7 @@
   "1b6a4a87fa8af10d": "Gemini 4 Neon first, with Claude fallback.",
   "50d3f11e9a00db2f": "Gemini 4 Neon first, with Codex fallback on qualifying skips.",
   "de32217cd8af6c57": "Codex coordinator recovery.",
+  "fa94fa92d61a8e96": "Requires the existing server coordinator policy and failover authorization.",
   "42b1fb59c6aedd1a": "An opted-in, ready OpenCode provider may supply the independent PR gate when both review roles use author-keyed routing.",
   "38165c545f2acdda": "Code and standard PR gates require live catalog verification at main tier or higher. Mid tier meets only the docs-only floor. Small tier fails every gate floor. Every authoring provider is excluded across rounds.",
   "dc19b9a08c0ecf5e": "On current with a Claude-first orchestrator, the router releases the 85% Neon reserve for a valid config, including a valid audit mismatch. An invalid config keeps the reserve armed.",
@@ -12557,7 +12558,6 @@
     },
     " on the sign-in page."
   ],
-  "bf5e0a0512e5d273": "Eligible options",
   "d83d08e91784e505": "Eligible options unavailable on this router version.",
   "abbbcfd99fa5a2c1": "Updating eligible options for this scope…",
   "c6c26fddb7afdcac": "No eligible options reported for this role.",
@@ -12566,6 +12566,7 @@
   "8fe293a2b7bdcfe1": "No symbolic tier targets available in the current catalog.",
   "7b425a4cf6b37b8c": "Pinned models",
   "914fcddc83bf34a4": "No pinned model targets available in the current catalog.",
+  "bf5e0a0512e5d273": "Eligible options",
   "2e80cfcbfbdd4ee5": "Draft validation (read-only)",
   "a66d00372cefeffc": "Check a candidate rule against the live router without saving changes.",
   "1425ee00256979db": "Strategy",

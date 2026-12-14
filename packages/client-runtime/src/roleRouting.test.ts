@@ -6,9 +6,11 @@ import {
   buildValidateDraftInput,
   draftTargetFromOption,
   formatRoleAvailability,
+  formatStrategyRequirement,
   formatValidationError,
   initialRoleDraft,
   providerAvailabilityBadges,
+  resolveRoleRoutingCache,
   roleEligibleOptions,
   rolesCatalog,
 } from "./roleRouting.ts";
@@ -215,6 +217,81 @@ describe("roleRouting presentation and draft helpers", () => {
 
     const openCode = roleEligibleOptions(r1View.options, "opencode_mechanical", t);
     expect(openCode?.pinnedTargets[0]?.detail).toContain("low, high, max");
+
+    const localizedT = ((key: string) => `[localized] ${key}`) as typeof t;
+    const localizedOrchestrator = roleEligibleOptions(r1View.options, "orchestrator", localizedT);
+    expect(localizedOrchestrator?.strategies).toEqual([
+      { id: "role-table" },
+      {
+        id: "neon-then-codex",
+        requirement:
+          "[localized] Requires the existing server coordinator policy and failover authorization.",
+      },
+    ]);
+    expect(
+      formatStrategyRequirement(
+        "codex-coordinator-recovery",
+        "Requires the existing server coordinator policy and failover authorization.",
+        localizedT,
+      ),
+    ).toBe(
+      "[localized] Requires the existing server coordinator policy and failover authorization.",
+    );
+  });
+
+  it("clears and hides cached Roles data when read permission is revoked or a read fails", () => {
+    const loaded = resolveRoleRoutingCache(null, {
+      environmentId: "env-a",
+      denied: false,
+      data: r1View,
+      error: null,
+    });
+    expect(loaded.visibleData).toBe(r1View);
+    expect(loaded.nextCache).toEqual({ environmentId: "env-a", data: r1View });
+
+    const duringScopeSwitch = resolveRoleRoutingCache(loaded.nextCache, {
+      environmentId: "env-a",
+      denied: false,
+      data: null,
+      error: null,
+    });
+    expect(duringScopeSwitch.visibleData).toBe(r1View);
+    expect(duringScopeSwitch.nextCache).toBe(loaded.nextCache);
+
+    const revoked = resolveRoleRoutingCache(loaded.nextCache, {
+      environmentId: "env-a",
+      denied: true,
+      data: null,
+      error: null,
+    });
+    expect(revoked.visibleData).toBeNull();
+    expect(revoked.nextCache).toBeNull();
+
+    const regrantedLoading = resolveRoleRoutingCache(revoked.nextCache, {
+      environmentId: "env-a",
+      denied: false,
+      data: null,
+      error: null,
+    });
+    expect(regrantedLoading.visibleData).toBeNull();
+
+    const errored = resolveRoleRoutingCache(loaded.nextCache, {
+      environmentId: "env-a",
+      denied: false,
+      data: r1View,
+      error: "Permission denied.",
+    });
+    expect(errored.visibleData).toBeNull();
+    expect(errored.nextCache).toBeNull();
+
+    const switchedEnv = resolveRoleRoutingCache(loaded.nextCache, {
+      environmentId: "env-b",
+      denied: false,
+      data: null,
+      error: null,
+    });
+    expect(switchedEnv.visibleData).toBeNull();
+    expect(switchedEnv.nextCache).toBeNull();
   });
 
   it("builds read-only validateDraft inputs and formats router validation errors", () => {

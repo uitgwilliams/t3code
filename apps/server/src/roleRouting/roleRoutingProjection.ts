@@ -283,6 +283,13 @@ export function projectValidateDraft(
     return { status: "valid", errors: [] };
   }
   if (result.exitCode !== 0) {
+    if (
+      data.error === "roles-request-invalid" &&
+      typeof data.detail === "string" &&
+      /(?:unrecognized|unknown)\s+(?:arguments?|options?):?.*--draft/i.test(data.detail)
+    ) {
+      return { status: "unavailable", reason: "router-gap-draft-validation" };
+    }
     const decoded = readValidationError({
       code: data.error,
       detail: typeof data.detail === "string" ? data.detail.slice(0, 512) : "",

@@ -320,18 +320,14 @@ describe("RoleRoutingService", () => {
   );
 
   it.effect(
-    "validates read-only drafts via uit-roles validate --draft --json and returns router errors",
+    "validates read-only drafts via only uit-roles validate --draft --json without probing capabilities",
     () =>
       Effect.gen(function* () {
+        const calls: RoleRoutingCommand[] = [];
         const payloads: string[] = [];
         const service = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
           Effect.sync(() => {
-            if (command.kind === "capabilities") {
-              return {
-                exitCode: 0,
-                stdout: { schema: 1, capabilities: ["show-read-only", "catalog-options"] },
-              };
-            }
+            calls.push(command);
             if (command.kind === "validate-draft") {
               payloads.push(command.payload);
               const parsed = JSON.parse(command.payload);
@@ -386,31 +382,68 @@ describe("RoleRoutingService", () => {
           status: "invalid",
           errors: [{ code: "roles-codex-orchestrator", detail: "@main" }],
         });
+        expect(calls.map((call) => call.kind)).toEqual(["validate-draft", "validate-draft"]);
       }),
   );
 
   it.effect(
-    "gates validateDraft behind the catalog-options capability and exposes no mutation methods",
+    "handles unsupported draft validation via cached getView capabilities or validate exit and exposes no mutations",
     () =>
       Effect.gen(function* () {
-        const calls: RoleRoutingCommand[] = [];
-        const service = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
+        const cachedCalls: RoleRoutingCommand[] = [];
+        const cachedService = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
           Effect.sync(() => {
-            calls.push(command);
+            cachedCalls.push(command);
             if (command.kind === "capabilities") {
               return { exitCode: 0, stdout: { schema: 1, capabilities: ["show-read-only"] } };
             }
             return null;
           }),
         );
-        expect(Object.keys(service).toSorted()).toEqual(["capabilities", "read", "validateDraft"]);
-        const result = yield* service.validateDraft({
+        expect(Object.keys(cachedService).toSorted()).toEqual([
+          "capabilities",
+          "read",
+          "validateDraft",
+        ]);
+        yield* cachedService.read({});
+        const callsAfterRead = cachedCalls.length;
+        const cachedResult = yield* cachedService.validateDraft({
           scope: "general",
           preset: "current",
           overrides: { worker: [{ provider: "claude", model: "@mid", effort: null }] },
         });
-        expect(result).toEqual({ status: "unavailable", reason: "router-gap-draft-validation" });
-        expect(calls.some((call) => call.kind === "validate-draft")).toBe(false);
+        expect(cachedResult).toEqual({
+          status: "unavailable",
+          reason: "router-gap-draft-validation",
+        });
+        expect(cachedCalls.slice(callsAfterRead)).toEqual([]);
+
+        const directCalls: RoleRoutingCommand[] = [];
+        const directService = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
+          Effect.sync(() => {
+            directCalls.push(command);
+            if (command.kind === "validate-draft") {
+              return {
+                exitCode: 2,
+                stdout: {
+                  error: "roles-request-invalid",
+                  detail: "unrecognized arguments: --draft",
+                },
+              };
+            }
+            return null;
+          }),
+        );
+        const directResult = yield* directService.validateDraft({
+          scope: "general",
+          preset: "current",
+          overrides: { worker: [{ provider: "claude", model: "@mid", effort: null }] },
+        });
+        expect(directResult).toEqual({
+          status: "unavailable",
+          reason: "router-gap-draft-validation",
+        });
+        expect(directCalls.map((call) => call.kind)).toEqual(["validate-draft"]);
       }),
   );
 

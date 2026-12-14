@@ -5488,6 +5488,7 @@
   "1b6a4a87fa8af10d": "Najpierw Gemini 4 Neon, z Claude jako modelem zapasowym.",
   "50d3f11e9a00db2f": "Najpierw Gemini 4 Neon, z Codex jako modelem zapasowym w przypadku kwalifikujących się pominięć.",
   "de32217cd8af6c57": "Odzyskiwanie koordynatora z Codex.",
+  "fa94fa92d61a8e96": "Wymaga istniejącej polityki koordynatora serwera oraz autoryzacji przełączania awaryjnego.",
   "42b1fb59c6aedd1a": "Włączony i gotowy dostawca OpenCode może przejąć niezależną bramkę PR, gdy obie role recenzji są routowane według autora.",
   "38165c545f2acdda": "Bramki PR dla kodu i standardowe wymagają weryfikacji w aktualnym katalogu na poziomie main lub wyższym. Mid wystarcza tylko dla dokumentacji. Small nie spełnia żadnego progu. Każdy dostawca będący autorem w którejkolwiek rundzie jest wykluczony.",
   "dc19b9a08c0ecf5e": "Przy current i pierwszeństwie Claude router zwalnia rezerwę 85% Neon dla poprawnej konfiguracji, nawet z rozbieżnością audytu. Nieprawidłowa konfiguracja utrzymuje rezerwę.",
@@ -13817,7 +13818,6 @@
     },
     " na stronie logowania."
   ],
-  "bf5e0a0512e5d273": "Dostępne opcje",
   "d83d08e91784e505": "Dostępne opcje nie są obsługiwane w tej wersji routera.",
   "abbbcfd99fa5a2c1": "Aktualizowanie dostępnych opcji dla tego zakresu…",
   "c6c26fddb7afdcac": "Brak dostępnych opcji dla tej roli.",
@@ -13826,6 +13826,7 @@
   "8fe293a2b7bdcfe1": "Brak symbolicznych celów poziomów w bieżącym katalogu.",
   "7b425a4cf6b37b8c": "Przypięte modele",
   "914fcddc83bf34a4": "Brak przypiętych celów modeli w bieżącym katalogu.",
+  "bf5e0a0512e5d273": "Dostępne opcje",
   "2e80cfcbfbdd4ee5": "Walidacja szkicu (tylko do odczytu)",
   "a66d00372cefeffc": "Sprawdź proponowaną regułę w aktywnym routerze bez zapisywania zmian.",
   "1425ee00256979db": "Strategia",

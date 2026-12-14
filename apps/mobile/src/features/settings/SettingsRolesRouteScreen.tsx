@@ -13,6 +13,7 @@ import {
   activeRouterGaps,
   buildValidateDraftInput,
   draftTargetFromOption,
+  formatStrategyRequirement,
   formatValidationError,
   initialRoleDraft,
   isOpenCodeRoutingRole,
@@ -20,6 +21,7 @@ import {
   openCodeJobs,
   providerAvailabilityBadges,
   providersOffNote,
+  resolveRoleRoutingCache,
   roleEligibleOptions,
   roleLadders,
   roleOptionKey,
@@ -30,6 +32,7 @@ import {
   rolesTiming,
   scopeLabel,
   scopeSources,
+  type CachedRoleRoutingView,
   type RoleAvailabilityBadge,
   type RoleDraftState,
   type RoleOptionPresentation,
@@ -161,7 +164,7 @@ function OptionGroup({
   );
 }
 
-function EligibleOptionsCard({
+function EligibleOptionsDetails({
   data,
   scopeId,
   roleId,
@@ -173,29 +176,17 @@ function EligibleOptionsCard({
   const gt = useGT();
   const m = useMessages();
   if (data.options === null) {
-    return (
-      <Card title={gt`Eligible options`}>
-        <Lines values={[gt`Eligible options unavailable on this router version.`]} />
-      </Card>
-    );
+    return <Lines values={[gt`Eligible options unavailable on this router version.`]} />;
   }
   if (data.options.scope !== scopeId) {
-    return (
-      <Card title={gt`Eligible options`}>
-        <Lines values={[gt`Updating eligible options for this scope…`]} />
-      </Card>
-    );
+    return <Lines values={[gt`Updating eligible options for this scope…`]} />;
   }
   const eligible = roleEligibleOptions(data.options, roleId, m);
   if (!eligible) {
-    return (
-      <Card title={gt`Eligible options`}>
-        <Lines values={[gt`No eligible options reported for this role.`]} />
-      </Card>
-    );
+    return <Lines values={[gt`No eligible options reported for this role.`]} />;
   }
   return (
-    <Card title={gt`Eligible options`}>
+    <View className="gap-3">
       {eligible.strategies.length > 0 ? (
         <View className="gap-1">
           <Text className="text-xs font-semibold uppercase text-foreground-muted">
@@ -220,6 +211,23 @@ function EligibleOptionsCard({
         items={eligible.pinnedTargets}
         emptyText={gt`No pinned model targets available in the current catalog.`}
       />
+    </View>
+  );
+}
+
+function EligibleOptionsCard({
+  data,
+  scopeId,
+  roleId,
+}: {
+  readonly data: RoleRoutingView;
+  readonly scopeId: string;
+  readonly roleId: RoleRoutingRole;
+}) {
+  const gt = useGT();
+  return (
+    <Card title={gt`Eligible options`}>
+      <EligibleOptionsDetails data={data} scopeId={scopeId} roleId={roleId} />
     </Card>
   );
 }
@@ -295,6 +303,16 @@ function ReadOnlyDraftValidatorCard({
   };
 
   const strategyChoices = roleOptions.strategies;
+  const selectedStrategyRequirement =
+    draft.mode === "strategy"
+      ? formatStrategyRequirement(
+          draft.strategy,
+          roleOptions.strategyRequirements?.[
+            draft.strategy as keyof typeof roleOptions.strategyRequirements
+          ],
+          m,
+        )
+      : undefined;
 
   return (
     <Card title={gt`Draft validation (read-only)`}>
@@ -332,15 +350,20 @@ function ReadOnlyDraftValidatorCard({
       ) : null}
 
       {draft.mode === "strategy" ? (
-        <View className="flex-row flex-wrap gap-2">
-          {strategyChoices.map((name) => (
-            <Control
-              key={name}
-              label={name}
-              selected={draft.strategy === name}
-              action={() => updateDraft({ mode: "strategy", strategy: name })}
-            />
-          ))}
+        <View className="gap-2">
+          <View className="flex-row flex-wrap gap-2">
+            {strategyChoices.map((name) => (
+              <Control
+                key={name}
+                label={name}
+                selected={draft.strategy === name}
+                action={() => updateDraft({ mode: "strategy", strategy: name })}
+              />
+            ))}
+          </View>
+          {selectedStrategyRequirement ? (
+            <Text className="text-xs text-foreground-muted">{selectedStrategyRequirement}</Text>
+          ) : null}
         </View>
       ) : (
         <View className="gap-3">
@@ -566,22 +589,16 @@ export function SettingsRolesRouteScreen({ route }: Props) {
         })
       : null,
   );
-  const [cached, setCached] = useState<{
-    readonly environmentId: EnvironmentId;
-    readonly data: RoleRoutingView;
-  } | null>(null);
-  if (
-    environment &&
-    query.data !== null &&
-    (cached === null ||
-      cached.environmentId !== environment.environmentId ||
-      cached.data !== query.data)
-  ) {
-    setCached({ environmentId: environment.environmentId, data: query.data });
+  const [cached, setCached] = useState<CachedRoleRoutingView<EnvironmentId> | null>(null);
+  const { nextCache, visibleData: data } = resolveRoleRoutingCache(cached, {
+    environmentId: environment?.environmentId ?? null,
+    denied,
+    data: query.data,
+    error: query.error,
+  });
+  if (nextCache !== cached) {
+    setCached(nextCache);
   }
-  const data =
-    query.data ??
-    (environment && cached?.environmentId === environment.environmentId ? cached.data : null);
   const selection = data && rolesSelection(data, requestedScope, params?.role);
   const scope = selection && selection.scope;
   const roles = scope ? rolesForScope(scope, data?.catalog ?? null, m) : [];
@@ -737,7 +754,7 @@ export function SettingsRolesRouteScreen({ route }: Props) {
                         <Control label={gt`Inspect role`} action={() => push({ role: item.id })} />
                       </Card>
                     ))}
-                    {jobs.length && scope ? (
+                    {jobs.length > 0 && scope ? (
                       <Card title={gt`OpenCode job roles`}>
                         {scope.source === "inherited-project" ? (
                           <Lines values={[gt`Inherited from Projects`]} />
@@ -746,6 +763,13 @@ export function SettingsRolesRouteScreen({ route }: Props) {
                           <View key={job.id} className="gap-2">
                             <Text className="font-semibold text-foreground">{job.id}</Text>
                             <Lines values={job.targets} />
+                            {data.options ? (
+                              <EligibleOptionsDetails
+                                data={data}
+                                scopeId={scope.id}
+                                roleId={job.id}
+                              />
+                            ) : null}
                           </View>
                         ))}
                       </Card>

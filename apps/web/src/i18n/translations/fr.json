@@ -540,6 +540,7 @@
   "1b6a4a87fa8af10d": "Gemini 4 Neon en priorité, avec Claude en secours.",
   "50d3f11e9a00db2f": "Gemini 4 Neon en priorité, avec repli sur Codex en cas d’exclusion répondant aux critères.",
   "de32217cd8af6c57": "Récupération du coordinateur avec Codex.",
+  "fa94fa92d61a8e96": "Nécessite la politique de coordinateur du serveur existante et l’autorisation de bascule.",
   "42b1fb59c6aedd1a": "Un fournisseur OpenCode activé et prêt peut assurer le contrôle indépendant du PR si les deux rôles de révision sont routés selon l’auteur.",
   "38165c545f2acdda": "Les contrôles de code et standard exigent une vérification du catalogue actif au niveau main ou supérieur. Mid suffit uniquement pour la documentation. Small est toujours insuffisant. Tout fournisseur auteur d’une des étapes est exclu.",
   "dc19b9a08c0ecf5e": "Avec current et Claude comme premier orchestrateur, le routeur libère la réserve Neon de 85 % si la configuration est valide, y compris en cas d’écart d’audit. Une configuration invalide maintient la réserve.",

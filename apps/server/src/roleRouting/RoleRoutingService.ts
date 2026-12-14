@@ -51,6 +51,7 @@ export interface RoleRoutingCommandOutput {
 const DRAFT_CONFIG_LIMIT_BYTES = 16 * 1024;
 const VALIDATE_STDOUT_LIMIT_BYTES = 256 * 1024;
 const COMMAND_TIMEOUT_MS = 2500;
+const CAPABILITIES_CACHE_TTL_MS = 60_000;
 const validScopeId = Schema.is(RoleRoutingScopeId);
 
 function commandArgs(command: RoleRoutingCommand): readonly [string, ...string[]] | null {
@@ -292,16 +293,23 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     const now = yield* Clock.currentTimeMillis;
     return verifyRank(raw, yield* runJson({ kind: "rank-receipt" }), now / 1000);
   });
-  const readRouterCapabilities = runJson({ kind: "capabilities" }).pipe(
-    Effect.map((value) => {
-      const { schema, capabilities } = record(value);
-      const list = schema === 1 && Array.isArray(capabilities) ? capabilities : [];
-      return {
-        snapshotRead: list.includes("show-read-only"),
-        catalogOptions: list.includes("catalog-options"),
-      };
-    }),
-  );
+  let cachedCatalogOptions: { readonly supported: boolean; readonly expiresAt: number } | null =
+    null;
+  const readRouterCapabilities = Effect.gen(function* () {
+    const value = yield* runJson({ kind: "capabilities" });
+    const { schema, capabilities } = record(value);
+    const list = schema === 1 && Array.isArray(capabilities) ? capabilities : [];
+    const result = {
+      snapshotRead: list.includes("show-read-only"),
+      catalogOptions: list.includes("catalog-options"),
+    };
+    const now = yield* Clock.currentTimeMillis;
+    cachedCatalogOptions = {
+      supported: result.catalogOptions,
+      expiresAt: now + CAPABILITIES_CACHE_TTL_MS,
+    };
+    return result;
+  });
   const readCatalog = (withAvailability: boolean) =>
     runJson({ kind: "catalog", withAvailability }).pipe(
       Effect.map((value) => ({
@@ -393,8 +401,12 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
   const validateDraft = Effect.fn("RoleRoutingService.validateDraft")(function* (
     input: RoleRoutingValidateDraftInput,
   ): Effect.fn.Return<RoleRoutingValidateDraftResult> {
-    const routerCaps = yield* readRouterCapabilities;
-    if (!routerCaps.catalogOptions) {
+    const now = yield* Clock.currentTimeMillis;
+    if (
+      cachedCatalogOptions !== null &&
+      cachedCatalogOptions.expiresAt > now &&
+      !cachedCatalogOptions.supported
+    ) {
       return { status: "unavailable", reason: "router-gap-draft-validation" };
     }
     const payload = serializeDraftConfig(input);
@@ -405,7 +417,14 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
       };
     }
     const output = yield* readCommand({ kind: "validate-draft", payload });
-    return projectValidateDraft(output);
+    const result = projectValidateDraft(output);
+    if (result.status === "unavailable" && result.reason === "router-gap-draft-validation") {
+      cachedCatalogOptions = {
+        supported: false,
+        expiresAt: now + CAPABILITIES_CACHE_TTL_MS,
+      };
+    }
+    return result;
   });
   return RoleRoutingService.of({ capabilities, read, validateDraft });
 });

@@ -13,6 +13,7 @@ import {
   activeRouterGaps,
   buildValidateDraftInput,
   draftTargetFromOption,
+  formatStrategyRequirement,
   formatValidationError,
   initialRoleDraft,
   isOpenCodeRoutingRole,
@@ -20,6 +21,7 @@ import {
   openCodeJobs,
   providerAvailabilityBadges,
   providersOffNote,
+  resolveRoleRoutingCache,
   roleEligibleOptions,
   roleLadders,
   roleOptionKey,
@@ -30,6 +32,7 @@ import {
   rolesTiming,
   scopeLabel,
   scopeSources,
+  type CachedRoleRoutingView,
   type RoleAvailabilityBadge,
   type RoleDraftState,
   type RoleOptionPresentation,
@@ -361,6 +364,16 @@ function ReadOnlyDraftValidator({
   const strategyChoices = roleOptions.strategies;
   const currentStrategyMissing =
     draft.mode === "strategy" && !strategyChoices.includes(draft.strategy as never);
+  const selectedStrategyRequirement =
+    draft.mode === "strategy"
+      ? formatStrategyRequirement(
+          draft.strategy,
+          roleOptions.strategyRequirements?.[
+            draft.strategy as keyof typeof roleOptions.strategyRequirements
+          ],
+          m,
+        )
+      : undefined;
 
   return (
     <section className="space-y-3 rounded-lg border border-border/80 bg-muted/20 p-3">
@@ -422,16 +435,8 @@ function ReadOnlyDraftValidator({
               ))}
             </select>
           </label>
-          {roleOptions.strategyRequirements?.[
-            draft.strategy as keyof typeof roleOptions.strategyRequirements
-          ] ? (
-            <p className="text-xs text-muted-foreground">
-              {
-                roleOptions.strategyRequirements[
-                  draft.strategy as keyof typeof roleOptions.strategyRequirements
-                ]
-              }
-            </p>
+          {selectedStrategyRequirement ? (
+            <p className="text-xs text-muted-foreground">{selectedStrategyRequirement}</p>
           ) : null}
         </div>
       ) : (
@@ -753,7 +758,7 @@ export function RolesSettingsContent(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
-  const data = props.data;
+  const data = props.denied ? null : props.data;
   const hash = props.hash.replace(/^#/, "");
   const requestedRole = hash.startsWith("role-") ? hash.slice(5) : undefined;
   const selection = data && rolesSelection(data, props.requestedScope, requestedRole);
@@ -984,17 +989,16 @@ export function RolesSettingsPanel(props: {
         }),
     m,
   );
-  const [cached, setCached] = useState<{
-    readonly environmentId: EnvironmentId;
-    readonly data: RoleRoutingView;
-  } | null>(null);
-  if (
-    query.data !== null &&
-    (cached === null || cached.environmentId !== props.environmentId || cached.data !== query.data)
-  ) {
-    setCached({ environmentId: props.environmentId, data: query.data });
+  const [cached, setCached] = useState<CachedRoleRoutingView<EnvironmentId> | null>(null);
+  const { nextCache, visibleData: data } = resolveRoleRoutingCache(cached, {
+    environmentId: props.environmentId,
+    denied,
+    data: query.data,
+    error: query.error,
+  });
+  if (nextCache !== cached) {
+    setCached(nextCache);
   }
-  const data = query.data ?? (cached?.environmentId === props.environmentId ? cached.data : null);
   return (
     <RolesSettingsContent
       environmentLabel={props.environmentLabel}

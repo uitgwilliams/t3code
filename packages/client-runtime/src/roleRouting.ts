@@ -189,6 +189,64 @@ const coordinatorAssignments: Readonly<Partial<Record<string, string>>> = {
   "codex-coordinator-recovery": msg("Codex coordinator recovery."),
 };
 
+const COORDINATOR_POLICY_REQUIREMENT_TEXT =
+  "Requires the existing server coordinator policy and failover authorization.";
+const coordinatorPolicyRequirement = msg(
+  "Requires the existing server coordinator policy and failover authorization.",
+);
+const strategyRequirementLabels: Readonly<Partial<Record<string, string>>> = {
+  "neon-then-codex": coordinatorPolicyRequirement,
+  "codex-coordinator-recovery": coordinatorPolicyRequirement,
+};
+
+export function formatStrategyRequirement(
+  strategyId: string,
+  rawRequirement: string | undefined,
+  t: M,
+): string | undefined {
+  if (rawRequirement === undefined) return undefined;
+  const known =
+    strategyRequirementLabels[strategyId] ??
+    (rawRequirement === COORDINATOR_POLICY_REQUIREMENT_TEXT
+      ? coordinatorPolicyRequirement
+      : undefined);
+  return known !== undefined ? t(known) : rawRequirement;
+}
+
+export interface CachedRoleRoutingView<EnvId extends string = string> {
+  readonly environmentId: EnvId;
+  readonly data: RoleRoutingView;
+}
+
+export function resolveRoleRoutingCache<EnvId extends string>(
+  previous: CachedRoleRoutingView<EnvId> | null,
+  state: {
+    readonly environmentId: EnvId | null;
+    readonly denied: boolean;
+    readonly data: RoleRoutingView | null;
+    readonly error: string | null;
+  },
+): {
+  readonly nextCache: CachedRoleRoutingView<EnvId> | null;
+  readonly visibleData: RoleRoutingView | null;
+} {
+  if (state.environmentId === null || state.denied || state.error !== null) {
+    return { nextCache: null, visibleData: null };
+  }
+  if (state.data !== null) {
+    const nextCache =
+      previous !== null &&
+      previous.environmentId === state.environmentId &&
+      previous.data === state.data
+        ? previous
+        : { environmentId: state.environmentId, data: state.data };
+    return { nextCache, visibleData: state.data };
+  }
+  const sameEnv =
+    previous !== null && previous.environmentId === state.environmentId ? previous : null;
+  return { nextCache: sameEnv, visibleData: sameEnv?.data ?? null };
+}
+
 const reviewRoutes = [
   msg(
     "An opted-in, ready OpenCode provider may supply the independent PR gate when both review roles use author-keyed routing.",
@@ -480,7 +538,7 @@ export function roleEligibleOptions(
   return {
     scope: options.scope,
     strategies: roleOptions.strategies.map((id) => {
-      const requirement = requirements?.[id];
+      const requirement = formatStrategyRequirement(id, requirements?.[id], t);
       return requirement !== undefined ? { id, requirement } : { id };
     }),
     tierTargets: roleOptions.targets.filter((target) => target.kind === "tier").map(formatOption),
