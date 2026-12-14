@@ -154,34 +154,32 @@ it.effect("reads only new step usage and advances the cursor after a wire-settle
     using database = new NodeSqlite.DatabaseSync(path.join(conversations, `${sessionId}.db`));
     database.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)");
     const append = database.prepare("INSERT INTO steps VALUES (?, ?)");
-    // Step usage field 9 plus retry usage nested at 28 -> 2.
+    // Antigravity repeats the same response in step usage (9) and retry usage (28 -> 2).
+    const usage = Uint8Array.of(0x10, 20, 0x18, 8, 0x48, 3, 0x5a, 1, 0x61);
     const metadata = Uint8Array.of(
       0x4a,
-      6,
-      0x10,
-      20,
-      0x18,
-      8,
-      0x48,
-      3,
+      usage.length,
+      ...usage,
       0xe2,
       1,
-      4,
+      usage.length + 2,
       0x12,
-      2,
-      0x10,
-      5,
+      usage.length,
+      ...usage,
     );
-    append.run(0, metadata);
+    const olderMetadata = Uint8Array.of(0x4a, 2, 0x10, 99);
+    append.run(0, olderMetadata);
     const watch = makeAntigravityTurnUsageReader(profile);
     const normal = yield* watch(sessionId, false);
-    append.run(1, metadata);
+    append.run(1, olderMetadata);
     assert.isUndefined(yield* normal(true));
 
     append.run(2, metadata);
     const wake = yield* watch(sessionId, true);
-    assert.include(yield* wake(false), {
-      inputTokens: 25,
+    const wakeUsage = yield* wake(false);
+    assert.isFalse(wakeUsage?.partial);
+    assert.include(wakeUsage?.usage, {
+      inputTokens: 20,
       outputTokens: 8,
       thoughtTokens: 3,
     });
@@ -191,6 +189,15 @@ it.effect("reads only new step usage and advances the cursor after a wire-settle
     assert.isUndefined(yield* nextWake(false));
     const empty = yield* watch(sessionId, true);
     assert.isUndefined(yield* empty(false));
+
+    const reopened = makeAntigravityTurnUsageReader(profile);
+    append.run(4, olderMetadata);
+    const wakeWithoutCursor = yield* reopened(sessionId, true);
+    append.run(5, metadata);
+    append.run(6, metadata);
+    const recovered = yield* wakeWithoutCursor(false);
+    assert.isTrue(recovered?.partial);
+    assert.equal(recovered?.usage.inputTokens, 20);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

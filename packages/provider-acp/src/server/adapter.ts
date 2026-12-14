@@ -495,7 +495,9 @@ type AcpPromptOutcomeCheck = (
 
 type AcpTurnUsageReader = (
   useWireUsage: boolean,
-) => Effect.Effect<EffectAcpSchema.Usage | undefined>;
+) => Effect.Effect<
+  { readonly usage: EffectAcpSchema.Usage; readonly partial: boolean } | undefined
+>;
 
 export interface AcpApprovalPresentation {
   readonly requestKind?: ProviderRequestKind;
@@ -11292,7 +11294,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? undefined
               : yield* flavor.executedModel(context.nativeThreadId);
           const usage = acpPerTurnPromptUsage(
-            nativeUsage ?? context.promptUsage,
+            nativeUsage?.usage ?? context.promptUsage,
             context.subagents.size > 0,
             settledStatus,
             flavor.geminiPromptUsage,
@@ -11307,7 +11309,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(executedModel === undefined ? {} : { model: executedModel }),
             turnTokenUsage: {
               ...usage,
-              ...(incompleteWireUsage ? { usageStatus: "partial" } : {}),
+              ...(nativeUsage?.partial || incompleteWireUsage ? { usageStatus: "partial" } : {}),
               ...(executedModel === undefined ? {} : { models: [executedModel] }),
             },
           };

@@ -414,16 +414,14 @@ function usageAfter(
   let thoughtTokens = 0;
   const rows = database
     .prepare("SELECT metadata FROM steps WHERE idx > ? AND idx <= ? AND metadata IS NOT NULL")
-    .iterate(startIndex, endIndex);
-  for (const { metadata } of rows) {
-    if (!(metadata instanceof Uint8Array)) throw new Error("Invalid Antigravity step metadata");
-    for (const usage of decodeAntigravityStepUsage(metadata)) {
-      inputTokens += usage.uncachedInputTokens + usage.cacheCreationTokens;
-      outputTokens += usage.outputTokens;
-      cachedReadTokens += usage.cachedInputTokens;
-      cachedWriteTokens += usage.cacheCreationTokens;
-      thoughtTokens += usage.reasoningTokens;
-    }
+    .iterate(startIndex, endIndex)
+    .map(({ metadata }) => metadata);
+  for (const usage of decodeAntigravityStepUsage(rows)) {
+    inputTokens += usage.uncachedInputTokens + usage.cacheCreationTokens;
+    outputTokens += usage.outputTokens;
+    cachedReadTokens += usage.cachedInputTokens;
+    cachedWriteTokens += usage.cacheCreationTokens;
+    thoughtTokens += usage.reasoningTokens;
   }
   const totalTokens = inputTokens + cachedReadTokens + outputTokens;
   return totalTokens === 0
@@ -481,7 +479,9 @@ export function makeAntigravityTurnUsageReader(profileDirectory: string) {
       }).pipe(Effect.orElseSucceed(() => undefined));
       if (result === undefined) return undefined;
       lastEndBySession.set(sessionId, { ...after, index: result.index });
-      return result.usage;
+      return result.usage === undefined
+        ? undefined
+        : { usage: result.usage, partial: continuation && previous === undefined };
     });
   });
 }
