@@ -8,7 +8,10 @@ import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
-import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import {
+  makeAntigravityTurnUsageReader,
+  watchAntigravityPromptOutcome,
+} from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
@@ -139,6 +142,57 @@ const reusable = (failure: OrchestrationV2ProviderFailure) =>
   ({ failure, threadDisposition: "reusable" }) as const;
 const failureOf = <A>(outcome: A | "completed") =>
   outcome === "completed" ? assert.fail("expected no completed outcome") : outcome;
+
+it.effect("reads only new step usage and advances the cursor after a wire-settled turn", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const profile = yield* fs.makeTempDirectoryScoped();
+    const conversations = path.join(profile, "antigravity-acp", "conversations");
+    yield* fs.makeDirectory(conversations, { recursive: true });
+    const sessionId = "usage-test";
+    using database = new NodeSqlite.DatabaseSync(path.join(conversations, `${sessionId}.db`));
+    database.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)");
+    const append = database.prepare("INSERT INTO steps VALUES (?, ?)");
+    // Step usage field 9 plus retry usage nested at 28 -> 2.
+    const metadata = Uint8Array.of(
+      0x4a,
+      6,
+      0x10,
+      20,
+      0x18,
+      8,
+      0x48,
+      3,
+      0xe2,
+      1,
+      4,
+      0x12,
+      2,
+      0x10,
+      5,
+    );
+    append.run(0, metadata);
+    const watch = makeAntigravityTurnUsageReader(profile);
+    const normal = yield* watch(sessionId, false);
+    append.run(1, metadata);
+    assert.isUndefined(yield* normal(true));
+
+    append.run(2, metadata);
+    const wake = yield* watch(sessionId, true);
+    assert.include(yield* wake(false), {
+      inputTokens: 25,
+      outputTokens: 8,
+      thoughtTokens: 3,
+    });
+
+    const nextWake = yield* watch(sessionId, true);
+    append.run(3, null);
+    assert.isUndefined(yield* nextWake(false));
+    const empty = yield* watch(sessionId, true);
+    assert.isUndefined(yield* empty(false));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 describe("watchAntigravityPromptOutcome", () => {
   it.effect("fails only turns whose own steps end in an upstream error", () =>

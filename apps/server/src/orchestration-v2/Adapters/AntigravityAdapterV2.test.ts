@@ -5614,7 +5614,11 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
   const writePlannerStep = (
     databasePath: string,
     index: number,
-    options?: { readonly status?: number; readonly withToolCall?: boolean },
+    options?: {
+      readonly status?: number;
+      readonly withToolCall?: boolean;
+      readonly usage?: ReadonlyArray<readonly [field: number, tokens: number]>;
+    },
   ) => {
     const varint = (value: number) => {
       const bytes: number[] = [];
@@ -5639,11 +5643,25 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
     const database = new NodeSqlite.DatabaseSync(databasePath);
     try {
       database.exec(
-        "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+        "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB, metadata BLOB)",
       );
       database
-        .prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?)")
-        .run(index, 15, options?.status ?? 3, 0, protoField(20, body));
+        .prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?)")
+        .run(
+          index,
+          15,
+          options?.status ?? 3,
+          0,
+          protoField(20, body),
+          options?.usage === undefined
+            ? null
+            : protoField(
+                9,
+                Buffer.concat(
+                  options.usage.flatMap(([field, tokens]) => [varint(field << 3), varint(tokens)]),
+                ),
+              ),
+        );
     } finally {
       database.close();
     }
@@ -5864,9 +5882,9 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
   // regression: #53466 agy 1.5.15+ holds session/prompt open behind a running non-daemon
   // run_command even after PLANNER_RESPONSE DONE; detach the command as awaited background work
   // so queued turns run without cancelling or restarting agy, and wake when it finishes.
-  it.effect(
-    "detaches a running background command after reply end so queued turns run and its completion wakes",
-    () =>
+  it.effect.each([{ steered: false }, { steered: true }])(
+    "detaches a running background command, then runs queued turns and a wake (steered: $steered)",
+    ({ steered }) =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -5874,10 +5892,13 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
         const conversations = path.join(profile, "antigravity-acp", "conversations");
         yield* fileSystem.makeDirectory(conversations, { recursive: true });
         const databasePath = path.join(conversations, "mock-session-1.db");
+        writePlannerStep(databasePath, 0, { usage: [[2, 9999]] });
 
         const turn2UsageSent = yield* Deferred.make<void>();
         const {
           session,
+          providerThread,
+          threadId,
           command,
           usage,
           offers,
@@ -5896,13 +5917,32 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
           {
             profileDirectory: profile,
             skipInitialUsage: true,
-            onSteerPrompt: ({ send: sendUpdate }) =>
+            ...(steered
+              ? {
+                  firstPromptEnd: Effect.succeed({
+                    stopReason: "end_turn",
+                    usage: {
+                      totalTokens: 125,
+                      inputTokens: 80,
+                      outputTokens: 5,
+                      cachedReadTokens: 40,
+                    },
+                  }),
+                }
+              : {}),
+            onSteerPrompt: ({ attempt, send: sendUpdate }) =>
               Effect.gen(function* () {
+                if (steered && attempt === 1) return undefined;
                 yield* sendUpdate({
                   sessionUpdate: "agent_message_chunk",
                   content: { type: "text", text: "Queued check-in answered." },
                 });
-                writePlannerStep(databasePath, 1, { status: 3 });
+                writePlannerStep(databasePath, 3, {
+                  usage: [
+                    [2, 90],
+                    [3, 9],
+                  ],
+                });
                 yield* sendUpdate({
                   sessionUpdate: "usage_update",
                   used: 9000,
@@ -5927,8 +5967,48 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
             event.turnItem.nativeItemRef?.nativeId === command.toolCallId,
         );
         assert.isDefined(originalCommandItem);
-        writePlannerStep(databasePath, 0, { status: 3 });
+        writePlannerStep(databasePath, 1, {
+          usage: [
+            [2, 80],
+            [3, 5],
+            [4, 10],
+            [5, 40],
+            [9, 2],
+          ],
+        });
         yield* send(usage);
+        if (steered) {
+          const startedTurn = beforeDetach.find((event) => event.type === "provider_turn.updated");
+          assert.isDefined(startedTurn);
+          yield* session.steerTurn({
+            threadId,
+            runId: RunId.make("run-antigravity-wake-1"),
+            providerThread,
+            providerTurnId: startedTurn.providerTurn.id,
+            message: {
+              messageId: MessageId.make("message-antigravity-steer"),
+              text: "Check the fetch status too.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          });
+          yield* Queue.take(promptCallbacks);
+          yield* send({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "The fetch is still running." },
+          });
+          writePlannerStep(databasePath, 2, {
+            usage: [
+              [2, 200],
+              [3, 30],
+              [4, 20],
+              [5, 100],
+              [9, 8],
+            ],
+          });
+          yield* send(usage);
+        }
         yield* TestClock.adjust("5 seconds");
         yield* send({
           sessionUpdate: "tool_call_update",
@@ -5942,7 +6022,7 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
         assert.equal(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status, "completed");
         assert.equal(cancels(), 0, "detaching a running command must not send session/cancel");
         assert.isTrue(
-          yield* Deferred.isDone(prompts[0]!.released!),
+          yield* Deferred.isDone(prompts.at(-1)!.released!),
           "turn 1 must release foregroundIdle so queued turns can send",
         );
         const commandAtTurn1End = turn1Events.findLast(
@@ -5982,8 +6062,8 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
         const turn2Terminal = turn2Events.at(-1);
         assert.equal(turn2Terminal?.type === "turn.terminal" && turn2Terminal.status, "completed");
         assert.equal(cancels(), 0);
-        assert.lengthOf(prompts, 2);
-        assert.isTrue(yield* Deferred.isDone(prompts[1]!.released!));
+        assert.lengthOf(prompts, steered ? 3 : 2);
+        assert.isTrue(yield* Deferred.isDone(prompts.at(-1)!.released!));
         assert.isTrue(yield* session.hasPendingBackgroundWork!);
         const threadAtTurn2End = turn2Events.findLast(
           (event) => event.type === "provider_thread.updated",
@@ -6021,14 +6101,26 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
         );
         assert.lengthOf(offers, 1);
         yield* offers[0]!.dispatchIfCurrent!(Effect.void);
-        yield* startTurn(3, true);
-        // Model takes 8 s before streaming its wake reply; continuation must wait past the 3 s debounce.
-        yield* TestClock.adjust("8 seconds");
+        if (!steered) {
+          yield* startTurn(3, true);
+          // Model takes 8 s before streaming its wake reply; continuation must wait past the 3 s debounce.
+          yield* TestClock.adjust("8 seconds");
+        }
+        writePlannerStep(databasePath, 4, {
+          usage: [
+            [2, 55],
+            [3, 12],
+            [4, 3],
+            [5, 20],
+            [9, 4],
+          ],
+        });
         yield* send({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "Background fetch succeeded." },
         });
         yield* send(usage);
+        if (steered) yield* startTurn(3, true);
         yield* TestClock.adjust("3 seconds");
         const turn3Events = yield* throughTerminal;
         const turn3Terminal = turn3Events.at(-1);
@@ -6048,6 +6140,44 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
         yield* Queue.take(promptCallbacks);
         yield* Queue.take(promptCallbacks);
         assert.isFalse(yield* session.hasPendingBackgroundWork!);
+        const finishedUsage = (events: typeof turn1Events) =>
+          events.findLast((event) => event.type === "provider_turn.updated")?.providerTurn
+            .turnTokenUsage;
+        assert.deepEqual(
+          [finishedUsage(turn1Events), finishedUsage(turn2Events), finishedUsage(turn3Events)],
+          [
+            {
+              usageScope: "main_agent",
+              usageStatus: "complete",
+              hasSubagents: false,
+              inputTokens: steered ? 450 : 130,
+              outputTokens: steered ? 35 : 5,
+              cachedInputTokens: steered ? 140 : 40,
+              cacheCreationTokens: steered ? 30 : 10,
+              reasoningTokens: steered ? 10 : 2,
+            },
+            {
+              usageScope: "main_agent",
+              usageStatus: "complete",
+              hasSubagents: false,
+              inputTokens: 90,
+              outputTokens: 9,
+              cachedInputTokens: 0,
+              cacheCreationTokens: 0,
+              reasoningTokens: 0,
+            },
+            {
+              usageScope: "main_agent",
+              usageStatus: "complete",
+              hasSubagents: false,
+              inputTokens: 78,
+              outputTokens: 12,
+              cachedInputTokens: 20,
+              cacheCreationTokens: 3,
+              reasoningTokens: 4,
+            },
+          ],
+        );
       }).pipe(Effect.provide(layerSession)),
   );
 

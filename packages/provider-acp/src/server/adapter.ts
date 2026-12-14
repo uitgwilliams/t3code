@@ -493,6 +493,10 @@ type AcpPromptOutcomeCheck = (
   options?: { readonly retired?: boolean },
 ) => Effect.Effect<AcpPromptOutcomeFailure | "completed" | undefined>;
 
+type AcpTurnUsageReader = (
+  useWireUsage: boolean,
+) => Effect.Effect<EffectAcpSchema.Usage | undefined>;
+
 export interface AcpApprovalPresentation {
   readonly requestKind?: ProviderRequestKind;
   readonly prompt?: string;
@@ -852,6 +856,11 @@ export interface AcpAdapterV2Flavor {
   readonly hasPendingReply?: (sessionId: string) => Effect.Effect<boolean>;
   /** The model the agent ran the session's latest reply on, when ACP does not report it. */
   readonly executedModel?: (sessionId: string) => Effect.Effect<string | undefined>;
+  /** Opens a per-session usage reader that can account for turns without a full prompt response. */
+  readonly makeTurnUsageReader?: () => (
+    sessionId: string,
+    continuation: boolean,
+  ) => Effect.Effect<AcpTurnUsageReader>;
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
   /** Interrupt the local prompt fiber before `session/cancel` (Grok wedged prompts). */
   readonly interruptPromptOnCancel?: boolean;
@@ -2219,6 +2228,9 @@ interface ActiveAcpTurn {
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
   promptUsage: EffectAcpSchema.Usage | undefined;
+  promptUsageSamples: number;
+  readonly isContinuationTurn: boolean;
+  readonly readTurnUsage: AcpTurnUsageReader | undefined;
   backgroundFinalizeGeneration: number;
   unsettledReplyVerifyGeneration: number;
   unsettledReplyVerifyFiber: Fiber.Fiber<void> | undefined;
@@ -2851,6 +2863,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
     openSession: Effect.fn("AcpAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
         const sessionScope = yield* Effect.scope;
+        const watchTurnUsage = flavor.makeTurnUsageReader?.();
         let itemIdentityVersion: 2 | undefined =
           input.initialProviderItemIdentityVersion ??
           (input.initialNativeThreadId === undefined ? 2 : undefined);
@@ -11031,18 +11044,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(context.tokenUsage === undefined && context.tokenUsageCleared === true
               ? { tokenUsageCleared: true as const }
               : {}),
-            ...(status === "running" || status === "pending"
-              ? {}
-              : {
-                  // The prompt tap only captures usage for flavors that declared
-                  // per-turn counters, so undeclared agents stay unavailable here.
-                  turnTokenUsage: acpPerTurnPromptUsage(
-                    context.promptUsage,
-                    context.subagents.size > 0,
-                    status,
-                    flavor.geminiPromptUsage,
-                  ),
-                }),
           };
         }
 
@@ -11194,6 +11195,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const threadDisposition = options?.threadDisposition ?? "reusable";
           context.finalizedStatus = settledStatus;
           context.finalized = true;
+          const useWireUsage =
+            !context.isContinuationTurn &&
+            context.promptUsage !== undefined &&
+            context.promptUsageSamples === context.promptSequence;
+          const nativeUsage = yield* context.readTurnUsage?.(useWireUsage) ?? Effect.undefined;
           yield* cancelUnsettledReplyVerification(context);
           const watchdog = context.inactivityWatchdog;
           context.inactivityWatchdog = undefined;
@@ -11285,19 +11291,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             flavor.executedModel === undefined
               ? undefined
               : yield* flavor.executedModel(context.nativeThreadId);
-          const settledTurn = providerTurnPayload(context, settledStatus, now);
-          const turn: OrchestrationV2ProviderTurn =
-            executedModel === undefined
-              ? settledTurn
-              : {
-                  ...settledTurn,
-                  model: executedModel,
-                  ...(settledTurn.turnTokenUsage === undefined
-                    ? {}
-                    : {
-                        turnTokenUsage: { ...settledTurn.turnTokenUsage, models: [executedModel] },
-                      }),
-                };
+          const usage = acpPerTurnPromptUsage(
+            nativeUsage ?? context.promptUsage,
+            context.subagents.size > 0,
+            settledStatus,
+            flavor.geminiPromptUsage,
+          );
+          const incompleteWireUsage =
+            context.readTurnUsage !== undefined &&
+            !useWireUsage &&
+            nativeUsage === undefined &&
+            context.promptUsage !== undefined;
+          const turn: OrchestrationV2ProviderTurn = {
+            ...providerTurnPayload(context, settledStatus, now),
+            ...(executedModel === undefined ? {} : { model: executedModel }),
+            turnTokenUsage: {
+              ...usage,
+              ...(incompleteWireUsage ? { usageStatus: "partial" } : {}),
+              ...(executedModel === undefined ? {} : { models: [executedModel] }),
+            },
+          };
           yield* emitProviderEvent({
             type: "provider_turn.updated",
             driver,
@@ -12097,8 +12110,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             // response must not flip a settled turn.
             Effect.tap((result) =>
               Effect.suspend(() => {
-                if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
+                if (
+                  flavor.reportsPerTurnPromptUsage === true &&
+                  !context.finalized &&
+                  result.usage != null
+                ) {
                   context.promptUsage = addAcpUsage(context.promptUsage, result.usage);
+                  context.promptUsageSamples += 1;
                 }
                 return superseded()
                   ? Effect.void
@@ -12646,6 +12664,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
+              promptUsageSamples: 0,
+              isContinuationTurn,
+              readTurnUsage: yield* (
+                watchTurnUsage?.(requestedSessionId, isContinuationTurn) ?? Effect.undefined
+              ),
               backgroundFinalizeGeneration: 0,
               unsettledReplyVerifyGeneration: 0,
               unsettledReplyVerifyFiber: undefined,

@@ -22,6 +22,7 @@ const STAT_CONCURRENCY = 32;
 const ROOT_FIELDS: ReadonlySet<number> = new Set([1]);
 const GEN_FIELDS: ReadonlySet<number> = new Set([3, 4, 9, 17, 19, 21]);
 const STEP_FIELDS: ReadonlySet<number> = new Set([1, 8, 9, 24, 28]);
+const STEP_USAGE_FIELDS: ReadonlySet<number> = new Set([9, 28]);
 const STEP_MODEL_FIELDS: ReadonlySet<number> = new Set([1, 8, 12]);
 const USAGE_FIELDS: ReadonlySet<number> = new Set([1, 2, 3, 4, 5, 7, 9, 10, 11, 12]);
 const RETRY_FIELDS: ReadonlySet<number> = new Set([2]);
@@ -229,13 +230,7 @@ interface Metadata {
   usages: Fields[];
 }
 
-function metadata(bytes: Uint8Array, step: boolean): Metadata {
-  const root = fields(bytes, step ? STEP_FIELDS : ROOT_FIELDS);
-  if (!step && bytesAt(root, 1) === undefined) {
-    throw new Error("Missing Antigravity generation metadata");
-  }
-  const data = step ? root : nested(root, 1, GEN_FIELDS);
-  const model = step ? nested(data, 24, STEP_MODEL_FIELDS) : data;
+function metadataUsages(data: Fields, step: boolean) {
   const usage = bytesAt(data, step ? 9 : 4);
   // Copy the usage bytes: subarrays kept in usages would hold each row's whole blob alive.
   const primaryUsage = usage === undefined ? undefined : fields(usage.slice(), USAGE_FIELDS);
@@ -245,6 +240,40 @@ function metadata(bytes: Uint8Array, step: boolean): Metadata {
     const retryUsage = bytesAt(fields(retry, RETRY_FIELDS), 2);
     if (retryUsage !== undefined) usages.push(fields(retryUsage.slice(), USAGE_FIELDS));
   }
+  return { primaryUsage, usages };
+}
+
+function usageTokens(usage: Fields): UsageRecord["totals"] {
+  const outputTokens = Math.max(numberAt(usage, 3), numberAt(usage, 9) + numberAt(usage, 10));
+  return {
+    uncachedInputTokens: numberAt(usage, 2),
+    cachedInputTokens: numberAt(usage, 5),
+    cacheCreationTokens: numberAt(usage, 4),
+    outputTokens,
+    reasoningTokens: Math.min(outputTokens, numberAt(usage, 9)),
+  };
+}
+
+const hasUsageTokens = (totals: UsageRecord["totals"]) =>
+  totals.uncachedInputTokens +
+    totals.cachedInputTokens +
+    totals.cacheCreationTokens +
+    totals.outputTokens >
+  0;
+
+export function decodeAntigravityStepUsage(bytes: Uint8Array) {
+  const { usages } = metadataUsages(fields(bytes, STEP_USAGE_FIELDS), true);
+  return usages.map(usageTokens).filter(hasUsageTokens);
+}
+
+function metadata(bytes: Uint8Array, step: boolean): Metadata {
+  const root = fields(bytes, step ? STEP_FIELDS : ROOT_FIELDS);
+  if (!step && bytesAt(root, 1) === undefined) {
+    throw new Error("Missing Antigravity generation metadata");
+  }
+  const data = step ? root : nested(root, 1, GEN_FIELDS);
+  const model = step ? nested(data, 24, STEP_MODEL_FIELDS) : data;
+  const { primaryUsage, usages } = metadataUsages(data, step);
   const names = [textAt(model, step ? 12 : 19), textAt(model, step ? 8 : 21)].map(modelName);
   return {
     model:
@@ -440,22 +469,8 @@ function usageCandidates(
             : generation && matches(generation)
               ? generation.model
               : "";
-        const outputTokens = Math.max(numberAt(usage, 3), numberAt(usage, 9) + numberAt(usage, 10));
-        const totals = {
-          uncachedInputTokens: numberAt(usage, 2),
-          cachedInputTokens: numberAt(usage, 5),
-          cacheCreationTokens: numberAt(usage, 4),
-          outputTokens,
-          reasoningTokens: Math.min(outputTokens, numberAt(usage, 9)),
-        };
-        if (
-          totals.uncachedInputTokens +
-            totals.cachedInputTokens +
-            totals.cacheCreationTokens +
-            outputTokens ===
-          0
-        )
-          continue;
+        const totals = usageTokens(usage);
+        if (!hasUsageTokens(totals)) continue;
         const keys = ([11, 12, 7] as const).flatMap((key) => {
           const id = textAt(usage, key);
           return id ? [`antigravity:${key}:${id}`] : [];
