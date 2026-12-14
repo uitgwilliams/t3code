@@ -10,6 +10,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Electron from "electron";
 import { afterAll, beforeEach, vi } from "vite-plus/test";
 
 const clerkStateDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-desktop-clerk-"));
@@ -17,17 +18,27 @@ afterAll(() => {
   NodeFS.rmSync(clerkStateDir, { recursive: true, force: true });
 });
 
-const { createClerkBridgeMock, requestSingleInstanceLockMock, storageAdapter, storageMock } =
-  vi.hoisted(() => ({
-    createClerkBridgeMock: vi.fn(),
-    requestSingleInstanceLockMock: vi.fn(() => true),
-    storageAdapter: {
-      getItem: vi.fn(),
-      setItem: vi.fn(),
-      removeItem: vi.fn(),
-    },
-    storageMock: vi.fn(),
-  }));
+const {
+  createClerkBridgeMock,
+  registerSchemesMock,
+  requestSingleInstanceLockMock,
+  storageAdapter,
+  storageMock,
+} = vi.hoisted(() => ({
+  createClerkBridgeMock: vi.fn(),
+  registerSchemesMock: vi.fn<typeof Electron.protocol.registerSchemesAsPrivileged>(),
+  requestSingleInstanceLockMock: vi.fn(() => true),
+  storageAdapter: {
+    getItem: vi.fn(),
+    setItem: vi.fn(),
+    removeItem: vi.fn(),
+  },
+  storageMock: vi.fn(),
+}));
+
+vi.mock("electron", () => ({
+  protocol: { registerSchemesAsPrivileged: registerSchemesMock },
+}));
 
 vi.mock("@clerk/electron", () => ({
   createClerkBridge: createClerkBridgeMock,
@@ -45,6 +56,7 @@ import * as DesktopClerk from "./DesktopClerk.ts";
 import * as DesktopWebLinks from "./DesktopWebLinks.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopPreReadyFileSystem from "./DesktopPreReadyFileSystem.ts";
+import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 
 const ignoreWebLinks = DesktopWebLinks.DesktopWebLinks.of({
   receive: () => Effect.void,
@@ -115,6 +127,7 @@ const layerDesktopClerk = (
 describe("DesktopClerk", () => {
   beforeEach(() => {
     createClerkBridgeMock.mockReset();
+    registerSchemesMock.mockClear();
     requestSingleInstanceLockMock.mockReset().mockReturnValue(true);
     storageMock.mockReset();
   });
@@ -148,16 +161,37 @@ describe("DesktopClerk", () => {
     "creates the bridge before startup can yield to the event loop ($name)",
     ({ isDevelopment, platform, userData }) => {
       const events: string[] = [];
+      const privileges = {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
+        stream: true,
+      };
       storageMock.mockReturnValue(storageAdapter);
-      createClerkBridgeMock.mockImplementation(() => {
+      createClerkBridgeMock.mockImplementation(({ renderer }) => {
         events.push("createClerkBridge");
+        Electron.protocol.registerSchemesAsPrivileged([
+          { scheme: renderer.scheme, privileges: { ...privileges, ...renderer.privileges } },
+        ]);
         return { cleanup: vi.fn(), isPrimaryInstance: true };
       });
       // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- The assertion IS that the layer builds synchronously; it.effect would mask a regression to async.
       Effect.runSync(
         Effect.scoped(
           Layer.build(
-            layerDesktopClerk(isDevelopment, events, platform, DesktopPreReadyFileSystem.layer),
+            layerDesktopClerk(
+              isDevelopment,
+              events,
+              platform,
+              DesktopPreReadyFileSystem.layer,
+            ).pipe(
+              Layer.provide(
+                DesktopPreReadyPlatform.layer.pipe(
+                  Layer.provide(Layer.succeed(HostProcess.Platform, platform)),
+                ),
+              ),
+            ),
           ),
         ),
       );
@@ -175,7 +209,20 @@ describe("DesktopClerk", () => {
       const options = createClerkBridgeMock.mock.calls[0]?.[0];
       assert.strictEqual(options?.storage, storageAdapter);
       const scheme = platform === "darwin" ? "g3code" : "t3code";
-      assert.strictEqual(options?.renderer.scheme, isDevelopment ? `${scheme}-dev` : scheme);
+      const signInScheme = isDevelopment ? `${scheme}-dev` : scheme;
+      assert.strictEqual(options?.renderer.scheme, signInScheme);
+      const effectiveSchemes = registerSchemesMock.mock.lastCall?.[0] ?? [];
+      assert.deepEqual(
+        Object.fromEntries(effectiveSchemes.map(({ scheme, privileges }) => [scheme, privileges])),
+        {
+          ...(platform === "darwin" ? { [signInScheme]: privileges } : {}),
+          t3code: { ...privileges, codeCache: true },
+          "t3code-dev": privileges,
+        },
+      );
+      assert.lengthOf(effectiveSchemes, platform === "darwin" ? 3 : 2);
+      assert.lengthOf(registerSchemesMock.mock.calls, 1);
+      assert.strictEqual(Electron.protocol.registerSchemesAsPrivileged, registerSchemesMock);
     },
   );
 

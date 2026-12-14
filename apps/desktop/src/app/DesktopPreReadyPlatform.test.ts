@@ -8,7 +8,6 @@ const {
   appendSwitchMock,
   getSwitchValueMock,
   hasSwitchMock,
-  registerSchemesMock,
   setDesktopNameMock,
   mkdirSyncMock,
   writeFileSyncMock,
@@ -20,7 +19,6 @@ const {
   appendSwitchMock: vi.fn(),
   getSwitchValueMock: vi.fn(),
   hasSwitchMock: vi.fn(),
-  registerSchemesMock: vi.fn(),
   setDesktopNameMock: vi.fn(),
   mkdirSyncMock: vi.fn(),
   writeFileSyncMock: vi.fn(),
@@ -41,9 +39,6 @@ vi.mock("electron", () => ({
       getSwitchValue: getSwitchValueMock,
       hasSwitch: hasSwitchMock,
     },
-  },
-  protocol: {
-    registerSchemesAsPrivileged: registerSchemesMock,
   },
 }));
 
@@ -68,7 +63,6 @@ describe("DesktopPreReadyPlatform", () => {
     appendSwitchMock.mockReset();
     getSwitchValueMock.mockReset();
     hasSwitchMock.mockReset();
-    registerSchemesMock.mockReset();
     setDesktopNameMock.mockReset();
     mkdirSyncMock.mockReset();
     writeFileSyncMock.mockReset();
