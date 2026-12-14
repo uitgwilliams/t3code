@@ -2,7 +2,9 @@ import {
   CORE_ROUTING_ROLES,
   OPENCODE_ROUTING_ROLES,
   type RoleRoutingAvailabilityStatus,
+  type RoleRoutingCapabilities,
   type RoleRoutingDraftRule,
+  type RoleRoutingGapsSection,
   type RoleRoutingOptionTarget,
   type RoleRoutingRole,
   type RoleRoutingRoleOptions,
@@ -683,4 +685,66 @@ export function roleLadders(data: RoleRoutingView, role?: CoreRole) {
           : item.class === "hard"),
     )
     .map((item) => `${item.provider} · ${item.class} · ${item.rungs.join(" → ")}`);
+}
+
+export function shouldShowStaticRouterGaps(
+  capabilities: RoleRoutingCapabilities | undefined,
+): boolean {
+  return capabilities?.gapsRead !== true;
+}
+
+export function roleRoutingUnhealthySources(gaps: RoleRoutingGapsSection | undefined): readonly {
+  readonly name: string;
+  readonly status: "unavailable" | "truncated";
+  readonly note: string | null;
+}[] {
+  if (gaps === undefined || gaps.status === "unavailable") return [];
+  return Object.entries(gaps.sources).flatMap(([name, source]) =>
+    source.status === "unavailable" || source.status === "truncated"
+      ? [{ name, status: source.status, note: source.note }]
+      : [],
+  );
+}
+
+export function isRoleRoutingGapsCompleteMatch(gaps: RoleRoutingGapsSection | undefined): boolean {
+  if (
+    gaps === undefined ||
+    gaps.status !== "available" ||
+    gaps.degraded !== false ||
+    gaps.liveConfigStatus !== "ok"
+  ) {
+    return false;
+  }
+  const { summary, roleComparisons } = gaps;
+  if (
+    summary.openItems !== 0 ||
+    summary.gaps !== 0 ||
+    summary.staged !== 0 ||
+    summary.trialRoles !== 0 ||
+    summary.blocked !== 0 ||
+    summary.unknown !== 0 ||
+    summary.activeTrials !== 0 ||
+    summary.matches !== roleComparisons.length
+  ) {
+    return false;
+  }
+  return roleRoutingUnhealthySources(gaps).length === 0;
+}
+
+export function isRoleRoutingGapsStale(
+  snapshot: RoleRoutingView["snapshot"],
+  gaps: RoleRoutingGapsSection | undefined,
+): {
+  readonly stale: boolean;
+  readonly gapsRevision: number | null;
+  readonly liveRevision: number | null;
+} {
+  const liveRevision = snapshot.status === "available" ? snapshot.revision : null;
+  const gapsRevision =
+    gaps !== undefined && gaps.status !== "unavailable" ? gaps.liveRevision : null;
+  return {
+    stale: liveRevision !== null && gapsRevision !== null && liveRevision > gapsRevision,
+    gapsRevision,
+    liveRevision,
+  };
 }

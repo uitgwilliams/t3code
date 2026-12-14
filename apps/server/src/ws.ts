@@ -2161,6 +2161,47 @@ export function makeDirectOwnerMessageContext(
   } as const;
 }
 
+export function makeRoleRoutingRpcHandlers(
+  roleRouting: RoleRoutingService["Service"],
+  directOwner?: {
+    readonly sessionId: string;
+    readonly transportClass: "direct_local" | "direct_tailscale";
+  },
+) {
+  return {
+    [WS_METHODS.roleRoutingGetView]: (
+      input: Parameters<RoleRoutingService["Service"]["read"]>[0],
+    ) => roleRouting.read(input),
+    [WS_METHODS.roleRoutingValidateDraft]: (
+      input: Parameters<RoleRoutingService["Service"]["validateDraft"]>[0],
+    ) => roleRouting.validateDraft(input),
+    [WS_METHODS.roleRoutingSetRole]: (
+      input: Parameters<RoleRoutingService["Service"]["setRole"]>[0],
+    ) =>
+      roleRouting
+        .setRole(input)
+        .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+    [WS_METHODS.roleRoutingSetPreset]: (
+      input: Parameters<RoleRoutingService["Service"]["setPreset"]>[0],
+    ) =>
+      roleRouting
+        .setPreset(input)
+        .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+    [WS_METHODS.roleRoutingResetScope]: (
+      input: Parameters<RoleRoutingService["Service"]["resetScope"]>[0],
+    ) =>
+      roleRouting
+        .resetScope(input)
+        .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+    [WS_METHODS.roleRoutingRollback]: (
+      input: Parameters<RoleRoutingService["Service"]["rollback"]>[0],
+    ) =>
+      roleRouting
+        .rollback(input)
+        .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+  };
+}
+
 export const layerWsRpc = (
   currentSession: EnvironmentAuth.AuthenticatedSession,
   clientAnalyticsProps: Readonly<Record<string, unknown>>,
@@ -3942,24 +3983,7 @@ export const layerWsRpc = (
             maxFiles: config.traceMaxFiles,
           }),
         [WS_METHODS.serverGetProcessDiagnostics]: (_input) => processDiagnostics.read,
-        [WS_METHODS.roleRoutingGetView]: (input) => roleRouting.read(input),
-        [WS_METHODS.roleRoutingValidateDraft]: (input) => roleRouting.validateDraft(input),
-        [WS_METHODS.roleRoutingSetRole]: (input) =>
-          roleRouting
-            .setRole(input)
-            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
-        [WS_METHODS.roleRoutingSetPreset]: (input) =>
-          roleRouting
-            .setPreset(input)
-            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
-        [WS_METHODS.roleRoutingResetScope]: (input) =>
-          roleRouting
-            .resetScope(input)
-            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
-        [WS_METHODS.roleRoutingRollback]: (input) =>
-          roleRouting
-            .rollback(input)
-            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+        ...makeRoleRoutingRpcHandlers(roleRouting, directOwner),
         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           processResourceMonitor.readHistory(input),

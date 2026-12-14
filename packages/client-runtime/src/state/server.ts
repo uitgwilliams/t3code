@@ -13,6 +13,7 @@ import {
   type EnvironmentId,
   type EnvironmentUpdateMirror,
   type ProviderInstanceId,
+  type RoleRoutingScopeId,
   SERVER_SETTINGS_DEFAULTS_DIGEST,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -2296,6 +2297,24 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:roles",
       tag: WS_METHODS.roleRoutingGetView,
       idleTtlMs: 0,
+    }),
+    rolesTarget: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:roles-target",
+      idleTtlMs: 0,
+      execute: (input: { readonly scope?: RoleRoutingScopeId }) =>
+        request(WS_METHODS.roleRoutingGetView, {
+          ...(input.scope !== undefined ? { scope: input.scope } : {}),
+          include: ["target"],
+        }),
+    }),
+    rolesGaps: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:roles-gaps",
+      idleTtlMs: 0,
+      execute: (input: { readonly scope?: RoleRoutingScopeId }) =>
+        request(WS_METHODS.roleRoutingGetView, {
+          ...(input.scope !== undefined ? { scope: input.scope } : {}),
+          include: ["gaps"],
+        }),
     }),
     validateRolesDraft: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:validate-roles-draft",

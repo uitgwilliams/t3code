@@ -1,4 +1,8 @@
-import { type RoleRoutingScope, type RoleRoutingView } from "@t3tools/contracts";
+import {
+  type RoleRoutingGapsSection,
+  type RoleRoutingScope,
+  type RoleRoutingView,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import { mFallback } from "gt-i18n";
 import {
@@ -9,11 +13,15 @@ import {
   formatStrategyRequirement,
   formatValidationError,
   initialRoleDraft,
+  isRoleRoutingGapsCompleteMatch,
+  isRoleRoutingGapsStale,
   openCodeJobs,
   providerAvailabilityBadges,
   resolveRoleRoutingCache,
   roleEligibleOptions,
+  roleRoutingUnhealthySources,
   rolesCatalog,
+  shouldShowStaticRouterGaps,
 } from "./roleRouting.ts";
 
 const t = mFallback;
@@ -367,5 +375,150 @@ describe("roleRouting presentation and draft helpers", () => {
       },
       { id: "opencode_standard", targets: [] },
     ]);
+  });
+
+  it("enforces strict complete-match gating, stale-after-write detection, and static disclosure replacement", () => {
+    const completeMatchGaps: Extract<RoleRoutingGapsSection, { status: "available" }> = {
+      status: "available",
+      degraded: false,
+      evaluatedAtEt: "Dec 14, 2026, 11:15:00 AM EST",
+      liveRevision: 6,
+      liveConfigStatus: "ok",
+      chartVersion: 1,
+      chartSha256Prefix: "abcdef01",
+      summary: {
+        matches: 1,
+        gaps: 0,
+        staged: 0,
+        trialRoles: 0,
+        blocked: 0,
+        unknown: 0,
+        activeTrials: 0,
+        openItems: 0,
+        needsGrahamCount: 0,
+      },
+      roleComparisons: [
+        {
+          id: "cmp:general:orchestrator",
+          scope: "general",
+          role: "orchestrator",
+          status: "match",
+          liveSummary: "role-table",
+          targetSummary: "role-table",
+          decisionStatus: "decided",
+          decisionId: "d-2026-12-14-general-most-room",
+          blockerIds: [],
+          trialIds: [],
+          error: null,
+        },
+      ],
+      items: [],
+      trials: [],
+      sources: {
+        "roles-config": { status: "ok", note: null },
+        "desk-astra-grant": { status: "absent", note: "not-issued" },
+      },
+    };
+
+    expect(isRoleRoutingGapsCompleteMatch(completeMatchGaps)).toBe(true);
+    expect(isRoleRoutingGapsCompleteMatch(undefined)).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        status: "partial",
+        degraded: true,
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        summary: { ...completeMatchGaps.summary, unknown: 1 },
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        summary: { ...completeMatchGaps.summary, activeTrials: 1 },
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        summary: { ...completeMatchGaps.summary, gaps: 1 },
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        sources: {
+          ...completeMatchGaps.sources,
+          "cached-quota": { status: "unavailable", note: "stale" },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        sources: {
+          ...completeMatchGaps.sources,
+          "pick-ledger": { status: "truncated", note: "tail-capped" },
+        },
+      }),
+    ).toBe(false);
+
+    expect(
+      roleRoutingUnhealthySources({
+        ...completeMatchGaps,
+        status: "partial",
+        degraded: true,
+        sources: {
+          "roles-config": { status: "ok", note: null },
+          "cached-quota": { status: "unavailable", note: "stale" },
+          "pick-ledger": { status: "truncated", note: "tail-capped" },
+        },
+      }),
+    ).toEqual([
+      { name: "cached-quota", status: "unavailable", note: "stale" },
+      { name: "pick-ledger", status: "truncated", note: "tail-capped" },
+    ]);
+
+    expect(isRoleRoutingGapsStale(r1View.snapshot, completeMatchGaps)).toEqual({
+      stale: false,
+      gapsRevision: 6,
+      liveRevision: 6,
+    });
+    expect(
+      isRoleRoutingGapsStale(r1View.snapshot, { ...completeMatchGaps, liveRevision: 5 }),
+    ).toEqual({
+      stale: true,
+      gapsRevision: 5,
+      liveRevision: 6,
+    });
+
+    expect(shouldShowStaticRouterGaps(undefined)).toBe(true);
+    expect(
+      shouldShowStaticRouterGaps({
+        read: true,
+        snapshotRead: true,
+        historyRead: true,
+        boardDiscovery: true,
+        providerSwitches: true,
+        rankMetadata: false,
+        quotaTelemetry: false,
+        gapsRead: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowStaticRouterGaps({
+        read: true,
+        snapshotRead: true,
+        historyRead: true,
+        boardDiscovery: true,
+        providerSwitches: true,
+        rankMetadata: false,
+        quotaTelemetry: false,
+        gapsRead: true,
+      }),
+    ).toBe(false);
   });
 });

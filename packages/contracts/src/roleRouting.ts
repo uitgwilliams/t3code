@@ -45,7 +45,10 @@ export const RoleRoutingCapabilities = Schema.Struct({
   quotaTelemetry: Schema.Boolean,
   optionsRead: Schema.optionalKey(Schema.Boolean),
   draftValidation: Schema.optionalKey(Schema.Boolean),
+  targetRead: Schema.optionalKey(Schema.Boolean),
+  gapsRead: Schema.optionalKey(Schema.Boolean),
 });
+export type RoleRoutingCapabilities = typeof RoleRoutingCapabilities.Type;
 
 const Effort = Schema.Literals(["low", "medium", "high", "xhigh"]);
 const EffortRange = Schema.Struct({ default: Effort, min: Effort, max: Effort });
@@ -219,8 +222,12 @@ export const RoleRoutingHistoryEntry = Schema.Struct({
   ),
 });
 
+export const RoleRoutingViewInclude = Schema.Literals(["target", "gaps"]);
+export type RoleRoutingViewInclude = typeof RoleRoutingViewInclude.Type;
+
 export const RoleRoutingInput = Schema.Struct({
   scope: Schema.optionalKey(RoleRoutingScopeId),
+  include: Schema.optionalKey(Schema.Array(RoleRoutingViewInclude)),
 });
 export type RoleRoutingInput = typeof RoleRoutingInput.Type;
 
@@ -317,6 +324,367 @@ export class RoleRoutingWriteError extends Schema.TaggedError<RoleRoutingWriteEr
   { code: Identifier },
 ) {}
 
+const HashPrefix = Schema.String.check(Schema.isPattern(/^[a-f0-9]{8}$/));
+const TargetProvider = Schema.Literals(["codex", "claude", "gemini", "opencode", "opencode-go"]);
+
+export const RoleRoutingGapKind = Schema.Literals(["change", "trial", "blocker"]);
+export type RoleRoutingGapKind = typeof RoleRoutingGapKind.Type;
+
+export const RoleRoutingGapStatus = Schema.Literals([
+  "match",
+  "gap",
+  "staged",
+  "trial",
+  "blocked",
+  "unknown",
+]);
+export type RoleRoutingGapStatus = typeof RoleRoutingGapStatus.Type;
+
+export const RoleRoutingGapBlockerKind = Schema.Literals([
+  "needs-graham-decision",
+  "needs-activation",
+  "engineering",
+  "trial-pending",
+  "quota",
+]);
+export type RoleRoutingGapBlockerKind = typeof RoleRoutingGapBlockerKind.Type;
+
+export const RoleRoutingRef = Schema.Struct({
+  repo: Identifier,
+  kind: Schema.Literals(["pr", "issue"]),
+  number: Schema.Int,
+  label: Schema.String,
+});
+export type RoleRoutingRef = typeof RoleRoutingRef.Type;
+
+export const RoleRoutingDecisionRule = Schema.Struct({
+  ruleId: Identifier,
+  summary: Schema.String,
+  requiresGrahamDecision: Schema.Boolean,
+  requiresReviewedPr: Schema.Boolean,
+});
+export type RoleRoutingDecisionRule = typeof RoleRoutingDecisionRule.Type;
+
+export const RoleRoutingTargetDecision = Schema.Struct({
+  id: Identifier,
+  decidedAtEt: Schema.String,
+  decidedBy: Identifier,
+  channel: Identifier,
+  summary: Schema.String,
+  supersedes: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+export type RoleRoutingTargetDecision = typeof RoleRoutingTargetDecision.Type;
+
+export const RoleRoutingTargetFailover = Schema.Struct({
+  triggerWeeklyPercent: Schema.Int,
+  backupUntilExhausted: Schema.Boolean,
+  autoReturn: Schema.Boolean,
+  returnMarginPercent: Schema.Int,
+  returnDwellSeconds: Schema.Int,
+});
+export type RoleRoutingTargetFailover = typeof RoleRoutingTargetFailover.Type;
+
+export const RoleRoutingTargetCandidate = Schema.Struct({
+  label: Schema.String,
+  rule: Rule,
+  note: Schema.optionalKey(Schema.String),
+});
+export type RoleRoutingTargetCandidate = typeof RoleRoutingTargetCandidate.Type;
+
+export const RoleRoutingTargetRole = Schema.Struct({
+  decisionStatus: Schema.Literals(["decided", "pending-graham"]),
+  decisionId: Schema.optionalKey(Schema.NullOr(Identifier)),
+  rule: Schema.NullOr(Rule),
+  placeholder: Schema.optionalKey(Schema.NullOr(Schema.Literal("PENDING-GRAHAM"))),
+  candidates: Schema.optionalKey(Schema.Array(RoleRoutingTargetCandidate)),
+  failover: Schema.optionalKey(Schema.NullOr(RoleRoutingTargetFailover)),
+  requiresGrant: Schema.optionalKey(Schema.NullOr(Identifier)),
+  summary: Schema.String,
+  blockerIds: Schema.Array(Identifier),
+  trialIds: Schema.Array(Identifier),
+  notes: Schema.Array(Schema.String),
+});
+export type RoleRoutingTargetRole = typeof RoleRoutingTargetRole.Type;
+
+export const RoleRoutingTargetWorkClassTarget = Schema.Struct({
+  provider: TargetProvider,
+  model: Identifier,
+  effort: Schema.NullOr(Effort),
+});
+export type RoleRoutingTargetWorkClassTarget = typeof RoleRoutingTargetWorkClassTarget.Type;
+
+export const RoleRoutingTargetWorkClass = Schema.Struct({
+  targets: Schema.Array(RoleRoutingTargetWorkClassTarget),
+  selection: Schema.String,
+});
+export type RoleRoutingTargetWorkClass = typeof RoleRoutingTargetWorkClass.Type;
+
+export const RoleRoutingTargetGateRow = Schema.Struct({
+  authors: Schema.Array(CatalogProvider),
+  primary: Schema.NullOr(RoleRoutingTargetWorkClassTarget),
+  fallback: Schema.NullOr(RoleRoutingTargetWorkClassTarget),
+  fallbackCondition: Schema.String,
+  hold: Schema.Boolean,
+});
+export type RoleRoutingTargetGateRow = typeof RoleRoutingTargetGateRow.Type;
+
+export const RoleRoutingTargetProtectedFallback = Schema.Struct({
+  provider: TargetProvider,
+  model: Identifier,
+  variant: Schema.NullOr(Identifier),
+  requiresOptIn: Identifier,
+  respectsThreeAuthorHold: Schema.Boolean,
+  backlogIds: Schema.Array(Identifier),
+});
+export type RoleRoutingTargetProtectedFallback = typeof RoleRoutingTargetProtectedFallback.Type;
+
+export const RoleRoutingTargetScope = Schema.Struct({
+  label: Schema.String,
+  source: Identifier,
+  inheritedFrom: Schema.optionalKey(Schema.NullOr(Identifier)),
+  roles: Schema.Record(Identifier, RoleRoutingTargetRole),
+  workClasses: Schema.optionalKey(Schema.Record(Identifier, RoleRoutingTargetWorkClass)),
+  gateMatrix: Schema.optionalKey(Schema.Array(RoleRoutingTargetGateRow)),
+  protectedFallback: Schema.optionalKey(Schema.NullOr(RoleRoutingTargetProtectedFallback)),
+});
+export type RoleRoutingTargetScope = typeof RoleRoutingTargetScope.Type;
+
+export const RoleRoutingTargetTrial = Schema.Struct({
+  id: Identifier,
+  subject: Identifier,
+  provider: Schema.optionalKey(TargetProvider),
+  model: Identifier,
+  effort: Schema.NullOr(Identifier),
+  role: Identifier,
+  scope: Schema.optionalKey(Schema.NullOr(Identifier)),
+  trialKind: Identifier,
+  safePathSteps: Schema.optionalKey(Schema.Array(Schema.String)),
+  decisionRule: RoleRoutingDecisionRule,
+  ownerRepo: Schema.optionalKey(Identifier),
+  refs: Schema.optionalKey(Schema.Array(RoleRoutingRef)),
+});
+export type RoleRoutingTargetTrial = typeof RoleRoutingTargetTrial.Type;
+
+export const RoleRoutingTargetBacklogItem = Schema.Struct({
+  id: Identifier,
+  kind: RoleRoutingGapKind,
+  blockerKind: RoleRoutingGapBlockerKind,
+  backlog: Schema.Boolean,
+  ownerRepo: Identifier,
+  role: Schema.NullOr(Identifier),
+  text: Schema.String,
+  refs: Schema.optionalKey(Schema.Array(RoleRoutingRef)),
+});
+export type RoleRoutingTargetBacklogItem = typeof RoleRoutingTargetBacklogItem.Type;
+
+export const RoleRoutingTargetSection = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("available"),
+    chartVersion: Schema.Int,
+    chartSha256Prefix: HashPrefix,
+    updatedAtEt: Schema.String,
+    invariants: Schema.Array(Schema.String),
+    decisions: Schema.Array(RoleRoutingTargetDecision),
+    scopes: Schema.Record(Identifier, RoleRoutingTargetScope),
+    trials: Schema.Array(RoleRoutingTargetTrial),
+    backlogItems: Schema.Array(RoleRoutingTargetBacklogItem),
+  }),
+  Schema.Struct({
+    status: Schema.Literal("unavailable"),
+    reason: Schema.Literals([
+      "router-gap-target",
+      "command-failed",
+      "invalid-response",
+      "roles-target-unavailable",
+    ]),
+    detail: Schema.optionalKey(Schema.String),
+  }),
+]);
+export type RoleRoutingTargetSection = typeof RoleRoutingTargetSection.Type;
+
+export const RoleRoutingGapsSummary = Schema.Struct({
+  matches: Schema.Int,
+  gaps: Schema.Int,
+  staged: Schema.Int,
+  trialRoles: Schema.Int,
+  blocked: Schema.Int,
+  unknown: Schema.Int,
+  activeTrials: Schema.Int,
+  openItems: Schema.Int,
+  needsGrahamCount: Schema.Int,
+});
+export type RoleRoutingGapsSummary = typeof RoleRoutingGapsSummary.Type;
+
+export const RoleRoutingGapRoleComparison = Schema.Struct({
+  id: Identifier,
+  scope: Identifier,
+  role: Identifier,
+  status: RoleRoutingGapStatus,
+  liveSummary: Schema.String,
+  targetSummary: Schema.String,
+  decisionStatus: Schema.Literals(["decided", "pending-graham"]),
+  decisionId: Schema.NullOr(Identifier),
+  blockerIds: Schema.Array(Identifier),
+  trialIds: Schema.Array(Identifier),
+  error: Schema.NullOr(Schema.String),
+});
+export type RoleRoutingGapRoleComparison = typeof RoleRoutingGapRoleComparison.Type;
+
+export const RoleRoutingGapDeskCard = Schema.Struct({
+  state: Schema.Literals(["open", "none-open", "unavailable"]),
+  itemId: Schema.NullOr(Identifier),
+  deskThreadId: Schema.NullOr(Schema.String),
+  label: Schema.String,
+});
+export type RoleRoutingGapDeskCard = typeof RoleRoutingGapDeskCard.Type;
+
+export const RoleRoutingGapActivationCardEvidence = Schema.Struct({
+  status: Schema.Literals(["verified", "absent", "mismatch", "unknown"]),
+  auditId: Schema.NullOr(Identifier),
+  actorKind: Schema.NullOr(Schema.Literals(["graham-message", "gui"])),
+  transportClass: Schema.NullOr(Schema.Literals(["direct_local", "direct_tailscale"])),
+  opSha256Prefix: Schema.NullOr(HashPrefix),
+  configRevision: Schema.NullOr(Revision),
+  approvedAtEt: Schema.NullOr(Schema.String),
+});
+export type RoleRoutingGapActivationCardEvidence = typeof RoleRoutingGapActivationCardEvidence.Type;
+
+export const RoleRoutingGapCanaryReceipt = Schema.Struct({
+  scope: Identifier,
+  receiptId: Identifier,
+  targetModel: Identifier,
+  targetEffort: Schema.NullOr(Identifier),
+  fallbackVerified: Schema.Boolean,
+  verifiedAtEt: Schema.String,
+});
+export type RoleRoutingGapCanaryReceipt = typeof RoleRoutingGapCanaryReceipt.Type;
+
+export const RoleRoutingGapCanaryEvidence = Schema.Struct({
+  status: Schema.Literals(["verified", "absent", "incomplete", "stale", "mismatch", "unknown"]),
+  trialId: Identifier,
+  observed: Schema.Int,
+  required: Schema.Int,
+  verifiedReceipts: Schema.Array(RoleRoutingGapCanaryReceipt),
+});
+export type RoleRoutingGapCanaryEvidence = typeof RoleRoutingGapCanaryEvidence.Type;
+
+export const RoleRoutingGapItemEvidence = Schema.Struct({
+  status: Schema.Literals(["verified", "missing", "unverified", "mismatch", "unknown"]),
+  routeMatchesTarget: Schema.Boolean,
+  activationCard: Schema.NullOr(RoleRoutingGapActivationCardEvidence),
+  canary: Schema.NullOr(RoleRoutingGapCanaryEvidence),
+  reason: Schema.NullOr(Schema.String),
+});
+export type RoleRoutingGapItemEvidence = typeof RoleRoutingGapItemEvidence.Type;
+
+export const RoleRoutingGapItem = Schema.Struct({
+  id: Identifier,
+  kind: RoleRoutingGapKind,
+  status: RoleRoutingGapStatus,
+  text: Schema.String,
+  blockerKind: Schema.NullOr(RoleRoutingGapBlockerKind),
+  backlog: Schema.Boolean,
+  ownerRepo: Schema.NullOr(Identifier),
+  scope: Schema.NullOr(Identifier),
+  role: Schema.NullOr(Identifier),
+  dependsOn: Schema.Array(Identifier),
+  refs: Schema.Array(RoleRoutingRef),
+  deskCard: Schema.NullOr(RoleRoutingGapDeskCard),
+  trialId: Schema.NullOr(Identifier),
+  evidence: Schema.NullOr(RoleRoutingGapItemEvidence),
+});
+export type RoleRoutingGapItem = typeof RoleRoutingGapItem.Type;
+
+export const RoleRoutingGapTrialSampleSize = Schema.Struct({
+  observed: Schema.Int,
+  required: Schema.Int,
+  unit: Identifier,
+  breakdown: Schema.optionalKey(
+    Schema.Record(
+      Identifier,
+      Schema.Struct({
+        observed: Schema.Int,
+        required: Schema.Int,
+      }),
+    ),
+  ),
+});
+export type RoleRoutingGapTrialSampleSize = typeof RoleRoutingGapTrialSampleSize.Type;
+
+export const RoleRoutingGapTrialEvidence = Schema.Struct({
+  status: Schema.Literals(["ok", "unavailable", "truncated", "unknown"]),
+  grantState: Schema.optionalKey(Schema.NullOr(Identifier)),
+  grantFallbackTarget: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  verifiedRuns: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  catalogAdvertised: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+  quotaState: Schema.optionalKey(Schema.NullOr(Identifier)),
+  notes: Schema.Array(Schema.String),
+});
+export type RoleRoutingGapTrialEvidence = typeof RoleRoutingGapTrialEvidence.Type;
+
+export const RoleRoutingGapTrial = Schema.Struct({
+  id: Identifier,
+  subject: Identifier,
+  provider: TargetProvider,
+  model: Identifier,
+  effort: Schema.NullOr(Identifier),
+  role: Identifier,
+  scope: Schema.NullOr(Identifier),
+  trialKind: Identifier,
+  status: RoleRoutingGapStatus,
+  summary: Schema.String,
+  evidence: RoleRoutingGapTrialEvidence,
+  sampleSize: Schema.NullOr(RoleRoutingGapTrialSampleSize),
+  decisionRule: RoleRoutingDecisionRule,
+  ownerRepo: Identifier,
+  refs: Schema.Array(RoleRoutingRef),
+});
+export type RoleRoutingGapTrial = typeof RoleRoutingGapTrial.Type;
+
+export const RoleRoutingGapSourceHealth = Schema.Struct({
+  status: Schema.Literals(["ok", "absent", "unavailable", "truncated"]),
+  note: Schema.NullOr(Schema.String),
+});
+export type RoleRoutingGapSourceHealth = typeof RoleRoutingGapSourceHealth.Type;
+
+const roleRoutingGapsPayloadFields = {
+  evaluatedAtEt: Schema.String,
+  liveRevision: Schema.NullOr(Revision),
+  liveConfigStatus: Identifier,
+  chartVersion: Schema.Int,
+  chartSha256Prefix: HashPrefix,
+  summary: RoleRoutingGapsSummary,
+  roleComparisons: Schema.Array(RoleRoutingGapRoleComparison),
+  items: Schema.Array(RoleRoutingGapItem),
+  trials: Schema.Array(RoleRoutingGapTrial),
+  sources: Schema.Record(Identifier, RoleRoutingGapSourceHealth),
+};
+
+export const RoleRoutingGapsSection = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("available"),
+    degraded: Schema.Literal(false),
+    ...roleRoutingGapsPayloadFields,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("partial"),
+    degraded: Schema.Literal(true),
+    ...roleRoutingGapsPayloadFields,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("unavailable"),
+    reason: Schema.Literals([
+      "router-gap-gaps",
+      "command-failed",
+      "invalid-response",
+      "roles-target-unavailable",
+      "roles-state-unreadable",
+    ]),
+    detail: Schema.optionalKey(Schema.String),
+  }),
+]);
+export type RoleRoutingGapsSection = typeof RoleRoutingGapsSection.Type;
+
 const roleRoutingViewBaseFields = {
   writeSupported: Schema.optionalKey(Schema.Literal(true)),
   activeBindings: Schema.optionalKey(
@@ -357,6 +725,8 @@ const roleRoutingViewBaseFields = {
       expiresEt: Schema.String,
     }),
   ]),
+  target: Schema.optionalKey(RoleRoutingTargetSection),
+  gaps: Schema.optionalKey(RoleRoutingGapsSection),
 };
 
 /**

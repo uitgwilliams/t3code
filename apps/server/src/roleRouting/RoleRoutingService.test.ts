@@ -1,21 +1,30 @@
 // oxlint-disable effecttsgo/node-builtin-import -- SHA-256 builds an accepted router ranking fixture.
 import * as NodeCrypto from "node:crypto";
+import { RoleRoutingInput, RoleRoutingView, WS_METHODS, WsRpcGroup } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "@effect/vitest";
-import { makeRoleRouting, type RoleRoutingCommand } from "./RoleRoutingService.ts";
+import { makeRoleRoutingRpcHandlers } from "../ws.ts";
+import { commandArgs, makeRoleRouting, type RoleRoutingCommand } from "./RoleRoutingService.ts";
 import {
   projectCatalog,
+  projectGaps,
   projectHistory,
   projectOptions,
   projectProviderAvailability,
   projectSnapshot,
+  projectTarget,
   serializeDraftConfig,
 } from "./roleRoutingProjection.ts";
 import { verifyRank } from "./roleRoutingRank.ts";
 import { RoleRoutingWriterIdentity } from "./roleRoutingAuthority.ts";
+
+const decodeRoleRoutingInputEffect = Schema.decodeUnknownEffect(RoleRoutingInput);
+const encodeRoleRoutingViewEffect = Schema.encodeEffect(RoleRoutingView);
+const decodeRoleRoutingViewEffect = Schema.decodeEffect(RoleRoutingView);
 
 const rules = {
   orchestrator: { strategy: "role-table" },
@@ -940,5 +949,592 @@ describe("RoleRoutingService", () => {
     expect(
       verifyRank(duplicate, { history: [{ ...row, file_sha256: digest(duplicate) }] }, 1700000000),
     ).toEqual({ status: "unavailable" });
+  });
+
+  const targetRouterFixture = {
+    schema: 1,
+    readOnly: true,
+    status: "available",
+    host: "server",
+    chartVersion: 1,
+    chartSha256: "abcdef01".repeat(8),
+    updatedAt: "2026-12-14T16:13:00Z",
+    invariants: ["Independent PR review excludes every authoring provider."],
+    decisions: [
+      {
+        id: "d-2026-12-14-astra-neon-orch",
+        decidedAt: "2026-12-14T16:13:00Z",
+        decidedBy: "graham",
+        channel: "desk-card",
+        summary: "Astra primary, Neon backup across Desk, project PMs, and schedule holders.",
+        supersedes: ["Staged Sol fallbacks"],
+      },
+    ],
+    scopes: {
+      desk: {
+        label: "Desk",
+        source: "target-desk",
+        roles: {
+          orchestrator: {
+            decisionStatus: "decided",
+            decisionId: "d-2026-12-14-astra-neon-orch",
+            rule: [
+              {
+                provider: "codex",
+                model: "gpt-6.3-astra",
+                effort: { min: "medium", default: "medium", max: "medium" },
+              },
+              {
+                provider: "gemini",
+                model: "@neon",
+                effort: { min: "high", default: "high", max: "high" },
+              },
+            ],
+            failover: {
+              triggerWeeklyPercent: 95,
+              backupUntilExhausted: true,
+              autoReturn: true,
+              returnMarginPercent: 10,
+              returnDwellSeconds: 300,
+            },
+            requiresGrant: "desk-astra-grant",
+            summary: "Astra (gpt-6.3-astra @medium) primary, Neon backup.",
+            blockerIds: [
+              "orch-routing-change",
+              "orch-codex-guard-exception",
+              "orch-desk-grant-neon-fallback",
+              "orch-live-canary",
+              "orch-graham-activation-card",
+            ],
+            trialIds: ["trial-astra-orchestrator-canary"],
+            notes: [],
+          },
+        },
+      },
+      project: {
+        label: "Projects",
+        source: "target-project-default",
+        roles: {
+          opencode_mechanical: {
+            decisionStatus: "decided",
+            decisionId: "d-2026-12-14-astra-neon-orch",
+            rule: [
+              { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", effort: "low" },
+            ],
+            summary: "DeepSeek Flash mechanical canary.",
+            blockerIds: [],
+            trialIds: [],
+            notes: [],
+          },
+        },
+      },
+    },
+    trials: [
+      {
+        id: "trial-astra-orchestrator-canary",
+        subject: "astra",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        effort: "medium",
+        role: "orchestrator",
+        scope: "desk",
+        trialKind: "canary",
+        decisionRule: {
+          ruleId: "astra-orchestrator-canary-v1",
+          summary: "Verified Desk, PM, and schedule-holder canaries plus bound approval.",
+          requiresGrahamDecision: true,
+          requiresReviewedPr: true,
+        },
+        ownerRepo: "tehss1/uit-router",
+        refs: [{ repo: "tehss1/uit-router", kind: "pr", number: 349, label: "uit-router#349" }],
+      },
+    ],
+    backlogItems: [
+      {
+        id: "backlog-kimi-three-author-hold",
+        kind: "change",
+        blockerKind: "engineering",
+        backlog: true,
+        ownerRepo: "tehss1/uit-router",
+        role: "reviewer",
+        text: "Harden all-3-authored PR gate hold before offering Kimi fallback.",
+      },
+    ],
+    futureExtraField: "ignored",
+  };
+
+  // Complete transitive-closure fixture: all 5 Astra->Neon blockers referenced by
+  // roleComparisons[0].blockerIds and orch-graham-activation-card.dependsOn are present.
+  const completeGapsRouterFixture = {
+    schema: 1,
+    readOnly: true,
+    status: "available",
+    degraded: false,
+    host: "server",
+    evaluatedAt: "2026-12-14T16:15:00Z",
+    scope: "project",
+    liveRevision: 7,
+    liveConfigStatus: "ok",
+    chartVersion: 1,
+    chartSha256: "abcdef01".repeat(8),
+    summary: {
+      matches: 0,
+      gaps: 0,
+      staged: 0,
+      trialRoles: 0,
+      blocked: 1,
+      unknown: 0,
+      activeTrials: 1,
+      openItems: 5,
+      needsGrahamCount: 1,
+    },
+    roleComparisons: [
+      {
+        id: "cmp:desk:orchestrator",
+        scope: "desk",
+        role: "orchestrator",
+        status: "blocked",
+        liveSummary: "role-table (current preset; Desk grant absent)",
+        targetSummary: "Astra (gpt-6.3-astra @medium) primary, Neon backup.",
+        decisionStatus: "decided",
+        decisionId: "d-2026-12-14-astra-neon-orch",
+        blockerIds: [
+          "orch-routing-change",
+          "orch-codex-guard-exception",
+          "orch-desk-grant-neon-fallback",
+          "orch-live-canary",
+          "orch-graham-activation-card",
+        ],
+        trialIds: ["trial-astra-orchestrator-canary"],
+        error: null,
+      },
+    ],
+    items: [
+      {
+        id: "orch-routing-change",
+        kind: "blocker",
+        status: "blocked",
+        text: "Reviewed routing and failover change for Astra @medium primary, Neon backup.",
+        blockerKind: "engineering",
+        backlog: false,
+        ownerRepo: "tehss1/uit-router",
+        scope: "project",
+        role: "orchestrator",
+        dependsOn: [],
+        refs: [],
+        deskCard: null,
+        trialId: null,
+        evidence: null,
+      },
+      {
+        id: "orch-codex-guard-exception",
+        kind: "blocker",
+        status: "blocked",
+        text: "Scoped codex-not-orchestrator guard exception for Astra @medium.",
+        blockerKind: "engineering",
+        backlog: false,
+        ownerRepo: "tehss1/uit-router",
+        scope: "project",
+        role: "orchestrator",
+        dependsOn: [],
+        refs: [],
+        deskCard: null,
+        trialId: null,
+        evidence: null,
+      },
+      {
+        id: "orch-desk-grant-neon-fallback",
+        kind: "blocker",
+        status: "blocked",
+        text: "Update Desk Astra grant/native path to bind Neon backup.",
+        blockerKind: "engineering",
+        backlog: false,
+        ownerRepo: "tehss1/uit-router",
+        scope: "desk",
+        role: "orchestrator",
+        dependsOn: [],
+        refs: [{ repo: "tehss1/uit-router", kind: "pr", number: 349, label: "uit-router#349" }],
+        deskCard: null,
+        trialId: null,
+        evidence: null,
+      },
+      {
+        id: "orch-live-canary",
+        kind: "trial",
+        status: "blocked",
+        text: "Verified live canary across Desk, PM, and schedule holder.",
+        blockerKind: "trial-pending",
+        backlog: false,
+        ownerRepo: "tehss1/uit-router",
+        scope: "project",
+        role: "orchestrator",
+        dependsOn: [
+          "orch-routing-change",
+          "orch-codex-guard-exception",
+          "orch-desk-grant-neon-fallback",
+        ],
+        refs: [],
+        deskCard: null,
+        trialId: "trial-astra-orchestrator-canary",
+        evidence: {
+          status: "missing",
+          routeMatchesTarget: false,
+          activationCard: null,
+          canary: {
+            status: "absent",
+            trialId: "trial-astra-orchestrator-canary",
+            observed: 0,
+            required: 3,
+            verifiedReceipts: [],
+          },
+          reason: "no-bound-activation-card-or-canary",
+        },
+      },
+      {
+        id: "orch-graham-activation-card",
+        kind: "blocker",
+        status: "blocked",
+        text: "Graham bound activation approval and verified canary evidence required.",
+        blockerKind: "needs-graham-decision",
+        backlog: false,
+        ownerRepo: "tehss1/uit-gwserver-setup",
+        scope: "project",
+        role: "orchestrator",
+        dependsOn: [
+          "orch-routing-change",
+          "orch-codex-guard-exception",
+          "orch-desk-grant-neon-fallback",
+          "orch-live-canary",
+        ],
+        refs: [],
+        deskCard: {
+          state: "none-open",
+          itemId: null,
+          deskThreadId: null,
+          label: "Awaiting Desk card",
+        },
+        trialId: "trial-astra-orchestrator-canary",
+        evidence: {
+          status: "missing",
+          routeMatchesTarget: false,
+          activationCard: {
+            status: "absent",
+            auditId: null,
+            actorKind: null,
+            transportClass: null,
+            opSha256Prefix: null,
+            configRevision: null,
+            approvedAt: null,
+          },
+          canary: {
+            status: "absent",
+            trialId: "trial-astra-orchestrator-canary",
+            observed: 0,
+            required: 3,
+            verifiedReceipts: [],
+          },
+          reason: "no-bound-activation-card-or-canary",
+        },
+      },
+    ],
+    trials: [
+      {
+        id: "trial-astra-orchestrator-canary",
+        subject: "astra",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        effort: "medium",
+        role: "orchestrator",
+        scope: "desk",
+        trialKind: "canary",
+        status: "blocked",
+        summary: "Desk Astra grant absent; 0/3 verified canaries.",
+        evidence: {
+          status: "ok",
+          grantState: "absent",
+          grantFallbackTarget: null,
+          verifiedRuns: 0,
+          catalogAdvertised: true,
+          quotaState: "available",
+          notes: [],
+        },
+        sampleSize: {
+          observed: 0,
+          required: 3,
+          unit: "verified-canaries",
+          breakdown: {
+            desk: { observed: 0, required: 1 },
+            projectPm: { observed: 0, required: 1 },
+            scheduleHolder: { observed: 0, required: 1 },
+          },
+        },
+        decisionRule: {
+          ruleId: "astra-orchestrator-canary-v1",
+          summary: "Verified Desk, PM, and schedule-holder canaries plus bound approval.",
+          requiresGrahamDecision: true,
+          requiresReviewedPr: true,
+        },
+        ownerRepo: "tehss1/uit-router",
+        refs: [{ repo: "tehss1/uit-router", kind: "pr", number: 349, label: "uit-router#349" }],
+      },
+    ],
+    sources: {
+      "roles-config": { status: "ok", note: null },
+      "target-chart": { status: "ok", note: null },
+      "cached-quota": { status: "ok", note: null },
+    },
+  };
+
+  it("builds fixed argv for target and gaps and rejects invalid scopes", () => {
+    expect(commandArgs({ kind: "target" })).toEqual(["uit-roles", "target", "--json"]);
+    expect(commandArgs({ kind: "gaps" })).toEqual(["uit-roles", "gaps", "--json"]);
+    expect(commandArgs({ kind: "gaps", scope: "project" })).toEqual([
+      "uit-roles",
+      "gaps",
+      "--scope",
+      "project",
+      "--json",
+    ]);
+    expect(commandArgs({ kind: "gaps", scope: "--bad-flag" })).toBeNull();
+  });
+
+  it.effect(
+    "skips catalog, options, and bindings for Target and Remaining requests across the full WS RPC path",
+    () =>
+      Effect.gen(function* () {
+        const calls: RoleRoutingCommand[] = [];
+        const service = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
+          Effect.sync(() => {
+            calls.push(command);
+            if (command.kind === "capabilities") {
+              return {
+                exitCode: 0,
+                stdout: {
+                  schema: 1,
+                  capabilities: [
+                    "show-read-only",
+                    "catalog-options",
+                    "plan",
+                    "bindings-read-only",
+                    "target",
+                    "gaps",
+                  ],
+                },
+              };
+            }
+            if (command.kind === "snapshot") return { exitCode: 0, stdout: show };
+            if (command.kind === "catalog") return { exitCode: 0, stdout: catalogWithAvailability };
+            if (command.kind === "options")
+              return { exitCode: 0, stdout: { ...projectOptionsResponse, scope: command.scope } };
+            if (command.kind === "bindings")
+              return { exitCode: 0, stdout: { schema: 1, readOnly: true, bindings: [] } };
+            if (command.kind === "target") return { exitCode: 0, stdout: targetRouterFixture };
+            if (command.kind === "gaps") return { exitCode: 0, stdout: completeGapsRouterFixture };
+            return null;
+          }),
+        );
+
+        const caps = yield* service.capabilities;
+        expect(caps).toMatchObject({ targetRead: true, gapsRead: true });
+
+        const rpcDef = WsRpcGroup.requests.get(WS_METHODS.roleRoutingGetView);
+        expect(rpcDef).toBeDefined();
+        const handlers = makeRoleRoutingRpcHandlers(service);
+        const invokeGetView = (wireInput: unknown) =>
+          Effect.gen(function* () {
+            const decodedInput = yield* decodeRoleRoutingInputEffect(wireInput);
+            const result = yield* handlers[WS_METHODS.roleRoutingGetView](decodedInput);
+            const encoded = yield* encodeRoleRoutingViewEffect(result);
+            return yield* decodeRoleRoutingViewEffect(encoded);
+          });
+
+        // Target request through WS handler -> RoleRoutingService -> fake router
+        calls.length = 0;
+        const targetView = yield* invokeGetView({ scope: "project", include: ["target"] });
+        expect(calls.some((call) => call.kind === "target")).toBe(true);
+        expect(calls.some((call) => call.kind === "gaps")).toBe(false);
+        expect(calls.some((call) => call.kind === "catalog")).toBe(false);
+        expect(calls.some((call) => call.kind === "options")).toBe(false);
+        expect(calls.some((call) => call.kind === "bindings")).toBe(false);
+        expect(targetView.catalog).toBeNull();
+        expect(targetView.options).toBeNull();
+        expect(targetView.activeBindings).toBeUndefined();
+        expect(targetView.gaps).toBeUndefined();
+        expect(targetView.target?.status).toBe("available");
+        if (targetView.target?.status === "available") {
+          expect(targetView.target.chartSha256Prefix).toBe("abcdef01");
+          expect(targetView.target.updatedAtEt).toContain("Dec 14, 2026");
+          expect(targetView.target.scopes.project?.roles.opencode_mechanical?.rule).toEqual([
+            { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", variant: "low" },
+          ]);
+        }
+
+        // Remaining (gaps) request through WS handler -> RoleRoutingService -> fake router
+        calls.length = 0;
+        const gapsView = yield* invokeGetView({ scope: "project", include: ["gaps"] });
+        expect(calls).toContainEqual({ kind: "gaps", scope: "project" });
+        expect(calls.some((call) => call.kind === "target")).toBe(false);
+        expect(calls.some((call) => call.kind === "catalog")).toBe(false);
+        expect(calls.some((call) => call.kind === "options")).toBe(false);
+        expect(calls.some((call) => call.kind === "bindings")).toBe(false);
+        expect(gapsView.catalog).toBeNull();
+        expect(gapsView.options).toBeNull();
+        expect(gapsView.activeBindings).toBeUndefined();
+        expect(gapsView.target).toBeUndefined();
+        expect(gapsView.gaps?.status).toBe("available");
+        if (gapsView.gaps?.status === "available") {
+          expect(gapsView.gaps.liveRevision).toBe(7);
+          const itemIds = new Set(gapsView.gaps.items.map((item) => item.id));
+          for (const cmp of gapsView.gaps.roleComparisons) {
+            for (const blockerId of cmp.blockerIds) {
+              expect(itemIds.has(blockerId)).toBe(true);
+            }
+          }
+          expect(itemIds.size).toBe(5);
+        }
+
+        // Live request without include spawns zero target/gaps commands
+        calls.length = 0;
+        const liveView = yield* invokeGetView({ scope: "project" });
+        expect(calls.some((call) => call.kind === "target")).toBe(false);
+        expect(calls.some((call) => call.kind === "gaps")).toBe(false);
+        expect(calls.some((call) => call.kind === "options")).toBe(true);
+        expect(calls.some((call) => call.kind === "bindings")).toBe(true);
+        expect(liveView.target).toBeUndefined();
+        expect(liveView.gaps).toBeUndefined();
+      }),
+  );
+
+  it.effect(
+    "gates target and gaps on capabilities, isolates failures, and keeps catalog on a 60s TTL",
+    () =>
+      Effect.gen(function* () {
+        let targetCalls = 0;
+        let gapsCalls = 0;
+        let catalogCalls = 0;
+        const serviceWithoutCaps = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
+          Effect.sync(() => {
+            if (command.kind === "capabilities") {
+              return { exitCode: 0, stdout: { schema: 1, capabilities: ["show-read-only"] } };
+            }
+            if (command.kind === "snapshot") return { exitCode: 0, stdout: show };
+            if (command.kind === "target") {
+              targetCalls += 1;
+              return { exitCode: 0, stdout: targetRouterFixture };
+            }
+            if (command.kind === "gaps") {
+              gapsCalls += 1;
+              return { exitCode: 0, stdout: completeGapsRouterFixture };
+            }
+            return null;
+          }),
+        );
+        const gated = yield* serviceWithoutCaps.read({ include: ["target", "gaps"] });
+        expect(targetCalls).toBe(0);
+        expect(gapsCalls).toBe(0);
+        expect(gated.snapshot.status).toBe("available");
+        expect(gated.target).toEqual({ status: "unavailable", reason: "router-gap-target" });
+        expect(gated.gaps).toEqual({ status: "unavailable", reason: "router-gap-gaps" });
+
+        // Catalog has 60s TTL; target and gaps are never cached on the server.
+        const cachedService = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
+          Effect.sync(() => {
+            if (command.kind === "capabilities") {
+              return {
+                exitCode: 0,
+                stdout: {
+                  schema: 1,
+                  capabilities: ["show-read-only", "catalog-options", "target", "gaps"],
+                },
+              };
+            }
+            if (command.kind === "snapshot") return { exitCode: 0, stdout: show };
+            if (command.kind === "catalog") {
+              catalogCalls += 1;
+              return { exitCode: 0, stdout: catalogWithAvailability };
+            }
+            if (command.kind === "target") {
+              targetCalls += 1;
+              return { exitCode: 0, stdout: targetRouterFixture };
+            }
+            if (command.kind === "gaps") {
+              gapsCalls += 1;
+              return { exitCode: 0, stdout: completeGapsRouterFixture };
+            }
+            return null;
+          }),
+        );
+        yield* cachedService.read({});
+        yield* cachedService.read({});
+        expect(catalogCalls).toBe(1);
+        yield* TestClock.adjust("60 seconds");
+        yield* cachedService.read({});
+        expect(catalogCalls).toBe(2);
+
+        yield* cachedService.read({ include: ["target"] });
+        yield* cachedService.read({ include: ["target"] });
+        expect(targetCalls).toBe(2);
+
+        yield* cachedService.read({ include: ["gaps"] });
+        yield* cachedService.read({ include: ["gaps"] });
+        expect(gapsCalls).toBe(2);
+      }),
+  );
+
+  it("projects exit-0 unavailable envelopes, partial gaps, and snake_case live_revision", () => {
+    expect(
+      projectTarget({
+        exitCode: 0,
+        stdout: {
+          schema: 1,
+          readOnly: true,
+          status: "unavailable",
+          error: "roles-target-unavailable",
+          detail: "Canonical target chart is missing or failed validation.",
+        },
+      }),
+    ).toEqual({
+      status: "unavailable",
+      reason: "roles-target-unavailable",
+      detail: "Canonical target chart is missing or failed validation.",
+    });
+    expect(projectTarget(null)).toEqual({ status: "unavailable", reason: "command-failed" });
+    expect(
+      projectGaps({
+        exitCode: 0,
+        stdout: {
+          schema: 1,
+          readOnly: true,
+          status: "unavailable",
+          error: "roles-state-unreadable",
+          detail: "Live config unreadable.",
+        },
+      }),
+    ).toEqual({
+      status: "unavailable",
+      reason: "roles-state-unreadable",
+      detail: "Live config unreadable.",
+    });
+
+    const { liveRevision: _omitted, ...withoutCamelRevision } = completeGapsRouterFixture;
+    const partial = projectGaps({
+      exitCode: 0,
+      stdout: {
+        ...withoutCamelRevision,
+        status: "partial",
+        degraded: true,
+        live_revision: 9,
+        sources: {
+          ...completeGapsRouterFixture.sources,
+          "cached-quota": { status: "unavailable", note: "stale" },
+        },
+      },
+    });
+    expect(partial.status).toBe("partial");
+    if (partial.status === "partial") {
+      expect(partial.degraded).toBe(true);
+      expect(partial.liveRevision).toBe(9);
+      expect(partial.evaluatedAtEt).toContain("Dec 14, 2026");
+    }
   });
 });

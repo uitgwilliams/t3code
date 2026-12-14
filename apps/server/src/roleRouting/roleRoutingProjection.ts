@@ -3,12 +3,14 @@ import {
   OPENCODE_ROUTING_ROLES,
   ROUTING_ROLES,
   RoleRoutingCatalogEntry,
+  RoleRoutingGapsSection,
   RoleRoutingHistoryEntry,
   RoleRoutingLadder,
   RoleRoutingProviderAvailability,
   RoleRoutingRules,
   RoleRoutingScope,
   RoleRoutingScopeOptions,
+  RoleRoutingTargetSection,
   RoleRoutingValidationError,
   type RoleRoutingValidateDraftInput,
   type RoleRoutingValidateDraftResult,
@@ -32,6 +34,8 @@ const readProviderAvailability = Schema.decodeUnknownOption(RoleRoutingProviderA
 const readScopeOptions = Schema.decodeUnknownOption(RoleRoutingScopeOptions);
 const readValidationError = Schema.decodeUnknownOption(RoleRoutingValidationError);
 const readLadder = Schema.decodeUnknownOption(RoleRoutingLadder);
+const readTargetSection = Schema.decodeUnknownOption(RoleRoutingTargetSection);
+const readGapsSection = Schema.decodeUnknownOption(RoleRoutingGapsSection);
 const openCodeRoles = new Set<string>(OPENCODE_ROUTING_ROLES);
 const catalogProviders = ["codex", "claude", "gemini"] as const;
 
@@ -352,4 +356,285 @@ export function projectLadders(value: unknown): RoleRoutingView["ladders"] {
       return decoded._tag === "Some" ? [decoded.value] : [];
     }),
   );
+}
+
+function formatEasternIso(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const parsed = DateTime.make(raw);
+  if (parsed._tag === "None") return null;
+  return formatEastern.format(DateTime.toEpochMillis(parsed.value));
+}
+
+function sanitizeDetail(raw: unknown): string | undefined {
+  return typeof raw === "string" && raw.length > 0 ? raw.slice(0, 512) : undefined;
+}
+
+function normalizeTargetRule(role: string, raw: unknown): unknown {
+  if (!openCodeRoles.has(role) || !Array.isArray(raw)) return raw;
+  return raw.map((item: unknown) => {
+    const entry = record(item);
+    return {
+      provider: entry.provider,
+      model: entry.model,
+      variant: Object.hasOwn(entry, "variant") ? entry.variant : entry.effort,
+    };
+  });
+}
+
+export function projectTarget(
+  output: { readonly exitCode: number; readonly stdout: unknown } | null,
+): RoleRoutingTargetSection {
+  if (output === null) {
+    return { status: "unavailable", reason: "command-failed" };
+  }
+  const data = record(output.stdout);
+  if (output.exitCode !== 0) {
+    const detail = sanitizeDetail(data.detail);
+    return {
+      status: "unavailable",
+      reason: "command-failed",
+      ...(detail === undefined ? {} : { detail }),
+    };
+  }
+  if (data.schema !== 1 || data.readOnly !== true) {
+    return { status: "unavailable", reason: "invalid-response" };
+  }
+  if (data.status === "unavailable") {
+    const detail = sanitizeDetail(data.detail);
+    return {
+      status: "unavailable",
+      reason:
+        data.error === "roles-target-unavailable" ? "roles-target-unavailable" : "invalid-response",
+      ...(detail === undefined ? {} : { detail }),
+    };
+  }
+  if (data.status !== "available") {
+    return { status: "unavailable", reason: "invalid-response" };
+  }
+  const chartSha256 = data.chartSha256;
+  const updatedAtEt = formatEasternIso(data.updatedAt);
+  if (typeof chartSha256 !== "string" || !hash.test(chartSha256) || updatedAtEt === null) {
+    return { status: "unavailable", reason: "invalid-response" };
+  }
+  if (!Array.isArray(data.decisions)) {
+    return { status: "unavailable", reason: "invalid-response" };
+  }
+  const decisions: unknown[] = [];
+  for (const rawDecision of data.decisions as ReadonlyArray<unknown>) {
+    const decision = record(rawDecision);
+    const decidedAtEt = formatEasternIso(decision.decidedAt);
+    if (decidedAtEt === null) return { status: "unavailable", reason: "invalid-response" };
+    decisions.push({
+      id: decision.id,
+      decidedAtEt,
+      decidedBy: decision.decidedBy,
+      channel: decision.channel,
+      summary: decision.summary,
+      ...(decision.supersedes === undefined ? {} : { supersedes: decision.supersedes }),
+    });
+  }
+  const rawScopes = data.scopes;
+  if (rawScopes === null || typeof rawScopes !== "object" || Array.isArray(rawScopes)) {
+    return { status: "unavailable", reason: "invalid-response" };
+  }
+  const scopes: Record<string, unknown> = {};
+  for (const [scopeKey, rawScope] of Object.entries(rawScopes as Record<string, unknown>)) {
+    const scope = record(rawScope);
+    const rawRoles = scope.roles;
+    if (rawRoles === null || typeof rawRoles !== "object" || Array.isArray(rawRoles)) {
+      return { status: "unavailable", reason: "invalid-response" };
+    }
+    const roles: Record<string, unknown> = {};
+    for (const [roleKey, rawRole] of Object.entries(rawRoles as Record<string, unknown>)) {
+      const role = record(rawRole);
+      const candidates = Array.isArray(role.candidates)
+        ? (role.candidates as ReadonlyArray<unknown>).map((rawCandidate) => {
+            const candidate = record(rawCandidate);
+            return {
+              label: candidate.label,
+              rule: normalizeTargetRule(roleKey, candidate.rule),
+              ...(candidate.note === undefined ? {} : { note: candidate.note }),
+            };
+          })
+        : role.candidates;
+      roles[roleKey] = {
+        decisionStatus: role.decisionStatus,
+        ...(role.decisionId === undefined ? {} : { decisionId: role.decisionId }),
+        rule: normalizeTargetRule(roleKey, role.rule),
+        ...(role.placeholder === undefined ? {} : { placeholder: role.placeholder }),
+        ...(candidates === undefined ? {} : { candidates }),
+        ...(role.failover === undefined ? {} : { failover: role.failover }),
+        ...(role.requiresGrant === undefined ? {} : { requiresGrant: role.requiresGrant }),
+        summary: role.summary,
+        blockerIds: role.blockerIds,
+        trialIds: role.trialIds,
+        notes: role.notes,
+      };
+    }
+    scopes[scopeKey] = {
+      label: scope.label,
+      source: scope.source,
+      ...(scope.inheritedFrom === undefined ? {} : { inheritedFrom: scope.inheritedFrom }),
+      roles,
+      ...(scope.workClasses === undefined ? {} : { workClasses: scope.workClasses }),
+      ...(scope.gateMatrix === undefined ? {} : { gateMatrix: scope.gateMatrix }),
+      ...(scope.protectedFallback === undefined
+        ? {}
+        : { protectedFallback: scope.protectedFallback }),
+    };
+  }
+  const decoded = readTargetSection({
+    status: "available",
+    chartVersion: data.chartVersion,
+    chartSha256Prefix: chartSha256.slice(0, 8),
+    updatedAtEt,
+    invariants: data.invariants,
+    decisions,
+    scopes,
+    trials: data.trials,
+    backlogItems: data.backlogItems,
+  });
+  return decoded._tag === "Some"
+    ? decoded.value
+    : { status: "unavailable", reason: "invalid-response" };
+}
+
+function projectGapItemEvidence(raw: unknown): unknown {
+  if (raw === null) return null;
+  const ev = record(raw);
+  let activationCard: unknown = null;
+  if (ev.activationCard !== null && ev.activationCard !== undefined) {
+    const card = record(ev.activationCard);
+    const approvedAtEt = card.approvedAt === null ? null : formatEasternIso(card.approvedAt);
+    if (card.approvedAt !== null && approvedAtEt === null) return undefined;
+    activationCard = {
+      status: card.status,
+      auditId: card.auditId,
+      actorKind: card.actorKind,
+      transportClass: card.transportClass,
+      opSha256Prefix: card.opSha256Prefix,
+      configRevision: card.configRevision,
+      approvedAtEt,
+    };
+  }
+  let canary: unknown = null;
+  if (ev.canary !== null && ev.canary !== undefined) {
+    const can = record(ev.canary);
+    if (!Array.isArray(can.verifiedReceipts)) return undefined;
+    const verifiedReceipts: unknown[] = [];
+    for (const rawReceipt of can.verifiedReceipts as ReadonlyArray<unknown>) {
+      const receipt = record(rawReceipt);
+      const verifiedAtEt = formatEasternIso(receipt.verifiedAt);
+      if (verifiedAtEt === null) return undefined;
+      verifiedReceipts.push({
+        scope: receipt.scope,
+        receiptId: receipt.receiptId,
+        targetModel: receipt.targetModel,
+        targetEffort: receipt.targetEffort,
+        fallbackVerified: receipt.fallbackVerified,
+        verifiedAtEt,
+      });
+    }
+    canary = {
+      status: can.status,
+      trialId: can.trialId,
+      observed: can.observed,
+      required: can.required,
+      verifiedReceipts,
+    };
+  }
+  return {
+    status: ev.status,
+    routeMatchesTarget: ev.routeMatchesTarget,
+    activationCard,
+    canary,
+    reason: ev.reason,
+  };
+}
+
+export function projectGaps(
+  output: { readonly exitCode: number; readonly stdout: unknown } | null,
+): RoleRoutingGapsSection {
+  if (output === null) {
+    return { status: "unavailable", reason: "command-failed" };
+  }
+  const data = record(output.stdout);
+  if (output.exitCode !== 0) {
+    const detail = sanitizeDetail(data.detail);
+    return {
+      status: "unavailable",
+      reason: "command-failed",
+      ...(detail === undefined ? {} : { detail }),
+    };
+  }
+  if (data.schema !== 1 || data.readOnly !== true) {
+    return { status: "unavailable", reason: "invalid-response" };
+  }
+  if (data.status === "unavailable") {
+    const detail = sanitizeDetail(data.detail);
+    const reason =
+      data.error === "roles-target-unavailable" || data.error === "roles-state-unreadable"
+        ? data.error
+        : "invalid-response";
+    return {
+      status: "unavailable",
+      reason,
+      ...(detail === undefined ? {} : { detail }),
+    };
+  }
+  if (data.status !== "available" && data.status !== "partial") {
+    return { status: "unavailable", reason: "invalid-response" };
+  }
+  const chartSha256 = data.chartSha256;
+  const evaluatedAtEt = formatEasternIso(data.evaluatedAt);
+  if (typeof chartSha256 !== "string" || !hash.test(chartSha256) || evaluatedAtEt === null) {
+    return { status: "unavailable", reason: "invalid-response" };
+  }
+  if (!Array.isArray(data.items)) {
+    return { status: "unavailable", reason: "invalid-response" };
+  }
+  const items: unknown[] = [];
+  for (const rawItem of data.items as ReadonlyArray<unknown>) {
+    const item = record(rawItem);
+    const evidence = projectGapItemEvidence(item.evidence);
+    if (evidence === undefined) return { status: "unavailable", reason: "invalid-response" };
+    items.push({
+      id: item.id,
+      kind: item.kind,
+      status: item.status,
+      text: item.text,
+      blockerKind: item.blockerKind,
+      backlog: item.backlog,
+      ownerRepo: item.ownerRepo,
+      scope: item.scope,
+      role: item.role,
+      dependsOn: item.dependsOn,
+      refs: item.refs,
+      deskCard: item.deskCard,
+      trialId: item.trialId,
+      evidence,
+    });
+  }
+  const liveRevision = Object.hasOwn(data, "liveRevision")
+    ? data.liveRevision
+    : Object.hasOwn(data, "live_revision")
+      ? data.live_revision
+      : null;
+  const decoded = readGapsSection({
+    status: data.status,
+    degraded: data.degraded,
+    evaluatedAtEt,
+    liveRevision,
+    liveConfigStatus: data.liveConfigStatus,
+    chartVersion: data.chartVersion,
+    chartSha256Prefix: chartSha256.slice(0, 8),
+    summary: data.summary,
+    roleComparisons: data.roleComparisons,
+    items,
+    trials: data.trials,
+    sources: data.sources,
+  });
+  return decoded._tag === "Some"
+    ? decoded.value
+    : { status: "unavailable", reason: "invalid-response" };
 }
