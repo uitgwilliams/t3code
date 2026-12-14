@@ -38,7 +38,7 @@ if argv[0] == 'card-handoff':
     assert body['operation'] == 'card_handoff' and body['pmThreadId'] == 'pm' and body['cardKind'] == 'user_input'
     assert argv[:13] == ['card-handoff','--project','project','--pm-thread','pm','--kind','user_input',
                          '--handoff-key','key','--item-id','item','--desk-generation','2']
-    assert argv[13] == '--spec' and json.loads(argv[14]) == {'nativeRequestId':'provider-request'}
+    assert argv[13] == '--spec' and json.loads(argv[14]) == {'nativeRequestId':'async:provider-request'}
     assert authority_index == 15 and len(argv) == 17
     print(json.dumps({
         'outcome':'reserved',
@@ -47,7 +47,7 @@ if argv[0] == 'card-handoff':
             'environmentId':'environment', 'projectId':'project', 'pmThreadId':'pm', 'ownerGeneration':'a'*32,
             'deskThreadId':'desk', 'deskGeneration':2, 'expiresAt':'2026-12-14T10:30:00+00:00',
             'driver':'codex', 'responseCapability':'message', 'originId':'origin', 'originRevision':1,
-            'runId':'run', 'providerTurnId':'turn', 'nativeRequestId':'provider-request',
+            'runId':'run', 'providerTurnId':'turn', 'nativeRequestId':'async:provider-request',
             'questions':[{'id':'q','question':'Which option?','options':[{'id':'a','label':'A'}]}]
         },
         'grant':{
@@ -90,10 +90,10 @@ sys.exit(1)
     await expect(
       bridge.cardHandoff(
         { ...input, pmThreadId: "pm", cardKind: "user_input" },
-        { nativeRequestId: "provider-request" },
+        { nativeRequestId: "async:provider-request" },
       ),
     ).resolves.toMatchObject({
-      reservation: { nativeRequestId: "provider-request" },
+      reservation: { nativeRequestId: "async:provider-request" },
       grant: { grantId: "grant" },
     });
     await expect(bridge.resolve(input, true)).resolves.toEqual({

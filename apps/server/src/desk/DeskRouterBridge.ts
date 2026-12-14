@@ -19,7 +19,8 @@ export type TerminalRelayState = (typeof terminalRelayStates)[number];
 
 export type ClosureResult =
   | { readonly kind: "closed" | "missing"; readonly observedGrantIds: ReadonlyArray<string> }
-  | { readonly kind: "disabled" | "removed" | "retry" }
+  | { readonly kind: "disabled" | "retry" }
+  | { readonly kind: "removed" }
   | { readonly kind: "anomaly"; readonly reason: string };
 
 interface Binding {

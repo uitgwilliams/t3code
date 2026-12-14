@@ -126,6 +126,7 @@ export function readDeskAdmission(home: string) {
     };
     return {
       hasProject: (project: string) => Object.hasOwn(projects, project),
+      nativeCardsEnabled: flags.desk_routing === "on" && flags.desk_pm_cards === "on",
       canRecover:
         flags.desk_pm_cards === "on" ||
         flags.desk_pm_approvals === "on" ||

@@ -3,7 +3,10 @@ import { assert, it } from "@effect/vitest";
 import {
   EnvironmentId,
   ProjectId,
+  ProviderInstanceId,
+  ProviderThreadId,
   ProviderTurnId,
+  RunAttemptId,
   RunId,
   ThreadId,
   type DeskReservation,
@@ -26,101 +29,228 @@ const pmThreadId = ThreadId.make("pm-thread");
 const projectId = ProjectId.make("pm-project");
 const ownerGeneration = "a".repeat(32);
 const policy = () => ({ allows: () => true, ownerGeneration: () => ownerGeneration });
-const dependencies = Layer.merge(DeskFence.layer(environmentId), Evidence.layer);
+const dependencies = Layer.merge(
+  DeskFence.layer(environmentId),
+  Evidence.layer(environmentId, "boot"),
+);
 const layer = Authority.layer({ environmentId, serverInstanceId: "boot", policy }).pipe(
   Layer.provideMerge(dependencies),
   Layer.provideMerge(Sqlite.layerMemory),
 );
 
-it.effect("requires unspent exact provider evidence and makes lookup credentials single-use", () =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const auth = yield* Authority.DeskReservationAuthority;
-    const evidence = yield* Evidence.DeskProviderEvidence;
-    const now = yield* Clock.currentTimeMillis;
-    const reservation = {
-      schema: 1,
-      handoffKey: "key",
-      itemId: "item",
-      cardKind: "user_input",
-      environmentId,
-      projectId,
-      pmThreadId,
-      ownerGeneration,
-      deskThreadId,
-      deskGeneration: 1,
-      expiresAt: DateTime.formatIso(DateTime.makeUnsafe(now + 120_000)),
-      driver: "codex",
-      responseCapability: "message",
-      originId: "origin",
-      originRevision: 1,
-      runId: RunId.make("run"),
-      providerTurnId: ProviderTurnId.make("turn"),
-      nativeRequestId: "async:question",
-      questions: [
-        { id: "question", question: "Which option?", options: [{ id: "a", label: "A" }] },
-      ],
-    } as const satisfies DeskReservation;
-    const issue = {
-      operation: "create",
-      reservationId: reservation.handoffKey,
-      callerRole: "server",
-      callerThreadId: pmThreadId,
-      reservation,
-      invocationId: "invoke",
-      envelopeSha256: deskSha256(canonicalDeskJson(reservation)),
-    } as const;
-    yield* sql`
+it.effect.each([
+  { driver: "codex", responseCapability: "message", nativeRequestId: "async:question" },
+  { driver: "codex", responseCapability: "live", nativeRequestId: "question" },
+  { driver: "claudeAgent", responseCapability: "live", nativeRequestId: "question" },
+  { driver: "antigravity", responseCapability: "live", nativeRequestId: "question" },
+] as const)(
+  "claims exact provider evidence and makes lookup credentials single-use ($driver, $responseCapability)",
+  ({ driver, responseCapability, nativeRequestId }) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const auth = yield* Authority.DeskReservationAuthority;
+      const evidence = yield* Evidence.DeskProviderEvidence;
+      const now = yield* Clock.currentTimeMillis;
+      const reservation = {
+        schema: 1,
+        handoffKey: "key",
+        itemId: "item",
+        cardKind: "user_input",
+        environmentId,
+        projectId,
+        pmThreadId,
+        ownerGeneration,
+        deskThreadId,
+        deskGeneration: 1,
+        expiresAt: DateTime.formatIso(DateTime.makeUnsafe(now + 120_000)),
+        driver,
+        responseCapability,
+        originId: "origin",
+        originRevision: 1,
+        runId: RunId.make("run"),
+        providerTurnId: ProviderTurnId.make("turn"),
+        nativeRequestId,
+        questions: [
+          { id: "question", question: "Which option?", options: [{ id: "a", label: "A" }] },
+        ],
+      } as const satisfies DeskReservation;
+      const issue = {
+        operation: "create",
+        reservationId: reservation.handoffKey,
+        callerRole: "server",
+        callerThreadId: pmThreadId,
+        reservation,
+        invocationId: "invoke",
+        envelopeSha256: deskSha256(canonicalDeskJson(reservation)),
+      } as const;
+      yield* sql`
       UPDATE g3_desk_generation_fence SET environment_id = ${environmentId}, project_id = 'desk-project',
         active_thread_id = ${deskThreadId}, desk_generation = 1, last_idempotency_key = 'bootstrap'
     `;
-    yield* sql`INSERT INTO projection_projects
+      yield* sql`INSERT INTO projection_projects
       (project_id, title, workspace_root, scripts_json, created_at, updated_at, lead_thread_id)
       VALUES (${projectId}, 'Project', '/fixture', '[]', 'now', 'now', ${pmThreadId})`;
-    yield* sql`INSERT INTO orchestration_v2_projection_threads
+      yield* sql`INSERT INTO orchestration_v2_projection_threads
       (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, payload_json, created_at, updated_at)
       VALUES (${pmThreadId}, ${projectId}, 'PM', 'instance', 'full-access', 'default', '{"lineage":{"parentThreadId":null}}', 'now', 'now')`;
-    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
       (run_id, thread_id, status, provider_thread_id, provider, provider_instance_id, payload_json, ordinal, requested_at)
       VALUES ('run', ${pmThreadId}, 'running', 'provider', 'instance', 'instance', '{"activeAttemptId":"attempt"}', 1, 'now')`;
-    yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
+      yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
       (provider_thread_id, thread_id, driver, provider, provider_instance_id, payload_json, status, updated_at)
-      VALUES ('provider', ${pmThreadId}, 'codex', 'instance', 'instance', '{}', 'active', 'now')`;
-    yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
+      VALUES ('provider', ${pmThreadId}, ${driver}, 'instance', 'instance', '{}', 'active', 'now')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
       (provider_turn_id, provider_thread_id, run_attempt_id, thread_id, status, payload_json, ordinal, node_id)
       VALUES ('turn', 'provider', 'attempt', ${pmThreadId}, 'running', '{}', 1, 'node')`;
-    assert.propertyVal(yield* Effect.flip(auth.issue(issue)), "code", "reservation_grant_denied");
-    yield* evidence.observe({ ...reservation, nativeRequestId: "wrong" });
-    assert.propertyVal(yield* Effect.flip(auth.issue(issue)), "code", "reservation_grant_denied");
-    yield* evidence.observe(reservation);
-    const created = yield* auth.issue(issue);
-    yield* evidence.observe(reservation);
-    assert.propertyVal(
-      yield* Effect.flip(auth.issue({ ...issue, invocationId: "other" })),
-      "code",
-      "reservation_grant_denied",
-    );
+      assert.propertyVal(yield* Effect.flip(auth.issue(issue)), "code", "reservation_grant_denied");
+      const observation = {
+        ...reservation,
+        runAttemptId: RunAttemptId.make("attempt"),
+        providerInstanceId: ProviderInstanceId.make("instance"),
+        providerThreadId: ProviderThreadId.make("provider"),
+      };
+      const changedReservation = (updated: typeof reservation | DeskReservation) => ({
+        ...issue,
+        reservation: updated,
+        reservationId: updated.handoffKey,
+        envelopeSha256: deskSha256(canonicalDeskJson(updated)),
+      });
+      assert.isTrue(yield* evidence.register(observation));
+      assert.isFalse(yield* evidence.register(observation));
+      assert.isFalse(yield* evidence.registerRetry(observation));
+      for (const update of [{ handoffKey: "other-key" }, { itemId: "other-item" }] as const) {
+        const error = yield* Effect.flip(
+          auth.issue(changedReservation({ ...reservation, ...update })),
+        );
+        assert.propertyVal(error, "cause", "native_request_evidence_mismatch");
+      }
+      assert.propertyVal(
+        yield* Effect.flip(
+          auth.issue(changedReservation({ ...reservation, ownerGeneration: "b".repeat(32) })),
+        ),
+        "cause",
+        "stale_owner_generation",
+      );
+      const wrongPrefix = changedReservation({
+        ...reservation,
+        nativeRequestId: responseCapability === "message" ? "question" : "async:question",
+      });
+      assert.propertyVal(yield* Effect.flip(auth.issue(wrongPrefix)), "code", "invalid_request");
 
-    const caller = { kind: "internal_server", pmThreadId } as const;
-    const access = { ...created, environmentId, expectedCardKind: "user_input" } as const;
-    const verify = (value: typeof access) =>
-      sql.withTransaction(auth.verify(value, caller, () => {}));
-    assert.isNull(yield* verify({ ...access, credential: created.credential + "0" }));
-    assert.isNotNull(yield* verify(access));
-    assert.isNull(yield* verify(access));
-    yield* TestClock.adjust("25 hours");
-    const lookup = yield* auth.issue({
-      operation: "lookup",
-      reservationId: "key",
-      callerRole: "pm",
-      callerThreadId: pmThreadId,
-    });
-    const inspect = { ...lookup, environmentId, expectedCardKind: "user_input" } as const;
-    assert.isNotNull(yield* verify(inspect));
-    assert.isNull(yield* verify(inspect));
-    assert.deepEqual(
-      yield* sql`SELECT credential_sha256 FROM g3_desk_reservation_grants WHERE grant_id = ${created.grantId}`,
-      [{ credential_sha256: deskSha256(created.credential) }],
-    );
-  }).pipe(Effect.provide(layer)),
+      yield* TestClock.adjust("30 seconds");
+      assert.propertyVal(
+        yield* Effect.flip(auth.issue(issue)),
+        "cause",
+        "native_request_evidence_expired",
+      );
+      assert.isFalse(yield* evidence.registerRetry({ ...observation, handoffKey: "other-key" }));
+      assert.isFalse(yield* evidence.registerRetry({ ...observation, itemId: "other-item" }));
+      assert.isTrue(yield* evidence.registerRetry(observation));
+      yield* evidence.withdraw(observation, false);
+      assert.propertyVal(
+        yield* Effect.flip(auth.issue(issue)),
+        "cause",
+        "native_request_evidence_missing",
+      );
+      assert.isTrue(yield* evidence.registerRetry(observation));
+
+      yield* sql`CREATE TABLE desk_mint_parent (id TEXT PRIMARY KEY)`;
+      yield* sql`CREATE TABLE desk_mint_child (
+      id TEXT REFERENCES desk_mint_parent (id) DEFERRABLE INITIALLY DEFERRED
+    )`;
+      yield* sql`CREATE TRIGGER desk_mint_reject_commit AFTER INSERT ON g3_desk_reservation_grants
+      BEGIN INSERT INTO desk_mint_child VALUES ('missing'); END`;
+      assert.propertyVal(yield* Effect.flip(auth.issue(issue)), "code", "storage_error");
+      assert.deepEqual(yield* sql`SELECT grant_id FROM g3_desk_reservation_grants`, []);
+      yield* sql`DROP TRIGGER desk_mint_reject_commit`;
+
+      const concurrent = yield* Effect.forEach(
+        [issue, { ...issue, invocationId: "concurrent" }],
+        (input) => auth.issue(input).pipe(Effect.result),
+        { concurrency: 2 },
+      );
+      const winner = concurrent.find((result) => result._tag === "Success");
+      const loser = concurrent.find((result) => result._tag === "Failure");
+      assert.isDefined(winner);
+      assert.isDefined(loser);
+      assert.propertyVal(loser.failure, "cause", "native_request_evidence_replayed");
+      const created = winner.success;
+      assert.propertyVal(
+        yield* Effect.flip(auth.issue({ ...issue, invocationId: "other" })),
+        "cause",
+        "native_request_evidence_replayed",
+      );
+      assert.isTrue(yield* evidence.registerRetry(observation));
+      assert.propertyVal(
+        yield* Effect.flip(
+          auth.issue(changedReservation({ ...reservation, handoffKey: "other-key" })),
+        ),
+        "code",
+        "handoff_key_conflict",
+      );
+      const replacement = yield* auth.issue({ ...issue, invocationId: "retry" });
+      assert.deepEqual(
+        yield* sql`SELECT revoke_reason FROM g3_desk_reservation_grants WHERE grant_id = ${created.grantId}`,
+        [{ revoke_reason: "superseded_by_reissue" }],
+      );
+
+      for (const disposition of [
+        "reconciled",
+        "pending_removed_project_maintenance",
+        "pending_ordinary_reconciliation",
+      ]) {
+        yield* sql`
+        INSERT INTO g3_desk_orphan_keys (
+          environment_id, reservation_id, project_id, item_id, disposition, recorded_at_ms, updated_at_ms
+        ) VALUES (${environmentId}, 'key', ${projectId}, 'item', ${disposition}, 0, 0)
+      `;
+        assert.propertyVal(
+          yield* Effect.flip(auth.issue({ ...issue, invocationId: "blocked" })),
+          "code",
+          "handoff_key_immutable",
+        );
+        yield* sql`DELETE FROM g3_desk_orphan_keys WHERE reservation_id = 'key'`;
+      }
+
+      const superseded = {
+        ...observation,
+        handoffKey: "superseded",
+        nativeRequestId: nativeRequestId + "-superseded",
+      };
+      assert.isTrue(yield* evidence.register(superseded));
+      const supersededIssue = changedReservation({
+        ...reservation,
+        handoffKey: superseded.handoffKey,
+        nativeRequestId: superseded.nativeRequestId,
+      });
+      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{"activeAttemptId":"new-attempt"}'`;
+      assert.propertyVal(
+        yield* Effect.flip(auth.issue(supersededIssue)),
+        "cause",
+        "native_request_evidence_mismatch",
+      );
+      assert.isFalse(yield* evidence.registerRetry(superseded));
+
+      const caller = { kind: "internal_server", pmThreadId } as const;
+      const access = { ...replacement, environmentId, expectedCardKind: "user_input" } as const;
+      const verify = (value: typeof access) =>
+        sql.withTransaction(auth.verify(value, caller, () => {}));
+      assert.isNull(yield* verify({ ...access, credential: replacement.credential + "0" }));
+      assert.isNotNull(yield* verify(access));
+      assert.isNull(yield* verify(access));
+      yield* TestClock.adjust("25 hours");
+      const lookup = yield* auth.issue({
+        operation: "lookup",
+        reservationId: "key",
+        callerRole: "pm",
+        callerThreadId: pmThreadId,
+      });
+      const inspect = { ...lookup, environmentId, expectedCardKind: "user_input" } as const;
+      assert.isNotNull(yield* verify(inspect));
+      assert.isNull(yield* verify(inspect));
+      assert.deepEqual(
+        yield* sql`SELECT credential_sha256 FROM g3_desk_reservation_grants WHERE grant_id = ${replacement.grantId}`,
+        [{ credential_sha256: deskSha256(replacement.credential) }],
+      );
+    }).pipe(Effect.provide(layer)),
 );

@@ -660,7 +660,12 @@ const deskServices = DeskAuthority.layer({
   serverInstanceId: "test-boot",
   policy: () => ({ allows: () => true, ownerGeneration: () => liveOwnerGeneration }),
 }).pipe(
-  Layer.provideMerge(Layer.merge(DeskProviderEvidence.layer, DeskFence.layer(environmentId))),
+  Layer.provideMerge(
+    Layer.merge(
+      DeskProviderEvidence.layer(environmentId, "test-boot"),
+      DeskFence.layer(environmentId),
+    ),
+  ),
 );
 
 it.effect(
@@ -717,7 +722,14 @@ it.effect(
             },
           ],
         } as const satisfies DeskReservation;
-        yield* evidence.observe(reservation);
+        assert.isTrue(
+          yield* evidence.register({
+            ...reservation,
+            runAttemptId,
+            providerInstanceId,
+            providerThreadId,
+          }),
+        );
         return yield* desk.issue({
           operation: "create",
           invocationId: card.invocationId,

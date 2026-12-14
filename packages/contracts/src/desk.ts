@@ -110,6 +110,13 @@ export const DeskNativeDriver = Schema.Literals(["codex", "claudeAgent", "antigr
 export type DeskNativeDriver = typeof DeskNativeDriver.Type;
 export const DeskNativeResponseMode = Schema.Literals(["message", "live"]);
 export type DeskNativeResponseMode = typeof DeskNativeResponseMode.Type;
+export const validDeskNativeRequestId = (mode: DeskNativeResponseMode, id: string) =>
+  typeof id === "string" &&
+  id.trim().length > 0 &&
+  (mode === "message"
+    ? id.startsWith("async:") && id.slice(6).trim().length > 0
+    : !id.startsWith("async:"));
+
 export const DeskReservation = Schema.Union([
   Schema.Struct({
     ...Reservation,
@@ -133,7 +140,11 @@ export const DeskReservation = Schema.Union([
       Schema.isMaxLength(20),
       Schema.makeFilter((values) => new Set(values.map(({ id }) => id)).size === values.length),
     ),
-  }),
+  }).check(
+    Schema.makeFilter((value) =>
+      validDeskNativeRequestId(value.responseCapability, value.nativeRequestId),
+    ),
+  ),
   Schema.Struct({
     ...Reservation,
     ...Origin,

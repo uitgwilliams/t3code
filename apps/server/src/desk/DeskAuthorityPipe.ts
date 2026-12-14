@@ -25,6 +25,7 @@ export function withDeskAuthorityPipe<A>(key: Buffer, useReadFd: (fd: number) =>
     fifoExists = true;
     const flags = NodeFS.constants.O_NONBLOCK | NodeFS.constants.O_NOFOLLOW;
     reader = NodeFS.openSync(fifo, NodeFS.constants.O_RDONLY | flags);
+    // Node opens file descriptors close-on-exec unless explicitly passed in child stdio.
     writer = NodeFS.openSync(fifo, NodeFS.constants.O_WRONLY | flags);
     const readInfo = NodeFS.fstatSync(reader);
     const writeInfo = NodeFS.fstatSync(writer);

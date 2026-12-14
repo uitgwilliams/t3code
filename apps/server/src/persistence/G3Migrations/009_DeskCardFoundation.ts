@@ -164,6 +164,12 @@ export default Effect.gen(function* () {
       WHERE operation = 'create' AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL
   `;
   yield* sql`
+    CREATE UNIQUE INDEX idx_g3_desk_reservation_grants_active_native_request
+      ON g3_desk_reservation_grants (environment_id, provider_turn_id, native_request_id)
+      WHERE operation = 'create' AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL
+        AND provider_turn_id IS NOT NULL AND native_request_id IS NOT NULL
+  `;
+  yield* sql`
     CREATE UNIQUE INDEX idx_g3_desk_reservation_grants_committed_create
       ON g3_desk_reservation_grants (environment_id, reservation_id)
       WHERE operation = 'create' AND consumed_at_ms IS NOT NULL
@@ -190,8 +196,20 @@ export default Effect.gen(function* () {
     CREATE TABLE g3_desk_orphan_keys (
       environment_id TEXT NOT NULL,
       reservation_id TEXT NOT NULL,
-      PRIMARY KEY (environment_id, reservation_id)
+      project_id TEXT NOT NULL CHECK (length(project_id) > 0),
+      item_id TEXT NOT NULL CHECK (length(item_id) > 0),
+      disposition TEXT NOT NULL CHECK (
+        disposition IN ('reconciled', 'pending_removed_project_maintenance', 'pending_ordinary_reconciliation')
+      ),
+      recorded_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (environment_id, reservation_id),
+      CHECK (updated_at_ms >= recorded_at_ms)
     ) WITHOUT ROWID
+  `;
+  yield* sql`
+    CREATE INDEX idx_g3_desk_orphan_keys_disposition
+      ON g3_desk_orphan_keys (environment_id, disposition, project_id, item_id)
   `;
   yield* sql`
     CREATE TABLE g3_project_secret_cutover_fence (

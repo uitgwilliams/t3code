@@ -65,7 +65,10 @@ export const layer = Layer.unwrap(
       environmentId,
       serverInstanceId,
     );
-    const base = Layer.merge(Fence.layer(environmentId), Evidence.layer);
+    const base = Layer.merge(
+      Fence.layer(environmentId),
+      Evidence.layer(environmentId, serverInstanceId),
+    );
     const services = Layer.merge(
       Authority.layer({ environmentId, serverInstanceId, policy }),
       Closure.layer({
@@ -80,6 +83,7 @@ export const layer = Layer.unwrap(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const fence = yield* Fence.DeskFence;
+        const evidence = yield* Evidence.DeskProviderEvidence;
         const authority = yield* Authority.DeskReservationAuthority;
         const closure = yield* Closure.DeskClosure;
         const run = Effect.runPromiseWith(yield* Effect.context<never>());
@@ -154,6 +158,7 @@ export const layer = Layer.unwrap(
             let nextSweep = 0;
             for (;;) {
               yield* Effect.gen(function* () {
+                yield* evidence.expire;
                 yield* closure.scan();
                 const now = yield* Clock.currentTimeMillis;
                 if (now >= nextSweep) {

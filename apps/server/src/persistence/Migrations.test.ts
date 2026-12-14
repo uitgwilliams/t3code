@@ -621,6 +621,23 @@ it.effect(
         `.pipe(Effect.result);
         assert.strictEqual(invalid._tag, "Failure");
       }
+      assert.deepEqual(yield* sql`SELECT * FROM g3_desk_orphan_keys`, []);
+      for (const disposition of [
+        "reconciled",
+        "pending_removed_project_maintenance",
+        "pending_ordinary_reconciliation",
+      ]) {
+        yield* sql`
+          INSERT INTO g3_desk_orphan_keys
+            (environment_id, reservation_id, project_id, item_id, disposition, recorded_at_ms, updated_at_ms)
+          VALUES ('env', ${disposition}, 'project', 'item', ${disposition}, 0, 0)
+        `;
+      }
+      const invalidDisposition = yield* sql`
+        UPDATE g3_desk_orphan_keys SET disposition = 'unverified'
+      `.pipe(Effect.result);
+      assert.strictEqual(invalidDisposition._tag, "Failure");
+      assert.lengthOf(yield* sql`SELECT * FROM g3_desk_orphan_keys`, 3);
       assert.deepEqual(yield* sql`SELECT id, generation FROM orchestration_switch_fence`, [
         { id: 1, generation: 0 },
       ]);

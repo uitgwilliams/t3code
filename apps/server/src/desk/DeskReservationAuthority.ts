@@ -12,6 +12,7 @@ import {
   type ProviderTurnId,
   type RunId,
   type ThreadId,
+  validDeskNativeRequestId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -97,6 +98,8 @@ interface VerifiedGrant {
 }
 
 interface Policy {
+  readonly hasProject?: (projectId: ProjectId) => boolean;
+  readonly nativeCardsEnabled?: boolean;
   readonly allows: (projectId: ProjectId, kind: DeskReservation["cardKind"]) => boolean;
   readonly ownerGeneration: (
     environmentId: EnvironmentId,
@@ -175,56 +178,125 @@ export const layer = (options: {
       const create = Effect.fn("DeskReservationAuthority.create")(function* (
         input: Extract<DeskIssueReservationGrant, { operation: "create" }>,
         now: number,
+        grantId: string,
       ) {
+        const r = input.reservation;
+        if (
+          r.cardKind === "user_input" &&
+          !validDeskNativeRequestId(r.responseCapability, r.nativeRequestId)
+        )
+          return yield* new DeskError({ code: "invalid_request" });
         const fence = yield* fenceService.read();
         if (fence.deskGeneration === 0)
           return yield* new DeskError({ code: "desk_fence_unavailable" });
-        const r = input.reservation;
         const expiresAt = Date.parse(r.expiresAt);
         const envelope = canonicalDeskJson(r);
-        const live = policy();
         if (
           r.environmentId !== environmentId ||
           input.callerThreadId !== r.pmThreadId ||
-          r.pmThreadId === r.deskThreadId ||
-          r.projectId === fence.projectId ||
-          fence.environmentId !== environmentId ||
-          fence.activeThreadId !== r.deskThreadId ||
-          fence.deskGeneration !== r.deskGeneration ||
           input.reservationId !== r.handoffKey ||
           !Number.isFinite(expiresAt) ||
           now >= expiresAt ||
           expiresAt > now + day ||
           forbidden.test(envelope) ||
-          !sameDigest(input.envelopeSha256, deskSha256(envelope)) ||
-          live?.allows(r.projectId, r.cardKind) !== true ||
-          live.ownerGeneration(environmentId, r.projectId, r.pmThreadId) !== r.ownerGeneration ||
-          !(yield* livePm(r.pmThreadId, r.projectId))
+          !sameDigest(input.envelopeSha256, deskSha256(envelope))
         )
           return yield* deny;
-
-        if (r.cardKind === "user_input") {
-          const [turn] = yield* sql`
-        SELECT 1 FROM orchestration_v2_projection_runs AS run
-        JOIN orchestration_v2_projection_provider_turns AS turn ON turn.thread_id = run.thread_id
-        JOIN orchestration_v2_projection_provider_threads AS provider ON provider.provider_thread_id = turn.provider_thread_id
-        WHERE run.thread_id = ${r.pmThreadId} AND run.run_id = ${r.runId}
-          AND run.status IN ('running', 'waiting') AND turn.provider_thread_id = run.provider_thread_id
-          AND provider.thread_id = run.thread_id AND provider.driver = ${r.driver}
-          AND provider.provider_instance_id = run.provider_instance_id
-          AND turn.provider_turn_id = ${r.providerTurnId}
-          AND turn.run_attempt_id = json_extract(run.payload_json, '$.activeAttemptId') AND turn.status = 'running'
-      `;
-          if (turn === undefined) return yield* deny;
+        if (
+          r.pmThreadId === r.deskThreadId ||
+          r.projectId === fence.projectId ||
+          fence.environmentId !== environmentId ||
+          fence.activeThreadId !== r.deskThreadId ||
+          fence.deskGeneration !== r.deskGeneration
+        ) {
+          const [retired] = yield* sql`
+            SELECT 1 FROM g3_desk_retired_threads
+            WHERE environment_id = ${environmentId} AND thread_id = ${r.deskThreadId}
+          `;
+          return yield* new DeskError({
+            code: retired === undefined ? "desk_generation_mismatch" : "retired_desk_thread",
+          });
         }
+        const live = policy();
+        if (live?.allows(r.projectId, r.cardKind) !== true) {
+          if (r.cardKind === "user_input") {
+            yield* evidence.evict(
+              (entry) =>
+                live === null ||
+                live.nativeCardsEnabled === false ||
+                entry.projectId === r.projectId,
+            );
+          }
+          return yield* new DeskError({
+            code: "reservation_grant_denied",
+            cause:
+              live?.hasProject?.(r.projectId) === false
+                ? "pilot_project_removed"
+                : "desk_opt_in_disabled",
+          });
+        }
+        const [pm] = yield* sql<{ readonly projectId: ProjectId; readonly active: number }>`
+          SELECT pm.project_id AS projectId, (
+            pm.deleted_at IS NULL AND pm.archived_at IS NULL
+            AND json_extract(pm.payload_json, '$.lineage.parentThreadId') IS NULL
+          ) AS active
+          FROM orchestration_v2_projection_threads AS pm WHERE pm.thread_id = ${r.pmThreadId}
+        `;
+        if (pm?.active !== 1) {
+          yield* evidence.evict((entry) => entry.pmThreadId === r.pmThreadId);
+          return yield* new DeskError({
+            code: "reservation_grant_denied",
+            cause: "pm_thread_inactive",
+          });
+        }
+        if (pm.projectId !== r.projectId)
+          return yield* new DeskError({
+            code: "reservation_grant_denied",
+            cause: "pm_thread_project_mismatch",
+          });
+        if (live.ownerGeneration(environmentId, r.projectId, r.pmThreadId) !== r.ownerGeneration)
+          return yield* new DeskError({
+            code: "reservation_grant_denied",
+            cause: "stale_owner_generation",
+          });
+        if (r.cardKind !== "user_input" && !(yield* livePm(r.pmThreadId, r.projectId)))
+          return yield* deny;
         if (r.cardKind === "secret_request" && !(yield* liveConsumer(r))) return yield* deny;
 
+        const [orphan] = yield* sql`
+          SELECT 1 FROM g3_desk_orphan_keys
+          WHERE environment_id = ${environmentId} AND reservation_id = ${r.handoffKey}
+        `;
+        if (orphan !== undefined) return yield* new DeskError({ code: "handoff_key_immutable" });
+
+        if (r.cardKind === "user_input") {
+          const [committed] = yield* sql`
+            SELECT 1 FROM g3_native_request_reservations
+            WHERE environment_id = ${environmentId} AND provider_turn_id = ${r.providerTurnId}
+              AND native_request_id = ${r.nativeRequestId}
+            UNION ALL SELECT 1 FROM orchestration_v2_projection_runtime_requests
+            WHERE provider_turn_id = ${r.providerTurnId}
+              AND json_extract(payload_json, '$.nativeRequestRef.nativeId') = ${r.nativeRequestId}
+          `;
+          if (committed !== undefined) {
+            yield* evidence.evict(
+              (entry) =>
+                entry.pmThreadId === r.pmThreadId &&
+                entry.runId === r.runId &&
+                entry.providerTurnId === r.providerTurnId &&
+                entry.nativeRequestId === r.nativeRequestId,
+            );
+            return yield* new DeskError({
+              code: "handoff_key_conflict",
+              cause: "native_request_already_exists",
+            });
+          }
+        }
         const [immutable] = yield* sql`
-      SELECT 1 FROM g3_desk_orphan_keys WHERE environment_id = ${environmentId} AND reservation_id = ${r.handoffKey}
-      UNION ALL SELECT 1 FROM g3_desk_reservation_grants
-        WHERE environment_id = ${environmentId} AND reservation_id = ${r.handoffKey} AND operation = 'create'
-          AND (consumed_at_ms IS NOT NULL OR orphan_reconciled_at_ms IS NOT NULL)
-    `;
+          SELECT 1 FROM g3_desk_reservation_grants
+          WHERE environment_id = ${environmentId} AND reservation_id = ${r.handoffKey} AND operation = 'create'
+            AND (consumed_at_ms IS NOT NULL OR orphan_reconciled_at_ms IS NOT NULL)
+        `;
         if (immutable !== undefined) return yield* new DeskError({ code: "handoff_key_immutable" });
         const [occupied] = yield* sql`
       SELECT 1 FROM g3_desk_card_relays WHERE environment_id = ${environmentId} AND handoff_key = ${r.handoffKey}
@@ -236,7 +308,40 @@ export const layer = (options: {
             OR pm_thread_id <> ${r.pmThreadId} OR card_kind <> ${r.cardKind})
     `;
         if (occupied !== undefined) return yield* new DeskError({ code: "handoff_key_conflict" });
-        if (r.cardKind === "user_input" && !(yield* evidence.take(r))) return yield* deny;
+        if (r.cardKind === "user_input") {
+          const [differentBinding] = yield* sql`
+            SELECT 1 FROM g3_desk_reservation_grants
+            WHERE environment_id = ${environmentId} AND operation = 'create' AND (
+              (provider_turn_id = ${r.providerTurnId} AND native_request_id = ${r.nativeRequestId}
+                AND reservation_id <> ${r.handoffKey})
+              OR (reservation_id = ${r.handoffKey} AND (
+                run_id IS NOT ${r.runId} OR provider_turn_id IS NOT ${r.providerTurnId}
+                OR native_request_id IS NOT ${r.nativeRequestId} OR driver IS NOT ${r.driver}
+                OR response_capability IS NOT ${r.responseCapability}
+              ))
+            )
+          `;
+          if (differentBinding !== undefined)
+            return yield* new DeskError({ code: "handoff_key_conflict" });
+          const [runtime] = yield* sql<Evidence.LiveBinding>`
+            SELECT pm.project_id AS projectId, json_extract(run.payload_json, '$.activeAttemptId') AS activeAttemptId,
+              run.status AS runStatus, turn.run_attempt_id AS turnAttemptId, turn.status AS turnStatus,
+              provider.provider_instance_id AS providerInstanceId,
+              provider.provider_thread_id AS providerThreadId, provider.driver AS driver
+            FROM orchestration_v2_projection_runs AS run
+            JOIN orchestration_v2_projection_threads AS pm ON pm.thread_id = run.thread_id
+            JOIN orchestration_v2_projection_provider_turns AS turn ON turn.thread_id = run.thread_id
+              AND turn.provider_thread_id = run.provider_thread_id AND turn.provider_turn_id = ${r.providerTurnId}
+            JOIN orchestration_v2_projection_provider_threads AS provider ON provider.provider_thread_id = turn.provider_thread_id
+              AND provider.thread_id = run.thread_id AND provider.provider_instance_id = run.provider_instance_id
+            WHERE run.thread_id = ${r.pmThreadId} AND run.run_id = ${r.runId}
+          `;
+          const claim = yield* evidence.claim(r, runtime, grantId, serverInstanceId);
+          if (typeof claim === "string")
+            return yield* new DeskError({ code: "reservation_grant_denied", cause: claim });
+          now = claim.now;
+          if (now >= expiresAt) return yield* deny;
+        }
 
         yield* sql`
       UPDATE g3_desk_reservation_grants SET revoked_at_ms = ${now}, revoke_reason = 'superseded_by_reissue'
@@ -244,6 +349,7 @@ export const layer = (options: {
         AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL AND orphan_reconciled_at_ms IS NULL
     `;
         return {
+          now,
           reservation_id: r.handoffKey,
           invocation_id: input.invocationId,
           card_kind: r.cardKind,
@@ -316,9 +422,12 @@ export const layer = (options: {
       const mint = Effect.fn("DeskReservationAuthority.mint")(function* (
         input: DeskIssueReservationGrant,
       ) {
-        const now = yield* Clock.currentTimeMillis;
-        const row = yield* input.operation === "create" ? create(input, now) : lookup(input, now);
+        const startedAt = yield* Clock.currentTimeMillis;
         const grantId = NodeCrypto.randomUUID();
+        const row = yield* input.operation === "create"
+          ? create(input, startedAt, grantId)
+          : lookup(input, startedAt);
+        const now = "now" in row ? row.now : startedAt;
         const expires =
           input.operation === "create"
             ? Math.min(row.reservation_expires_at_ms, now + 60_000)
@@ -529,13 +638,19 @@ export const layer = (options: {
       });
 
       return DeskReservationAuthority.of({
-        issue: Effect.fn("DeskReservationAuthority.issue")((input: DeskIssueReservationGrant) =>
-          sql.withTransaction(mint(input)).pipe(
+        issue: Effect.fn("DeskReservationAuthority.issue")(function* (
+          input: DeskIssueReservationGrant,
+        ) {
+          if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
+            return yield* new DeskError({ code: "storage_error" });
+          return yield* sql.withTransaction(mint(input)).pipe(
+            Effect.scoped,
+            Effect.uninterruptible,
             Effect.catchTags({
               SqlError: (cause) => new DeskError({ code: "storage_error", cause }),
             }),
-          ),
-        ),
+          );
+        }),
         revokePreviousBoot: Effect.flatMap(Clock.currentTimeMillis, (now) =>
           sql.withTransaction(sql`
       UPDATE g3_desk_reservation_grants SET revoked_at_ms = ${now}, revoke_reason = 'server_restarted'

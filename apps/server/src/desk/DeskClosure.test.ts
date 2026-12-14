@@ -12,25 +12,31 @@ import * as Fence from "./DeskFence.ts";
 import type { ClosureResult } from "./DeskRouterBridge.ts";
 
 const environmentId = EnvironmentId.make("environment");
-const layer = (resolve: (maintenance: boolean) => Promise<ClosureResult>) =>
-  Closure.layer({
-    environmentId,
-    bridge: { resolve: (_, maintenance) => resolve(maintenance) },
-    hasProject: () => false,
-  }).pipe(Layer.provideMerge(Fence.layer(environmentId)), Layer.provideMerge(Sqlite.layerMemory));
 
-it.effect(
-  "keeps removed-project evidence across sweeps and makes a reconciled orphan key permanent",
-  () => {
-    const calls: boolean[] = [];
-    const resolve = (maintenance: boolean): Promise<ClosureResult> => {
-      calls.push(maintenance);
-      return Promise.resolve(
-        maintenance
-          ? { kind: "closed", observedGrantIds: calls.length === 2 ? ["old-grant"] : ["grant"] }
-          : { kind: "removed" },
-      );
-    };
+it.effect.each([
+  { restored: false, swept: false },
+  { restored: true, swept: false },
+  { restored: false, swept: true },
+  { restored: true, swept: true },
+])(
+  "requires bound closure before promoting a pending orphan ($restored, $swept)",
+  ({ restored, swept }) => {
+    const calls: Array<{ key: string; maintenance: boolean }> = [];
+    let projectPresent = false;
+    let response: ClosureResult = { kind: "removed" };
+    const layer = Closure.layer({
+      environmentId,
+      bridge: {
+        resolve: (input, maintenance) => {
+          calls.push({ key: input.handoffKey, maintenance });
+          return Promise.resolve(
+            input.handoffKey === "unverified" ? { kind: "disabled" } : response,
+          );
+        },
+      },
+      hasProject: () => projectPresent,
+    }).pipe(Layer.provideMerge(Fence.layer(environmentId)), Layer.provideMerge(Sqlite.layerMemory));
+
     return Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const closure = yield* Closure.DeskClosure;
@@ -39,46 +45,66 @@ it.effect(
       UPDATE g3_desk_generation_fence SET environment_id = ${environmentId}, project_id = 'desk',
         active_thread_id = 'desk-thread', desk_generation = 1, last_idempotency_key = 'bootstrap'
     `;
-      yield* sql`
-      INSERT INTO g3_desk_reservation_grants (
-        environment_id, grant_id, server_instance_id, reservation_id, handoff_key, invocation_id, operation,
-        card_kind, project_id, item_id, pm_thread_id, owner_generation, desk_thread_id, desk_generation,
-        envelope_sha256, envelope_json, credential_sha256, issued_at_ms, grant_expires_at_ms,
-        reservation_expires_at_ms, retention_until_ms
-      ) VALUES (
-        ${environmentId}, 'grant', 'boot', 'key', 'key', 'invoke', 'create',
-        'relayed_question', 'project', 'item', 'pm', 'owner', 'desk-thread', 1,
-        'envelope-hash', '{}', 'credential-hash', ${now - 1000}, ${now}, ${now}, ${now}
-      )
-    `;
+      for (const key of ["key", "unverified"]) {
+        yield* sql`
+        INSERT INTO g3_desk_reservation_grants (
+          environment_id, grant_id, server_instance_id, reservation_id, handoff_key, invocation_id, operation,
+          card_kind, project_id, item_id, pm_thread_id, owner_generation, desk_thread_id, desk_generation,
+          envelope_sha256, envelope_json, credential_sha256, issued_at_ms, grant_expires_at_ms,
+          reservation_expires_at_ms, retention_until_ms
+        ) VALUES (
+          ${environmentId}, ${key}, 'boot', ${key}, ${key}, 'invoke', 'create',
+          'relayed_question', 'project', 'item', 'pm', 'owner', 'desk-thread', 1,
+          'envelope-hash', '{}', ${key}, ${now - 1000}, ${now}, ${now}, ${now}
+        )
+      `;
+      }
+      const orphan = sql`SELECT reservation_id, project_id, item_id, disposition FROM g3_desk_orphan_keys`;
+      const grant = sql`SELECT orphan_reconciled_at_ms FROM g3_desk_reservation_grants WHERE reservation_id = 'key'`;
+      const row = { reservation_id: "key", project_id: "project", item_id: "item" };
       yield* closure.scan();
-      assert.deepEqual(calls, [false]);
-      assert.deepEqual(yield* sql`SELECT closure_block_reason FROM g3_desk_orphan_closure`, [
-        { closure_block_reason: "pilot_project_removed" },
+      assert.deepEqual(
+        calls.filter(({ key }) => key === "key"),
+        [{ key: "key", maintenance: false }],
+      );
+      assert.deepEqual(yield* orphan, [
+        { ...row, disposition: "pending_removed_project_maintenance" },
       ]);
-      yield* TestClock.adjust("8 days");
+      yield* TestClock.adjust(swept ? "8 days" : "25 hours");
       yield* closure.sweep();
-      assert.lengthOf(yield* sql`SELECT grant_id FROM g3_desk_reservation_grants`, 1);
-      yield* closure.scan();
-      assert.deepEqual(calls, [false, true]);
-      assert.lengthOf(yield* sql`SELECT reservation_id FROM g3_desk_orphan_keys`, 0);
-      assert.deepEqual(yield* sql`SELECT orphan_reconciled_at_ms FROM g3_desk_reservation_grants`, [
-        { orphan_reconciled_at_ms: null },
+      assert.deepEqual(yield* grant, swept ? [] : [{ orphan_reconciled_at_ms: null }]);
+      assert.deepEqual(yield* orphan, [
+        { ...row, disposition: "pending_removed_project_maintenance" },
       ]);
+
+      projectPresent = restored;
+      response = { kind: "closed", observedGrantIds: ["wrong-id"] };
+      yield* closure.scan();
+      assert.deepEqual(calls.filter(({ key }) => key === "key").at(-1), {
+        key: "key",
+        maintenance: !restored,
+      });
+      assert.deepEqual(yield* grant, swept ? [] : [{ orphan_reconciled_at_ms: null }]);
+      assert.deepEqual(yield* orphan, [
+        {
+          ...row,
+          disposition: restored
+            ? "pending_ordinary_reconciliation"
+            : "pending_removed_project_maintenance",
+        },
+      ]);
+
       yield* TestClock.adjust("1 minute");
+      response = { kind: "closed", observedGrantIds: swept ? [] : ["key"] };
       yield* closure.scan();
-      assert.deepEqual(calls, [false, true, true]);
-      assert.lengthOf(
-        yield* sql`SELECT reservation_id FROM g3_desk_orphan_keys WHERE reservation_id = 'key'`,
-        1,
-      );
-      assert.lengthOf(yield* sql`SELECT * FROM g3_desk_orphan_closure`, 0);
+      assert.deepEqual(yield* orphan, [{ ...row, disposition: "reconciled" }]);
+      yield* TestClock.adjust("31 days");
       yield* closure.sweep();
-      assert.lengthOf(yield* sql`SELECT grant_id FROM g3_desk_reservation_grants`, 0);
-      assert.lengthOf(
-        yield* sql`SELECT reservation_id FROM g3_desk_orphan_keys WHERE reservation_id = 'key'`,
-        1,
-      );
-    }).pipe(Effect.provide(layer(resolve)));
+      assert.deepEqual(yield* grant, []);
+      assert.deepEqual(yield* orphan, [{ ...row, disposition: "reconciled" }]);
+      assert.deepEqual(yield* sql`SELECT reservation_id FROM g3_desk_reservation_grants`, [
+        { reservation_id: "unverified" },
+      ]);
+    }).pipe(Effect.provide(layer));
   },
 );
