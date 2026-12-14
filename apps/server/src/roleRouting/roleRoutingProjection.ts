@@ -359,10 +359,30 @@ export function projectLadders(value: unknown): RoleRoutingView["ladders"] {
 }
 
 const ISO_TIMESTAMP_WITH_OFFSET =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+const DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1) return false;
+  const isLeapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const maxDay = month === 2 && isLeapYear ? 29 : (DAYS_IN_MONTH[month] ?? 0);
+  return day <= maxDay;
+}
 
 function formatEasternIso(raw: unknown): string | null {
-  if (typeof raw !== "string" || !ISO_TIMESTAMP_WITH_OFFSET.test(raw)) return null;
+  if (typeof raw !== "string") return null;
+  const match = ISO_TIMESTAMP_WITH_OFFSET.exec(raw);
+  if (match === null) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
   const parsed = DateTime.make(raw);
   if (parsed._tag === "None") return null;
   return formatEastern.format(DateTime.toEpochMillis(parsed.value));

@@ -1540,31 +1540,25 @@ describe("RoleRoutingService", () => {
       expect(partial.evaluatedAtEt).toContain("Dec 14, 2026");
     }
 
-    // Non-ISO timestamps and ISO timestamps without an explicit offset are rejected.
-    expect(
-      projectGaps({
-        exitCode: 0,
-        stdout: { ...completeGapsRouterFixture, evaluatedAt: "Dec 14, 2026" },
-      }),
-    ).toEqual({ status: "unavailable", reason: "invalid-response" });
-    expect(
-      projectGaps({
-        exitCode: 0,
-        stdout: { ...completeGapsRouterFixture, evaluatedAt: "2026-12-14T16:15:00" },
-      }),
-    ).toEqual({ status: "unavailable", reason: "invalid-response" });
-    expect(
-      projectTarget({
-        exitCode: 0,
-        stdout: { ...targetRouterFixture, updatedAt: "Dec 14, 2026" },
-      }),
-    ).toEqual({ status: "unavailable", reason: "invalid-response" });
-    expect(
-      projectTarget({
-        exitCode: 0,
-        stdout: { ...targetRouterFixture, updatedAt: "2026-12-14T16:13:00" },
-      }),
-    ).toEqual({ status: "unavailable", reason: "invalid-response" });
+    // Non-ISO timestamps, offset-less ISO timestamps, and impossible calendar dates are rejected.
+    for (const invalidTimestamp of [
+      "Dec 14, 2026",
+      "2026-12-14T16:15:00",
+      "2026-02-30T12:00:00Z",
+    ]) {
+      expect(
+        projectGaps({
+          exitCode: 0,
+          stdout: { ...completeGapsRouterFixture, evaluatedAt: invalidTimestamp },
+        }),
+      ).toEqual({ status: "unavailable", reason: "invalid-response" });
+      expect(
+        projectTarget({
+          exitCode: 0,
+          stdout: { ...targetRouterFixture, updatedAt: invalidTimestamp },
+        }),
+      ).toEqual({ status: "unavailable", reason: "invalid-response" });
+    }
 
     // 200-character board scopes decode in both scoped and global Remaining responses.
     const longBoardScope = `project:${"b".repeat(200)}`;

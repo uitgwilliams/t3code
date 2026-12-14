@@ -6,6 +6,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
+  RoleRoutingView,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -15,11 +16,14 @@ import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/s
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
-import * as RpcTest from "effect/rpc/RpcTest";
+import * as Queue from "effect/Queue";
+import { RpcMessage, RpcSerialization, RpcServer } from "effect/rpc";
+import * as Schema from "effect/Schema";
 
 import * as AssetSigner from "../assets/AssetSigner.ts";
 import * as WorkspacePreviewRevisions from "../assets/WorkspacePreviewRevisions.ts";
@@ -132,12 +136,14 @@ import * as WorkspaceEntries from "../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../workspace/WorkspaceFileSystem.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
-import { layerWsRpc } from "../ws.ts";
+import { layerWsRpc, WS_RPC_SERVER_OPTIONS } from "../ws.ts";
 import {
   makeRoleRouting,
   RoleRoutingService,
   type RoleRoutingCommand,
 } from "./RoleRoutingService.ts";
+
+const decodeRoleRoutingView = Schema.decodeUnknownEffect(RoleRoutingView);
 
 const roleRoutingGetViewRpcs = WsRpcGroup.omit(
   ...[...WsRpcGroup.requests.keys()].filter(
@@ -479,7 +485,28 @@ const makeColdRoleRoutingClient = Effect.fn("test.makeColdRoleRoutingClient")(fu
     layerUnusedRpcServices,
     Layer.succeed(RoleRoutingService, service),
   );
-  const client = yield* RpcTest.makeClient(roleRoutingGetViewRpcs).pipe(
+  const responses = yield* Queue.unbounded<RpcMessage.FromServerEncoded>();
+  const receive = yield* Deferred.make<Parameters<RpcServer.Protocol["Service"]["run"]>[0]>();
+  const protocol = yield* RpcServer.Protocol.make((write) =>
+    Effect.gen(function* () {
+      yield* Deferred.succeed(receive, write);
+      const serialization = yield* RpcSerialization.RpcSerialization;
+      return {
+        disconnects: yield* Queue.unbounded<number>(),
+        send: (_clientId, response) => Queue.offer(responses, response),
+        end: () => Effect.void,
+        clientIds: Effect.succeed(new Set([0])),
+        initialMessage: Effect.succeedNone,
+        supportsAck: true,
+        supportsTransferables: false,
+        supportsSpanPropagation: false,
+        supportsNotifications: true,
+        codecFor: serialization.codecFor,
+      };
+    }),
+  ).pipe(Effect.provide(RpcSerialization.layerJson));
+
+  yield* RpcServer.make(roleRoutingGetViewRpcs, WS_RPC_SERVER_OPTIONS).pipe(
     Effect.provide(
       layerWsRpc(
         {
@@ -494,18 +521,42 @@ const makeColdRoleRoutingClient = Effect.fn("test.makeColdRoleRoutingClient")(fu
         { secretReferences: true },
       ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
     ),
+    Effect.provideService(RpcServer.Protocol, protocol),
+    Effect.forkScoped,
   );
-  return { client, calls };
+
+  const write = yield* Deferred.await(receive);
+  let nextRequestId = 1;
+  const callGetView = Effect.fn("test.callRoleRoutingGetViewWire")(function* (payload: unknown) {
+    const id = String(nextRequestId++);
+    yield* write(0, {
+      _tag: "Request",
+      id,
+      tag: WS_METHODS.roleRoutingGetView,
+      payload,
+      headers: [],
+    });
+    const response = yield* Queue.take(responses);
+    if (response._tag !== "Exit") {
+      return yield* Effect.die(new Error(`Unexpected RPC response: ${response._tag}`));
+    }
+    if (response.exit._tag !== "Success") {
+      return yield* Effect.fail(response.exit);
+    }
+    const wireJson = JSON.parse(JSON.stringify(response.exit.value)) as unknown;
+    return yield* decodeRoleRoutingView(wireJson);
+  });
+  return { callGetView, calls };
 });
 
 describe("RoleRoutingService WS RPC dispatch", () => {
   it.effect(
-    "skips catalog, options, and bindings on cold Target and Remaining requests through layerWsRpc",
+    "skips catalog, options, and bindings on cold Target and Remaining requests through layerWsRpc wire serialization",
     () =>
       Effect.gen(function* () {
         // Cold Target request through registered layerWsRpc with read-only scope
         const targetHarness = yield* makeColdRoleRoutingClient([AuthOrchestrationReadScope]);
-        const targetView = yield* targetHarness.client[WS_METHODS.roleRoutingGetView]({
+        const targetView = yield* targetHarness.callGetView({
           scope: "project",
           include: ["target"],
         });
@@ -529,7 +580,7 @@ describe("RoleRoutingService WS RPC dispatch", () => {
 
         // Cold Remaining (gaps) request through registered layerWsRpc with read-only scope
         const gapsHarness = yield* makeColdRoleRoutingClient([AuthOrchestrationReadScope]);
-        const gapsView = yield* gapsHarness.client[WS_METHODS.roleRoutingGetView]({
+        const gapsView = yield* gapsHarness.callGetView({
           scope: "project",
           include: ["gaps"],
         });
@@ -549,7 +600,7 @@ describe("RoleRoutingService WS RPC dispatch", () => {
 
         // Cold Live request (no include) spawns catalog, options, and bindings, never target or gaps
         const liveHarness = yield* makeColdRoleRoutingClient([AuthOrchestrationReadScope]);
-        const liveView = yield* liveHarness.client[WS_METHODS.roleRoutingGetView]({
+        const liveView = yield* liveHarness.callGetView({
           scope: "project",
         });
         expect(liveHarness.calls.some((call) => call.kind === "target")).toBe(false);
@@ -563,7 +614,7 @@ describe("RoleRoutingService WS RPC dispatch", () => {
         // Authorization runs through layerWsRpc: a session lacking read scope is rejected before spawning router commands
         const deniedHarness = yield* makeColdRoleRoutingClient([AuthOrchestrationOperateScope]);
         const deniedExit = yield* Effect.exit(
-          deniedHarness.client[WS_METHODS.roleRoutingGetView]({
+          deniedHarness.callGetView({
             scope: "project",
             include: ["gaps"],
           }),
