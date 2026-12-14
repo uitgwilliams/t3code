@@ -1,9 +1,13 @@
+import type { RoleDraftState } from "@t3tools/client-runtime/state/server";
 import type {
   RoleRoutingRole,
+  RoleRoutingScope,
   RoleRoutingValidateDraftInput,
   RoleRoutingValidateDraftResult,
   RoleRoutingView,
 } from "@t3tools/contracts";
+import { msg, type M } from "gt-react";
+import { strategyLabel } from "./types";
 
 export type RoleOptionsStatus =
   | "unavailable"
@@ -84,4 +88,72 @@ export function partitionSnapshotCoreRoles<T extends { readonly id: RoleRoutingR
     }
   }
   return { inheritedCoordinatorRoles, presetRoles };
+}
+
+interface ComparisonTarget {
+  readonly provider: string;
+  readonly model?: string | undefined;
+  readonly tier?: string | undefined;
+  readonly effort?:
+    | {
+        readonly min: string;
+        readonly default: string;
+        readonly max: string;
+      }
+    | null
+    | undefined;
+  readonly variant?: string | null | undefined;
+}
+
+const noTargetsLabel = msg("No targets");
+const notSetLabel = msg("not set");
+const effortNullLabel = msg("Effort: null");
+
+function formatComparisonTarget(target: ComparisonTarget, resolve: M): string {
+  const modelName = target.model || (target.tier ? `@${target.tier}` : null);
+  const base = modelName ? `${target.provider} · ${modelName}` : target.provider;
+  if (target.variant != null) {
+    return `${base} (${target.variant})`;
+  }
+  if (target.effort != null) {
+    const bounds = resolve(
+      msg`min ${{ min: target.effort.min }}, default ${{ defaultEffort: target.effort.default }}, max ${{ max: target.effort.max }}`,
+    );
+    return `${base} (${bounds})`;
+  }
+  if (target.effort === null) {
+    return `${base} (${resolve(effortNullLabel)})`;
+  }
+  return base;
+}
+
+function formatComparisonChain(targets: readonly ComparisonTarget[], resolve: M): string {
+  if (targets.length === 0) return resolve(noTargetsLabel);
+  return targets.map((target) => formatComparisonTarget(target, resolve)).join(" → ");
+}
+
+export function formatLiveRuleSummary(
+  scope: RoleRoutingScope,
+  roleId: RoleRoutingRole,
+  resolve: M,
+): string {
+  const rule = scope.rules[roleId];
+  if (!rule) return resolve(notSetLabel);
+  if ("strategy" in rule) {
+    const label = strategyLabel(rule.strategy, resolve);
+    const authorChains = rule.targets
+      ? Object.entries(rule.targets)
+          .filter(([, targets]) => targets && targets.length > 0)
+          .map(([author, targets]) => `${author}: ${formatComparisonChain(targets, resolve)}`)
+      : [];
+    return authorChains.length > 0 ? `${label} (${authorChains.join("; ")})` : label;
+  }
+  return formatComparisonChain(rule, resolve);
+}
+
+export function formatDraftRuleSummary(draft: RoleDraftState, resolve: M): string {
+  if (draft.mode === "strategy") {
+    return strategyLabel(draft.strategy, resolve);
+  }
+  return formatComparisonChain(draft.targets, resolve);
 }

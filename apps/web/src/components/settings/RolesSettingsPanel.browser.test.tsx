@@ -265,10 +265,11 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
   await using screen = await render(renderRoles(6, "abcdef01"));
   const dialog = page.getByRole("dialog");
   const editor = dialog.getByRole("group");
-  await userEvent.selectOptions(
-    dialog.getByRole("combobox", { name: "Draft strategy" }),
-    "neon-then-codex",
-  );
+  const strategySelect = dialog.getByRole("combobox", { name: "Draft strategy" });
+  await expect
+    .element(strategySelect.getByRole("option", { name: "Neon then Codex" }))
+    .toHaveAttribute("value", "neon-then-codex");
+  await userEvent.selectOptions(strategySelect, "neon-then-codex");
   await userEvent.type(
     editor.getByRole("textbox", { name: "Reason" }),
     "Use the coordinator fallback",
@@ -279,6 +280,7 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
   await userEvent.click(editor.getByRole("button", { name: "Review plan" }));
   await expect.element(dialog.getByText("Live now")).toBeVisible();
   await expect.element(dialog.getByText("After apply")).toBeVisible();
+  await expect.element(dialog.getByText("Neon then Codex").last()).toBeVisible();
   await expect.element(applyButton).toBeEnabled();
 
   await userEvent.click(applyButton);
@@ -627,4 +629,86 @@ it("renders desktop history actor, Desk resolution hash, unavailable snapshot re
   await expect.element(screen.getByText("Escalation ranking snapshot")).toBeVisible();
   await expect.element(screen.getByText("No accepted ranking snapshot.")).toBeVisible();
   await expect.element(screen.getByRole("button", { name: "Router gaps" })).toBeVisible();
+});
+
+it("shows live and proposed target chains with min, default, and max effort side by side before apply", async () => {
+  if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  const targetChainView: RoleRoutingView = {
+    ...sampleView,
+    writeSupported: true,
+    snapshot: {
+      ...sampleView.snapshot,
+      scopes: sampleView.snapshot.scopes.map((scope) =>
+        scope.id === "project"
+          ? {
+              ...scope,
+              rules: {
+                ...scope.rules,
+                orchestrator: [
+                  {
+                    provider: "claude",
+                    model: "claude-opus-5-5",
+                    effort: { min: "low", default: "medium", max: "high" },
+                  },
+                  {
+                    provider: "gemini",
+                    model: "@orchestrator",
+                    effort: null,
+                  },
+                ],
+              },
+            }
+          : scope,
+      ),
+    },
+  };
+
+  await using _screen = await render(
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope="project"
+      hash="#role-orchestrator"
+      data={targetChainView}
+      error={null}
+      denied={false}
+      canValidateDraft={true}
+      onRefresh={vi.fn()}
+      onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+      writes={{ setRole: vi.fn(async () => "saved" as const) }}
+      selectScope={vi.fn()}
+      selectAnchor={vi.fn()}
+    />,
+  );
+
+  const dialog = page.getByRole("dialog");
+  const editor = dialog.getByRole("group");
+  await userEvent.selectOptions(
+    dialog.getByRole("combobox", { name: "Target #1 min effort" }),
+    "medium",
+  );
+  await userEvent.selectOptions(
+    dialog.getByRole("combobox", { name: "Target #1 default effort" }),
+    "high",
+  );
+  await userEvent.type(editor.getByRole("textbox", { name: "Reason" }), "Raise effort floor");
+
+  const applyButton = editor.getByRole("button", { name: "Apply role" });
+  await expect.element(applyButton).toBeDisabled();
+
+  await userEvent.click(editor.getByRole("button", { name: "Review plan" }));
+  await expect
+    .element(
+      dialog.getByText(
+        "claude · claude-opus-5-5 (min low, default medium, max high) → gemini · @orchestrator (Effort: null)",
+      ),
+    )
+    .toBeVisible();
+  await expect
+    .element(
+      dialog.getByText(
+        "claude · claude-opus-5-5 (min medium, default high, max high) → gemini · @orchestrator (Effort: null)",
+      ),
+    )
+    .toBeVisible();
+  await expect.element(applyButton).toBeEnabled();
 });

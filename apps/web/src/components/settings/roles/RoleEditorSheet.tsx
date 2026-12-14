@@ -32,18 +32,14 @@ import { cn } from "~/lib/utils";
 import { CatalogDetails, EligibleOptionsDetails } from "./RoleDetails";
 import {
   draftValidationSignature,
+  formatDraftRuleSummary,
+  formatLiveRuleSummary,
   getReviewedPlanStatus,
   resolveOptionsStatus,
   type DraftValidationView,
 } from "./rolesRedesign.logic";
 import { ChangeReason, SaveStatus } from "./ScopeActionsPanel";
-import {
-  roleStrategyLabel,
-  strategyLabel,
-  type CoreRoleId,
-  type RoleWrites,
-  type WriteStatus,
-} from "./types";
+import { strategyLabel, type CoreRoleId, type RoleWrites, type WriteStatus } from "./types";
 
 function RoleDraftEditor({
   canValidate,
@@ -197,19 +193,8 @@ function RoleDraftEditor({
 
   const activeStep = saveStatus === "saved" ? 3 : hasReviewedPlan ? 2 : 1;
 
-  const afterApplySummary =
-    draft.mode === "strategy"
-      ? strategyLabel(draft.strategy, m)
-      : draft.targets.length === 0
-        ? gt`No targets`
-        : draft.targets
-            .map((target) => {
-              const detail = target.variant ?? (target.effort ? target.effort.default : null);
-              return detail
-                ? `${target.provider} · ${target.model} (${detail})`
-                : `${target.provider} · ${target.model}`;
-            })
-            .join(" → ");
+  const liveNowSummary = formatLiveRuleSummary(scope, roleId, m);
+  const afterApplySummary = formatDraftRuleSummary(draft, m);
 
   return (
     <div className="space-y-4">
@@ -527,9 +512,7 @@ function RoleDraftEditor({
                       <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
                         {gt`Live now`}
                       </p>
-                      <p className="break-words text-foreground">
-                        {roleStrategyLabel(scope, roleId, m)}
-                      </p>
+                      <p className="break-words text-foreground">{liveNowSummary}</p>
                     </div>
                     <div className="rounded-md border border-border bg-background p-2 text-xs">
                       <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">

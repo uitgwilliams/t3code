@@ -1,8 +1,11 @@
 import type { RoleRoutingScope, RoleRoutingView } from "@t3tools/contracts";
 import type { M } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
+import { m } from "~/i18n/messages";
 import {
   draftValidationSignature,
+  formatDraftRuleSummary,
+  formatLiveRuleSummary,
   getReviewedPlanStatus,
   partitionSnapshotCoreRoles,
   resolveOptionsStatus,
@@ -194,6 +197,91 @@ describe("roleStrategyLabel", () => {
     );
     expect(roleStrategyLabel(scope, "cu", prefixedResolve)).toBe("[i18n:ordered targets]");
     expect(roleStrategyLabel(scope, "worker", prefixedResolve)).toBe("[i18n:not set]");
-    expect(strategyLabel("neon-then-codex", identityResolve)).toBe("neon-then-codex");
+    expect(strategyLabel("ranked", prefixedResolve)).toBe("[i18n:ranked]");
+    expect(strategyLabel("claude-then-neon", prefixedResolve)).toBe("[i18n:Claude then Neon]");
+    expect(strategyLabel("codex-neon-claude-failover", prefixedResolve)).toBe(
+      "[i18n:Codex, Neon, Claude failover]",
+    );
+    expect(strategyLabel("neon-then-claude", prefixedResolve)).toBe("[i18n:Neon then Claude]");
+    expect(strategyLabel("neon-then-codex", prefixedResolve)).toBe("[i18n:Neon then Codex]");
+    expect(strategyLabel("codex-coordinator-recovery", prefixedResolve)).toBe(
+      "[i18n:Codex coordinator recovery]",
+    );
+    expect(strategyLabel("custom-future-strategy", identityResolve)).toBe("custom-future-strategy");
+  });
+});
+
+describe("pre-apply comparison summaries", () => {
+  const scope: RoleRoutingScope = {
+    id: "project",
+    source: "project-default",
+    preset: "current",
+    hashPrefix: "abcdef01",
+    inheritsCoordinator: false,
+    rules: {
+      orchestrator: [
+        {
+          provider: "claude",
+          model: "claude-opus-5-5",
+          effort: { min: "low", default: "medium", max: "high" },
+        },
+        {
+          provider: "gemini",
+          model: "@orchestrator",
+          effort: null,
+        },
+      ],
+      opencode_mechanical: [
+        {
+          provider: "opencode",
+          model: "opencode-go/kimi-k3.1-pro",
+          variant: "low",
+        },
+      ],
+      escalation: { strategy: "ranked" },
+    },
+  };
+
+  it("formats live target chains with min, default, and max effort bounds", () => {
+    expect(formatLiveRuleSummary(scope, "orchestrator", m)).toBe(
+      "claude · claude-opus-5-5 (min low, default medium, max high) → gemini · @orchestrator (Effort: null)",
+    );
+    expect(formatLiveRuleSummary(scope, "opencode_mechanical", m)).toBe(
+      "opencode · opencode-go/kimi-k3.1-pro (low)",
+    );
+    expect(formatLiveRuleSummary(scope, "escalation", m)).toBe("ranked");
+    expect(formatLiveRuleSummary(scope, "worker", m)).toBe("not set");
+  });
+
+  it("formats proposed draft target chains with min, default, and max effort bounds", () => {
+    expect(
+      formatDraftRuleSummary(
+        {
+          mode: "targets",
+          targets: [
+            {
+              id: "t1",
+              provider: "claude",
+              model: "claude-opus-5-5",
+              effort: { min: "medium", default: "high", max: "high" },
+              variant: null,
+            },
+            {
+              id: "t2",
+              provider: "gemini",
+              model: "@orchestrator",
+              effort: null,
+              variant: null,
+            },
+          ],
+        },
+        m,
+      ),
+    ).toBe(
+      "claude · claude-opus-5-5 (min medium, default high, max high) → gemini · @orchestrator (Effort: null)",
+    );
+    expect(formatDraftRuleSummary({ mode: "strategy", strategy: "neon-then-codex" }, m)).toBe(
+      "Neon then Codex",
+    );
   });
 });

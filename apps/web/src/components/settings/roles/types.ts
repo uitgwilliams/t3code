@@ -74,6 +74,12 @@ const strategyDisplayLabels: Readonly<Record<string, string>> = {
   "role-table": msg("role table"),
   "author-keyed": msg("author-keyed"),
   "legacy-builder-keyed": msg("legacy, builder-keyed"),
+  ranked: msg("ranked"),
+  "claude-then-neon": msg("Claude then Neon"),
+  "codex-neon-claude-failover": msg("Codex, Neon, Claude failover"),
+  "neon-then-claude": msg("Neon then Claude"),
+  "neon-then-codex": msg("Neon then Codex"),
+  "codex-coordinator-recovery": msg("Codex coordinator recovery"),
 };
 
 const orderedTargetsLabel = msg("ordered targets");
