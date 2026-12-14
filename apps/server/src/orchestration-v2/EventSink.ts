@@ -30,6 +30,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Result from "effect/Result";
+import * as Exit from "effect/Exit";
 import * as SqlError from "effect/sql/SqlError";
 
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
@@ -1494,51 +1496,90 @@ const layerBase: Layer.Layer<
       if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) {
         return yield* new NativeRequestReservation.ReservationError({ reason: "invalid-create" });
       }
-      return yield* commitThenPublish(
+      let matchedGrant: NativeRequestReservation.MatchedGrant | undefined;
+      const attempt = Effect.gen(function* () {
+        const reservation = yield* NativeRequestReservation.authorize(
+          input,
+          "create",
+          (matched) => {
+            matchedGrant = matched;
+          },
+        );
+        if (reservation === null) {
+          return yield* new NativeRequestReservation.ReservationError({ reason: "denied" });
+        }
+        const prepared = yield* NativeRequestReservation.prepare(input, reservation).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.provide(Digest.layerWebCrypto),
+        );
+        if (prepared.existing !== undefined) {
+          return { binding: prepared.existing, events: [], outcomes: [] };
+        }
+        const normalized = yield* normalizeEvents(input.events);
+        const events = yield* eventStore.append({ events: normalized });
+        const creation = events.find(({ event }) => event.id === input.events[2].id);
+        if (creation === undefined) {
+          return yield* new NativeRequestReservation.ReservationError({ reason: "conflict" });
+        }
+        const outcomes = yield* applyStoredEvents(events);
+        const binding = yield* prepared.record(creation.sequence);
+        return { binding, events, outcomes };
+      });
+
+      const committed = yield* commitThenPublish(
         [input.events[2].threadId],
         Effect.gen(function* () {
-          const reservation = yield* NativeRequestReservation.authorize(input, "create");
-          if (reservation === null) {
-            return yield* new NativeRequestReservation.ReservationError({ reason: "denied" });
-          }
-          const prepared = yield* NativeRequestReservation.prepare(input, reservation).pipe(
-            Effect.provideService(SqlClient.SqlClient, sql),
-            Effect.provide(Digest.layerWebCrypto),
-          );
-          if (prepared.existing !== undefined) {
-            return { binding: prepared.existing, events: [], outcomes: [] };
-          }
-          const normalized = yield* normalizeEvents(input.events);
-          const events = yield* eventStore.append({ events: normalized });
-          const creation = events.find(({ event }) => event.id === input.events[2].id);
-          if (creation === undefined) {
-            return yield* new NativeRequestReservation.ReservationError({ reason: "conflict" });
-          }
-          const outcomes = yield* applyStoredEvents(events);
-          const binding = yield* prepared.record(creation.sequence);
-          return { binding, events, outcomes };
+          const result = yield* Effect.result(sql.withTransaction(attempt));
+          if (Result.isSuccess(result)) return result;
+          const error = NativeRequestReservation.isReservationError(result.failure)
+            ? result.failure
+            : new NativeRequestReservation.ReservationError({ reason: "storage" });
+          if (matchedGrant !== undefined) yield* matchedGrant.revoke(error.reason);
+          return Result.fail(error);
         }),
-        ({ events, outcomes }) => publishStoredEvents(events, outcomes),
+        (result) =>
+          Result.isSuccess(result)
+            ? publishStoredEvents(result.success.events, result.success.outcomes)
+            : Effect.void,
       ).pipe(
-        Effect.map(({ binding }) => binding),
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (Exit.isFailure(exit)) matchedGrant?.blockInMemory();
+          }),
+        ),
         Effect.mapError((error) =>
           NativeRequestReservation.isReservationError(error)
             ? error
             : new NativeRequestReservation.ReservationError({ reason: "storage" }),
         ),
       );
+      if (Result.isFailure(committed)) return yield* committed.failure;
+      return committed.success.binding;
     });
 
     const lookupReservedNativeRequest: EventSinkV2Shape["lookupReservedNativeRequest"] = Effect.fn(
       "EventSink.lookupReservedNativeRequest",
     )(function* (input: NativeRequestReservation.Access) {
+      if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) {
+        return yield* new NativeRequestReservation.ReservationError({ reason: "denied" });
+      }
+      let matchedGrant: NativeRequestReservation.MatchedGrant | undefined;
       return yield* sql
         .withTransaction(
-          NativeRequestReservation.lookup(input).pipe(
-            Effect.provideService(SqlClient.SqlClient, sql),
-          ),
+          Effect.gen(function* () {
+            const result = yield* NativeRequestReservation.lookup(input, (grant) => {
+              matchedGrant = grant;
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+            if (matchedGrant !== undefined) yield* matchedGrant.revoke("denied");
+            return result;
+          }),
         )
         .pipe(
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              if (Exit.isFailure(exit)) matchedGrant?.blockInMemory();
+            }),
+          ),
           Effect.mapError(
             (cause) => new NativeRequestReservation.ReservationError({ reason: "storage", cause }),
           ),

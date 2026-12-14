@@ -218,6 +218,7 @@ describe("runMigrations", () => {
         [6, "UnsettledSubagentParentIndex"],
         [7, "NativeRequestReservations"],
         [8, "SwitchFence"],
+        [9, "DeskCardFoundation"],
       ]);
 
       assert.deepStrictEqual(
@@ -566,31 +567,65 @@ it.effect.each([
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("I14: upgrades a database at G3 migration 7 and seeds a blocked fence", () =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const latestUpstreamId = migrationManifest.at(-1)![0];
-    yield* runMigrations({ toMigrationInclusive: latestUpstreamId });
-    yield* Migrator.make({})({
-      table: g3MigrationTable,
-      loader: Migrator.fromRecord(
-        Object.fromEntries(
-          g3MigrationEntries
-            .filter(([id]) => id <= 7)
-            .map(([id, name, migration]) => [`${id}_${name}`, migration]),
+it.effect(
+  "I14: upgrades a database at G3 migration 7 and seeds blocked switch and Desk fences",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const latestUpstreamId = migrationManifest.at(-1)![0];
+      yield* runMigrations({ toMigrationInclusive: latestUpstreamId });
+      yield* Migrator.make({})({
+        table: g3MigrationTable,
+        loader: Migrator.fromRecord(
+          Object.fromEntries(
+            g3MigrationEntries
+              .filter(([id]) => id <= 7)
+              .map(([id, name, migration]) => [`${id}_${name}`, migration]),
+          ),
         ),
-      ),
-    });
-    const g3History = yield* sql<{ readonly migration_id: number }>`
+      });
+      const g3History = yield* sql<{ readonly migration_id: number }>`
       SELECT migration_id FROM g3_sql_migrations ORDER BY migration_id
     `;
-    assert.strictEqual(g3History.at(-1)?.migration_id, 7);
-    assert.deepStrictEqual(yield* runMigrations(), [[8, "SwitchFence"]]);
-    assert.deepEqual(yield* sql`SELECT id, generation FROM orchestration_switch_fence`, [
-      { id: 1, generation: 0 },
-    ]);
-    assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_writer_acks`, []);
-    assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_receipts`, []);
-    assert.deepStrictEqual(yield* runMigrations(), []);
-  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      assert.strictEqual(g3History.at(-1)?.migration_id, 7);
+      yield* sql`
+      INSERT INTO g3_native_request_reservations VALUES
+      ('env', 'res', 'inv', 'scope', 500, 'turn', 'native', 'request', 1, 'digest')
+    `;
+      assert.deepStrictEqual(yield* runMigrations(), [
+        [8, "SwitchFence"],
+        [9, "DeskCardFoundation"],
+      ]);
+      assert.deepEqual(
+        yield* sql`
+      SELECT id, desk_generation, active_thread_id, last_idempotency_key FROM g3_desk_generation_fence
+    `,
+        [{ id: 1, desk_generation: 0, active_thread_id: null, last_idempotency_key: null }],
+      );
+      assert.deepEqual(
+        yield* sql`
+      SELECT reservation_id, driver, creation_response_mode FROM g3_native_request_reservations
+    `,
+        [{ reservation_id: "res", driver: "codex", creation_response_mode: "message" }],
+      );
+      for (const [generation, previous] of [
+        [2, 0],
+        [2.5, 1.5],
+        [Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER],
+      ] as const) {
+        const invalid = yield* sql`
+          UPDATE g3_desk_generation_fence SET desk_generation = ${generation}, environment_id = 'env',
+            project_id = 'project', active_thread_id = 'next', previous_thread_id = 'previous',
+            previous_generation = ${previous}, rotated_at = 'now', last_idempotency_key = 'key'
+          WHERE id = 1
+        `.pipe(Effect.result);
+        assert.strictEqual(invalid._tag, "Failure");
+      }
+      assert.deepEqual(yield* sql`SELECT id, generation FROM orchestration_switch_fence`, [
+        { id: 1, generation: 0 },
+      ]);
+      assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_writer_acks`, []);
+      assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_receipts`, []);
+      assert.deepStrictEqual(yield* runMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

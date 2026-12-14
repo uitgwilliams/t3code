@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  type DeskReservation,
   EnvironmentId,
   EventId,
   MessageId,
@@ -32,6 +33,10 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as DeskFence from "../desk/DeskFence.ts";
+import { canonicalDeskJson, deskSha256 } from "../desk/DeskJson.ts";
+import * as DeskProviderEvidence from "../desk/DeskProviderEvidence.ts";
+import * as DeskAuthority from "../desk/DeskReservationAuthority.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
@@ -278,7 +283,7 @@ function fixtureGrant(card: ReturnType<typeof fixtureCard>, expiresAt: number) {
     threadId,
     ownerGeneration: "private-owner-generation",
     runId,
-    requestClass: "ordinary-choice",
+    requestClass: "user_input",
   };
   const { reservationId, invocationId } = card;
   return {
@@ -288,9 +293,12 @@ function fixtureGrant(card: ReturnType<typeof fixtureCard>, expiresAt: number) {
       invocationId,
       providerTurnId,
       expiresAt,
+      driver: "codex" as const,
+      responseMode: "message" as const,
       nativeRequestId: card.events[2].payload.nativeRequestRef.nativeId,
     },
     eligibility: { scope, reservationId, expiresAt },
+    currentGeneration: true,
   };
 }
 
@@ -303,6 +311,8 @@ function fixtureAuthority(grants: Map<string, ReturnType<typeof fixtureGrant>>) 
           "reservationId",
           "environmentId",
           "operation",
+          "onMatch",
+          ...(input.operation === "create" ? ["invocationId"] : []),
         ]);
         const credential = input.operation === "create" ? createProof : lookupProof;
         return input.credential === credential && input.environmentId === environmentId
@@ -377,7 +387,9 @@ it.effect(
         });
         const result = yield* sink.lookupReservedNativeRequest(lookup(card));
         assert.isNotNull(result);
-        const { status, ...receipt } = result!;
+        const { status, currentResponseCapability, lookupState, ...receipt } = result!;
+        assert.equal(currentResponseCapability, "message");
+        assert.equal(lookupState, "active");
         assert.equal(status, "resolved");
         assert.deepEqual(receipt, yield* sink.createReservedNativeRequest(card));
         assert.deepEqual(receipt, {
@@ -617,6 +629,7 @@ it.effect(
           for (const grant of [
             { ...valid, eligibility: { ...valid.eligibility, scope } },
             {
+              ...valid,
               reservation: { ...valid.reservation, scope },
               eligibility: { ...valid.eligibility, scope },
             },
@@ -631,8 +644,181 @@ it.effect(
 
         grants.set(card.reservationId, valid);
         yield* TestClock.adjust("1 second");
-        assert.isNull(yield* sink.lookupReservedNativeRequest(lookup(card)));
+        assert.equal(
+          (yield* sink.lookupReservedNativeRequest(lookup(card)))?.lookupState,
+          "expired",
+        );
         assert.equal((yield* Effect.flip(sink.createReservedNativeRequest(card))).reason, "denied");
       }).pipe(Effect.provide(fixtureAuthority(grants)));
     }).pipe(Effect.provide(memory)),
+);
+
+const liveOwnerGeneration = "a".repeat(32);
+const liveDeskId = ThreadId.make("desk");
+const deskServices = DeskAuthority.layer({
+  environmentId,
+  serverInstanceId: "test-boot",
+  policy: () => ({ allows: () => true, ownerGeneration: () => liveOwnerGeneration }),
+}).pipe(
+  Layer.provideMerge(Layer.merge(DeskProviderEvidence.layer, DeskFence.layer(environmentId))),
+);
+
+it.effect(
+  "revokes a rejected native grant and commits a new card with its relay and grant together",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const sql = yield* SqlClient.SqlClient;
+      const desk = yield* DeskAuthority.DeskReservationAuthority;
+      const evidence = yield* DeskProviderEvidence.DeskProviderEvidence;
+      yield* seed();
+      yield* sql`INSERT INTO projection_projects
+      (project_id, title, workspace_root, scripts_json, created_at, updated_at, lead_thread_id)
+      VALUES (${projectId}, 'Fixture', '/fixture', '[]', 'now', 'now', ${threadId})`;
+      yield* sql`UPDATE g3_desk_generation_fence SET desk_generation = 1, active_thread_id = ${liveDeskId},
+      environment_id = ${environmentId}, project_id = 'desk-project', last_idempotency_key = 'bootstrap'`;
+      const now = yield* DateTime.now;
+      const bad = fixtureCard("reject", now);
+      const good = fixtureCard("accept", now);
+      const issue = Effect.fn("NativeRequestReservationTest.issue")(function* (
+        card: ReturnType<typeof fixtureCard>,
+      ) {
+        const reservation = {
+          schema: 1,
+          cardKind: "user_input",
+          environmentId,
+          projectId,
+          pmThreadId: threadId,
+          ownerGeneration: liveOwnerGeneration,
+          deskThreadId: liveDeskId,
+          deskGeneration: 1,
+          runId,
+          providerTurnId,
+          nativeRequestId: card.events[2].payload.nativeRequestRef.nativeId,
+          handoffKey: card.reservationId,
+          itemId: card.reservationId,
+          driver: "codex",
+          responseCapability: "message",
+          originId: card.reservationId,
+          originRevision: 1,
+          expiresAt: DateTime.formatIso(DateTime.add(now, { minutes: 2 })),
+          questions: [
+            {
+              id: "fixture-question-id",
+              header: "Fixture header",
+              question: "Fixture private question",
+              options: [
+                {
+                  id: "fixture-option-id",
+                  label: "Fixture option",
+                  description: "Fixture description",
+                },
+              ],
+            },
+          ],
+        } as const satisfies DeskReservation;
+        yield* evidence.observe(reservation);
+        return yield* desk.issue({
+          operation: "create",
+          invocationId: card.invocationId,
+          reservationId: card.reservationId,
+          callerRole: "server",
+          callerThreadId: threadId,
+          envelopeSha256: deskSha256(canonicalDeskJson(reservation)),
+          reservation,
+        });
+      });
+      const rejected = yield* issue(bad);
+      const accepted = yield* issue(good);
+      const authority = Layer.succeed(
+        Reservations.Authority,
+        desk.native({ kind: "internal_server", pmThreadId: threadId }),
+      );
+      yield* Effect.gen(function* () {
+        assert.propertyVal(
+          yield* Effect.flip(
+            sink.createReservedNativeRequest({
+              ...bad,
+              credential: rejected.credential,
+              invocationId: "unmatched",
+            }),
+          ),
+          "reason",
+          "denied",
+        );
+        assert.propertyVal(
+          yield* Effect.flip(
+            sink.createReservedNativeRequest({
+              ...bad,
+              credential: rejected.credential,
+            }),
+          ),
+          "reason",
+          "denied",
+        );
+
+        const binding = yield* sink.createReservedNativeRequest({
+          ...good,
+          credential: accepted.credential,
+        });
+        assert.deepEqual(
+          yield* sql`
+        SELECT grant.consumed_by_sequence, relay.callback_request_id
+        FROM g3_desk_reservation_grants AS grant
+        JOIN g3_desk_card_relays AS relay USING (environment_id, handoff_key)
+      `,
+          [{ consumed_by_sequence: binding.revision, callback_request_id: binding.requestId }],
+        );
+        assert.deepEqual(
+          yield* sql`
+        SELECT revoke_reason FROM g3_desk_reservation_grants WHERE grant_id = ${rejected.grantId}
+      `,
+          [{ revoke_reason: "denied" }],
+        );
+        assert.propertyVal(
+          yield* Effect.flip(
+            sink.createReservedNativeRequest({
+              ...good,
+              credential: accepted.credential,
+            }),
+          ),
+          "reason",
+          "denied",
+        );
+
+        yield* sql`
+        UPDATE orchestration_v2_projection_runtime_requests
+          SET payload_json = json_set(payload_json, '$.responseCapability.type', 'not_resumable')
+        WHERE runtime_request_id = ${binding.requestId}
+      `;
+        yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = 'now' WHERE thread_id = ${threadId}`;
+        const grant = yield* desk.issue({
+          operation: "lookup",
+          reservationId: good.reservationId,
+          callerRole: "pm",
+          callerThreadId: threadId,
+        });
+        assert.include(
+          yield* sink.lookupReservedNativeRequest({
+            reservationId: good.reservationId,
+            credential: grant.credential,
+          }),
+          {
+            lookupState: "pm_archived",
+            currentResponseCapability: "not_resumable",
+            responseMode: "message",
+          },
+        );
+        assert.isNull(
+          yield* sink.lookupReservedNativeRequest({
+            reservationId: good.reservationId,
+            credential: grant.credential,
+          }),
+        );
+      }).pipe(Effect.provide(authority));
+    }).pipe(
+      Effect.provide(
+        Layer.merge(makeLayer(), deskServices).pipe(Layer.provideMerge(Sqlite.layerMemory)),
+      ),
+    ),
 );
