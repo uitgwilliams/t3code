@@ -48,7 +48,7 @@ describe("generalFolder.logic", () => {
   const serverEnv = EnvironmentId.make("env-server");
   const macEnv = EnvironmentId.make("env-macbook");
 
-  it("orders General host threads by the selected thread sort", () => {
+  it("preserves send order and uses the send timestamp for General thread ages", () => {
     const project = makeProject({ id: "general", title: "General", environmentId: serverEnv });
     const [group] = consolidateGeneralFolderGroups(
       buildSidebarProjectSnapshots({
@@ -78,7 +78,7 @@ describe("generalFolder.logic", () => {
     const input = {
       group: group!,
       resolvedLeadProjectKeys: new Set<string>(),
-      folderThreads: [older, newer],
+      folderThreads: [newer, older],
       allEnvironmentThreads: [older, newer],
       environmentLabelById: new Map([[serverEnv, "Server"]]),
       environmentMachineById: new Map([[serverEnv, "server" as const]]),
@@ -89,18 +89,18 @@ describe("generalFolder.logic", () => {
       routeRowThreadKey: null,
     };
     expect(
-      generalThreadAgeTimestamp(
-        { ...older, latestRun: { ...older.latestRun!, completedAt: "2026-01-05T00:00:00Z" } },
-        "updated_at",
-      ),
-    ).toBe("2026-01-03T00:00:00.000Z");
-    expect(generalThreadAgeTimestamp(older, "created_at")).toBe("2026-01-01T00:00:00.000Z");
-    expect(
-      planGeneralHostSections({ ...input, sortOrder: "updated_at" })?.[0]?.threads.map((t) => t.id),
-    ).toEqual([newer.id, older.id]);
-    expect(
-      planGeneralHostSections({ ...input, sortOrder: "created_at" })?.[0]?.threads.map((t) => t.id),
-    ).toEqual([older.id, newer.id]);
+      generalThreadAgeTimestamp({
+        ...older,
+        latestRun: { ...older.latestRun!, completedAt: "2026-01-05T00:00:00Z" },
+      }),
+    ).toBe("2026-01-03T00:00:00Z");
+    expect(generalThreadAgeTimestamp({ ...older, latestUserAuthoredMessageAt: null })).toBe(
+      older.createdAt,
+    );
+    expect(planGeneralHostSections(input)?.[0]?.threads.map((t) => t.id)).toEqual([
+      newer.id,
+      older.id,
+    ]);
   });
 
   it("identifies General groups across regular, renamed, and scratch-titled projects", () => {

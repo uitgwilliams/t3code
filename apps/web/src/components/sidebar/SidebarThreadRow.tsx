@@ -1,3 +1,4 @@
+import { showParentStatus } from "./sidebarThreadStatus.logic";
 import { generalThreadAgeTimestamp } from "./generalFolder.logic";
 import {
   sidebarNestedRails,
@@ -425,7 +426,7 @@ function SidebarThreadTooltip({
         ) : null}
         {environmentLabel ? (
           <div className="flex min-w-0 items-center gap-2">
-            {environmentMachine !== "server" ? (
+            {environmentMachine !== "server" && environmentMachine !== "laptop" ? (
               <EnvironmentMachineIcon
                 kind={environmentMachine}
                 className="size-3 shrink-0 stroke-muted-foreground"
@@ -500,6 +501,7 @@ function SidebarThreadTooltip({
         ) : null}
         {thread.activeSubagents.length > 0 ? (
           <div className="flex min-w-0 items-center gap-2">
+            <span aria-hidden className="size-3 shrink-0" />
             <div className="min-w-0 truncate text-foreground/75">
               {gt`${plural(
                 { count: thread.activeSubagents.length },
@@ -884,7 +886,7 @@ function SidebarRowHostIconGlyph(props: {
   environmentMachine: EnvironmentMachineKind;
   className?: string | undefined;
 }) {
-  if (props.environmentMachine === "server") return null;
+  if (props.environmentMachine === "server" || props.environmentMachine === "laptop") return null;
   return (
     <SharedTooltipTrigger
       render={
@@ -941,7 +943,6 @@ function SidebarRowDefaultAwareHostIcon(props: {
 export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
   const gt = useGT();
   const messages = useMessages();
-  const threadSortOrder = useClientSettings((settings) => settings.sidebarThreadSortOrder);
   const {
     isRenaming,
     onCancelRename,
@@ -1514,6 +1515,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     !showsEnvironmentItem ||
     props.environmentLabel === null ||
     props.environmentMachine === "server" ||
+    props.environmentMachine === "laptop" ||
     props.hideHostIcon === true ? null : props.hideHostIcon === false || props.preview ? (
       <SidebarRowHostIconGlyph
         environmentLabel={props.environmentLabel}
@@ -1703,7 +1705,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         variantAction === "unsettle"
           ? resolveSettledThreadTimestamp(thread)
           : props.nestedHub?.kind === "general_thread"
-            ? generalThreadAgeTimestamp(thread, threadSortOrder)
+            ? generalThreadAgeTimestamp(thread)
             : resolveThreadActivityTimestamp(thread)
       }
     />
@@ -1731,14 +1733,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           <T>to settle</T>
         </SharedTooltipTrigger>
       ) : null}
-      {isFinishedInProcessSubagent && providerEntry !== null ? (
+      {isFinishedInProcessSubagent ? (
         <SharedTooltipTrigger
           render={
             <span
               role="img"
               data-testid="sidebar-row-provider"
               aria-label={gt`In-process subagent`}
-              className="pointer-events-auto inline-flex shrink-0 items-center"
+              className={cn(
+                "pointer-events-auto inline-flex shrink-0 items-center",
+                providerEntry === null && "size-3.5",
+              )}
             />
           }
           label={gt`In-process subagent (no thread). Drops ~5 min after finishing`}
@@ -2286,9 +2291,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               <T>Regenerating title</T>
             </span>
           ) : null}
-          {subagentDetails?.expanded || folderLeadingStatus?.icon === "doneViewed"
-            ? null
-            : folderLeadingStatusIcon}
+          {showParentStatus({
+            expanded: subagentDetails?.expanded ?? false,
+            hasUnsettledSubthreads: subagentDetails?.hasUnsettledSubthreads ?? false,
+            icon: folderLeadingStatus?.icon ?? null,
+          })
+            ? folderLeadingStatusIcon
+            : null}
           {subagentSummary ?? (thread.activeSubagents.length === 0 ? subagentsBadge : null)}
           {renderTopLevelRightSlot(variant === "card" || isTransitioningRow, false)}
         </ThreadHoverCardTrigger>

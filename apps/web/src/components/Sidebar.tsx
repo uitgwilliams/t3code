@@ -770,7 +770,6 @@ function useSidebarThreads(input: {
             !folderLeadKeys.has(projectLeadThreadKey(thread)) &&
             !folderProjectKeys.has(`${thread.environmentId}:${thread.projectId}`),
         );
-  const threadSortOrder = useClientSettings((settings) => settings.sidebarThreadSortOrder);
   const connectedEnvironmentIdSet = new Set(connectedEnvironmentIds);
   const projectFolders =
     folders?.map(({ group, collapsed, sorted, retained, showAll, previewCount }) => {
@@ -779,7 +778,6 @@ function useSidebarThreads(input: {
         group,
         resolvedLeadProjectKeys,
         folderThreads: topLevel,
-        sortOrder: threadSortOrder,
         allEnvironmentThreads: threads,
         environmentLabelById,
         environmentMachineById,

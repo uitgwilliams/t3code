@@ -6104,7 +6104,7 @@ describe("sidebar folder and General host nesting", () => {
     const serverRow = screen.container.querySelector<HTMLElement>(
       `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(serverEnv, serverAppThread.id))}"]`,
     )!;
-    expect(macRow.querySelector('[role="img"][aria-label="MacBook"]') !== null).toBe(automatic);
+    expect(macRow.querySelector('[role="img"][aria-label="MacBook"]')).toBeNull();
     expect(serverRow.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
   });
 

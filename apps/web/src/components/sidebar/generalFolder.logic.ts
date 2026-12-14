@@ -1,11 +1,6 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import {
-  getThreadSortTimestamp,
-  resolveThreadActivityTimestamp,
-  sortThreads,
-} from "@t3tools/client-runtime/state/thread-sort";
-import type { SidebarThreadSortOrder } from "@t3tools/contracts/settings";
+import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import type { EnvironmentId, EnvironmentMachineKind, ScopedProjectRef } from "@t3tools/contracts";
 
 import type {
@@ -18,12 +13,14 @@ import { leaderlessMemberProjects } from "../Sidebar.logic";
 const GENERAL_HOST_PREVIEW_COUNT = 10;
 const GENERAL_PROJECT_TITLE = "General";
 
-export function generalThreadAgeTimestamp(
-  thread: EnvironmentThreadShell,
-  sortOrder: SidebarThreadSortOrder,
-): string | null {
-  const timestamp = getThreadSortTimestamp(thread, sortOrder);
-  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
+export function generalThreadAgeTimestamp(thread: EnvironmentThreadShell): string {
+  const sentAt =
+    thread.latestUserAuthoredMessageAt === undefined
+      ? thread.latestRun?.requestedAt
+      : thread.latestUserAuthoredMessageAt;
+  const created = Date.parse(thread.createdAt);
+  const sent = sentAt == null ? NaN : Date.parse(sentAt);
+  return Number.isFinite(sent) && sent > created ? sentAt! : thread.createdAt;
 }
 
 export function isGeneralProject(project: Pick<Project, "title" | "isScratch">): boolean {
@@ -328,7 +325,6 @@ export function planGeneralHostSections(input: {
   readonly group: SidebarProjectSnapshot;
   readonly resolvedLeadProjectKeys: ReadonlySet<string>;
   readonly folderThreads: readonly EnvironmentThreadShell[];
-  readonly sortOrder?: SidebarThreadSortOrder;
   readonly allEnvironmentThreads: readonly EnvironmentThreadShell[];
   readonly environmentLabelById: ReadonlyMap<EnvironmentId, string>;
   readonly environmentMachineById: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
@@ -382,10 +378,7 @@ export function planGeneralHostSections(input: {
 
   const entries: GeneralHostSection[] = [];
   for (const [environmentId, project] of membersByEnv) {
-    const unsortedThreads = threadsByEnv.get(environmentId) ?? [];
-    const allThreads = input.sortOrder
-      ? sortThreads(unsortedThreads, input.sortOrder)
-      : unsortedThreads;
+    const allThreads = threadsByEnv.get(environmentId) ?? [];
     if (allThreads.length === 0) continue;
 
     const label =
