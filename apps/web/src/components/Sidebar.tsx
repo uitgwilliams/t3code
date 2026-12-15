@@ -4824,7 +4824,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           if (!display) return renderParent();
                           const parentDepth = folderRow ? 1 : 0;
                           const subagentFolder =
-                            generalHost ?? (folderRow ? { online: true, indent: true } : undefined);
+                            generalHost ??
+                            (folderRow ? { online: true, indent: false } : undefined);
                           return (
                             <SidebarThreadSubagentGroup
                               key={key}

@@ -3118,9 +3118,7 @@ describe("PM sidebar hub", () => {
     expect(generalTreeRow.getAttribute("data-sidebar-parent")).toBe(
       generalToggle.getAttribute("data-sidebar-row"),
     );
-    expect(generalRow.getBoundingClientRect().left).toBeLessThan(
-      projectRow.getBoundingClientRect().left,
-    );
+    expect(generalRow.getBoundingClientRect().left).toBe(projectRow.getBoundingClientRect().left);
 
     await generalCompose.click({ force: true });
     expect(handleNewThread).toHaveBeenLastCalledWith(scopeProjectRef(macEnv, macGeneral.id));
@@ -5765,7 +5763,7 @@ describe("PM sidebar hub", () => {
 });
 
 describe("sidebar folder and General host nesting", () => {
-  it("indents project folder threads under their folder header with a vertical guide line matching PM nested rows", async () => {
+  it("aligns project folder threads flush with top-level rows without a vertical guide line", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -5823,19 +5821,17 @@ describe("sidebar folder and General host nesting", () => {
       `[data-sidebar-row="${pmWorkerKey}"]`,
     )!;
 
-    expect(folderThreadItemEl.className).toContain("border-s");
-    expect(folderThreadItemEl.className).toContain("border-sidebar-border");
-    expect(Number.parseFloat(getComputedStyle(folderThreadItemEl).borderLeftWidth)).toBeGreaterThan(
-      0,
-    );
-    expect(folderThreadRowEl.getBoundingClientRect().left).toBeGreaterThan(
-      folderHeaderEl.getBoundingClientRect().left + 16,
-    );
+    expect(folderThreadItemEl.className).not.toContain("border-s");
+    expect(Number.parseFloat(getComputedStyle(folderThreadItemEl).borderLeftWidth)).toBe(0);
     expect(
       Math.abs(
-        folderThreadRowEl.getBoundingClientRect().left - pmWorkerRowEl.getBoundingClientRect().left,
+        folderThreadRowEl.getBoundingClientRect().left -
+          folderHeaderEl.getBoundingClientRect().left,
       ),
-    ).toBeLessThanOrEqual(2);
+    ).toBeLessThanOrEqual(1);
+    expect(folderThreadRowEl.getBoundingClientRect().left).toBeLessThan(
+      pmWorkerRowEl.getBoundingClientRect().left - 16,
+    );
   });
 
   it("aligns multiple General hosts on one rail and preserves host navigation and collapse", async () => {
@@ -6044,26 +6040,28 @@ describe("sidebar folder and General host nesting", () => {
     expect(serverThreadRow.getAttribute("data-sidebar-parent")).toBe(
       serverToggle.getAttribute("data-sidebar-row"),
     );
-    const rowLeft = projectRow.getBoundingClientRect().left;
-    expect(rowLeft).toBeGreaterThan(generalToggle.getBoundingClientRect().left + 16);
-    expect(serverToggle.getBoundingClientRect().left).toBe(rowLeft);
-    expect(macToggle.getBoundingClientRect().left).toBe(rowLeft);
+    expect(projectRow.getBoundingClientRect().left).toBe(
+      generalToggle.getBoundingClientRect().left,
+    );
+    const hostRailLeft = serverToggle.getBoundingClientRect().left;
+    expect(hostRailLeft).toBeGreaterThan(generalToggle.getBoundingClientRect().left + 16);
+    expect(macToggle.getBoundingClientRect().left).toBe(hostRailLeft);
     expect(serverToggle.getBoundingClientRect().height).toBeCloseTo(22);
-    expect(serverThreadRow.getBoundingClientRect().left).toBe(rowLeft);
-    expect(serverTitle.getBoundingClientRect().left).toBe(
+    expect(serverThreadRow.getBoundingClientRect().left).toBe(hostRailLeft);
+    expect(serverTitle.getBoundingClientRect().left).toBeGreaterThan(
       projectTitle.getBoundingClientRect().left,
     );
     expect(
       serverThreadRow.querySelector('[aria-label="Working"]')!.getBoundingClientRect().left,
     ).toBeGreaterThan(serverTitle.getBoundingClientRect().right);
     const showMore = screen.getByRole("button", { name: "Show 1 more" });
-    expect(showMore.element().getBoundingClientRect().left).toBe(rowLeft);
+    expect(showMore.element().getBoundingClientRect().left).toBe(hostRailLeft);
     await expect
       .element(showMore)
       .toHaveAttribute("data-sidebar-parent", macToggle.dataset.sidebarRow!);
     await showMore.click();
     const showLess = screen.getByRole("button", { name: "Show less" });
-    expect(showLess.element().getBoundingClientRect().left).toBe(rowLeft);
+    expect(showLess.element().getBoundingClientRect().left).toBe(hostRailLeft);
     await showLess.click();
 
     serverThreadRow.focus();
@@ -6612,7 +6610,7 @@ describe("ordinary thread subagents in the sidebar", () => {
         "[data-testid=sidebar-thread-marker] .lucide-message-circle",
       )!;
       expect(parentIcon.getBoundingClientRect().left).toBe(leafIcon.getBoundingClientRect().left);
-      if (layout === "single General") {
+      if (layout === "single General" || layout === "Project") {
         const pmMarker = row(pm).querySelector<HTMLElement>(
           '[role="img"][aria-label^="Project lead"]',
         )!;
@@ -6728,7 +6726,7 @@ describe("ordinary thread subagents in the sidebar", () => {
         };
       });
       vi.mocked(useQuietThreadShells).mockReturnValue([parent, ...finishedWorkers]);
-      await screen.rerender(sidebar("w-64"));
+      await screen.rerender(sidebar("w-56"));
       const summary = screen.getByTestId("sidebar-subagent-summary");
       const counts = summary.getByRole("img", { name: "2 failed, 3 done" });
       await expect.element(counts).toBeVisible();

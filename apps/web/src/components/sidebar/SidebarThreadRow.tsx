@@ -2220,7 +2220,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)]",
           inFolder &&
             !outline &&
-            (!isGeneralThread || props.nestedHub?.indentGeneralHost) &&
+            props.nestedHub?.indentGeneralHost &&
             "ms-5.5 border-s border-sidebar-border ps-1",
           sortable?.isDragging && "relative z-20",
           props.followsGroupDrag && "z-20 bg-sidebar",
