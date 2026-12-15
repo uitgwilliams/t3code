@@ -3,6 +3,9 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { makeThreadFixture } from "../../test-fixtures";
 import {
+  SHOW_MORE_RING_ARC_GAP,
+  SHOW_MORE_RING_CIRCUMFERENCE,
+  computeShowMoreSplitRing,
   estimateAggregateGroupWidthPx,
   fitAggregateRingGroups,
   normalizeAggregateRingCounts,
@@ -337,47 +340,130 @@ describe("summarizeThreadStatusesForAggregate", () => {
   });
 });
 
+function sumDashArray(dashArray: string): number {
+  return dashArray
+    .split(/\s+/)
+    .map(Number)
+    .reduce((sum, value) => sum + value, 0);
+}
+
+describe("computeShowMoreSplitRing", () => {
+  it("computes proportional split arcs with gap for 3/2, full rings for 5/0 and 0/4, and none for 0/0", () => {
+    const empty = computeShowMoreSplitRing({ working: 0, waiting: 0 });
+    expect(empty).toEqual({
+      mode: "none",
+      working: 0,
+      waiting: 0,
+      total: 0,
+      circumference: SHOW_MORE_RING_CIRCUMFERENCE,
+      gap: 0,
+      workingArc: null,
+      waitingArc: null,
+    });
+
+    const allWorking = computeShowMoreSplitRing({ working: 5, waiting: 0 });
+    expect(allWorking.mode).toBe("working");
+    expect(allWorking.gap).toBe(0);
+    expect(allWorking.workingArc?.fraction).toBe(1);
+    expect(allWorking.workingArc?.arcLength).toBeCloseTo(SHOW_MORE_RING_CIRCUMFERENCE, 5);
+    expect(allWorking.waitingArc).toBeNull();
+
+    const allWaiting = computeShowMoreSplitRing({ working: 0, waiting: 4 });
+    expect(allWaiting.mode).toBe("waiting");
+    expect(allWaiting.gap).toBe(0);
+    expect(allWaiting.workingArc).toBeNull();
+    expect(allWaiting.waitingArc?.fraction).toBe(1);
+    expect(allWaiting.waitingArc?.arcLength).toBeCloseTo(SHOW_MORE_RING_CIRCUMFERENCE, 5);
+
+    const split32 = computeShowMoreSplitRing({ working: 3, waiting: 2 });
+    expect(split32.mode).toBe("split");
+    expect(split32.total).toBe(5);
+    expect(split32.gap).toBe(SHOW_MORE_RING_ARC_GAP);
+    expect(split32.workingArc?.fraction).toBeCloseTo(3 / 5, 5);
+    expect(split32.waitingArc?.fraction).toBeCloseTo(2 / 5, 5);
+    expect(split32.workingArc?.arcLength).toBeCloseTo(
+      SHOW_MORE_RING_CIRCUMFERENCE * (3 / 5) - SHOW_MORE_RING_ARC_GAP,
+      5,
+    );
+    expect(split32.waitingArc?.arcLength).toBeCloseTo(
+      SHOW_MORE_RING_CIRCUMFERENCE * (2 / 5) - SHOW_MORE_RING_ARC_GAP,
+      5,
+    );
+    expect(
+      split32.workingArc!.arcLength + split32.waitingArc!.arcLength + split32.gap * 2,
+    ).toBeCloseTo(SHOW_MORE_RING_CIRCUMFERENCE, 5);
+    expect(sumDashArray(split32.workingArc!.dashArray)).toBeCloseTo(
+      SHOW_MORE_RING_CIRCUMFERENCE,
+      1,
+    );
+    expect(sumDashArray(split32.waitingArc!.dashArray)).toBeCloseTo(
+      SHOW_MORE_RING_CIRCUMFERENCE,
+      1,
+    );
+    expect(split32.workingArc!.dashOffset).toBeCloseTo(-SHOW_MORE_RING_ARC_GAP / 2, 1);
+    expect(split32.waitingArc!.dashOffset).toBeCloseTo(
+      -(SHOW_MORE_RING_CIRCUMFERENCE * (3 / 5) + SHOW_MORE_RING_ARC_GAP / 2),
+      1,
+    );
+
+    // Extreme skew keeps both arcs visible without collapsing or overlapping.
+    const skewed = computeShowMoreSplitRing({ working: 1, waiting: 50 });
+    expect(skewed.mode).toBe("split");
+    expect(skewed.workingArc!.arcLength).toBeGreaterThan(0);
+    expect(skewed.waitingArc!.arcLength).toBeGreaterThan(skewed.workingArc!.arcLength);
+    expect(
+      skewed.workingArc!.arcLength + skewed.waitingArc!.arcLength + skewed.gap * 2,
+    ).toBeCloseTo(SHOW_MORE_RING_CIRCUMFERENCE, 5);
+  });
+});
+
 describe("summarizeShowMoreStatus", () => {
-  it("maps live counts to combined working/waiting ring segments, separate needsInput, and tooltip items", () => {
-    expect(summarizeShowMoreStatus({})).toEqual({
+  it("maps live counts to split working/waiting ring geometry, separate needsInput, and tooltip items", () => {
+    expect(summarizeShowMoreStatus({})).toMatchObject({
       hasNeedsInput: false,
       ringSegments: [],
+      ring: { mode: "none", working: 0, waiting: 0, total: 0 },
       tooltipItems: [],
     });
 
     // Failed and done alone produce no icon on Show more rows.
-    expect(summarizeShowMoreStatus({ failed: 2, done: 3 })).toEqual({
+    expect(summarizeShowMoreStatus({ failed: 2, done: 3 })).toMatchObject({
       hasNeedsInput: false,
       ringSegments: [],
+      ring: { mode: "none", working: 0, waiting: 0, total: 0 },
       tooltipItems: [],
     });
 
     // Single state: one solid-color dashed ring.
-    expect(summarizeShowMoreStatus({ working: 2 })).toEqual({
+    expect(summarizeShowMoreStatus({ working: 2 })).toMatchObject({
       hasNeedsInput: false,
       ringSegments: ["working"],
+      ring: { mode: "working", working: 2, waiting: 0, total: 2 },
       tooltipItems: [{ kind: "working", count: 2 }],
     });
-    expect(summarizeShowMoreStatus({ waiting: 2 })).toEqual({
+    expect(summarizeShowMoreStatus({ waiting: 2 })).toMatchObject({
       hasNeedsInput: false,
       ringSegments: ["waiting"],
+      ring: { mode: "waiting", working: 0, waiting: 2, total: 2 },
       tooltipItems: [{ kind: "waiting", count: 2 }],
     });
 
-    // Both working and waiting merge into one half-blue, half-grey ring.
-    expect(summarizeShowMoreStatus({ working: 1, waiting: 1 })).toEqual({
+    // Both working and waiting merge into one proportional split ring.
+    expect(summarizeShowMoreStatus({ working: 3, waiting: 2 })).toMatchObject({
       hasNeedsInput: false,
       ringSegments: ["working", "waiting"],
+      ring: { mode: "split", working: 3, waiting: 2, total: 5 },
       tooltipItems: [
-        { kind: "working", count: 1 },
-        { kind: "waiting", count: 1 },
+        { kind: "working", count: 3 },
+        { kind: "waiting", count: 2 },
       ],
     });
 
     // Needs-input stays a separate amber icon; all counts appear in tooltip items.
-    expect(summarizeShowMoreStatus({ working: 2, waiting: 1, needsInput: 1 })).toEqual({
+    expect(summarizeShowMoreStatus({ working: 2, waiting: 1, needsInput: 1 })).toMatchObject({
       hasNeedsInput: true,
       ringSegments: ["working", "waiting"],
+      ring: { mode: "split", working: 2, waiting: 1, total: 3 },
       tooltipItems: [
         { kind: "working", count: 2 },
         { kind: "waiting", count: 1 },
@@ -386,9 +472,10 @@ describe("summarizeShowMoreStatus", () => {
     });
 
     // Needs-input only produces no dashed ring.
-    expect(summarizeShowMoreStatus({ needsInput: 1 })).toEqual({
+    expect(summarizeShowMoreStatus({ needsInput: 1 })).toMatchObject({
       hasNeedsInput: true,
       ringSegments: [],
+      ring: { mode: "none", working: 0, waiting: 0, total: 0 },
       tooltipItems: [{ kind: "needsInput", count: 1 }],
     });
   });

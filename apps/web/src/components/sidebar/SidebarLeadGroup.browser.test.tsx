@@ -204,9 +204,15 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   const moreRings = screen.getByTestId("sidebar-lead-more-rings");
   await expect.element(moreRings).toBeVisible();
   expect(moreRings.element().getAttribute("aria-hidden")).toBe("true");
-  expect(
-    moreRings.element().querySelector('[data-show-more-ring="working-waiting"]'),
-  ).not.toBeNull();
+  const splitRing = moreRings.element().querySelector('[data-show-more-ring="working-waiting"]');
+  expect(splitRing).not.toBeNull();
+  expect(splitRing?.getAttribute("aria-label")).toBe("1 working, 1 waiting");
+  const workingArc = splitRing?.querySelector('[data-show-more-ring-arc="working"]');
+  const waitingArc = splitRing?.querySelector('[data-show-more-ring-arc="waiting"]');
+  expect(workingArc?.getAttribute("class")).toContain("text-info-foreground");
+  expect(waitingArc?.getAttribute("class")).toContain("text-muted-foreground");
+  expect(workingArc?.getAttribute("stroke-dasharray")).toBeTruthy();
+  expect(waitingArc?.getAttribute("stroke-dasharray")).toBeTruthy();
   expect(moreRings.element().querySelector("[data-show-more-needs-input]")).toBeNull();
 
   // Tabbing to the "Show 5 more" button opens the count tooltip without adding a second description.

@@ -24,6 +24,7 @@ import { cn } from "~/lib/utils";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   AGGREGATE_RING_ORDER,
+  SHOW_MORE_RING_RADIUS,
   aggregateRingCountsKey,
   fitAggregateRingGroups,
   hasAnyAggregateRingCounts,
@@ -36,7 +37,7 @@ import {
   type AggregateRingStatusKind,
   type FittedAggregateRingGroup,
   type NormalizedAggregateRingCounts,
-  type ShowMoreRingSegment,
+  type ShowMoreSplitRingGeometry,
 } from "./sidebarAggregateRings.logic";
 
 export interface SidebarWidthStore {
@@ -225,66 +226,70 @@ function formatAggregateRingLabel(
   }
 }
 
-const COMBINED_RING_WORKING_PATHS = [
-  "M10.1 2.182a10 10 0 0 1 3.8 0",
-  "M17.609 3.721a10 10 0 0 1 2.69 2.7",
-  "M21.818 10.1a10 10 0 0 1 0 3.8",
-  "M20.279 17.609a10 10 0 0 1-2.7 2.69",
-] as const;
-
-const COMBINED_RING_WAITING_PATHS = [
-  "M13.9 21.818a10 10 0 0 1-3.8 0",
-  "M6.391 20.279a10 10 0 0 1-2.69-2.7",
-  "M2.182 13.9a10 10 0 0 1 0-3.8",
-  "M3.721 6.391a10 10 0 0 1 2.7-2.69",
-] as const;
-
-function ShowMoreCombinedRing(props: { readonly segments: readonly ShowMoreRingSegment[] }) {
-  const hasWorking = props.segments.includes("working");
-  const hasWaiting = props.segments.includes("waiting");
-  if (!hasWorking && !hasWaiting) return null;
-  if (hasWorking && !hasWaiting) {
+function ShowMoreCombinedRing(props: {
+  readonly ring: ShowMoreSplitRingGeometry;
+  readonly label?: string | undefined;
+}) {
+  const { ring, label } = props;
+  if (ring.mode === "none") return null;
+  const a11yProps = label ? { role: "img" as const, "aria-label": label } : { "aria-hidden": true };
+  if (ring.mode === "working") {
     return (
       <CircleDashedIcon
-        aria-hidden
+        {...a11yProps}
         data-show-more-ring="working"
         className={cn("size-3.5 shrink-0", RING_TONE_CLASS_NAME.working)}
       />
     );
   }
-  if (!hasWorking && hasWaiting) {
+  if (ring.mode === "waiting") {
     return (
       <CircleDotDashedIcon
-        aria-hidden
+        {...a11yProps}
         data-show-more-ring="waiting"
         className={cn("size-3.5 shrink-0", RING_TONE_CLASS_NAME.waiting)}
       />
     );
   }
+  const { workingArc, waitingArc } = ring;
   return (
     <svg
-      aria-hidden
+      {...a11yProps}
       data-show-more-ring="working-waiting"
       width="14"
       height="14"
       viewBox="0 0 24 24"
       fill="none"
-      stroke="currentColor"
       strokeWidth="2"
       strokeLinecap="round"
-      strokeLinejoin="round"
       className="size-3.5 shrink-0"
     >
-      <g className={RING_TONE_CLASS_NAME.working}>
-        {COMBINED_RING_WORKING_PATHS.map((d) => (
-          <path key={d} d={d} />
-        ))}
-      </g>
-      <g className={RING_TONE_CLASS_NAME.waiting}>
-        {COMBINED_RING_WAITING_PATHS.map((d) => (
-          <path key={d} d={d} />
-        ))}
-      </g>
+      {workingArc ? (
+        <circle
+          cx="12"
+          cy="12"
+          r={SHOW_MORE_RING_RADIUS}
+          transform="rotate(-90 12 12)"
+          stroke="currentColor"
+          strokeDasharray={workingArc.dashArray}
+          strokeDashoffset={workingArc.dashOffset}
+          data-show-more-ring-arc="working"
+          className={RING_TONE_CLASS_NAME.working}
+        />
+      ) : null}
+      {waitingArc ? (
+        <circle
+          cx="12"
+          cy="12"
+          r={SHOW_MORE_RING_RADIUS}
+          transform="rotate(-90 12 12)"
+          stroke="currentColor"
+          strokeDasharray={waitingArc.dashArray}
+          strokeDashoffset={waitingArc.dashOffset}
+          data-show-more-ring-arc="waiting"
+          className={RING_TONE_CLASS_NAME.waiting}
+        />
+      ) : null}
     </svg>
   );
 }
@@ -303,12 +308,23 @@ export function SidebarShowMoreButton(props: {
   const gt = useGT();
   const descriptionId = useId();
   const summary = props.showMore && props.counts ? summarizeShowMoreStatus(props.counts) : null;
-  const hasStatus = summary !== null && (summary.hasNeedsInput || summary.ringSegments.length > 0);
+  const hasStatus = summary !== null && (summary.hasNeedsInput || summary.ring.mode !== "none");
   const statusLabel = hasStatus
     ? summary.tooltipItems
         .map((item) => formatAggregateRingLabel(gt, item.kind, item.count))
         .join(", ")
     : null;
+  const ringLabel =
+    summary !== null && summary.ring.mode !== "none"
+      ? [
+          ...(summary.ring.working > 0
+            ? [formatAggregateRingLabel(gt, "working", summary.ring.working)]
+            : []),
+          ...(summary.ring.waiting > 0
+            ? [formatAggregateRingLabel(gt, "waiting", summary.ring.waiting)]
+            : []),
+        ].join(", ")
+      : null;
 
   const button = (
     <button
@@ -349,8 +365,8 @@ export function SidebarShowMoreButton(props: {
                 className={cn("size-3.5 shrink-0", RING_TONE_CLASS_NAME.needsInput)}
               />
             ) : null}
-            {summary.ringSegments.length > 0 ? (
-              <ShowMoreCombinedRing segments={summary.ringSegments} />
+            {summary.ring.mode !== "none" ? (
+              <ShowMoreCombinedRing ring={summary.ring} label={ringLabel ?? undefined} />
             ) : null}
           </span>
         ) : null}
