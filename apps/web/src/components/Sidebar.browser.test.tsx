@@ -1804,7 +1804,8 @@ describe("PM sidebar redesign", () => {
     const folderButton = folders[0]!.querySelector("button")!;
     expect(folderButton.getBoundingClientRect().height).toBeLessThanOrEqual(36);
     expect(folderButton.textContent?.trim()).toBe("uit-gwserver-setup");
-    expect(folderButton.querySelector(".lucide-server")).toBeNull();
+    expect(folderButton.querySelector('[role="img"][aria-label="uit-gwserver"]')).not.toBeNull();
+    expect(folderButton.querySelector(".lucide-server")).not.toBeNull();
   });
 
   it("navigates on PM click, toggles only via chevron and ArrowRight/ArrowLeft, and persists expansion", async () => {
@@ -2606,6 +2607,168 @@ describe("PM sidebar hub", () => {
     await expect
       .element(screen.getByText(expiredInProcess.title, { exact: true }))
       .not.toBeInTheDocument();
+  });
+
+  it("suppresses a working project thread's own status icon when expanded with visible subagents", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    vi.mocked(useNowMinute).mockReturnValue("2026-11-30T19:00");
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    using _timers = fakeTimers({ now: new Date("2026-11-30T19:00:00.000Z") });
+
+    const active = project("proj-pm-status");
+    const pm = { ...threadShell(active.id, 430), title: "G3 PM" };
+    const runningRuntime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: pm.modelSelection.instanceId,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: "2026-11-30T18:59:00.000Z",
+    };
+    const parentWithSubagent = {
+      ...threadShell(active.id, 431),
+      title: "Project chat with child",
+      runtime: runningRuntime,
+      updatedAt: "2026-11-30T18:58:00.000Z",
+    };
+    const childSubagent = {
+      ...threadShell(active.id, 432),
+      title: "Child worker",
+      delegatedFrom: {
+        environmentId: parentWithSubagent.environmentId,
+        threadId: parentWithSubagent.id,
+        title: parentWithSubagent.title,
+      },
+      runtime: runningRuntime,
+      updatedAt: "2026-11-30T18:59:00.000Z",
+    };
+    const standaloneProjectThread = {
+      ...threadShell(active.id, 433),
+      title: "Standalone working chat",
+      runtime: runningRuntime,
+      updatedAt: "2026-11-30T18:57:00.000Z",
+    };
+    const parentWithCompletedChild = {
+      ...threadShell(active.id, 434),
+      title: "Project chat with finished child",
+      runtime: runningRuntime,
+      updatedAt: "2026-11-30T18:56:00.000Z",
+    };
+    const completedChildBase = threadShell(active.id, 435);
+    const completedChildLineage = {
+      rootThreadId: parentWithCompletedChild.id,
+      parentThreadId: parentWithCompletedChild.id,
+      relationshipToParent: "subagent" as const,
+    };
+    const completedInProcessChild = {
+      ...completedChildBase,
+      title: "Finished in-process child",
+      createdBy: "agent" as const,
+      lineage: completedChildLineage,
+      runtime: null,
+      updatedAt: "2026-11-30T18:58:00.000Z",
+      latestRun: {
+        runId: "run-435" as never,
+        status: "completed" as const,
+        requestedAt: "2026-11-30T18:57:00.000Z",
+        startedAt: "2026-11-30T18:57:00.000Z",
+        completedAt: "2026-11-30T18:58:00.000Z",
+        assistantMessageId: null,
+      },
+      source: {
+        ...completedChildBase.source,
+        lineage: completedChildLineage,
+        creationSource: "provider" as const,
+      },
+    };
+
+    const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
+    useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, true);
+
+    vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: pm.id }]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      pm,
+      parentWithSubagent,
+      childSubagent,
+      standaloneProjectThread,
+      parentWithCompletedChild,
+      completedInProcessChild,
+    ]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const rowOf = (t: Pick<EnvironmentThreadShell, "environmentId" | "id">) =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(t.environmentId, t.id))}"]`,
+      )!;
+
+    await expect
+      .element(screen.getByText("Project chat with child", { exact: true }))
+      .toBeVisible();
+    await expect.element(screen.getByText("Child worker", { exact: true })).toBeVisible();
+    await expect
+      .element(screen.getByText("Standalone working chat", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Project chat with finished child", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Finished in-process child", { exact: true }))
+      .toBeVisible();
+
+    expect(
+      rowOf(parentWithSubagent).querySelector('[role="img"][aria-label="Working"]'),
+    ).toBeNull();
+    expect(rowOf(childSubagent).querySelector('[role="img"][aria-label="Working"]')).not.toBeNull();
+    expect(
+      rowOf(standaloneProjectThread).querySelector('[role="img"][aria-label="Working"]'),
+    ).not.toBeNull();
+    expect(
+      rowOf(parentWithCompletedChild).querySelector('[role="img"][aria-label="Working"]'),
+    ).not.toBeNull();
+
+    // Interrupting the delegated worker leaves it awaiting settlement (idle aggregate state),
+    // so the expanded working parent must still suppress its own Working icon.
+    const interruptedChildSubagent = {
+      ...childSubagent,
+      runtime: null,
+      latestRun: {
+        runId: "run-432" as never,
+        status: "interrupted" as const,
+        requestedAt: "2026-11-30T18:58:00.000Z",
+        startedAt: "2026-11-30T18:58:00.000Z",
+        completedAt: "2026-11-30T18:59:30.000Z",
+        assistantMessageId: null,
+      },
+      updatedAt: "2026-11-30T18:59:30.000Z",
+    };
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      pm,
+      parentWithSubagent,
+      interruptedChildSubagent,
+      standaloneProjectThread,
+      parentWithCompletedChild,
+      completedInProcessChild,
+    ]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    expect(
+      rowOf(interruptedChildSubagent).querySelector('[data-testid="subagent-to-settle-chip"]'),
+    ).not.toBeNull();
+    expect(
+      rowOf(parentWithSubagent).querySelector('[role="img"][aria-label="Working"]'),
+    ).toBeNull();
   });
 
   it("renders General host sub-headers with 10-chat previews and dims the offline host", async () => {
@@ -3746,6 +3909,55 @@ describe("PM sidebar hub", () => {
     expect(websiteToggle.textContent?.trim()).toBe("Website");
     expect(websiteToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
     expect(websiteFolder.querySelector("svg.lucide-folder")).toBeNull();
+
+    // When MacBook is local and default, collapsed General and remote server folders show Server and hide MacBook.
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: true,
+      defaultEnvironmentId: macEnv,
+    });
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(macEnv);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const macLocalFolders = [
+      ...screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]'),
+    ];
+    const macLocalGeneralToggle =
+      macLocalFolders[0]!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    if (macLocalGeneralToggle.getAttribute("aria-expanded") !== "false") {
+      await screen.getByRole("button", { name: /^General/ }).click();
+    }
+    expect(macLocalGeneralToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(macLocalGeneralToggle.querySelector('[role="img"][aria-label="MacBook"]')).toBeNull();
+    expect(macLocalGeneralToggle.querySelector('[role="img"][aria-label="Server"]')).not.toBeNull();
+    const macLocalWebsiteToggle =
+      macLocalFolders[1]!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(macLocalWebsiteToggle.querySelector('[role="img"][aria-label="Server"]')).not.toBeNull();
+
+    // Even when the remote server is configured as default, it still shows while local MacBook stays hidden.
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: true,
+      defaultEnvironmentId: serverEnv,
+    });
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const remoteDefaultGeneralToggle = screen.container
+      .querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]')[0]!
+      .querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(remoteDefaultGeneralToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      remoteDefaultGeneralToggle.querySelector('[role="img"][aria-label="MacBook"]'),
+    ).toBeNull();
+    expect(
+      remoteDefaultGeneralToggle.querySelector('[role="img"][aria-label="Server"]'),
+    ).not.toBeNull();
   });
 
   it("does not jump to the Settled shelf on ArrowLeft from an unpinned settled PM lead under Threads", async () => {

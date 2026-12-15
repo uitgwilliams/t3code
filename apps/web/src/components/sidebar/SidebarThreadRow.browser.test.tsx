@@ -2027,3 +2027,44 @@ it("flashes a General folder thread again after a viewed guest request clears", 
   await screen.rerender(row(1));
   await expect.element(guest).toHaveAttribute("data-input-flash", "true");
 });
+
+it("hides a PM-folder thread's own working status while expanded with subagents", async () => {
+  const workingThread = makeThreadFixture({
+    id: ThreadId.make("pm-folder-parent"),
+    title: "PM folder parent",
+    runtime: {
+      status: "running",
+      activeRunId: null,
+      providerInstanceId: CLAUDE_ID,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    },
+  });
+  const renderRow = (expandedWithVisibleSubagents: boolean) => (
+    <TooltipProvider>
+      <SharedTooltipProvider>
+        <ul>
+          <SidebarThreadRow
+            {...makeRowProps(workingThread)}
+            variant="folder"
+            nested
+            nestedHub={{
+              kind: "project_thread",
+              depth: 1,
+              expandedWithVisibleSubagents,
+            }}
+            leadRelated
+            hideHostIcon
+          />
+        </ul>
+      </SharedTooltipProvider>
+    </TooltipProvider>
+  );
+
+  await using screen = await render(renderRow(false));
+  expect(screen.container.querySelector('[role="img"][aria-label="Working"]')).not.toBeNull();
+
+  await screen.rerender(renderRow(true));
+  expect(screen.container.querySelector('[role="img"][aria-label="Working"]')).toBeNull();
+});

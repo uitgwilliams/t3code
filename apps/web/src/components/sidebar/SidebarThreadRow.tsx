@@ -745,6 +745,7 @@ export interface SidebarNestedHubOptions {
   readonly isInProcessSubagent?: boolean;
   readonly finished?: boolean;
   readonly awaitingSettle?: boolean;
+  readonly expandedWithVisibleSubagents?: boolean;
 }
 
 type SidebarThreadRowProps = {
@@ -2178,17 +2179,32 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         <TopStatusIcon icon={folderLeadingStatus.icon} className="size-3.5" />
       </SharedTooltipTrigger>
     );
+  const suppressLeadingStatus =
+    subagentDetails !== undefined
+      ? !showParentStatus({
+          expanded: subagentDetails.expanded,
+          hasUnsettledSubthreads: subagentDetails.hasUnsettledSubthreads,
+          icon: folderLeadingStatus?.icon ?? null,
+        })
+      : props.nestedHub?.expandedWithVisibleSubagents === true &&
+        !showParentStatus({
+          expanded: true,
+          hasUnsettledSubthreads: true,
+          icon: folderLeadingStatus?.icon ?? null,
+        });
+  const visibleFolderLeadingStatusIcon = suppressLeadingStatus ? null : folderLeadingStatusIcon;
   const folderLeadingSlot =
-    subagentDetails && folderLeadingStatusIcon ? (
-      <SidebarSubagentToggle details={subagentDetails} icon={folderLeadingStatusIcon} />
+    subagentDetails && visibleFolderLeadingStatusIcon ? (
+      <SidebarSubagentToggle details={subagentDetails} icon={visibleFolderLeadingStatusIcon} />
     ) : (
-      folderLeadingStatusIcon
+      visibleFolderLeadingStatusIcon
     );
   const folderFallbackToggle =
-    subagentDetails && !folderLeadingStatusIcon ? (
+    subagentDetails && !visibleFolderLeadingStatusIcon ? (
       <SidebarSubagentToggle details={subagentDetails} icon={null} />
     ) : null;
-  const dismissSubagentWoke = subagentDetails && folderLeadingStatusIcon ? dismissFolderWoke : null;
+  const dismissSubagentWoke =
+    subagentDetails && visibleFolderLeadingStatusIcon ? dismissFolderWoke : null;
 
   if (isRegularThread) {
     const outline = variant === "outline";

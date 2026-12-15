@@ -20,6 +20,7 @@ import {
   compareLeadMembers,
   displayProjectLeadTitle,
   displayWorkerTitle,
+  hasUnsettledSubagentNodes,
   isInProcessSubagent,
   leadMemberKind,
   leadWorkersWithOwnSection,
@@ -1072,6 +1073,45 @@ describe("ordinary thread subagent groups", () => {
     if (node?.type !== "subagent") throw new Error("Expected a worker node");
     expect(sidebarSubagentOptions(node, 1)).toMatchObject({ depth: 2, awaitingSettle: true });
     expect(sidebarSubagentOptions(node.children[0]!, 2).depth).toBe(4);
+    expect(hasUnsettledSubagentNodes([node])).toBe(true);
+
+    const interruptedWorker = {
+      ...worker,
+      id: ThreadId.make("interrupted-worker"),
+      runtime: null,
+      latestRun: {
+        runId: RunId.make("interrupted-run"),
+        status: "interrupted" as const,
+        requestedAt: now,
+        startedAt: now,
+        completedAt: now,
+        assistantMessageId: null,
+      },
+    };
+    const interruptedPlan = planThreadSubagents({
+      roots: [lead],
+      threads: [lead, interruptedWorker],
+      excludedKeys: new Set(),
+      now,
+      currentThreadKey: null,
+      expandedById: {},
+      showAllKeys: new Set(),
+    });
+    const interruptedRow = interruptedPlan.displayByParent
+      .get(key)!
+      .visibleRows.find((row) => row.type === "subagent" && row.thread === interruptedWorker);
+    if (interruptedRow?.type !== "subagent") throw new Error("Expected interrupted worker node");
+    expect(interruptedRow.awaitingSettle).toBe(true);
+    expect(hasUnsettledSubagentNodes([interruptedRow])).toBe(true);
+    expect(
+      hasUnsettledSubagentNodes([
+        {
+          ...interruptedRow,
+          awaitingSettle: false,
+          thread: { ...interruptedWorker, settledOverride: "settled" as const },
+        },
+      ]),
+    ).toBe(false);
 
     const collapsed = planThreadSubagents({
       ...input,
