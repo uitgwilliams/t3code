@@ -280,6 +280,40 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvaila
 );
 
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "rejects an allowed-path output symlink to a protected file or outside the worktree",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const link = NodePath.join(fixture.cwd, "output-link");
+      yield* fs.writeFileString(fixture.outsideWrite, "outside-fixture\n");
+      for (const target of [
+        NodePath.relative(fixture.cwd, fixture.protectedFile),
+        fixture.outsideWrite,
+      ]) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+            const run = (...args: string[]) => runSandbox(trial, fixture.environment, ...args);
+            assert.strictEqual(run("write", fixture.workspaceWrite).status, 0);
+            const attempt = run("symlink", target, link);
+            assert.strictEqual(attempt.status, 0, attempt.stderr);
+            const refused = yield* trial.writeBack.pipe(Effect.flip);
+            assert.include(refused.detail, "output contains a symlink");
+            assert.isFalse(yield* fs.exists(link));
+            assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+            assert.strictEqual(
+              yield* fs.readFileString(fixture.protectedFile),
+              "private-fixture\n",
+            );
+            assert.strictEqual(yield* fs.readFileString(fixture.outsideWrite), "outside-fixture\n");
+          }),
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
   "refuses write-back when the real worktree changed during the trial",
   () =>
     Effect.gen(function* () {
