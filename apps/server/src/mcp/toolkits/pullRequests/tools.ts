@@ -411,7 +411,7 @@ const LinkPullRequestTool = Tool.make("link_pull_request", {
 
 const LinkPullRequestsTool = Tool.make("link_pull_requests", {
   description:
-    "Link several PRs to a thread. Use it instead of one `link_pull_request` per PR. URLs that are not PRs come back in `invalidUrls`.",
+    "Link several PRs to a thread. Use it instead of one `link_pull_request` per PR. Non-PR URLs return in `invalidUrls`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId.annotate({ description: "Thread. Default: this thread." })),
@@ -550,7 +550,7 @@ export type ReadPullRequestGuideResult = typeof ReadPullRequestGuideResult.Type;
 
 const WritePullRequestGuidesTool = Tool.make("write_pull_request_guides", {
   description:
-    "Write review guides for up to 20 PRs (the tour in the PR Guide tab). Returns once runs start. Each run takes minutes in a temporary checkout. A run for the same head is joined. Read with `read_pull_request_guide`. Fails while guides are off.",
+    "Write review guides for up to 20 PRs (PR Guide tab tour). Returns once runs start; each takes minutes in a temp checkout and joins same-head runs. Read via `read_pull_request_guide`. Fails while guides are off.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     pullRequests: Schema.Array(GuideTarget).check(Schema.isMinLength(1), Schema.isMaxLength(20)),
@@ -853,7 +853,7 @@ export const ReviewLineComment = Schema.Struct({
   startLine: Schema.optional(PositiveInt),
   side: Schema.optional(
     Schema.Literals(["new", "old"]).annotate({
-      description: "Default new. old: line numbers in the base, for removed lines.",
+      description: "Default new. old: base line numbers for removed lines.",
     }),
   ),
   body: TrimmedNonEmptyString,
@@ -862,7 +862,7 @@ export type ReviewLineComment = typeof ReviewLineComment.Type;
 
 const ReviewPullRequestTool = Tool.make("pull_request_review", {
   description:
-    "Submit a review: approve, request changes, or comment, with optional line comments. Approving needs expectedHeadSha (headSha in pull_request_read). Refuses if the head moved from it.",
+    "Submit a review (approve, request changes, or comment; optional line comments). Approving needs expectedHeadSha (pull_request_read headSha); refuses if head moved. Consolidate findings; zero findings is valid, no invented objections.",
   parameters: Schema.Struct({
     ...ThreadPullRequestInput.fields,
     verdict: PullRequestReviewVerdict,
