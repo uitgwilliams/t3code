@@ -4824,7 +4824,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           if (!display) return renderParent();
                           const parentDepth = folderRow ? 1 : 0;
                           const subagentFolder =
-                            generalHost ?? (folderRow ? { online: true, indent: true } : undefined);
+                            generalHost ??
+                            (folderRow ? { online: true, indent: false } : undefined);
                           return (
                             <SidebarThreadSubagentGroup
                               key={key}
@@ -5104,7 +5105,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             folderItems.push(
                               <li
                                 key={`project-folder-more:${folder.group.projectKey}`}
-                                className="ms-5.5 list-none border-s border-sidebar-border ps-1"
+                                className="list-none"
                               >
                                 <SidebarShowMoreButton
                                   showMore={showMore}
