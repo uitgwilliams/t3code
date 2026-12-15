@@ -17,6 +17,7 @@ import {
 import type { OpenCodeSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -411,14 +412,14 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         assert.isAbove(unchangedReads, initialReads);
         const unchangedPublications = changes.length;
         const unchangedFetchedAt = (yield* go.snapshot.getSnapshot).catalogFetchedAt;
-        yield* TestClock.adjust("19 minutes");
+        yield* TestClock.adjust(Duration.millis(20 * 60_000 - 1));
         assert.strictEqual(
           requested.filter((path) => path === "/api/provider").length,
           unchangedReads,
         );
 
         change = "failed";
-        yield* TestClock.adjust("1 minute");
+        yield* TestClock.adjust("1 millis");
         assert.isAbove(requested.filter((path) => path === "/api/provider").length, unchangedReads);
         assert.isAbove(unchangedPublications, publicationsBeforeUnchangedRefresh);
         assert.isAbove(Date.parse(unchangedFetchedAt!), Date.parse(initial.catalogFetchedAt!));
@@ -430,6 +431,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
 
         change = "updated";
         yield* TestClock.adjust("5 minutes");
+        yield* TestClock.adjust("250 millis");
         const updated = yield* go.snapshot.getSnapshot;
         assert.strictEqual(updated.checkedAt, initial.checkedAt);
         assert.strictEqual(
