@@ -149,7 +149,7 @@ export const providerOptionDescriptors = (
   provider?.models.flatMap((model) => model.capabilities?.optionDescriptors ?? []) ?? [];
 
 const REVIEW_ROLE_GUIDANCE =
-  "Zero findings is a valid outcome; do not invent objections. On a first review, report all findings in one consolidated pass. On a recheck, focus on prior findings, changed code, affected dependencies, regressions, and a final safety sweep; any new blocking finding must state its impact and evidence, whether it existed on the prior commit or was introduced by the fix, and why it blocks this change. Record pre-existing defects separately as non-blocking unless material or safety-related.";
+  "Zero findings is a valid outcome; do not invent objections. On a first review, cover the whole change comprehensively and report all findings in one consolidated pass. On a recheck, focus on prior findings, changed code, affected dependencies, regressions, and a final safety sweep; any new blocking finding must state its impact and evidence, whether it existed on the prior commit or was introduced by the fix, and why it blocks this change. Record pre-existing defects separately as non-blocking unless material or safety-related.";
 
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
