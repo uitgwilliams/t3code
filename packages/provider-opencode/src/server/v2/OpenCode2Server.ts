@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream";
 import * as HttpClientError from "effect/http/HttpClientError";
 
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
+import type { TrialLaunch } from "../OpenCodeTrialSandbox.ts";
 import * as OpenCodeServerOwner from "../OpenCodeServerOwner.ts";
 import * as OpenCode2Client from "./OpenCode2Client.ts";
 
@@ -126,6 +127,7 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
   readonly serverPassword: string;
   readonly directory: string;
   readonly environment: NodeJS.ProcessEnv;
+  readonly trialSandbox?: TrialLaunch;
 }) {
   const opencode = yield* OpenCode2Client.OpenCode2Client;
   const connectTo = Effect.fn("OpenCode2Server.connectTo")(function* (
@@ -151,6 +153,12 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
 
   const serverUrl = input.serverUrl.trim();
   if (serverUrl.length > 0) {
+    if (input.trialSandbox !== undefined) {
+      return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+        operation: "trialSandbox",
+        detail: "OpenCode trials require a locally owned OpenCode 2 server.",
+      });
+    }
     const connect = connectTo(serverUrl, Redacted.make(input.serverPassword), true).pipe(
       Effect.tap(remember),
     );
@@ -173,6 +181,7 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
     binaryPath: input.binaryPath,
     directory: input.directory,
     environment: serverEnvironment(input.environment, password),
+    ...(input.trialSandbox ? { trialSandbox: input.trialSandbox } : {}),
     verify: (url) => connectTo(url, password, false).pipe(Effect.flatMap(remember)),
   });
   return OpenCode2Server.of({

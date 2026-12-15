@@ -17,6 +17,8 @@ import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -67,6 +69,8 @@ import {
   type ProbedOpenCode,
 } from "./versionProbe.ts";
 import * as OpenCodeServerOwner from "./OpenCodeServerOwner.ts";
+import { checkTrialConfig } from "./OpenCodeTrialConfig.ts";
+import * as OpenCodeTrialSandbox from "./OpenCodeTrialSandbox.ts";
 import * as OpenCode2Client from "./v2/OpenCode2Client.ts";
 import * as OpenCode2Server from "./v2/OpenCode2Server.ts";
 import { replaceOutdatedService } from "./v2/OpenCode2Service.ts";
@@ -198,10 +202,24 @@ function selectOpenCodeRuntimeAdapter(input: {
         },
       };
     }),
-    planSelectionTransition: (transition) =>
-      Effect.flatMap(hot, (adapter) => adapter.planSelectionTransition(transition)),
+    planSelectionTransition: (transition) => {
+      const current = OpenCodeTrialSandbox.trialSandboxOption(transition.current);
+      const target = OpenCodeTrialSandbox.trialSandboxOption(transition.target);
+      if (
+        current !== target ||
+        (current !== undefined && transition.current.model !== transition.target.model)
+      ) {
+        return Effect.succeed({
+          type: "reject",
+          reason: "Start a new thread to change the OpenCode trial model or sandbox mode.",
+        });
+      }
+      return Effect.flatMap(hot, (adapter) => adapter.planSelectionTransition(transition));
+    },
     openSession: (session) =>
-      Effect.flatMap(pick(input.resolve), (adapter) => adapter.openSession(session)),
+      OpenCodeTrialSandbox.trialSandboxOption(session.modelSelection) === undefined
+        ? Effect.flatMap(pick(input.resolve), (adapter) => adapter.openSession(session))
+        : input.v2.openSession(session),
   };
 }
 
@@ -287,6 +305,9 @@ export const OpenCodeDriver: ProviderDriver<
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const digest = yield* Digest.Digest;
     const host = yield* ProviderHost.ProviderHost;
+    const random = yield* SecureRandom.SecureRandom;
+    const platform = yield* HostProcess.Platform;
+    const home = yield* HostProcess.HomeDirectory;
     const processEnv = yield* mergeProviderInstanceEnvironment(environment);
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
@@ -388,6 +409,9 @@ export const OpenCodeDriver: ProviderDriver<
           }),
       ),
     );
+    const openCode2Client = yield* OpenCode2Client.make.pipe(
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
     const openCode2Server = yield* OpenCode2Server.make({
       binaryPath: effectiveConfig.binaryPath,
       serverUrl: effectiveConfig.serverUrl,
@@ -396,16 +420,122 @@ export const OpenCodeDriver: ProviderDriver<
       environment: processEnv,
     }).pipe(
       Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
-      Effect.provideService(
-        OpenCode2Client.OpenCode2Client,
-        yield* OpenCode2Client.make.pipe(Effect.provideService(HttpClient.HttpClient, httpClient)),
+      Effect.provideService(OpenCode2Client.OpenCode2Client, openCode2Client),
+      Effect.mapError(
+        (cause) =>
+          new ProviderDriverError({
+            driver: DRIVER_KIND,
+            instanceId,
+            detail: cause.detail,
+            cause,
+          }),
       ),
+    );
+    const admitTrial = Effect.fn("OpenCodeDriver.admitTrial")(function* (model: string) {
+      const admission = checkTrialConfig(
+        yield* host.readOpenCodeTrialConfig ?? Effect.succeed(null),
+        model,
+      );
+      if (Result.isFailure(admission)) {
+        yield* Effect.logWarning("OpenCode trial admission refused.", {
+          reason: admission.failure,
+        });
+        return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+          operation: "trialSandbox",
+          detail: "The Router config does not admit this OpenCode trial model.",
+        });
+      }
+      return admission.success;
+    });
+    const makeTrialServer: OpenCode2AdapterV2.MakeTrialServer = Effect.fn(
+      "OpenCodeDriver.makeTrialServer",
+    )(
+      function* (mode, policy, model) {
+        if (effectiveConfig.serverUrl.trim() !== "") {
+          return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+            operation: "trialSandbox",
+            detail: "OpenCode trials require a locally owned OpenCode 2 server.",
+          });
+        }
+        if ((policy.workspace?.extraRoots.length ?? 0) > 0) {
+          return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+            operation: "trialSandbox",
+            detail: "OpenCode trials require a single worktree.",
+          });
+        }
+        const config = yield* admitTrial(model);
+        const goKey = processEnv.OPENCODE_TRIAL_GO_API_KEY?.trim();
+        if (!goKey) {
+          return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+            operation: "trialSandbox",
+            detail: "OpenCode trials require a dedicated OpenCode Go API credential.",
+          });
+        }
+        const goCredential = Redacted.make(goKey);
+        const sandbox = yield* OpenCodeTrialSandbox.prepare({
+          mode,
+          cwd: policy.cwd,
+          ownedWorktree: policy.openCodeTrialWorktree,
+          worktreesRoot: pathService.join(host.paths.baseDir, "worktrees"),
+          binaryPath: effectiveConfig.binaryPath,
+          model,
+          environment: processEnv,
+          extraProtectedPathGlobs: config.extraProtectedPathGlobs,
+        });
+        const server = yield* OpenCode2Server.make({
+          binaryPath: effectiveConfig.binaryPath,
+          serverUrl: "",
+          serverPassword: "",
+          directory: sandbox.cwd,
+          environment: {},
+          trialSandbox: { ...sandbox, goCredential },
+        });
+        return {
+          server,
+          sandbox,
+          checkAdmission: admitTrial(model).pipe(
+            Effect.flatMap((current) =>
+              current.trialEpoch === config.trialEpoch &&
+              current.allowGeneral === config.allowGeneral &&
+              JSON.stringify(current.enrolledProjects) ===
+                JSON.stringify(config.enrolledProjects) &&
+              JSON.stringify(current.extraProtectedPathGlobs) ===
+                JSON.stringify(config.extraProtectedPathGlobs)
+                ? Effect.void
+                : new OpenCodeRuntime.OpenCodeRuntimeError({
+                    operation: "trialSandbox",
+                    detail: "The OpenCode trial policy changed during the session.",
+                  }),
+            ),
+          ),
+          enrolledProjects: config.enrolledProjects,
+          allowGeneral: config.allowGeneral,
+        };
+      },
+      (effect) =>
+        effect.pipe(
+          Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
+          Effect.provideService(OpenCode2Client.OpenCode2Client, openCode2Client),
+          Effect.provideService(SecureRandom.SecureRandom, random),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, pathService),
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.mapError((cause) =>
+            OpenCodeRuntime.isOpenCodeRuntimeError(cause)
+              ? cause
+              : new OpenCodeRuntime.OpenCodeRuntimeError({
+                  operation: "trialSandbox",
+                  detail: cause.message,
+                }),
+          ),
+        ),
     );
     const orchestrationAdapter = selectOpenCodeRuntimeAdapter({
       probe: runtimeProbe,
       resolve: resolveRuntime,
       v1: openCodeV1Adapter,
-      v2: yield* OpenCode2AdapterV2.make(instanceId).pipe(
+      v2: yield* OpenCode2AdapterV2.make(instanceId, makeTrialServer).pipe(
         Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
       ),
     });

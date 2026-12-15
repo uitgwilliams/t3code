@@ -38,6 +38,7 @@ import {
   type OrchestrationV2UserInputQuestion,
   type MessageId,
   type ModelSelection,
+  type OpenCodeTrialSandboxMode,
   type PlanId,
   type ProviderApprovalDecision,
   mcpServerVariableRecord,
@@ -58,6 +59,7 @@ import * as Fiber from "effect/Fiber";
 import * as P from "effect/Predicate";
 import * as FileSystem from "effect/FileSystem";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
@@ -69,6 +71,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as OpenCode2Client from "./OpenCode2Client.ts";
 import * as OpenCode2Server from "./OpenCode2Server.ts";
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
+import * as OpenCodeTrialSandbox from "../OpenCodeTrialSandbox.ts";
 import { readableProviderErrorMessage } from "../providerErrorMessage.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -883,7 +886,24 @@ const stepTokenUsage = (step: Tokens, maxTokens: number | undefined, updatedAt: 
   updatedAt: DateTime.formatIso(updatedAt),
 });
 
-export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: ProviderInstanceId) {
+interface TrialServer {
+  readonly server: OpenCode2Server.OpenCode2Server["Service"];
+  readonly sandbox: OpenCodeTrialSandbox.TrialSandbox;
+  readonly checkAdmission: Effect.Effect<void, OpenCodeRuntime.OpenCodeRuntimeError>;
+  readonly enrolledProjects: ReadonlyArray<string>;
+  readonly allowGeneral: boolean;
+}
+
+export type MakeTrialServer = (
+  mode: OpenCodeTrialSandboxMode,
+  policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  model: string,
+) => Effect.Effect<TrialServer, OpenCodeRuntime.OpenCodeRuntimeError, Scope.Scope>;
+
+export const make = Effect.fn("OpenCode2Adapter.make")(function* (
+  instanceId: ProviderInstanceId,
+  makeTrialServer?: MakeTrialServer,
+) {
   const server = yield* OpenCode2Server.OpenCode2Server;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const host = yield* ProviderHost.ProviderHost;
@@ -899,12 +919,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
   const userMcpPrefixFor = (threadId: string) =>
     userMcpServerPrefix(threadId).pipe(Effect.provideService(Digest.Digest, crypto));
 
-  const borrow = Effect.gen(function* () {
+  const borrow = Effect.fn("OpenCode2Adapter.borrow")(function* (
+    sessionServer: OpenCode2Server.OpenCode2Server["Service"],
+  ) {
     const lent = yield* Deferred.make<
       OpenCode2Server.OpenCode2Connection,
       OpenCodeRuntime.OpenCodeRuntimeError
     >();
-    yield* server
+    yield* sessionServer
       .withConnection((connection) =>
         Deferred.succeed(lent, connection).pipe(Effect.andThen(Effect.never)),
       )
@@ -920,9 +942,32 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     initial: {
       readonly connection: OpenCode2Server.OpenCode2Connection;
       readonly scope: Scope.Closeable;
+      readonly server: OpenCode2Server.OpenCode2Server["Service"];
+      readonly trialMode: OpenCodeTrialSandboxMode | undefined;
+      readonly trial: TrialServer | undefined;
     },
   ) {
     let connection = initial.connection;
+    const trialMode = initial.trialMode;
+    let trialSealed = false;
+    const checkSelection = (selection: ModelSelection, cwd: string | null) => {
+      const selected = OpenCodeTrialSandbox.trialSandboxOption(selection);
+      if (
+        selected === trialMode &&
+        (trialMode === undefined ||
+          (!trialSealed &&
+            OpenCodeTrialSandbox.trialSandboxMode(selection) === trialMode &&
+            selection.model === input.modelSelection.model &&
+            cwd === input.runtimePolicy.cwd))
+      )
+        return Effect.void;
+      return Effect.fail(
+        new ProviderAdapter.ProviderAdapterProtocolError({
+          driver,
+          detail: "OpenCode cannot change trial isolation, model, or worktree within a session.",
+        }),
+      );
+    };
     const supportsNativeGoals = () => compareSemverVersions(connection.version, "2.2.5") >= 0;
     nativeGoalSupport = supportsNativeGoals();
     const goalHoldsTurn = (state: ThreadState) =>
@@ -2578,6 +2623,34 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       }
       const promptDropped = terminal.status === "interrupted" && turn.unsent;
       state.active = undefined;
+      if (
+        terminal.status === "completed" &&
+        state.subagent === undefined &&
+        initial.trial !== undefined
+      ) {
+        const result = yield* initial.trial.checkAdmission.pipe(
+          Effect.andThen(initial.trial.sandbox.writeBack),
+          Effect.result,
+        );
+        if (Result.isFailure(result)) {
+          terminal = {
+            status: "failed",
+            failure: makeProviderFailure({
+              message: result.failure.detail,
+              class: "validation_error",
+            }),
+          };
+          threadDisposition = "broken";
+        }
+      }
+      if (
+        initial.trial !== undefined &&
+        state.subagent === undefined &&
+        terminal.status !== "completed"
+      ) {
+        trialSealed = true;
+        threadDisposition = "broken";
+      }
       for (const inboxID of turn.steers) state.strandedSteers.add(inboxID);
       for (const entry of pending.values()) {
         const background = callsAbove(entry.sessionId).some((call) => call.background);
@@ -2988,7 +3061,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         | { readonly type: "form"; readonly form: NativeForm },
     ) {
       const asking = asked.type === "permission" ? asked.request.sessionID : asked.form.sessionID;
-      if (strays.has(asking)) {
+      if (trialMode !== undefined || strays.has(asking)) {
         return yield* stopStaleRequest(
           asking,
           asked.type === "permission"
@@ -3352,7 +3425,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         return;
       const files: Array<{ uri: string; mime: string }> = [];
       yield* Effect.gen(function* () {
-        if (outcome !== "completed" || previewPath === undefined) return;
+        if (outcome !== "completed" || previewPath === undefined || initial.trial !== undefined)
+          return;
         const image = yield* (
           connection.external
             ? connection.readImage(previewPath, state.directory)
@@ -4129,7 +4203,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       // Release the borrow on every failure, including reconnect interruption, so spawned servers can idle-stop.
       const scope = yield* Scope.make();
       const { next, stream } = yield* Effect.gen(function* () {
-        const next = yield* borrow.pipe(Effect.provideService(Scope.Scope, scope));
+        const next = yield* borrow(initial.server).pipe(Effect.provideService(Scope.Scope, scope));
         const events = next.events.pipe(Effect.provideService(Scope.Scope, scope));
         return { next, stream: yield* whileAlive(next.processExit, events) };
       }).pipe(Effect.onError(() => Scope.close(scope, Exit.void)));
@@ -4344,6 +4418,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       appThreadId: string | null,
       registered: ReadonlyArray<{ readonly name: string }> = [],
     ) {
+      if (trialMode !== undefined) return OpenCodeTrialSandbox.permissionRules(trialMode, policy);
       const plan = policy.interactionMode === "plan";
       const paths =
         policy.runtimeMode === "full-access" && !plan
@@ -4663,9 +4738,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       };
     });
 
-    const promptText = Effect.fnUntraced(function* (
-      turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
-    ) {
+    const promptText = Effect.fnUntraced(function* (turnInput: {
+      readonly message: Pick<
+        ProviderAdapter.ProviderAdapterV2TurnInput["message"],
+        "text" | "attachments"
+      >;
+    }) {
+      if (initial.trial !== undefined) return trimMessageText(turnInput.message.text);
       return trimMessageText(
         yield* providerMessageTextWithAttachmentPaths({
           text: turnInput.message.text,
@@ -4679,7 +4758,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     const promptFiles = Effect.fnUntraced(function* (attachments: ReadonlyArray<ChatAttachment>) {
       const files: Array<{ uri: string; name: string }> = [];
       // An external server may not share T3's attachment directory.
-      if (connection.external) return files;
+      if (connection.external || initial.trial !== undefined) return files;
       for (const attachment of attachments) {
         if (!isProviderNativeImageAttachment(attachment)) continue;
         const path = host.resolveAttachmentPath(attachment);
@@ -4799,7 +4878,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       state: ThreadState,
       turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
     ) {
-      const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+      const mcpSession =
+        trialMode === undefined ? yield* mcpSessions.read(turnInput.threadId) : undefined;
       const directory = turnInput.runtimePolicy.cwd ?? host.paths.cwd;
       const name = yield* mcpServerNameFor(turnInput.threadId);
       // An external server may not reach T3's MCP endpoint, as with 1.x.
@@ -5294,6 +5374,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           : undefined,
       ensureThread: Effect.fn("OpenCode2Adapter.ensureThread")(
         function* (threadInput) {
+          yield* checkSelection(threadInput.modelSelection, threadInput.runtimePolicy.cwd);
           if (threadInput.existingProviderThread?.nativeThreadRef != null) {
             return yield* runtime.resumeThread({
               providerThread: threadInput.existingProviderThread,
@@ -5372,6 +5453,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       ),
       resumeThread: Effect.fn("OpenCode2Adapter.resumeThread")(
         function* (threadInput) {
+          yield* checkSelection(
+            threadInput.modelSelection ?? input.modelSelection,
+            threadInput.runtimePolicy === undefined
+              ? input.runtimePolicy.cwd
+              : threadInput.runtimePolicy.cwd,
+          );
           const sessionId = yield* sessionIdOf(threadInput.providerThread);
           if (threadInput.runtimePolicy !== undefined) {
             yield* readModelsOnce(threadInput.runtimePolicy.cwd);
@@ -5422,6 +5509,24 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       resumeTurn: (input) => runtime.startTurn(ProviderAdapter.resumeTurnInput(input)),
       startTurn: Effect.fn("OpenCode2Adapter.startTurn")(
         function* (turnInput) {
+          yield* checkSelection(turnInput.modelSelection, turnInput.runtimePolicy.cwd);
+          if (initial.trial !== undefined) {
+            yield* initial.trial.checkAdmission;
+            if (
+              turnInput.threadId !== input.threadId ||
+              (!initial.trial.allowGeneral &&
+                !initial.trial.enrolledProjects.includes(turnInput.appThread.projectId))
+            ) {
+              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                driver,
+                detail: "OpenCode trial sessions require an enrolled task thread.",
+              });
+            }
+            yield* initial.trial.sandbox.checkInputs(
+              turnInput.message.text,
+              turnInput.message.attachments.map((attachment) => attachment.name),
+            );
+          }
           // Waited out before the session's gate, so a rollback or fork is not
           // held behind a reconnect.
           if (streamFailure !== undefined) {
@@ -5595,20 +5700,20 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               detail: `OpenCode turn ${steerInput.providerTurnId} is not active`,
             });
           }
+          if (initial.trial !== undefined) {
+            yield* initial.trial.checkAdmission;
+            yield* initial.trial.sandbox.checkInputs(
+              steerInput.message.text,
+              steerInput.message.attachments.map((attachment) => attachment.name),
+            );
+          }
           const inboxID = steerPromptId(sessionId, steerInput.message.messageId);
           if (turn.settledInbox.has(inboxID)) return;
           turn.steers.add(inboxID);
           state.strandedSteers.delete(inboxID);
           const { files, messageText, skills } = yield* Effect.gen(function* () {
             const files = yield* promptFiles(steerInput.message.attachments);
-            const messageText = trimMessageText(
-              yield* providerMessageTextWithAttachmentPaths({
-                text: steerInput.message.text,
-                attachments: steerInput.message.attachments,
-                resolveAttachmentPath: host.resolveAttachmentPath,
-                resolveExtractedTextPath: host.resolveExtractedTextPath,
-              }),
-            );
+            const messageText = yield* promptText(steerInput);
             const skills = yield* skillsMentioned(
               { directory: directoryOf(turn.input.runtimePolicy.cwd) },
               steerInput.message.text,
@@ -5986,6 +6091,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       ),
       forkThread: Effect.fn("OpenCode2Adapter.forkThread")(
         function* (forkInput) {
+          if (trialMode !== undefined) {
+            return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+              driver,
+              detail: "OpenCode trial sessions cannot be forked into another workspace.",
+            });
+          }
           const source = forkInput.sourceProviderThread;
           const sourceId = yield* sessionIdOf(source);
           // Fork only quiet history; OpenCode otherwise copies partially written runs.
@@ -6086,10 +6197,38 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     // spawned server is not idle-stopped under a long tool call.
     openSession: Effect.fn("OpenCode2Adapter.borrowAndOpenSession")(
       function* (input) {
+        const trialOption = OpenCodeTrialSandbox.trialSandboxOption(input.modelSelection);
+        const trialMode = OpenCodeTrialSandbox.trialSandboxMode(input.modelSelection);
+        if (
+          trialOption !== undefined &&
+          (trialMode === undefined ||
+            makeTrialServer === undefined ||
+            !input.modelSelection.model.startsWith("opencode-go/") ||
+            input.modelSelection.model.endsWith("-free"))
+        ) {
+          return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+            driver,
+            detail:
+              "OpenCode trial isolation requires a supported mode and a paid OpenCode Go model.",
+          });
+        }
+        const trial =
+          trialMode === undefined || makeTrialServer === undefined
+            ? undefined
+            : yield* makeTrialServer(trialMode, input.runtimePolicy, input.modelSelection.model);
+        const sessionServer = trial?.server ?? server;
         const scope = yield* Scope.make();
         yield* Effect.addFinalizer((exit) => Scope.close(scope, exit));
-        const connection = yield* borrow.pipe(Effect.provideService(Scope.Scope, scope));
-        return yield* openSession(input, { connection, scope });
+        const connection = yield* borrow(sessionServer).pipe(
+          Effect.provideService(Scope.Scope, scope),
+        );
+        return yield* openSession(input, {
+          connection,
+          scope,
+          server: sessionServer,
+          trialMode,
+          trial,
+        });
       },
       (effect, input) =>
         effect.pipe(

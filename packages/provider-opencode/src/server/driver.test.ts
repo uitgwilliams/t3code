@@ -6,7 +6,13 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import {
+  OPENCODE_TRIAL_SANDBOX_OPTION,
+  ProviderInstanceId,
+  ProviderInstanceEnvironmentVariableName,
+  ProviderSessionId,
+  ThreadId,
+} from "@t3tools/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
@@ -28,6 +34,7 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderMaintenance from "@t3tools/provider-core/server/maintenanceResolver";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import { OpenCodeDriver, openCodeUpdateFor } from "./driver.ts";
@@ -68,17 +75,125 @@ const layer = Layer.mergeAll(
   Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, openCode2Runtime),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, enabled = true) =>
+const create = (
+  config: Partial<OpenCodeSettings>,
+  http: HttpClient.HttpClient,
+  enabled = true,
+  environment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] = [],
+) =>
   OpenCodeDriver.create({
     instanceId: ProviderInstanceId.make("opencode-test"),
     displayName: undefined,
-    environment: [],
+    environment,
     enabled,
     usageAccess: Effect.succeed(true),
     config: { ...OpenCodeDriver.defaultConfig(), ...config },
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
 
 const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
+
+it.effect.each([
+  {
+    name: "an external server is configured",
+    serverUrl: "http://localhost:4096",
+    reason: "require a locally owned OpenCode 2 server",
+    data: null,
+    loggedReason: null,
+  },
+  {
+    name: "the config is unavailable",
+    serverUrl: "",
+    reason: "Router config does not admit this OpenCode trial model",
+    data: null,
+    loggedReason: "config-unavailable",
+  },
+  {
+    name: "the config is invalid",
+    serverUrl: "",
+    reason: "Router config does not admit this OpenCode trial model",
+    data: { unexpected: "private-fixture" },
+    loggedReason: "invalid-config",
+  },
+  {
+    name: "only the ordinary OpenCode Go credential is available",
+    serverUrl: "",
+    reason: "require a dedicated OpenCode Go API credential",
+    data: {
+      schema: 1,
+      enabled: true,
+      killSwitch: false,
+      trialEpoch: "2026-12-w1",
+      enrolledProjects: [],
+      allowGeneral: true,
+      monthlyHeadroomStopPct: 85,
+      peakWindowsEt: [],
+      extraProtectedPathGlobs: [],
+      arms: {
+        flash: {
+          model: "opencode-go/deepseek-v4.1-flash",
+          enabled: true,
+          categories: {
+            mechanical: {
+              enabled: true,
+              variant: "low",
+              retryVariant: null,
+              assignmentMode: "live",
+              sampleRate: 0.1,
+              maxSameArmRetries: 0,
+              dailyCap: 1,
+            },
+          },
+        },
+      },
+    },
+    loggedReason: null,
+  },
+])(
+  "refuses an OpenCode trial before opening a server when $name",
+  ({ serverUrl, reason, data, loggedReason }) =>
+    Effect.gen(function* () {
+      const host = yield* ProviderHost.ProviderHost;
+      const instance = yield* create({ serverUrl }, noHttp, false, [
+        {
+          name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_AUTH_CONTENT"),
+          value: '{"opencode-go":{"type":"api","key":"ordinary-fixture"}}',
+          sensitive: true,
+        },
+        {
+          name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_TRIAL_GO_API_KEY"),
+          value: " ",
+          sensitive: true,
+        },
+      ]).pipe(
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          readOpenCodeTrialConfig: Effect.succeed(data),
+        }),
+      );
+      const refusalLogs: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "OpenCode trial admission refused.") {
+          refusalLogs.push(message[1]);
+        }
+      });
+      const error = yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("trial-thread"),
+          providerSessionId: ProviderSessionId.make("trial-session"),
+          modelSelection: {
+            instanceId: instance.instanceId,
+            model: "opencode-go/deepseek-v4.1-flash",
+            options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+          },
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        })
+        .pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })), Effect.flip);
+      assert(error._tag === "ProviderAdapterOpenSessionError");
+      assert(OpenCodeRuntime.isOpenCodeRuntimeError(error.cause));
+      assert.include(error.cause.detail, reason);
+      assert.deepStrictEqual(refusalLogs, loggedReason === null ? [] : [{ reason: loggedReason }]);
+    }).pipe(Effect.provide(layer)),
+);
 
 const openCode2Project = "/work/project-with-config";
 const openCode2Model = (providerID: string, id: string, name: string) => ({

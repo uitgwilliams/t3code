@@ -5,6 +5,7 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
   CommandId,
+  OPENCODE_TRIAL_SANDBOX_OPTION,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   findProviderHandoffAtRewindBoundary,
   latestProviderTurnForAttempt,
@@ -1475,7 +1476,63 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const resolvedRuntimePolicy = resolvedPolicy.success;
+      const hasTrialOption = (selection: OrchestrationV2Run["modelSelection"]) =>
+        selection.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION) === true;
+      const resolveTrialWorktree = Effect.gen(function* () {
+        const { thread, runs } = projection;
+        const firstRun = runs[0];
+        const parentId = thread.lineage.parentThreadId;
+        const cwd = resolvedPolicy.success.cwd;
+        if (
+          thread.creationSource !== "mcp" ||
+          thread.lineage.relationshipToParent !== "subagent" ||
+          thread.forkedFrom?.type !== "node" ||
+          parentId === null ||
+          cwd === null ||
+          cwd !== thread.worktreePath ||
+          firstRun?.workspacePreparation?.type !== "worktree" ||
+          !hasTrialOption(firstRun.modelSelection)
+        )
+          return undefined;
+        const parent = yield* projectionStore.getThreadRecords(parentId, ["subagents"], {
+          subagentIds: [thread.forkedFrom.nodeId],
+        });
+        if (
+          !parent.subagents.some(
+            (task) => task.origin === "app_owned" && task.childThreadId === thread.id,
+          )
+        )
+          return undefined;
+
+        const live = yield* projectionStore.getShellSnapshot({ location: "active" });
+        const candidates = new Set(
+          [parent.thread, ...live.threads]
+            .filter((other) => other.id !== thread.id && other.worktreePath !== null)
+            .map((other) => other.worktreePath!),
+        );
+        for (const candidate of candidates) {
+          if (
+            candidate === cwd ||
+            (yield* fileSystem.realPath(candidate).pipe(Effect.orElseSucceed(() => null))) === cwd
+          )
+            return undefined;
+        }
+        return cwd;
+      });
+      const trial = hasTrialOption(run.modelSelection);
+      const openCodeTrialWorktree = trial ? yield* resolveTrialWorktree : undefined;
+      if (trial && openCodeTrialWorktree === undefined) {
+        yield* settleStartFailure({
+          signal: "opencode-trial-worktree-refused",
+          title: "OpenCode trial worktree refused",
+          error: new Error("OpenCode trials require the delegated task's own worktree."),
+        });
+        return;
+      }
+      const resolvedRuntimePolicy = {
+        ...resolvedPolicy.success,
+        ...(openCodeTrialWorktree === undefined ? {} : { openCodeTrialWorktree }),
+      };
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,

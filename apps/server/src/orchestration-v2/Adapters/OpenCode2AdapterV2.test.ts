@@ -12,6 +12,7 @@ import {
   EnvironmentId,
   MessageId,
   NodeId,
+  OPENCODE_TRIAL_SANDBOX_OPTION,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
@@ -52,6 +53,7 @@ import {
   OPENCODE_PROVIDER,
   t3McpServerName,
 } from "@t3tools/provider-opencode/testing";
+import { OpenCodeRuntimeError } from "@t3tools/provider-opencode/server/OpenCodeRuntime";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { openCode2ReplayRuntime } from "./OpenCode2AdapterV2.testkit.ts";
 import {
@@ -515,6 +517,103 @@ const nativeGoal = (status: "active" | "paused" | "complete") => ({
 });
 
 it.layer(Layer.merge(McpProviderSessions.layer, NodeCrypto.layer))("OpenCode2 adapter", (it) => {
+  it.effect("keeps MCP credentials out of trials and rechecks admission during a session", () =>
+    Effect.gen(function* () {
+      const modelSelection: ModelSelection = {
+        instanceId,
+        model: "opencode-go/deepseek-v4.1-flash",
+        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
+      };
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* sessions.set({
+        environmentId: EnvironmentId.make("environment:opencode2-adapter"),
+        threadId,
+        providerSessionId: "mcp:opencode2-adapter",
+        providerInstanceId: instanceId,
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer trial-mcp-fixture",
+        browserToolsAvailable: false,
+      });
+      yield* Effect.addFinalizer(() => sessions.clear(threadId));
+      let killSwitch = false;
+      let sessionReads = 0;
+      let writes = 0;
+      const gate = makeProviderReplayGate(["trial-output"]);
+      const runtime = yield* openCode2ReplayRuntime(
+        [
+          ...opening,
+          out("session.create", "<any>"),
+          replyData(
+            "session.create",
+            sessionInfo({
+              model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "default" },
+            }),
+          ),
+          ...withInstructions([
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            promptAccepted,
+            event("session.execution.succeeded", { sessionID: SESSION }, "trial-output"),
+          ]),
+        ],
+        {
+          modelSelection,
+          replayGate: gate,
+          makeTrialServer: (server) => (mode) =>
+            Effect.succeed({
+              server,
+              sandbox: {
+                mode,
+                cwd: WORK,
+                model: modelSelection.model,
+                command: "",
+                argv: [],
+                checkInputs: () => Effect.void,
+                writeBack: Effect.sync(() => {
+                  writes++;
+                }),
+              },
+              checkAdmission: Effect.suspend(() =>
+                killSwitch
+                  ? new OpenCodeRuntimeError({
+                      operation: "trialSandbox",
+                      detail: "Trial kill switch is on.",
+                    })
+                  : Effect.void,
+              ),
+              enrolledProjects: [],
+              allowGeneral: true,
+            }),
+        },
+      ).pipe(
+        Effect.provideService(McpProviderSessions.McpProviderSessions, {
+          ...sessions,
+          read: (id) =>
+            Effect.sync(() => {
+              sessionReads++;
+            }).pipe(Effect.andThen(sessions.read(id))),
+        }),
+      );
+      const thread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy: policy(),
+      });
+      killSwitch = true;
+      const refused = yield* runtime.startTurn(turnInput(thread, modelSelection)).pipe(Effect.flip);
+      assert.include(JSON.stringify(refused), "Trial kill switch is on.");
+
+      killSwitch = false;
+      const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+      yield* runtime.startTurn(turnInput(thread, modelSelection));
+      assert.isTrue(yield* Effect.promise(() => gate.waitForReached("trial-output")));
+      killSwitch = true;
+      assert.isTrue(gate.release("trial-output"));
+      assert.equal((yield* Fiber.join(terminal))?.status, "failed");
+      assert.strictEqual(sessionReads, 0);
+      assert.strictEqual(writes, 0);
+    }),
+  );
+
   it.effect("switches the session's model and variant before a turn that changed them", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([

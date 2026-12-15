@@ -10,6 +10,7 @@ import {
   MessageId,
   NodeId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  OPENCODE_TRIAL_SANDBOX_OPTION,
   type OrchestratorMcpCapabilitiesResult,
   type Project,
   OrchestratorMcpTarget,
@@ -3011,6 +3012,25 @@ describe("OrchestratorMcpService provider resolution", () => {
             threads: [{ target: { driverKind: driver, model } }],
             clientRequestId: "create-retry",
           };
+          const trial = yield* service
+            .createThreads(scope, {
+              threads: [
+                request.threads[0]!,
+                {
+                  target: {
+                    driverKind: ProviderDriverKind.make("opencode"),
+                    model: "opencode-go/deepseek-v4.1-flash",
+                    options: [
+                      { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" },
+                    ],
+                  },
+                },
+              ],
+              clientRequestId: request.clientRequestId,
+            })
+            .pipe(Effect.flip);
+          assert.equal(trial.code, "invalid_request");
+          assert.include(trial.message, "require delegate_task");
           const first = yield* service.createThreads(scope, request);
           const child = first.threads[0]!;
           const selection = parentEnabled

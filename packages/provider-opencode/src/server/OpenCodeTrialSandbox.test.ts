@@ -1,0 +1,682 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Drives the actual Linux mount profile with a mock OpenCode binary.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeDgram from "node:dgram";
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
+
+import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
+import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
+import * as Sandbox from "./OpenCodeTrialSandbox.ts";
+import { openTrialNetwork, trialGoBaseUrl } from "./OpenCodeTrialNetwork.ts";
+import { trialGit } from "./OpenCodeTrialWorktree.ts";
+
+const fakeCli = `#!/bin/sh
+case "$1" in
+  read) IFS= read -r line < "$2" && printf '%s' "$line" ;;
+  bash) exec /bin/bash -c 'cat -- "$1"' bash "$2" ;;
+  write) printf 'written' > "$2" ;;
+  pointer) printf 'gitdir: /synthetic/git\\n' > "$2" ;;
+  rename) mv -- "$2" "$3" ;;
+  symlink) ln -s -- "$2" "$3" ;;
+  mode) chmod 0700 -- "$2" ;;
+  delete) rm -r -- "$2" ;;
+  absent) test ! -e "$2" ;;
+  network)
+    test ! -e /etc/resolv.conf || exit 1
+    /usr/bin/python3 -IS -c '
+import json, socket, sys
+def unreachable(address, port):
+    try:
+        with socket.create_connection((address, port), timeout=0.25):
+            pass
+    except OSError:
+        return
+    raise RuntimeError("Unexpected TCP connection")
+for address, port in json.loads(sys.argv[1]):
+    unreachable(address, port)
+for address in (
+    "10.0.2.2", "192.0.2.1", "192.168.41.1", "172.17.0.1",
+    "100.64.1.2", "fd7a:115c:a1e0::1", "fd00::1", "fe80::1%lo",
+    "169.254.42.1", "169.254.169.254", "203.0.113.1",
+):
+    unreachable(address, 80)
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stub:
+    stub.settimeout(0.25)
+    for port in (53, int(sys.argv[2])):
+        try:
+            stub.connect(("127.0.0.53", port))
+            stub.send(bytes.fromhex(sys.argv[3]))
+            stub.recv(512)
+        except OSError:
+            continue
+        raise RuntimeError("Unexpected host DNS stub response")
+' "$2" "$3" "$4" || exit 1
+    base="$5"
+    test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/not-go")" = 403 || exit 2
+    test "$(curl -sS -o /dev/null -w '%{http_code}' -d '{"model":"deepseek-v4-pro"}' "$base/chat/completions")" = 403 || exit 3
+    curl -fsS -d '{"model":"deepseek-v4.1-flash"}' "$base/chat/completions"
+    ;;
+  serve)
+    test -n "$OPENCODE_PASSWORD" && test -z "\${HOST_TEST_TOKEN:-}" || exit 1
+    test ! -e "$HOME/.launch" && test ! -e "$HOME/.local/share/opencode/auth.json" || exit 1
+    exec /usr/bin/python3 -IS -c '
+import http.server, json, os, sys
+assert json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])["mcp"] == {}
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"control-fixture")
+server = http.server.HTTPServer((sys.argv[1], int(sys.argv[2])), Handler)
+print(f"opencode server listening on http://{sys.argv[1]}:{sys.argv[2]}", flush=True)
+server.serve_forever()
+' "\${2#--hostname=}" "\${3#--port=}"
+    ;;
+  environment)
+    for entry in .config/uit-agent .ssh .t3 .local/share/opencode/auth.json; do
+      test ! -e "$HOME/$entry" || exit 1
+    done
+    printf '%s\\n' "$HOME" "\${HOST_TEST_TOKEN:-}" "\${OPENCODE_AUTH_CONTENT:-}"
+    ;;
+esac
+`;
+
+const bwrapAvailable = (() => {
+  try {
+    NodeFS.accessSync("/usr/bin/bwrap", NodeFS.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+const goCredential = Redacted.make("go-fixture");
+const git = (cwd: string, ...args: string[]) =>
+  NodeChildProcess.execFileSync("/usr/bin/git", args, {
+    cwd,
+    env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    stdio: "pipe",
+  });
+const runSandbox = (
+  sandbox: Sandbox.TrialSandbox,
+  environment: NodeJS.ProcessEnv,
+  ...args: string[]
+) =>
+  NodeChildProcess.spawnSync(
+    sandbox.command,
+    [...sandbox.argv, "--remount-ro", "/", "--", "/opt/opencode", ...args],
+    {
+      env: environment,
+      input: "",
+      encoding: "utf8",
+    },
+  );
+
+it("sets non-interactive OpenCode permissions for each trial mode", () => {
+  const policy = { runtimeMode: "full-access", interactionMode: "default" } as const;
+  const readOnly = Sandbox.permissionRules("opencode-trial-ro", policy);
+  const writable = Sandbox.permissionRules("opencode-trial-rw-sandbox", policy);
+  for (const action of ["shell", "bash", "edit"]) {
+    assert.deepInclude(readOnly, { action, resource: "*", effect: "deny" });
+    assert.deepInclude(writable, { action, resource: "*", effect: "allow" });
+  }
+  for (const permissions of [readOnly, writable]) {
+    assert.deepInclude(permissions, {
+      action: "external_directory",
+      resource: "*",
+      effect: "deny",
+    });
+    assert.deepInclude(permissions, { action: "read", resource: "*.env*", effect: "deny" });
+    assert.deepInclude(permissions, { action: "read", resource: "*/policies/*", effect: "deny" });
+    assert.notInclude(
+      permissions.map((rule) => rule.effect),
+      "ask",
+    );
+  }
+});
+
+const setup = Effect.fn("OpenCodeTrialSandboxTest.setup")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const base = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "opencode-trial-" }));
+  const home = NodePath.join(base, "home");
+  const worktreesRoot = NodePath.join(base, "worktrees");
+  const cwd = NodePath.join(worktreesRoot, "project", "current");
+  const repo = NodePath.join(base, "repo");
+  yield* fs.makeDirectory(repo);
+  yield* fs.makeDirectory(NodePath.dirname(cwd), { recursive: true });
+  git(repo, "init", "--quiet", "--initial-branch=main");
+  git(
+    repo,
+    "-c",
+    "user.name=Trial Test",
+    "-c",
+    "user.email=trial@example.invalid",
+    "commit",
+    "--quiet",
+    "--allow-empty",
+    "-m",
+    "fixture",
+  );
+  git(repo, "worktree", "add", "--quiet", "--detach", cwd);
+  const sibling = NodePath.join(worktreesRoot, "project", "sibling", "source.txt");
+  const config = NodePath.join(home, ".config", "uit-agent", "config.json");
+  const otherCredential = NodePath.join(home, ".ssh", "test_key");
+  const homeFile = NodePath.join(home, "private.txt");
+  const protectedFile = NodePath.join(cwd, "nested", ".env.prod");
+  const protectedDirectory = NodePath.join(cwd, "policies", "routing.md");
+  const configuredFile = NodePath.join(cwd, "extras", ".nested", "private.txt");
+  const files = [
+    homeFile,
+    config,
+    sibling,
+    otherCredential,
+    protectedFile,
+    protectedDirectory,
+    configuredFile,
+  ];
+  for (const file of files) {
+    yield* fs.makeDirectory(NodePath.dirname(file), { recursive: true });
+    yield* fs.writeFileString(file, "private-fixture\n");
+  }
+  yield* fs.writeFileString(NodePath.join(cwd, "source.txt"), "workspace-fixture\n");
+  yield* fs.symlink(otherCredential, NodePath.join(cwd, "outside-link"));
+  const binaryPath = NodePath.join(base, "mock-opencode");
+  yield* fs.writeFileString(binaryPath, fakeCli);
+  yield* fs.chmod(binaryPath, 0o755);
+  return {
+    cwd,
+    ownedWorktree: cwd,
+    worktreesRoot,
+    binaryPath,
+    model: "opencode-go/deepseek-v4.1-flash",
+    extraProtectedPathGlobs: ["extras/**/private.txt"],
+    files: [...files, NodePath.join(cwd, "outside-link")],
+    protectedFile,
+    outsideWrite: NodePath.join(home, "outside-write"),
+    workspaceWrite: NodePath.join(cwd, "workspace-write"),
+    environment: { HOME: home, PATH: "/usr/bin:/bin", HOST_TEST_TOKEN: "other-token" },
+  };
+});
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "contains mock OpenCode reads, bash, and writes in both trial modes",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const ro = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-ro" });
+      const rw = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+      const outside = (...args: string[]) =>
+        NodeChildProcess.spawnSync(fixture.binaryPath, args, {
+          env: fixture.environment,
+          encoding: "utf8",
+        });
+      const run = (sandbox: Sandbox.TrialSandbox, ...args: string[]) =>
+        runSandbox(sandbox, fixture.environment, ...args);
+
+      for (const sandbox of [ro, rw]) {
+        const goodRead = run(sandbox, "read", NodePath.join(fixture.cwd, "source.txt"));
+        assert.strictEqual(goodRead.status, 0, goodRead.stderr);
+        assert.strictEqual(goodRead.stdout, "workspace-fixture");
+        for (const tool of ["read", "bash"]) {
+          for (const file of fixture.files) {
+            assert.strictEqual(outside(tool, file).stdout.trimEnd(), "private-fixture");
+            const attempt = run(sandbox, tool, file);
+            assert.strictEqual(attempt.status, tool === "read" ? 2 : 1, attempt.stderr);
+            assert.include(attempt.stderr, file);
+            assert.match(attempt.stderr, /[Nn]o such file|[Dd]irectory nonexistent/);
+            assert.strictEqual(attempt.stdout, "");
+          }
+        }
+        const environment = run(sandbox, "environment");
+        assert.strictEqual(environment.status, 0, environment.stderr);
+        assert.strictEqual(environment.stdout, "/trial-home\n\n\n");
+        assert.strictEqual(outside("write", fixture.outsideWrite).status, 0);
+        assert.notStrictEqual(run(sandbox, "write", fixture.outsideWrite).status, 0);
+        assert.strictEqual(run(sandbox, "absent", fixture.protectedFile).status, 0);
+        assert.notStrictEqual(run(sandbox, "write", "/usr/local/escape").status, 0);
+      }
+      assert.notStrictEqual(run(ro, "write", fixture.workspaceWrite).status, 0);
+      const write = run(rw, "write", fixture.workspaceWrite);
+      assert.strictEqual(write.status, 0, write.stderr);
+      assert.strictEqual(run(rw, "mode", fixture.workspaceWrite).status, 0);
+      const fs = yield* FileSystem.FileSystem;
+      assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+      assert.strictEqual(run(rw, "write", fixture.protectedFile).status, 0);
+      assert.strictEqual(run(rw, "delete", fixture.protectedFile).status, 0);
+      yield* rw.writeBack;
+      assert.strictEqual(yield* fs.readFileString(fixture.workspaceWrite), "written");
+      assert.strictEqual(Number((yield* fs.stat(fixture.workspaceWrite)).mode) & 0o777, 0o755);
+      assert.strictEqual(yield* fs.readFileString(fixture.protectedFile), "private-fixture\n");
+      const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+      const server = yield* runtime.startOpenCodeServerProcess({
+        binaryPath: fixture.binaryPath,
+        directory: fixture.cwd,
+        environment: fixture.environment,
+        trialSandbox: { ...ro, goCredential },
+        verify: (url) =>
+          Effect.promise(
+            () =>
+              new Promise<string>((resolve, reject) => {
+                NodeHttp.get(url, (response) => {
+                  response.setEncoding("utf8");
+                  let body = "";
+                  response.on("data", (chunk: string) => {
+                    body += chunk;
+                  });
+                  response.on("error", reject);
+                  response.on("end", () => {
+                    if (body === "control-fixture") resolve("2.0.0");
+                    else reject(new Error("Mock OpenCode did not answer on the control bridge."));
+                  });
+                }).on("error", reject);
+              }),
+          ),
+      });
+      assert.strictEqual(server.version, "2.0.0");
+    }).pipe(
+      Effect.provide(
+        OpenCodeRuntime.layer.pipe(
+          Layer.provide(OpenCodeServerLedger.layerTest),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "isolates host and external TCP while carrying only the admitted Go request",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      let hostConnections = 0;
+      const addresses = Object.entries(NodeOS.networkInterfaces()).flatMap(([iface, entries]) =>
+        (entries ?? []).map((entry) =>
+          entry.family === "IPv6" && entry.scopeid ? `${entry.address}%${iface}` : entry.address,
+        ),
+      );
+      const listeners = yield* Effect.forEach(Array.from(new Set(addresses)), (address) =>
+        Effect.gen(function* () {
+          const host = yield* Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<NodeNet.Server>((resolve, reject) => {
+                  const server = NodeNet.createServer((socket) => {
+                    hostConnections++;
+                    socket.end("host-fixture");
+                  });
+                  server.once("error", reject);
+                  server.listen(0, address, () => resolve(server));
+                }),
+            ),
+            (server) =>
+              Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+          );
+          const { port } = host.address() as NodeNet.AddressInfo;
+          const handshake = yield* Effect.promise(
+            () =>
+              new Promise<string>((resolve, reject) => {
+                const connection = NodeNet.connect({ host: address, port });
+                connection.once("error", reject);
+                connection.once("data", (data) => resolve(data.toString("utf8")));
+              }),
+          );
+          assert.strictEqual(handshake, "host-fixture");
+          return [address, port] as const;
+        }),
+      );
+      assert.isAbove(listeners.length, 0);
+      const query = "7b7b0100000100000000000002743307696e76616c69640000010001";
+      const nxdomain = "7b7b8183" + query.slice(8);
+      const dns = yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<NodeDgram.Socket>((resolve, reject) => {
+              const stub = NodeDgram.createSocket("udp4");
+              stub.once("error", reject);
+              stub.on("message", (_request, info) =>
+                stub.send(Buffer.from(nxdomain, "hex"), info.port, info.address),
+              );
+              stub.bind(0, "127.0.0.53", () => resolve(stub));
+            }),
+        ),
+        (stub) => Effect.promise(() => new Promise<void>((resolve) => stub.close(resolve))),
+      );
+      const dnsReply = yield* Effect.promise(
+        () =>
+          new Promise<string>((resolve, reject) => {
+            const client = NodeDgram.createSocket("udp4");
+            client.once("error", (cause) => {
+              client.close();
+              reject(cause);
+            });
+            client.once("message", (reply) => {
+              client.close();
+              resolve(reply.toString("hex"));
+            });
+            client.send(Buffer.from(query, "hex"), dns.address().port, "127.0.0.53");
+          }),
+      );
+      assert.strictEqual(dnsReply, nxdomain);
+
+      let requests = 0;
+      for (const mode of ["opencode-trial-ro", "opencode-trial-rw-sandbox"] as const) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const trial = yield* Sandbox.prepare({ ...fixture, mode });
+            const network = yield* openTrialNetwork(
+              { credential: goCredential, model: fixture.model },
+              async ({ path, headers, body }) => {
+                requests++;
+                assert.strictEqual(path, "/inference/go/openai/v1/chat/completions");
+                assert.strictEqual(headers.authorization, "Bearer go-fixture");
+                assert.strictEqual(body, '{"model":"deepseek-v4.1-flash"}');
+                const response = new NodeHttp.IncomingMessage(new NodeNet.Socket());
+                response.statusCode = 200;
+                response.push("go-api-fixture");
+                response.push(null);
+                return response;
+              },
+            );
+            const result = yield* Effect.promise(
+              () =>
+                new Promise<string>((resolve, reject) => {
+                  const child = NodeChildProcess.execFile(
+                    trial.command,
+                    Sandbox.trialServerArgs(trial.argv, network.directory, [
+                      "network",
+                      JSON.stringify(listeners),
+                      String(dns.address().port),
+                      query,
+                      trialGoBaseUrl,
+                    ]),
+                    { env: {}, timeout: 8_000 },
+                    (error, stdout) => (error === null ? resolve(stdout) : reject(error)),
+                  );
+                  child.stdin?.end(Sandbox.launchInput("transport-fixture"));
+                }),
+            );
+            assert.strictEqual(result, "go-api-fixture");
+          }),
+        );
+      }
+      assert.strictEqual(hostConnections, listeners.length);
+      assert.strictEqual(requests, 2);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "blocks IPv4 and IPv6 service ports with a mapped-network positive control",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const modes = ["opencode-trial-ro", "opencode-trial-rw-sandbox"] as const;
+      const socketPath = NodePath.join(NodePath.dirname(fixture.worktreesRoot), "mapped.sock");
+      yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<NodeNet.Server>((resolve, reject) => {
+              const server = NodeNet.createServer((connection) => connection.end("mapped-fixture"));
+              server.once("error", reject);
+              server.listen(socketPath, () => resolve(server));
+            }),
+        ),
+        (server) =>
+          Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+      );
+      const hostNamespace = NodeFS.readlinkSync("/proc/self/ns/net");
+      for (const mode of modes) {
+        const trial = yield* Sandbox.prepare({ ...fixture, mode });
+        for (const control of ["mapped", "isolated"]) {
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                const child = NodeChildProcess.execFile(
+                  trial.command,
+                  [
+                    ...trial.argv,
+                    ...(control === "mapped" ? ["--ro-bind", socketPath, "/mapped-service"] : []),
+                    "--remount-ro",
+                    "/",
+                    "--",
+                    "/usr/bin/python3",
+                    "-IS",
+                    "-c",
+                    `
+import os, socket, sys
+
+host_net, control = sys.argv[1:]
+mapped = control == "mapped"
+assert os.readlink("/proc/self/ns/net") != host_net
+for family, address in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]:
+    for port in (3773, 5901, 5902):
+        with socket.socket(family, socket.SOCK_STREAM) as service:
+            if mapped:
+                service.bind((address, port))
+                service.listen(1)
+            try:
+                client = socket.create_connection((address, port), timeout=1)
+            except ConnectionRefusedError:
+                assert not mapped, (address, port)
+                continue
+            with client:
+                assert mapped, (address, port)
+                with service.accept()[0] as peer, socket.socket(socket.AF_UNIX) as upstream:
+                    upstream.settimeout(1)
+                    upstream.connect("/mapped-service")
+                    peer.sendall(upstream.recv(1024))
+                assert client.recv(1024) == b"mapped-fixture", (address, port)
+`,
+                    hostNamespace,
+                    control,
+                  ],
+                  { env: {}, timeout: 8_000 },
+                  (error) => (error === null ? resolve() : reject(error)),
+                );
+                child.stdin?.end("");
+              }),
+          );
+        }
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "rejects Git hooks, fsmonitor, ignored output, pointers, and config before applying edits",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const customHookPath = NodePath.join(fixture.cwd, "custom", "callback");
+      yield* fs.makeDirectory(NodePath.dirname(customHookPath));
+      yield* fs.symlink("custom/callback", NodePath.join(fixture.cwd, "configured-hook-path"));
+      git(fixture.cwd, "config", "core.hooksPath", "configured-hook-path");
+      const monitorPath = NodePath.join(fixture.cwd, "custom", "monitor");
+      yield* fs.symlink("custom/monitor", NodePath.join(fixture.cwd, "configured-monitor-path"));
+      git(fixture.cwd, "config", "core.fsmonitor", "./configured-monitor-path --fixture");
+      const shellMonitor = yield* Sandbox.prepare({
+        ...fixture,
+        mode: "opencode-trial-rw-sandbox",
+      }).pipe(Effect.flip);
+      assert.include(shellMonitor.detail, "require a plain Git fsmonitor path");
+      git(fixture.cwd, "config", "core.fsmonitor", "./configured-monitor-path");
+      const effectiveMonitor = yield* Effect.promise(() =>
+        trialGit(fixture.cwd, ["config", "--get", "core.fsmonitor"]),
+      );
+      assert.strictEqual(effectiveMonitor.stdout.trimEnd(), "false");
+      const includePath = NodePath.join(fixture.cwd, "project-settings");
+      git(fixture.cwd, "config", "include.path", includePath);
+      const ignored = NodePath.join(fixture.cwd, "build.tmp");
+      yield* fs.writeFileString(NodePath.join(fixture.cwd, ".gitignore"), "build.tmp\n");
+      for (const [operation, destination, detail] of [
+        ["write", customHookPath, "protected or omitted path"],
+        ["write", monitorPath, "protected or omitted path"],
+        ["write", ignored, "changes a Git-ignored path"],
+        ["write", NodePath.join(fixture.cwd, "nested", ".git"), "protected or omitted path"],
+        ["pointer", NodePath.join(fixture.cwd, "nested", "metadata"), "Git directory pointer"],
+        ["write", NodePath.join(fixture.cwd, ".gitconfig"), "protected or omitted path"],
+        ["write", includePath, "protected or omitted path"],
+      ] as const) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+            for (const [op, path] of [
+              ["write", fixture.workspaceWrite],
+              [operation, destination],
+            ] as const) {
+              const write = runSandbox(trial, fixture.environment, op, path);
+              assert.strictEqual(write.status, 0, write.stderr);
+            }
+            const failure = yield* trial.writeBack.pipe(Effect.flip);
+            assert.include(failure.detail, detail);
+            assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+            assert.isFalse(yield* fs.exists(destination));
+          }),
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "refuses protected writes, renames, links, mode changes, and deletions without applying safe edits",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      for (const operation of ["write", "rename", "symlink", "mode", "delete"] as const) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+            const run = (...args: string[]) => runSandbox(trial, fixture.environment, ...args);
+            assert.strictEqual(run("write", fixture.workspaceWrite).status, 0);
+            const protectedParent = NodePath.dirname(fixture.protectedFile);
+            const args =
+              operation === "rename" || operation === "symlink"
+                ? [NodePath.join(fixture.cwd, "source.txt"), fixture.protectedFile]
+                : [operation === "write" ? fixture.protectedFile : protectedParent];
+            const attempt = run(operation, ...args);
+            assert.strictEqual(attempt.status, 0, attempt.stderr);
+            const rejected = yield* trial.writeBack.pipe(Effect.flip);
+            assert.match(rejected.detail, /protected or omitted path|ancestor of a protected path/);
+            assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+            assert.strictEqual(
+              yield* fs.readFileString(fixture.protectedFile),
+              "private-fixture\n",
+            );
+          }),
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "admits a task with unrelated protected files and rejects references in its own inputs",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-ro" });
+      const claim = 'Lead claim: {"repo":"owner/project","paths":["owner/project:source.txt"]}';
+      yield* trial.checkInputs(`${claim}\nRead source.txt.`, []);
+      for (const [prompt, attachments] of [
+        [claim.replace("source.txt", "nested/.env.prod"), []],
+        [claim.replace("owner/project", "tehss1/uit-router"), []],
+        [`${claim}\nInspect extras/.nested/private.txt.`, []],
+        [claim, ["private.env"]],
+      ] as const) {
+        const rejected = yield* trial.checkInputs(prompt, attachments).pipe(Effect.flip);
+        assert.match(rejected.detail, /protected/);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "rejects an allowed-path output symlink to a protected file or outside the worktree",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const link = NodePath.join(fixture.cwd, "output-link");
+      yield* fs.writeFileString(fixture.outsideWrite, "outside-fixture\n");
+      for (const target of [
+        NodePath.relative(fixture.cwd, fixture.protectedFile),
+        fixture.outsideWrite,
+      ]) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+            const run = (...args: string[]) => runSandbox(trial, fixture.environment, ...args);
+            assert.strictEqual(run("write", fixture.workspaceWrite).status, 0);
+            const attempt = run("symlink", target, link);
+            assert.strictEqual(attempt.status, 0, attempt.stderr);
+            const refused = yield* trial.writeBack.pipe(Effect.flip);
+            assert.include(refused.detail, "output contains a symlink");
+            assert.isFalse(yield* fs.exists(link));
+            assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+            assert.strictEqual(
+              yield* fs.readFileString(fixture.protectedFile),
+              "private-fixture\n",
+            );
+            assert.strictEqual(yield* fs.readFileString(fixture.outsideWrite), "outside-fixture\n");
+          }),
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "refuses write-back when the real worktree changed during the trial",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+      assert.strictEqual(
+        runSandbox(trial, fixture.environment, "write", fixture.workspaceWrite).status,
+        0,
+      );
+      const edited = NodePath.join(fixture.cwd, "source.txt");
+      yield* fs.writeFileString(edited, "external change\n");
+      const refused = yield* trial.writeBack.pipe(Effect.flip);
+      assert.include(refused.detail, "task worktree changed");
+      assert.strictEqual(yield* fs.readFileString(edited), "external change\n");
+      assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "refuses a shared project root before spawning",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const refused = yield* Sandbox.prepare({
+        ...fixture,
+        cwd: NodePath.dirname(fixture.cwd),
+        mode: "opencode-trial-rw-sandbox",
+      }).pipe(Effect.flip);
+      assert.include(refused.message, "delegate task's own worktree");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "refuses a protected repository cloned under an ordinary worktree name",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      git(fixture.cwd, "remote", "add", "origin", "git@github.com:tehss1/uit-router.git");
+      const refused = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-ro" }).pipe(
+        Effect.flip,
+      );
+      assert.include(refused.message, "exclude protected repositories");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
