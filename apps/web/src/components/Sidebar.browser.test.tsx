@@ -5947,7 +5947,7 @@ describe("sidebar folder and General host nesting", () => {
     expect(folderDelegateRowEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
   });
 
-  it("aligns multiple General hosts on one rail and preserves host navigation and collapse", async () => {
+  it("aligns multiple General hosts and their threads flush with General and preserves host navigation and collapse", async () => {
     await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
     const style = document.createElement("style");
@@ -6157,11 +6157,14 @@ describe("sidebar folder and General host nesting", () => {
     expect(projectRow.getBoundingClientRect().left).toBe(
       generalToggle.getBoundingClientRect().left,
     );
-    const hostRailLeft = serverToggle.getBoundingClientRect().left;
-    expect(hostRailLeft).toBeGreaterThan(generalToggle.getBoundingClientRect().left + 16);
-    expect(macToggle.getBoundingClientRect().left).toBe(hostRailLeft);
+    const generalLeft = generalToggle.getBoundingClientRect().left;
+    expect(serverHostLi.className).not.toContain("border-s");
+    expect(macHostLi.className).not.toContain("border-s");
+    expect(serverThreadRow.closest("li")?.className).not.toContain("border-s");
+    expect(serverToggle.getBoundingClientRect().left).toBe(generalLeft);
+    expect(macToggle.getBoundingClientRect().left).toBe(generalLeft);
     expect(serverToggle.getBoundingClientRect().height).toBeCloseTo(22);
-    expect(serverThreadRow.getBoundingClientRect().left).toBe(hostRailLeft);
+    expect(serverThreadRow.getBoundingClientRect().left).toBe(generalLeft);
     expect(
       serverTitle.getBoundingClientRect().left - serverThreadRow.getBoundingClientRect().left,
     ).toBe(projectTitle.getBoundingClientRect().left - projectRow.getBoundingClientRect().left);
@@ -6169,13 +6172,15 @@ describe("sidebar folder and General host nesting", () => {
       serverThreadRow.querySelector('[aria-label="Working"]')!.getBoundingClientRect().left,
     ).toBeGreaterThan(serverTitle.getBoundingClientRect().right);
     const showMore = screen.getByRole("button", { name: "Show 1 more" });
-    expect(showMore.element().getBoundingClientRect().left).toBe(hostRailLeft);
+    expect(showMore.element().closest("li")?.className).not.toContain("border-s");
+    expect(showMore.element().getBoundingClientRect().left).toBe(generalLeft);
     await expect
       .element(showMore)
       .toHaveAttribute("data-sidebar-parent", macToggle.dataset.sidebarRow!);
     await showMore.click();
     const showLess = screen.getByRole("button", { name: "Show less" });
-    expect(showLess.element().getBoundingClientRect().left).toBe(hostRailLeft);
+    expect(showLess.element().closest("li")?.className).not.toContain("border-s");
+    expect(showLess.element().getBoundingClientRect().left).toBe(generalLeft);
     await showLess.click();
 
     serverThreadRow.focus();
@@ -6724,12 +6729,11 @@ describe("ordinary thread subagents in the sidebar", () => {
         "[data-testid=sidebar-thread-marker] .lucide-message-circle",
       )!;
       expect(parentIcon.getBoundingClientRect().left).toBe(leafIcon.getBoundingClientRect().left);
-      if (layout === "single General" || layout === "Project") {
-        const pmMarker = row(pm).querySelector<HTMLElement>(
-          '[role="img"][aria-label^="Project lead"]',
-        )!;
-        expect(parentIcon.getBoundingClientRect().left).toBe(pmMarker.getBoundingClientRect().left);
-      }
+      const pmMarker = row(pm).querySelector<HTMLElement>(
+        '[role="img"][aria-label^="Project lead"]',
+      )!;
+      expect(parentIcon.getBoundingClientRect().left).toBe(pmMarker.getBoundingClientRect().left);
+      expect(parentRow.closest("li")?.className).not.toContain("border-s");
       expect(row(worker).getBoundingClientRect().left + 8).toBe(
         parentIcon.getBoundingClientRect().left + 5,
       );

@@ -171,8 +171,15 @@ function measureAvailableRingsWidth(ringsEl: HTMLElement, minTitleWidthPx?: numb
   let visibleChildCount = 0;
 
   for (const child of titleSlot.children) {
-    if (!(child instanceof HTMLElement) || child.hasAttribute("data-aggregate-filler")) continue;
+    if (!(child instanceof HTMLElement)) continue;
     visibleChildCount += 1;
+    if (child.hasAttribute("data-aggregate-filler")) {
+      const fillerStyle = getComputedStyle(child);
+      naturalChildrenWidth +=
+        (Number.parseFloat(fillerStyle.marginLeft || "0") || 0) +
+        (Number.parseFloat(fillerStyle.marginRight || "0") || 0);
+      continue;
+    }
     const titleEl = child.matches("[data-aggregate-title]")
       ? child
       : child.querySelector<HTMLElement>("[data-aggregate-title]");
@@ -370,6 +377,7 @@ export function SidebarAggregateRings(props: {
   readonly memberStates?: AggregateRingMemberStates | undefined;
   readonly labelOverrides?: Partial<Record<AggregateRingStatusKind, string>> | undefined;
   readonly minTitleWidthPx?: number | undefined;
+  readonly measureKey?: string | number | undefined;
   readonly className?: string | undefined;
   readonly "data-testid"?: string | undefined;
 }) {
@@ -456,15 +464,20 @@ export function SidebarAggregateRings(props: {
     });
   }
 
+  const lastMeasuredTriggerRef = useRef<string | null>(null);
+  const measureTrigger = `${sidebarWidth ?? "auto"}:${countsKey}:${props.minTitleWidthPx ?? ""}:${props.measureKey ?? ""}`;
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures free row width from the DOM when sizing inputs change
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el || countsKey === "0:0:0:0:0" || sidebarWidth === 0) return;
+    if (lastMeasuredTriggerRef.current === measureTrigger) return;
     const measured = measureAvailableRingsWidth(el, props.minTitleWidthPx);
     if (measured !== null) {
+      lastMeasuredTriggerRef.current = measureTrigger;
       setAvailableWidthPx((previous) => (previous === measured ? previous : measured));
     }
-  }, [sidebarWidth, countsKey, props.minTitleWidthPx]);
+  }, [countsKey, measureTrigger, props.minTitleWidthPx, sidebarWidth]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears temporary 450ms finished-ring exit ghosts once their one-shot animation completes
   useEffect(() => {

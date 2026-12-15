@@ -1,4 +1,10 @@
-import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -58,7 +64,7 @@ async function useViewport(width: number, height: number) {
 }
 
 describe("SidebarProjectFolderHeader single-line layout", () => {
-  it("renders a section label with count, hairline, and single-line height on desktop and 44px on phone", async () => {
+  it("renders a section label with count, hairline, and single-line height on desktop", async () => {
     await using _desktop = await useViewport(1280, 800);
     using stack = new DisposableStack();
     const style = document.createElement("style");
@@ -133,10 +139,6 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     expect(
       name.getBoundingClientRect().left - chevron.getBoundingClientRect().right,
     ).toBeLessThanOrEqual(7);
-
-    // Phone viewport (375px): group header is at least 44px tall.
-    await using _phone = await useViewport(375, 812);
-    expect(button.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
   });
 
   it("omits only the local host icon regardless of kind and shows every non-local host", async () => {
@@ -495,6 +497,9 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
 
     expect(bitlockerButton.querySelector(".lucide-folder")).toBeNull();
     expect(folders[0]!.querySelector("svg.lucide-folder")).toBeNull();
+    expect(
+      folders[0]!.querySelector('[data-testid="sidebar-project-folder-count"]')?.textContent,
+    ).toBe("·\u00a00");
     expect(generalLabel.getBoundingClientRect().left).toBe(
       bitlockerLabel.getBoundingClientRect().left,
     );
@@ -507,5 +512,94 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
       nextFolderLi.getBoundingClientRect().top - lastThreadLi.getBoundingClientRect().bottom;
     expect(trailingGap).toBeGreaterThanOrEqual(8);
     expect(trailingGap).toBeLessThanOrEqual(14);
+  });
+
+  it("re-measures aggregate rings when the folder thread count widens from 9 to 10", async () => {
+    await using _desktop = await useViewport(1280, 800);
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const group = makeGroup({
+      title: "UIT Rollout Automation",
+      displayName: "UIT Rollout Automation",
+    });
+    const makeWorkingThread = (index: number) =>
+      makeThreadFixture({
+        environmentId: LOCAL_ENV,
+        projectId: group.id,
+        id: ThreadId.make(`working-${index}`),
+        title: `Working ${index}`,
+        runtime: {
+          status: "running",
+          activeRunId: null,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerName: "Codex",
+          lastError: null,
+          updatedAt: "2026-11-30T19:00:00.000Z",
+        },
+        updatedAt: "2026-11-30T19:00:00.000Z",
+      });
+    const makeIdleThread = (index: number) =>
+      makeThreadFixture({
+        environmentId: LOCAL_ENV,
+        projectId: group.id,
+        id: ThreadId.make(`idle-${index}`),
+        title: `Idle ${index}`,
+        updatedAt: "2026-11-30T18:00:00.000Z",
+      });
+
+    const nineThreads = [
+      makeWorkingThread(1),
+      makeWorkingThread(2),
+      makeWorkingThread(3),
+      ...Array.from({ length: 6 }, (_, index) => makeIdleThread(index + 1)),
+    ];
+    const tenThreads = [...nineThreads, makeIdleThread(7)];
+
+    const renderHeader = (widthPx: number, allThreads: typeof nineThreads) => (
+      <ul style={{ width: `${widthPx}px` }}>
+        <SidebarProjectFolderHeader
+          group={group}
+          collapsed
+          hosts={[{ id: LOCAL_ENV, name: "uit-gwserver", kind: "server" }]}
+          allThreads={allThreads}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+      </ul>
+    );
+
+    const initialWidthPx = 360;
+    let tightWidthPx: number;
+    {
+      await using probe = await render(renderHeader(initialWidthPx, nineThreads));
+      const rule = probe.getByTestId("sidebar-project-folder-rule").element();
+      const sparePx = Math.floor(rule.getBoundingClientRect().width);
+      // Leave just enough slack (5px) for all 3 working rings and the untruncated title at count 9,
+      // so widening the count from 9 to 10 requires rings to re-measure and shrink.
+      tightWidthPx = initialWidthPx - sparePx + 5;
+    }
+
+    await using screen = await render(renderHeader(tightWidthPx, nineThreads));
+    const title = screen.getByText("UIT Rollout Automation", { exact: true }).element();
+    const rings = screen.getByTestId("sidebar-project-folder-summary").element();
+    expect(rings.querySelectorAll('[data-aggregate-kind="working"] svg')).toHaveLength(3);
+    expect(title.scrollWidth).toBeLessThanOrEqual(title.clientWidth);
+
+    await screen.rerender(renderHeader(tightWidthPx, tenThreads));
+    expect(screen.getByTestId("sidebar-project-folder-count").element().textContent).toBe(
+      "·\u00a010",
+    );
+    expect(rings.querySelectorAll('[data-aggregate-kind="working"] svg')).toHaveLength(1);
+    expect(title.scrollWidth).toBeLessThanOrEqual(title.clientWidth);
   });
 });

@@ -4789,7 +4789,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         folderRow?: string,
                         inShelf = true,
                         hideHostIcon = false,
-                        generalHost?: { online: boolean; indent: boolean },
+                        generalHost?: { online: boolean },
                       ) => {
                         const key = projectLeadThreadKey(thread);
                         const group = byLead.get(key);
@@ -4812,7 +4812,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 ? {
                                     kind: "general_thread",
                                     depth: 1,
-                                    indentGeneralHost: generalHost.indent,
                                   }
                                 : undefined,
                               generalHost?.online === false,
@@ -4823,15 +4822,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           const display = subagentGroups.displayByParent.get(key);
                           if (!display) return renderParent();
                           const parentDepth = folderRow ? 1 : 0;
-                          const subagentFolder =
-                            generalHost ??
-                            (folderRow ? { online: true, indent: false } : undefined);
+                          const inFolderSubagent = Boolean(generalHost || folderRow);
                           return (
                             <SidebarThreadSubagentGroup
                               key={key}
                               parent={thread}
                               parentDepth={parentDepth}
-                              generalHost={subagentFolder}
+                              inFolder={inFolderSubagent}
                               display={display}
                               onToggle={() => toggleSubagentGroup(key)}
                               onToggleShowAll={() => toggleSubagentShowAll(key)}
@@ -4847,7 +4844,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   true,
                                   {
                                     ...sidebarSubagentOptions(node, parentDepth),
-                                    generalHost: subagentFolder,
+                                    inFolder: inFolderSubagent,
                                   },
                                 )
                               }
@@ -5049,7 +5046,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     showHostHeader,
                                     {
                                       online: host.online,
-                                      indent: showHostHeader,
                                     },
                                   ),
                                 );
@@ -5061,10 +5057,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   host.environmentId,
                                 );
                                 folderItems.push(
-                                  <li
-                                    key={`general-host-more:${hostKey}`}
-                                    className="ms-5.5 list-none border-s border-sidebar-border ps-1"
-                                  >
+                                  <li key={`general-host-more:${hostKey}`} className="list-none">
                                     <SidebarShowMoreButton
                                       showMore={showHostMore}
                                       hiddenCount={host.hiddenThreads.length}

@@ -108,19 +108,14 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             dir={textDirection(group.displayName)}
           >
             {group.displayName}
+          </span>{" "}
+          <span
+            data-testid="sidebar-project-folder-count"
+            className="shrink-0 font-medium tracking-normal text-secondary-label tabular-nums"
+          >
+            <span aria-hidden>{"·\u00a0"}</span>
+            {allThreads.length}
           </span>
-          {allThreads.length > 0 ? (
-            <>
-              {" "}
-              <span
-                data-testid="sidebar-project-folder-count"
-                className="shrink-0 font-medium tracking-normal text-secondary-label tabular-nums"
-              >
-                <span aria-hidden>{"·\u00a0"}</span>
-                {allThreads.length}
-              </span>
-            </>
-          ) : null}
           <span
             aria-hidden
             data-aggregate-filler
@@ -137,6 +132,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           <SidebarAggregateRings
             counts={collapsedAggregate.counts}
             memberStates={collapsedAggregate.memberStates}
+            measureKey={`${allThreads.length}:${group.displayName}:${visibleHosts.length}`}
             data-testid="sidebar-project-folder-summary"
           />
         ) : null}

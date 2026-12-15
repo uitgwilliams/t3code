@@ -740,8 +740,7 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className: 
 export interface SidebarNestedHubOptions {
   readonly kind: "subagent" | "project_thread" | "general_thread";
   readonly depth: number;
-  readonly indentGeneralHost?: boolean;
-  readonly generalHost?: { readonly indent: boolean } | undefined;
+  readonly inFolder?: boolean | undefined;
   readonly isInProcessSubagent?: boolean;
   readonly finished?: boolean;
   readonly awaitingSettle?: boolean;
@@ -2220,10 +2219,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {...(fileDropHandlers ?? {})}
         className={cn(
           "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)] max-md:[contain-intrinsic-size:auto_--spacing(11)]",
-          inFolder &&
-            !outline &&
-            props.nestedHub?.indentGeneralHost &&
-            "ms-5.5 border-s border-sidebar-border ps-1",
           sortable?.isDragging && "relative z-20",
           props.followsGroupDrag && "z-20 bg-sidebar",
           (props.dragInGroup ?? outline) && "ps-5",
@@ -2413,11 +2408,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {...(fileDropHandlers ?? {})}
         className={cn(
           "ms-5.5 list-none border-s border-sidebar-border ps-1 [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)] max-md:[contain-intrinsic-size:auto_--spacing(11)]",
-          props.nestedHub?.generalHost?.indent && "ms-[calc(--spacing(11)+5px)]",
           sortable?.isDragging && "relative z-20",
         )}
       >
-        {sidebarNestedRails(nestedRowContent, visualDepth - (props.nestedHub?.generalHost ? 1 : 0))}
+        {sidebarNestedRails(nestedRowContent, visualDepth - (props.nestedHub?.inFolder ? 1 : 0))}
       </li>
     );
   }
