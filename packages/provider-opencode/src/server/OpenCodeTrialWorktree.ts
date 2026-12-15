@@ -172,11 +172,24 @@ export function trialGit(
   args: ReadonlyArray<string>,
   options?: { readonly env?: NodeJS.ProcessEnv; readonly stdin?: string },
 ): Promise<{ stdout: string; found: boolean }> {
+  const env = options?.env ?? { ...process.env };
+  if (options?.env === undefined) {
+    for (const name of [
+      "GIT_CONFIG",
+      "GIT_DIR",
+      "GIT_WORK_TREE",
+      "GIT_COMMON_DIR",
+      "GIT_INDEX_FILE",
+      "GIT_OBJECT_DIRECTORY",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ])
+      delete env[name];
+  }
   return new Promise((resolve, reject) => {
     const child = NodeChildProcess.execFile(
       "/usr/bin/git",
       ["-c", "core.fsmonitor=false", ...args],
-      { cwd, env: options?.env, timeout: 5_000, maxBuffer: 64 * 1024 },
+      { cwd, env, timeout: 5_000, maxBuffer: 64 * 1024 },
       (error, stdout) => {
         if (error === null || error.code === 1) resolve({ stdout, found: error === null });
         else reject(error);
@@ -286,11 +299,25 @@ async function rejectGitCommandDrivers(cwd: string): Promise<void> {
     "--get-regexp",
     "^(filter\\..*\\.(clean|smudge|process)|diff\\.(external|.*\\.(textconv|command))|merge\\..*\\.driver)$",
   ]);
-  if (result.found) {
+  const localCommands = await trialGit(cwd, [
+    "config",
+    "--null",
+    "--show-scope",
+    "--includes",
+    "--get-regexp",
+    "^(gpg\\.(program|.*\\.program)|core\\.(sshcommand|askpass)|credential\\.helper)$",
+  ]);
+  const fields = localCommands.stdout.split("\0");
+  const unsafeLocal = fields.some((scope, index) => {
+    if (index % 2 !== 0 || (scope !== "local" && scope !== "worktree")) return false;
+    const [name, ...value] = (fields[index + 1] ?? "").split("\n");
+    return name !== "credential.helper" || value.join("\n").trimStart().startsWith("!");
+  });
+  if (result.found || unsafeLocal) {
     throw new TrialWorkspaceError({
       reason: "git-command-driver",
       detail:
-        "OpenCode trials require a worktree without configured Git filter, diff, or merge commands.",
+        "OpenCode trials require a worktree without configured Git commands that can run during checkpointing or publication.",
     });
   }
 }

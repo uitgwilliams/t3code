@@ -2194,11 +2194,12 @@ it.layer(
     Effect.gen(function* () {
       const providerInstanceId = ProviderInstanceId.make("codex_work");
       const { manager, ptyAdapter } = yield* createManager(5, {
-        env: { T3CODE_SECRET: "server-only" },
+        env: { T3CODE_SECRET: "server-only", OPENCODE_TRIAL_GO_API_KEY: "fixture" },
         resolveProviderInstanceEnvironment: (requestedId, env) =>
           Effect.succeed({
             env: {
               ...env,
+              opencode_trial_go_api_key: "fixture",
               PROVIDER_SECRET: requestedId === providerInstanceId ? "secret-value" : "wrong",
               CODEX_HOME: "/accounts/codex-work",
             },
@@ -2214,6 +2215,8 @@ it.layer(
       expect(ptyAdapter.spawnInputs[0]?.env.CODEX_HOME).toBe("/accounts/codex-work");
       expect(ptyAdapter.spawnInputs[0]?.env.CLIENT_FLAG).toBe("1");
       expect(ptyAdapter.spawnInputs[0]?.env.T3CODE_SECRET).toBeUndefined();
+      expect(ptyAdapter.spawnInputs[0]?.env.OPENCODE_TRIAL_GO_API_KEY).toBeUndefined();
+      expect(ptyAdapter.spawnInputs[0]?.env.opencode_trial_go_api_key).toBeUndefined();
       expect(snapshot).not.toHaveProperty("env");
       expect(snapshot).not.toHaveProperty("providerInstanceId");
     }),

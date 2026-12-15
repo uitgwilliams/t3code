@@ -343,6 +343,7 @@ describe("providerMaintenanceRunner", () => {
         APPDIR: appDir,
         ARGV0: "/home/ada/T3-Code.AppImage",
         OWD: "/home/ada",
+        OPENCODE_TRIAL_GO_API_KEY: "fixture",
         LD_LIBRARY_PATH: `${appDir}/usr/lib`,
       };
       const keys = Object.keys(runtime);

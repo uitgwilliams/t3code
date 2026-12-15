@@ -14,6 +14,15 @@ import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import { OPENCODE_TRIAL_GO_API_KEY } from "./OpenCodeTrialConfig.ts";
 
+function setTrialKey(value: string | undefined) {
+  if (value === undefined) delete process.env[OPENCODE_TRIAL_GO_API_KEY];
+  else process.env[OPENCODE_TRIAL_GO_API_KEY] = value;
+}
+
+function getTrialKey() {
+  return process.env[OPENCODE_TRIAL_GO_API_KEY];
+}
+
 describe("resolveOpenCodeServerPassword", () => {
   it("does not send an inherited local password to an external server", () => {
     expect(
@@ -147,5 +156,44 @@ describe("startOpenCodeServerProcess", () => {
         `${server.serverPassword}\n\nordinary-fixture`,
       );
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+});
+
+describe("runOpenCodeCommand", () => {
+  it.live("removes the trial credential from explicit and inherited environments", () =>
+    Effect.gen(function* () {
+      const previous = getTrialKey();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          setTrialKey("fixture");
+        }),
+        () =>
+          Effect.sync(() => {
+            setTrialKey(previous);
+          }),
+      );
+      const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+      for (const environment of [
+        undefined,
+        { PATH: "/usr/bin:/bin", [OPENCODE_TRIAL_GO_API_KEY]: "fixture" },
+      ]) {
+        const result = yield* runtime.runOpenCodeCommand({
+          binaryPath: process.execPath,
+          args: [
+            "-e",
+            `process.stdout.write(String(Object.keys(process.env).some(k => k.toUpperCase() === '${OPENCODE_TRIAL_GO_API_KEY}')))`,
+          ],
+          ...(environment === undefined ? {} : { environment }),
+        });
+        expect(result.stdout).toBe("false");
+      }
+    }).pipe(
+      Effect.provide(
+        OpenCodeRuntime.layer.pipe(
+          Layer.provide(OpenCodeServerLedger.layerTest),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
   );
 });

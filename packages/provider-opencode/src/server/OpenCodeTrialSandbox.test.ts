@@ -492,6 +492,13 @@ for family, address in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+function setGitConfig(value: string | undefined) {
+  const previous = process.env.GIT_CONFIG;
+  if (value === undefined) delete process.env.GIT_CONFIG;
+  else process.env.GIT_CONFIG = value;
+  return previous;
+}
+
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   "refuses trial worktrees with Git command drivers and rechecks config before write-back",
   () =>
@@ -513,6 +520,16 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       git(fixture.cwd, "config", "--unset", "include.path");
 
+      git(fixture.cwd, "config", "filter.fixture.clean", "fixture-command");
+      const previousConfig = setGitConfig("/dev/null");
+      try {
+        const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
+        assert.strictEqual(refusal.reason, "git-command-driver");
+      } finally {
+        setGitConfig(previousConfig);
+      }
+      git(fixture.cwd, "config", "--unset", "filter.fixture.clean");
+
       for (const setting of [
         "filter.fixture.clean",
         "filter.fixture.smudge",
@@ -521,8 +538,18 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
         "diff.fixture.textconv",
         "diff.fixture.command",
         "merge.fixture.driver",
+        "gpg.program",
+        "gpg.ssh.program",
+        "core.sshCommand",
+        "core.askPass",
+        "credential.helper",
       ]) {
-        git(fixture.cwd, "config", setting, "fixture-command");
+        git(
+          fixture.cwd,
+          "config",
+          setting,
+          setting === "credential.helper" ? "!fixture-command" : "fixture-command",
+        );
         const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
         assert.strictEqual(refusal.reason, "git-command-driver", setting);
         git(fixture.cwd, "config", "--unset", setting);
