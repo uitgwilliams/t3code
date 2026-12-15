@@ -434,7 +434,6 @@ export class DeskRelayRpcError extends Schema.TaggedError<DeskRelayRpcError>()(
   "DeskRelayRpcError",
   {
     code: DeskRelayErrorCode,
-    cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {
   override get message(): string {

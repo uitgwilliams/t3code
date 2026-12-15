@@ -52,6 +52,7 @@ import * as Authority from "./DeskReservationAuthority.ts";
 import { terminalRelayStates } from "./DeskRouterBridge.ts";
 
 const digestPattern = /^[a-f0-9]{64}$/;
+const terminalRelayHistoryLimit = 100;
 const decodeReservation = Schema.decodeUnknownSync(DeskReservation, { onExcessProperty: "error" });
 const answeredStates = new Set<DeskRelayState>([
   "answer_committed",
@@ -362,20 +363,6 @@ export const layer = (options: {
 
       const mapSqlError = (cause: SqlError) => new DeskRelayError({ code: "storage_error", cause });
 
-      const publishUpdate = Effect.fn("DeskRelay.publishUpdate")(function* (relay: DeskRelayEntry) {
-        yield* publishLock.withPermit(
-          Effect.gen(function* () {
-            const sequence = yield* Ref.updateAndGet(sequenceRef, (current) => current + 1);
-            const event: DeskRelayUpdatedEvent = {
-              type: "desk-relay.updated",
-              sequence,
-              relay,
-            };
-            yield* PubSub.publish(updates, event);
-          }),
-        );
-      });
-
       const selectRelay = Effect.fn("DeskRelay.selectRelay")(function* (handoffKey: string) {
         const [row] = yield* sql<RelayJoinRow>`
           SELECT
@@ -411,6 +398,29 @@ export const layer = (options: {
           WHERE r.environment_id = ${environmentId} AND r.handoff_key = ${handoffKey}
         `;
         return row;
+      });
+
+      const publishUpdate = Effect.fn("DeskRelay.publishUpdate")(function* (handoffKey: string) {
+        yield* publishLock
+          .withPermit(
+            Effect.gen(function* () {
+              const row = yield* selectRelay(handoffKey);
+              if (row === undefined) return;
+              const sequence = yield* Ref.updateAndGet(sequenceRef, (current) => current + 1);
+              const event: DeskRelayUpdatedEvent = {
+                type: "desk-relay.updated",
+                sequence,
+                relay: rowToEntry(row).entry,
+              };
+              yield* PubSub.publish(updates, event);
+            }),
+          )
+          .pipe(
+            Effect.catchTags({
+              SqlError: () =>
+                Effect.logWarning("Could not refresh Desk relay update", { handoffKey }),
+            }),
+          );
       });
 
       const isLivePm = Effect.fn("DeskRelay.isLivePm")(function* (
@@ -584,7 +594,7 @@ export const layer = (options: {
             Effect.catchTags({ SqlError: mapSqlError }),
           );
         if (Result.isFailure(committed)) return yield* committed.failure;
-        yield* publishUpdate(committed.success);
+        yield* publishUpdate(input.handoffKey);
         return committed.success;
       });
 
@@ -639,13 +649,29 @@ export const layer = (options: {
           .pipe(Effect.catchTags({ SqlError: mapSqlError }));
 
         if (!result.alreadyAttached) {
-          yield* publishUpdate(result.relay);
+          yield* publishUpdate(input.handoffKey);
         }
         return result;
       });
 
       const list = Effect.fn("DeskRelay.list")(function* (input: DeskRelayListInput) {
+        const includeHistory =
+          input.includeTerminal === true
+            ? sql`OR r.handoff_key IN (
+                SELECT handoff_key FROM matching_relays
+                WHERE ${sql.in("state", terminalRelayStates)}
+                ORDER BY updated_at DESC, handoff_key ASC
+                LIMIT ${terminalRelayHistoryLimit}
+              )`
+            : sql``;
         const rows = yield* sql<RelayJoinRow>`
+          WITH matching_relays AS NOT MATERIALIZED (
+            SELECT * FROM g3_desk_card_relays
+            WHERE environment_id = ${environmentId}
+              AND (${input.deskThreadId === undefined ? 1 : 0} = 1 OR desk_thread_id = ${input.deskThreadId ?? ""})
+              AND (${input.pmThreadId === undefined ? 1 : 0} = 1 OR pm_thread_id = ${input.pmThreadId ?? ""})
+              AND (${input.projectId === undefined ? 1 : 0} = 1 OR project_id = ${input.projectId ?? ""})
+          )
           SELECT
             r.handoff_key AS handoffKey,
             r.project_id AS projectId,
@@ -670,17 +696,14 @@ export const layer = (options: {
             r.updated_at AS updatedAt,
             g.envelope_json AS envelopeJson,
             g.envelope_sha256 AS envelopeSha256
-          FROM g3_desk_card_relays AS r
+          FROM matching_relays AS r
           LEFT JOIN g3_desk_reservation_grants AS g
             ON g.environment_id = r.environment_id
            AND g.reservation_id = r.handoff_key
            AND g.operation = 'create'
            AND g.consumed_at_ms IS NOT NULL
-          WHERE r.environment_id = ${environmentId}
-            AND (${input.deskThreadId === undefined ? 1 : 0} = 1 OR r.desk_thread_id = ${input.deskThreadId ?? ""})
-            AND (${input.pmThreadId === undefined ? 1 : 0} = 1 OR r.pm_thread_id = ${input.pmThreadId ?? ""})
-            AND (${input.projectId === undefined ? 1 : 0} = 1 OR r.project_id = ${input.projectId ?? ""})
-            AND (${input.includeTerminal === true ? 1 : 0} = 1 OR NOT (${sql.in("r.state", terminalRelayStates)}))
+          WHERE NOT (${sql.in("r.state", terminalRelayStates)})
+            ${includeHistory}
           ORDER BY r.fallback_deadline_at ASC, r.handoff_key ASC
         `.pipe(Effect.catchTags({ SqlError: mapSqlError }));
         return { relays: rows.map((row) => rowToEntry(row).entry) };
@@ -720,6 +743,7 @@ export const layer = (options: {
               ) {
                 return yield* new DeskRelayError({ code: "desk_surface_generation_mismatch" });
               }
+              yield* verifyPolicyAndPm(row);
 
               const [existingAck] = yield* sql`
                 SELECT 1 FROM g3_desk_card_delivery_acks
@@ -775,7 +799,7 @@ export const layer = (options: {
           .pipe(Effect.catchTags({ SqlError: mapSqlError }));
 
         if (!result.alreadyAcked) {
-          yield* publishUpdate(result.relay);
+          yield* publishUpdate(input.handoffKey);
         }
         return result;
       });
@@ -897,7 +921,7 @@ export const layer = (options: {
           .pipe(Effect.catchTags({ SqlError: mapSqlError }));
 
         if (!result.replayed) {
-          yield* publishUpdate(result.relay);
+          yield* publishUpdate(input.handoffKey);
         }
         return result;
       });

@@ -5,6 +5,7 @@ import {
   AuthOrchestrationReadScope,
   AuthSessionId,
   CommandId,
+  DeskRelayRpcError,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
@@ -17,11 +18,13 @@ import {
   type DeskReservation,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -42,6 +45,8 @@ const pmThreadId = ThreadId.make("pm-thread-1");
 const pmProject2Id = ProjectId.make("pm-project-2");
 const pmThread2Id = ThreadId.make("pm-thread-2");
 const ownerGeneration = "a".repeat(32);
+const decodeRelayRpcError = Schema.decodeUnknownSync(DeskRelayRpcError);
+const encodeRelayRpcError = Schema.encodeSync(DeskRelayRpcError);
 
 interface PolicyState {
   allows: (projectId: ProjectId, kind: DeskReservation["cardKind"]) => boolean;
@@ -53,7 +58,10 @@ const defaultPolicy = (): PolicyState => ({
   ownerGeneration: () => ownerGeneration,
 });
 
-const makeLayer = (policyRef: () => PolicyState | null) => {
+const makeLayer = (
+  policyRef: () => PolicyState | null,
+  wrapSql: (sql: SqlClient.SqlClient) => SqlClient.SqlClient = (sql) => sql,
+) => {
   const base = Layer.merge(DeskFence.layer(environmentId), Evidence.layer(environmentId, "boot-1"));
   const authority = Authority.layer({
     environmentId,
@@ -61,6 +69,7 @@ const makeLayer = (policyRef: () => PolicyState | null) => {
     policy: policyRef,
   }).pipe(Layer.provideMerge(base));
   return DeskRelay.layer({ environmentId, policy: policyRef }).pipe(
+    Layer.updateService(SqlClient.SqlClient, wrapSql),
     Layer.provideMerge(authority),
     Layer.provideMerge(Sqlite.layerMemory),
   );
@@ -269,6 +278,18 @@ const seedAndReserveUserInput = (options?: {
   });
 
 describe("DeskRelay", () => {
+  it("omits internal causes from the wire error schema", () => {
+    const error = decodeRelayRpcError({
+      _tag: "DeskRelayRpcError",
+      code: "storage_error",
+      cause: "internal storage details",
+    });
+    assert.deepEqual(encodeRelayRpcError(error), {
+      _tag: "DeskRelayRpcError",
+      code: "storage_error",
+    });
+  });
+
   it.effect(
     "runs create -> attach -> ackDisplayed -> answer lifecycle, preserves initial 30s fallback deadline, cancels pending outbox, and emits desk-relay.updated only on state changes",
     () =>
@@ -428,6 +449,70 @@ describe("DeskRelay", () => {
         assert.isTrue(events[1]!.sequence < events[2]!.sequence);
         assert.isTrue(events[2]!.sequence < events[3]!.sequence);
       }).pipe(Effect.provide(makeLayer(defaultPolicy))),
+  );
+
+  it.effect(
+    "publishes the committed answer even when an earlier acknowledgement publishes last",
+    () =>
+      Effect.gen(function* () {
+        const ackCommitted = yield* Deferred.make<void>();
+        const releaseAck = yield* Deferred.make<void>();
+        let holdNextCommit = false;
+        const layer = makeLayer(defaultPolicy, (sql) => {
+          const withTransaction: SqlClient.SqlClient["withTransaction"] = (effect) => {
+            const transaction = sql.withTransaction(effect);
+            if (!holdNextCommit) return transaction;
+            holdNextCommit = false;
+            return transaction.pipe(
+              Effect.tap(() => Deferred.succeed(ackCommitted, undefined)),
+              Effect.tap(() => Deferred.await(releaseAck)),
+            );
+          };
+          return new Proxy(sql, {
+            get: (target, key, receiver) =>
+              key === "withTransaction" ? withTransaction : Reflect.get(target, key, receiver),
+          });
+        });
+
+        yield* Effect.gen(function* () {
+          const relay = yield* DeskRelay.DeskRelay;
+          yield* seedDeskAndPm;
+          const { created } = yield* issueAndCreateRelayedQuestion();
+          const { handoffKey } = created;
+          yield* relay.attach({ handoffKey });
+          const events = yield* Effect.forkChild(
+            relay.subscribe({ deskThreadId }).pipe(Stream.take(2), Stream.runCollect),
+            { startImmediately: true },
+          );
+
+          holdNextCommit = true;
+          const ack = yield* Effect.forkChild(
+            relay.ackDisplayed(
+              { handoffKey, deskThreadId, deskSurfaceGeneration: 1 },
+              humanOwnerCaller,
+            ),
+          );
+          yield* Deferred.await(ackCommitted);
+          const answer = yield* relay.answer(
+            {
+              handoffKey,
+              commandId: CommandId.make("cmd-publish-race"),
+              deskThreadId,
+              deskGeneration: 1,
+              originRevision: 1,
+              answer: { kind: "relayed_question", optionId: "yes" },
+            },
+            humanOwnerCaller,
+          );
+          yield* Deferred.succeed(releaseAck, undefined);
+          assert.strictEqual((yield* Fiber.join(ack)).relay.state, "attached_to_desk");
+
+          const [first, second] = yield* Fiber.join(events);
+          assert.isAbove(second!.sequence, first!.sequence);
+          assert.deepEqual(first!.relay, answer.relay);
+          assert.deepEqual(second!.relay, answer.relay);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect(
@@ -1090,7 +1175,27 @@ describe("DeskRelay", () => {
           );
 
           // Disabled opt-in policy.
+          yield* sql`
+            INSERT INTO g3_desk_fallback_outbox
+              (environment_id, handoff_key, desk_surface_generation, status, attempt_count, next_attempt_at, payload_json, created_at)
+            VALUES (${environmentId}, ${created.handoffKey}, 1, 'pending', 0, 30000, '{}', '1970-01-01T00:00:00.000Z')
+          `;
+          const ack = () =>
+            relay.ackDisplayed(
+              { handoffKey: created.handoffKey, deskThreadId, deskSurfaceGeneration: 1 },
+              humanOwnerCaller,
+            );
           currentPolicy = { allows: () => false, ownerGeneration: () => ownerGeneration };
+          const deniedAck = yield* Effect.result(ack());
+          const outbox = yield* sql`
+            SELECT status FROM g3_desk_fallback_outbox
+            WHERE environment_id = ${environmentId} AND handoff_key = ${created.handoffKey}
+          `;
+          assert.deepEqual(outbox, [{ status: "pending" }]);
+          assert.strictEqual(
+            Result.isFailure(deniedAck) && deniedAck.failure.code,
+            "desk_opt_in_disabled",
+          );
           assert.strictEqual(
             (yield* Effect.flip(
               relay.answer(
@@ -1110,6 +1215,7 @@ describe("DeskRelay", () => {
 
           // Stale ownerGeneration.
           currentPolicy = { allows: () => true, ownerGeneration: () => "b".repeat(32) };
+          assert.strictEqual((yield* Effect.flip(ack())).code, "stale_owner_generation");
           assert.strictEqual(
             (yield* Effect.flip(
               relay.answer(
@@ -1133,6 +1239,7 @@ describe("DeskRelay", () => {
             UPDATE orchestration_v2_projection_threads SET archived_at = '1970-01-01T00:00:05.000Z'
             WHERE thread_id = ${pmThreadId}
           `;
+          assert.strictEqual((yield* Effect.flip(ack())).code, "pm_archived");
           assert.strictEqual(
             (yield* Effect.flip(
               relay.answer(
@@ -1299,6 +1406,32 @@ describe("DeskRelay", () => {
       }),
   );
 
+  it.effect("rejects display acknowledgement of an approval relay", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const relay = yield* DeskRelay.DeskRelay;
+      yield* seedDeskAndPm;
+      yield* sql`
+        INSERT INTO g3_desk_card_relays (
+          environment_id, handoff_key, project_id, item_id, pm_thread_id, owner_generation,
+          card_kind, origin_id, origin_revision, desk_thread_id, desk_generation, desk_surface_generation,
+          state, fallback_deadline_at, updated_at
+        ) VALUES (
+          ${environmentId}, 'approval-relay', ${pmProjectId}, 'item-approval', ${pmThreadId}, ${ownerGeneration},
+          'approval', 'origin-approval', 1, ${deskThreadId}, 1, 1,
+          'attached_to_desk', 30000, '1970-01-01T00:00:00.000Z'
+        )
+      `;
+      const rejected = yield* Effect.flip(
+        relay.ackDisplayed(
+          { handoffKey: "approval-relay", deskThreadId, deskSurfaceGeneration: 1 },
+          humanOwnerCaller,
+        ),
+      );
+      assert.strictEqual(rejected.code, "unsupported_card_kind");
+    }).pipe(Effect.provide(makeLayer(defaultPolicy))),
+  );
+
   it.effect(
     "filters list by deskThreadId/pmThreadId/projectId/includeTerminal, strips private fields, and supports subscribe replayCurrent",
     () =>
@@ -1379,6 +1512,57 @@ describe("DeskRelay", () => {
         assert.strictEqual(secondEvent.type, "desk-relay.updated");
         assert.strictEqual(secondEvent.relay.handoffKey, "list-1");
         assert.isNotNull(secondEvent.relay.clientAckedAt);
+
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          WITH RECURSIVE ids(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM ids WHERE n < 101),
+            states(state) AS (VALUES ('declined'), ('attached_to_desk'))
+          INSERT INTO g3_desk_card_relays (
+            environment_id, handoff_key, project_id, item_id, pm_thread_id, owner_generation,
+            card_kind, origin_id, origin_revision, desk_thread_id, desk_generation, desk_surface_generation,
+            state, fallback_deadline_at, updated_at
+          )
+          SELECT ${environmentId}, state || n, ${pmProjectId}, 'item-' || state || n,
+            ${pmThreadId}, ${ownerGeneration}, 'relayed_question', state || n, 1,
+            ${deskThreadId}, 1, 1, state, 30000,
+            strftime('%Y-%m-%dT%H:%M:%fZ', n, 'unixepoch')
+          FROM ids CROSS JOIN states
+        `;
+        const capped = yield* relay.list({ deskThreadId, includeTerminal: true });
+        const terminal = capped.relays.filter((r) => r.state === "declined");
+        assert.lengthOf(terminal, 100);
+        assert.lengthOf(
+          capped.relays.filter((r) => r.state === "attached_to_desk"),
+          102,
+        );
+        assert.notInclude(
+          terminal.map((r) => r.handoffKey),
+          "declined1",
+        );
+        assert.notInclude(
+          terminal.map((r) => r.handoffKey),
+          "list-2",
+        );
+        assert.deepEqual(
+          (yield* relay.list({ pmThreadId: pmThread2Id, includeTerminal: true })).relays,
+          byPm2.relays,
+        );
+        const liveKey = "list-live-after-replay";
+        const replayed = yield* Effect.forkChild(
+          relay.subscribe({ deskThreadId, replayCurrent: true, includeTerminal: true }).pipe(
+            Stream.takeUntil((event) => event.relay.handoffKey === liveKey),
+            Stream.runCollect,
+          ),
+          { startImmediately: true },
+        );
+        const { created: live } = yield* issueAndCreateRelayedQuestion(
+          { handoffKey: liveKey, originId: liveKey, itemId: liveKey },
+          "inv-list-live",
+        );
+        assert.deepEqual(
+          (yield* Fiber.join(replayed)).map((event) => event.relay),
+          [...capped.relays, live],
+        );
       }).pipe(Effect.provide(makeLayer(defaultPolicy)), Effect.scoped),
   );
 });
