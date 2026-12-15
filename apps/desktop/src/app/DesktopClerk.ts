@@ -87,15 +87,18 @@ export const desktopClerkFrontendApiHostname = resolveDesktopClerkFrontendApiHos
 );
 
 function createDesktopClerkBridge(tokenDirectory: string, externalScheme: string) {
-  return createClerkBridge({
-    storage: storage({ path: tokenDirectory }),
-    manageSingleInstanceLock: false,
-    passkeys: true,
-    renderer: {
-      scheme: externalScheme,
-      host: ElectronProtocol.DESKTOP_HOST,
-    },
-  });
+  const tokenStorage = storage({ path: tokenDirectory });
+  return ElectronProtocol.withDesktopSchemePrivileges(() =>
+    createClerkBridge({
+      storage: tokenStorage,
+      manageSingleInstanceLock: false,
+      passkeys: true,
+      renderer: {
+        scheme: externalScheme,
+        host: ElectronProtocol.DESKTOP_HOST,
+      },
+    }),
+  );
 }
 
 // Matches devSupervisedLaunchFlag in apps/desktop/scripts/dev-electron.mjs.
@@ -158,7 +161,7 @@ export const make = Effect.gen(function* () {
           isDevelopment: environment.isDevelopment,
           cause,
         }),
-    }),
+    }).pipe(Effect.withSpan("desktop.electron.protocol.registerSchemePrivileges")),
     (bridge) =>
       Effect.try({
         try: () => bridge.cleanup(),
