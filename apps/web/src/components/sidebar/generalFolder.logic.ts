@@ -66,12 +66,12 @@ export type GeneralNewThreadPlan<T> =
 
 type GeneralLeadThread = Pick<
   EnvironmentThreadShell,
-  "environmentId" | "id" | "projectId" | "archivedAt" | "deletedAt"
+  "environmentId" | "id" | "archivedAt" | "deletedAt"
 >;
 
 // Matches resolveProjectLead without pulling the heavy @t3tools/client-runtime/state/threads barrel into pure logic.
 function hasActiveProjectLead(
-  project: Pick<Project, "environmentId" | "id" | "leadThreadId">,
+  project: Pick<Project, "environmentId" | "leadThreadId">,
   threads: readonly GeneralLeadThread[],
 ): boolean {
   if (project.leadThreadId == null) return false;
@@ -79,7 +79,6 @@ function hasActiveProjectLead(
     (thread) =>
       thread.id === project.leadThreadId &&
       thread.environmentId === project.environmentId &&
-      thread.projectId === project.id &&
       thread.archivedAt === null &&
       thread.deletedAt === null,
   );

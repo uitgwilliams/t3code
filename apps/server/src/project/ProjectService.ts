@@ -741,7 +741,7 @@ export const make = Effect.gen(function* () {
               ),
             );
             if (
-              thread?.projectId !== input.projectId ||
+              thread === null ||
               thread.archivedAt !== null ||
               thread.delegatedFrom != null ||
               !isListedThreadLineage(thread.lineage)
@@ -749,7 +749,7 @@ export const make = Effect.gen(function* () {
               return yield* new ProjectInvalidError({
                 projectId: input.projectId,
                 detail:
-                  "The project lead must be an existing, listed, non-delegated thread in this project.",
+                  "The project lead must be an existing, unarchived, listed, non-delegated thread in this environment.",
               });
             }
           }

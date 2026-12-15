@@ -107,8 +107,9 @@ describe("projectLead", () => {
     expect(makeShell({ createdBy: "agent" }).createdBy).toBe("agent");
   });
 
-  it("resolves only an open, unarchived lead in its own project and environment", () => {
+  it("resolves only an open, unarchived lead in the same environment", () => {
     expect(resolveProjectLead(project, [lead])).toBe(lead);
+    expect(resolveProjectLead({ ...project, id: ProjectId.make("member") }, [lead])).toBe(lead);
     expect(resolveProjectLead({ ...project, leadThreadId: null }, [lead])).toBeUndefined();
     expect(
       resolveProjectLead(project, [{ ...lead, archivedAt: "2026-06-20T01:00:00.000Z" }]),
@@ -117,9 +118,6 @@ describe("projectLead", () => {
       resolveProjectLead(project, [{ ...lead, deletedAt: "2026-06-20T01:00:00.000Z" }]),
     ).toBeUndefined();
     expect(resolveProjectLead(project, [{ ...lead, environmentId: remoteEnvId }])).toBeUndefined();
-    expect(
-      resolveProjectLead(project, [{ ...lead, projectId: ProjectId.make("other") }]),
-    ).toBeUndefined();
   });
 
   it("identifies <Short> schedules holders case-insensitively from PM titles", () => {
@@ -260,6 +258,12 @@ describe("projectLead", () => {
     expect(resolveWorkerLead(project, lead, subagent)).toBe(lead);
     expect(resolveWorkerLead(project, lead, human)).toBeNull();
     expect(resolveWorkerLead(project, lead, holder)).toBeNull();
+    const member = { ...project, id: ProjectId.make("member") };
+    expect(resolveWorkerLeadState([member], lead, delegated)).toEqual({ status: "none" });
+    expect(resolveWorkerLeadState([member, project], lead, delegated)).toEqual({
+      status: "live",
+      lead,
+    });
     expect(resolveWorkerLead({ ...project, leadThreadId: null }, lead, subagent)).toBeNull();
     expect(resolveWorkerLeadState([project], lead, delegated)).toEqual({ status: "live", lead });
     expect(resolveWorkerLeadState([project], null, delegated)).toEqual({

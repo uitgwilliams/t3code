@@ -514,9 +514,9 @@ export function buildThreadListV2LeadItems(input: {
   readonly relatedThreads?: readonly EnvironmentThreadShell[];
 }): ThreadListV2Item[] {
   if (!input.projects?.some((project) => project.leadThreadId != null)) return [];
-  const liveThreads = new Map(
+  const liveThreads = new Map<string, EnvironmentThreadShell>(
     input.threads
-      .filter((thread) => thread.deletedAt === null)
+      .filter((thread) => thread.archivedAt === null && thread.deletedAt === null)
       .map((thread) => [`${thread.environmentId}:${thread.id}`, thread] as const),
   );
   const relatedByParent = new Map<string, EnvironmentThreadShell[]>();
@@ -539,20 +539,28 @@ export function buildThreadListV2LeadItems(input: {
     if (siblings === undefined) index.set(key, [thread]);
     else siblings.push(thread);
   }
-  const leadKeys = new Set(
-    input.projects.map((project) => `${project.environmentId}:${project.leadThreadId}`),
-  );
-  const entries = input.projects.flatMap((project) => {
-    if (project.leadThreadId == null) return [];
-    const thread = liveThreads.get(`${project.environmentId}:${project.leadThreadId}`);
-    if (thread === undefined || thread.projectId !== project.id) return [];
-    const desk = isDeskProject(project);
+  const projectsByKey = new Map<string, EnvironmentProject>();
+  const projectKeysByLead = new Map<string, string[]>();
+  for (const project of input.projects) {
+    const projectKey = `${project.environmentId}:${project.id}`;
+    projectsByKey.set(projectKey, project);
+    if (project.leadThreadId == null) continue;
+    const leadKey = `${project.environmentId}:${project.leadThreadId}`;
+    const projectKeys = projectKeysByLead.get(leadKey);
+    if (projectKeys === undefined) projectKeysByLead.set(leadKey, [projectKey]);
+    else projectKeys.push(projectKey);
+  }
+  const entries = [...projectKeysByLead].flatMap(([leadKey, projectKeys]) => {
+    const thread = liveThreads.get(leadKey);
+    if (thread === undefined) return [];
+    const owner = projectsByKey.get(`${thread.environmentId}:${thread.projectId}`);
+    const desk = owner?.leadThreadId === thread.id && isDeskProject(owner);
     let urgency = pmThreadUrgency(thread);
     let activity = pmThreadActivity(thread);
     const visited = new Set<string>();
     function visit(member: EnvironmentThreadShell) {
       const key = `${member.environmentId}:${member.id}`;
-      if (visited.has(key) || (member !== thread && leadKeys.has(key))) return;
+      if (visited.has(key) || (member !== thread && projectKeysByLead.has(key))) return;
       visited.add(key);
       if (member === thread || member.settledOverride !== "settled") {
         activity = Math.max(activity, pmThreadActivity(member));
@@ -566,9 +574,12 @@ export function buildThreadListV2LeadItems(input: {
     }
     if (!desk) {
       visit(thread);
-      for (const member of relatedByProject.get(`${project.environmentId}:${project.id}`) ?? []) {
-        if (isListedThreadLineage(member.lineage) && member.settledOverride !== "settled")
-          visit(member);
+      for (const projectKey of projectKeys) {
+        for (const member of relatedByProject.get(projectKey) ?? []) {
+          if (isListedThreadLineage(member.lineage) && member.settledOverride !== "settled") {
+            visit(member);
+          }
+        }
       }
     }
     return [{ thread, desk, urgency, activity }];

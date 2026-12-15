@@ -32,10 +32,7 @@ export function isDeskProject(
 }
 
 export function resolveProjectLead<
-  T extends Pick<
-    EnvironmentThreadShell,
-    "environmentId" | "id" | "projectId" | "archivedAt" | "deletedAt"
-  >,
+  T extends Pick<EnvironmentThreadShell, "environmentId" | "id" | "archivedAt" | "deletedAt">,
 >(
   project: Pick<EnvironmentProject, "id" | "environmentId" | "leadThreadId">,
   threads: readonly T[],
@@ -45,7 +42,6 @@ export function resolveProjectLead<
     (thread) =>
       thread.id === project.leadThreadId &&
       thread.environmentId === project.environmentId &&
-      thread.projectId === project.id &&
       thread.archivedAt === null &&
       thread.deletedAt === null,
   );
@@ -136,7 +132,8 @@ export function resolveWorkerLeadState<T extends ProjectLeadThread>(
   const project = projects.find(
     (candidate) =>
       candidate.environmentId === parentRef.environmentId &&
-      candidate.leadThreadId === parentRef.threadId,
+      candidate.leadThreadId === parentRef.threadId &&
+      (leadCandidate == null || candidate.id === leadCandidate.projectId),
   );
   // Until the remote catalog arrives, a delegated parent could be its project's lead.
   if (

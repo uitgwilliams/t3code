@@ -693,8 +693,8 @@ describe("generalFolder.logic", () => {
     const activeLeadThread = makeThreadFixture({
       id: serverLeadId,
       environmentId: serverEnv,
-      projectId: ledServerGeneral.id,
-      title: "Server General PM",
+      projectId: ProjectId.make("server-pm-project"),
+      title: "Server PM",
     });
     expect(
       planGeneralNewThread({

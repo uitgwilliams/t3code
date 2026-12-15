@@ -1274,9 +1274,10 @@ it.effect("validates, persists and clears the project's lead and schedule holder
     assert.equal((yield* updateLead("set-lead", leadId)).leadThreadId, leadId);
     const reloadedStore = yield* ProjectStore.make;
     assert.equal(Option.getOrThrow(yield* reloadedStore.getShell(projectId)).leadThreadId, leadId);
+    assert.equal((yield* updateLead("foreign-lead", foreignId)).leadThreadId, foreignId);
     assert.equal(
-      (yield* updateLead("foreign-lead", foreignId).pipe(Effect.flip))._tag,
-      "ProjectInvalidError",
+      Option.getOrThrow(yield* reloadedStore.getShell(projectId)).leadThreadId,
+      foreignId,
     );
     assert.equal(
       (yield* updateLead("missing-lead", ThreadId.make("missing")).pipe(Effect.flip))._tag,

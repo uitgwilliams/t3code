@@ -39,7 +39,7 @@ import {
   type SidebarProjectSnapshot,
 } from "../../sidebarProjectGrouping";
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
-import { useThreadShells, waitForProjectRemoval } from "../../state/entities";
+import { useProjects, useThreadShells, waitForProjectRemoval } from "../../state/entities";
 import { refreshProjectFaviconUrl } from "../../state/assets";
 import { projectEnvironment } from "../../state/projects";
 import { ProjectFavicon } from "../ProjectFavicon";
@@ -292,7 +292,10 @@ function ProjectDetail({
     group.memberProjects.find(
       (member) => environmentById.get(member.environmentId)?.serverConfig != null,
     ) ?? group.memberProjects[0]!;
-  useProjectLeadFamilies(group.memberProjects);
+  const projects = useProjects().filter((project) =>
+    group.memberProjects.some((member) => member.environmentId === project.environmentId),
+  );
+  useProjectLeadFamilies(projects);
   const threads = useThreadShells();
   const deleteProject = useOrchestrationCommand(projectEnvironment.delete, {
     reportFailure: false,
@@ -611,6 +614,7 @@ function ProjectDetail({
             <LeadThreadSetting
               key={member.physicalProjectKey}
               project={member}
+              projects={projects}
               threads={threads}
               showCheckout={hasMultipleCheckouts}
             />
@@ -784,20 +788,27 @@ function ProjectDetail({
 
 function LeadThreadSetting({
   project,
+  projects,
   threads,
   showCheckout,
 }: {
   project: SidebarProjectGroupMember;
+  projects: ReturnType<typeof useProjects>;
   threads: ReturnType<typeof useThreadShells>;
   showCheckout: boolean;
 }) {
   const gt = useGT();
   const update = useOrchestrationCommand(projectEnvironment.update);
   const canEdit = useAtomValue(projectEnvironment.update.permissionAtom(project.environmentId));
+  const leadIdsByProject = new Map(
+    projects
+      .filter((candidate) => candidate.environmentId === project.environmentId)
+      .map((candidate) => [candidate.id, candidate.leadThreadId]),
+  );
   const candidates = threads.filter(
     (thread) =>
       thread.environmentId === project.environmentId &&
-      thread.projectId === project.id &&
+      (thread.projectId === project.id || leadIdsByProject.get(thread.projectId) === thread.id) &&
       thread.archivedAt === null &&
       isListedThreadLineage(thread.lineage) &&
       thread.delegatedFrom === null,
