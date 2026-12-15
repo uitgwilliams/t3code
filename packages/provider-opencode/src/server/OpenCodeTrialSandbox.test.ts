@@ -20,6 +20,7 @@ import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import * as Sandbox from "./OpenCodeTrialSandbox.ts";
 import { openTrialNetwork, trialGoBaseUrl } from "./OpenCodeTrialNetwork.ts";
+import { trialGit } from "./OpenCodeTrialWorktree.ts";
 
 const fakeCli = `#!/bin/sh
 case "$1" in
@@ -45,7 +46,11 @@ def unreachable(address, port):
     raise RuntimeError("Unexpected TCP connection")
 for address, port in json.loads(sys.argv[1]):
     unreachable(address, port)
-for address in ("10.0.2.2", "192.0.2.1", "169.254.169.254", "203.0.113.1"):
+for address in (
+    "10.0.2.2", "192.0.2.1", "192.168.41.1", "172.17.0.1",
+    "100.64.1.2", "fd7a:115c:a1e0::1", "fd00::1", "fe80::1%lo",
+    "169.254.42.1", "169.254.169.254", "203.0.113.1",
+):
     unreachable(address, 80)
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stub:
     stub.settimeout(0.25)
@@ -412,7 +417,83 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
 );
 
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
-  "rejects Git hooks, ignored output, directory pointers, and config changes before applying any edits",
+  "blocks IPv4 and IPv6 service ports with a mapped-network positive control",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const modes = ["opencode-trial-ro", "opencode-trial-rw-sandbox"] as const;
+      const socketPath = NodePath.join(NodePath.dirname(fixture.worktreesRoot), "mapped.sock");
+      yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<NodeNet.Server>((resolve, reject) => {
+              const server = NodeNet.createServer((connection) => connection.end("mapped-fixture"));
+              server.once("error", reject);
+              server.listen(socketPath, () => resolve(server));
+            }),
+        ),
+        (server) =>
+          Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+      );
+      const hostNamespace = NodeFS.readlinkSync("/proc/self/ns/net");
+      for (const mode of modes) {
+        const trial = yield* Sandbox.prepare({ ...fixture, mode });
+        for (const control of ["mapped", "isolated"]) {
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                const child = NodeChildProcess.execFile(
+                  trial.command,
+                  [
+                    ...trial.argv,
+                    ...(control === "mapped" ? ["--ro-bind", socketPath, "/mapped-service"] : []),
+                    "--remount-ro",
+                    "/",
+                    "--",
+                    "/usr/bin/python3",
+                    "-IS",
+                    "-c",
+                    `
+import os, socket, sys
+
+host_net, control = sys.argv[1:]
+mapped = control == "mapped"
+assert os.readlink("/proc/self/ns/net") != host_net
+for family, address in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]:
+    for port in (3773, 5901, 5902):
+        with socket.socket(family, socket.SOCK_STREAM) as service:
+            if mapped:
+                service.bind((address, port))
+                service.listen(1)
+            try:
+                client = socket.create_connection((address, port), timeout=1)
+            except ConnectionRefusedError:
+                assert not mapped, (address, port)
+                continue
+            with client:
+                assert mapped, (address, port)
+                with service.accept()[0] as peer, socket.socket(socket.AF_UNIX) as upstream:
+                    upstream.settimeout(1)
+                    upstream.connect("/mapped-service")
+                    peer.sendall(upstream.recv(1024))
+                assert client.recv(1024) == b"mapped-fixture", (address, port)
+`,
+                    hostNamespace,
+                    control,
+                  ],
+                  { env: {}, timeout: 8_000 },
+                  (error) => (error === null ? resolve() : reject(error)),
+                );
+                child.stdin?.end("");
+              }),
+          );
+        }
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "rejects Git hooks, fsmonitor, ignored output, pointers, and config before applying edits",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -421,12 +502,26 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
       yield* fs.makeDirectory(NodePath.dirname(customHookPath));
       yield* fs.symlink("custom/callback", NodePath.join(fixture.cwd, "configured-hook-path"));
       git(fixture.cwd, "config", "core.hooksPath", "configured-hook-path");
+      const monitorPath = NodePath.join(fixture.cwd, "custom", "monitor");
+      yield* fs.symlink("custom/monitor", NodePath.join(fixture.cwd, "configured-monitor-path"));
+      git(fixture.cwd, "config", "core.fsmonitor", "./configured-monitor-path --fixture");
+      const shellMonitor = yield* Sandbox.prepare({
+        ...fixture,
+        mode: "opencode-trial-rw-sandbox",
+      }).pipe(Effect.flip);
+      assert.include(shellMonitor.detail, "require a plain Git fsmonitor path");
+      git(fixture.cwd, "config", "core.fsmonitor", "./configured-monitor-path");
+      const effectiveMonitor = yield* Effect.promise(() =>
+        trialGit(fixture.cwd, ["config", "--get", "core.fsmonitor"]),
+      );
+      assert.strictEqual(effectiveMonitor.stdout.trimEnd(), "false");
       const includePath = NodePath.join(fixture.cwd, "project-settings");
       git(fixture.cwd, "config", "include.path", includePath);
       const ignored = NodePath.join(fixture.cwd, "build.tmp");
       yield* fs.writeFileString(NodePath.join(fixture.cwd, ".gitignore"), "build.tmp\n");
       for (const [operation, destination, detail] of [
         ["write", customHookPath, "protected or omitted path"],
+        ["write", monitorPath, "protected or omitted path"],
         ["write", ignored, "changes a Git-ignored path"],
         ["write", NodePath.join(fixture.cwd, "nested", ".git"), "protected or omitted path"],
         ["pointer", NodePath.join(fixture.cwd, "nested", "metadata"), "Git directory pointer"],

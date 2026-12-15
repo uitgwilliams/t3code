@@ -93,14 +93,16 @@ it("reports a fixed reason when configuration is unavailable, disabled, or does 
   }
 });
 
-it("recognizes the v4-pro arm but refuses a trial even when it is enabled", () => {
-  const model = "opencode-go/deepseek-v4-pro";
-  const v4 = {
+it.each([
+  { id: "v4-pro", model: "opencode-go/deepseek-v4-pro" },
+  { id: "unknown", model: flash },
+])("turns the entire file off when even a disabled $id arm is present", ({ id, model }) => {
+  const refusedArm = {
     model,
-    enabled: true,
+    enabled: false,
     categories: { "complex-research": { ...arm.categories.research, variant: "high" } },
   };
-  const configured = { ...config, arms: { flash: arm, "v4-pro": v4 } };
-  assert.isTrue(Result.isSuccess(checkTrialConfig(configured, flash)));
-  assert.deepStrictEqual(checkTrialConfig(configured, model), Result.fail("model-not-admitted"));
+  const configured = { ...config, arms: { flash: arm, [id]: refusedArm } };
+  assert.deepStrictEqual(checkTrialConfig(configured, flash), Result.fail("invalid-config"));
+  assert.deepStrictEqual(checkTrialConfig(configured, model), Result.fail("invalid-config"));
 });

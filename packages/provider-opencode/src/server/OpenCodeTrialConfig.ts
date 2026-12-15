@@ -90,7 +90,8 @@ function validGlob(glob: string): boolean {
 export function checkTrialConfig(data: unknown, model: string) {
   if (data === null) return Result.fail("config-unavailable" as const);
   const decoded = decode(data, { onExcessProperty: "error" });
-  if (Option.isNone(decoded)) return Result.fail("invalid-config" as const);
+  if (Option.isNone(decoded) || decoded.value.arms["v4-pro"] !== undefined)
+    return Result.fail("invalid-config" as const);
   const config = decoded.value;
   if (config.killSwitch) return Result.fail("kill-switch" as const);
   if (!config.enabled) return Result.fail("trials-disabled" as const);
@@ -106,12 +107,10 @@ export function checkTrialConfig(data: unknown, model: string) {
 
   const liveRates = new Map<string, number>();
   let admitted = false;
-  for (const [armName, arm] of Object.entries(config.arms)) {
+  for (const arm of Object.values(config.arms)) {
     if (arm === undefined) continue;
     for (const [name, cell] of Object.entries(arm.categories)) {
       if (cell === undefined) continue;
-      if (armName === "v4-pro" && (cell.variant === "low" || cell.retryVariant === "low"))
-        return Result.fail("invalid-config" as const);
       if (!cell.enabled) continue;
       if (
         name === "advisory-review" ||
@@ -126,7 +125,7 @@ export function checkTrialConfig(data: unknown, model: string) {
         if (rate > 1) return Result.fail("invalid-config" as const);
         liveRates.set(name, rate);
       }
-      admitted ||= armName !== "v4-pro" && arm.model === model;
+      admitted ||= arm.model === model;
     }
   }
   return admitted ? Result.succeed(config) : Result.fail("model-not-admitted" as const);

@@ -161,32 +161,45 @@ async function setModes(root: string, entries: Tree): Promise<void> {
   }
 }
 
-function git(
+export function trialGit(
   cwd: string,
   args: ReadonlyArray<string>,
-  input?: string,
+  options?: { readonly env?: NodeJS.ProcessEnv; readonly stdin?: string },
 ): Promise<{ stdout: string; found: boolean }> {
   return new Promise((resolve, reject) => {
     const child = NodeChildProcess.execFile(
       "/usr/bin/git",
-      args,
-      { cwd, timeout: 5_000, maxBuffer: 64 * 1024 },
+      ["-c", "core.fsmonitor=false", ...args],
+      { cwd, env: options?.env, timeout: 5_000, maxBuffer: 64 * 1024 },
       (error, stdout) => {
         if (error === null || error.code === 1) resolve({ stdout, found: error === null });
         else reject(error);
       },
     );
     child.stdin?.on("error", reject);
-    child.stdin?.end(input);
+    child.stdin?.end(options?.stdin);
   });
 }
 
 async function hooksPath(cwd: string): Promise<string | null> {
-  const result = await git(cwd, ["config", "--null", "--path", "--get", "core.hooksPath"]);
+  const result = await trialGit(cwd, ["config", "--null", "--path", "--get", "core.hooksPath"]);
   if (!result.found) return null;
   const [value] = result.stdout.split("\0");
   if (!value) throw new Error("OpenCode trial cannot validate an empty Git hooks path.");
   return canonicalPath(NodePath.resolve(cwd, value));
+}
+
+async function fsmonitorPaths(cwd: string): Promise<ReadonlyArray<string>> {
+  // Read the original path alongside the command-line false override without enabling it.
+  const result = await trialGit(cwd, ["config", "--null", "--get-all", "core.fsmonitor"]);
+  const paths = result.stdout
+    .split("\0")
+    .filter((value) => value && !/^(?:true|false|yes|no|on|off)$/i.test(value));
+  // Git can pass an fsmonitor value to a shell. Protect only unambiguous paths.
+  if (paths.some((path) => /[|&;<>()$\x60\\'"\s*?\x5b#~=%]/.test(path))) {
+    throw new Error("OpenCode trials require a plain Git fsmonitor path.");
+  }
+  return Promise.all(paths.map((path) => canonicalPath(NodePath.resolve(cwd, path))));
 }
 
 async function canonicalPath(path: string, links = 0): Promise<string> {
@@ -226,8 +239,8 @@ function underPath(cwd: string, relative: string, protectedPath: string | null):
 
 async function gitConfigPaths(cwd: string): Promise<ReadonlyArray<string>> {
   const [effective, includes] = await Promise.all([
-    git(cwd, ["config", "--null", "--show-origin", "--includes", "--name-only", "--list"]),
-    git(cwd, [
+    trialGit(cwd, ["config", "--null", "--show-origin", "--includes", "--name-only", "--list"]),
+    trialGit(cwd, [
       "config",
       "--null",
       "--show-origin",
@@ -263,7 +276,7 @@ async function rejectIgnored(
   gitDirectory: string,
   paths: ReadonlyArray<string>,
 ): Promise<void> {
-  const result = await git(
+  const result = await trialGit(
     cwd,
     [
       `--git-dir=${gitDirectory}`,
@@ -273,7 +286,7 @@ async function rejectIgnored(
       "-z",
       "--stdin",
     ],
-    paths.map((path) => `./${path}\0`).join(""),
+    { stdin: paths.map((path) => `./${path}\0`).join("") },
   );
   if (result.found) throw new Error("OpenCode trial output changes a Git-ignored path.");
 }
@@ -330,17 +343,21 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
       }
       const directory = NodePath.join(root, "copy");
       const gitDirectory = (
-        await git(input.cwd, ["rev-parse", "--absolute-git-dir"])
+        await trialGit(input.cwd, ["rev-parse", "--absolute-git-dir"])
       ).stdout.trimEnd();
       if (!NodePath.isAbsolute(gitDirectory))
         throw new Error("OpenCode trial could not resolve the Git directory.");
       const initialHooks = await hooksPath(input.cwd);
       if (underPath(input.cwd, "", initialHooks))
         throw new Error("The trial worktree is inside its Git hooks path.");
+      const initialMonitors = await fsmonitorPaths(input.cwd);
+      if (initialMonitors.some((path) => underPath(input.cwd, "", path)))
+        throw new Error("The trial worktree is inside its Git fsmonitor path.");
       const initialConfig = await gitConfigPaths(input.cwd);
       const protectedPath = (relative: string) =>
         input.protectedPath(relative) ||
         underPath(input.cwd, relative, initialHooks) ||
+        initialMonitors.some((path) => underPath(input.cwd, relative, path)) ||
         initialConfig.some((file) => underPath(input.cwd, relative, file));
       const source = await snapshot(input.cwd, {
         destination: directory,
@@ -405,6 +422,13 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               const currentHooks = await hooksPath(input.cwd);
               if (changes.some((path) => underPath(input.cwd, path, currentHooks)))
                 throw new Error("OpenCode trial output changes the configured Git hooks path.");
+              const currentMonitors = await fsmonitorPaths(input.cwd);
+              if (
+                changes.some((path) =>
+                  currentMonitors.some((monitor) => underPath(input.cwd, path, monitor)),
+                )
+              )
+                throw new Error("OpenCode trial output changes the configured Git fsmonitor path.");
               const currentConfig = await gitConfigPaths(input.cwd);
               if (
                 changes.some((path) =>

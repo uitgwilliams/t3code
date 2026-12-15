@@ -1,3 +1,5 @@
+import * as NodeNet from "node:net";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -23,44 +25,74 @@ describe("resolveOpenCodeServerPassword", () => {
 });
 
 describe("startOpenCodeServerProcess", () => {
-  it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
-    "refuses a failed trial launcher without running OpenCode directly",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-trial-refusal-" });
-        const binaryPath = path.join(cwd, "opencode");
-        const marker = path.join(cwd, "uncontained-launch");
-        yield* fs.writeFileString(binaryPath, `#!/bin/sh\ntouch "${marker}"\n`);
-        yield* fs.chmod(binaryPath, 0o755);
-        const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
-        const error = yield* runtime
-          .startOpenCodeServerProcess({
-            binaryPath,
-            directory: cwd,
-            environment: { PATH: "/usr/bin:/bin" },
-            trialSandbox: {
-              mode: "opencode-trial-ro",
-              cwd,
-              command: "/usr/bin/false",
-              argv: [],
-              model: "opencode-go/deepseek-v4.1-flash",
-              goCredential: Redacted.make("fixture"),
-            },
-          })
-          .pipe(Effect.flip);
-        expect(error.detail).toContain("OpenCode trial sandbox exited before startup completed");
-        expect(yield* fs.exists(marker)).toBe(false);
-      }).pipe(
-        Effect.provide(
-          OpenCodeRuntime.layer.pipe(
-            Layer.provide(OpenCodeServerLedger.layerTest),
-            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  for (const failure of ["proxy", "backend"] as const) {
+    it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+      `refuses a failed trial ${failure} without running OpenCode directly`,
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-trial-refusal-" });
+          const binaryPath = path.join(cwd, "opencode");
+          const marker = path.join(cwd, "uncontained-launch");
+          const backend = path.join(cwd, "backend");
+          const backendMarker = path.join(cwd, "backend-launch");
+          yield* fs.writeFileString(binaryPath, `#!/bin/sh\ntouch "${marker}"\n`);
+          yield* fs.chmod(binaryPath, 0o755);
+          yield* fs.writeFileString(backend, `#!/bin/sh\ntouch "${backendMarker}"\nexit 17\n`);
+          yield* fs.chmod(backend, 0o755);
+          const occupied =
+            failure === "proxy"
+              ? yield* Effect.acquireRelease(
+                  Effect.promise(
+                    () =>
+                      new Promise<NodeNet.Server>((resolve, reject) => {
+                        const server = NodeNet.createServer();
+                        server.once("error", reject);
+                        server.listen(0, "127.0.0.1", () => resolve(server));
+                      }),
+                  ),
+                  (server) =>
+                    Effect.promise(
+                      () => new Promise<void>((resolve) => server.close(() => resolve())),
+                    ),
+                )
+              : undefined;
+          const port = (occupied?.address() as NodeNet.AddressInfo | undefined)?.port;
+          const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+          const error = yield* runtime
+            .startOpenCodeServerProcess({
+              binaryPath,
+              directory: cwd,
+              environment: { PATH: "/usr/bin:/bin" },
+              ...(port === undefined ? {} : { port }),
+              trialSandbox: {
+                mode: "opencode-trial-ro",
+                cwd,
+                command: backend,
+                argv: [],
+                model: "opencode-go/deepseek-v4.1-flash",
+                goCredential: Redacted.make("fixture"),
+              },
+            })
+            .pipe(Effect.flip);
+          expect(error.detail).toContain(
+            failure === "proxy"
+              ? "Could not establish OpenCode trial network."
+              : "OpenCode trial sandbox exited before startup completed",
+          );
+          expect(yield* fs.exists(backendMarker)).toBe(failure === "backend");
+          expect(yield* fs.exists(marker)).toBe(false);
+        }).pipe(
+          Effect.provide(
+            OpenCodeRuntime.layer.pipe(
+              Layer.provide(OpenCodeServerLedger.layerTest),
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
           ),
         ),
-      ),
-  );
+    );
+  }
 
   it.effect("gives a server started without a configured password a generated one", () =>
     Effect.gen(function* () {

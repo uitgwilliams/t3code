@@ -1,5 +1,4 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Validate the Linux mount sources and the linked worktree before assembling Bubblewrap arguments.
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -22,7 +21,7 @@ import {
   trialNetworkDirectory,
   trialNetworkPython,
 } from "./OpenCodeTrialNetwork.ts";
-import { prepareWorktree, TrialWorkspaceError } from "./OpenCodeTrialWorktree.ts";
+import { prepareWorktree, trialGit, TrialWorkspaceError } from "./OpenCodeTrialWorktree.ts";
 
 const BWRAP = "/usr/bin/bwrap";
 const SANDBOX_HOME = "/trial-home";
@@ -241,31 +240,13 @@ async function checkRepository(cwd: string): Promise<void> {
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_TERMINAL_PROMPT: "0",
   };
-  const root = await new Promise<string>((resolve, reject) => {
-    NodeChildProcess.execFile(
-      "/usr/bin/git",
-      ["rev-parse", "--show-toplevel"],
-      {
-        cwd,
-        env,
-        timeout: 5_000,
-        maxBuffer: 64 * 1024,
-      },
-      (error, stdout) => (error === null ? resolve(stdout.trimEnd()) : reject(error)),
-    );
-  });
+  const root = (await trialGit(cwd, ["rev-parse", "--show-toplevel"], { env })).stdout.trimEnd();
   if (root !== cwd) throw new Error("The trial cwd must be a linked Git worktree.");
-  const remotes = await new Promise<string>((resolve, reject) => {
-    NodeChildProcess.execFile(
-      "/usr/bin/git",
-      ["config", "--local", "--no-includes", "--get-regexp", "^remote\\..*\\.url$"],
-      { cwd, env, timeout: 5_000, maxBuffer: 64 * 1024 },
-      (error, stdout) => {
-        if (error === null || error.code === 1) resolve(stdout);
-        else reject(error);
-      },
-    );
-  });
+  const { stdout: remotes } = await trialGit(
+    cwd,
+    ["config", "--local", "--no-includes", "--get-regexp", "^remote\\..*\\.url$"],
+    { env },
+  );
   for (const remote of remotes.trim().split("\n")) {
     const url = remote.slice(remote.indexOf(" ") + 1).split(/[?#]/)[0] ?? "";
     const name = url
