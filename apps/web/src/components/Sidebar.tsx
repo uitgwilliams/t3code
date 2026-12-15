@@ -4895,7 +4895,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 },
                               )
                             }
-                            renderProjectThread={(item, parentRowKey) =>
+                            renderProjectThread={(item, parentRowKey, options) =>
                               renderThreadRow(
                                 item.thread,
                                 item.thread.settledOverride === "settled" ? "settled" : "active",
@@ -4907,6 +4907,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 {
                                   kind: "project_thread",
                                   depth: 1,
+                                  expandedWithVisibleSubagents:
+                                    options.expandedWithVisibleSubagents,
                                 },
                               )
                             }

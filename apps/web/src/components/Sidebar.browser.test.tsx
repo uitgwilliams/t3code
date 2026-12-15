@@ -2608,6 +2608,133 @@ describe("PM sidebar hub", () => {
       .not.toBeInTheDocument();
   });
 
+  it("suppresses a working project thread's own status icon when expanded with visible subagents", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+    vi.mocked(useNowMinute).mockReturnValue("2026-11-30T19:00");
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    using _timers = fakeTimers({ now: new Date("2026-11-30T19:00:00.000Z") });
+
+    const active = project("proj-pm-status");
+    const pm = { ...threadShell(active.id, 430), title: "G3 PM" };
+    const runningRuntime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: pm.modelSelection.instanceId,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: "2026-11-30T18:59:00.000Z",
+    };
+    const parentWithSubagent = {
+      ...threadShell(active.id, 431),
+      title: "Project chat with child",
+      runtime: runningRuntime,
+      updatedAt: "2026-11-30T18:58:00.000Z",
+    };
+    const childSubagent = {
+      ...threadShell(active.id, 432),
+      title: "Child worker",
+      delegatedFrom: {
+        environmentId: parentWithSubagent.environmentId,
+        threadId: parentWithSubagent.id,
+        title: parentWithSubagent.title,
+      },
+      runtime: runningRuntime,
+      updatedAt: "2026-11-30T18:59:00.000Z",
+    };
+    const standaloneProjectThread = {
+      ...threadShell(active.id, 433),
+      title: "Standalone working chat",
+      runtime: runningRuntime,
+      updatedAt: "2026-11-30T18:57:00.000Z",
+    };
+    const parentWithCompletedChild = {
+      ...threadShell(active.id, 434),
+      title: "Project chat with finished child",
+      runtime: runningRuntime,
+      updatedAt: "2026-11-30T18:56:00.000Z",
+    };
+    const completedChildBase = threadShell(active.id, 435);
+    const completedChildLineage = {
+      rootThreadId: parentWithCompletedChild.id,
+      parentThreadId: parentWithCompletedChild.id,
+      relationshipToParent: "subagent" as const,
+    };
+    const completedInProcessChild = {
+      ...completedChildBase,
+      title: "Finished in-process child",
+      createdBy: "agent" as const,
+      lineage: completedChildLineage,
+      runtime: null,
+      updatedAt: "2026-11-30T18:58:00.000Z",
+      latestRun: {
+        runId: "run-435" as never,
+        status: "completed" as const,
+        requestedAt: "2026-11-30T18:57:00.000Z",
+        startedAt: "2026-11-30T18:57:00.000Z",
+        completedAt: "2026-11-30T18:58:00.000Z",
+        assistantMessageId: null,
+      },
+      source: {
+        ...completedChildBase.source,
+        lineage: completedChildLineage,
+        creationSource: "provider" as const,
+      },
+    };
+
+    const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
+    useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, true);
+
+    vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: pm.id }]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      pm,
+      parentWithSubagent,
+      childSubagent,
+      standaloneProjectThread,
+      parentWithCompletedChild,
+      completedInProcessChild,
+    ]);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    const rowOf = (t: Pick<EnvironmentThreadShell, "environmentId" | "id">) =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(t.environmentId, t.id))}"]`,
+      )!;
+
+    await expect
+      .element(screen.getByText("Project chat with child", { exact: true }))
+      .toBeVisible();
+    await expect.element(screen.getByText("Child worker", { exact: true })).toBeVisible();
+    await expect
+      .element(screen.getByText("Standalone working chat", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Project chat with finished child", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Finished in-process child", { exact: true }))
+      .toBeVisible();
+
+    expect(
+      rowOf(parentWithSubagent).querySelector('[role="img"][aria-label="Working"]'),
+    ).toBeNull();
+    expect(rowOf(childSubagent).querySelector('[role="img"][aria-label="Working"]')).not.toBeNull();
+    expect(
+      rowOf(standaloneProjectThread).querySelector('[role="img"][aria-label="Working"]'),
+    ).not.toBeNull();
+    expect(
+      rowOf(parentWithCompletedChild).querySelector('[role="img"][aria-label="Working"]'),
+    ).not.toBeNull();
+  });
+
   it("renders General host sub-headers with 10-chat previews and dims the offline host", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
@@ -3739,7 +3866,7 @@ describe("PM sidebar hub", () => {
     expect(generalToggle.lastElementChild?.textContent).toBe("");
     expect(generalToggle.querySelector("svg.lucide-folder")).toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
-    expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).not.toBeNull();
+    expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).toBeNull();
 
     const websiteFolder = folders[1]!;
     const websiteToggle = websiteFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;

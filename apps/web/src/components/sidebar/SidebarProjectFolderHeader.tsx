@@ -75,7 +75,8 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
     ? summarizeThreadStatusesForAggregate(allThreads, { localLastVisitedAtById })
     : null;
   const visibleHosts = (props.hosts ?? []).filter(
-    (host) => host.kind !== "server" && host.id !== effectiveDefaultEnvironmentId,
+    (host) =>
+      host.kind !== "server" && host.kind !== "laptop" && host.id !== effectiveDefaultEnvironmentId,
   );
   const hostIcons = visibleHosts.length ? (
     <span className="flex shrink-0 items-center gap-1">
