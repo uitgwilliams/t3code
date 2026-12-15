@@ -33,6 +33,7 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderMaintenance from "@t3tools/provider-core/server/maintenanceResolver";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import { OpenCodeDriver, openCodeUpdateFor } from "./driver.ts";
@@ -86,27 +87,61 @@ const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, 
 const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
 
 it.effect.each([
-  { serverUrl: "http://localhost:4096", reason: "require a locally owned OpenCode 2 server" },
-  { serverUrl: "", reason: "Router config does not admit this OpenCode trial model" },
-])("refuses an OpenCode trial before opening a server when $reason", ({ serverUrl, reason }) =>
-  Effect.gen(function* () {
-    const instance = yield* create({ serverUrl }, noHttp, false);
-    const error = yield* instance.orchestrationAdapter
-      .openSession({
-        threadId: ThreadId.make("trial-thread"),
-        providerSessionId: ProviderSessionId.make("trial-session"),
-        modelSelection: {
-          instanceId: instance.instanceId,
-          model: "opencode-go/deepseek-v4.1-flash",
-          options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
-        },
-        runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
-      })
-      .pipe(Effect.flip);
-    assert(error._tag === "ProviderAdapterOpenSessionError");
-    assert(OpenCodeRuntime.isOpenCodeRuntimeError(error.cause));
-    assert.include(error.cause.detail, reason);
-  }).pipe(Effect.provide(layer)),
+  {
+    name: "an external server is configured",
+    serverUrl: "http://localhost:4096",
+    reason: "require a locally owned OpenCode 2 server",
+    data: null,
+    loggedReason: null,
+  },
+  {
+    name: "the config is unavailable",
+    serverUrl: "",
+    reason: "Router config does not admit this OpenCode trial model",
+    data: null,
+    loggedReason: "config-unavailable",
+  },
+  {
+    name: "the config is invalid",
+    serverUrl: "",
+    reason: "Router config does not admit this OpenCode trial model",
+    data: { unexpected: "private-fixture" },
+    loggedReason: "invalid-config",
+  },
+])(
+  "refuses an OpenCode trial before opening a server when $name",
+  ({ serverUrl, reason, data, loggedReason }) =>
+    Effect.gen(function* () {
+      const host = yield* ProviderHost.ProviderHost;
+      const instance = yield* create({ serverUrl }, noHttp, false).pipe(
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          readOpenCodeTrialConfig: Effect.succeed(data),
+        }),
+      );
+      const refusalLogs: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "OpenCode trial admission refused.") {
+          refusalLogs.push(message[1]);
+        }
+      });
+      const error = yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("trial-thread"),
+          providerSessionId: ProviderSessionId.make("trial-session"),
+          modelSelection: {
+            instanceId: instance.instanceId,
+            model: "opencode-go/deepseek-v4.1-flash",
+            options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+          },
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        })
+        .pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })), Effect.flip);
+      assert(error._tag === "ProviderAdapterOpenSessionError");
+      assert(OpenCodeRuntime.isOpenCodeRuntimeError(error.cause));
+      assert.include(error.cause.detail, reason);
+      assert.deepStrictEqual(refusalLogs, loggedReason === null ? [] : [{ reason: loggedReason }]);
+    }).pipe(Effect.provide(layer)),
 );
 
 const openCode2Project = "/work/project-with-config";

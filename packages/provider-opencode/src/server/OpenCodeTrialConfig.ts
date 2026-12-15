@@ -1,4 +1,5 @@
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 const TrialCategory = Schema.Struct({
@@ -86,13 +87,14 @@ function validGlob(glob: string): boolean {
     );
 }
 
-export function eligibleTrialConfig(data: unknown, model: string) {
+export function checkTrialConfig(data: unknown, model: string) {
+  if (data === null) return Result.fail("config-unavailable" as const);
   const decoded = decode(data, { onExcessProperty: "error" });
-  if (Option.isNone(decoded)) return null;
+  if (Option.isNone(decoded)) return Result.fail("invalid-config" as const);
   const config = decoded.value;
+  if (config.killSwitch) return Result.fail("kill-switch" as const);
+  if (!config.enabled) return Result.fail("trials-disabled" as const);
   if (
-    !config.enabled ||
-    config.killSwitch ||
     new Set(config.enrolledProjects).size !== config.enrolledProjects.length ||
     new Set(config.extraProtectedPathGlobs).size !== config.extraProtectedPathGlobs.length ||
     !config.extraProtectedPathGlobs.every(validGlob) ||
@@ -100,7 +102,7 @@ export function eligibleTrialConfig(data: unknown, model: string) {
       ({ days, startHour, endHour }) => startHour >= endHour || new Set(days).size !== days.length,
     )
   )
-    return null;
+    return Result.fail("invalid-config" as const);
 
   const liveRates = new Map<string, number>();
   let admitted = false;
@@ -109,7 +111,7 @@ export function eligibleTrialConfig(data: unknown, model: string) {
     for (const [name, cell] of Object.entries(arm.categories)) {
       if (cell === undefined) continue;
       if (armName === "v4-pro" && (cell.variant === "low" || cell.retryVariant === "low"))
-        return null;
+        return Result.fail("invalid-config" as const);
       if (!cell.enabled) continue;
       if (
         name === "advisory-review" ||
@@ -117,15 +119,15 @@ export function eligibleTrialConfig(data: unknown, model: string) {
         cell.assignmentMode === "shadow-sequential" ||
         (cell.assignmentMode === "shadow" && !readOnly.has(name))
       )
-        return null;
+        return Result.fail("invalid-config" as const);
       if (!arm.enabled) continue;
       if (cell.assignmentMode === "live") {
         const rate = (liveRates.get(name) ?? 0) + cell.sampleRate;
-        if (rate > 1) return null;
+        if (rate > 1) return Result.fail("invalid-config" as const);
         liveRates.set(name, rate);
       }
       admitted ||= armName !== "v4-pro" && arm.model === model;
     }
   }
-  return admitted ? config : null;
+  return admitted ? Result.succeed(config) : Result.fail("model-not-admitted" as const);
 }

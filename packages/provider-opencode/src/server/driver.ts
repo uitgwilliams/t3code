@@ -18,6 +18,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -68,7 +69,7 @@ import {
   type ProbedOpenCode,
 } from "./versionProbe.ts";
 import * as OpenCodeServerOwner from "./OpenCodeServerOwner.ts";
-import { eligibleTrialConfig } from "./OpenCodeTrialConfig.ts";
+import { checkTrialConfig } from "./OpenCodeTrialConfig.ts";
 import * as OpenCodeTrialSandbox from "./OpenCodeTrialSandbox.ts";
 import * as OpenCode2Client from "./v2/OpenCode2Client.ts";
 import * as OpenCode2Server from "./v2/OpenCode2Server.ts";
@@ -446,16 +447,20 @@ export const OpenCodeDriver: ProviderDriver<
             detail: "OpenCode trials require a single worktree.",
           });
         }
-        const config = eligibleTrialConfig(
+        const admission = checkTrialConfig(
           yield* host.readOpenCodeTrialConfig ?? Effect.succeed(null),
           model,
         );
-        if (config === null) {
+        if (Result.isFailure(admission)) {
+          yield* Effect.logWarning("OpenCode trial admission refused.", {
+            reason: admission.failure,
+          });
           return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
             operation: "trialSandbox",
             detail: "The Router config does not admit this OpenCode trial model.",
           });
         }
+        const config = admission.success;
         const goKey = yield* readTrialGoKey(processEnv);
         if (goKey === undefined) {
           return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
