@@ -148,9 +148,15 @@ export const providerOptionDescriptors = (
 ): ReadonlyArray<ProviderOptionDescriptor> =>
   provider?.models.flatMap((model) => model.capabilities?.optionDescriptors ?? []) ?? [];
 
+const REVIEW_ROLE_GUIDANCE =
+  "Zero findings is a valid outcome; do not invent objections. On a first review, report all findings in one consolidated pass. On a recheck, focus on prior findings, changed code, affected dependencies, regressions, and a final safety sweep; any new blocking finding must state its impact and evidence, whether it existed on the prior commit or was introduced by the fix, and why it blocks this change. Record pre-existing defects separately as non-blocking unless material or safety-related.";
+
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
-  return input.role === undefined || input.role === "general"
-    ? input.task
-    : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+  if (input.role === undefined || input.role === "general") return input.task;
+  const header =
+    input.role === "review"
+      ? `Act as the review sub-agent for this task. ${REVIEW_ROLE_GUIDANCE}`
+      : `Act as the ${input.role} sub-agent for this task.`;
+  return `${header}\n\n${input.task}`;
 }
