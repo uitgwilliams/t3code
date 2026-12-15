@@ -65,7 +65,6 @@ import {
   type ServerProvider,
   type ServerProviderModel,
   ThreadId,
-  type TurnTokenUsage,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   orchestratorMcpThreadReadOnly,
@@ -1266,36 +1265,20 @@ function threadDetail(
   };
 }
 
-function runExecutedModel(
-  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
-  run: Pick<OrchestrationV2Run, "activeAttemptId"> | undefined,
-): string | null {
-  return run === undefined
-    ? null
-    : (latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId)?.model ?? null);
-}
-
-function runTurnTokenUsage(
-  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
-  run: Pick<OrchestrationV2Run, "activeAttemptId"> | undefined,
-): TurnTokenUsage | undefined {
-  return run === undefined
-    ? undefined
-    : latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId)?.turnTokenUsage;
-}
-
 function threadRun(
   projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
   run: OrchestrationV2Run,
 ): OrchestratorMcpThreadRun {
-  const executedModel = runExecutedModel(projection, run);
+  const { model: executedModel, turnTokenUsage } =
+    latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId) ?? {};
   return {
     runId: run.id,
     ordinal: run.ordinal,
     status: run.status,
     providerInstanceId: run.modelSelection.instanceId,
     model: run.modelSelection.model,
-    ...(executedModel === null ? {} : { executedModel }),
+    ...(executedModel === undefined ? {} : { executedModel }),
+    ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }),
     requestedAt: DateTime.formatIso(run.requestedAt),
     startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
     completedAt: run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
@@ -2310,10 +2293,10 @@ const make = Effect.gen(function* () {
         instanceId: task.providerInstanceId,
         model: task.model,
       };
-    const turnTokenUsage = runTurnTokenUsage(childControls, executionRun);
-    const usageLimits = (yield* loadProviders).find(
-      (provider) => provider.instanceId === modelSelection.instanceId,
-    )?.usageLimits;
+    const { model: executedModel, turnTokenUsage } =
+      latestProviderTurnForAttempt(childControls.providerTurns, executionRun?.activeAttemptId) ??
+      {};
+    // Provider turns have no account identity to match against the instance's cached limits.
     const result = {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -2328,9 +2311,8 @@ const make = Effect.gen(function* () {
       hasPendingChildRuns: hasPendingChildRuns(childControls, childRun),
       providerInstanceId: modelSelection.instanceId,
       model: modelSelection.model,
-      executedModel: runExecutedModel(childControls, executionRun),
+      executedModel: executedModel ?? null,
       ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }),
-      ...(usageLimits === undefined ? {} : { usageLimits }),
       options: modelSelection.options ?? [],
       summary: derivedResult,
       resultContextTransferId,
@@ -2531,6 +2513,7 @@ const make = Effect.gen(function* () {
       providerInstanceId: task.providerInstanceId,
       model: task.model,
       executedModel: task.executedModel ?? null,
+      ...(task.turnTokenUsage === undefined ? {} : { turnTokenUsage: task.turnTokenUsage }),
       options: task.modelSelection?.options ?? [],
       summary: task.result,
       resultContextTransferId: null,

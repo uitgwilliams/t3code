@@ -316,6 +316,7 @@ describe("orchestrator MCP toolkit", () => {
       );
       const cachedUsageLimits: NonNullable<ServerProvider["usageLimits"]> = {
         checkedAt: "2026-06-17T00:00:00.000Z",
+        credentialFingerprint: "account-a",
         windows: [
           {
             id: "session",
@@ -328,12 +329,26 @@ describe("orchestrator MCP toolkit", () => {
         ],
       };
       let usageLimitsRefreshes = 0;
+      let cachedAccount = "account-a";
       const layerProviderRegistry = Layer.effect(
         ProviderRegistry.ProviderRegistry,
         Effect.gen(function* () {
           const registry = yield* ProviderRegistry.ProviderRegistry;
           return ProviderRegistry.ProviderRegistry.of({
             ...registry,
+            getProviders: registry.getProviders.pipe(
+              Effect.map((providers) =>
+                providers.map((provider) =>
+                  cachedAccount === "account-a"
+                    ? provider
+                    : {
+                        ...provider,
+                        auth: { ...provider.auth, email: "account-b@example.com" },
+                        usageLimits: { ...cachedUsageLimits, credentialFingerprint: cachedAccount },
+                      },
+                ),
+              ),
+            ),
             refreshUsageLimits: (provider) =>
               Effect.sync(() => {
                 usageLimitsRefreshes += 1;
@@ -473,7 +488,7 @@ describe("orchestrator MCP toolkit", () => {
         expect(delegatedStart).not.toHaveProperty("childNodeId");
         expect(delegatedStart).not.toHaveProperty("options");
         expect(delegatedStart).not.toHaveProperty("turnTokenUsage");
-        expect(delegatedStart).toMatchObject({ usageLimits: cachedUsageLimits });
+        expect(delegatedStart).not.toHaveProperty("usageLimits");
         const fullDelegate = yield* invoke("delegate_task", { ...delegateArgs, detail: "full" });
         expect(fullDelegate.structuredContent).toMatchObject({
           taskId: delegatedStart.taskId,
@@ -481,8 +496,8 @@ describe("orchestrator MCP toolkit", () => {
           childRunId: delegatedStart.childRunId,
           childNodeId: delegatedStart.taskId,
           providerInstanceId: codexInstanceId,
-          usageLimits: cachedUsageLimits,
         });
+        expect(fullDelegate.structuredContent).not.toHaveProperty("usageLimits");
         yield* orchestrator
           .streamStoredEventsFrom({
             threadId: parentThreadId,
@@ -530,9 +545,19 @@ describe("orchestrator MCP toolkit", () => {
           latestTerminalSummary: null,
           latestTerminalResultContextTransferId: null,
           turnTokenUsage: expectedTurnTokenUsage,
-          usageLimits: cachedUsageLimits,
         });
+        expect(delegated).not.toHaveProperty("usageLimits");
         expect(delegated.resultContextTransferId).not.toBeNull();
+        cachedAccount = "account-b";
+        const statusAfterAccountSwitch = yield* invoke("task_status", {
+          taskId: delegated.taskId,
+          detail: "full",
+        });
+        expect(statusAfterAccountSwitch.structuredContent).toMatchObject({
+          taskId: delegated.taskId,
+          turnTokenUsage: expectedTurnTokenUsage,
+        });
+        expect(statusAfterAccountSwitch.structuredContent).not.toHaveProperty("usageLimits");
         expect(usageLimitsRefreshes).toBe(0);
         // Readers tolerate unknown keys on delegate_task / task_status results.
         yield* decodeDelegateTaskResult({
@@ -970,7 +995,6 @@ describe("orchestrator MCP toolkit", () => {
           latestTerminalRunId: queuedFollowup.runId,
           ...(latestSummary === null ? {} : { latestTerminalSummary: latestSummary }),
           turnTokenUsage: expectedTurnTokenUsage,
-          usageLimits: cachedUsageLimits,
         });
         expect(statusAgain.structuredContent).not.toHaveProperty("summary");
         expect(statusAgain.structuredContent).not.toHaveProperty("workState");
