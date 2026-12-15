@@ -56,6 +56,6 @@ Hold new and changed UI to that shape:
 
 Report only violations introduced by changed lines. Post each as a brief inline comment on the relevant line: name the rule, name the primitive or location the code should use instead, and stop. Do not comment on class ordering, aesthetic preference, or untouched legacy code, and do not demand cleanup outside the PR's scope.
 
-On a re-run after new commits, focus on prior findings, the newly changed lines, code they affect, and regressions, plus a final safety sweep; do not re-litigate settled lines. Any new blocking finding on a re-run must state its impact, evidence, whether it existed on the prior commit or was introduced by the new change, and why it blocks this PR. Put pre-existing defects outside the change in a separate non-blocking note unless material or safety-related.
+On a re-run after new commits, focus on prior findings, the newly changed lines, code they affect, and regressions, plus a final safety sweep; do not re-litigate settled lines. Any new blocking finding on a re-run must state its impact, evidence, whether it existed on the prior commit or was introduced by the new change, and why it blocks this PR. Do not report pre-existing issues on unchanged lines; keep the finding criteria, changed-lines scope, and exact `All clear` output defined here.
 
 When there are no findings, make the entire final response exactly `All clear` on one line with nothing else.
