@@ -220,7 +220,7 @@ type TerminalTurnStatus = Extract<
 
 type OpenCodeStepUsage = Pick<
   Extract<OpenCodePart, { readonly type: "step-finish" }>,
-  "id" | "tokens"
+  "id" | "tokens" | "cost"
 >;
 
 interface OpenCodeTurnTokenUsageAccumulator {
@@ -234,6 +234,7 @@ interface OpenCodeTurnTokenUsageAccumulator {
   cacheCreationTokens: number;
   outputTokens: number;
   reasoningTokens: number;
+  rawCostUsd: number | undefined;
   hasSubagents: boolean;
   complete: boolean;
   lastStep: OpenCodeStepUsage | null;
@@ -251,6 +252,7 @@ function makeOpenCodeTurnTokenUsageAccumulator(): OpenCodeTurnTokenUsageAccumula
     cacheCreationTokens: 0,
     outputTokens: 0,
     reasoningTokens: 0,
+    rawCostUsd: undefined,
     hasSubagents: false,
     complete: true,
     lastStep: null,
@@ -268,6 +270,9 @@ function accumulateOpenCodeStepUsage(
   accumulator.cacheCreationTokens += part.tokens.cache.write;
   accumulator.outputTokens += part.tokens.output + part.tokens.reasoning;
   accumulator.reasoningTokens += part.tokens.reasoning;
+  if (typeof part.cost === "number" && Number.isFinite(part.cost) && part.cost >= 0) {
+    accumulator.rawCostUsd = (accumulator.rawCostUsd ?? 0) + part.cost;
+  }
   accumulator.lastStep = part;
 }
 
@@ -1639,6 +1644,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                           outputTokens: turn.usage.outputTokens,
                           reasoningTokens: turn.usage.reasoningTokens,
                           hasSubagents: turn.usage.hasSubagents,
+                          ...(turn.usage.rawCostUsd === undefined
+                            ? {}
+                            : { rawCostUsd: turn.usage.rawCostUsd }),
                         },
                   ...openCodeContextUsage(turn.usage.lastStep, contextWindow, completedAt),
                 }),
@@ -3112,7 +3120,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               const steps =
                 usage.unresolvedStepsByMessageId.get(part.messageID) ??
                 new Map<string, OpenCodeStepUsage>();
-              steps.set(part.id, { id: part.id, tokens: part.tokens });
+              steps.set(part.id, { id: part.id, tokens: part.tokens, cost: part.cost });
               usage.unresolvedStepsByMessageId.set(part.messageID, steps);
             }
             return;

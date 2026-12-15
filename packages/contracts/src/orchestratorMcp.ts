@@ -55,6 +55,8 @@ import {
 import { ModelSelection } from "./modelSelection.ts";
 import { Project } from "./project.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { TurnTokenUsage } from "./providerRuntime.ts";
+import { ServerProviderUsageLimits } from "./providerUsageLimits.ts";
 
 const OrchestratorMcpPrompt = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
 const OrchestratorMcpTitle = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
@@ -302,6 +304,14 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   model: Schema.NullOr(Schema.String),
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
+  turnTokenUsage: Schema.optional(TurnTokenUsage).annotate({
+    description:
+      "Token usage reported by the provider for the child run's turn, when available. Optional rawCostUsd is provider-reported cost and NOT OpenCode Go allowance.",
+  }),
+  usageLimits: Schema.optional(ServerProviderUsageLimits).annotate({
+    description:
+      "Cached provider usageLimits snapshot (with checkedAt timestamp) for the child's provider instance from the provider registry; not live-refreshed.",
+  }),
   options: Schema.optional(Schema.Array(ProviderOptionSelection)),
   summary: Schema.NullOr(Schema.String),
   resultContextTransferId: Schema.NullOr(ContextTransferId),
@@ -655,6 +665,7 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
+  turnTokenUsage: Schema.optional(TurnTokenUsage),
   requestedAt: IsoDateTime,
   startedAt: Schema.NullOr(IsoDateTime),
   completedAt: Schema.NullOr(IsoDateTime),

@@ -42,6 +42,8 @@ function compactTask(
     ...(result.executedModel != null && result.executedModel !== result.model
       ? { executedModel: result.executedModel }
       : {}),
+    ...(result.turnTokenUsage === undefined ? {} : { turnTokenUsage: result.turnTokenUsage }),
+    ...(result.usageLimits === undefined ? {} : { usageLimits: result.usageLimits }),
     ...(summaryAlreadyRead
       ? { summaryAlreadyRead }
       : result.summary !== null

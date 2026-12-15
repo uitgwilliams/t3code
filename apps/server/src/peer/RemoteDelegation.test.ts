@@ -22,6 +22,7 @@ import {
   type ServerProvider,
   ThreadId,
   TurnItemId,
+  type TurnTokenUsage,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
@@ -134,6 +135,7 @@ interface BoxThread {
   readonly restart: Ref.Ref<{ readonly of: RunId; readonly reply: string } | null>;
   /** The model the provider there reported running the task's run. */
   readonly executedModel: Ref.Ref<string | null>;
+  readonly turnTokenUsage: Ref.Ref<TurnTokenUsage | undefined>;
   /** The run each wait asked for, in order. */
   readonly waitedFor: Ref.Ref<ReadonlyArray<RunId | undefined>>;
   /** The thread's run ends with a task of its own still running, whose result wakes it again. */
@@ -193,6 +195,7 @@ const makeBoxThread = Effect.gen(function* () {
     nestedRunId: yield* Ref.make(boxWakeRunId),
     restart: yield* Ref.make<{ readonly of: RunId; readonly reply: string } | null>(null),
     executedModel: yield* Ref.make<string | null>(null),
+    turnTokenUsage: yield* Ref.make<TurnTokenUsage | undefined>(undefined),
     waitedFor: yield* Ref.make<ReadonlyArray<RunId | undefined>>([]),
     nested: yield* Ref.make(false),
     nestedWaiting: yield* Deferred.make<void>(),
@@ -291,6 +294,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
       const status = yield* Ref.get(thread.status);
       const runless = yield* Ref.get(thread.runless);
       const model = yield* Ref.get(thread.executedModel);
+      const turnTokenUsage = yield* Ref.get(thread.turnTokenUsage);
       const sent = yield* Ref.get(thread.sent);
       const laterEnded = yield* Deferred.isDone(thread.laterFinished);
       return shell === null
@@ -311,9 +315,9 @@ const boxToolkitLayer = (thread: BoxThread) => {
                         },
                       ]),
                 ],
-            providerTurns: (model === null
+            providerTurns: (model === null && turnTokenUsage === undefined
               ? []
-              : [{ runAttemptId: "attempt:box", ordinal: 1, model }]) as never,
+              : [{ runAttemptId: "attempt:box", ordinal: 1, model, turnTokenUsage }]) as never,
           };
     });
   // One record per command id, as its receipt replays a repeat.
@@ -1636,26 +1640,38 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
       yield* linkTo(a.links, b, "full-access");
       yield* seedParent(a);
 
+      // A reply longer than one read, then a later run's reply on the same thread.
+      const long = "x".repeat(45_000);
+      yield* Ref.set(thread.reply, long);
+      yield* Ref.set(thread.laterReply, "Someone else asked a follow-up.");
+      yield* Ref.set(thread.executedModel, "gpt-5.4-mini");
+      const turnTokenUsage = {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        inputTokens: 31,
+        outputTokens: 7,
+        hasSubagents: false,
+      } satisfies TurnTokenUsage;
+      yield* Ref.set(thread.turnTokenUsage, turnTokenUsage);
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+
       const result = yield* a.call("delegate_task", {
         task: "Review the diff.",
         role: "review",
+        mode: "wait",
         target: { environmentId: box.environmentId },
         clientRequestId: "review-on-box",
       });
       expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      expect(result.structuredContent).toMatchObject({ status: "completed", turnTokenUsage });
+      expect(result.structuredContent).not.toHaveProperty("usageLimits");
       const { taskId } = result.structuredContent as { taskId: NodeId };
       // The role reaches the thread there, as it does a child here.
       expect(yield* Ref.get(thread.message)).toBe(
         taskPrompt({ task: "Review the diff.", role: "review" }),
       );
 
-      // A reply longer than one read, then a later run's reply on the same thread.
-      const long = "x".repeat(45_000);
-      yield* Ref.set(thread.reply, long);
-      yield* Ref.set(thread.laterReply, "Someone else asked a follow-up.");
-      yield* Ref.set(thread.executedModel, "gpt-5.4-mini");
-      yield* Ref.set(thread.status, "completed");
-      yield* Deferred.succeed(thread.finished, undefined);
       const task = yield* taskResult(a, taskId);
       expect(task?.status).toBe("completed");
       expect(task?.result).toBe(
@@ -1665,7 +1681,9 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
       expect(status.structuredContent).toMatchObject({
         status: "completed",
         executedModel: "gpt-5.4-mini",
+        turnTokenUsage,
       });
+      expect(status.structuredContent).not.toHaveProperty("usageLimits");
       // Every wait was for the run the launch started.
       const waits = yield* Ref.get(thread.waitedFor);
       expect(waits.length).toBeGreaterThan(0);

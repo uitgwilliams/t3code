@@ -4187,9 +4187,68 @@ it.layer(Layer.merge(McpProviderSessions.layer, NodeCrypto.layer))("OpenCode2 ad
             cachedInputTokens: 300,
             cacheCreationTokens: 2500,
             outputTokens: 40,
+            rawCostUsd: 0,
           },
         );
       }),
+  );
+
+  it.effect("sums step cost across steps into turnTokenUsage.rawCostUsd", () =>
+    Effect.gen(function* () {
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.step.started", {
+          sessionID: SESSION,
+          assistantMessageID: "msg_cost_1",
+          agent: "build",
+          model: { providerID: "opencode", id: "big-pickle", variant: "default" },
+          started: 1,
+        }),
+        event("session.step.ended", {
+          sessionID: SESSION,
+          assistantMessageID: "msg_cost_1",
+          finish: "tool-calls",
+          cost: 0.0125,
+          tokens: { input: 100, output: 20, reasoning: 0, cache: { read: 10, write: 0 } },
+        }),
+        event("session.step.started", {
+          sessionID: SESSION,
+          assistantMessageID: "msg_cost_2",
+          agent: "build",
+          model: { providerID: "opencode", id: "big-pickle", variant: "default" },
+          started: 2,
+        }),
+        event("session.step.ended", {
+          sessionID: SESSION,
+          assistantMessageID: "msg_cost_2",
+          finish: "stop",
+          cost: 0.025,
+          tokens: { input: 200, output: 30, reasoning: 5, cache: { read: 20, write: 0 } },
+        }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+      ]);
+      const turn = yield* runtime.events.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+        ),
+        Stream.runHead,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      const settled = Option.getOrUndefined(yield* Fiber.join(turn));
+      const usage =
+        settled?.type === "provider_turn.updated" ? settled.providerTurn.turnTokenUsage : undefined;
+      assert.deepInclude(usage, {
+        usageStatus: "complete",
+        inputTokens: 330,
+        cachedInputTokens: 30,
+        outputTokens: 55,
+        reasoningTokens: 5,
+      });
+      assert.closeTo(usage?.rawCostUsd ?? -1, 0.0375, 1e-12);
+    }),
   );
 
   const partialCatalog = {
