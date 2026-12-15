@@ -889,6 +889,7 @@ const stepTokenUsage = (step: Tokens, maxTokens: number | undefined, updatedAt: 
 interface TrialServer {
   readonly server: OpenCode2Server.OpenCode2Server["Service"];
   readonly sandbox: OpenCodeTrialSandbox.TrialSandbox;
+  readonly checkAdmission: Effect.Effect<void, OpenCodeRuntime.OpenCodeRuntimeError>;
   readonly enrolledProjects: ReadonlyArray<string>;
   readonly allowGeneral: boolean;
 }
@@ -2627,7 +2628,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         state.subagent === undefined &&
         initial.trial !== undefined
       ) {
-        const result = yield* initial.trial.sandbox.writeBack.pipe(Effect.result);
+        const result = yield* initial.trial.checkAdmission.pipe(
+          Effect.andThen(initial.trial.sandbox.writeBack),
+          Effect.result,
+        );
         if (Result.isFailure(result)) {
           terminal = {
             status: "failed",
@@ -5507,6 +5511,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         function* (turnInput) {
           yield* checkSelection(turnInput.modelSelection, turnInput.runtimePolicy.cwd);
           if (initial.trial !== undefined) {
+            yield* initial.trial.checkAdmission;
             if (
               turnInput.threadId !== input.threadId ||
               (!initial.trial.allowGeneral &&
@@ -5696,6 +5701,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             });
           }
           if (initial.trial !== undefined) {
+            yield* initial.trial.checkAdmission;
             yield* initial.trial.sandbox.checkInputs(
               steerInput.message.text,
               steerInput.message.attachments.map((attachment) => attachment.name),

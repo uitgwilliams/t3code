@@ -22,7 +22,6 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as P from "effect/Predicate";
-import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
@@ -48,7 +47,8 @@ import {
 } from "@t3tools/shared/model";
 import { parseSemver } from "@t3tools/shared/semver";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
-import { launchInput, type TrialLaunch } from "./OpenCodeTrialSandbox.ts";
+import { launchInput, trialServerArgs, type TrialLaunch } from "./OpenCodeTrialSandbox.ts";
+import { openTrialNetwork, TRIAL_CONTROL_PORT } from "./OpenCodeTrialNetwork.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 const OPENCODE_EMPTY_CONFIG_CONTENT = "{}";
 
@@ -619,9 +619,21 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     const trial = input.trialSandbox;
     const environment = input.environment;
 
-    const hostname = input.hostname ?? DEFAULT_HOSTNAME;
+    const hostname = trial ? DEFAULT_HOSTNAME : (input.hostname ?? DEFAULT_HOSTNAME);
+    const trialNetwork = trial
+      ? {
+          sandbox: trial,
+          network: yield* openTrialNetwork({
+            credential: trial.goCredential,
+            model: trial.model,
+            ...(input.port === undefined ? {} : { port: input.port }),
+          }).pipe(
+            Effect.mapError((cause) => ensureRuntimeError("trialSandbox", cause.detail, cause)),
+          ),
+        }
+      : undefined;
     const port =
-      input.port ??
+      (trial ? TRIAL_CONTROL_PORT : input.port) ??
       (yield* netService.findAvailablePort(0).pipe(
         Effect.mapError(
           (cause) =>
@@ -636,8 +648,12 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       input.timeoutMs ??
       resolveProviderProbeTimeoutMs("opencode", DEFAULT_OPENCODE_SERVER_TIMEOUT_MS, environment);
     const args = ["serve", `--hostname=${hostname}`, `--port=${port}`];
-    const launch = trial
-      ? { command: trial.command, args: [...trial.argv, ...args], unit: undefined }
+    const launch = trialNetwork
+      ? {
+          command: trialNetwork.sandbox.command,
+          args: trialServerArgs(trialNetwork.sandbox.argv, trialNetwork.network.directory, args),
+          unit: undefined,
+        }
       : yield* agentScope.wrap({
           command: input.binaryPath,
           args,
@@ -673,7 +689,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
             ? {
                 env: {},
                 extendEnv: false,
-                stdin: Stream.make(launchInput(Redacted.value(trial.goCredential), serverPassword)),
+                stdin: Stream.make(launchInput(serverPassword)),
               }
             : {
                 env: {
@@ -818,7 +834,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     yield* Ref.set(stdoutRef, null);
     yield* Ref.set(stderrRef, null);
 
-    const url = readyOption.value;
+    const url = trialNetwork?.network.url ?? readyOption.value;
     const version = yield* (
       input.verify?.(url) ??
       verifyOpenCodeServerVersion(

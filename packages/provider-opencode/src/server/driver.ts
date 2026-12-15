@@ -41,7 +41,7 @@ import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textG
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
 import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
-import { readOpenCodeGoUsageLimits, readTrialGoKey } from "./usageLimits.ts";
+import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
 import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
 import {
   checkOpenCodeProviderStatus,
@@ -431,6 +431,22 @@ export const OpenCodeDriver: ProviderDriver<
           }),
       ),
     );
+    const admitTrial = Effect.fn("OpenCodeDriver.admitTrial")(function* (model: string) {
+      const admission = checkTrialConfig(
+        yield* host.readOpenCodeTrialConfig ?? Effect.succeed(null),
+        model,
+      );
+      if (Result.isFailure(admission)) {
+        yield* Effect.logWarning("OpenCode trial admission refused.", {
+          reason: admission.failure,
+        });
+        return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+          operation: "trialSandbox",
+          detail: "The Router config does not admit this OpenCode trial model.",
+        });
+      }
+      return admission.success;
+    });
     const makeTrialServer: OpenCode2AdapterV2.MakeTrialServer = Effect.fn(
       "OpenCodeDriver.makeTrialServer",
     )(
@@ -447,22 +463,9 @@ export const OpenCodeDriver: ProviderDriver<
             detail: "OpenCode trials require a single worktree.",
           });
         }
-        const admission = checkTrialConfig(
-          yield* host.readOpenCodeTrialConfig ?? Effect.succeed(null),
-          model,
-        );
-        if (Result.isFailure(admission)) {
-          yield* Effect.logWarning("OpenCode trial admission refused.", {
-            reason: admission.failure,
-          });
-          return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
-            operation: "trialSandbox",
-            detail: "The Router config does not admit this OpenCode trial model.",
-          });
-        }
-        const config = admission.success;
-        const goKey = yield* readTrialGoKey(processEnv);
-        if (goKey === undefined) {
+        const config = yield* admitTrial(model);
+        const goKey = processEnv.OPENCODE_TRIAL_GO_API_KEY?.trim();
+        if (!goKey) {
           return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
             operation: "trialSandbox",
             detail: "OpenCode trials require a dedicated OpenCode Go API credential.",
@@ -472,12 +475,12 @@ export const OpenCodeDriver: ProviderDriver<
         const sandbox = yield* OpenCodeTrialSandbox.prepare({
           mode,
           cwd: policy.cwd,
+          ownedWorktree: policy.openCodeTrialWorktree,
           worktreesRoot: pathService.join(host.paths.baseDir, "worktrees"),
           binaryPath: effectiveConfig.binaryPath,
           model,
           environment: processEnv,
           extraProtectedPathGlobs: config.extraProtectedPathGlobs,
-          goCredential,
         });
         const server = yield* OpenCode2Server.make({
           binaryPath: effectiveConfig.binaryPath,
@@ -490,6 +493,21 @@ export const OpenCodeDriver: ProviderDriver<
         return {
           server,
           sandbox,
+          checkAdmission: admitTrial(model).pipe(
+            Effect.flatMap((current) =>
+              current.trialEpoch === config.trialEpoch &&
+              current.allowGeneral === config.allowGeneral &&
+              JSON.stringify(current.enrolledProjects) ===
+                JSON.stringify(config.enrolledProjects) &&
+              JSON.stringify(current.extraProtectedPathGlobs) ===
+                JSON.stringify(config.extraProtectedPathGlobs)
+                ? Effect.void
+                : new OpenCodeRuntime.OpenCodeRuntimeError({
+                    operation: "trialSandbox",
+                    detail: "The OpenCode trial policy changed during the session.",
+                  }),
+            ),
+          ),
           enrolledProjects: config.enrolledProjects,
           allowGeneral: config.allowGeneral,
         };

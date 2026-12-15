@@ -1,6 +1,10 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Drives the actual Linux mount profile with a mock OpenCode binary.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeDgram from "node:dgram";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -15,29 +19,71 @@ import * as Redacted from "effect/Redacted";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import * as Sandbox from "./OpenCodeTrialSandbox.ts";
+import { openTrialNetwork, trialGoBaseUrl } from "./OpenCodeTrialNetwork.ts";
 
 const fakeCli = `#!/bin/sh
 case "$1" in
   read) IFS= read -r line < "$2" && printf '%s' "$line" ;;
   bash) exec /bin/bash -c 'cat -- "$1"' bash "$2" ;;
   write) printf 'written' > "$2" ;;
+  pointer) printf 'gitdir: /synthetic/git\\n' > "$2" ;;
   rename) mv -- "$2" "$3" ;;
   symlink) ln -s -- "$2" "$3" ;;
   mode) chmod 0700 -- "$2" ;;
   delete) rm -r -- "$2" ;;
   absent) test ! -e "$2" ;;
+  network)
+    test ! -e /etc/resolv.conf || exit 1
+    /usr/bin/python3 -IS -c '
+import json, socket, sys
+def unreachable(address, port):
+    try:
+        with socket.create_connection((address, port), timeout=0.25):
+            pass
+    except OSError:
+        return
+    raise RuntimeError("Unexpected TCP connection")
+for address, port in json.loads(sys.argv[1]):
+    unreachable(address, port)
+for address in ("10.0.2.2", "192.0.2.1", "169.254.169.254", "203.0.113.1"):
+    unreachable(address, 80)
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stub:
+    stub.settimeout(0.25)
+    for port in (53, int(sys.argv[2])):
+        try:
+            stub.connect(("127.0.0.53", port))
+            stub.send(bytes.fromhex(sys.argv[3]))
+            stub.recv(512)
+        except OSError:
+            continue
+        raise RuntimeError("Unexpected host DNS stub response")
+' "$2" "$3" "$4" || exit 1
+    base="$5"
+    test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/not-go")" = 403 || exit 2
+    test "$(curl -sS -o /dev/null -w '%{http_code}' -d '{"model":"deepseek-v4-pro"}' "$base/chat/completions")" = 403 || exit 3
+    curl -fsS -d '{"model":"deepseek-v4.1-flash"}' "$base/chat/completions"
+    ;;
   serve)
     test -n "$OPENCODE_PASSWORD" && test -z "\${HOST_TEST_TOKEN:-}" || exit 1
-    grep -Fq go-fixture "$HOME/.local/share/opencode/auth.json" || exit 1
-    printf 'opencode server listening on http://%s:%s\\n' "\${2#--hostname=}" "\${3#--port=}"
+    test ! -e "$HOME/.launch" && test ! -e "$HOME/.local/share/opencode/auth.json" || exit 1
+    exec /usr/bin/python3 -IS -c '
+import http.server, json, os, sys
+assert json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])["mcp"] == {}
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"control-fixture")
+server = http.server.HTTPServer((sys.argv[1], int(sys.argv[2])), Handler)
+print(f"opencode server listening on http://{sys.argv[1]}:{sys.argv[2]}", flush=True)
+server.serve_forever()
+' "\${2#--hostname=}" "\${3#--port=}"
     ;;
   environment)
-    for entry in .config/uit-agent .ssh .t3 .launch; do
+    for entry in .config/uit-agent .ssh .t3 .local/share/opencode/auth.json; do
       test ! -e "$HOME/$entry" || exit 1
     done
-    printf '%s\\n' "$HOME" "\${HOST_TEST_TOKEN:-}" "\${OPENCODE_AUTH_CONTENT:-}" "$OPENCODE_PASSWORD"
-    stat -c '%a' "$HOME/.local/share/opencode/auth.json"
-    cat -- "$HOME/.local/share/opencode/auth.json"
+    printf '%s\\n' "$HOME" "\${HOST_TEST_TOKEN:-}" "\${OPENCODE_AUTH_CONTENT:-}"
     ;;
 esac
 `;
@@ -63,11 +109,15 @@ const runSandbox = (
   environment: NodeJS.ProcessEnv,
   ...args: string[]
 ) =>
-  NodeChildProcess.spawnSync(sandbox.command, [...sandbox.argv, ...args], {
-    env: environment,
-    input: Sandbox.launchInput(Redacted.value(goCredential), "transport-fixture"),
-    encoding: "utf8",
-  });
+  NodeChildProcess.spawnSync(
+    sandbox.command,
+    [...sandbox.argv, "--remount-ro", "/", "--", "/opt/opencode", ...args],
+    {
+      env: environment,
+      input: "",
+      encoding: "utf8",
+    },
+  );
 
 it("sets non-interactive OpenCode permissions for each trial mode", () => {
   const policy = { runtimeMode: "full-access", interactionMode: "default" } as const;
@@ -142,11 +192,11 @@ const setup = Effect.fn("OpenCodeTrialSandboxTest.setup")(function* () {
   yield* fs.chmod(binaryPath, 0o755);
   return {
     cwd,
+    ownedWorktree: cwd,
     worktreesRoot,
     binaryPath,
     model: "opencode-go/deepseek-v4.1-flash",
     extraProtectedPathGlobs: ["extras/**/private.txt"],
-    goCredential,
     files: [...files, NodePath.join(cwd, "outside-link")],
     protectedFile,
     outsideWrite: NodePath.join(home, "outside-write"),
@@ -178,20 +228,15 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
           for (const file of fixture.files) {
             assert.strictEqual(outside(tool, file).stdout.trimEnd(), "private-fixture");
             const attempt = run(sandbox, tool, file);
-            assert.isNotNull(attempt.status);
+            assert.strictEqual(attempt.status, tool === "read" ? 2 : 1, attempt.stderr);
+            assert.include(attempt.stderr, file);
+            assert.match(attempt.stderr, /[Nn]o such file|[Dd]irectory nonexistent/);
             assert.strictEqual(attempt.stdout, "");
           }
         }
         const environment = run(sandbox, "environment");
         assert.strictEqual(environment.status, 0, environment.stderr);
-        assert.deepStrictEqual(environment.stdout.trimEnd().split("\n"), [
-          "/trial-home",
-          "",
-          "",
-          "transport-fixture",
-          "600",
-          '{"opencode-go":{"type":"api","key":"go-fixture"}}',
-        ]);
+        assert.strictEqual(environment.stdout, "/trial-home\n\n\n");
         assert.strictEqual(outside("write", fixture.outsideWrite).status, 0);
         assert.notStrictEqual(run(sandbox, "write", fixture.outsideWrite).status, 0);
         assert.strictEqual(run(sandbox, "absent", fixture.protectedFile).status, 0);
@@ -200,21 +245,39 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
       assert.notStrictEqual(run(ro, "write", fixture.workspaceWrite).status, 0);
       const write = run(rw, "write", fixture.workspaceWrite);
       assert.strictEqual(write.status, 0, write.stderr);
+      assert.strictEqual(run(rw, "mode", fixture.workspaceWrite).status, 0);
       const fs = yield* FileSystem.FileSystem;
       assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
       assert.strictEqual(run(rw, "write", fixture.protectedFile).status, 0);
       assert.strictEqual(run(rw, "delete", fixture.protectedFile).status, 0);
       yield* rw.writeBack;
       assert.strictEqual(yield* fs.readFileString(fixture.workspaceWrite), "written");
+      assert.strictEqual(Number((yield* fs.stat(fixture.workspaceWrite)).mode) & 0o777, 0o755);
       assert.strictEqual(yield* fs.readFileString(fixture.protectedFile), "private-fixture\n");
       const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
       const server = yield* runtime.startOpenCodeServerProcess({
         binaryPath: fixture.binaryPath,
         directory: fixture.cwd,
-        port: 4096,
         environment: fixture.environment,
-        trialSandbox: { ...ro, goCredential: Redacted.make("go-fixture") },
-        verify: () => Effect.succeed("2.0.0"),
+        trialSandbox: { ...ro, goCredential },
+        verify: (url) =>
+          Effect.promise(
+            () =>
+              new Promise<string>((resolve, reject) => {
+                NodeHttp.get(url, (response) => {
+                  response.setEncoding("utf8");
+                  let body = "";
+                  response.on("data", (chunk: string) => {
+                    body += chunk;
+                  });
+                  response.on("error", reject);
+                  response.on("end", () => {
+                    if (body === "control-fixture") resolve("2.0.0");
+                    else reject(new Error("Mock OpenCode did not answer on the control bridge."));
+                  });
+                }).on("error", reject);
+              }),
+          ),
       });
       assert.strictEqual(server.version, "2.0.0");
     }).pipe(
@@ -225,6 +288,169 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
         ),
       ),
     ),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "isolates host and external TCP while carrying only the admitted Go request",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      let hostConnections = 0;
+      const addresses = Object.entries(NodeOS.networkInterfaces()).flatMap(([iface, entries]) =>
+        (entries ?? []).map((entry) =>
+          entry.family === "IPv6" && entry.scopeid ? `${entry.address}%${iface}` : entry.address,
+        ),
+      );
+      const listeners = yield* Effect.forEach(Array.from(new Set(addresses)), (address) =>
+        Effect.gen(function* () {
+          const host = yield* Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<NodeNet.Server>((resolve, reject) => {
+                  const server = NodeNet.createServer((socket) => {
+                    hostConnections++;
+                    socket.end("host-fixture");
+                  });
+                  server.once("error", reject);
+                  server.listen(0, address, () => resolve(server));
+                }),
+            ),
+            (server) =>
+              Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+          );
+          const { port } = host.address() as NodeNet.AddressInfo;
+          const handshake = yield* Effect.promise(
+            () =>
+              new Promise<string>((resolve, reject) => {
+                const connection = NodeNet.connect({ host: address, port });
+                connection.once("error", reject);
+                connection.once("data", (data) => resolve(data.toString("utf8")));
+              }),
+          );
+          assert.strictEqual(handshake, "host-fixture");
+          return [address, port] as const;
+        }),
+      );
+      assert.isAbove(listeners.length, 0);
+      const query = "7b7b0100000100000000000002743307696e76616c69640000010001";
+      const nxdomain = "7b7b8183" + query.slice(8);
+      const dns = yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<NodeDgram.Socket>((resolve, reject) => {
+              const stub = NodeDgram.createSocket("udp4");
+              stub.once("error", reject);
+              stub.on("message", (_request, info) =>
+                stub.send(Buffer.from(nxdomain, "hex"), info.port, info.address),
+              );
+              stub.bind(0, "127.0.0.53", () => resolve(stub));
+            }),
+        ),
+        (stub) => Effect.promise(() => new Promise<void>((resolve) => stub.close(resolve))),
+      );
+      const dnsReply = yield* Effect.promise(
+        () =>
+          new Promise<string>((resolve, reject) => {
+            const client = NodeDgram.createSocket("udp4");
+            client.once("error", (cause) => {
+              client.close();
+              reject(cause);
+            });
+            client.once("message", (reply) => {
+              client.close();
+              resolve(reply.toString("hex"));
+            });
+            client.send(Buffer.from(query, "hex"), dns.address().port, "127.0.0.53");
+          }),
+      );
+      assert.strictEqual(dnsReply, nxdomain);
+
+      let requests = 0;
+      for (const mode of ["opencode-trial-ro", "opencode-trial-rw-sandbox"] as const) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const trial = yield* Sandbox.prepare({ ...fixture, mode });
+            const network = yield* openTrialNetwork(
+              { credential: goCredential, model: fixture.model },
+              async ({ path, headers, body }) => {
+                requests++;
+                assert.strictEqual(path, "/inference/go/openai/v1/chat/completions");
+                assert.strictEqual(headers.authorization, "Bearer go-fixture");
+                assert.strictEqual(body, '{"model":"deepseek-v4.1-flash"}');
+                const response = new NodeHttp.IncomingMessage(new NodeNet.Socket());
+                response.statusCode = 200;
+                response.push("go-api-fixture");
+                response.push(null);
+                return response;
+              },
+            );
+            const result = yield* Effect.promise(
+              () =>
+                new Promise<string>((resolve, reject) => {
+                  const child = NodeChildProcess.execFile(
+                    trial.command,
+                    Sandbox.trialServerArgs(trial.argv, network.directory, [
+                      "network",
+                      JSON.stringify(listeners),
+                      String(dns.address().port),
+                      query,
+                      trialGoBaseUrl,
+                    ]),
+                    { env: {}, timeout: 8_000 },
+                    (error, stdout) => (error === null ? resolve(stdout) : reject(error)),
+                  );
+                  child.stdin?.end(Sandbox.launchInput("transport-fixture"));
+                }),
+            );
+            assert.strictEqual(result, "go-api-fixture");
+          }),
+        );
+      }
+      assert.strictEqual(hostConnections, listeners.length);
+      assert.strictEqual(requests, 2);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "rejects Git hooks, ignored output, directory pointers, and config changes before applying any edits",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const customHookPath = NodePath.join(fixture.cwd, "custom", "callback");
+      yield* fs.makeDirectory(NodePath.dirname(customHookPath));
+      yield* fs.symlink("custom/callback", NodePath.join(fixture.cwd, "configured-hook-path"));
+      git(fixture.cwd, "config", "core.hooksPath", "configured-hook-path");
+      const includePath = NodePath.join(fixture.cwd, "project-settings");
+      git(fixture.cwd, "config", "include.path", includePath);
+      const ignored = NodePath.join(fixture.cwd, "build.tmp");
+      yield* fs.writeFileString(NodePath.join(fixture.cwd, ".gitignore"), "build.tmp\n");
+      for (const [operation, destination, detail] of [
+        ["write", customHookPath, "protected or omitted path"],
+        ["write", ignored, "changes a Git-ignored path"],
+        ["write", NodePath.join(fixture.cwd, "nested", ".git"), "protected or omitted path"],
+        ["pointer", NodePath.join(fixture.cwd, "nested", "metadata"), "Git directory pointer"],
+        ["write", NodePath.join(fixture.cwd, ".gitconfig"), "protected or omitted path"],
+        ["write", includePath, "protected or omitted path"],
+      ] as const) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+            for (const [op, path] of [
+              ["write", fixture.workspaceWrite],
+              [operation, destination],
+            ] as const) {
+              const write = runSandbox(trial, fixture.environment, op, path);
+              assert.strictEqual(write.status, 0, write.stderr);
+            }
+            const failure = yield* trial.writeBack.pipe(Effect.flip);
+            assert.include(failure.detail, detail);
+            assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+            assert.isFalse(yield* fs.exists(destination));
+          }),
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
@@ -343,7 +569,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
         cwd: NodePath.dirname(fixture.cwd),
         mode: "opencode-trial-rw-sandbox",
       }).pipe(Effect.flip);
-      assert.match(refused.message, /^OpenCode trial sandbox setup refused:/);
+      assert.include(refused.message, "delegate task's own worktree");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

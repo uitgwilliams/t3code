@@ -9,6 +9,7 @@ import { assert, it } from "@effect/vitest";
 import {
   OPENCODE_TRIAL_SANDBOX_OPTION,
   ProviderInstanceId,
+  ProviderInstanceEnvironmentVariableName,
   ProviderSessionId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -74,11 +75,16 @@ const layer = Layer.mergeAll(
   Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, openCode2Runtime),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, enabled = true) =>
+const create = (
+  config: Partial<OpenCodeSettings>,
+  http: HttpClient.HttpClient,
+  enabled = true,
+  environment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] = [],
+) =>
   OpenCodeDriver.create({
     instanceId: ProviderInstanceId.make("opencode-test"),
     displayName: undefined,
-    environment: [],
+    environment,
     enabled,
     usageAccess: Effect.succeed(true),
     config: { ...OpenCodeDriver.defaultConfig(), ...config },
@@ -108,12 +114,57 @@ it.effect.each([
     data: { unexpected: "private-fixture" },
     loggedReason: "invalid-config",
   },
+  {
+    name: "only the ordinary OpenCode Go credential is available",
+    serverUrl: "",
+    reason: "require a dedicated OpenCode Go API credential",
+    data: {
+      schema: 1,
+      enabled: true,
+      killSwitch: false,
+      trialEpoch: "2026-12-w1",
+      enrolledProjects: [],
+      allowGeneral: true,
+      monthlyHeadroomStopPct: 85,
+      peakWindowsEt: [],
+      extraProtectedPathGlobs: [],
+      arms: {
+        flash: {
+          model: "opencode-go/deepseek-v4.1-flash",
+          enabled: true,
+          categories: {
+            mechanical: {
+              enabled: true,
+              variant: "low",
+              retryVariant: null,
+              assignmentMode: "live",
+              sampleRate: 0.1,
+              maxSameArmRetries: 0,
+              dailyCap: 1,
+            },
+          },
+        },
+      },
+    },
+    loggedReason: null,
+  },
 ])(
   "refuses an OpenCode trial before opening a server when $name",
   ({ serverUrl, reason, data, loggedReason }) =>
     Effect.gen(function* () {
       const host = yield* ProviderHost.ProviderHost;
-      const instance = yield* create({ serverUrl }, noHttp, false).pipe(
+      const instance = yield* create({ serverUrl }, noHttp, false, [
+        {
+          name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_AUTH_CONTENT"),
+          value: '{"opencode-go":{"type":"api","key":"ordinary-fixture"}}',
+          sensitive: true,
+        },
+        {
+          name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_TRIAL_GO_API_KEY"),
+          value: " ",
+          sensitive: true,
+        },
+      ]).pipe(
         Effect.provideService(ProviderHost.ProviderHost, {
           ...host,
           readOpenCodeTrialConfig: Effect.succeed(data),

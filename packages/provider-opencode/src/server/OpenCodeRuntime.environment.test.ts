@@ -45,6 +45,7 @@ describe("startOpenCodeServerProcess", () => {
               cwd,
               command: "/usr/bin/false",
               argv: [],
+              model: "opencode-go/deepseek-v4.1-flash",
               goCredential: Redacted.make("fixture"),
             },
           })

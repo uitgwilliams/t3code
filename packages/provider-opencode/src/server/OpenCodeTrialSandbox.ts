@@ -16,6 +16,12 @@ import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import {
+  trialGoBaseUrl,
+  trialNetworkBootstrap,
+  trialNetworkDirectory,
+  trialNetworkPython,
+} from "./OpenCodeTrialNetwork.ts";
 import { prepareWorktree, TrialWorkspaceError } from "./OpenCodeTrialWorktree.ts";
 
 const BWRAP = "/usr/bin/bwrap";
@@ -27,14 +33,10 @@ const isTrialMode = Schema.is(OpenCodeTrialSandboxMode);
 const bootstrap = [
   `exec 3<${LAUNCH_FILE}`,
   "IFS= read -r OPENCODE_PASSWORD <&3",
-  "IFS= read -r auth <&3",
   "exec 3<&-",
   `rm -- ${LAUNCH_FILE}`,
-  "umask 077",
-  'mkdir -p "$HOME/.local/share/opencode"',
-  'printf "%s" "$auth" > "$HOME/.local/share/opencode/auth.json"',
   'export OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD="$OPENCODE_PASSWORD"',
-  `exec ${SANDBOX_BINARY} "$@"`,
+  'exec "$@"',
 ].join("\n");
 
 export const trialSandboxOption = (selection: ModelSelection) =>
@@ -50,6 +52,12 @@ export function trialSandboxMode(selection: ModelSelection): OpenCodeTrialSandbo
 
 const protectedNames = [
   ".git",
+  ".gitconfig",
+  ".gitmodules",
+  "gitconfig",
+  "gitdir",
+  "commondir",
+  "config.worktree",
   ".github",
   ".opencode",
   ".claude",
@@ -71,6 +79,10 @@ const protectedNames = [
   "hooks-policy.json",
   "policies",
   "hooks",
+  ".githooks",
+  ".git-hooks",
+  ".husky",
+  ".vite-hooks",
   "migration",
   "migrations",
   "systemd",
@@ -172,6 +184,7 @@ export interface TrialSandbox {
   readonly mode: OpenCodeTrialSandboxMode;
   readonly cwd: string;
   readonly command: string;
+  readonly model: string;
   readonly argv: ReadonlyArray<string>;
   readonly checkInputs: (
     text: string,
@@ -180,7 +193,10 @@ export interface TrialSandbox {
   readonly writeBack: Effect.Effect<void, TrialWorkspaceError>;
 }
 
-export interface TrialLaunch extends Pick<TrialSandbox, "mode" | "cwd" | "command" | "argv"> {
+export interface TrialLaunch extends Pick<
+  TrialSandbox,
+  "mode" | "cwd" | "command" | "argv" | "model"
+> {
   readonly goCredential: Redacted.Redacted<string>;
 }
 
@@ -320,16 +336,21 @@ function taskInputs(cwd: string, isOmitted: (relative: string) => boolean) {
 export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (input: {
   readonly mode: OpenCodeTrialSandboxMode;
   readonly cwd: string | null;
+  readonly ownedWorktree: string | undefined;
   readonly worktreesRoot: string;
   readonly binaryPath: string;
   readonly model: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly extraProtectedPathGlobs: ReadonlyArray<string>;
-  readonly goCredential: Redacted.Redacted<string>;
 }) {
   if ((yield* HostProcess.Platform) !== "linux" || input.cwd === null) {
     return yield* new TrialSandboxError({
       detail: "OpenCode trials require a Linux task worktree.",
+    });
+  }
+  if (input.ownedWorktree !== input.cwd) {
+    return yield* new TrialSandboxError({
+      detail: "OpenCode trials require the delegate task's own worktree.",
     });
   }
   const executable = yield* resolveCommandPath(input.binaryPath, { env: input.environment });
@@ -337,6 +358,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
   const binary = yield* Effect.tryPromise({
     try: async () => {
       await NodeFSP.access(BWRAP, NodeFS.constants.X_OK);
+      await NodeFSP.access(trialNetworkPython, NodeFS.constants.X_OK);
       if (executable === null) throw new Error("The OpenCode executable could not be resolved.");
       const binary = await NodeFSP.realpath(executable);
       const root = await NodeFSP.realpath(input.worktreesRoot);
@@ -358,6 +380,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
           "/lib64",
           "/opt",
           SANDBOX_HOME,
+          trialNetworkDirectory,
         ].includes(top)
       ) {
         throw new Error("The trial cwd is not a managed task worktree.");
@@ -380,7 +403,6 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
   });
   const workspace = yield* prepareWorktree({
     cwd,
-    goCredential: input.goCredential,
     protectedPath: (path) => protectedPath(path, input.extraProtectedPathGlobs),
     writable: input.mode === "opencode-trial-rw-sandbox",
   });
@@ -388,14 +410,14 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
     mode: input.mode,
     cwd,
     command: BWRAP,
+    model: input.model,
     checkInputs: taskInputs(cwd, workspace.isOmitted),
     writeBack: input.mode === "opencode-trial-rw-sandbox" ? workspace.writeBack : Effect.void,
     argv: [
-      // Keep namespace and toolchain flags aligned with uit-router's bench/opencode/bench.py.
+      // Preserve the private network namespace when adopting changes to the bench mounts.
       "--unshare-all",
       "--unshare-user",
       "--disable-userns",
-      "--share-net",
       "--cap-drop",
       "ALL",
       "--new-session",
@@ -427,15 +449,6 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       "usr/lib64",
       "/lib64",
       "--ro-bind",
-      "/etc/ssl/certs/ca-certificates.crt",
-      "/etc/ssl/certs/ca-certificates.crt",
-      "--ro-bind",
-      "/etc/resolv.conf",
-      "/etc/resolv.conf",
-      "--ro-bind",
-      "/etc/nsswitch.conf",
-      "/etc/nsswitch.conf",
-      "--ro-bind",
       binary,
       SANDBOX_BINARY,
       input.mode === "opencode-trial-ro" ? "--ro-bind" : "--bind",
@@ -446,8 +459,6 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       "--file",
       "0",
       LAUNCH_FILE,
-      "--remount-ro",
-      "/",
       "--clearenv",
       ...Object.entries(trialEnvironment(input.model)).flatMap(([key, value]) => [
         "--setenv",
@@ -456,11 +467,6 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       ]),
       "--chdir",
       cwd,
-      "--",
-      "/bin/sh",
-      "-ec",
-      bootstrap,
-      "opencode-trial",
     ],
   } satisfies TrialSandbox;
 });
@@ -475,18 +481,46 @@ function trialEnvironment(model: string): Record<string, string> {
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_DISABLE_CLAUDE_CODE: "1",
     OPENCODE_DISABLE_FREE_MODELS: "1",
+    OPENCODE_DISABLE_MODELS_FETCH: "1",
     OPENCODE_CONFIG_CONTENT: JSON.stringify({
       instructions: [],
       plugin: [],
       mcp: {},
       enabled_providers: ["opencode-go"],
+      providers: {
+        "opencode-go": {
+          settings: { baseURL: trialGoBaseUrl, apiKey: "trial-proxy", encoding: "none" },
+        },
+      },
       model,
       small_model: model,
     }),
   };
 }
 
-export function launchInput(goKey: string, serverPassword: string): Uint8Array {
-  const auth = JSON.stringify({ "opencode-go": { type: "api", key: goKey } });
-  return new TextEncoder().encode(`${serverPassword}\n${auth}\n`);
-}
+export const trialServerArgs = (
+  sandbox: TrialSandbox["argv"],
+  networkDirectory: string,
+  args: ReadonlyArray<string>,
+) => [
+  ...sandbox,
+  "--bind",
+  networkDirectory,
+  trialNetworkDirectory,
+  "--remount-ro",
+  "/",
+  "--",
+  "/bin/sh",
+  "-ec",
+  bootstrap,
+  "opencode-trial",
+  trialNetworkPython,
+  "-IS",
+  "-c",
+  trialNetworkBootstrap,
+  SANDBOX_BINARY,
+  ...args,
+];
+
+export const launchInput = (serverPassword: string): Uint8Array =>
+  new TextEncoder().encode(`${serverPassword}\n`);

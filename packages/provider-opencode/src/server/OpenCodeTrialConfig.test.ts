@@ -44,6 +44,8 @@ it("requires a configured arm whose name and model match the G3 safeguard", () =
   for (const invalid of [
     {},
     { ...config, schema: 2 },
+    { ...config, enabled: "true" },
+    { ...config, arms: { flash: { ...arm, enabled: "true" } } },
     { ...config, unexpected: true },
     {
       ...config,
@@ -54,6 +56,15 @@ it("requires a configured arm whose name and model match the G3 safeguard", () =
     },
     { ...config, arms: { flash: { ...arm, model: `${flash}-free` } } },
     { ...config, arms: { flash: { ...arm, model: "opencode/deepseek-v4.1-flash" } } },
+    {
+      ...config,
+      arms: {
+        flash: {
+          ...arm,
+          categories: { research: { ...arm.categories.research, unexpected: true } },
+        },
+      },
+    },
   ]) {
     assert.deepStrictEqual(checkTrialConfig(invalid, flash), Result.fail("invalid-config"));
   }
