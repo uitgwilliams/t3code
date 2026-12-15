@@ -58,12 +58,13 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   const machineKindByEnvironmentId = useKnownEnvironmentMachineKinds();
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const identities = useEnvironmentIdentities();
+  const currentLocalEnvironmentId = primaryEnvironmentId ?? localEnvironmentId;
   const effectiveDefaultEnvironmentId =
     props.defaultEnvironmentId !== undefined
       ? props.defaultEnvironmentId
       : resolveDefaultEnvironmentId({
           configuredEnvironmentId: configuredDefaultEnvironmentId,
-          localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
+          localEnvironmentId: currentLocalEnvironmentId,
           connectedEnvironmentIds,
           machineKindByEnvironmentId,
           knownEnvironmentIds: identities.map((identity) => identity.environmentId),
@@ -76,7 +77,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
     : null;
   const visibleHosts = (props.hosts ?? []).filter(
     (host) =>
-      host.kind !== "server" && host.kind !== "laptop" && host.id !== effectiveDefaultEnvironmentId,
+      host.kind !== "server" &&
+      host.id !== currentLocalEnvironmentId &&
+      host.id !== effectiveDefaultEnvironmentId,
   );
   const hostIcons = visibleHosts.length ? (
     <span className="flex shrink-0 items-center gap-1">

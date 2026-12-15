@@ -2041,7 +2041,7 @@ it("hides a PM-folder thread's own working status while expanded with subagents"
       updatedAt: "2026-11-30T19:00:00.000Z",
     },
   });
-  const renderRow = (expanded: boolean) => (
+  const renderRow = (expandedWithVisibleSubagents: boolean) => (
     <TooltipProvider>
       <SharedTooltipProvider>
         <ul>
@@ -2049,17 +2049,13 @@ it("hides a PM-folder thread's own working status while expanded with subagents"
             {...makeRowProps(workingThread)}
             variant="folder"
             nested
-            nestedHub={{ kind: "project_thread", depth: 1 }}
+            nestedHub={{
+              kind: "project_thread",
+              depth: 1,
+              expandedWithVisibleSubagents,
+            }}
             leadRelated
             hideHostIcon
-            subagentDetails={{
-              expanded,
-              hasUnsettledSubthreads: true,
-              onToggle: vi.fn(),
-              summary: null,
-              inputSignatures: [],
-              viewedChildSignatures: [],
-            }}
           />
         </ul>
       </SharedTooltipProvider>
@@ -2071,5 +2067,4 @@ it("hides a PM-folder thread's own working status while expanded with subagents"
 
   await screen.rerender(renderRow(true));
   expect(screen.container.querySelector('[role="img"][aria-label="Working"]')).toBeNull();
-  expect(screen.container.querySelector("[data-sidebar-expand-toggle]")).not.toBeNull();
 });

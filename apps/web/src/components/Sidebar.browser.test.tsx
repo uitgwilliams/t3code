@@ -2745,6 +2745,41 @@ describe("PM sidebar hub", () => {
     expect(
       rowOf(parentWithCompletedChild).querySelector('[role="img"][aria-label="Working"]'),
     ).not.toBeNull();
+
+    // Interrupting the delegated worker leaves it awaiting settlement (idle aggregate state),
+    // so the expanded working parent must still suppress its own Working icon.
+    const interruptedChildSubagent = {
+      ...childSubagent,
+      runtime: null,
+      latestRun: {
+        runId: "run-432" as never,
+        status: "interrupted" as const,
+        requestedAt: "2026-11-30T18:58:00.000Z",
+        startedAt: "2026-11-30T18:58:00.000Z",
+        completedAt: "2026-11-30T18:59:30.000Z",
+        assistantMessageId: null,
+      },
+      updatedAt: "2026-11-30T18:59:30.000Z",
+    };
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      pm,
+      parentWithSubagent,
+      interruptedChildSubagent,
+      standaloneProjectThread,
+      parentWithCompletedChild,
+      completedInProcessChild,
+    ]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    expect(
+      rowOf(interruptedChildSubagent).querySelector('[data-testid="subagent-to-settle-chip"]'),
+    ).not.toBeNull();
+    expect(
+      rowOf(parentWithSubagent).querySelector('[role="img"][aria-label="Working"]'),
+    ).toBeNull();
   });
 
   it("renders General host sub-headers with 10-chat previews and dims the offline host", async () => {
@@ -3878,7 +3913,7 @@ describe("PM sidebar hub", () => {
     expect(generalToggle.lastElementChild?.textContent).toBe("");
     expect(generalToggle.querySelector("svg.lucide-folder")).toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
-    expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).toBeNull();
+    expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).not.toBeNull();
 
     const websiteFolder = folders[1]!;
     const websiteToggle = websiteFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
