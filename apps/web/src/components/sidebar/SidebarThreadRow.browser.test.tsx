@@ -206,8 +206,15 @@ function centerY(element: Element) {
   return rect.top + rect.height / 2;
 }
 
+async function useDesktopViewport() {
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  await page.viewport(1280, 800);
+  return { [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height) };
+}
+
 describe("SidebarThreadRow PM lead single-line layout", () => {
   it("renders a single-line PM row matching single-line thread height with corner provider badge, no duplicate provider icon, all summary counts, no subtitle line, and project in hover tooltip", async () => {
+    await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -1080,6 +1087,7 @@ describe("SidebarThreadRow project folder rows", () => {
         </ul>
       );
 
+      await using _viewport = await useDesktopViewport();
       await using screen = await render(renderRows(doneThread));
 
       const idleRow = screen.container.querySelector<HTMLElement>(

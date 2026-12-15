@@ -1,0 +1,1012 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>G3 Threads section: hierarchy options</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        color: #e4e4e7;
+        font:
+          14px/1.45 -apple-system,
+          BlinkMacSystemFont,
+          "SF Pro Text",
+          "Inter",
+          "Segoe UI",
+          sans-serif;
+        max-width: 728px;
+      }
+      h1 {
+        font-size: 19px;
+        margin: 0 0 4px;
+        font-weight: 600;
+      }
+      .lede {
+        color: #a1a1aa;
+        margin: 0 0 22px;
+      }
+      .grid {
+        display: flex;
+        flex-direction: column;
+        gap: 30px;
+      }
+      .pair {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+        align-items: flex-start;
+      }
+      .pair > div {
+        min-width: 0;
+      }
+      .col h2 {
+        font-size: 14px;
+        margin: 0 0 4px;
+        font-weight: 650;
+        color: #fafafa;
+      }
+      .col .why {
+        color: #a1a1aa;
+        font-size: 12.5px;
+        margin: 0 0 4px;
+        max-width: 700px;
+      }
+      .tag {
+        display: inline-block;
+        font-size: 10.5px;
+        padding: 1px 7px;
+        border-radius: 9px;
+        background: #27272a;
+        color: #c4c4cc;
+        margin-left: 6px;
+        vertical-align: 2px;
+      }
+      .tag.rec {
+        background: #16324f;
+        color: #9cc8ff;
+      }
+      .cap {
+        font-size: 11px;
+        color: #8b8b94;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        margin: 12px 0 6px;
+      }
+      .legend {
+        margin-top: 26px;
+        color: #a1a1aa;
+        font-size: 12.5px;
+      }
+      .legend b {
+        color: #e4e4e7;
+        font-weight: 600;
+      }
+
+      /* sidebar shell */
+      .sb {
+        --rh: 32px;
+        --fs: 13.5px;
+        width: 330px;
+        background: #18181b;
+        border: 1px solid #2a2a2e;
+        border-radius: 10px;
+        padding: 8px 8px 12px;
+        font-size: var(--fs);
+      }
+      .sb.phone {
+        --rh: 44px;
+        --fs: 15px;
+        width: 375px;
+        border-radius: 14px;
+        padding: 10px 10px 14px;
+      }
+      .sec {
+        color: #a1a1aa;
+        font-size: 12.5px;
+        padding: 6px 8px 4px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        height: var(--rh);
+        padding: 0 8px;
+        border-radius: 7px;
+        position: relative;
+        white-space: nowrap;
+      }
+      .row .t {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .chev {
+        width: 14px;
+        height: 14px;
+        flex: none;
+        fill: none;
+        stroke: #8b8b94;
+        stroke-width: 1.6;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .chevsp {
+        width: 14px;
+        flex: none;
+      }
+      .chat {
+        width: 18px;
+        height: 18px;
+        flex: none;
+        stroke: #d4d4d8;
+        stroke-width: 1.3;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .phone .chat {
+        width: 20px;
+        height: 20px;
+      }
+      .ring {
+        width: 15px;
+        height: 15px;
+        flex: none;
+        fill: none;
+        stroke: #60a5fa;
+        stroke-width: 1.4;
+        stroke-dasharray: 2.6 2.4;
+      }
+      .plogo {
+        width: 15px;
+        height: 15px;
+        flex: none;
+        fill: none;
+        stroke: #c4c4cc;
+        stroke-width: 1.1;
+        stroke-linejoin: round;
+      }
+      .folder {
+        width: 16px;
+        height: 16px;
+        flex: none;
+        fill: none;
+        stroke: #a1a1aa;
+        stroke-width: 1.3;
+        stroke-linejoin: round;
+      }
+      .time {
+        color: #a1a1aa;
+        font-size: 12px;
+        min-width: 24px;
+        text-align: right;
+        flex: none;
+      }
+      .phone .time {
+        font-size: 13px;
+      }
+      .top .t,
+      .kid .t {
+        color: #f4f4f5;
+      }
+      .sel {
+        background: #2c2c31;
+        box-shadow: inset 0 0 0 1px #3f3f46;
+      }
+      .sel .t {
+        font-weight: 600;
+        color: #fff;
+      }
+      .kids {
+        position: relative;
+      }
+
+      /* CURRENT (recreated) */
+      .cur .grp .t {
+        color: #e4e4e7;
+      }
+      .cur .grp .chev {
+        margin-right: 6px;
+      }
+      .cur .kids,
+      .cur .gbody {
+        margin-left: 21px;
+        border-left: 1.5px solid #3a3a40;
+        padding-left: 6px;
+      }
+      .cur .kid {
+        padding-left: 10px;
+      }
+      .cur .gbody .lone {
+        padding-left: 30px;
+      }
+      .cur .gbody .lone .chevsp {
+        display: none;
+      }
+
+      /* OPTION A: section labels, threads flush, one indent for delegates */
+      .a .grp {
+        height: 28px;
+        margin-top: 10px;
+        gap: 6px;
+        color: #a1a1aa;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+      }
+      .a .grp:first-of-type {
+        margin-top: 2px;
+      }
+      .a .grp .t {
+        flex: none;
+      }
+      .a .grp .chev {
+        width: 11px;
+        height: 11px;
+        stroke: #8b8b94;
+      }
+      .a .grp .cnt {
+        color: #8b8b94;
+        font-weight: 500;
+        letter-spacing: 0;
+      }
+      .a .grp .cnt::before {
+        content: "\00b7\00a0";
+      }
+      .a .grp .rule {
+        flex: 1;
+        height: 1px;
+        background: #34343a;
+        margin-left: 4px;
+      }
+      .phone.a .grp {
+        height: 44px;
+        font-size: 12px;
+        margin-top: 4px;
+      }
+      .a .kids {
+        margin-left: 37px;
+        border-left: 1.5px solid #3a3a40;
+        padding-left: 2px;
+      }
+      .phone.a .kids {
+        margin-left: 39px;
+      }
+      .a .kid .t {
+        color: #d4d4d8;
+      }
+
+      /* OPTION B: folder headers, two guide lines */
+      .b .grp {
+        gap: 7px;
+        margin-top: 4px;
+      }
+      .b .grp .t {
+        color: #f4f4f5;
+        font-weight: 600;
+      }
+      .b .grp .cnt {
+        color: #a1a1aa;
+        font-size: 11.5px;
+        background: #26262b;
+        border-radius: 8px;
+        padding: 0 7px;
+        line-height: 18px;
+      }
+      .b .gbody {
+        margin-left: 36px;
+        border-left: 1.5px solid #3f3f46;
+        padding-left: 2px;
+      }
+      .phone.b .gbody {
+        margin-left: 38px;
+      }
+      .b .kids {
+        margin-left: 36px;
+        border-left: 1.5px dashed #4a4a52;
+        padding-left: 2px;
+      }
+      .phone.b .kids {
+        margin-left: 37px;
+      }
+      .b .top .chev {
+        width: 12px;
+        height: 12px;
+      }
+      .b .kid .t {
+        color: #d4d4d8;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Threads section: telling groups, threads and delegates apart</h1>
+    <p class="lede">
+      Problem: project group headers, top-level threads and delegate children look like two levels.
+      Each option shows the same rows: selected thread (Nanit - 344096), running rows (dashed blue
+      ring, static), a lone thread (PG Automation) aligned as a normal top-level row, and a
+      collapsed group with a count (Clients &middot; 4).
+    </p>
+    <div class="grid">
+      <div class="col">
+        <h2>Current (recreated)<span class="tag">Reference</span></h2>
+        <p class="why">
+          Group headers and threads share weight, size and chevrons, so &ldquo;General&rdquo; reads
+          like a thread. The lone &ldquo;PG Automation&rdquo; gets a child guide line.
+        </p>
+        <div class="pair">
+          <div>
+            <div class="cap">Desktop sidebar, 330px</div>
+            <div class="sb cur">
+              <div class="sec">Threads</div>
+              <div class="row grp">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                ><span class="t">General</span>
+              </div>
+              <div class="gbody0">
+                <div class="row top sel">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">Nanit - 344096</span><span class="time">3m</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">Nanit current filters, delegates and review notes</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">3m</span>
+                  </div>
+                </div>
+                <div class="row top">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">CJP Mac Deployment Review</span><span class="time">6m</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">CJP Mac onboarding: Addigy enrollment</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">5m</span>
+                  </div>
+                </div>
+                <div class="row top">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">Medpanel 342834</span><span class="time">22h</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">Pax8 PAX30644773 read-only check</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">now</span>
+                  </div>
+                </div>
+              </div>
+              <div class="row grp">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                ><span class="t">UIT Rollout Automation</span>
+              </div>
+              <div class="gbody">
+                <div class="row top lone">
+                  <span class="chevsp"></span
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#26262b" />
+                    <path
+                      d="M11 15.4l2-4.6 2 4.6"
+                      fill="none"
+                      stroke="#5b8cff"
+                      stroke-width="1.3"
+                    />
+                    <path d="M12.2 15.4h1.6" stroke="#f0883e" stroke-width="1.1" /></svg
+                  ><span class="t">PG Automation</span
+                  ><svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                  ><span class="time">now</span>
+                </div>
+              </div>
+              <div class="row grp">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" /></svg
+                ><span class="t">Clients</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="col">
+        <h2>Option A: section labels<span class="tag rec">Recommended</span></h2>
+        <p class="why">
+          Groups become small uppercase labels with a count and a hairline, so they read as
+          dividers, not rows. Threads sit flush under them and only delegates indent, so the three
+          levels are three different kinds of thing.
+        </p>
+        <div class="pair">
+          <div>
+            <div class="cap">Desktop sidebar, 330px</div>
+            <div class="sb a">
+              <div class="sec">Threads</div>
+              <div class="row grp" role="button" aria-expanded="true">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                ><span class="t">General</span><span class="cnt">3</span><span class="rule"></span>
+              </div>
+              <div class="gbody">
+                <div class="row top sel">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">Nanit - 344096</span><span class="time">3m</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">Nanit current filters, delegates and review notes</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">3m</span>
+                  </div>
+                </div>
+                <div class="row top">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">CJP Mac Deployment Review</span><span class="time">6m</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">CJP Mac onboarding: Addigy enrollment</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">5m</span>
+                  </div>
+                </div>
+                <div class="row top">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">Medpanel 342834</span><span class="time">22h</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">Pax8 PAX30644773 read-only check</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">now</span>
+                  </div>
+                </div>
+              </div>
+              <div class="row grp" role="button" aria-expanded="true">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                ><span class="t">UIT Rollout Automation</span><span class="cnt">1</span
+                ><span class="rule"></span>
+              </div>
+              <div class="gbody">
+                <div class="row top lone">
+                  <span class="chevsp"></span
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#26262b" />
+                    <path
+                      d="M11 15.4l2-4.6 2 4.6"
+                      fill="none"
+                      stroke="#5b8cff"
+                      stroke-width="1.3"
+                    />
+                    <path d="M12.2 15.4h1.6" stroke="#f0883e" stroke-width="1.1" /></svg
+                  ><span class="t">PG Automation</span
+                  ><svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                  ><span class="time">now</span>
+                </div>
+              </div>
+              <div class="row grp" role="button" aria-expanded="false">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" /></svg
+                ><span class="t">Clients</span><span class="cnt">4</span><span class="rule"></span>
+              </div>
+            </div>
+          </div>
+          <div>
+            <div class="cap">Phone, 375px viewport, 44px rows</div>
+            <div class="sb a phone">
+              <div class="sec">Threads</div>
+              <div class="row grp" role="button" aria-expanded="true">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                ><span class="t">General</span><span class="cnt">3</span><span class="rule"></span>
+              </div>
+              <div class="gbody">
+                <div class="row top sel">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">Nanit - 344096</span><span class="time">3m</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">Nanit current filters, delegates and review notes</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">3m</span>
+                  </div>
+                </div>
+                <div class="row top">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">CJP Mac Deployment Review</span><span class="time">6m</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">CJP Mac onboarding: Addigy enrollment</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">5m</span>
+                  </div>
+                </div>
+                <div class="row top">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">Medpanel 342834</span><span class="time">22h</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">Pax8 PAX30644773 read-only check</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">now</span>
+                  </div>
+                </div>
+              </div>
+              <div class="row grp" role="button" aria-expanded="true">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                ><span class="t">UIT Rollout Automation</span><span class="cnt">1</span
+                ><span class="rule"></span>
+              </div>
+              <div class="gbody">
+                <div class="row top lone">
+                  <span class="chevsp"></span
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#26262b" />
+                    <path
+                      d="M11 15.4l2-4.6 2 4.6"
+                      fill="none"
+                      stroke="#5b8cff"
+                      stroke-width="1.3"
+                    />
+                    <path d="M12.2 15.4h1.6" stroke="#f0883e" stroke-width="1.1" /></svg
+                  ><span class="t">PG Automation</span
+                  ><svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                  ><span class="time">now</span>
+                </div>
+              </div>
+              <div class="row grp" role="button" aria-expanded="false">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" /></svg
+                ><span class="t">Clients</span><span class="cnt">4</span><span class="rule"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="col">
+        <h2>Option B: folder tree</h2>
+        <p class="why">
+          Groups keep a folder icon and bold name; every thread under a group gets one indent with a
+          solid guide, and delegates get a second, deeper indent with a dashed guide. Clear tree,
+          but costs ~36px of title width.
+        </p>
+        <div class="pair">
+          <div>
+            <div class="cap">Desktop sidebar, 330px</div>
+            <div class="sb b">
+              <div class="sec">Threads</div>
+              <div class="row grp" role="button" aria-expanded="true">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                ><svg class="folder" viewBox="0 0 16 16">
+                  <path
+                    d="M1.8 4.2a1 1 0 011-1h3.4l1.5 1.6h5.5a1 1 0 011 1v6.6a1 1 0 01-1 1H2.8a1 1 0 01-1-1z"
+                  /></svg
+                ><span class="t">General</span><span class="cnt">3</span>
+              </div>
+              <div class="gbody">
+                <div class="row top sel">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">Nanit - 344096</span><span class="time">3m</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">Nanit current filters, delegates and review notes</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">3m</span>
+                  </div>
+                </div>
+                <div class="row top">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">CJP Mac Deployment Review</span><span class="time">6m</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">CJP Mac onboarding: Addigy enrollment</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">5m</span>
+                  </div>
+                </div>
+                <div class="row top">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">Medpanel 342834</span><span class="time">22h</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">Pax8 PAX30644773 read-only check</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">now</span>
+                  </div>
+                </div>
+              </div>
+              <div class="row grp" role="button" aria-expanded="true">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                ><svg class="folder" viewBox="0 0 16 16">
+                  <path
+                    d="M1.8 4.2a1 1 0 011-1h3.4l1.5 1.6h5.5a1 1 0 011 1v6.6a1 1 0 01-1 1H2.8a1 1 0 01-1-1z"
+                  /></svg
+                ><span class="t">UIT Rollout Automation</span><span class="cnt">1</span>
+              </div>
+              <div class="gbody">
+                <div class="row top lone">
+                  <span class="chevsp"></span
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#26262b" />
+                    <path
+                      d="M11 15.4l2-4.6 2 4.6"
+                      fill="none"
+                      stroke="#5b8cff"
+                      stroke-width="1.3"
+                    />
+                    <path d="M12.2 15.4h1.6" stroke="#f0883e" stroke-width="1.1" /></svg
+                  ><span class="t">PG Automation</span
+                  ><svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                  ><span class="time">now</span>
+                </div>
+              </div>
+              <div class="row grp" role="button" aria-expanded="false">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" /></svg
+                ><svg class="folder" viewBox="0 0 16 16">
+                  <path
+                    d="M1.8 4.2a1 1 0 011-1h3.4l1.5 1.6h5.5a1 1 0 011 1v6.6a1 1 0 01-1 1H2.8a1 1 0 01-1-1z"
+                  /></svg
+                ><span class="t">Clients</span><span class="cnt">4</span>
+              </div>
+            </div>
+          </div>
+          <div>
+            <div class="cap">Phone, 375px viewport, 44px rows</div>
+            <div class="sb b phone">
+              <div class="sec">Threads</div>
+              <div class="row grp" role="button" aria-expanded="true">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                ><svg class="folder" viewBox="0 0 16 16">
+                  <path
+                    d="M1.8 4.2a1 1 0 011-1h3.4l1.5 1.6h5.5a1 1 0 011 1v6.6a1 1 0 01-1 1H2.8a1 1 0 01-1-1z"
+                  /></svg
+                ><span class="t">General</span><span class="cnt">3</span>
+              </div>
+              <div class="gbody">
+                <div class="row top sel">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">Nanit - 344096</span><span class="time">3m</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">Nanit current filters, delegates and review notes</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">3m</span>
+                  </div>
+                </div>
+                <div class="row top">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">CJP Mac Deployment Review</span><span class="time">6m</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">CJP Mac onboarding: Addigy enrollment</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">5m</span>
+                  </div>
+                </div>
+                <div class="row top">
+                  <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#2a2a2e" />
+                    <circle cx="13" cy="13" r="2.6" fill="#e07a52" />
+                    <path
+                      d="M13 10.9v4.2M10.9 13h4.2M11.5 11.5l3 3M14.5 11.5l-3 3"
+                      stroke="#2a2a2e"
+                      stroke-width=".7"
+                    /></svg
+                  ><span class="t">Medpanel 342834</span><span class="time">22h</span>
+                </div>
+                <div class="kids">
+                  <div class="row kid">
+                    <svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                    ><span class="t">Pax8 PAX30644773 read-only check</span
+                    ><svg class="plogo" viewBox="0 0 16 16">
+                      <path
+                        d="M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9z M8 1.8v6.2 M13.4 4.9L8 8 M2.6 4.9L8 8 M8 8v6.2"
+                      /></svg
+                    ><span class="time">now</span>
+                  </div>
+                </div>
+              </div>
+              <div class="row grp" role="button" aria-expanded="true">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg
+                ><svg class="folder" viewBox="0 0 16 16">
+                  <path
+                    d="M1.8 4.2a1 1 0 011-1h3.4l1.5 1.6h5.5a1 1 0 011 1v6.6a1 1 0 01-1 1H2.8a1 1 0 01-1-1z"
+                  /></svg
+                ><span class="t">UIT Rollout Automation</span><span class="cnt">1</span>
+              </div>
+              <div class="gbody">
+                <div class="row top lone">
+                  <span class="chevsp"></span
+                  ><svg class="chat" viewBox="0 0 17 17">
+                    <path
+                      d="M8 2.2c3.4 0 6 2.1 6 4.8 0 .7-.2 1.4-.5 2M8 2.2C4.6 2.2 2 4.3 2 7c0 1.3.6 2.4 1.6 3.3L3 13l2.8-1.3c.6.2 1.3.3 2 .3"
+                      fill="none"
+                    />
+                    <rect x="9.5" y="9.5" width="7" height="7" rx="2" fill="#26262b" />
+                    <path
+                      d="M11 15.4l2-4.6 2 4.6"
+                      fill="none"
+                      stroke="#5b8cff"
+                      stroke-width="1.3"
+                    />
+                    <path d="M12.2 15.4h1.6" stroke="#f0883e" stroke-width="1.1" /></svg
+                  ><span class="t">PG Automation</span
+                  ><svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /></svg
+                  ><span class="time">now</span>
+                </div>
+              </div>
+              <div class="row grp" role="button" aria-expanded="false">
+                <svg class="chev" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" /></svg
+                ><svg class="folder" viewBox="0 0 16 16">
+                  <path
+                    d="M1.8 4.2a1 1 0 011-1h3.4l1.5 1.6h5.5a1 1 0 011 1v6.6a1 1 0 01-1 1H2.8a1 1 0 01-1-1z"
+                  /></svg
+                ><span class="t">Clients</span><span class="cnt">4</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="legend">
+      <b>Levels.</b> 1 project group, 2 top-level thread (chat icon + provider badge, chevron when
+      it has delegates), 3 delegate child (status ring + provider logo). <b>Contrast</b> on #18181b:
+      titles #f4f4f5 about 17:1, delegate titles #d4d4d8 about 13:1, labels and times #a1a1aa about
+      7:1, counts #8b8b94 about 5.3:1. <b>Phone</b>: every row and group header is 44px tall. No
+      animation anywhere; the running ring is a static dashed stroke.
+    </p>
+  </body>
+</html>

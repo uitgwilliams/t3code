@@ -1,6 +1,6 @@
 import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import appCss from "../../index.css?inline";
@@ -51,8 +51,15 @@ function centerY(element: Element) {
   return rect.top + rect.height / 2;
 }
 
+async function useViewport(width: number, height: number) {
+  const previous = { width: window.innerWidth, height: window.innerHeight };
+  await page.viewport(width, height);
+  return { [Symbol.asyncDispose]: () => page.viewport(previous.width, previous.height) };
+}
+
 describe("SidebarProjectFolderHeader single-line layout", () => {
-  it("renders a single line with the name and no age, bare count, or leading spacer", async () => {
+  it("renders a section label with count, hairline, and single-line height on desktop and 44px on phone", async () => {
+    await using _desktop = await useViewport(1280, 800);
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -102,15 +109,18 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     // No second-line subtitle copy ("2 threads · newest 12m").
     expect(button.textContent).not.toMatch(/threads?\s*·\s*newest/i);
     expect(button.textContent).not.toMatch(/\b2 threads\b/i);
-    // Single-line height (matches normal 32px row).
-    expect(button.getBoundingClientRect().height).toBeLessThanOrEqual(36);
+    // Section label height (28px on desktop) and uppercase styling.
+    expect(button.getBoundingClientRect().height).toBeLessThanOrEqual(32);
+    expect(getComputedStyle(button).textTransform).toBe("uppercase");
     // No folder icon on regular project folders.
     expect(button.querySelector(".lucide-folder")).toBeNull();
     // Local host icon is omitted.
     expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
 
     const name = screen.getByText("uit-gwserver-setup", { exact: true }).element();
-    expect(button.textContent?.trim()).toBe("uit-gwserver-setup");
+    const count = screen.getByTestId("sidebar-project-folder-count").element();
+    expect(count.textContent).toContain("2");
+    expect(screen.getByTestId("sidebar-project-folder-rule").element()).not.toBeNull();
     const rings = screen.getByTestId("sidebar-project-folder-summary").element();
     expect(rings.querySelector('[data-aggregate-kind="needsInput"]')).not.toBeNull();
     const ringsBeforeHover = rings.getBoundingClientRect().left;
@@ -123,9 +133,14 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     expect(
       name.getBoundingClientRect().left - chevron.getBoundingClientRect().right,
     ).toBeLessThanOrEqual(7);
+
+    // Phone viewport (375px): group header is at least 44px tall.
+    await using _phone = await useViewport(375, 812);
+    expect(button.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
   });
 
   it("omits only the local host icon regardless of kind and shows every non-local host", async () => {
+    await using _desktop = await useViewport(1280, 800);
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -185,7 +200,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     expect(remoteHost.getBoundingClientRect().right).toBeLessThanOrEqual(
       name.getBoundingClientRect().left + 1,
     );
-    expect(button.textContent?.trim()).toBe("mac-app");
+    expect(screen.getByTestId("sidebar-project-folder-count").element().textContent).toContain("1");
 
     // When the client runs locally against a laptop, omit that local laptop and show all remote hosts including servers.
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(laptopEnv);
@@ -347,7 +362,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     expect(button.querySelector(".lucide-folder")).toBeNull();
     expect(button.textContent).toContain("General");
     expect(button.textContent).not.toContain("12m");
-    expect(button.textContent).not.toContain("1");
+    expect(screen.getByTestId("sidebar-project-folder-count").element().textContent).toContain("1");
     expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
     const remoteHost = button.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
     expect(remoteHost).not.toBeNull();
@@ -387,7 +402,8 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     );
   });
 
-  it("omits the blank leading slot and leaves no trailing gap after the last thread", async () => {
+  it("omits the blank leading slot and separates subsequent groups with top margin", async () => {
+    await using _desktop = await useViewport(1280, 800);
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -486,10 +502,10 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
       lastThreadLi.getBoundingClientRect().left,
     );
 
-    // No extra vertical trailing gap between the last thread and the next group beyond list gap-px.
+    // Subsequent section labels carry top separation above the hairline header.
     const trailingGap =
       nextFolderLi.getBoundingClientRect().top - lastThreadLi.getBoundingClientRect().bottom;
-    expect(trailingGap).toBeLessThanOrEqual(2);
-    expect(trailingGap).toBeGreaterThanOrEqual(0);
+    expect(trailingGap).toBeGreaterThanOrEqual(8);
+    expect(trailingGap).toBeLessThanOrEqual(14);
   });
 });

@@ -171,7 +171,7 @@ function measureAvailableRingsWidth(ringsEl: HTMLElement, minTitleWidthPx?: numb
   let visibleChildCount = 0;
 
   for (const child of titleSlot.children) {
-    if (!(child instanceof HTMLElement)) continue;
+    if (!(child instanceof HTMLElement) || child.hasAttribute("data-aggregate-filler")) continue;
     visibleChildCount += 1;
     const titleEl = child.matches("[data-aggregate-title]")
       ? child

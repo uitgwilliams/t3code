@@ -15,7 +15,10 @@ import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { SidebarAggregateRings } from "./SidebarAggregateRings";
-import { summarizeThreadStatusesForAggregate } from "./sidebarAggregateRings.logic";
+import {
+  hasAnyAggregateRingCounts,
+  summarizeThreadStatusesForAggregate,
+} from "./sidebarAggregateRings.logic";
 
 /** The folder's sidebar tree row; its thread rows name it as their parent. */
 export function sidebarFolderRowId(projectKey: string) {
@@ -28,6 +31,7 @@ export function sidebarFolderRowId(projectKey: string) {
 export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHeader(props: {
   group: SidebarProjectSnapshot;
   collapsed: boolean;
+  isFirst?: boolean;
   leadMissing?: boolean;
   newThreadDisabled?: boolean;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
@@ -50,6 +54,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   const collapsedAggregate = collapsed
     ? summarizeThreadStatusesForAggregate(allThreads, { localLastVisitedAtById })
     : null;
+  const hasTrailingAccessories =
+    Boolean(props.leadMissing) ||
+    (collapsedAggregate !== null && hasAnyAggregateRingCounts(collapsedAggregate.counts));
   const visibleHosts = (props.hosts ?? []).filter((host) => host.id !== currentLocalEnvironmentId);
   const hostIcons = visibleHosts.length ? (
     <span className="flex shrink-0 items-center gap-1">
@@ -59,17 +66,19 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           render={<span role="img" aria-label={name} className="inline-flex items-center" />}
           label={name}
         >
-          <EnvironmentMachineIcon
-            kind={kind}
-            aria-hidden
-            className="size-3.5 text-sidebar-muted-foreground"
-          />
+          <EnvironmentMachineIcon kind={kind} aria-hidden className="size-3 text-secondary-label" />
         </SharedTooltipTrigger>
       ))}
     </span>
   ) : null;
   return (
-    <li data-testid="sidebar-project-folder" className="group/project-folder relative list-none">
+    <li
+      data-testid="sidebar-project-folder"
+      className={cn(
+        "group/project-folder relative list-none",
+        props.isFirst ? "mt-0.5" : "mt-2.5 first:mt-0.5 max-md:mt-1 max-md:first:mt-0.5",
+      )}
+    >
       <button
         type="button"
         data-aggregate-row
@@ -85,24 +94,43 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             contextMenuSourceOf(event),
           );
         }}
-        className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-thread-move-over:bg-sidebar-row-hover data-thread-move-over:ring-1 data-thread-move-over:ring-inset data-thread-move-over:ring-primary/70"
+        className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 text-left text-2xs font-semibold tracking-wider text-sidebar-muted-foreground uppercase outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-thread-move-over:bg-sidebar-row-hover data-thread-move-over:ring-1 data-thread-move-over:ring-inset data-thread-move-over:ring-primary/70 max-md:h-11 max-md:text-xs"
       >
         <ChevronDownIcon
           aria-hidden
-          className={cn(
-            "size-3 shrink-0 text-sidebar-muted-foreground transition-transform motion-reduce:transition-none",
-            collapsed && "-rotate-90",
-          )}
+          className={cn("size-2.75 shrink-0 text-secondary-label", collapsed && "-rotate-90")}
         />
         <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-1.5">
           {hostIcons}
           <span
             data-aggregate-title
-            className="min-w-0 truncate text-sm font-medium text-sidebar-foreground/90"
+            className="min-w-0 truncate"
             dir={textDirection(group.displayName)}
           >
             {group.displayName}
           </span>
+          {allThreads.length > 0 ? (
+            <>
+              {" "}
+              <span
+                data-testid="sidebar-project-folder-count"
+                className="shrink-0 font-medium tracking-normal text-secondary-label tabular-nums"
+              >
+                <span aria-hidden>{"·\u00a0"}</span>
+                {allThreads.length}
+              </span>
+            </>
+          ) : null}
+          <span
+            aria-hidden
+            data-aggregate-filler
+            data-testid="sidebar-project-folder-rule"
+            className={cn(
+              "ms-1 h-px flex-1 bg-sidebar-border",
+              !hasTrailingAccessories &&
+                "group-hover/project-folder:me-7 group-focus-within/project-folder:me-7 pointer-coarse:me-7",
+            )}
+          />
         </span>
         {props.leadMissing ? <LeadMissingBadge /> : null}
         {collapsedAggregate !== null ? (
@@ -112,7 +140,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             data-testid="sidebar-project-folder-summary"
           />
         ) : null}
-        <span aria-hidden className="w-6 shrink-0" />
+        {hasTrailingAccessories ? <span aria-hidden className="w-6 shrink-0" /> : null}
       </button>
       <span className="pointer-events-none absolute inset-y-0 right-2 flex items-center opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/project-folder:pointer-events-auto group-hover/project-folder:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100">
         <SharedTooltipTrigger

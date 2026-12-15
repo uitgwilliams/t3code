@@ -113,7 +113,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
         props.hasTopGap && "pt-2",
       )}
     >
-      <div className="group/general-host relative flex h-5.5 items-center text-xs">
+      <div className="group/general-host relative flex h-5.5 max-md:h-11 items-center text-xs">
         <button
           type="button"
           data-aggregate-row
@@ -126,7 +126,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
           <ChevronDownIcon
             aria-hidden
             className={cn(
-              "size-3 shrink-0 text-sidebar-muted-foreground transition-transform motion-reduce:transition-none",
+              "size-3 shrink-0 text-sidebar-muted-foreground",
               collapsed && "-rotate-90",
             )}
           />

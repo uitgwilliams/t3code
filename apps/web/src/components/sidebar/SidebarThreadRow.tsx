@@ -1423,7 +1423,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       data-aggregate-title={subagentDetails ? "" : undefined}
       ref={isRegeneratingTitle ? observeVisibleAnimation : undefined}
       className={cn(
-        "min-w-0 text-start text-sm transition-opacity motion-reduce:transition-none",
+        "min-w-0 text-start text-sm max-md:text-base transition-opacity motion-reduce:transition-none",
         "min-w-12 flex-1",
         shouldRecede ? "font-normal" : "font-medium",
         isRegeneratingTitle
@@ -1435,7 +1435,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   ? "text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground"
                   : status === "failed" && !isUnread && !isWoke
                     ? "text-sidebar-foreground/95"
-                    : "text-sidebar-foreground",
+                    : props.nested && !props.isActive && !isSelected
+                      ? "text-sidebar-foreground/85"
+                      : "text-sidebar-foreground",
               )
             : cn(
                 "truncate",
@@ -1770,7 +1772,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           />
         </span>
       )}
-      <span className="min-w-7 text-right text-xs tabular-nums text-sidebar-muted-foreground">
+      <span className="min-w-7 text-right text-xs max-md:text-sm tabular-nums text-sidebar-muted-foreground">
         {rightAgeText}
       </span>
     </span>
@@ -1827,7 +1829,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             {includeProvider ? (
               topLevelRightCluster
             ) : (
-              <span className="min-w-7 text-right text-xs tabular-nums text-sidebar-muted-foreground">
+              <span className="min-w-7 text-right text-xs max-md:text-sm tabular-nums text-sidebar-muted-foreground">
                 {rightAgeText}
               </span>
             )}
@@ -2025,7 +2027,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
-          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)]",
+          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)] max-md:[contain-intrinsic-size:auto_--spacing(11)]",
           sortable?.isDragging && "relative z-20",
         )}
       >
@@ -2049,7 +2051,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               aria-busy={isRegeneratingTitle || undefined}
               className={cn(
                 rowSurfaceClassName,
-                "flex h-8 items-center gap-1.5 px-2",
+                "flex h-8 max-md:h-11 items-center gap-1.5 px-2",
                 isIdleLead &&
                   canDimRow &&
                   !isUnread &&
@@ -2098,9 +2100,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <span
       aria-hidden
       data-testid="sidebar-thread-marker"
-      className="relative isolate ml-0.5 mr-0.5 inline-flex size-4 shrink-0 items-center justify-center text-sidebar-foreground"
+      className="relative isolate ml-0.5 mr-0.5 inline-flex size-4 max-md:size-5 shrink-0 items-center justify-center text-sidebar-foreground"
     >
-      <MessageCircleIcon className="size-4" />
+      <MessageCircleIcon className="size-4 max-md:size-5" />
       {providerEntry !== null ? (
         <span className="pointer-events-none absolute -right-1 -bottom-1 inline-flex size-3 items-center justify-center rounded-sm bg-sidebar ring-1 ring-sidebar-border">
           <SidebarProviderStack
@@ -2217,7 +2219,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
-          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)]",
+          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)] max-md:[contain-intrinsic-size:auto_--spacing(11)]",
           inFolder &&
             !outline &&
             props.nestedHub?.indentGeneralHost &&
@@ -2273,7 +2275,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               aria-busy={isRegeneratingTitle || undefined}
               className={cn(
                 rowSurfaceClassName,
-                "flex h-8 items-center gap-1.5 px-2",
+                "flex h-8 max-md:h-11 items-center gap-1.5 px-2",
                 isDimmedRow && dimmedThreadClassName,
               )}
               onClick={handleClick}
@@ -2366,7 +2368,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             aria-busy={isRegeneratingTitle || undefined}
             className={cn(
               rowSurfaceClassName,
-              "@container/sidebar-row flex h-8 items-center gap-1.5 px-2",
+              "@container/sidebar-row flex h-8 max-md:h-11 items-center gap-1.5 px-2",
               isDimmedNested && dimmedThreadClassName,
             )}
             onClick={handleClick}
@@ -2410,7 +2412,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
-          "ms-5.5 list-none border-s border-sidebar-border ps-1 [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)]",
+          "ms-5.5 list-none border-s border-sidebar-border ps-1 [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(8)] max-md:[contain-intrinsic-size:auto_--spacing(11)]",
           props.nestedHub?.generalHost?.indent && "ms-[calc(--spacing(11)+5px)]",
           sortable?.isDragging && "relative z-20",
         )}
