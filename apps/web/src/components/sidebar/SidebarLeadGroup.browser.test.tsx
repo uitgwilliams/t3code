@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { RunId, ThreadId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import appCss from "../../index.css?inline";
@@ -193,9 +193,14 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   await expect.element(screen.getByText("Finished worker")).not.toBeInTheDocument();
 
   // "Show 5 more" row displays one combined live ring (1 working, 1 waiting), not hidden done/idle rows.
-  // The button itself is the tooltip trigger and exposes counts via aria-describedby while open, not its accessible name.
+  // The button exposes counts via one persistent aria-describedby target both while closed and open.
   const moreButton = screen.getByRole("button", { name: "Show 5 more", exact: true });
   await expect.element(moreButton).toBeVisible();
+  expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+  await expect.element(moreButton).toHaveAccessibleDescription("1 working, 1 waiting");
+  expect(
+    (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
+  ).toHaveLength(1);
   const moreRings = screen.getByTestId("sidebar-lead-more-rings");
   await expect.element(moreRings).toBeVisible();
   expect(moreRings.element().getAttribute("aria-hidden")).toBe("true");
@@ -204,13 +209,13 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   ).not.toBeNull();
   expect(moreRings.element().querySelector("[data-show-more-needs-input]")).toBeNull();
 
-  // Tabbing to the "Show 5 more" button opens the count tooltip with a single accessible description.
+  // Tabbing to the "Show 5 more" button opens the count tooltip without adding a second description.
   (toggle.element() as HTMLElement).focus();
   await userEvent.tab();
   expect(document.activeElement).toBe(moreButton.element());
-  const tooltip = page.getByText("1 working, 1 waiting", { exact: true });
-  await expect.element(tooltip).toBeVisible();
-  expect(tooltip.element().closest('[data-slot="tooltip-popup"]')).not.toBeNull();
+  await expect
+    .poll(() => document.querySelector('[data-slot="tooltip-popup"]')?.textContent)
+    .toBe("1 working, 1 waiting");
   await expect.element(moreButton).toHaveAccessibleDescription("1 working, 1 waiting");
   expect(
     (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),

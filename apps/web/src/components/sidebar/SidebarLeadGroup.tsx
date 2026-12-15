@@ -24,6 +24,7 @@ import {
   type AggregateRingStatusKind,
 } from "./sidebarAggregateRings.logic";
 import {
+  hasUnsettledSubagentNodes,
   projectLeadThreadKey,
   type LeadProjectThreadItem,
   type LeadSubagentNode,
@@ -277,7 +278,8 @@ export function SidebarLeadGroup(props: {
             {row.type === "subagent"
               ? props.renderSubagent(row, leadRowKey)
               : props.renderProjectThread(row, leadRowKey, {
-                  expandedWithVisibleSubagents: expanded && row.subagents.length > 0,
+                  expandedWithVisibleSubagents:
+                    expanded && hasUnsettledSubagentNodes(row.subagents),
                 })}
             {renderSubagentTree(row.type === "subagent" ? row.children : row.subagents, rowKey)}
           </Fragment>

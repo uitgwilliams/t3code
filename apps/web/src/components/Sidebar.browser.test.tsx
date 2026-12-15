@@ -2576,8 +2576,15 @@ describe("PM sidebar hub", () => {
 
     const moreButton = screen.getByRole("button", { name: "Show 6 more", exact: true });
     await expect.element(moreButton).toBeVisible();
+    await expect.element(moreButton).toHaveAccessibleDescription("1 working");
+    expect(
+      (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
+    ).toHaveLength(1);
     await userEvent.hover(moreButton);
     await expect.element(moreButton).toHaveAccessibleDescription("1 working");
+    expect(
+      (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
+    ).toHaveLength(1);
     const moreRings = screen.getByTestId("sidebar-lead-more-rings");
     await expect.element(moreRings).toBeVisible();
     expect(moreRings.element().querySelector('[data-show-more-ring="working"]')).not.toBeNull();
@@ -2621,6 +2628,7 @@ describe("PM sidebar hub", () => {
 
     vi.mocked(useNowMinute).mockReturnValue("2026-11-30T19:00");
     stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    using _timers = fakeTimers({ now: new Date("2026-11-30T19:00:00.000Z") });
 
     const active = project("proj-pm-status");
     const pm = { ...threadShell(active.id, 430), title: "G3 PM" };
@@ -2655,6 +2663,39 @@ describe("PM sidebar hub", () => {
       runtime: runningRuntime,
       updatedAt: "2026-11-30T18:57:00.000Z",
     };
+    const parentWithCompletedChild = {
+      ...threadShell(active.id, 434),
+      title: "Project chat with finished child",
+      runtime: runningRuntime,
+      updatedAt: "2026-11-30T18:56:00.000Z",
+    };
+    const completedChildBase = threadShell(active.id, 435);
+    const completedChildLineage = {
+      rootThreadId: parentWithCompletedChild.id,
+      parentThreadId: parentWithCompletedChild.id,
+      relationshipToParent: "subagent" as const,
+    };
+    const completedInProcessChild = {
+      ...completedChildBase,
+      title: "Finished in-process child",
+      createdBy: "agent" as const,
+      lineage: completedChildLineage,
+      runtime: null,
+      updatedAt: "2026-11-30T18:58:00.000Z",
+      latestRun: {
+        runId: "run-435" as never,
+        status: "completed" as const,
+        requestedAt: "2026-11-30T18:57:00.000Z",
+        startedAt: "2026-11-30T18:57:00.000Z",
+        completedAt: "2026-11-30T18:58:00.000Z",
+        assistantMessageId: null,
+      },
+      source: {
+        ...completedChildBase.source,
+        lineage: completedChildLineage,
+        creationSource: "provider" as const,
+      },
+    };
 
     const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
     useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, true);
@@ -2665,6 +2706,8 @@ describe("PM sidebar hub", () => {
       parentWithSubagent,
       childSubagent,
       standaloneProjectThread,
+      parentWithCompletedChild,
+      completedInProcessChild,
     ]);
 
     await using screen = await render(
@@ -2685,6 +2728,12 @@ describe("PM sidebar hub", () => {
     await expect
       .element(screen.getByText("Standalone working chat", { exact: true }))
       .toBeVisible();
+    await expect
+      .element(screen.getByText("Project chat with finished child", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Finished in-process child", { exact: true }))
+      .toBeVisible();
 
     expect(
       rowOf(parentWithSubagent).querySelector('[role="img"][aria-label="Working"]'),
@@ -2692,6 +2741,9 @@ describe("PM sidebar hub", () => {
     expect(rowOf(childSubagent).querySelector('[role="img"][aria-label="Working"]')).not.toBeNull();
     expect(
       rowOf(standaloneProjectThread).querySelector('[role="img"][aria-label="Working"]'),
+    ).not.toBeNull();
+    expect(
+      rowOf(parentWithCompletedChild).querySelector('[role="img"][aria-label="Working"]'),
     ).not.toBeNull();
   });
 

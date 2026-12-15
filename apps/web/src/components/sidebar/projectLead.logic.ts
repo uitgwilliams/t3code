@@ -375,6 +375,27 @@ function flattenSubagentNodes(nodes: readonly LeadSubagentNode[], out: LeadThrea
   }
 }
 
+export function hasUnsettledSubagentNodes(nodes: readonly LeadSubagentNode[]): boolean {
+  for (const node of nodes) {
+    if (node.thread.settledOverride !== "settled") {
+      const state = aggregateMemberState(node.thread);
+      if (
+        state === "working" ||
+        state === "waiting" ||
+        state === "needsInput" ||
+        state === "disconnected"
+      ) {
+        return true;
+      }
+      if (node.kind === "worker" && (state === "completed" || state === "failed")) {
+        return true;
+      }
+    }
+    if (hasUnsettledSubagentNodes(node.children)) return true;
+  }
+  return false;
+}
+
 function summarizeLeadHubStates(
   subagents: readonly LeadSubagentNode[],
   projectThreads: readonly LeadProjectThreadItem[],
