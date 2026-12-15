@@ -8,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
+  type AuthClientSessionProvenance,
   AuthEnvironmentScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -22,6 +23,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
+  CommandId,
   NodeId,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
@@ -250,6 +252,79 @@ import {
 
 const snapshotConfig = (fields: Partial<ServerConfig>) =>
   ({ availableEditors: [], settings: {}, ...fields }) as unknown as ServerConfig;
+
+const ownerUiProvenance = {
+  authKind: "ownerUi",
+  agentOriginated: false,
+  rootAuthKind: "ownerUi",
+  ownerAncestryVerified: true,
+} as const;
+const pairedOwnerProvenance = {
+  ...ownerUiProvenance,
+  authKind: "pairedDevice",
+  pairedBy: { sessionId: AuthSessionId.make("pairing-owner"), authKind: "ownerUi" },
+} as const;
+const ownerContextCases: ReadonlyArray<{
+  readonly name: string;
+  readonly provenance: AuthClientSessionProvenance | undefined;
+  readonly transport?: ReturnType<typeof EnvironmentAuth.directOwnerTransport>;
+  readonly missingEnvironment?: true;
+  readonly expected?: "ownerUi" | "pairedDevice";
+}> = [
+  { name: "an owner UI session", provenance: ownerUiProvenance, expected: "ownerUi" },
+  { name: "a verified paired device", provenance: pairedOwnerProvenance, expected: "pairedDevice" },
+  { name: "a Connect device", provenance: { ...ownerUiProvenance, authKind: "connectDevice" } },
+  { name: "a CLI pairing", provenance: EnvironmentAuth.cliPairingProvenance },
+  { name: "an agent token", provenance: { authKind: "agentToken", agentOriginated: true } },
+  { name: "an MCP client", provenance: { authKind: "mcpClient", agentOriginated: true } },
+  {
+    name: "a legacy paired device",
+    provenance: { authKind: "pairedDevice", agentOriginated: false },
+  },
+  {
+    name: "an indirectly paired issuer",
+    provenance: {
+      ...pairedOwnerProvenance,
+      pairedBy: { ...pairedOwnerProvenance.pairedBy, authKind: "pairedDevice" },
+      ownerAncestryVerified: false,
+    },
+  },
+  { name: "a session without provenance", provenance: undefined },
+  { name: "an owner on an indirect route", provenance: ownerUiProvenance, transport: undefined },
+  {
+    name: "an owner without an environment",
+    provenance: ownerUiProvenance,
+    missingEnvironment: true,
+  },
+];
+
+it.each(ownerContextCases)("builds direct owner message context for $name", (scenario) => {
+  const sessionId = AuthSessionId.make("verified-session");
+  const environmentId = EnvironmentId.make("local-environment");
+  const transport = "transport" in scenario ? scenario.transport : "direct_local";
+  const context = Ws.makeDirectOwnerMessageContext(
+    {
+      sessionId,
+      ...(scenario.provenance === undefined ? {} : { provenance: scenario.provenance }),
+    },
+    transport,
+    scenario.missingEnvironment ? undefined : environmentId,
+  );
+  assert.deepEqual(
+    context,
+    scenario.expected === undefined
+      ? undefined
+      : {
+          verified: true,
+          environmentId,
+          sessionId,
+          authKind: scenario.expected,
+          rootAuthKind: "ownerUi",
+          ownerAncestryVerified: true,
+          transportClass: transport,
+        },
+  );
+});
 
 it.effect("refreshes mirror metadata in live server config when the feed changes", () =>
   Effect.gen(function* () {
@@ -5448,6 +5523,86 @@ const layerWorkflowRpcTest = Layer.mergeAll(
   Layer.fresh(layerConfigSources),
   Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
   Layer.mock(ServerBrowser.ServerBrowser)({}),
+);
+
+it.effect(
+  "keeps WebSocket messages user-attributed when the session originated from an agent",
+  () =>
+    Effect.gen(function* () {
+      const dispatchTag = ORCHESTRATION_V2_WS_METHODS.dispatchCommand;
+      const rpcs = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (
+            tag,
+          ): tag is Exclude<
+            keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+            typeof dispatchTag
+          > => tag !== dispatchTag,
+        ),
+      );
+      const scopes = [AuthOrchestrationOperateScope];
+      const client = yield* RpcTest.makeClient(rpcs).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-agent-session"),
+              subject: "ws-agent-session",
+              method: "bearer-access-token",
+              scopes,
+              provenance: { authKind: "agentToken", agentOriginated: true },
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+            undefined,
+            "direct_local",
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                layerUnusedConfigRpcServices,
+                Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+                Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+                Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+                Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+                Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                  namedProjectsRoot: "/unused",
+                }),
+                Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+                Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+                Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+                Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
+                  enqueueCommand: (effect) => effect,
+                }),
+                Layer.mock(ThreadManagement.ThreadManagementService)({
+                  dispatch: (command) =>
+                    Effect.gen(function* () {
+                      assert.equal(command.type, "message.dispatch");
+                      if (command.type === "message.dispatch")
+                        assert.equal(command.createdBy, "user");
+                      assert.isUndefined(yield* Orchestrator.DirectOwnerMessageContext);
+                      return { sequence: 1, storedEvents: [], replayed: true as const };
+                    }),
+                }),
+              ),
+            ),
+            Layer.merge(RpcAuthorization.layer(scopes)),
+          ),
+        ),
+      );
+      yield* client[dispatchTag]({
+        type: "message.dispatch",
+        commandId: CommandId.make("ws-agent-dispatch"),
+        threadId: ThreadId.make("ws-agent-thread"),
+        messageId: MessageId.make("ws-agent-message"),
+        text: "Check attribution",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );
 
 /** A client for the ACP Registry RPCs; `calls` records what reached the agent or the catalog. */

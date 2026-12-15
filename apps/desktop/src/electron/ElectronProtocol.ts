@@ -111,39 +111,53 @@ function withContentSecurityPolicy(response: Response, policy: string): Response
   });
 }
 
-// Must run synchronously before Electron emits ready.
-function registerDesktopSchemePrivilegesSync(): void {
-  Electron.protocol.registerSchemesAsPrivileged([
-    {
-      scheme: DESKTOP_PRODUCTION_SCHEME,
-      privileges: {
-        standard: true,
-        secure: true,
-        supportFetchAPI: true,
-        corsEnabled: true,
-        stream: true,
-        // Custom schemes must opt into V8 caching; dev URLs serve changing code.
-        codeCache: true,
-      },
+const desktopSchemePrivileges: Electron.CustomScheme[] = [
+  {
+    scheme: DESKTOP_PRODUCTION_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+      // Custom schemes must opt into V8 caching; dev URLs serve changing code.
+      codeCache: true,
     },
-    {
-      scheme: DESKTOP_DEVELOPMENT_SCHEME,
-      privileges: {
-        standard: true,
-        secure: true,
-        supportFetchAPI: true,
-        corsEnabled: true,
-        stream: true,
-      },
+  },
+  {
+    scheme: DESKTOP_DEVELOPMENT_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
     },
-  ]);
+  },
+];
+
+// Electron overwrites renderer privilege switches on repeated registrations.
+// Combine the schemes in Clerk's synchronous call before app ready.
+export function withDesktopSchemePrivileges<A>(createBridge: () => A): A {
+  const { protocol } = Electron;
+  const register = protocol.registerSchemesAsPrivileged;
+  protocol.registerSchemesAsPrivileged = (schemes) => {
+    const byName = new Map(schemes.map((entry) => [entry.scheme, entry]));
+    for (const { scheme, privileges } of desktopSchemePrivileges) {
+      byName.set(scheme, {
+        scheme,
+        privileges: { ...byName.get(scheme)?.privileges, ...privileges },
+      });
+    }
+    register([...byName.values()]);
+  };
+
+  try {
+    return createBridge();
+  } finally {
+    protocol.registerSchemesAsPrivileged = register;
+  }
 }
-
-const registerDesktopSchemePrivileges = Effect.sync(registerDesktopSchemePrivilegesSync).pipe(
-  Effect.withSpan("desktop.electron.protocol.registerSchemePrivileges"),
-);
-
-export const layerSchemePrivileges = Layer.effectDiscard(registerDesktopSchemePrivileges);
 
 const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
   request: Request,

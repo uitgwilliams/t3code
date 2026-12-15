@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerConfig from "../config.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
@@ -99,8 +100,51 @@ it.each([
   { peer: "192.168.1.20", headers: { "x-forwarded-for": "127.0.0.1" }, expected: undefined },
   { peer: "127.0.0.1", headers: { "user-agent": "Some bot" }, expected: undefined },
 ])("classifies owner ingress from $peer with $headers", ({ peer, headers, expected }) => {
-  const request = { headers, source: { socket: { remoteAddress: peer } } } as never;
+  const request = HttpServerRequest.fromWeb(
+    Object.assign(new Request("http://localhost", { headers }), { remoteAddress: peer }),
+  );
   expect(EnvironmentAuth.directOwnerTransport(request)).toBe(expected);
+});
+
+const directOwnerTransportCases: ReadonlyArray<{
+  readonly name: string;
+  readonly peer?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly expected?: ReturnType<typeof EnvironmentAuth.directOwnerTransport>;
+}> = [
+  { name: "loopback", expected: "direct_local" },
+  { name: "IPv6 loopback", peer: "::1", expected: "direct_local" },
+  { name: "tailnet peer", peer: "100.64.0.1", expected: "direct_tailscale" },
+  ...["cf-ray", "cf-connecting-ip", "cf-visitor", "forwarded", "x-t3-relay-route"].map(
+    (header) => ({ name: header, headers: { [header]: "present" } }),
+  ),
+  { name: "public forwarding", headers: { "x-forwarded-for": "203.0.113.1" } },
+  { name: "tailnet forwarding without login", headers: { "x-forwarded-for": "100.64.0.1" } },
+  {
+    name: "Tailscale Serve",
+    headers: { "x-forwarded-for": "203.0.113.1, 100.64.0.1", "tailscale-user-login": "owner" },
+    expected: "direct_tailscale",
+  },
+  {
+    name: "public forwarding with Tailscale login",
+    headers: { "x-forwarded-for": "100.64.0.1, 203.0.113.1", "tailscale-user-login": "owner" },
+  },
+  { name: "LAN peer", peer: "192.168.1.2" },
+  {
+    name: "LAN peer with Tailscale headers",
+    peer: "192.168.1.2",
+    headers: { "x-forwarded-for": "100.64.0.1", "tailscale-user-login": "owner" },
+  },
+  { name: "bot", headers: { "user-agent": "curl/8.0" } },
+];
+
+it.each(directOwnerTransportCases)("classifies direct owner transport for $name", (scenario) => {
+  const request = HttpServerRequest.fromWeb(
+    Object.assign(new Request("http://localhost", { headers: scenario.headers ?? {} }), {
+      remoteAddress: scenario.peer ?? "127.0.0.1",
+    }),
+  );
+  expect(EnvironmentAuth.directOwnerTransport(request)).toBe(scenario.expected);
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(

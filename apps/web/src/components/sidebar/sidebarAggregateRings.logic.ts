@@ -412,3 +412,37 @@ export function summarizeThreadStatusesForAggregate(
   }
   return { counts, memberStates };
 }
+
+export type ShowMoreRingSegment = "working" | "waiting";
+
+export interface ShowMoreStatusSummary {
+  readonly hasNeedsInput: boolean;
+  readonly ringSegments: readonly ShowMoreRingSegment[];
+  readonly tooltipItems: readonly {
+    readonly kind: "needsInput" | "working" | "waiting";
+    readonly count: number;
+  }[];
+}
+
+export function summarizeShowMoreStatus(counts: AggregateRingCounts): ShowMoreStatusSummary {
+  const normalized = normalizeAggregateRingCounts(counts);
+  const ringSegments: ShowMoreRingSegment[] = [];
+  if (normalized.working > 0) ringSegments.push("working");
+  if (normalized.waiting > 0) ringSegments.push("waiting");
+
+  const tooltipItems: Array<{
+    readonly kind: "needsInput" | "working" | "waiting";
+    readonly count: number;
+  }> = [];
+  if (normalized.working > 0) tooltipItems.push({ kind: "working", count: normalized.working });
+  if (normalized.waiting > 0) tooltipItems.push({ kind: "waiting", count: normalized.waiting });
+  if (normalized.needsInput > 0) {
+    tooltipItems.push({ kind: "needsInput", count: normalized.needsInput });
+  }
+
+  return {
+    hasNeedsInput: normalized.needsInput > 0,
+    ringSegments,
+    tooltipItems,
+  };
+}

@@ -24,6 +24,7 @@ import {
   type AggregateRingStatusKind,
 } from "./sidebarAggregateRings.logic";
 import {
+  hasUnsettledSubagentNodes,
   projectLeadThreadKey,
   type LeadProjectThreadItem,
   type LeadSubagentNode,
@@ -86,7 +87,11 @@ export function SidebarLeadGroup(props: {
   onToggleShowAll: () => void;
   renderLead: (details: SidebarLeadRowDetails) => ReactNode;
   renderSubagent: (node: LeadSubagentNode, parentRowKey: string) => ReactNode;
-  renderProjectThread: (item: LeadProjectThreadItem, parentRowKey: string) => ReactNode;
+  renderProjectThread: (
+    item: LeadProjectThreadItem,
+    parentRowKey: string,
+    options: { readonly expandedWithVisibleSubagents: boolean },
+  ) => ReactNode;
 }) {
   const gt = useGT();
   const { lead, leadRowKey, display } = props;
@@ -272,7 +277,10 @@ export function SidebarLeadGroup(props: {
           <Fragment key={rowKey}>
             {row.type === "subagent"
               ? props.renderSubagent(row, leadRowKey)
-              : props.renderProjectThread(row, leadRowKey)}
+              : props.renderProjectThread(row, leadRowKey, {
+                  expandedWithVisibleSubagents:
+                    expanded && hasUnsettledSubagentNodes(row.subagents),
+                })}
             {renderSubagentTree(row.type === "subagent" ? row.children : row.subagents, rowKey)}
           </Fragment>
         );

@@ -10,6 +10,7 @@ export * from "./environment.ts";
 export * from "./roleRouting.ts";
 export * from "./environmentHttp.ts";
 export * from "./relayClient.ts";
+export * from "./desk.ts";
 export * from "./desktopBootstrap.ts";
 export * from "./desktopBrowser.ts";
 export * from "./desktopAppActivation.ts";

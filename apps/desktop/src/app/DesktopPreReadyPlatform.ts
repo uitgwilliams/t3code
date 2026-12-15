@@ -206,8 +206,4 @@ export const make = Effect.gen(function* () {
   });
 }).pipe(Effect.withSpan("desktop.electron.configureBeforeReady"));
 
-// Complete scheme privileges and switches before later layers can observe app readiness.
-export const layer = Layer.mergeAll(
-  ElectronProtocol.layerSchemePrivileges,
-  Layer.effect(DesktopPreReadyElectronOptions, make),
-);
+export const layer = Layer.effect(DesktopPreReadyElectronOptions, make);

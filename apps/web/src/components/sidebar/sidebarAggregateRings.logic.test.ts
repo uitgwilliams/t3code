@@ -7,6 +7,7 @@ import {
   fitAggregateRingGroups,
   normalizeAggregateRingCounts,
   planAggregateRingTransition,
+  summarizeShowMoreStatus,
   summarizeThreadStatusesForAggregate,
 } from "./sidebarAggregateRings.logic";
 
@@ -333,5 +334,62 @@ describe("summarizeThreadStatusesForAggregate", () => {
       "waiting",
       "working",
     ]);
+  });
+});
+
+describe("summarizeShowMoreStatus", () => {
+  it("maps live counts to combined working/waiting ring segments, separate needsInput, and tooltip items", () => {
+    expect(summarizeShowMoreStatus({})).toEqual({
+      hasNeedsInput: false,
+      ringSegments: [],
+      tooltipItems: [],
+    });
+
+    // Failed and done alone produce no icon on Show more rows.
+    expect(summarizeShowMoreStatus({ failed: 2, done: 3 })).toEqual({
+      hasNeedsInput: false,
+      ringSegments: [],
+      tooltipItems: [],
+    });
+
+    // Single state: one solid-color dashed ring.
+    expect(summarizeShowMoreStatus({ working: 2 })).toEqual({
+      hasNeedsInput: false,
+      ringSegments: ["working"],
+      tooltipItems: [{ kind: "working", count: 2 }],
+    });
+    expect(summarizeShowMoreStatus({ waiting: 2 })).toEqual({
+      hasNeedsInput: false,
+      ringSegments: ["waiting"],
+      tooltipItems: [{ kind: "waiting", count: 2 }],
+    });
+
+    // Both working and waiting merge into one half-blue, half-grey ring.
+    expect(summarizeShowMoreStatus({ working: 1, waiting: 1 })).toEqual({
+      hasNeedsInput: false,
+      ringSegments: ["working", "waiting"],
+      tooltipItems: [
+        { kind: "working", count: 1 },
+        { kind: "waiting", count: 1 },
+      ],
+    });
+
+    // Needs-input stays a separate amber icon; all counts appear in tooltip items.
+    expect(summarizeShowMoreStatus({ working: 2, waiting: 1, needsInput: 1 })).toEqual({
+      hasNeedsInput: true,
+      ringSegments: ["working", "waiting"],
+      tooltipItems: [
+        { kind: "working", count: 2 },
+        { kind: "waiting", count: 1 },
+        { kind: "needsInput", count: 1 },
+      ],
+    });
+
+    // Needs-input only produces no dashed ring.
+    expect(summarizeShowMoreStatus({ needsInput: 1 })).toEqual({
+      hasNeedsInput: true,
+      ringSegments: [],
+      tooltipItems: [{ kind: "needsInput", count: 1 }],
+    });
   });
 });

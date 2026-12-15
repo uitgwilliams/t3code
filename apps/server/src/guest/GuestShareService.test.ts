@@ -2,8 +2,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  AuthSessionId,
   ChatAttachmentId,
   CommandId,
+  EnvironmentId,
   EventId,
   GUEST_SHARE_TTL_MS,
   type GuestStreamEvent,
@@ -157,6 +159,15 @@ const layerTest = GuestShareService.layer.pipe(
 );
 
 const threadId = ThreadId.make("thread:guest-share-service");
+const directOwner = {
+  verified: true,
+  environmentId: EnvironmentId.make("guest-share-environment"),
+  sessionId: AuthSessionId.make("guest-share-owner-session"),
+  authKind: "ownerUi",
+  rootAuthKind: "ownerUi",
+  ownerAncestryVerified: true,
+  transportClass: "direct_local",
+} as const;
 
 const shareThreadFor = Effect.fn(function* (threadId: ThreadId) {
   yield* Ref.set(hostname, "env.t3.test");
@@ -215,17 +226,20 @@ it.effect("streams the owner's thread events after the share and a snapshot", ()
     const { orchestrator, guestShares, credential } = yield* shareThread;
     const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
     const events = yield* guestShares.stream(session);
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("owner-message"),
-      threadId,
-      messageId: MessageId.make("message:owner"),
-      text: "Fix the login bug",
-      attachments: [],
-      dispatchMode: { type: "defer_start" },
-      createdBy: "user",
-      creationSource: "web",
-    });
+    const messageId = MessageId.make("message:owner");
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("owner-message"),
+        threadId,
+        messageId,
+        text: "Fix the login bug",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(Effect.provideService(Orchestrator.DirectOwnerMessageContext, directOwner));
     yield* orchestrator.dispatch({
       type: "thread.guest-share.close",
       commandId: CommandId.make("close-after-message"),
@@ -233,6 +247,16 @@ it.effect("streams the owner's thread events after the share and a snapshot", ()
     });
     const received = Array.from(yield* Stream.runCollect(events));
     assert.equal(received.at(-1)?.type, "ended");
+    const messages = received.flatMap((event) =>
+      event.type === "thread" &&
+      event.item.kind === "event" &&
+      event.item.event.type === "message.updated" &&
+      event.item.event.payload.id === messageId
+        ? [event.item.event.payload]
+        : [],
+    );
+    assert.isNotEmpty(messages);
+    for (const message of messages) assert.notProperty(message, "directOwnerProvenance");
     const turnItems = received.flatMap((event) =>
       event.type === "thread" &&
       event.item.kind === "event" &&
@@ -240,6 +264,7 @@ it.effect("streams the owner's thread events after the share and a snapshot", ()
         ? [event.item.event.payload]
         : [],
     );
+    for (const item of turnItems) assert.notProperty(item, "directOwnerProvenance");
     assert.deepEqual(
       turnItems.flatMap((item) => (item.type === "user_message" ? [item.text] : [])),
       ["Fix the login bug"],
@@ -251,17 +276,20 @@ it.effect("starts a stream with the runs and items already in the thread", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, credential } = yield* shareThread;
     const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("owner-message-before"),
-      threadId,
-      messageId: MessageId.make("message:before"),
-      text: "Fix the login bug",
-      attachments: [],
-      dispatchMode: { type: "defer_start" },
-      createdBy: "user",
-      creationSource: "web",
-    });
+    const messageId = MessageId.make("message:before");
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("owner-message-before"),
+        threadId,
+        messageId,
+        text: "Fix the login bug",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(Effect.provideService(Orchestrator.DirectOwnerMessageContext, directOwner));
     const [view, snapshot] = Array.from(
       yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session), 2)),
     );
@@ -270,10 +298,27 @@ it.effect("starts a stream with the runs and items already in the thread", () =>
       return assert.fail("Expected the thread snapshot second.");
     }
     assert.equal(snapshot.item.projection.runs.length, 1);
+    const shown = snapshot.item.projection.messages.find(({ id }) => id === messageId);
+    assert.isDefined(shown);
+    assert.notProperty(shown, "directOwnerProvenance");
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const stored = (yield* projections.getThreadProjection(threadId)).messages.find(
+      ({ id }) => id === messageId,
+    );
+    assert.equal(stored?.directOwnerProvenance?.sessionId, directOwner.sessionId);
     assert.include(
       snapshot.item.projection.visibleTurnItems.map((row) => row.item.type),
       "user_message",
     );
+    const item = snapshot.item.projection.turnItems.find(
+      (row) => row.type === "user_message" && row.messageId === messageId,
+    );
+    assert.isDefined(item);
+    assert.notProperty(item, "directOwnerProvenance");
+    for (const { item } of snapshot.item.projection.visibleTurnItems) {
+      assert.notProperty(item, "directOwnerProvenance");
+    }
+    assert.notProperty((yield* guestShares.item(session, item!.id)).item, "directOwnerProvenance");
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -573,6 +618,9 @@ it.effect("pages the guest back through turns older than the stream's snapshot",
             creationSource: "web",
             inputIntent: "turn_start",
             attachments: [],
+            ...(index === 0
+              ? { directOwnerProvenance: { ...directOwner, contentSha256: "a".repeat(64) } }
+              : {}),
           }),
         ),
       ],
@@ -598,10 +646,13 @@ it.effect("pages the guest back through turns older than the stream's snapshot",
     while (cursor !== null) {
       const page: OrchestrationV2ThreadHistoryPage = yield* guestShares.history(session, cursor);
       older.push(...ids(page.items));
-      for (const { item } of page.items) assert.notProperty(item, "diffStr");
+      for (const { item } of page.items) {
+        assert.notProperty(item, "diffStr");
+        assert.notProperty(item, "directOwnerProvenance");
+      }
       cursor = page.hasMoreHistory ? page.nextCursor : null;
     }
-    assert.includeMembers(older, ["item:old-image", "item:old-edit"]);
+    assert.includeMembers(older, ["item:old-image", "item:old-edit", "item:ask-0"]);
     assert.deepStrictEqual(yield* guestShares.media(session, shot), {
       path: shot,
       mimeType: "image/png",
@@ -859,21 +910,28 @@ it.effect("sends a guest's files as the guest's message and keeps them the guest
     // Any pending upload counts as stale at the end of time.
     sweepStalePendingAttachments({ attachmentsDir, nowMs: Number.MAX_SAFE_INTEGER });
     const copied = pending[0]!;
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("send-guest-files"),
-      threadId,
-      messageId: MessageId.make("message:guest-files"),
-      guestMessageId: message!.id,
-      text: "",
-      attachments: [copied],
-      dispatchMode: { type: "defer_start" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    const items = (yield* orchestrator.getThreadSnapshotWindow(threadId, {
+    const messageId = MessageId.make("message:guest-files");
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send-guest-files"),
+        threadId,
+        messageId,
+        guestMessageId: message!.id,
+        text: "",
+        attachments: [copied],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(Effect.provideService(Orchestrator.DirectOwnerMessageContext, directOwner));
+    const { projection } = yield* orchestrator.getThreadSnapshotWindow(threadId, {
       rowLimit: 20,
-    })).projection.visibleTurnItems.map((entry) => entry.item);
+    });
+    const stored = projection.messages.find(({ id }) => id === messageId);
+    assert.isDefined(stored);
+    assert.notProperty(stored, "directOwnerProvenance");
+    const items = projection.visibleTurnItems.map((entry) => entry.item);
     const sent = items.find(
       (item) => item.type === "user_message" && item.context?.guest?.guestMessageId === message!.id,
     );

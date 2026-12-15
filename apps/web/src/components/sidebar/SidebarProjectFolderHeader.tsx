@@ -1,6 +1,6 @@
 import { LeadMissingBadge } from "./SidebarLeadGroup";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import type { ContextMenuSource, EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
+import type { ContextMenuSource, EnvironmentMachineKind } from "@t3tools/contracts";
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import { T, useGT, Var } from "gt-react";
 import { memo } from "react";
@@ -8,16 +8,8 @@ import { memo } from "react";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { contextMenuSourceOf } from "../../contextMenuSource";
-import { useClientSettings } from "../../hooks/useSettings";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
-import {
-  resolveDefaultEnvironmentId,
-  useConnectedEnvironmentIds,
-  useEnvironmentIdentities,
-  useKnownEnvironmentMachineKinds,
-  useLocalEnvironmentId,
-  usePrimaryEnvironmentId,
-} from "../../state/environments";
+import { useLocalEnvironmentId, usePrimaryEnvironmentId } from "../../state/environments";
 import { useUiStateStore } from "../../uiStateStore";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
@@ -38,7 +30,6 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   collapsed: boolean;
   leadMissing?: boolean;
   newThreadDisabled?: boolean;
-  defaultEnvironmentId?: EnvironmentId | null;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
   allThreads: readonly EnvironmentThreadShell[];
   onToggle: (group: SidebarProjectSnapshot) => void;
@@ -50,33 +41,16 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   ) => void;
 }) {
   const gt = useGT();
-  const configuredDefaultEnvironmentId = useClientSettings(
-    (settings) => settings.defaultEnvironmentId,
-  );
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const localEnvironmentId = useLocalEnvironmentId();
-  const machineKindByEnvironmentId = useKnownEnvironmentMachineKinds();
-  const connectedEnvironmentIds = useConnectedEnvironmentIds();
-  const identities = useEnvironmentIdentities();
-  const effectiveDefaultEnvironmentId =
-    props.defaultEnvironmentId !== undefined
-      ? props.defaultEnvironmentId
-      : resolveDefaultEnvironmentId({
-          configuredEnvironmentId: configuredDefaultEnvironmentId,
-          localEnvironmentId: primaryEnvironmentId ?? localEnvironmentId,
-          connectedEnvironmentIds,
-          machineKindByEnvironmentId,
-          knownEnvironmentIds: identities.map((identity) => identity.environmentId),
-        });
+  const currentLocalEnvironmentId = primaryEnvironmentId ?? localEnvironmentId;
   const { group, collapsed, allThreads } = props;
   const rowId = sidebarFolderRowId(group.projectKey);
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const collapsedAggregate = collapsed
     ? summarizeThreadStatusesForAggregate(allThreads, { localLastVisitedAtById })
     : null;
-  const visibleHosts = (props.hosts ?? []).filter(
-    (host) => host.kind !== "server" && host.id !== effectiveDefaultEnvironmentId,
-  );
+  const visibleHosts = (props.hosts ?? []).filter((host) => host.id !== currentLocalEnvironmentId);
   const hostIcons = visibleHosts.length ? (
     <span className="flex shrink-0 items-center gap-1">
       {visibleHosts.map(({ id, name, kind }) => (

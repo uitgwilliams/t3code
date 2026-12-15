@@ -95,6 +95,7 @@ See [00_development.md](docs/operations/00_development.md) for setup, ports, see
 - UI changes need before/after images; motion or timing needs a short video. Upload PR evidence to GitHub—never commit PR-only screenshots or assets.
 - One request is one PR. Split only when asked. Outside contributions follow [CONTRIBUTING.md](CONTRIBUTING.md#one-problem).
 - When babysitting: call `watch_pull_request` and end your turn. Do not poll or sleep. Verify each bot finding against the source, fix real ones, dismiss false positives with a written reason. Stay quiet when nothing is new; stop when bots are green on the latest commit.
+- In code review: zero findings is a valid outcome—no quotas or manufactured objections. First reviews are comprehensive and report all findings at once. Rechecks stay scoped to prior findings, changed code, affected dependencies, and regressions, plus a final safety sweep. Any new blocking finding on a recheck must state its impact and evidence, whether it existed on the prior commit or was introduced by the fix, and why it blocks the PR. Record pre-existing defects separately as non-blocking unless material or safety-related. Before requesting a recheck, builders give a disposition and evidence per finding. See [15_testing.md](docs/internals/15_testing.md) for test-review rules.
 
 ## Documentation
 

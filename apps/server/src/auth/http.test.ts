@@ -5,6 +5,7 @@ import {
   AuthTokenExchangeGrantType,
   AuthEnvironmentBootstrapTokenType,
   AuthAccessTokenType,
+  AuthPairingCredentialResult,
   EnvironmentHttpApi,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
@@ -23,6 +24,8 @@ import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -34,6 +37,7 @@ import * as AuthHttp from "./http.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 const DEV_TOKEN = "reusable-dev-auth-token-that-is-long-enough";
+const DESKTOP_TOKEN = "desktop-bootstrap-token";
 class AuthTestApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.auth) {}
 
 const layerConfig = Layer.effect(
@@ -45,6 +49,7 @@ const layerConfig = Layer.effect(
       mode: "web",
       devUrl: new URL("http://127.0.0.1:5173"),
       devAuthToken: Redacted.make(DEV_TOKEN),
+      desktopBootstrapToken: DESKTOP_TOKEN,
     } satisfies ServerConfig.ServerConfig["Service"];
   }),
 ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-auth-http-test-" })));
@@ -52,14 +57,13 @@ const layerConfig = Layer.effect(
 const layerEnvironmentAuth = EnvironmentAuth.layer.pipe(
   Layer.provide(ManagedPolicy.layerTest()),
   Layer.provide(SqlitePersistence.layerMemory),
-  Layer.provide(ServerSecretStore.layer),
+  Layer.provideMerge(ServerSecretStore.layer),
   Layer.provide(ServerEnvironment.layerIdentity),
   Layer.provide(layerConfig),
 );
-const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
+const layerAuthRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
   Layer.provide(AuthHttp.layer),
   Layer.provide(AuthHttp.layerAuthenticatedAuth),
-  Layer.provideMerge(layerEnvironmentAuth),
   Layer.provide(layerConfig),
   Layer.provideMerge(
     HttpPlatform.layer.pipe(
@@ -69,14 +73,91 @@ const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
   ),
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
+const layerRoutes = layerAuthRoutes.pipe(
+  Layer.provideMerge(layerEnvironmentAuth),
+  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodePairingResult = Schema.decodeUnknownEffect(
+  Schema.toCodecJson(AuthPairingCredentialResult),
+);
 const postJson = (path: string, body: unknown, headers?: Readonly<Record<string, string>>) =>
   new Request(`http://127.0.0.1${path}`, {
     method: "POST",
     headers: { "content-type": "application/json", ...headers },
     body: encodeJson(body),
   });
+
+const pairingRoutes: ReadonlyArray<{
+  readonly name: string;
+  readonly peer: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly verified: boolean;
+}> = [
+  { name: "loopback", peer: "127.0.0.1", headers: {}, verified: true },
+  { name: "tailnet peer", peer: "100.64.0.1", headers: {}, verified: true },
+  { name: "Cloudflare", peer: "127.0.0.1", headers: { "cf-ray": "test" }, verified: false },
+  { name: "LAN", peer: "192.168.1.2", headers: {}, verified: false },
+];
+
+it.effect.each(pairingRoutes)(
+  "records the pairing route in the issued credential over $name",
+  ({ peer, headers, verified }) =>
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const metadata = { deviceType: "desktop" } as const;
+      const owner = yield* auth.exchangeBootstrapCredentialForAccessToken(
+        DESKTOP_TOKEN,
+        undefined,
+        metadata,
+      );
+      const route = yield* HttpRouter.toHttpEffect(layerAuthRoutes);
+      const request = HttpServerRequest.fromWeb(
+        Object.assign(
+          postJson(
+            "/api/auth/pairing-token",
+            { scopes: ["orchestration:read"] },
+            {
+              ...headers,
+              authorization: `Bearer ${owner.access_token}`,
+            },
+          ),
+          { remoteAddress: peer },
+        ),
+      );
+      const response = yield* route.pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+      );
+      expect(response.status).toBe(200);
+      const pairing = yield* decodePairingResult(
+        yield* Effect.promise(() => HttpServerResponse.toWeb(response).json()),
+      );
+      const paired = yield* auth.exchangeBootstrapCredentialForAccessToken(
+        pairing.credential,
+        undefined,
+        metadata,
+      );
+      const session = yield* auth.authenticateHttpRequest(
+        HttpServerRequest.fromWeb(
+          new Request("http://localhost", {
+            headers: { authorization: `Bearer ${paired.access_token}` },
+          }),
+        ),
+      );
+      expect(session.provenance).toMatchObject({
+        authKind: "pairedDevice",
+        ownerAncestryVerified: verified,
+      });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerEnvironmentAuth.pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
 
 it.effect("sets the selected browser session cookies through the HTTP route", () =>
   Effect.gen(function* () {

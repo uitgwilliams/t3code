@@ -9,6 +9,7 @@ import {
   consolidateGeneralFolderGroups,
   isGeneralFolderGroup,
   planGeneralHostSections,
+  generalThreadAgeTimestamp,
   planGeneralNewThread,
   resolveGeneralNewThreadTarget,
   resolveGeneralPinTargetMembers,
@@ -46,6 +47,61 @@ function makeProject(
 describe("generalFolder.logic", () => {
   const serverEnv = EnvironmentId.make("env-server");
   const macEnv = EnvironmentId.make("env-macbook");
+
+  it("preserves send order and uses the send timestamp for General thread ages", () => {
+    const project = makeProject({ id: "general", title: "General", environmentId: serverEnv });
+    const [group] = consolidateGeneralFolderGroups(
+      buildSidebarProjectSnapshots({
+        projects: [project],
+        groupScratchProjects: true,
+        scratchProjectLabel: "No project",
+        settings: DEFAULT_GROUPING_SETTINGS,
+        primaryEnvironmentId: serverEnv,
+        resolveEnvironmentLabel: () => "Server",
+      }),
+      serverEnv,
+    );
+    const older = makeThreadFixture({
+      id: ThreadId.make("parent"),
+      environmentId: serverEnv,
+      projectId: project.id,
+      createdAt: "2026-01-01T00:00:00Z",
+      latestUserAuthoredMessageAt: "2026-01-03T00:00:00Z",
+    });
+    const newer = makeThreadFixture({
+      id: ThreadId.make("plain"),
+      environmentId: serverEnv,
+      projectId: project.id,
+      createdAt: "2025-12-31T00:00:00Z",
+      latestUserAuthoredMessageAt: "2026-01-04T00:00:00Z",
+    });
+    const input = {
+      group: group!,
+      resolvedLeadProjectKeys: new Set<string>(),
+      folderThreads: [newer, older],
+      allEnvironmentThreads: [older, newer],
+      environmentLabelById: new Map([[serverEnv, "Server"]]),
+      environmentMachineById: new Map([[serverEnv, "server" as const]]),
+      connectedEnvironmentIds: new Set([serverEnv]),
+      primaryEnvironmentId: serverEnv,
+      collapsed: false,
+      showAllHostKeys: new Set<string>(),
+      routeRowThreadKey: null,
+    };
+    expect(
+      generalThreadAgeTimestamp({
+        ...older,
+        latestRun: { ...older.latestRun!, completedAt: "2026-01-05T00:00:00Z" },
+      }),
+    ).toBe("2026-01-03T00:00:00Z");
+    expect(generalThreadAgeTimestamp({ ...older, latestUserAuthoredMessageAt: null })).toBe(
+      older.createdAt,
+    );
+    expect(planGeneralHostSections(input)?.[0]?.threads.map((t) => t.id)).toEqual([
+      newer.id,
+      older.id,
+    ]);
+  });
 
   it("identifies General groups across regular, renamed, and scratch-titled projects", () => {
     expect(isGeneralFolderGroup({ displayName: "General" })).toBe(true);

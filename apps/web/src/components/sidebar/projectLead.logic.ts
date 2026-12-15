@@ -83,7 +83,6 @@ export interface VisibleLeadHub {
   readonly counts: LeadHubCounts;
   readonly memberStates: AggregateRingMemberStates;
   readonly hiddenLiveCounts: LeadHubHiddenLiveCounts;
-  readonly hiddenMemberStates: AggregateRingMemberStates;
   readonly hasUnsettledSubthreads: boolean;
   readonly canExpand: boolean;
   readonly inputSignatures: readonly string[];
@@ -376,6 +375,25 @@ function flattenSubagentNodes(nodes: readonly LeadSubagentNode[], out: LeadThrea
   }
 }
 
+export function hasUnsettledSubagentNodes(nodes: readonly LeadSubagentNode[]): boolean {
+  for (const node of nodes) {
+    if (node.thread.settledOverride !== "settled") {
+      if (node.awaitingSettle) return true;
+      const state = aggregateMemberState(node.thread);
+      if (
+        state === "working" ||
+        state === "waiting" ||
+        state === "needsInput" ||
+        state === "disconnected"
+      ) {
+        return true;
+      }
+    }
+    if (hasUnsettledSubagentNodes(node.children)) return true;
+  }
+  return false;
+}
+
 function summarizeLeadHubStates(
   subagents: readonly LeadSubagentNode[],
   projectThreads: readonly LeadProjectThreadItem[],
@@ -438,19 +456,14 @@ function summarizeLeadHubStates(
   return { counts, memberStates, inputSignatures, viewedChildSignatures };
 }
 
-function summarizeHiddenLiveRows(rows: readonly LeadHubRow[]): {
-  readonly counts: LeadHubHiddenLiveCounts;
-  readonly memberStates: AggregateRingMemberStates;
-} {
+function summarizeHiddenLiveRows(rows: readonly LeadHubRow[]): LeadHubHiddenLiveCounts {
   let needsInput = 0;
   let working = 0;
   let waiting = 0;
-  const memberStates: Record<string, AggregateRingMemberState> = {};
 
   const recordThread = (thread: LeadThread) => {
     if (thread.settledOverride === "settled") return;
     const state = aggregateMemberState(thread);
-    memberStates[projectLeadThreadKey(thread)] = state;
     if (state === "needsInput") needsInput += 1;
     else if (state === "working") working += 1;
     else if (state === "waiting") waiting += 1;
@@ -465,7 +478,7 @@ function summarizeHiddenLiveRows(rows: readonly LeadHubRow[]): {
     recordThread(row.thread);
     visitChildren(row.type === "subagent" ? row.children : row.subagents);
   }
-  return { counts: { needsInput, working, waiting }, memberStates };
+  return { needsInput, working, waiting };
 }
 
 export function visibleLeadHub(
@@ -515,7 +528,6 @@ export function visibleLeadHub(
   let visibleRows: LeadHubRow[];
   let hiddenCount = 0;
   let hiddenLiveCounts: LeadHubHiddenLiveCounts = { needsInput: 0, working: 0, waiting: 0 };
-  let hiddenMemberStates: AggregateRingMemberStates = {};
   let canShowLess = false;
 
   if (input.expanded) {
@@ -559,9 +571,7 @@ export function visibleLeadHub(
       visibleRows = input.showAll || omittedCount === 0 ? sorted : cappedVisible;
       hiddenCount = input.showAll ? 0 : omittedCount;
       if (!input.showAll && omittedCount > 0) {
-        const hiddenSummary = summarizeHiddenLiveRows(omitted);
-        hiddenLiveCounts = hiddenSummary.counts;
-        hiddenMemberStates = hiddenSummary.memberStates;
+        hiddenLiveCounts = summarizeHiddenLiveRows(omitted);
       }
       canShowLess = input.showAll && omittedCount > 0;
     }
@@ -589,7 +599,6 @@ export function visibleLeadHub(
     counts,
     memberStates,
     hiddenLiveCounts,
-    hiddenMemberStates,
     hasUnsettledSubthreads,
     canExpand:
       retainedSubagents.length > 0 ||
