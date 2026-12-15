@@ -61,6 +61,7 @@ import {
   ClientWebDeployment,
   type DiscoveredLocalServerList,
   type EditorId,
+  type EnvironmentId,
   type ExecutionEnvironmentCapabilities,
   type FileManagerRevealKind,
   type OrchestrationV2Command,
@@ -2138,6 +2139,26 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
   },
 );
 
+export function makeDirectOwnerMessageContext(
+  session: Pick<EnvironmentAuth.AuthenticatedSession, "sessionId" | "provenance">,
+  transport: ReturnType<typeof EnvironmentAuth.directOwnerTransport>,
+  environmentId: EnvironmentId | undefined,
+) {
+  const authKind = EnvironmentAuth.verifiedOwnerAuthKind(session.provenance);
+  if (authKind === undefined || transport === undefined || environmentId === undefined) {
+    return undefined;
+  }
+  return {
+    verified: true,
+    environmentId,
+    sessionId: session.sessionId,
+    authKind,
+    rootAuthKind: "ownerUi",
+    ownerAncestryVerified: true,
+    transportClass: transport,
+  } as const;
+}
+
 export const layerWsRpc = (
   currentSession: EnvironmentAuth.AuthenticatedSession,
   clientAnalyticsProps: Readonly<Record<string, unknown>>,
@@ -2300,19 +2321,11 @@ export const layerWsRpc = (
         currentSession.provenance?.agentOriginated === false
           ? yield* serverEnvironment.getEnvironmentId
           : undefined;
-      const ownerAuthKind = EnvironmentAuth.verifiedOwnerAuthKind(currentSession.provenance);
-      const directOwner =
-        ownerAuthKind && directOwnerTransport && humanMessageEnvironmentId
-          ? ({
-              verified: true,
-              environmentId: humanMessageEnvironmentId,
-              sessionId: currentSessionId,
-              authKind: ownerAuthKind,
-              rootAuthKind: "ownerUi",
-              ownerAncestryVerified: true,
-              transportClass: directOwnerTransport,
-            } as const)
-          : undefined;
+      const directOwner = makeDirectOwnerMessageContext(
+        currentSession,
+        directOwnerTransport,
+        humanMessageEnvironmentId,
+      );
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
       yield* Effect.addFinalizer(() =>
@@ -2889,8 +2902,7 @@ export const layerWsRpc = (
                     ? threadLaunch.retryPreparation(command)
                     : ThreadMessageIntake.dispatchCommand(
                         ThreadManagementService.withCreationProvenance(command, {
-                          createdBy:
-                            currentSession.provenance?.agentOriginated === true ? "agent" : "user",
+                          createdBy: "user",
                           creationSource:
                             ("creationSource" in command ? command.creationSource : undefined) ??
                             "web",

@@ -23,6 +23,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  ScheduledTaskId,
   SwitchWriterId,
   ThreadId,
   TurnItemId,
@@ -101,6 +102,75 @@ const makeTestLayer = (
     ),
   );
 const layerTest = makeTestLayer();
+
+it.effect.each([
+  { name: "a scheduled message", fields: { scheduledTaskId: ScheduledTaskId.make("scheduled") } },
+  {
+    name: "a notification",
+    fields: {
+      createdBy: "agent",
+      creationSource: "server",
+      dispatchMode: { type: "queue_after_active" },
+      notification: {
+        source: { kind: "background_task" },
+        outcome: "completed",
+        summary: "Task done",
+      },
+    },
+  },
+  { name: "a message from another thread", fields: { senderThreadId: ThreadId.make("sender") } },
+  { name: "an async answer", fields: { messageId: MessageId.make("async-answer:request") } },
+  { name: "approval feedback", fields: { messageId: MessageId.make("approval-feedback:request") } },
+  { name: "a secret handoff", fields: { messageId: MessageId.make("secret-handoff:request") } },
+  { name: "a server forward", fields: { creationSource: "server" } },
+] as const)("does not stamp direct owner provenance on $name", ({ fields }) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:owner-provenance");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-owner-provenance"),
+      threadId,
+      projectId: ProjectId.make("project:owner-provenance"),
+      title: "Owner provenance",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const command = {
+      type: "message.dispatch",
+      commandId: CommandId.make("send-owner-provenance"),
+      threadId,
+      messageId: MessageId.make("message:owner-provenance"),
+      text: "Check owner provenance",
+      attachments: [],
+      dispatchMode: { type: "defer_start" },
+      createdBy: "user",
+      creationSource: "web",
+      ...fields,
+    } satisfies OrchestrationV2Command;
+    yield* orchestrator.dispatch(command).pipe(
+      Effect.provideService(Orchestrator.DirectOwnerMessageContext, {
+        verified: true,
+        environmentId: EnvironmentId.make("environment:owner-provenance"),
+        sessionId: AuthSessionId.make("session:verified-owner"),
+        authKind: "ownerUi",
+        rootAuthKind: "ownerUi",
+        ownerAncestryVerified: true,
+        transportClass: "direct_local",
+      }),
+    );
+    const { messages } = yield* projections.getThreadProjection(threadId);
+    const message = messages.find(({ id }) => id === command.messageId);
+    assert.isDefined(message);
+    assert.notProperty(message, "directOwnerProvenance");
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect.each(
   (["provider.switch", "thread.model-selection.set"] as const).flatMap((type) =>
@@ -2485,7 +2555,7 @@ const checkQueueAndStopReads = ({
           name === "active"
             ? "/compact"
             : name === "queued"
-              ? "Request queued ☕"
+              ? "Request queued ☕\u007f😀"
               : `Request ${name}`,
         attachments: [],
         dispatchMode: { type: "defer_start" },
@@ -2725,7 +2795,9 @@ const checkQueueAndStopReads = ({
       contentSha256: Hex.encode(
         yield* (yield* Digest.Digest).digest(
           Digest.sha256,
-          new TextEncoder().encode('{"attachmentIds":[],"text":"Request queued \\u2615"}'),
+          new TextEncoder().encode(
+            '{"attachmentIds":[],"text":"Request queued \\u2615\\u007f\\ud83d\\ude00"}',
+          ),
         ),
       ),
     });

@@ -15,6 +15,7 @@ import {
   AgentFeedbackTrace,
 } from "./agentFeedback.ts";
 import {
+  AuthSessionId,
   GitRefName,
   CheckpointId,
   CheckpointRef,
@@ -1694,7 +1695,7 @@ export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction
 const DirectOwnerProvenance = Schema.Struct({
   verified: Schema.Literal(true),
   environmentId: EnvironmentId,
-  sessionId: TrimmedNonEmptyString,
+  sessionId: AuthSessionId,
   authKind: Schema.Literals(["ownerUi", "pairedDevice"]),
   rootAuthKind: Schema.Literal("ownerUi"),
   ownerAncestryVerified: Schema.Literal(true),

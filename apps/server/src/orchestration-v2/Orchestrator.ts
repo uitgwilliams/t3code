@@ -706,7 +706,7 @@ function ownerMessageDigest(message: {
   return NodeCrypto.createHash("sha256")
     .update(
       canonical.replace(
-        /[-￿]/g,
+        /[\u007f-\uffff]/g,
         (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
       ),
     )
