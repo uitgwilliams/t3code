@@ -5,6 +5,7 @@ import { makeThreadFixture } from "../../test-fixtures";
 import {
   SHOW_MORE_RING_ARC_GAP,
   SHOW_MORE_RING_CIRCUMFERENCE,
+  SHOW_MORE_RING_MIN_DASH,
   computeShowMoreSplitRing,
   estimateAggregateGroupWidthPx,
   fitAggregateRingGroups,
@@ -406,14 +407,22 @@ describe("computeShowMoreSplitRing", () => {
       1,
     );
 
-    // Extreme skew keeps both arcs visible without collapsing or overlapping.
+    // Extreme skew keeps both arcs visible as at least one short dash without collapsing or overlapping.
     const skewed = computeShowMoreSplitRing({ working: 1, waiting: 50 });
     expect(skewed.mode).toBe("split");
-    expect(skewed.workingArc!.arcLength).toBeGreaterThan(0);
+    expect(skewed.workingArc!.arcLength).toBeCloseTo(SHOW_MORE_RING_MIN_DASH, 5);
     expect(skewed.waitingArc!.arcLength).toBeGreaterThan(skewed.workingArc!.arcLength);
     expect(
       skewed.workingArc!.arcLength + skewed.waitingArc!.arcLength + skewed.gap * 2,
     ).toBeCloseTo(SHOW_MORE_RING_CIRCUMFERENCE, 5);
+    expect(sumDashArray(skewed.workingArc!.dashArray)).toBeCloseTo(SHOW_MORE_RING_CIRCUMFERENCE, 1);
+    expect(sumDashArray(skewed.waitingArc!.dashArray)).toBeCloseTo(SHOW_MORE_RING_CIRCUMFERENCE, 1);
+    expect(Number(skewed.workingArc!.dashArray.split(/\s+/)[0])).toBeGreaterThanOrEqual(
+      SHOW_MORE_RING_MIN_DASH,
+    );
+    expect(Number(skewed.waitingArc!.dashArray.split(/\s+/)[0])).toBeGreaterThanOrEqual(
+      SHOW_MORE_RING_MIN_DASH,
+    );
   });
 });
 

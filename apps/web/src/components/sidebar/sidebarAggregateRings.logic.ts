@@ -421,7 +421,7 @@ export const SHOW_MORE_RING_CIRCUMFERENCE = 2 * Math.PI * SHOW_MORE_RING_RADIUS;
 const SHOW_MORE_RING_DASH_SLOTS = 8;
 const SHOW_MORE_RING_TARGET_PITCH = SHOW_MORE_RING_CIRCUMFERENCE / SHOW_MORE_RING_DASH_SLOTS;
 export const SHOW_MORE_RING_ARC_GAP = 4.05;
-const SHOW_MORE_RING_MIN_DASH = 0.5;
+export const SHOW_MORE_RING_MIN_DASH = 2.5;
 
 export interface ShowMoreSplitRingArc {
   readonly kind: ShowMoreRingSegment;
@@ -458,17 +458,18 @@ function roundSvg(value: number): number {
 }
 
 function buildDashedArcArray(arcLength: number, circumference: number, gap: number): string {
-  const dashCount = Math.max(1, Math.round((arcLength + gap) / SHOW_MORE_RING_TARGET_PITCH));
+  let dashCount = Math.max(1, Math.round((arcLength + gap) / SHOW_MORE_RING_TARGET_PITCH));
+  while (
+    dashCount > 1 &&
+    (arcLength - (dashCount - 1) * gap) / dashCount < SHOW_MORE_RING_MIN_DASH
+  ) {
+    dashCount -= 1;
+  }
   if (dashCount <= 1) {
     const dash = roundSvg(arcLength);
     return `${dash} ${roundSvg(Math.max(0, circumference - dash))}`;
   }
-  const dashLength = (arcLength - (dashCount - 1) * gap) / dashCount;
-  if (dashLength <= SHOW_MORE_RING_MIN_DASH) {
-    const dash = roundSvg(arcLength);
-    return `${dash} ${roundSvg(Math.max(0, circumference - dash))}`;
-  }
-  const dash = roundSvg(dashLength);
+  const dash = roundSvg((arcLength - (dashCount - 1) * gap) / dashCount);
   const roundedGap = roundSvg(gap);
   const drawnSpan = dashCount * dash + (dashCount - 1) * roundedGap;
   const trailingGap = roundSvg(Math.max(0, circumference - drawnSpan));

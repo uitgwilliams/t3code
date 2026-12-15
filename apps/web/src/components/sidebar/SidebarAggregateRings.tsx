@@ -260,7 +260,7 @@ function ShowMoreCombinedRing(props: {
       height="14"
       viewBox="0 0 24 24"
       fill="none"
-      strokeWidth="2"
+      strokeWidth="2.4"
       strokeLinecap="round"
       className="size-3.5 shrink-0"
     >
