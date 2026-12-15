@@ -752,6 +752,22 @@ export const make = Effect.gen(function* () {
                   "The project lead must be an existing, unarchived, listed, non-delegated thread in this environment.",
               });
             }
+            if (thread.projectId !== input.projectId) {
+              const owner = Option.getOrUndefined(yield* readRow(thread.projectId));
+              if (
+                owner?.leadThreadId === thread.id &&
+                (owner.title.trim().toLowerCase() === "desk" ||
+                  owner.workspaceRoot
+                    .split(/[\\/]+/)
+                    .filter(Boolean)
+                    .at(-1) === "uit-desk")
+              ) {
+                return yield* new ProjectInvalidError({
+                  projectId: input.projectId,
+                  detail: "A Desk lead cannot lead another project.",
+                });
+              }
+            }
           }
           if (command.scheduleHolderThreadId != null) {
             const thread = yield* threadProjections

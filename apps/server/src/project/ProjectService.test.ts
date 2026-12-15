@@ -1207,22 +1207,25 @@ it.effect("validates, persists and clears the project's lead and schedule holder
     const otherProject = ProjectId.make("project:other");
     const leadId = ThreadId.make("thread:lead");
     const foreignId = ThreadId.make("thread:foreign");
+    const deskId = ThreadId.make("thread:desk");
+    const deskProject = ProjectId.make("project:desk");
     const archivedId = ThreadId.make("thread:archived-lead");
     const delegatedId = ThreadId.make("thread:delegated-lead");
     const childId = ThreadId.make("thread:child-lead");
     const now = DateTime.makeUnsafe("2026-11-30T18:00:00.000Z");
     const providerInstanceId = ProviderInstanceId.make("codex");
-    for (const id of [projectId, otherProject]) {
+    for (const id of [projectId, otherProject, deskProject]) {
       yield* service.create({
         projectId: id,
         commandId: CommandId.make(`create:${id}`),
-        title: id,
+        title: id === deskProject ? "Desk" : id,
         workspaceRoot: `/work/${id}`,
       });
     }
     for (const [id, owner] of [
       [leadId, projectId],
       [foreignId, otherProject],
+      [deskId, deskProject],
       [archivedId, projectId],
       [delegatedId, projectId],
       [childId, projectId],
@@ -1269,11 +1272,20 @@ it.effect("validates, persists and clears the project's lead and schedule holder
         },
       });
     }
+    yield* service.update({
+      commandId: CommandId.make("desk-lead"),
+      projectId: deskProject,
+      leadThreadId: deskId,
+    });
     const updateLead = (command: string, leadThreadId: ThreadId | null) =>
       service.update({ commandId: CommandId.make(command), projectId, leadThreadId });
     assert.equal((yield* updateLead("set-lead", leadId)).leadThreadId, leadId);
     const reloadedStore = yield* ProjectStore.make;
     assert.equal(Option.getOrThrow(yield* reloadedStore.getShell(projectId)).leadThreadId, leadId);
+    assert.equal(
+      (yield* updateLead("reject-desk", deskId).pipe(Effect.flip))._tag,
+      "ProjectInvalidError",
+    );
     assert.equal((yield* updateLead("foreign-lead", foreignId)).leadThreadId, foreignId);
     assert.equal(
       Option.getOrThrow(yield* reloadedStore.getShell(projectId)).leadThreadId,

@@ -703,6 +703,7 @@ export function planSidebarLeadGroups(input: {
       const rawProjectThreads = projectThreadsByLeadKey.get(leadKey) ?? [];
       const projectThreads: LeadProjectThreadItem[] = [];
       for (const thread of rawProjectThreads) {
+        if (deskLeadKeys.has(leadKey) && thread.projectId !== lead.projectId) continue;
         const threadKey = projectLeadThreadKey(thread);
         if (visited.has(threadKey)) continue;
         visited.add(threadKey);

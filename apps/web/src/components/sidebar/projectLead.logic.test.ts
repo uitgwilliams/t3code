@@ -124,6 +124,19 @@ describe("project lead hub groups", () => {
     expect(plan.memberKeys).toEqual(
       new Set([worker, nestedWorker, projectThread].map(projectLeadThreadKey)),
     );
+    const member = { ...makeProject(), id: ProjectId.make("member") };
+    const memberThread = makeThreadFixture({
+      id: ThreadId.make("member-thread"),
+      projectId: member.id,
+    });
+    const legacy = planSidebarLeadGroups({
+      configuredProjects: [member, { ...makeProject(), workspaceRoot: "/work/uit-desk" }],
+      threads: [...threads, memberThread],
+      renderedThreads: [...threads, memberThread],
+      now,
+      folderMode: true,
+    });
+    expect(legacy.memberKeys.has(projectLeadThreadKey(memberThread))).toBe(false);
     expect(plan.byLead.get(projectLeadThreadKey(lead))).toEqual({
       lead,
       subagents: [],

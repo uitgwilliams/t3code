@@ -1,8 +1,8 @@
-import { useProjectLeadFamilies } from "../sidebar/useProjectLeadFamilies";
 import { resolveProjectLead } from "../sidebar/projectLead.logic";
 import { useAtomValue } from "@effect/atom-react";
 import { isListedThreadLineage } from "@t3tools/contracts";
-import { LeadMissingBadge } from "../sidebar/SidebarLeadGroup";
+import { LeadMissingBadge, LoadOmittedProjectLead } from "../sidebar/SidebarLeadGroup";
+import { isDeskProject } from "@t3tools/client-runtime/state/threads";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useComposerMenuState } from "../chat/useComposerMenuState";
 import { m as resolveMessage } from "../../i18n/messages";
@@ -295,8 +295,14 @@ function ProjectDetail({
   const projects = useProjects().filter((project) =>
     group.memberProjects.some((member) => member.environmentId === project.environmentId),
   );
-  useProjectLeadFamilies(projects);
   const threads = useThreadShells();
+  const omittedLeadProjects = [
+    ...new Map(
+      projects
+        .filter((project) => project.leadThreadId != null)
+        .map((project) => [`${project.environmentId}:${project.leadThreadId}`, project]),
+    ).values(),
+  ];
   const deleteProject = useOrchestrationCommand(projectEnvironment.delete, {
     reportFailure: false,
   });
@@ -552,6 +558,15 @@ function ProjectDetail({
 
   return (
     <>
+      {omittedLeadProjects.map((project) =>
+        project.leadThreadId == null ? null : (
+          <LoadOmittedProjectLead
+            key={`${project.environmentId}:${project.leadThreadId}`}
+            environmentId={project.environmentId}
+            leadThreadId={project.leadThreadId}
+          />
+        ),
+      )}
       <SettingsPageContainer className="gap-6">
         <Alert variant="info">
           <InfoIcon aria-hidden />
@@ -805,10 +820,20 @@ function LeadThreadSetting({
       .filter((candidate) => candidate.environmentId === project.environmentId)
       .map((candidate) => [candidate.id, candidate.leadThreadId]),
   );
+  const deskProjectIds = new Set(
+    projects
+      .filter(
+        (candidate) =>
+          candidate.environmentId === project.environmentId && isDeskProject(candidate),
+      )
+      .map((candidate) => candidate.id),
+  );
   const candidates = threads.filter(
     (thread) =>
       thread.environmentId === project.environmentId &&
-      (thread.projectId === project.id || leadIdsByProject.get(thread.projectId) === thread.id) &&
+      (thread.projectId === project.id ||
+        (leadIdsByProject.get(thread.projectId) === thread.id &&
+          !deskProjectIds.has(thread.projectId))) &&
       thread.archivedAt === null &&
       isListedThreadLineage(thread.lineage) &&
       thread.delegatedFrom === null,
