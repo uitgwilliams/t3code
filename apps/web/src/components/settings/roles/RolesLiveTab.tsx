@@ -1,4 +1,9 @@
-import type { RoleRoutingRole, RoleRoutingScope, RoleRoutingView } from "@t3tools/contracts";
+import {
+  OPENCODE_ROUTING_ROLES,
+  type RoleRoutingRole,
+  type RoleRoutingScope,
+  type RoleRoutingView,
+} from "@t3tools/contracts";
 import {
   activeRouterGaps,
   openCodeJobs,
@@ -37,7 +42,7 @@ function TimingNotice() {
   const m = useMessages();
   return (
     <details className="rounded-xl border border-primary/25 bg-primary/6 px-3.5 py-2.5 text-sm">
-      <summary className="flex min-h-11 cursor-pointer list-none flex-col items-start justify-between gap-1.5 sm:min-h-0 sm:flex-row sm:items-center sm:gap-3 focus-visible:outline-2 focus-visible:outline-ring">
+      <summary className="flex cursor-pointer list-none flex-col items-start justify-between gap-1.5 sm:flex-row sm:items-center sm:gap-3 focus-visible:outline-2 focus-visible:outline-ring">
         <span className="text-foreground">
           {gt`Saved rules apply to new work at its first routed pick. Running and linked work keeps its model.`}
         </span>
@@ -76,7 +81,7 @@ function SharedCatalogDisclosure({ data }: { readonly data: RoleRoutingView }) {
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
-        className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring sm:min-h-0"
+        className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring"
       >
         <span>{gt`Model catalog, provider switches and escalation ranking`}</span>
         <span aria-hidden="true" className="text-xs text-muted-foreground">
@@ -230,7 +235,7 @@ function ScopeHeader({
       {canOpenScopeActions ? (
         <Button
           variant="outline"
-          size="sm-touch"
+          size="sm"
           aria-expanded={scopeActionsOpen}
           onClick={onToggleScopeActions}
         >
@@ -281,7 +286,7 @@ function CompactRoleList({
                 ) : null}
               </div>
               <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
-                <Button variant="ghost" size="sm-touch" onClick={() => onToggleExpand(role.id)}>
+                <Button variant="ghost" size="xs" onClick={() => onToggleExpand(role.id)}>
                   {expanded ? gt`Hide` : gt`Show`}
                 </Button>
                 {renderRoleAction(role.id)}
@@ -336,6 +341,7 @@ export function RolesLiveTab({
   const [expandedRoleId, setExpandedRoleId] = useState<string | null>(null);
   const [openCodeExpanded, setOpenCodeExpanded] = useState(false);
   const [phoneScreen, setPhoneScreen] = useState<"list" | "detail">("list");
+  const [bannerRoleId, setBannerRoleId] = useState<RoleRoutingRole>("orchestrator");
 
   if (data.snapshot.status === "unavailable") {
     return (
@@ -405,18 +411,23 @@ export function RolesLiveTab({
     inheritsCoordinator: Boolean(scope?.inheritsCoordinator),
   });
 
+  const bannerRoleOptions: readonly { readonly id: RoleRoutingRole; readonly label: string }[] = [
+    ...orderedCoreRoles.map((role) => ({ id: role.id as RoleRoutingRole, label: role.label })),
+    ...OPENCODE_ROUTING_ROLES.map((id) => ({ id, label: openCodeRoleLabel(id, m) })),
+  ];
+
   const renderRoleAction = (roleId: RoleRoutingRole) => {
-    if (isPhone || inherited) return null;
+    if (isPhone) return null;
     if (canWriteRole) {
       return (
-        <Button variant="outline" size="sm-touch" onClick={() => onOpenRoleEditor(roleId)}>
+        <Button variant="outline" size="xs" onClick={() => onOpenRoleEditor(roleId)}>
           {gt`Edit`}
         </Button>
       );
     }
     if (canInspectRole) {
       return (
-        <Button variant="ghost" size="sm-touch" onClick={() => onOpenRoleEditor(roleId)}>
+        <Button variant="ghost" size="xs" onClick={() => onOpenRoleEditor(roleId)}>
           {gt`Inspect`}
         </Button>
       );
@@ -493,37 +504,50 @@ export function RolesLiveTab({
             ) : null}
 
             {inherited ? (
-              <div className="rounded-xl border border-primary/25 bg-primary/6 px-3.5 py-2.5 text-sm text-foreground">
+              <div className="space-y-2.5 rounded-xl border border-primary/25 bg-primary/6 px-3.5 py-2.5 text-sm text-foreground">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span>
                     {gt`${{ scope: scopeLabel(scope, m) }} has no rules of its own. These are Projects' rules, live.`}
                   </span>
                   {!isPhone ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => onSelectScope("project")}
-                        className="font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
-                      >
-                        {canWriteRole ? gt`Edit in Projects` : gt`View in Projects`}
-                      </button>
-                      {canWriteRole ? (
-                        <>
-                          <span aria-hidden="true" className="text-muted-foreground">
-                            ·
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => onOpenRoleEditor("orchestrator")}
-                            className="font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
-                          >
-                            {gt`Add an override for ${{ scope: scopeLabel(scope, m) }}…`}
-                          </button>
-                        </>
-                      ) : null}
-                    </>
+                    <button
+                      type="button"
+                      onClick={() => onSelectScope("project")}
+                      className="font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                    >
+                      {canWriteRole ? gt`Edit in Projects` : gt`View in Projects`}
+                    </button>
                   ) : null}
                 </div>
+                {canWriteRole || canInspectRole ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="sr-only" htmlFor="inherited-board-role-picker">
+                      {gt`Role to override or validate`}
+                    </label>
+                    <select
+                      id="inherited-board-role-picker"
+                      aria-label={gt`Role to override or validate`}
+                      value={bannerRoleId}
+                      onChange={(event) => setBannerRoleId(event.target.value as RoleRoutingRole)}
+                      className="min-h-8 rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground"
+                    >
+                      {bannerRoleOptions.map((option) => (
+                        <option key={option.id} value={option.id}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => onOpenRoleEditor(bannerRoleId)}
+                    >
+                      {canWriteRole
+                        ? gt`Add override for ${{ scope: scopeLabel(scope, m) }}`
+                        : gt`Validate draft`}
+                    </Button>
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
@@ -666,7 +690,7 @@ export function RolesLiveTab({
                   type="button"
                   aria-expanded={openCodeExpanded || jobs.some((job) => job.targets.length > 0)}
                   onClick={() => setOpenCodeExpanded((current) => !current)}
-                  className="flex min-h-11 w-full cursor-pointer items-center justify-between text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring sm:min-h-0"
+                  className="flex w-full cursor-pointer items-center justify-between text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                 >
                   <span>{gt`OpenCode job roles`}</span>
                   <span aria-hidden="true" className="text-xs text-muted-foreground">

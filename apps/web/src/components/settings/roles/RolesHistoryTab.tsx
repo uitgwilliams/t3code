@@ -84,7 +84,7 @@ export function RolesHistoryTab({
                       {canRestore ? (
                         <Button
                           variant="outline"
-                          size="sm-touch"
+                          size="xs"
                           onClick={() =>
                             setExpandedAuditId((current) =>
                               current === entry.id ? null : entry.id,
@@ -142,7 +142,7 @@ export function RolesHistoryTab({
                 {canRestore ? (
                   <Button
                     variant="outline"
-                    size="sm-touch"
+                    size="xs"
                     onClick={() =>
                       setExpandedAuditId((current) => (current === entry.id ? null : entry.id))
                     }

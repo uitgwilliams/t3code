@@ -85,7 +85,7 @@ export function ScopeRail({
             type="button"
             aria-expanded={showInherited}
             onClick={() => setInheritedExpanded((current) => !current)}
-            className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 text-left font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring md:min-h-0"
+            className="flex min-h-9 w-full cursor-pointer items-center justify-between gap-2 text-left font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring md:min-h-0"
           >
             <span>
               {inheritedScopes.length === 1
@@ -111,7 +111,7 @@ export function ScopeRail({
                         aria-current={selected ? "page" : undefined}
                         onClick={() => onSelectScope(board.id)}
                         className={cn(
-                          "flex min-h-11 w-full items-center justify-between rounded px-1.5 py-1 text-left text-xs font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring md:min-h-0",
+                          "flex min-h-9 w-full items-center justify-between rounded px-1.5 py-1 text-left text-xs font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring md:min-h-0",
                           selected && "bg-accent/70 text-foreground no-underline",
                         )}
                       >

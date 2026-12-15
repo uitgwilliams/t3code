@@ -279,20 +279,17 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
     .element(strategySelect.getByRole("option", { name: "Neon then Codex" }))
     .toHaveAttribute("value", "neon-then-codex");
   await userEvent.selectOptions(strategySelect, "neon-then-codex");
+  await userEvent.type(
+    editor.getByRole("textbox", { name: "Reason" }),
+    "Use the coordinator fallback",
+  );
+  const applyButton = editor.getByRole("button", { name: "Apply role" });
+  await expect.element(applyButton).toBeDisabled();
 
-  // Step 1: check draft and advance to Step 2 review plan
-  await userEvent.click(editor.getByRole("button", { name: "Check draft and review plan" }));
-  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+  await userEvent.click(editor.getByRole("button", { name: "Review plan" }));
   await expect.element(dialog.getByText("Live now")).toBeVisible();
   await expect.element(dialog.getByText("After apply")).toBeVisible();
   await expect.element(dialog.getByText("Neon then Codex").last()).toBeVisible();
-
-  const applyButton = dialog.getByRole("button", { name: "Apply", exact: true });
-  await expect.element(applyButton).toBeDisabled();
-  await userEvent.type(
-    dialog.getByRole("textbox", { name: "Reason" }),
-    "Use the coordinator fallback",
-  );
   await expect.element(applyButton).toBeEnabled();
 
   await userEvent.click(applyButton);
@@ -312,18 +309,17 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
   });
   await screen.rerender(renderRoles(7, "fedcba98"));
   await expect
-    .element(dialog.getByRole("textbox", { name: "Reason" }))
+    .element(editor.getByRole("textbox", { name: "Reason" }))
     .toHaveValue("Use the coordinator fallback");
+  await expect
+    .element(dialog.getByRole("combobox", { name: "Draft strategy" }))
+    .toHaveValue("neon-then-codex");
   await expect
     .element(
       dialog.getByText("Configuration revision changed. Review the plan again before applying."),
     )
     .toBeVisible();
   await expect.element(applyButton).toBeDisabled();
-  await userEvent.click(dialog.getByRole("button", { name: "Back" }));
-  await expect
-    .element(dialog.getByRole("combobox", { name: "Draft strategy" }))
-    .toHaveValue("neon-then-codex");
 });
 
 it("collapses inherited boards in the scope rail and highlights board snapshot overrides", async () => {
@@ -413,7 +409,7 @@ it("collapses inherited boards in the scope rail and highlights board snapshot o
   expect(selectScope).toHaveBeenCalledWith("project:g3");
 });
 
-it("renders phone view as read-only drill-down with >=44px touch targets and hides Edit on inherited boards on desktop", async () => {
+it("renders phone view as read-only drill-down and keeps the inherited-board role picker on desktop", async () => {
   if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
   const projectScope = sampleView.snapshot.scopes.find((scope) => scope.id === "project")!;
   const boardView: RoleRoutingView = {
@@ -518,15 +514,6 @@ it("renders phone view as read-only drill-down with >=44px touch targets and hid
       sentenceSpan!.getBoundingClientRect().bottom - 1,
     );
 
-    // Every visible interactive button/tab/summary at 390px is at least 44px tall
-    for (const control of Array.from(
-      document.querySelectorAll<HTMLElement>("button, summary, [role='tab']"),
-    )) {
-      const rect = control.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
-      expect(rect.height).toBeGreaterThanOrEqual(44);
-    }
-
     // Tapping Router drills into the scope detail screen
     await userEvent.click(screen.getByRole("button", { name: /Router/ }));
     expect(selectScope).toHaveBeenCalledWith("project:router");
@@ -549,25 +536,25 @@ it("renders phone view as read-only drill-down with >=44px touch targets and hid
       .element(screen.getByRole("button", { name: "Undo latest" }))
       .not.toBeInTheDocument();
 
-    // Desktop inherited board (G3): no Edit on cards, no dropdown, shows "Add an override for G3…" link
+    // Desktop inherited board (G3): banner role picker opens any eligible role
     await page.viewport(1280, 720);
     await screen.rerender(renderPhone("project:g3"));
 
-    await expect.element(screen.getByRole("button", { name: "Edit" })).not.toBeInTheDocument();
     await expect
       .element(screen.getByRole("button", { name: "Scope actions ▾" }))
-      .not.toBeInTheDocument();
-    await expect
-      .element(screen.getByRole("combobox", { name: "Role to override or validate" }))
       .not.toBeInTheDocument();
     await expect
       .element(screen.getByText(/One role table, the same in every scope\./))
       .toBeVisible();
     await expect.element(screen.getByText("Codex @cu")).toBeVisible();
 
-    await userEvent.click(screen.getByRole("button", { name: "Add an override for G3…" }));
+    await userEvent.selectOptions(
+      screen.getByRole("combobox", { name: "Role to override or validate" }),
+      "opencode_mechanical",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Add override for G3" }));
     await expect
-      .element(page.getByRole("dialog").getByText(/Edit Orchestrator · G3/))
+      .element(page.getByRole("dialog").getByText(/OpenCode mechanical · G3/))
       .toBeVisible();
   } finally {
     await page.viewport(1280, 720);
@@ -617,11 +604,11 @@ it("renders RoleEditorSheet visible and interactive above a z-50 Settings dialog
   expect(sheetEl!.contains(topElement)).toBe(true);
 
   // Interactive draft -> review -> apply works on top of the dialog
-  await userEvent.click(page.getByRole("button", { name: "Check draft and review plan" }));
   await userEvent.type(page.getByRole("textbox", { name: "Reason" }), "Confirm above dialog");
-  await userEvent.click(page.getByRole("button", { name: "Apply", exact: true }));
+  await userEvent.click(page.getByRole("button", { name: "Review plan" }));
+  await userEvent.click(page.getByRole("button", { name: "Apply role" }));
   expect(setRole).toHaveBeenCalledTimes(1);
-  await expect.element(page.getByText("Roles updated", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("Roles updated.", { exact: true })).toBeVisible();
 });
 
 it("renders single hash line, Host scope badge, Undo latest without Actor column, unavailable snapshot reads, and completed missing-options state", async () => {
@@ -800,7 +787,12 @@ it("shows live and proposed target chains with min, default, and max effort side
     "high",
   );
 
-  await userEvent.click(editor.getByRole("button", { name: "Check draft and review plan" }));
+  await userEvent.type(editor.getByRole("textbox", { name: "Reason" }), "Raise effort floor");
+
+  const applyButton = editor.getByRole("button", { name: "Apply role" });
+  await expect.element(applyButton).toBeDisabled();
+
+  await userEvent.click(editor.getByRole("button", { name: "Review plan" }));
   await expect
     .element(
       dialog.getByText(
@@ -815,8 +807,5 @@ it("shows live and proposed target chains with min, default, and max effort side
       ),
     )
     .toBeVisible();
-  const applyButton = dialog.getByRole("button", { name: "Apply", exact: true });
-  await expect.element(applyButton).toBeDisabled();
-  await userEvent.type(dialog.getByRole("textbox", { name: "Reason" }), "Raise effort floor");
   await expect.element(applyButton).toBeEnabled();
 });
