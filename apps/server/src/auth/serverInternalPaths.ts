@@ -21,7 +21,11 @@ export const makeIsServerInternalPath = Effect.gen(function* () {
     );
     return (
       isWithinRoot(path, file, secretsDir) ||
-      (path.dirname(file) === stateDir && path.basename(file).includes(".sqlite")) ||
+      (path.dirname(file) === stateDir &&
+        (path.basename(file).includes(".sqlite") ||
+          path.basename(file) === "desk-relay-rpc.json" ||
+          path.basename(file).startsWith(".desk-relay-"))) ||
+      path.extname(file) === ".sock" ||
       // macOS does not resolve `/dev/fd/N` to the open file's path.
       isWithinRoot(path, file, "/dev/fd")
     );

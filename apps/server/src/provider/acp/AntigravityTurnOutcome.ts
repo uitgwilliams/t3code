@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import { decodeAntigravityStepUsage } from "../Drivers/antigravityUsageReader.ts";
 import { antigravityPlannerStepHasToolCalls } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
@@ -344,15 +345,149 @@ type PromptOutcomeCheck = (
   options?: { readonly retired?: boolean },
 ) => Effect.Effect<ReturnType<typeof turnFailure> | "completed">;
 
-interface PromptBaseline {
+interface SessionLog {
   readonly root: string;
-  readonly sessionId: string;
+  readonly path: string;
   readonly identity: { readonly dev: number; readonly ino: number } | undefined;
-  readonly startIndex: number;
+}
+
+interface SessionLogCursor extends SessionLog {
+  readonly index: number;
+}
+
+const locateSessionLog = Effect.fn("AntigravityTurnOutcome.locateLog")(function* (
+  profileDirectory: string,
+  sessionId: string,
+): Effect.fn.Return<SessionLog | undefined> {
+  if (!NATIVE_SESSION_ID.test(sessionId)) return undefined;
+  const segments = [...conversationSegments, `${sessionId}.db`];
+  return yield* Effect.tryPromise({
+    try: async () => {
+      const root = await antigravityProfileRoot(profileDirectory);
+      if (root === undefined) return undefined;
+      if ((await antigravityManagedPath(root, conversationSegments, "directory")) === undefined) {
+        return undefined;
+      }
+      const database = await antigravityManagedPath(root, segments, "file");
+      // A path that exists but fails the proof is a link or other foreign entry.
+      const path = NodePath.join(root, ...segments);
+      if (database !== undefined) {
+        return { root, path, identity: database.info };
+      }
+      const present = await NodeFSP.lstat(path).then(
+        () => true,
+        () => false,
+      );
+      return present ? undefined : { root, path, identity: undefined };
+    },
+    catch: sessionLogError,
+  }).pipe(Effect.orElseSucceed(() => undefined));
+});
+
+const readLogCursor = Effect.fn("AntigravityTurnOutcome.readLogCursor")(function* (
+  log: SessionLog,
+) {
+  const index =
+    log.identity === undefined ? -1 : ((yield* readSteps(log.path, lastStepIndex)) ?? -1);
+  return { ...log, index } satisfies SessionLogCursor;
+});
+
+function matchesSessionLog(before: SessionLog, after: SessionLog) {
+  return (
+    before.path === after.path &&
+    (before.identity === undefined ||
+      (after.identity !== undefined &&
+        before.identity.dev === after.identity.dev &&
+        before.identity.ino === after.identity.ino))
+  );
+}
+
+function usageAfter(
+  database: NodeSqlite.DatabaseSync,
+  startIndex: number,
+  endIndex: number,
+): EffectAcpSchema.Usage | undefined {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cachedReadTokens = 0;
+  let cachedWriteTokens = 0;
+  let thoughtTokens = 0;
+  const rows = database
+    .prepare("SELECT metadata FROM steps WHERE idx > ? AND idx <= ? AND metadata IS NOT NULL")
+    .iterate(startIndex, endIndex)
+    .map(({ metadata }) => metadata);
+  for (const usage of decodeAntigravityStepUsage(rows)) {
+    inputTokens += usage.uncachedInputTokens + usage.cacheCreationTokens;
+    outputTokens += usage.outputTokens;
+    cachedReadTokens += usage.cachedInputTokens;
+    cachedWriteTokens += usage.cacheCreationTokens;
+    thoughtTokens += usage.reasoningTokens;
+  }
+  const totalTokens = inputTokens + cachedReadTokens + outputTokens;
+  return totalTokens === 0
+    ? undefined
+    : {
+        inputTokens,
+        outputTokens,
+        cachedReadTokens,
+        cachedWriteTokens,
+        thoughtTokens,
+        totalTokens,
+      };
+}
+
+export function makeAntigravityTurnUsageReader(profileDirectory: string) {
+  const lastEndBySession = new Map<string, SessionLogCursor>();
+  return Effect.fn("AntigravityTurnUsage.watch")(function* (
+    sessionId: string,
+    continuation: boolean,
+  ) {
+    // Wake output can be buffered before its T3 continuation starts.
+    const previous = continuation ? lastEndBySession.get(sessionId) : undefined;
+    const atStart =
+      previous === undefined ? yield* locateSessionLog(profileDirectory, sessionId) : undefined;
+    const before =
+      previous ??
+      (atStart === undefined
+        ? undefined
+        : yield* readLogCursor(atStart).pipe(Effect.orElseSucceed(() => undefined)));
+    return Effect.fn("AntigravityTurnUsage.finish")(function* (useWireUsage: boolean) {
+      lastEndBySession.delete(sessionId);
+      const after = yield* locateSessionLog(profileDirectory, sessionId);
+      if (after === undefined) return undefined;
+      if (after.identity === undefined) {
+        lastEndBySession.set(sessionId, { ...after, index: -1 });
+        return undefined;
+      }
+      const result = yield* readSteps(after.path, (database) => {
+        database.exec("BEGIN");
+        const index = lastStepIndex(database);
+        let usage: EffectAcpSchema.Usage | undefined;
+        if (
+          !useWireUsage &&
+          before !== undefined &&
+          before.index < index &&
+          matchesSessionLog(before, after)
+        ) {
+          try {
+            usage = usageAfter(database, before.index, index);
+          } catch {
+            // Still advance the cursor when the step metadata cannot be read.
+          }
+        }
+        return { index, usage };
+      }).pipe(Effect.orElseSucceed(() => undefined));
+      if (result === undefined) return undefined;
+      lastEndBySession.set(sessionId, { ...after, index: result.index });
+      return result.usage === undefined
+        ? undefined
+        : { usage: result.usage, partial: continuation && previous === undefined };
+    });
+  });
 }
 
 // Where each check's prompt started, so a prompt-steer can read the whole turn.
-const promptBaselines = new WeakMap<PromptOutcomeCheck, PromptBaseline>();
+const promptBaselines = new WeakMap<PromptOutcomeCheck, SessionLogCursor>();
 
 /**
  * Antigravity reports an upstream API failure as a chat message and `end_turn`. Its
@@ -369,52 +504,24 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
   if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
   const segments = [...conversationSegments, `${sessionId}.db`];
-  const before = yield* Effect.tryPromise({
-    try: async () => {
-      const root = await antigravityProfileRoot(profileDirectory);
-      if (root === undefined) return undefined;
-      if ((await antigravityManagedPath(root, conversationSegments, "directory")) === undefined) {
-        return undefined;
-      }
-      const database = await antigravityManagedPath(root, segments, "file");
-      // A path that exists but fails the proof is a link or other foreign entry.
-      if (database === undefined) {
-        const present = await NodeFSP.lstat(NodePath.join(root, ...segments)).then(
-          () => true,
-          () => false,
-        );
-        return present ? undefined : { root, identity: undefined, startIndex: -1 };
-      }
-      return { root, identity: database.info, startIndex: undefined };
-    },
-    catch: sessionLogError,
-  }).pipe(Effect.orElseSucceed(() => undefined));
+  const before = yield* locateSessionLog(profileDirectory, sessionId);
   if (before === undefined) {
     yield* Effect.logWarning("The Antigravity session log is not this session's own file.");
     return typedOnly;
   }
-  const startIndex =
-    before.startIndex ??
-    (yield* readSteps(NodePath.join(before.root, ...segments), lastStepIndex).pipe(
-      Effect.map((index) => index ?? -1),
-      Effect.orElseSucceed(() => undefined),
-    ));
-  if (startIndex === undefined) {
+  const baseline = yield* readLogCursor(before).pipe(Effect.orElseSucceed(() => undefined));
+  if (baseline === undefined) {
     yield* Effect.logWarning("Could not read the Antigravity session log before the prompt.");
     return typedOnly;
   }
+  const startIndex = baseline.index;
   // A turn baseline from an earlier copy of this session's log has no bearing on this one.
   const turnBaseline = turnStart === undefined ? undefined : promptBaselines.get(turnStart);
   const turnStartIndex =
     turnBaseline !== undefined &&
-    turnBaseline.root === before.root &&
-    turnBaseline.sessionId === sessionId &&
-    turnBaseline.startIndex <= startIndex &&
-    (turnBaseline.identity === undefined ||
-      (before.identity !== undefined &&
-        turnBaseline.identity.dev === before.identity.dev &&
-        turnBaseline.identity.ino === before.identity.ino))
-      ? turnBaseline.startIndex
+    turnBaseline.index <= startIndex &&
+    matchesSessionLog(turnBaseline, before)
+      ? turnBaseline.index
       : startIndex;
   const check: PromptOutcomeCheck = Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,
@@ -427,8 +534,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     }).pipe(Effect.orElseSucceed(() => undefined));
     const sameFile =
       after !== undefined &&
-      (before.identity === undefined ||
-        (after.info.dev === before.identity.dev && after.info.ino === before.identity.ino));
+      matchesSessionLog(before, { root: before.root, path: after.path, identity: after.info });
     const step = sameFile
       ? yield* readSteps(after.path, lastStepAfter(startIndex, turnStartIndex)).pipe(
           Effect.tapError(() =>
@@ -445,11 +551,6 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     const finished = retired && failure === undefined && step?.plannerFinal === true;
     return finished ? ("completed" as const) : failure;
   });
-  promptBaselines.set(check, {
-    root: before.root,
-    sessionId,
-    identity: before.identity,
-    startIndex,
-  });
+  promptBaselines.set(check, baseline);
   return check;
 });
