@@ -2301,6 +2301,22 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:validate-roles-draft",
       tag: WS_METHODS.roleRoutingValidateDraft,
     }),
+    setRoleRoutingRole: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:role-routing-setRole",
+      tag: WS_METHODS.roleRoutingSetRole,
+    }),
+    setRoleRoutingPreset: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:role-routing-setPreset",
+      tag: WS_METHODS.roleRoutingSetPreset,
+    }),
+    resetRoleRoutingScope: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:role-routing-resetScope",
+      tag: WS_METHODS.roleRoutingResetScope,
+    }),
+    rollbackRoleRouting: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:role-routing-rollback",
+      tag: WS_METHODS.roleRoutingRollback,
+    }),
     hostResources: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:server:host-resources",
       idleTtlMs: 0,

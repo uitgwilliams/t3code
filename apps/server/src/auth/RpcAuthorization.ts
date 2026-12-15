@@ -2,6 +2,7 @@ import {
   CLIENT_GUARDED_RPC_SCOPES,
   type DeviceListInput,
   clientRpcRequiredScopes,
+  isRoleRoutingMutation,
   containsSecretReference,
   authScopeRequiredResponse,
   AssetCreateUrlInput,
@@ -142,6 +143,10 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverGetProcessDiagnostics]: AuthDiagnosticsReadScope,
   // Thread load balancing reads host load, so it needs thread scope rather than diagnostics scope.
   [WS_METHODS.roleRoutingGetView]: AuthOrchestrationReadScope,
+  [WS_METHODS.roleRoutingSetRole]: AuthProvidersManageScope,
+  [WS_METHODS.roleRoutingSetPreset]: AuthProvidersManageScope,
+  [WS_METHODS.roleRoutingResetScope]: AuthProvidersManageScope,
+  [WS_METHODS.roleRoutingRollback]: AuthProvidersManageScope,
   [WS_METHODS.serverGetHostResources]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetProcessResourceHistory]: AuthDiagnosticsReadScope,
   [WS_METHODS.serverGetResourceTelemetryHistory]: AuthDiagnosticsReadScope,
@@ -392,11 +397,20 @@ const requiredScopesForRpcCall = (
 export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
+  roleRoutingWrite = false,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
+    if (isRoleRoutingMutation(rpc._tag) && !roleRoutingWrite) {
+      return Effect.fail(
+        new EnvironmentAuthorizationError({
+          message: "Roles changes require a verified owner session on a direct connection.",
+          ...authScopeRequiredResponse(AuthProvidersManageScope),
+        }),
+      );
+    }
     return onAuthorized === undefined
       ? effect
       : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));

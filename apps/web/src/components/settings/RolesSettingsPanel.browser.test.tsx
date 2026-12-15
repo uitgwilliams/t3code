@@ -224,3 +224,72 @@ it("renders Gemini catalog tiers, eligible @tier and pinned options, cached avai
     .element(screen.getByText("Gemini · @orchestrator → gemini-pro-orchestrator-neon"))
     .not.toBeInTheDocument();
 });
+
+it("preserves a role draft and its reason when a config conflict reloads the scope", async () => {
+  const setRole = vi.fn(async () => "conflict" as const);
+  const onValidateDraft = vi.fn(async () => ({ status: "valid" as const, errors: [] }));
+  const renderRoles = (revision: number, hashPrefix: string) => {
+    if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+    return (
+      <RolesSettingsContent
+        environmentLabel="uit-gwserver"
+        requestedScope="project"
+        hash="#role-orchestrator"
+        data={{
+          ...sampleView,
+          writeSupported: true,
+          snapshot: {
+            ...sampleView.snapshot,
+            revision,
+            scopes: sampleView.snapshot.scopes.map((scope) =>
+              scope.id === "project" ? { ...scope, hashPrefix } : scope,
+            ),
+          },
+        }}
+        error={null}
+        denied={false}
+        canValidateDraft={true}
+        onRefresh={vi.fn()}
+        onValidateDraft={onValidateDraft}
+        writes={{ setRole }}
+        selectScope={vi.fn()}
+        selectAnchor={vi.fn()}
+      />
+    );
+  };
+
+  await using screen = await render(renderRoles(6, "abcdef01"));
+  const editor = screen.getByRole("group").filter({
+    has: screen.getByRole("combobox", { name: "Draft strategy" }),
+  });
+  await userEvent.selectOptions(
+    screen.getByRole("combobox", { name: "Draft strategy" }),
+    "neon-then-codex",
+  );
+  await userEvent.type(
+    editor.getByRole("textbox", { name: "Reason" }),
+    "Use the coordinator fallback",
+  );
+  await userEvent.click(editor.getByRole("button", { name: "Save role" }));
+  await expect
+    .element(
+      screen.getByText(
+        "Roles changed elsewhere. Review the reloaded configuration before trying again.",
+      ),
+    )
+    .toBeVisible();
+  expect(setRole).toHaveBeenCalledWith({
+    scope: "project",
+    role: "orchestrator",
+    rule: { strategy: "neon-then-codex" },
+    expectRevision: 6,
+    reason: "Use the coordinator fallback",
+  });
+  await screen.rerender(renderRoles(7, "fedcba98"));
+  await expect
+    .element(editor.getByRole("textbox", { name: "Reason" }))
+    .toHaveValue("Use the coordinator fallback");
+  await expect
+    .element(screen.getByRole("combobox", { name: "Draft strategy" }))
+    .toHaveValue("neon-then-codex");
+});

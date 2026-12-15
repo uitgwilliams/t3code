@@ -67,6 +67,7 @@ export function activeRouterGaps(data: RoleRoutingView, t: M) {
     .filter((gap) => {
       if (gap.id === 2 && data.providerAvailability !== null) return false;
       if (gap.id === 4 && data.options !== null) return false;
+      if (gap.id === 8 && data.history?.some((row) => row.restore !== undefined)) return false;
       return true;
     })
     .map((gap) => t(gap.text));

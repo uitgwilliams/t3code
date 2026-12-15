@@ -62,6 +62,13 @@ import {
 import * as Schema from "effect/Schema";
 import {
   RoleRoutingInput,
+  RoleRoutingSetRoleInput,
+  RoleRoutingSetPresetInput,
+  RoleRoutingResetScopeInput,
+  RoleRoutingRollbackInput,
+  RoleRoutingWriteResult,
+  RoleRoutingWriteError,
+  RoleRoutingRevisionConflictError,
   RoleRoutingValidateDraftInput,
   RoleRoutingValidateDraftResult,
   RoleRoutingView,
@@ -690,6 +697,10 @@ export const WS_METHODS = {
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
   roleRoutingGetView: "roleRouting.getView",
   roleRoutingValidateDraft: "roleRouting.validateDraft",
+  roleRoutingSetRole: "roleRouting.setRole",
+  roleRoutingSetPreset: "roleRouting.setPreset",
+  roleRoutingResetScope: "roleRouting.resetScope",
+  roleRoutingRollback: "roleRouting.rollback",
   serverGetHostResources: "server.getHostResources",
   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
   serverGetResourceTelemetryHistory: "server.getResourceTelemetryHistory",
@@ -1298,6 +1309,46 @@ const WsRoleRoutingValidateDraftRpc = Rpc.make(WS_METHODS.roleRoutingValidateDra
   payload: RoleRoutingValidateDraftInput,
   success: RoleRoutingValidateDraftResult,
   error: EnvironmentAuthorizationError,
+});
+
+const WsRoleRoutingSetRoleRpc = Rpc.make(WS_METHODS.roleRoutingSetRole, {
+  payload: RoleRoutingSetRoleInput,
+  success: RoleRoutingWriteResult,
+  error: Schema.Union([
+    EnvironmentAuthorizationError,
+    RoleRoutingWriteError,
+    RoleRoutingRevisionConflictError,
+  ]),
+});
+
+const WsRoleRoutingSetPresetRpc = Rpc.make(WS_METHODS.roleRoutingSetPreset, {
+  payload: RoleRoutingSetPresetInput,
+  success: RoleRoutingWriteResult,
+  error: Schema.Union([
+    EnvironmentAuthorizationError,
+    RoleRoutingWriteError,
+    RoleRoutingRevisionConflictError,
+  ]),
+});
+
+const WsRoleRoutingResetScopeRpc = Rpc.make(WS_METHODS.roleRoutingResetScope, {
+  payload: RoleRoutingResetScopeInput,
+  success: RoleRoutingWriteResult,
+  error: Schema.Union([
+    EnvironmentAuthorizationError,
+    RoleRoutingWriteError,
+    RoleRoutingRevisionConflictError,
+  ]),
+});
+
+const WsRoleRoutingRollbackRpc = Rpc.make(WS_METHODS.roleRoutingRollback, {
+  payload: RoleRoutingRollbackInput,
+  success: RoleRoutingWriteResult,
+  error: Schema.Union([
+    EnvironmentAuthorizationError,
+    RoleRoutingWriteError,
+    RoleRoutingRevisionConflictError,
+  ]),
 });
 
 const WsServerGetHostResourcesRpc = Rpc.make(WS_METHODS.serverGetHostResources, {
@@ -2843,6 +2894,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerGetHostResourcesRpc,
   WsRoleRoutingGetViewRpc,
   WsRoleRoutingValidateDraftRpc,
+  WsRoleRoutingSetRoleRpc,
+  WsRoleRoutingSetPresetRpc,
+  WsRoleRoutingResetScopeRpc,
+  WsRoleRoutingRollbackRpc,
   WsServerGetProcessResourceHistoryRpc,
   WsServerGetResourceTelemetryHistoryRpc,
   WsServerRetryResourceTelemetryRpc,

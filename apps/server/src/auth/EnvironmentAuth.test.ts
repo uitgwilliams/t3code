@@ -76,6 +76,36 @@ const requestMetadata = {
   ipAddress: "192.168.1.23",
 };
 
+it.each([
+  { peer: "127.0.0.1", headers: {}, expected: "direct_local" },
+  { peer: "100.100.20.10", headers: {}, expected: "direct_tailscale" },
+  { peer: "fd7a:115c:a1e0::3", headers: {}, expected: "direct_tailscale" },
+  {
+    peer: "127.0.0.1",
+    headers: { "x-forwarded-for": "100.100.20.10", "tailscale-user-login": "owner@example.test" },
+    expected: "direct_tailscale",
+  },
+  { peer: "127.0.0.1", headers: { "cf-ray": "fixture" }, expected: undefined },
+  {
+    peer: "127.0.0.1",
+    headers: {
+      "cf-connecting-ip": "100.100.20.10",
+      "x-forwarded-for": "100.100.20.10",
+      "tailscale-user-login": "owner@example.test",
+    },
+    expected: undefined,
+  },
+  { peer: "127.0.0.1", headers: { "x-t3-relay-delivery-id": "fixture" }, expected: undefined },
+  { peer: "127.0.0.1", headers: { "x-forwarded-for": "100.100.20.10" }, expected: undefined },
+  { peer: "192.168.1.20", headers: { "x-forwarded-for": "127.0.0.1" }, expected: undefined },
+  { peer: "127.0.0.1", headers: { "user-agent": "Some bot" }, expected: undefined },
+])("classifies owner ingress from $peer with $headers", ({ peer, headers, expected }) => {
+  const request = HttpServerRequest.fromWeb(
+    Object.assign(new Request("http://localhost", { headers }), { remoteAddress: peer }),
+  );
+  expect(EnvironmentAuth.directOwnerTransport(request)).toBe(expected);
+});
+
 const directOwnerTransportCases: ReadonlyArray<{
   readonly name: string;
   readonly peer?: string;

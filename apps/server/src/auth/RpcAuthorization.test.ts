@@ -86,18 +86,21 @@ describe("RPC authorization scopes", () => {
     }
   });
 
-  it("requires orchestration read access to inspect Roles and exposes no Roles mutation RPCs", () => {
+  it("separates Roles inspection grants from mutation grants", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.roleRoutingGetView)).toBe(
       AuthOrchestrationReadScope,
     );
     expect(requiredScopeForRpcMethod(WS_METHODS.roleRoutingValidateDraft)).toBe(
       AuthOrchestrationReadScope,
     );
-    expect(
-      Object.values(WS_METHODS)
-        .filter((method) => method.startsWith("roleRouting."))
-        .toSorted(),
-    ).toEqual([WS_METHODS.roleRoutingGetView, WS_METHODS.roleRoutingValidateDraft]);
+    for (const method of [
+      WS_METHODS.roleRoutingSetRole,
+      WS_METHODS.roleRoutingSetPreset,
+      WS_METHODS.roleRoutingResetScope,
+      WS_METHODS.roleRoutingRollback,
+    ]) {
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthProvidersManageScope);
+    }
   });
 
   it("still lets readers load settings the way installed Swift clients ask", () => {
@@ -160,6 +163,53 @@ describe("RPC scope middleware", () => {
     }),
   );
 });
+
+it.effect(
+  "holds Roles mutations before the handler unless the socket has direct owner authority",
+  () =>
+    Effect.gen(function* () {
+      const method = WS_METHODS.roleRoutingSetPreset;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+        ),
+      );
+      const input = {
+        scope: "general",
+        expectRevision: 1,
+        reason: "Fixture",
+        preset: "current",
+      } as const;
+      const handled: string[] = [];
+      const handler = group.toLayerHandler(method, ({ scope }) =>
+        Effect.sync(() => {
+          handled.push(scope);
+          return { revision: 2 };
+        }),
+      );
+      for (const [scopes, verifiedDirectOwner] of [
+        [[AuthOrchestrationReadScope], true],
+        [[AuthProvidersManageScope], false],
+      ] as const) {
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(handler, RpcAuthorization.layer(scopes, undefined, verifiedDirectOwner)),
+          ),
+        );
+        expect(yield* client[method](input).pipe(Effect.flip)).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+        });
+      }
+      expect(handled).toEqual([]);
+      const owner = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(handler, RpcAuthorization.layer([AuthProvidersManageScope], undefined, true)),
+        ),
+      );
+      expect(yield* owner[method](input)).toEqual({ revision: 2 });
+      expect(handled).toEqual(["general"]);
+    }),
+);
 
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>
   Effect.gen(function* () {

@@ -41,6 +41,42 @@ export const formatEastern = new Intl.DateTimeFormat("en-US", {
   timeStyle: "long",
 });
 
+function roleRuleValues(value: unknown) {
+  const rules = { ...record(value) };
+  for (const role of OPENCODE_ROUTING_ROLES) {
+    const targets = rules[role];
+    if (Array.isArray(targets)) {
+      rules[role] = targets.map((input: unknown) => {
+        const { provider, model, effort } = record(input);
+        return { provider, model, variant: effort };
+      });
+    }
+  }
+  return rules;
+}
+
+function scopeEntry(value: unknown) {
+  if (value === null) return null;
+  const { preset, overrides } = record(value);
+  if ((preset !== "current" && preset !== "neon-orch") || overrides === undefined) return undefined;
+  const rules = readRules(roleRuleValues(overrides));
+  return rules._tag === "Some" ? { preset, overrides: rules.value } : undefined;
+}
+
+export function projectBindings(value: unknown): RoleRoutingView["activeBindings"] {
+  const input = record(value);
+  if (input.schema !== 1 || input.readOnly !== true || !Array.isArray(input.bindings))
+    return undefined;
+  const validScope = Schema.is(RoleRoutingScope.fields.id);
+  const bindings: Array<NonNullable<RoleRoutingView["activeBindings"]>[number]> = [];
+  for (const raw of input.bindings as ReadonlyArray<unknown>) {
+    const { roles_scope: scope, roles_sha256: digest } = record(raw);
+    if (!validScope(scope) || typeof digest !== "string" || !hash.test(digest)) return undefined;
+    bindings.push({ scope, hashPrefix: digest.slice(0, 8) });
+  }
+  return bindings;
+}
+
 export function projectSnapshot(
   value: unknown,
   boards: ReadonlyMap<string, string> | null,
@@ -62,17 +98,7 @@ export function projectSnapshot(
   const cutover = strategy === "codex-coordinator-recovery" || strategy === "neon-then-codex";
   for (const [id, raw] of Object.entries(rawScopes)) {
     const entry = record(raw);
-    const resolved = { ...record(entry.resolved) };
-    for (const role of OPENCODE_ROUTING_ROLES) {
-      const targets = resolved[role];
-      if (Array.isArray(targets)) {
-        resolved[role] = targets.map((input: unknown) => {
-          const { provider, model, effort } = record(input);
-          return { provider, model, variant: effort };
-        });
-      }
-    }
-    const rules = readRules(resolved);
+    const rules = readRules(roleRuleValues(entry.resolved));
     if (
       rules._tag === "None" ||
       CORE_ROUTING_ROLES.some((role) => rules.value[role] === undefined) ||
@@ -81,6 +107,7 @@ export function projectSnapshot(
     )
       return invalidResponse;
     const label = boards?.get(id);
+    const explicitEntry = entry.source === "inherited" ? null : scopeEntry(entry);
     const scope = readScope({
       id,
       ...(label ? { label } : {}),
@@ -92,6 +119,7 @@ export function projectSnapshot(
         cutover &&
         !Object.hasOwn(record(entry.overrides), "orchestrator"),
       rules: rules.value,
+      ...(explicitEntry === undefined ? {} : { explicitEntry }),
     });
     if (scope._tag === "None") return invalidResponse;
     scopes.push(scope.value);
@@ -101,7 +129,7 @@ export function projectSnapshot(
   if (projects && boards) {
     for (const [id, label] of boards) {
       if (!Object.hasOwn(rawScopes, id)) {
-        scopes.push({ ...projects, id, label, source: "inherited-project" });
+        scopes.push({ ...projects, id, label, source: "inherited-project", explicitEntry: null });
       }
     }
   }
@@ -160,11 +188,27 @@ export function projectHistory(value: unknown): RoleRoutingView["history"] {
       isPreset(from.preset) && isPreset(to.preset) && from.preset !== to.preset
         ? { from: from.preset, to: to.preset }
         : undefined;
+    const beforeEntry = scopeEntry(
+      Object.hasOwn(row, "before_scope_entry") ? row.before_scope_entry : diff.from,
+    );
+    const afterEntry = scopeEntry(
+      Object.hasOwn(row, "after_scope_entry") ? row.after_scope_entry : diff.to,
+    );
+    const restore =
+      typeof row.id === "string" &&
+      /^[a-f0-9]{32}$/.test(row.id) &&
+      beforeEntry !== undefined &&
+      afterEntry !== undefined
+        ? { before: beforeEntry, after: afterEntry }
+        : undefined;
+    const actor =
+      typeof row.actor === "string" && row.actor.startsWith("g3-gui:") ? "gui" : row.actor;
     const decoded = readHistoryEntry({
       auditId: row.id,
       scope: row.scope,
       revision: row.revision,
-      actorKind: row.actor,
+      actorKind: actor,
+      ...(restore === undefined ? {} : { restore }),
       timestampEt: formatEastern.format(row.at * 1000),
       operationSummary:
         diff.from === null
@@ -241,26 +285,23 @@ export function projectOptions(value: unknown, expectedScope: string): RoleRouti
   return decoded._tag === "Some" ? decoded.value : null;
 }
 
+export function routerRule(
+  role: (typeof ROUTING_ROLES)[number],
+  rule: NonNullable<RoleRoutingValidateDraftInput["overrides"][(typeof ROUTING_ROLES)[number]]>,
+) {
+  if ("strategy" in rule) return { strategy: rule.strategy };
+  return rule.map((target) => ({
+    provider: target.provider,
+    model: target.model,
+    effort: openCodeRoles.has(role) ? (target.variant ?? null) : (target.effort ?? null),
+  }));
+}
+
 export function serializeDraftConfig(input: RoleRoutingValidateDraftInput): string {
   const overrides: Record<string, unknown> = {};
   for (const role of ROUTING_ROLES) {
     const rule = input.overrides[role];
-    if (rule === undefined) continue;
-    if ("strategy" in rule) {
-      overrides[role] = { strategy: rule.strategy };
-    } else if (openCodeRoles.has(role)) {
-      overrides[role] = rule.map((target) => ({
-        provider: target.provider,
-        model: target.model,
-        effort: target.variant ?? null,
-      }));
-    } else {
-      overrides[role] = rule.map((target) => ({
-        provider: target.provider,
-        model: target.model,
-        effort: target.effort ?? null,
-      }));
-    }
+    if (rule !== undefined) overrides[role] = routerRule(role, rule);
   }
   return JSON.stringify({
     schema: 1,
