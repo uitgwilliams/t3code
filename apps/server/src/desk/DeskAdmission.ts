@@ -3,6 +3,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import type { DeskReservation } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 
 import { deskSha256, parseDeskJson } from "./DeskJson.ts";
 
@@ -20,6 +21,7 @@ const knownToggles = new Set([
   "desk_pm_approvals",
   "desk_pm_secrets",
 ]);
+const warnedUnknownToggles = new Set<string>();
 
 const object = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -93,11 +95,17 @@ export function readDeskAdmission(home: string) {
       return null;
 
     const flags = toggles.data;
+    for (const key of Object.keys(flags)) {
+      if (!knownToggles.has(key) && !warnedUnknownToggles.has(key)) {
+        warnedUnknownToggles.add(key);
+        Effect.runSync(Effect.logWarning(`Unknown Desk toggle: ${JSON.stringify(key)}`));
+      }
+    }
     const projects = pilot.data.pilotProjects;
     const general = pilot.data.generalProjects;
     if (
       Object.entries(flags).some(
-        ([key, value]) => !knownToggles.has(key) || (value !== "on" && value !== "off"),
+        ([key, value]) => knownToggles.has(key) && value !== "on" && value !== "off",
       ) ||
       pilot.data.schema !== 1 ||
       !object(projects) ||

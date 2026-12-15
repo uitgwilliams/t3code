@@ -27,6 +27,17 @@ it("requires independently re-read, strict, owner-only toggle files and allows a
     expect(snapshot?.allows("project", "user_input")).toBe(true);
     expect(snapshot?.allows("project", "secret_request")).toBe(false);
 
+    NodeFS.writeFileSync(
+      toggles,
+      '{"future_toggle":"anything","desk_routing":"on","desk_pm_cards":"on"}',
+    );
+    const withUnknown = readDeskAdmission(directory);
+    expect(withUnknown?.nativeCardsEnabled).toBe(true);
+    expect(withUnknown?.allows("project", "user_input")).toBe(true);
+
+    NodeFS.writeFileSync(toggles, '{"desk_routing":"yes","desk_pm_cards":"on"}');
+    expect(readDeskAdmission(directory)).toBeNull();
+
     NodeFS.chmodSync(toggles, 0o644);
     expect(readDeskAdmission(directory)).toBeNull();
     NodeFS.chmodSync(toggles, 0o600);
