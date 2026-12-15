@@ -41,6 +41,8 @@ export const AuthClientSessionOrigin = Schema.Literals([
 export const AuthClientSessionProvenance = Schema.Struct({
   authKind: AuthClientSessionOrigin,
   agentOriginated: Schema.NullOr(Schema.Boolean),
+  rootAuthKind: Schema.optionalKey(AuthClientSessionOrigin),
+  ownerAncestryVerified: Schema.optionalKey(Schema.Boolean),
   pairedBy: Schema.optionalKey(
     Schema.Struct({ sessionId: AuthSessionId, authKind: AuthClientSessionOrigin }),
   ),

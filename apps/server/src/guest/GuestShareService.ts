@@ -13,6 +13,7 @@ import {
   type GuestSubmitRequest,
   type OrchestrationV2AppThread,
   type OrchestrationV2CommandOutputFrame,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2GetTurnItemResult,
   type OrchestrationV2ThreadHistoryPage,
@@ -225,15 +226,26 @@ const threadOf = (event: OrchestrationV2DomainEvent): OrchestrationV2AppThread |
   }
 };
 
-/** A guest sees that a file changed, never the text of the change, whatever its status. */
-const withoutFileText = (item: OrchestrationV2TurnItem): OrchestrationV2TurnItem => {
-  if (item.type !== "file_change") return item;
-  const { diffStr: _diff, oldStr: _old, newStr: _new, ...shown } = item;
+function withoutDirectOwnerProvenance<
+  A extends Pick<OrchestrationV2ConversationMessage, "directOwnerProvenance">,
+>(value: A) {
+  if (value.directOwnerProvenance === undefined) return value;
+  const { directOwnerProvenance: _provenance, ...shown } = value;
   return shown;
-};
-const rowWithoutFileText = <Row extends { readonly item: OrchestrationV2TurnItem }>(
+}
+
+function projectGuestTurnItem(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
+  if (item.type === "user_message") return withoutDirectOwnerProvenance(item);
+  if (item.type === "file_change") {
+    const { diffStr: _diff, oldStr: _old, newStr: _new, ...shown } = item;
+    return shown;
+  }
+  return item;
+}
+
+const projectGuestRow = <Row extends { readonly item: OrchestrationV2TurnItem }>(
   row: Row,
-): Row => ({ ...row, item: withoutFileText(row.item) });
+): Row => ({ ...row, item: projectGuestTurnItem(row.item) });
 
 const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -595,11 +607,22 @@ const make = Effect.gen(function* () {
         Stream.map((item): ReadonlyArray<GuestStreamEvent> => {
           if (item.kind !== "event") return [];
           if (endsShare(item.event)) return [ended];
-          if (item.event.type === "turn-item.updated") rememberSent(share.id, [item.event.payload]);
-          const shown =
-            item.event.type === "turn-item.updated"
-              ? { ...item, event: { ...item.event, payload: withoutFileText(item.event.payload) } }
-              : item;
+          let shown = item;
+          if (item.event.type === "turn-item.updated") {
+            rememberSent(share.id, [item.event.payload]);
+            shown = {
+              ...item,
+              event: { ...item.event, payload: projectGuestTurnItem(item.event.payload) },
+            };
+          } else if (
+            item.event.type === "message.updated" &&
+            item.event.payload.directOwnerProvenance !== undefined
+          ) {
+            shown = {
+              ...item,
+              event: { ...item.event, payload: withoutDirectOwnerProvenance(item.event.payload) },
+            };
+          }
           const updated = threadOf(item.event);
           const view = updated === null ? null : viewOf(updated);
           return view === null
@@ -621,8 +644,9 @@ const make = Effect.gen(function* () {
       snapshotSequence: snapshot.snapshotSequence,
       projection: projectThreadProjectionForWire({
         ...snapshot.projection,
-        turnItems: snapshot.projection.turnItems.map(withoutFileText),
-        visibleTurnItems: snapshot.projection.visibleTurnItems.map(rowWithoutFileText),
+        messages: snapshot.projection.messages.map(withoutDirectOwnerProvenance),
+        turnItems: snapshot.projection.turnItems.map(projectGuestTurnItem),
+        visibleTurnItems: snapshot.projection.visibleTurnItems.map(projectGuestRow),
       }),
     });
     const openingSnapshot = {
@@ -718,7 +742,7 @@ const make = Effect.gen(function* () {
 
   const item = Effect.fn("GuestShareService.item")(function* (session: string, itemId: string) {
     const { item } = yield* threadItem(session, itemId);
-    return { item: projectTurnItemForDetail(withoutFileText(item)) };
+    return { item: projectTurnItemForDetail(projectGuestTurnItem(item)) };
   });
 
   const history = Effect.fn("GuestShareService.history")(function* (
@@ -733,7 +757,7 @@ const make = Effect.gen(function* () {
       share.id,
       page.items.map((row) => row.item),
     );
-    return { ...page, items: page.items.map(rowWithoutFileText) };
+    return { ...page, items: page.items.map(projectGuestRow) };
   });
 
   const commandOutput = Effect.fn("GuestShareService.commandOutput")(function* (

@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerConfig from "../config.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
@@ -74,6 +75,47 @@ const requestMetadata = {
   browser: "Chrome",
   ipAddress: "192.168.1.23",
 };
+
+const directOwnerTransportCases: ReadonlyArray<{
+  readonly name: string;
+  readonly peer?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly expected?: ReturnType<typeof EnvironmentAuth.directOwnerTransport>;
+}> = [
+  { name: "loopback", expected: "direct_local" },
+  { name: "IPv6 loopback", peer: "::1", expected: "direct_local" },
+  { name: "tailnet peer", peer: "100.64.0.1", expected: "direct_tailscale" },
+  ...["cf-ray", "cf-connecting-ip", "cf-visitor", "forwarded", "x-t3-relay-route"].map(
+    (header) => ({ name: header, headers: { [header]: "present" } }),
+  ),
+  { name: "public forwarding", headers: { "x-forwarded-for": "203.0.113.1" } },
+  { name: "tailnet forwarding without login", headers: { "x-forwarded-for": "100.64.0.1" } },
+  {
+    name: "Tailscale Serve",
+    headers: { "x-forwarded-for": "203.0.113.1, 100.64.0.1", "tailscale-user-login": "owner" },
+    expected: "direct_tailscale",
+  },
+  {
+    name: "public forwarding with Tailscale login",
+    headers: { "x-forwarded-for": "100.64.0.1, 203.0.113.1", "tailscale-user-login": "owner" },
+  },
+  { name: "LAN peer", peer: "192.168.1.2" },
+  {
+    name: "LAN peer with Tailscale headers",
+    peer: "192.168.1.2",
+    headers: { "x-forwarded-for": "100.64.0.1", "tailscale-user-login": "owner" },
+  },
+  { name: "bot", headers: { "user-agent": "curl/8.0" } },
+];
+
+it.each(directOwnerTransportCases)("classifies direct owner transport for $name", (scenario) => {
+  const request = HttpServerRequest.fromWeb(
+    Object.assign(new Request("http://localhost", { headers: scenario.headers ?? {} }), {
+      remoteAddress: scenario.peer ?? "127.0.0.1",
+    }),
+  );
+  expect(EnvironmentAuth.directOwnerTransport(request)).toBe(scenario.expected);
+});
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
   "EnvironmentAuth.layer",
@@ -659,10 +701,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const cliSession = yield* serverAuth.authenticateHttpRequest(
           makeBearerRequest(cli.access_token),
         );
-        const pairBy = Effect.fnUntraced(function* (issuer: EnvironmentAuth.AuthenticatedSession) {
+        const pairBy = Effect.fnUntraced(function* (
+          issuer: EnvironmentAuth.AuthenticatedSession,
+          issuedOverDirectTransport = true,
+        ) {
           const pairing = yield* serverAuth.issuePairingCredential(
             { label: "T3 Code Desktop" },
             issuer,
+            undefined,
+            { issuedOverDirectTransport },
           );
           const paired = yield* exchange(pairing.credential);
           return yield* serverAuth.authenticateHttpRequest(makeBearerRequest(paired.access_token));
@@ -705,6 +752,48 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           },
         } as never);
         const connectPair = yield* pairBy(connect);
+        const connectSecondHop = yield* pairBy(connectPair);
+        const connectThirdHop = yield* pairBy(connectSecondHop);
+        const indirectOwnerPair = yield* pairBy(ownerPair, false);
+        const indirectOwnerSecondHop = yield* pairBy(indirectOwnerPair);
+        const legacyOwner = {
+          ...owner,
+          provenance: { authKind: "ownerUi", agentOriginated: false },
+        } as const;
+        const legacyPaired = {
+          ...ownerPair,
+          provenance: {
+            authKind: "pairedDevice",
+            agentOriginated: false,
+            pairedBy: { sessionId: owner.sessionId, authKind: "ownerUi" },
+          },
+        } as const;
+        for (const [session, rootAuthKind, verified] of [
+          [owner, "ownerUi", true],
+          [ownerPair, "ownerUi", true],
+          [secondHop, "ownerUi", true],
+          [indirectOwnerPair, "ownerUi", false],
+          [indirectOwnerSecondHop, "ownerUi", false],
+          [agent, "agentToken", false],
+          [agentPair, "agentToken", false],
+          [yield* pairBy(agentPair), "agentToken", false],
+          [cliSession, "cliPairing", false],
+          [cliPair, "cliPairing", false],
+          [yield* pairBy(cliPair), "cliPairing", false],
+          [legacyPair, "unknown", false],
+          [yield* pairBy(legacyPair), "unknown", false],
+          [yield* pairBy(legacyOwner), "ownerUi", false],
+          [yield* pairBy(legacyPaired), "pairedDevice", false],
+          [connect, "connectDevice", false],
+          [connectPair, "connectDevice", false],
+          [connectSecondHop, "connectDevice", false],
+          [connectThirdHop, "connectDevice", false],
+        ] as const) {
+          expect(session.provenance).toMatchObject({
+            rootAuthKind,
+            ownerAncestryVerified: verified,
+          });
+        }
         for (const [session, provenance] of [
           [owner, { authKind: "ownerUi", agentOriginated: false }],
           [agent, { authKind: "agentToken", agentOriginated: true }],
@@ -775,7 +864,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             "rpc",
           );
           expect(websocket.sessionId).toBe(session.sessionId);
-          expect(websocket.provenance).toEqual(provenance);
+          if (provenance === undefined) {
+            expect(websocket.provenance).toBeUndefined();
+          } else {
+            expect(websocket.provenance).toMatchObject(provenance);
+            expect(websocket.provenance).toEqual(session.provenance);
+          }
         }
       }).pipe(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),

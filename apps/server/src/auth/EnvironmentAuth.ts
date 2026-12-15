@@ -1,3 +1,5 @@
+import * as NodeNet from "node:net";
+
 import {
   AuthAccessTokenType,
   AuthAccessWriteScope,
@@ -28,7 +30,11 @@ import {
   type EnvironmentAuthCredentialFailureReason as EnvironmentAuthCredentialFailureReasonType,
   mcpClientScopes,
 } from "@t3tools/contracts";
-import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import {
+  isLocalLoopbackHost,
+  isSharedAddressSpaceHost,
+  isTailnetHost,
+} from "@t3tools/shared/hostClassification";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -60,6 +66,7 @@ import {
   PEER_LINK_PAIRING_SUBJECT_PREFIX,
 } from "../persistence/AuthPairingLinks.ts";
 import { requestUrl } from "../requestUrl.ts";
+import { deriveAuthClientMetadata, isDirectRouteRequest } from "./utils.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
 export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstrap";
@@ -98,8 +105,18 @@ const PEER_LINK_RENEWAL_STEP = Duration.days(1);
 const RENEWABLE_ACCESS_TOKEN_TTL = Duration.hours(1);
 const RENEWABLE_SESSION_WINDOW = Duration.days(30);
 const PAIRING_LINK_SUBJECT = "one-time-token";
-const desktopProvenance = { authKind: "ownerUi", agentOriginated: false } as const;
-export const cliPairingProvenance = { authKind: "cliPairing", agentOriginated: null } as const;
+const desktopProvenance = {
+  authKind: "ownerUi",
+  agentOriginated: false,
+  rootAuthKind: "ownerUi",
+  ownerAncestryVerified: true,
+} as const;
+export const cliPairingProvenance = {
+  authKind: "cliPairing",
+  agentOriginated: null,
+  rootAuthKind: "cliPairing",
+  ownerAncestryVerified: false,
+} as const;
 
 export interface McpClientSession {
   readonly sessionId: AuthSessionId;
@@ -129,14 +146,69 @@ export interface AuthenticatedSession {
 
 type PairingIssuer = Pick<AuthenticatedSession, "sessionId" | "provenance">;
 
-export function pairedClientProvenance(issuer: PairingIssuer): AuthClientSessionProvenance {
+export function verifiedOwnerAuthKind(
+  provenance: AuthClientSessionProvenance | undefined,
+): "ownerUi" | "pairedDevice" | undefined {
+  if (
+    provenance?.agentOriginated !== false ||
+    provenance.ownerAncestryVerified !== true ||
+    provenance.rootAuthKind !== "ownerUi"
+  )
+    return undefined;
+  if (provenance.authKind === "ownerUi") return "ownerUi";
+  if (
+    provenance.authKind === "pairedDevice" &&
+    (provenance.pairedBy?.authKind === "ownerUi" ||
+      provenance.pairedBy?.authKind === "pairedDevice")
+  )
+    return "pairedDevice";
+  return undefined;
+}
+
+export function directOwnerTransport(
+  request: HttpServerRequest.HttpServerRequest,
+): "direct_local" | "direct_tailscale" | undefined {
+  const headers = request.headers;
+  if (
+    headers["cf-ray"] !== undefined ||
+    headers["cf-connecting-ip"] !== undefined ||
+    headers["cf-visitor"] !== undefined ||
+    Object.keys(headers).some((name) => name.startsWith("x-t3-relay-")) ||
+    headers.forwarded !== undefined ||
+    !isDirectRouteRequest(request)
+  )
+    return undefined;
+
+  const { ipAddress, deviceType } = deriveAuthClientMetadata({ request });
+  if (deviceType === "bot" || ipAddress === undefined || NodeNet.isIP(ipAddress) === 0)
+    return undefined;
+  if (headers["x-forwarded-for"] !== undefined && !headers["tailscale-user-login"]?.trim())
+    return undefined;
+  if (isLocalLoopbackHost(ipAddress) && headers["x-forwarded-for"] === undefined)
+    return "direct_local";
+  if (isSharedAddressSpaceHost(ipAddress) || isTailnetHost(ipAddress)) return "direct_tailscale";
+  return undefined;
+}
+
+interface PairingTransport {
+  readonly issuedOverDirectTransport: boolean;
+}
+
+export function pairedClientProvenance(
+  issuer: PairingIssuer,
+  transport?: PairingTransport,
+): AuthClientSessionProvenance {
+  const { provenance } = issuer;
   return {
     authKind: "pairedDevice",
-    // Preserve the issuer's trust classification even if later pairings outlive its session.
-    agentOriginated: issuer.provenance?.agentOriginated ?? null,
+    agentOriginated: provenance?.agentOriginated ?? null,
+    rootAuthKind: provenance?.rootAuthKind ?? provenance?.authKind ?? "unknown",
+    ownerAncestryVerified:
+      transport?.issuedOverDirectTransport === true &&
+      verifiedOwnerAuthKind(provenance) !== undefined,
     pairedBy: {
       sessionId: issuer.sessionId,
-      authKind: issuer.provenance?.authKind ?? "unknown",
+      authKind: provenance?.authKind ?? "unknown",
     },
   };
 }
@@ -631,6 +703,7 @@ export class EnvironmentAuth extends Context.Service<
       issuerOrProofKeyThumbprint?: PairingIssuer | string,
       /** Only a proof from this key redeems the code (when the second argument is an issuer). */
       proofKeyThumbprint?: string,
+      transport?: PairingTransport,
     ) => Effect.Effect<
       AuthPairingCredentialResult,
       ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
@@ -1240,7 +1313,12 @@ export const make = Effect.gen(function* () {
                   : grant.subject === CLOUD_CONNECT_SUBJECT &&
                       grant.proofKeyThumbprint &&
                       grant.proofKeyThumbprint === input?.proofKeyThumbprint
-                    ? ({ authKind: "connectDevice", agentOriginated: false } as const)
+                    ? ({
+                        authKind: "connectDevice",
+                        agentOriginated: false,
+                        rootAuthKind: "connectDevice",
+                        ownerAncestryVerified: false,
+                      } as const)
                     : grant.provenance;
               const issue = sessions
                 .issue({
@@ -1457,7 +1535,12 @@ export const make = Effect.gen(function* () {
       .issue({
         subject: input?.subject ?? DEFAULT_SESSION_SUBJECT,
         method: "bearer-access-token",
-        provenance: { authKind: "agentToken", agentOriginated: true },
+        provenance: {
+          authKind: "agentToken",
+          agentOriginated: true,
+          rootAuthKind: "agentToken",
+          ownerAncestryVerified: false,
+        },
         scopes: input?.scopes ?? AuthStandardClientScopes,
         client: {
           ...(input?.label ? { label: input.label } : {}),
@@ -1505,6 +1588,7 @@ export const make = Effect.gen(function* () {
     input,
     issuerOrProofKeyThumbprint,
     explicitProofKeyThumbprint,
+    transport,
   ) => {
     const issuer =
       typeof issuerOrProofKeyThumbprint === "string" ? undefined : issuerOrProofKeyThumbprint;
@@ -1522,7 +1606,7 @@ export const make = Effect.gen(function* () {
           ? `${PEER_LINK_PAIRING_SUBJECT_PREFIX}${input.access}`
           : "one-time-token",
       ...(input?.label ? { label: input.label } : {}),
-      ...(issuer ? { provenance: pairedClientProvenance(issuer) } : {}),
+      ...(issuer ? { provenance: pairedClientProvenance(issuer, transport) } : {}),
       ...(input?.access && input.purpose !== "peer-link" ? { mcpApproval: input.access } : {}),
     }).pipe(
       Effect.map((issued) => ({
@@ -1793,6 +1877,12 @@ export const make = Effect.gen(function* () {
       .issue({
         subject: MCP_CLIENT_SUBJECT,
         method: "bearer-access-token",
+        provenance: {
+          authKind: "mcpClient",
+          agentOriginated: true,
+          rootAuthKind: "mcpClient",
+          ownerAncestryVerified: false,
+        },
         scopes: mcpClientScopes(input.access),
         ttl: MCP_CLIENT_SESSION_TTL,
         ...(input.access === "read-only" ? {} : { runtimeModeCeiling: input.access }),

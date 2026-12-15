@@ -1,3 +1,6 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- The message digest is computed in the pure decider.
+import * as NodeCrypto from "node:crypto";
+
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import type {
   OrchestrationV2ThreadLinkMetadata,
@@ -681,6 +684,48 @@ export interface OrchestratorV2Shape {
   readonly streamDomainEventsFrom: (
     afterSequence: number,
   ) => Stream.Stream<OrchestrationV2DomainEvent, OrchestratorV2Error>;
+}
+
+type DirectOwnerProvenance = NonNullable<
+  OrchestrationV2ConversationMessage["directOwnerProvenance"]
+>;
+
+export const DirectOwnerMessageContext = Context.Reference<
+  Omit<DirectOwnerProvenance, "contentSha256"> | undefined
+>("t3/orchestration-v2/DirectOwnerMessageContext", { defaultValue: () => undefined });
+
+function ownerMessageDigest(message: {
+  readonly text: string;
+  readonly attachments: ReadonlyArray<ChatAttachment>;
+}) {
+  const canonical = JSON.stringify({
+    attachmentIds: message.attachments.map(({ id }) => id),
+    text: message.text,
+  });
+  // Router's canonical JSON uses Python's ensure_ascii form, including escaped surrogate pairs.
+  return NodeCrypto.createHash("sha256")
+    .update(
+      canonical.replace(
+        /[\u007f-\uffff]/g,
+        (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+      ),
+    )
+    .digest("hex");
+}
+
+function directOwnerMessageFields(
+  command: MessageDispatch,
+  directOwner: Omit<DirectOwnerProvenance, "contentSha256"> | undefined,
+) {
+  if (
+    directOwner === undefined ||
+    !isHumanTurn(command) ||
+    ["async-answer:", "approval-feedback:", "secret-handoff:"].some((prefix) =>
+      command.messageId.startsWith(prefix),
+    )
+  )
+    return {};
+  return { directOwnerProvenance: { ...directOwner, contentSha256: ownerMessageDigest(command) } };
 }
 
 export class OrchestratorV2 extends Context.Service<OrchestratorV2, OrchestratorV2Shape>()(
@@ -3505,6 +3550,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(queuedMessage.context ? { context: queuedMessage.context } : {}),
           createdBy: queuedMessage.createdBy,
           creationSource: queuedMessage.creationSource,
+          ...(queuedMessage.directOwnerProvenance === undefined
+            ? {}
+            : { directOwnerProvenance: queuedMessage.directOwnerProvenance }),
           ...(queuedMessage.scheduledTaskId === undefined
             ? {}
             : { scheduledTaskId: queuedMessage.scheduledTaskId }),
@@ -7397,6 +7445,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly preserveThreadModelSelection?: true;
     readonly targetRunId: OrchestrationV2Run["id"];
     readonly messageId: OrchestrationV2ConversationMessage["id"];
+    readonly directOwnerProvenance?: DirectOwnerProvenance;
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
     readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
@@ -7549,6 +7598,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly ordinal?: number;
       }) {
         const message: OrchestrationV2ConversationMessage = {
+          ...(input.directOwnerProvenance === undefined
+            ? {}
+            : { directOwnerProvenance: input.directOwnerProvenance }),
           createdBy: input.createdBy,
           creationSource: input.creationSource,
           ...(input.delegatedCompletion === undefined
@@ -7577,6 +7629,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           updatedAt: now,
         };
         const turnItem: OrchestrationV2TurnItem = {
+          ...(input.directOwnerProvenance === undefined
+            ? {}
+            : { directOwnerProvenance: input.directOwnerProvenance }),
           createdBy: input.createdBy,
           creationSource: input.creationSource,
           ...(input.scheduledTaskId === undefined
@@ -8328,6 +8383,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     notificationOwner?: NodeId,
+    directOwnerProvenance?: DirectOwnerProvenance,
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
     const keepRunIds = [
@@ -9155,6 +9211,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(notification === undefined ? {} : { notification }),
         targetRunId: dispatchMode.targetRunId,
         messageId: command.messageId,
+        ...(directOwnerProvenance === undefined ? {} : { directOwnerProvenance }),
         text: dispatchText,
         ...(command.context ? { context: command.context } : {}),
         attachments: command.attachments,
@@ -9487,6 +9544,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         completedAt: null,
       };
       const message: OrchestrationV2ConversationMessage = {
+        ...(directOwnerProvenance === undefined ? {} : { directOwnerProvenance }),
         createdBy: command.createdBy,
         creationSource: command.creationSource,
         ...(command.scheduledTaskId === undefined
@@ -9605,6 +9663,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           occurredAt: now,
           payload: {
             ...existingItem,
+            ...(directOwnerProvenance === undefined ? {} : { directOwnerProvenance }),
             runId,
             nodeId: rootNodeId,
             providerThreadId: queuedProviderThread.id,
@@ -9923,6 +9982,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         completedAt: null,
       };
       const message: OrchestrationV2ConversationMessage = {
+        ...(directOwnerProvenance === undefined ? {} : { directOwnerProvenance }),
         createdBy: command.createdBy,
         creationSource: command.creationSource,
         ...(command.scheduledTaskId === undefined
@@ -9950,6 +10010,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(notification === undefined ? {} : { notification }),
       };
       const turnItem: OrchestrationV2TurnItem = {
+        ...(directOwnerProvenance === undefined ? {} : { directOwnerProvenance }),
         createdBy: command.createdBy,
         creationSource: command.creationSource,
         ...(command.scheduledTaskId === undefined
@@ -10780,6 +10841,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       completedAt: null,
     };
     const message: OrchestrationV2ConversationMessage = {
+      ...(directOwnerProvenance === undefined ? {} : { directOwnerProvenance }),
       createdBy: command.createdBy,
       creationSource: command.creationSource,
       ...(command.scheduledTaskId === undefined
@@ -10806,6 +10868,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(notification === undefined ? {} : { notification }),
     };
     const turnItem: OrchestrationV2TurnItem = {
+      ...(directOwnerProvenance === undefined ? {} : { directOwnerProvenance }),
       createdBy: command.createdBy,
       creationSource: command.creationSource,
       ...(command.scheduledTaskId === undefined
@@ -14050,6 +14113,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       modelSelection,
       targetRunId: command.targetRunId,
       messageId: queuedMessage.id,
+      ...(queuedMessage.directOwnerProvenance !== undefined &&
+      queuedMessage.directOwnerProvenance.contentSha256 === ownerMessageDigest(queuedMessage)
+        ? { directOwnerProvenance: queuedMessage.directOwnerProvenance }
+        : {}),
       text: queuedMessage.text,
       attachments: queuedMessage.attachments,
       ...(queuedMessage.context ? { context: queuedMessage.context } : {}),
@@ -14282,7 +14349,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const dispatchQueuedRunEdit = Effect.fn("Orchestrator.dispatchQueuedRunEdit")(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>,
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "queued-run.edit" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
@@ -14387,11 +14454,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const editedAttachments =
       command.attachments === undefined ? {} : { attachments: command.attachments };
+    const { directOwnerProvenance: _ownerProvenance, ...editableMessage } = queuedMessage;
     const {
       followsThreadSelection: _followsThreadSelection,
       preserveThreadModelSelection: _preserveThreadModelSelection,
       ...pinnedMessage
-    } = queuedMessage;
+    } = editableMessage;
+    const editAttribution = command.editedByAgent
+      ? { createdBy: "agent" as const, creationSource: "mcp" as const }
+      : {};
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,
@@ -14400,7 +14471,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: queuedRun.providerInstanceId,
       occurredAt: now,
       payload: withoutGuestAttribution({
-        ...(command.modelSelection === undefined ? queuedMessage : pinnedMessage),
+        ...(command.modelSelection === undefined ? editableMessage : pinnedMessage),
+        ...editAttribution,
         text: command.text,
         ...editedAttachments,
         ...(command.context ? { context: command.context } : {}),
@@ -14408,6 +14480,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }),
     });
     if (queuedTurnItem !== undefined && queuedTurnItem.type === "user_message") {
+      const { directOwnerProvenance: _ownerProvenance, ...editableTurnItem } = queuedTurnItem;
       yield* emitEvent({
         type: "turn-item.updated",
         threadId: command.threadId,
@@ -14416,7 +14489,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: queuedRun.providerInstanceId,
         occurredAt: now,
         payload: withoutGuestAttribution({
-          ...queuedTurnItem,
+          ...editableTurnItem,
+          ...editAttribution,
           text: command.text,
           ...editedAttachments,
           ...(command.context ? { context: command.context } : {}),
@@ -18850,7 +18924,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 text: guestSend.text,
                 context: { version: 1 as const, records: [], guest: guestSend.guest },
               };
-        cancelUnsettledEffects = yield* dispatchMessage(dispatched, events, effects);
+        const { directOwnerProvenance } = directOwnerMessageFields(
+          command,
+          yield* DirectOwnerMessageContext,
+        );
+        cancelUnsettledEffects = yield* dispatchMessage(
+          dispatched,
+          events,
+          effects,
+          undefined,
+          directOwnerProvenance,
+        );
         yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
         break;
       }
@@ -19154,6 +19238,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .pipe(mapDispatchError(source));
       const emitSourceEvent = emit(events, source);
       const message = {
+        ...directOwnerMessageFields(source, yield* DirectOwnerMessageContext),
         threadId: source.threadId,
         runId: null,
         nodeId: null,

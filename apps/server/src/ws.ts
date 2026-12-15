@@ -61,6 +61,7 @@ import {
   ClientWebDeployment,
   type DiscoveredLocalServerList,
   type EditorId,
+  type EnvironmentId,
   type ExecutionEnvironmentCapabilities,
   type FileManagerRevealKind,
   type OrchestrationV2Command,
@@ -2138,6 +2139,26 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
   },
 );
 
+export function makeDirectOwnerMessageContext(
+  session: Pick<EnvironmentAuth.AuthenticatedSession, "sessionId" | "provenance">,
+  transport: ReturnType<typeof EnvironmentAuth.directOwnerTransport>,
+  environmentId: EnvironmentId | undefined,
+) {
+  const authKind = EnvironmentAuth.verifiedOwnerAuthKind(session.provenance);
+  if (authKind === undefined || transport === undefined || environmentId === undefined) {
+    return undefined;
+  }
+  return {
+    verified: true,
+    environmentId,
+    sessionId: session.sessionId,
+    authKind,
+    rootAuthKind: "ownerUi",
+    ownerAncestryVerified: true,
+    transportClass: transport,
+  } as const;
+}
+
 export const layerWsRpc = (
   currentSession: EnvironmentAuth.AuthenticatedSession,
   clientAnalyticsProps: Readonly<Record<string, unknown>>,
@@ -2146,6 +2167,7 @@ export const layerWsRpc = (
   settingsClient: ServerSettings.SettingsClient,
   /** Set for a socket from this machine or over Tailscale: its uploads may pass the usual cap. */
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
+  directOwnerTransport?: ReturnType<typeof EnvironmentAuth.directOwnerTransport>,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -2299,6 +2321,11 @@ export const layerWsRpc = (
         currentSession.provenance?.agentOriginated === false
           ? yield* serverEnvironment.getEnvironmentId
           : undefined;
+      const directOwner = makeDirectOwnerMessageContext(
+        currentSession,
+        directOwnerTransport,
+        humanMessageEnvironmentId,
+      );
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
       yield* Effect.addFinalizer(() =>
@@ -2887,6 +2914,7 @@ export const layerWsRpc = (
                       )
                   ).pipe(
                     Effect.provideService(HumanMessageEnvironment, humanMessageEnvironmentId),
+                    Effect.provideService(Orchestrator.DirectOwnerMessageContext, directOwner),
                     Effect.provideService(AnsweringClient, {
                       sessionId: currentSessionId,
                       sessionMethod: currentSession.method,
@@ -5008,6 +5036,7 @@ export const layer = Layer.unwrap(
                     ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
                   }
                 : undefined,
+              EnvironmentAuth.directOwnerTransport(request),
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.
