@@ -513,6 +513,17 @@ import {
   ScheduledTaskMutationResult,
 } from "./scheduledTask.ts";
 import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
+import {
+  DeskRelayAckDisplayedInput,
+  DeskRelayAckDisplayedResult,
+  DeskRelayAnswerInput,
+  DeskRelayAnswerResult,
+  DeskRelayListInput,
+  DeskRelayListResult,
+  DeskRelayRpcError,
+  DeskRelaySubscribeInput,
+  DeskRelayUpdatedEvent,
+} from "./desk.ts";
 import { AgentFeedbackAnswerInput, AgentFeedbackRequestError } from "./agentFeedback.ts";
 import {
   ProjectCloneActionInput,
@@ -731,6 +742,10 @@ export const WS_METHODS = {
   scheduledTasksRunNow: "scheduledTasks.runNow",
   scheduledTasksRotateWebhookToken: "scheduledTasks.rotateWebhookToken",
   secretsAnswerRequest: "secrets.answerRequest",
+  deskRelayList: "deskRelay.list",
+  deskRelayAckDisplayed: "deskRelay.ackDisplayed",
+  deskRelayAnswer: "deskRelay.answer",
+  deskRelaySubscribe: "deskRelay.subscribe",
   agentFeedbackAnswerRequest: "agentFeedback.answerRequest",
   guestShareCreate: "guestShare.create",
   scheduledTasksListWebhookDeliveries: "scheduledTasks.listWebhookDeliveries",
@@ -2770,6 +2785,31 @@ const WsSecretsAnswerRequestRpc = Rpc.make(WS_METHODS.secretsAnswerRequest, {
   error: Schema.Union([SecretRequestError, EnvironmentAuthorizationError]),
 });
 
+const WsDeskRelayListRpc = Rpc.make(WS_METHODS.deskRelayList, {
+  payload: DeskRelayListInput,
+  success: DeskRelayListResult,
+  error: Schema.Union([DeskRelayRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsDeskRelayAckDisplayedRpc = Rpc.make(WS_METHODS.deskRelayAckDisplayed, {
+  payload: DeskRelayAckDisplayedInput,
+  success: DeskRelayAckDisplayedResult,
+  error: Schema.Union([DeskRelayRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsDeskRelayAnswerRpc = Rpc.make(WS_METHODS.deskRelayAnswer, {
+  payload: DeskRelayAnswerInput,
+  success: DeskRelayAnswerResult,
+  error: Schema.Union([DeskRelayRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsDeskRelaySubscribeRpc = Rpc.make(WS_METHODS.deskRelaySubscribe, {
+  payload: DeskRelaySubscribeInput,
+  success: DeskRelayUpdatedEvent,
+  error: Schema.Union([DeskRelayRpcError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
 const WsAgentFeedbackAnswerRequestRpc = Rpc.make(WS_METHODS.agentFeedbackAnswerRequest, {
   payload: AgentFeedbackAnswerInput,
   error: Schema.Union([AgentFeedbackRequestError, EnvironmentAuthorizationError]),
@@ -2924,6 +2964,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsScheduledTasksRunNowRpc,
   WsScheduledTasksRotateWebhookTokenRpc,
   WsSecretsAnswerRequestRpc,
+  WsDeskRelayListRpc,
+  WsDeskRelayAckDisplayedRpc,
+  WsDeskRelayAnswerRpc,
+  WsDeskRelaySubscribeRpc,
   WsAgentFeedbackAnswerRequestRpc,
   WsScheduledTasksListWebhookDeliveriesRpc,
   WsScheduledTasksGetWebhookDeliveryRpc,

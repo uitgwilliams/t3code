@@ -1,6 +1,14 @@
 import * as Schema from "effect/Schema";
 
-import { EnvironmentId, ProjectId, ProviderTurnId, RunId, ThreadId } from "./baseSchemas.ts";
+import {
+  CommandId,
+  EnvironmentId,
+  NonNegativeInt,
+  ProjectId,
+  ProviderTurnId,
+  RunId,
+  ThreadId,
+} from "./baseSchemas.ts";
 
 const Generation = Schema.Int.check(
   Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
@@ -224,3 +232,211 @@ export const DeskReadFenceResult = Schema.Struct({
   fence: DeskFenceRow,
   serverInstanceId: Schema.String,
 });
+
+export const DeskRelayCardKind = Schema.Literals([
+  "user_input",
+  "relayed_question",
+  "secret_request",
+  "approval",
+]);
+export type DeskRelayCardKind = typeof DeskRelayCardKind.Type;
+
+export const DeskRelayState = Schema.Literals([
+  "reserved",
+  "attached_to_desk",
+  "needs_resurface",
+  "answer_committed",
+  "dispatched",
+  "uncertain",
+  "delivery_failed",
+  "rollback_draining",
+  "cancelled_for_option_a",
+  "option_a_active",
+  "acknowledged",
+  "declined",
+  "expired",
+  "cancelled",
+  "orphaned",
+]);
+export type DeskRelayState = typeof DeskRelayState.Type;
+
+export const DeskRelayAnswerDeliveryMode = Schema.Literals([
+  "live",
+  "message",
+  "relayed_question",
+  "secret_handoff",
+]);
+export type DeskRelayAnswerDeliveryMode = typeof DeskRelayAnswerDeliveryMode.Type;
+
+export const DeskRelayPrompt = Schema.Union([
+  Schema.Struct({
+    cardKind: Schema.Literal("relayed_question"),
+    question: prose(500),
+    allowedOptionIds: Schema.Array(line(128)),
+    options,
+  }),
+  Schema.Struct({
+    cardKind: Schema.Literal("user_input"),
+    driver: DeskNativeDriver,
+    responseCapability: DeskNativeResponseMode,
+    questions: Schema.Array(
+      Schema.Struct({
+        id: line(128),
+        question: prose(500),
+        header: Schema.optionalKey(Schema.NullOr(line(100))),
+        multiSelect: Schema.optionalKey(Schema.Boolean),
+        options,
+      }),
+    ).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(20),
+      Schema.makeFilter((values) => new Set(values.map(({ id }) => id)).size === values.length),
+    ),
+  }),
+]);
+export type DeskRelayPrompt = typeof DeskRelayPrompt.Type;
+
+export const DeskRelayEntry = Schema.Struct({
+  handoffKey: HandoffKey,
+  projectId: ProjectId,
+  itemId: ItemId,
+  pmThreadId: ThreadId,
+  cardKind: DeskRelayCardKind,
+  originId: MessageId,
+  originRevision: PositiveGeneration,
+  answerDeliveryMode: Schema.NullOr(DeskRelayAnswerDeliveryMode),
+  deskThreadId: ThreadId,
+  deskGeneration: PositiveGeneration,
+  deskSurfaceGeneration: Generation,
+  state: DeskRelayState,
+  fallbackDeadlineAtMs: NonNegativeInt,
+  clientAckedAt: Schema.NullOr(Timestamp),
+  answerCommandId: Schema.NullOr(CommandId),
+  answerDigest: Schema.NullOr(Hex64),
+  cancelReason: Schema.NullOr(Schema.String),
+  expiresAt: Schema.NullOr(Timestamp),
+  updatedAt: Timestamp,
+  prompt: Schema.NullOr(DeskRelayPrompt),
+});
+export type DeskRelayEntry = typeof DeskRelayEntry.Type;
+
+export const DeskRelayListInput = Schema.Struct({
+  deskThreadId: Schema.optionalKey(ThreadId),
+  pmThreadId: Schema.optionalKey(ThreadId),
+  projectId: Schema.optionalKey(ProjectId),
+  includeTerminal: Schema.optionalKey(Schema.Boolean),
+});
+export type DeskRelayListInput = typeof DeskRelayListInput.Type;
+
+export const DeskRelayListResult = Schema.Struct({
+  relays: Schema.Array(DeskRelayEntry),
+});
+export type DeskRelayListResult = typeof DeskRelayListResult.Type;
+
+export const DeskRelayAckDisplayedInput = Schema.Struct({
+  handoffKey: HandoffKey,
+  deskThreadId: ThreadId,
+  deskSurfaceGeneration: Generation,
+});
+export type DeskRelayAckDisplayedInput = typeof DeskRelayAckDisplayedInput.Type;
+
+export const DeskRelayAckDisplayedResult = Schema.Struct({
+  relay: DeskRelayEntry,
+  alreadyAcked: Schema.Boolean,
+});
+export type DeskRelayAckDisplayedResult = typeof DeskRelayAckDisplayedResult.Type;
+
+export const DeskRelayAnswerPayload = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("relayed_question"),
+    optionId: line(128),
+    note: Schema.optionalKey(Schema.NullOr(prose(2000))),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("user_input"),
+    answers: Schema.Record(
+      line(128),
+      Schema.Struct({
+        selectedOptionIds: Schema.Array(line(128)).check(
+          Schema.isMinLength(1),
+          Schema.isMaxLength(20),
+          Schema.makeFilter((values) => new Set(values).size === values.length),
+        ),
+        note: Schema.optionalKey(Schema.NullOr(prose(2000))),
+      }),
+    ),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("decline"),
+    reason: Schema.optionalKey(Schema.NullOr(prose(500))),
+  }),
+]);
+export type DeskRelayAnswerPayload = typeof DeskRelayAnswerPayload.Type;
+
+export const DeskRelayAnswerInput = Schema.Struct({
+  handoffKey: HandoffKey,
+  commandId: CommandId,
+  deskThreadId: ThreadId,
+  deskGeneration: PositiveGeneration,
+  originRevision: PositiveGeneration,
+  answer: DeskRelayAnswerPayload,
+});
+export type DeskRelayAnswerInput = typeof DeskRelayAnswerInput.Type;
+
+export const DeskRelayAnswerResult = Schema.Struct({
+  relay: DeskRelayEntry,
+  replayed: Schema.Boolean,
+});
+export type DeskRelayAnswerResult = typeof DeskRelayAnswerResult.Type;
+
+export const DeskRelaySubscribeInput = Schema.Struct({
+  deskThreadId: Schema.optionalKey(ThreadId),
+  includeTerminal: Schema.optionalKey(Schema.Boolean),
+  replayCurrent: Schema.optionalKey(Schema.Boolean),
+});
+export type DeskRelaySubscribeInput = typeof DeskRelaySubscribeInput.Type;
+
+export const DeskRelayUpdatedEvent = Schema.Struct({
+  type: Schema.Literal("desk-relay.updated"),
+  sequence: NonNegativeInt,
+  relay: DeskRelayEntry,
+});
+export type DeskRelayUpdatedEvent = typeof DeskRelayUpdatedEvent.Type;
+
+const DESK_RELAY_ERROR_MESSAGES = {
+  human_caller_required: "Only a verified human user session can perform this Desk relay action.",
+  relay_not_found: "This Desk relay no longer exists.",
+  invalid_relay_state: "This Desk relay is not in a valid state for that action.",
+  already_answered: "This Desk relay was already answered.",
+  idempotency_conflict: "That command ID was already used with different Desk relay input.",
+  invalid_answer: "That answer does not match the options offered for this Desk relay.",
+  unsupported_card_kind: "This Desk relay card kind is not supported by this endpoint.",
+  desk_fence_unavailable: "The Desk generation fence is not available.",
+  desk_generation_mismatch: "This Desk relay no longer matches the active Desk thread.",
+  retired_desk_thread: "This Desk thread has been retired.",
+  desk_surface_generation_mismatch: "This Desk card surface generation is out of date.",
+  origin_revision_mismatch: "This Desk relay has moved to a newer origin revision.",
+  expired: "This Desk relay has expired.",
+  pm_archived: "The owning PM thread or project is no longer active.",
+  stale_owner_generation: "The owning PM generation for this Desk relay is out of date.",
+  desk_opt_in_disabled: "Desk card relay is disabled for this project or card kind.",
+  reservation_grant_denied: "The Desk reservation grant was denied.",
+  handoff_key_conflict: "A Desk relay already exists for that handoff key or origin.",
+  storage_error: "Desk relay storage is unavailable.",
+} as const;
+
+export const DeskRelayErrorCode = Schema.Literals(
+  Object.keys(DESK_RELAY_ERROR_MESSAGES) as Array<keyof typeof DESK_RELAY_ERROR_MESSAGES>,
+);
+export type DeskRelayErrorCode = typeof DeskRelayErrorCode.Type;
+
+export class DeskRelayRpcError extends Schema.TaggedError<DeskRelayRpcError>()(
+  "DeskRelayRpcError",
+  {
+    code: DeskRelayErrorCode,
+  },
+) {
+  override get message(): string {
+    return DESK_RELAY_ERROR_MESSAGES[this.code];
+  }
+}

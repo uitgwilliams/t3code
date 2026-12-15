@@ -63,6 +63,19 @@ describe("RPC authorization scopes", () => {
     );
   });
 
+  it("gates Desk relay reads behind orchestration read and ack/answer behind operate", () => {
+    expect(requiredScopeForRpcMethod(WS_METHODS.deskRelayList)).toBe(AuthOrchestrationReadScope);
+    expect(requiredScopeForRpcMethod(WS_METHODS.deskRelaySubscribe)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.deskRelayAckDisplayed)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.deskRelayAnswer)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+  });
+
   it("keeps triage, which seeds an agent that reads logs and the database, behind operate scope", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.serverPrepareTriage)).toBe(
       AuthOrchestrationOperateScope,
