@@ -358,8 +358,8 @@ import {
 } from "./sidebar/SidebarProjectFolderHeader";
 import {
   createSidebarWidthStore,
-  SidebarAggregateRings,
   SidebarMeasuredWidthProvider,
+  SidebarShowMoreButton,
 } from "./sidebar/SidebarAggregateRings";
 import { summarizeThreadStatusesForAggregate } from "./sidebar/sidebarAggregateRings.logic";
 import {
@@ -5058,47 +5058,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     key={`general-host-more:${hostKey}`}
                                     className="ms-5.5 list-none border-s border-sidebar-border ps-1"
                                   >
-                                    <button
-                                      type="button"
-                                      data-aggregate-row
+                                    <SidebarShowMoreButton
+                                      showMore={showHostMore}
+                                      hiddenCount={host.hiddenThreads.length}
+                                      counts={
+                                        showHostMore
+                                          ? summarizeThreadStatusesForAggregate(
+                                              host.hiddenThreads,
+                                              { liveOnly: true },
+                                            ).counts
+                                          : undefined
+                                      }
+                                      ringsTestId="sidebar-general-host-more-rings"
                                       data-sidebar-row={`${folderRow}:${host.environmentId}:more`}
                                       data-sidebar-parent={hostParentRow}
                                       onClick={() => toggleGeneralHostShowAll(hostKey)}
                                       className={REVEAL_ROW_CLASS_NAME}
-                                    >
-                                      <ChevronDownIcon
-                                        aria-hidden
-                                        className={cn(
-                                          "size-4 shrink-0",
-                                          !showHostMore && "rotate-180",
-                                        )}
-                                      />
-                                      <span
-                                        data-aggregate-title-slot
-                                        className="flex min-w-0 flex-1 items-center"
-                                      >
-                                        <span data-aggregate-title className="min-w-0 truncate">
-                                          {showHostMore
-                                            ? gt`${plural(
-                                                { count: host.hiddenThreads.length },
-                                                {
-                                                  one: part`Show ${{ count: host.hiddenThreads.length }} more`,
-                                                  other: part`Show ${{ count: host.hiddenThreads.length }} more`,
-                                                },
-                                              )}`
-                                            : gt`Show less`}
-                                        </span>
-                                      </span>
-                                      {showHostMore ? (
-                                        <SidebarAggregateRings
-                                          {...summarizeThreadStatusesForAggregate(
-                                            host.hiddenThreads,
-                                            { liveOnly: true },
-                                          )}
-                                          data-testid="sidebar-general-host-more-rings"
-                                        />
-                                      ) : null}
-                                    </button>
+                                    />
                                   </li>,
                                 );
                               }
@@ -5130,46 +5106,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 key={`project-folder-more:${folder.group.projectKey}`}
                                 className="ms-5.5 list-none border-s border-sidebar-border ps-1"
                               >
-                                <button
-                                  type="button"
-                                  data-aggregate-row
+                                <SidebarShowMoreButton
+                                  showMore={showMore}
+                                  hiddenCount={folder.hiddenThreads.length}
+                                  counts={
+                                    showMore
+                                      ? summarizeThreadStatusesForAggregate(folder.hiddenThreads, {
+                                          liveOnly: true,
+                                        }).counts
+                                      : undefined
+                                  }
+                                  ringsTestId="sidebar-project-folder-more-rings"
                                   data-sidebar-row={`${folderRow}:more`}
                                   data-sidebar-parent={folderRow}
                                   onClick={() =>
                                     toggleProjectFolderShowAll(folder.group.projectKey)
                                   }
                                   className={REVEAL_ROW_CLASS_NAME}
-                                >
-                                  <ChevronDownIcon
-                                    aria-hidden
-                                    className={cn("size-4 shrink-0", !showMore && "rotate-180")}
-                                  />
-                                  <span
-                                    data-aggregate-title-slot
-                                    className="flex min-w-0 flex-1 items-center"
-                                  >
-                                    <span data-aggregate-title className="min-w-0 truncate">
-                                      {showMore
-                                        ? gt`${plural(
-                                            { count: folder.hiddenThreads.length },
-                                            {
-                                              one: part`Show ${{ count: folder.hiddenThreads.length }} more`,
-                                              other: part`Show ${{ count: folder.hiddenThreads.length }} more`,
-                                            },
-                                          )}`
-                                        : gt`Show less`}
-                                    </span>
-                                  </span>
-                                  {showMore ? (
-                                    <SidebarAggregateRings
-                                      {...summarizeThreadStatusesForAggregate(
-                                        folder.hiddenThreads,
-                                        { liveOnly: true },
-                                      )}
-                                      data-testid="sidebar-project-folder-more-rings"
-                                    />
-                                  ) : null}
-                                </button>
+                                />
                               </li>,
                             );
                           }

@@ -115,6 +115,7 @@ import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { planSidebarLeadGroups } from "./sidebar/projectLead.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
+import { SharedTooltipProvider } from "./ui/shared-tooltip";
 import { Sidebar as SidebarFrame, SidebarProvider } from "./ui/sidebar";
 
 vi.mock(import("../state/olderSettledShelf"), async (original) => {
@@ -2528,9 +2529,11 @@ describe("PM sidebar hub", () => {
     ]);
 
     await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
+      <SharedTooltipProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </SharedTooltipProvider>,
     );
 
     // PM row uses LeadIcon, displays "G3" (no "PM" text) while keeping real title accessible.
@@ -2572,12 +2575,21 @@ describe("PM sidebar hub", () => {
       .element(screen.getByText("Project chat 5", { exact: true }))
       .not.toBeInTheDocument();
 
+    const moreButton = screen.getByRole("button", { name: "Show 6 more", exact: true });
+    await expect.element(moreButton).toBeVisible();
+    await expect.element(moreButton).toHaveAccessibleDescription("1 working");
+    expect(
+      (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
+    ).toHaveLength(1);
+    await userEvent.hover(moreButton);
+    await expect.element(moreButton).toHaveAccessibleDescription("1 working");
+    expect(
+      (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
+    ).toHaveLength(1);
     const moreRings = screen.getByTestId("sidebar-lead-more-rings");
     await expect.element(moreRings).toBeVisible();
-    expect(
-      moreRings.element().querySelector('[role="img"][aria-label="1 working"]'),
-    ).not.toBeNull();
-    await screen.getByRole("button", { name: /^Show 6 more/ }).click();
+    expect(moreRings.element().querySelector('[data-show-more-ring="working"]')).not.toBeNull();
+    await moreButton.click();
     await expect.element(screen.getByText("Project chat 5", { exact: true })).toBeVisible();
     await expect.element(screen.getByText("Project chat 6", { exact: true })).toBeVisible();
     await expect.element(screen.getByText(projectThreadChild.title, { exact: true })).toBeVisible();
