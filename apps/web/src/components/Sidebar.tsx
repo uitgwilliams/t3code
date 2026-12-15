@@ -4963,7 +4963,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             folder.generalHosts === null &&
                             folderEnvironmentIds.length === 1 &&
                             hosts.length === 1 &&
-                            hosts[0]!.id !== defaultEnvironmentId
+                            hosts[0]!.id !== (primaryEnvironmentId ?? localEnvironmentId)
                               ? hosts[0]!.id
                               : null;
                           folderItems.push(
@@ -4973,7 +4973,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               collapsed={folder.collapsed}
                               allThreads={folder.allThreads}
                               hosts={hosts}
-                              defaultEnvironmentId={defaultEnvironmentId}
                               leadMissing={folder.group.memberProjects.some((project) =>
                                 confirmedMissingLeadProjects.has(
                                   `${project.environmentId}:${project.id}`,

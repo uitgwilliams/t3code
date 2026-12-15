@@ -1804,7 +1804,8 @@ describe("PM sidebar redesign", () => {
     const folderButton = folders[0]!.querySelector("button")!;
     expect(folderButton.getBoundingClientRect().height).toBeLessThanOrEqual(36);
     expect(folderButton.textContent?.trim()).toBe("uit-gwserver-setup");
-    expect(folderButton.querySelector(".lucide-server")).toBeNull();
+    expect(folderButton.querySelector('[role="img"][aria-label="uit-gwserver"]')).not.toBeNull();
+    expect(folderButton.querySelector(".lucide-server")).not.toBeNull();
   });
 
   it("navigates on PM click, toggles only via chevron and ArrowRight/ArrowLeft, and persists expansion", async () => {
@@ -3908,6 +3909,55 @@ describe("PM sidebar hub", () => {
     expect(websiteToggle.textContent?.trim()).toBe("Website");
     expect(websiteToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
     expect(websiteFolder.querySelector("svg.lucide-folder")).toBeNull();
+
+    // When MacBook is local and default, collapsed General and remote server folders show Server and hide MacBook.
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: true,
+      defaultEnvironmentId: macEnv,
+    });
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(macEnv);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const macLocalFolders = [
+      ...screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]'),
+    ];
+    const macLocalGeneralToggle =
+      macLocalFolders[0]!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    if (macLocalGeneralToggle.getAttribute("aria-expanded") !== "false") {
+      await screen.getByRole("button", { name: /^General/ }).click();
+    }
+    expect(macLocalGeneralToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(macLocalGeneralToggle.querySelector('[role="img"][aria-label="MacBook"]')).toBeNull();
+    expect(macLocalGeneralToggle.querySelector('[role="img"][aria-label="Server"]')).not.toBeNull();
+    const macLocalWebsiteToggle =
+      macLocalFolders[1]!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(macLocalWebsiteToggle.querySelector('[role="img"][aria-label="Server"]')).not.toBeNull();
+
+    // Even when the remote server is configured as default, it still shows while local MacBook stays hidden.
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: true,
+      defaultEnvironmentId: serverEnv,
+    });
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const remoteDefaultGeneralToggle = screen.container
+      .querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]')[0]!
+      .querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(remoteDefaultGeneralToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      remoteDefaultGeneralToggle.querySelector('[role="img"][aria-label="MacBook"]'),
+    ).toBeNull();
+    expect(
+      remoteDefaultGeneralToggle.querySelector('[role="img"][aria-label="Server"]'),
+    ).not.toBeNull();
   });
 
   it("does not jump to the Settled shelf on ArrowLeft from an unpinned settled PM lead under Threads", async () => {
