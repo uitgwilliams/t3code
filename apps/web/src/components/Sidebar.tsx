@@ -466,7 +466,7 @@ const EMPTY_DRAFT_IDS: readonly DraftId[] = [];
 
 const FOLDER_PREVIEW_COUNT = 10;
 const REVEAL_ROW_CLASS_NAME =
-  "flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default";
+  "flex h-9 max-md:h-11 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default";
 const SETTLED_SHELF_EXPANDED_KEY = "t3code:sidebar:settled-expanded";
 const SNOOZED_SHELF_EXPANDED_KEY = "t3code:sidebar:snoozed-expanded";
 const WORKING_SHELF_EXPANDED_KEY = "t3code:sidebar:working-expanded";
@@ -4789,7 +4789,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         folderRow?: string,
                         inShelf = true,
                         hideHostIcon = false,
-                        generalHost?: { online: boolean; indent: boolean },
+                        generalHost?: { online: boolean },
                       ) => {
                         const key = projectLeadThreadKey(thread);
                         const group = byLead.get(key);
@@ -4812,7 +4812,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 ? {
                                     kind: "general_thread",
                                     depth: 1,
-                                    indentGeneralHost: generalHost.indent,
                                   }
                                 : undefined,
                               generalHost?.online === false,
@@ -4823,15 +4822,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           const display = subagentGroups.displayByParent.get(key);
                           if (!display) return renderParent();
                           const parentDepth = folderRow ? 1 : 0;
-                          const subagentFolder =
-                            generalHost ??
-                            (folderRow ? { online: true, indent: false } : undefined);
+                          const inFolderSubagent = Boolean(generalHost || folderRow);
                           return (
                             <SidebarThreadSubagentGroup
                               key={key}
                               parent={thread}
                               parentDepth={parentDepth}
-                              generalHost={subagentFolder}
+                              inFolder={inFolderSubagent}
                               display={display}
                               onToggle={() => toggleSubagentGroup(key)}
                               onToggleShowAll={() => toggleSubagentShowAll(key)}
@@ -4847,7 +4844,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   true,
                                   {
                                     ...sidebarSubagentOptions(node, parentDepth),
-                                    generalHost: subagentFolder,
+                                    inFolder: inFolderSubagent,
                                   },
                                 )
                               }
@@ -4916,8 +4913,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           />
                         );
                       };
-                      const renderFolders = (section: ReturnType<typeof sidebarFolderSection>) => {
+                      const renderFolders = (
+                        section: ReturnType<typeof sidebarFolderSection>,
+                        options?: { firstGroup?: boolean },
+                      ) => {
                         const folderItems: ReactNode[] = [];
+                        let isFirstFolder = options?.firstGroup ?? false;
                         for (const folder of projectFolders ?? []) {
                           if (sidebarFolderSection(folder.group) !== section) continue;
                           const folderRow = sidebarFolderRowId(folder.group.projectKey);
@@ -4972,6 +4973,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               key={`project-folder:${folder.group.projectKey}`}
                               group={folder.group}
                               collapsed={folder.collapsed}
+                              isFirst={isFirstFolder}
                               allThreads={folder.allThreads}
                               hosts={hosts}
                               leadMissing={folder.group.memberProjects.some((project) =>
@@ -5002,6 +5004,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               }
                             />,
                           );
+                          isFirstFolder = false;
                           if (folder.generalHosts !== null) {
                             for (const [hostIndex, host] of folder.generalHosts.entries()) {
                               const showHostHeader =
@@ -5043,7 +5046,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     showHostHeader,
                                     {
                                       online: host.online,
-                                      indent: showHostHeader,
                                     },
                                   ),
                                 );
@@ -5055,10 +5057,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   host.environmentId,
                                 );
                                 folderItems.push(
-                                  <li
-                                    key={`general-host-more:${hostKey}`}
-                                    className="ms-5.5 list-none border-s border-sidebar-border ps-1"
-                                  >
+                                  <li key={`general-host-more:${hostKey}`} className="list-none">
                                     <SidebarShowMoreButton
                                       showMore={showHostMore}
                                       hiddenCount={host.hiddenThreads.length}
@@ -5244,11 +5243,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               </li>,
                             );
                           }
-                          items.push(...renderFolders("general"));
+                          const generalFolders = renderFolders("general", { firstGroup: true });
+                          items.push(...generalFolders);
                           for (const thread of unfolderedActiveThreads) {
                             items.push(renderLeadAwareRow(thread, "active"));
                           }
-                          items.push(...renderFolders("project"));
+                          items.push(
+                            ...renderFolders("project", {
+                              firstGroup:
+                                generalFolders.length === 0 && unfolderedActiveThreads.length === 0,
+                            }),
+                          );
                           continue;
                         }
                         switch (item.marker) {
@@ -5329,7 +5334,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             break;
                           }
                           case "pinned-divider":
-                            items.push(...renderFolders("pinned"));
+                            items.push(
+                              ...renderFolders("pinned", {
+                                firstGroup: pinnedThreads.length === 0,
+                              }),
+                            );
                             items.push(
                               <SidebarDraftBlock
                                 key="draft-sessions"

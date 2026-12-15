@@ -842,10 +842,14 @@ describe("sidebar settled pagination", () => {
   });
 });
 
-async function useDesktopViewport() {
+async function useViewport(width: number, height: number) {
   const viewport = { width: window.innerWidth, height: window.innerHeight };
-  await page.viewport(1280, 800);
+  await page.viewport(width, height);
   return { [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height) };
+}
+
+async function useDesktopViewport() {
+  return useViewport(1280, 800);
 }
 
 describe("sidebar thread card layout", () => {
@@ -1741,6 +1745,7 @@ describe("PM sidebar redesign", () => {
   const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
 
   it("keeps resolved PM projects out of the Threads section and renders leaderless projects on one line without folder icons", async () => {
+    await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -1803,8 +1808,13 @@ describe("PM sidebar redesign", () => {
     expect(folders[0]?.textContent).not.toMatch(/threads?\s*·\s*newest/);
 
     const folderButton = folders[0]!.querySelector("button")!;
-    expect(folderButton.getBoundingClientRect().height).toBeLessThanOrEqual(36);
-    expect(folderButton.textContent?.trim()).toBe("uit-gwserver-setup");
+    expect(folderButton.getBoundingClientRect().height).toBeLessThanOrEqual(32);
+    expect(folderButton.querySelector("[data-aggregate-title]")?.textContent).toBe(
+      "uit-gwserver-setup",
+    );
+    expect(
+      folderButton.querySelector('[data-testid="sidebar-project-folder-count"]')?.textContent,
+    ).toContain("2");
     expect(folderButton.querySelector('[role="img"][aria-label="uit-gwserver"]')).not.toBeNull();
     expect(folderButton.querySelector(".lucide-server")).not.toBeNull();
   });
@@ -3109,7 +3119,7 @@ describe("PM sidebar hub", () => {
       screen.container.querySelector('[data-testid="sidebar-general-host-header"]'),
     ).toBeNull();
     await expect.element(screen.getByTestId("sidebar-general-host-tag")).not.toBeInTheDocument();
-    const generalToggle = screen.getByRole("button", { name: "General", exact: true }).element();
+    const generalToggle = screen.getByRole("button", { name: /^General\b/ }).element();
     expect(generalToggle.querySelector("svg.lucide-laptop")).toBeNull();
     const generalRow = screen.getByText(activeMacThread.title, { exact: true }).element();
     const projectRow = screen.getByText(bitlockerThread.title, { exact: true }).element();
@@ -3222,7 +3232,7 @@ describe("PM sidebar hub", () => {
       screen.container.querySelector('[data-testid="sidebar-general-host-header"]'),
     ).toBeNull();
     await expect.element(screen.getByTestId("sidebar-general-host-tag")).not.toBeInTheDocument();
-    const generalToggle = screen.getByRole("button", { name: "General", exact: true });
+    const generalToggle = screen.getByRole("button", { name: /^General\b/ });
     const generalTitle = generalToggle.element().querySelector("[data-aggregate-title]")!;
     const expectTitleToFit = () => {
       expect(generalTitle.clientWidth).toBeGreaterThan(0);
@@ -3895,28 +3905,36 @@ describe("PM sidebar hub", () => {
 
     const generalFolder = folders[0]!;
     const generalToggle = generalFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-    expect(generalFolder.textContent?.trim()).toBe("General");
+    expect(generalToggle.querySelector("[data-aggregate-title]")?.textContent).toBe("General");
     expect(generalFolder.textContent).not.toMatch(/\bthreads?\b/i);
-    expect(generalFolder.textContent).not.toMatch(/\d/);
-    expect(generalToggle.lastElementChild?.textContent).toBe("");
+    expect(
+      generalToggle.querySelector('[data-testid="sidebar-project-folder-count"]')?.textContent,
+    ).toContain("3");
+    expect(
+      generalToggle.querySelector('[data-testid="sidebar-project-folder-rule"]'),
+    ).not.toBeNull();
 
     const chevronIcon = generalToggle.querySelector("svg.lucide-chevron-down");
     expect(chevronIcon).not.toBeNull();
     expect(generalToggle.querySelector("svg.lucide-folder")).toBeNull();
     expect(generalToggle.firstElementChild).toBe(chevronIcon);
 
-    await screen.getByRole("button", { name: /^General/ }).click();
+    await screen.getByRole("button", { name: /^General\b/ }).click();
     expect(generalToggle.getAttribute("aria-expanded")).toBe("false");
     expect(generalFolder.textContent).not.toMatch(/\bthreads?\b/i);
-    expect(generalFolder.textContent).not.toMatch(/\d/);
-    expect(generalToggle.lastElementChild?.textContent).toBe("");
+    expect(
+      generalToggle.querySelector('[data-testid="sidebar-project-folder-count"]')?.textContent,
+    ).toContain("3");
     expect(generalToggle.querySelector("svg.lucide-folder")).toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
     expect(generalToggle.querySelector('[role="img"][aria-label="MacBook"]')).not.toBeNull();
 
     const websiteFolder = folders[1]!;
     const websiteToggle = websiteFolder.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-    expect(websiteToggle.textContent?.trim()).toBe("Website");
+    expect(websiteToggle.querySelector("[data-aggregate-title]")?.textContent).toBe("Website");
+    expect(
+      websiteToggle.querySelector('[data-testid="sidebar-project-folder-count"]')?.textContent,
+    ).toContain("2");
     expect(websiteToggle.querySelector('[role="img"][aria-label="Server"]')).toBeNull();
     expect(websiteFolder.querySelector("svg.lucide-folder")).toBeNull();
 
@@ -4131,7 +4149,7 @@ describe("PM sidebar hub", () => {
     ];
     const elements = labels.map((label) =>
       label === "General"
-        ? screen.getByRole("button", { name: "General", exact: true }).element()
+        ? screen.getByRole("button", { name: /^General\b/ }).element()
         : screen.getByText(label, { exact: true }).element(),
     );
     for (const [index, element] of elements.slice(1).entries()) {
@@ -5275,6 +5293,7 @@ describe("PM sidebar hub", () => {
   it.each([true, false])(
     "keeps ordinary folder rows and PM rows single-line with one current provider icon (multilineRows=%s)",
     async (multilineRows) => {
+      await using _viewport = await useDesktopViewport();
       using stack = new DisposableStack();
       const style = document.createElement("style");
       style.textContent = appCss;
@@ -5449,6 +5468,7 @@ describe("PM sidebar hub", () => {
   it.each([true, false])(
     "keeps configured branch, subagent, and PR metadata off ordinary folder rows (multilineRows=%s)",
     async (multilineRows) => {
+      await using _viewport = await useDesktopViewport();
       using stack = new DisposableStack();
       const style = document.createElement("style");
       style.textContent = appCss;
@@ -5579,6 +5599,7 @@ describe("PM sidebar hub", () => {
   );
 
   it("fits the provider and age on folder rows at 16rem with linked metadata", async () => {
+    await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -5763,7 +5784,8 @@ describe("PM sidebar hub", () => {
 });
 
 describe("sidebar folder and General host nesting", () => {
-  it("aligns project folder threads flush with top-level rows without a vertical guide line", async () => {
+  it("renders group headers as section labels with counts, aligns threads flush, indents delegates one level, and preserves collapse across desktop and phone widths", async () => {
+    await using _desktop = await useDesktopViewport();
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -5780,6 +5802,7 @@ describe("sidebar folder and General host nesting", () => {
 
     const pmProject = { ...project("pm-indent-repo"), title: "t3code" };
     const folderProject = { ...project("bitlocker-repo"), title: "UIT-Ninja-Bitlocker" };
+    const clientsProject = { ...project("clients-repo"), title: "Clients" };
     const pm = { ...threadShell(pmProject.id, 601), title: "G3 PM" };
     const pmWorker = {
       ...threadShell(pmProject.id, 602),
@@ -5790,12 +5813,35 @@ describe("sidebar folder and General host nesting", () => {
       ...threadShell(folderProject.id, 603),
       title: "Bitlocker audit",
     };
+    const folderDelegate = {
+      ...threadShell(folderProject.id, 604),
+      title: "Bitlocker delegate check",
+      delegatedFrom: {
+        environmentId: folderThread.environmentId,
+        threadId: folderThread.id,
+        title: folderThread.title,
+      },
+    };
+    const clientThreads = Array.from({ length: 4 }, (_, index) => ({
+      ...threadShell(clientsProject.id, 610 + index),
+      title: `Client thread ${index + 1}`,
+    }));
 
     const pmKey = scopedThreadKey(scopeThreadRef(pm.environmentId, pm.id));
     useUiStateStore.getState().setProjectExpanded(`lead:${pmKey}`, true);
 
-    vi.mocked(useProjects).mockReturnValue([{ ...pmProject, leadThreadId: pm.id }, folderProject]);
-    vi.mocked(useQuietThreadShells).mockReturnValue([pm, pmWorker, folderThread]);
+    vi.mocked(useProjects).mockReturnValue([
+      { ...pmProject, leadThreadId: pm.id },
+      folderProject,
+      clientsProject,
+    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      pm,
+      pmWorker,
+      folderThread,
+      folderDelegate,
+      ...clientThreads,
+    ]);
 
     await using screen = await render(
       <SidebarProvider>
@@ -5805,9 +5851,32 @@ describe("sidebar folder and General host nesting", () => {
       </SidebarProvider>,
     );
 
-    const folderHeaderEl = screen.container.querySelector<HTMLElement>(
-      '[data-testid="sidebar-project-folder"] > button[data-sidebar-row]',
+    const folderHeaders = [
+      ...screen.container.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="sidebar-project-folder"] > button[data-sidebar-row]',
+      ),
+    ];
+    expect(folderHeaders).toHaveLength(2);
+    const bitlockerHeaderEl = folderHeaders.find((button) =>
+      button.textContent?.includes("UIT-Ninja-Bitlocker"),
     )!;
+    const clientsHeaderEl = folderHeaders.find((button) =>
+      button.textContent?.includes("Clients"),
+    )!;
+
+    // Group headers render as uppercase section labels with counts and hairline rules.
+    expect(getComputedStyle(bitlockerHeaderEl).textTransform).toBe("uppercase");
+    expect(
+      bitlockerHeaderEl.querySelector('[data-testid="sidebar-project-folder-count"]')?.textContent,
+    ).toContain("1");
+    expect(
+      bitlockerHeaderEl.querySelector('[data-testid="sidebar-project-folder-rule"]'),
+    ).not.toBeNull();
+    expect(bitlockerHeaderEl.getBoundingClientRect().height).toBe(28);
+    expect(
+      clientsHeaderEl.querySelector('[data-testid="sidebar-project-folder-count"]')?.textContent,
+    ).toContain("4");
+
     const folderThreadKey = scopedThreadKey(
       scopeThreadRef(folderThread.environmentId, folderThread.id),
     );
@@ -5816,25 +5885,70 @@ describe("sidebar folder and General host nesting", () => {
     )!;
     const folderThreadRowEl = folderThreadItemEl.querySelector<HTMLElement>("[data-sidebar-row]")!;
 
+    const folderDelegateKey = scopedThreadKey(
+      scopeThreadRef(folderDelegate.environmentId, folderDelegate.id),
+    );
+    const folderDelegateItemEl = screen.container.querySelector<HTMLElement>(
+      `li[data-thread-item="${folderDelegateKey}"]`,
+    )!;
+    const folderDelegateRowEl =
+      folderDelegateItemEl.querySelector<HTMLElement>("[data-sidebar-row]")!;
+
     const pmWorkerKey = scopedThreadKey(scopeThreadRef(pmWorker.environmentId, pmWorker.id));
     const pmWorkerRowEl = screen.container.querySelector<HTMLElement>(
       `[data-sidebar-row="${pmWorkerKey}"]`,
     )!;
 
+    // Top-level thread sits flush under its label with no guide line.
     expect(folderThreadItemEl.className).not.toContain("border-s");
     expect(Number.parseFloat(getComputedStyle(folderThreadItemEl).borderLeftWidth)).toBe(0);
     expect(
       Math.abs(
         folderThreadRowEl.getBoundingClientRect().left -
-          folderHeaderEl.getBoundingClientRect().left,
+          bitlockerHeaderEl.getBoundingClientRect().left,
       ),
     ).toBeLessThanOrEqual(1);
     expect(folderThreadRowEl.getBoundingClientRect().left).toBeLessThan(
       pmWorkerRowEl.getBoundingClientRect().left - 16,
     );
+
+    // Delegate child indents by exactly one level (one guide line on its li, none inside).
+    expect(folderDelegateItemEl.className).toContain("border-s");
+    expect(folderDelegateItemEl.querySelectorAll(".border-s")).toHaveLength(0);
+    expect(
+      Math.abs(
+        folderDelegateRowEl.getBoundingClientRect().left -
+          pmWorkerRowEl.getBoundingClientRect().left,
+      ),
+    ).toBeLessThanOrEqual(1);
+    expect(folderDelegateRowEl.getBoundingClientRect().left).toBeGreaterThan(
+      folderThreadRowEl.getBoundingClientRect().left + 16,
+    );
+
+    // Collapse/expand works and keeps the count visible while collapsed.
+    await userEvent.click(clientsHeaderEl);
+    expect(clientsHeaderEl.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      clientsHeaderEl.querySelector('[data-testid="sidebar-project-folder-count"]')?.textContent,
+    ).toContain("4");
+    await expect
+      .element(screen.getByText("Client thread 1", { exact: true }))
+      .not.toBeInTheDocument();
+
+    clientsHeaderEl.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(clientsHeaderEl.getAttribute("aria-expanded")).toBe("true");
+    await expect.element(screen.getByText("Client thread 1", { exact: true })).toBeVisible();
+
+    // Phone viewport (375px): group headers, top-level threads, and delegates are all >= 44px tall.
+    await using _phone = await useViewport(375, 812);
+    expect(bitlockerHeaderEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
+    expect(folderThreadRowEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
+    expect(folderDelegateRowEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
   });
 
-  it("aligns multiple General hosts on one rail and preserves host navigation and collapse", async () => {
+  it("aligns multiple General hosts and their threads flush with General and preserves host navigation and collapse", async () => {
+    await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -6043,11 +6157,14 @@ describe("sidebar folder and General host nesting", () => {
     expect(projectRow.getBoundingClientRect().left).toBe(
       generalToggle.getBoundingClientRect().left,
     );
-    const hostRailLeft = serverToggle.getBoundingClientRect().left;
-    expect(hostRailLeft).toBeGreaterThan(generalToggle.getBoundingClientRect().left + 16);
-    expect(macToggle.getBoundingClientRect().left).toBe(hostRailLeft);
+    const generalLeft = generalToggle.getBoundingClientRect().left;
+    expect(serverHostLi.className).not.toContain("border-s");
+    expect(macHostLi.className).not.toContain("border-s");
+    expect(serverThreadRow.closest("li")?.className).not.toContain("border-s");
+    expect(serverToggle.getBoundingClientRect().left).toBe(generalLeft);
+    expect(macToggle.getBoundingClientRect().left).toBe(generalLeft);
     expect(serverToggle.getBoundingClientRect().height).toBeCloseTo(22);
-    expect(serverThreadRow.getBoundingClientRect().left).toBe(hostRailLeft);
+    expect(serverThreadRow.getBoundingClientRect().left).toBe(generalLeft);
     expect(
       serverTitle.getBoundingClientRect().left - serverThreadRow.getBoundingClientRect().left,
     ).toBe(projectTitle.getBoundingClientRect().left - projectRow.getBoundingClientRect().left);
@@ -6055,13 +6172,15 @@ describe("sidebar folder and General host nesting", () => {
       serverThreadRow.querySelector('[aria-label="Working"]')!.getBoundingClientRect().left,
     ).toBeGreaterThan(serverTitle.getBoundingClientRect().right);
     const showMore = screen.getByRole("button", { name: "Show 1 more" });
-    expect(showMore.element().getBoundingClientRect().left).toBe(hostRailLeft);
+    expect(showMore.element().closest("li")?.className).not.toContain("border-s");
+    expect(showMore.element().getBoundingClientRect().left).toBe(generalLeft);
     await expect
       .element(showMore)
       .toHaveAttribute("data-sidebar-parent", macToggle.dataset.sidebarRow!);
     await showMore.click();
     const showLess = screen.getByRole("button", { name: "Show less" });
-    expect(showLess.element().getBoundingClientRect().left).toBe(hostRailLeft);
+    expect(showLess.element().closest("li")?.className).not.toContain("border-s");
+    expect(showLess.element().getBoundingClientRect().left).toBe(generalLeft);
     await showLess.click();
 
     serverThreadRow.focus();
@@ -6441,7 +6560,7 @@ describe("sidebar folder and General host nesting", () => {
     );
 
     screen
-      .getByRole("button", { name: "General", exact: true })
+      .getByRole("button", { name: /^General\b/ })
       .element()
       .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     expect(
@@ -6610,12 +6729,11 @@ describe("ordinary thread subagents in the sidebar", () => {
         "[data-testid=sidebar-thread-marker] .lucide-message-circle",
       )!;
       expect(parentIcon.getBoundingClientRect().left).toBe(leafIcon.getBoundingClientRect().left);
-      if (layout === "single General" || layout === "Project") {
-        const pmMarker = row(pm).querySelector<HTMLElement>(
-          '[role="img"][aria-label^="Project lead"]',
-        )!;
-        expect(parentIcon.getBoundingClientRect().left).toBe(pmMarker.getBoundingClientRect().left);
-      }
+      const pmMarker = row(pm).querySelector<HTMLElement>(
+        '[role="img"][aria-label^="Project lead"]',
+      )!;
+      expect(parentIcon.getBoundingClientRect().left).toBe(pmMarker.getBoundingClientRect().left);
+      expect(parentRow.closest("li")?.className).not.toContain("border-s");
       expect(row(worker).getBoundingClientRect().left + 8).toBe(
         parentIcon.getBoundingClientRect().left + 5,
       );

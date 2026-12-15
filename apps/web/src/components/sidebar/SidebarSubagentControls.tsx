@@ -49,13 +49,7 @@ export function SidebarSubagentToggle(props: {
           onToggle();
         }}
       >
-        <ChevronDownIcon
-          aria-hidden
-          className={cn(
-            "size-3 transition-transform motion-reduce:transition-none",
-            !expanded && "-rotate-90",
-          )}
-        />
+        <ChevronDownIcon aria-hidden className={cn("size-3", !expanded && "-rotate-90")} />
       </button>
     </span>
   );
@@ -75,18 +69,13 @@ export function SidebarSubagentMore(props: {
   readonly onToggleShowAll: () => void;
   readonly ringsTestId: string;
   readonly depth?: number;
-  readonly generalHost?: { readonly indent: boolean } | undefined;
+  readonly inFolder?: boolean | undefined;
 }) {
   const { hiddenCount, canShowLess, hiddenLiveCounts } = props.display;
   const showMore = hiddenCount > 0;
   if (!showMore && !canShowLess) return null;
   return (
-    <li
-      className={cn(
-        "ms-5.5 list-none border-s border-sidebar-border ps-1",
-        props.generalHost?.indent && "ms-[calc(--spacing(11)+5px)]",
-      )}
-    >
+    <li className="ms-5.5 list-none border-s border-sidebar-border ps-1">
       {sidebarNestedRails(
         <SidebarShowMoreButton
           showMore={showMore}
@@ -97,9 +86,9 @@ export function SidebarSubagentMore(props: {
           data-sidebar-row={`${props.parentKey}:more`}
           data-sidebar-parent={props.parentKey}
           onClick={props.onToggleShowAll}
-          className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="flex h-8 max-md:h-11 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         />,
-        (props.depth ?? 1) - (props.generalHost ? 1 : 0),
+        (props.depth ?? 1) - (props.inFolder ? 1 : 0),
       )}
     </li>
   );
