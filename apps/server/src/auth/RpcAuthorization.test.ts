@@ -86,10 +86,18 @@ describe("RPC authorization scopes", () => {
     }
   });
 
-  it("requires orchestration read access to inspect Roles", () => {
+  it("requires orchestration read access to inspect Roles and exposes no Roles mutation RPCs", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.roleRoutingGetView)).toBe(
       AuthOrchestrationReadScope,
     );
+    expect(requiredScopeForRpcMethod(WS_METHODS.roleRoutingValidateDraft)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(
+      Object.values(WS_METHODS)
+        .filter((method) => method.startsWith("roleRouting."))
+        .toSorted(),
+    ).toEqual([WS_METHODS.roleRoutingGetView, WS_METHODS.roleRoutingValidateDraft]);
   });
 
   it("still lets readers load settings the way installed Swift clients ask", () => {

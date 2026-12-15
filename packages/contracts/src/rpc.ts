@@ -60,7 +60,12 @@ import {
   ChatGptHandoffState,
 } from "./providerSetup.ts";
 import * as Schema from "effect/Schema";
-import { RoleRoutingInput, RoleRoutingView } from "./roleRouting.ts";
+import {
+  RoleRoutingInput,
+  RoleRoutingValidateDraftInput,
+  RoleRoutingValidateDraftResult,
+  RoleRoutingView,
+} from "./roleRouting.ts";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
@@ -684,6 +689,7 @@ export const WS_METHODS = {
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
   roleRoutingGetView: "roleRouting.getView",
+  roleRoutingValidateDraft: "roleRouting.validateDraft",
   serverGetHostResources: "server.getHostResources",
   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
   serverGetResourceTelemetryHistory: "server.getResourceTelemetryHistory",
@@ -1285,6 +1291,12 @@ const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDia
 const WsRoleRoutingGetViewRpc = Rpc.make(WS_METHODS.roleRoutingGetView, {
   payload: RoleRoutingInput,
   success: RoleRoutingView,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsRoleRoutingValidateDraftRpc = Rpc.make(WS_METHODS.roleRoutingValidateDraft, {
+  payload: RoleRoutingValidateDraftInput,
+  success: RoleRoutingValidateDraftResult,
   error: EnvironmentAuthorizationError,
 });
 
@@ -2830,6 +2842,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerGetProcessDiagnosticsRpc,
   WsServerGetHostResourcesRpc,
   WsRoleRoutingGetViewRpc,
+  WsRoleRoutingValidateDraftRpc,
   WsServerGetProcessResourceHistoryRpc,
   WsServerGetResourceTelemetryHistoryRpc,
   WsServerRetryResourceTelemetryRpc,
