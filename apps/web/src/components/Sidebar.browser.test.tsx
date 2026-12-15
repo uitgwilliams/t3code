@@ -6048,9 +6048,9 @@ describe("sidebar folder and General host nesting", () => {
     expect(macToggle.getBoundingClientRect().left).toBe(hostRailLeft);
     expect(serverToggle.getBoundingClientRect().height).toBeCloseTo(22);
     expect(serverThreadRow.getBoundingClientRect().left).toBe(hostRailLeft);
-    expect(serverTitle.getBoundingClientRect().left).toBeGreaterThan(
-      projectTitle.getBoundingClientRect().left,
-    );
+    expect(
+      serverTitle.getBoundingClientRect().left - serverThreadRow.getBoundingClientRect().left,
+    ).toBe(projectTitle.getBoundingClientRect().left - projectRow.getBoundingClientRect().left);
     expect(
       serverThreadRow.querySelector('[aria-label="Working"]')!.getBoundingClientRect().left,
     ).toBeGreaterThan(serverTitle.getBoundingClientRect().right);
@@ -6634,9 +6634,21 @@ describe("ordinary thread subagents in the sidebar", () => {
       const eleventhThread = screen.getByText("Older project chat 9", { exact: true });
       await expect.element(tenthThread).toBeVisible();
       await expect.element(eleventhThread).not.toBeInTheDocument();
-      await screen.getByRole("button", { name: "Show 1 more", exact: true }).click();
+      const folderMore = screen.getByRole("button", { name: "Show 1 more", exact: true });
+      const folderMoreItem = folderMore.element().closest("li")!;
+      expect(folderMoreItem.className).not.toContain("border-s");
+      expect(folderMore.element().getBoundingClientRect().left).toBe(
+        row(leaf).getBoundingClientRect().left,
+      );
+      await folderMore.click();
       await expect.element(eleventhThread).toBeVisible();
-      await screen.getByRole("button", { name: "Show less", exact: true }).click();
+      const folderLess = screen.getByRole("button", { name: "Show less", exact: true });
+      const folderLessItem = folderLess.element().closest("li")!;
+      expect(folderLessItem.className).not.toContain("border-s");
+      expect(folderLess.element().getBoundingClientRect().left).toBe(
+        row(leaf).getBoundingClientRect().left,
+      );
+      await folderLess.click();
       await expect.element(eleventhThread).not.toBeInTheDocument();
 
       using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
