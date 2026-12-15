@@ -379,6 +379,7 @@ function flattenSubagentNodes(nodes: readonly LeadSubagentNode[], out: LeadThrea
 export function hasUnsettledSubagentNodes(nodes: readonly LeadSubagentNode[]): boolean {
   for (const node of nodes) {
     if (node.thread.settledOverride !== "settled") {
+      if (node.awaitingSettle) return true;
       const state = aggregateMemberState(node.thread);
       if (
         state === "working" ||
@@ -386,9 +387,6 @@ export function hasUnsettledSubagentNodes(nodes: readonly LeadSubagentNode[]): b
         state === "needsInput" ||
         state === "disconnected"
       ) {
-        return true;
-      }
-      if (node.kind === "worker" && (state === "completed" || state === "failed")) {
         return true;
       }
     }
