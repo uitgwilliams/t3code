@@ -28,6 +28,7 @@ import * as Closure from "./DeskClosure.ts";
 import { DeskError } from "./DeskError.ts";
 import * as Fence from "./DeskFence.ts";
 import * as Evidence from "./DeskProviderEvidence.ts";
+import * as Relay from "./DeskRelay.ts";
 import { startDeskRelaySocket } from "./DeskRelaySocket.ts";
 import * as Authority from "./DeskReservationAuthority.ts";
 import { makeDeskRouterBridge } from "./DeskRouterBridge.ts";
@@ -77,6 +78,9 @@ export const layer = Layer.unwrap(
         hasProject: (project) => policy()?.hasProject(project),
       }),
     ).pipe(Layer.provideMerge(base));
+    const runtimeServices = Relay.layer({ environmentId, policy }).pipe(
+      Layer.provideMerge(services),
+    );
 
     return Layer.effect(
       DeskRuntime,
@@ -190,6 +194,6 @@ export const layer = Layer.unwrap(
         );
         return DeskRuntime.of({ start, cardHandoff });
       }),
-    ).pipe(Layer.provideMerge(services));
+    ).pipe(Layer.provideMerge(runtimeServices));
   }),
 );

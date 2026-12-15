@@ -14,6 +14,7 @@ import {
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
+  type DeskReservation,
   type ManagedPolicySummary,
   type WorkflowRun,
   type WorkflowStep,
@@ -144,6 +145,11 @@ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import { RoleRoutingService } from "./roleRouting/RoleRoutingService.ts";
+import * as DeskFence from "./desk/DeskFence.ts";
+import { canonicalDeskJson, deskSha256 } from "./desk/DeskJson.ts";
+import * as DeskProviderEvidence from "./desk/DeskProviderEvidence.ts";
+import * as DeskRelay from "./desk/DeskRelay.ts";
+import * as DeskReservationAuthority from "./desk/DeskReservationAuthority.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
@@ -2175,6 +2181,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(GitWorkflowService.GitWorkflowService)({}),
   Layer.mock(HostResources.HostResources)({}),
   Layer.mock(RoleRoutingService)({}),
+  Layer.mock(DeskRelay.DeskRelay)({}),
   Layer.mock(McpAppRequests.McpAppRequests)({}),
   Layer.mock(McpSignIn.McpSignIn)({}),
   Layer.mock(AgentMcpServers.AgentMcpServers)({}),
@@ -7721,4 +7728,246 @@ it.effect("vcs.refreshStatus omits the full status payload when omitResult is tr
       { cwd: "/repo", localOnly: true },
     ]);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+const deskRelayRpcs = WsRpcGroup.omit(
+  ...[...WsRpcGroup.requests.keys()].filter(
+    (
+      tag,
+    ): tag is Exclude<
+      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+      | typeof WS_METHODS.deskRelayList
+      | typeof WS_METHODS.deskRelayAckDisplayed
+      | typeof WS_METHODS.deskRelayAnswer
+      | typeof WS_METHODS.deskRelaySubscribe
+    > =>
+      tag !== WS_METHODS.deskRelayList &&
+      tag !== WS_METHODS.deskRelayAckDisplayed &&
+      tag !== WS_METHODS.deskRelayAnswer &&
+      tag !== WS_METHODS.deskRelaySubscribe,
+  ),
+);
+
+it.effect(
+  "deskRelay RPCs authorize scopes, enforce human-only ack/answer, and stream desk-relay.updated",
+  () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("ws-desk-env");
+      const deskProjectId = ProjectId.make("ws-desk-proj");
+      const deskThreadId = ThreadId.make("ws-desk-thread");
+      const pmProjectId = ProjectId.make("ws-pm-proj");
+      const pmThreadId = ThreadId.make("ws-pm-thread");
+      const ownerGeneration = "c".repeat(32);
+      const policy = () => ({ allows: () => true, ownerGeneration: () => ownerGeneration });
+      const deskServices = DeskRelay.layer({ environmentId, policy }).pipe(
+        Layer.provideMerge(
+          DeskReservationAuthority.layer({ environmentId, serverInstanceId: "ws-boot", policy }),
+        ),
+        Layer.provideMerge(DeskFence.layer(environmentId)),
+        Layer.provideMerge(DeskProviderEvidence.layer(environmentId, "ws-boot")),
+        Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
+      );
+      const serverBrowser = yield* ServerBrowser.ServerBrowser;
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const authority = yield* DeskReservationAuthority.DeskReservationAuthority;
+        const relay = yield* DeskRelay.DeskRelay;
+
+        yield* sql`
+          UPDATE g3_desk_generation_fence
+          SET environment_id = ${environmentId}, project_id = ${deskProjectId},
+              active_thread_id = ${deskThreadId}, desk_generation = 1,
+              last_idempotency_key = 'ws-bootstrap', updated_at = '1970-01-01T00:00:00.000Z'
+          WHERE id = 1
+        `;
+        for (const [proj, thread] of [
+          [deskProjectId, deskThreadId],
+          [pmProjectId, pmThreadId],
+        ] as const) {
+          yield* sql`
+            INSERT INTO projection_projects
+              (project_id, title, workspace_root, scripts_json, created_at, updated_at, lead_thread_id)
+            VALUES (${proj}, ${proj}, ${`/ws/${proj}`}, '[]', '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z', ${thread})
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, payload_json, created_at, updated_at)
+            VALUES (${thread}, ${proj}, ${thread}, 'instance', 'full-access', 'default', '{"lineage":{"parentThreadId":null}}', '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z')
+          `;
+        }
+
+        const reservation: Extract<DeskReservation, { cardKind: "relayed_question" }> = {
+          schema: 1,
+          handoffKey: "ws-relay-1",
+          environmentId,
+          projectId: pmProjectId,
+          pmThreadId,
+          ownerGeneration,
+          deskThreadId,
+          deskGeneration: 1,
+          expiresAt: "1970-01-01T00:05:00.000Z",
+          itemId: "ws-item-1",
+          originId: "ws-origin-1",
+          originRevision: 1,
+          cardKind: "relayed_question",
+          question: "Approve WS rollout?",
+          allowedOptionIds: ["approve", "hold"],
+          options: [
+            { id: "approve", label: "Approve" },
+            { id: "hold", label: "Hold" },
+          ],
+        };
+        const grant = yield* authority.issue({
+          operation: "create",
+          reservationId: reservation.handoffKey,
+          invocationId: "ws-inv-1",
+          callerThreadId: pmThreadId,
+          callerRole: "pm",
+          envelopeSha256: deskSha256(canonicalDeskJson(reservation)),
+          reservation,
+        });
+        yield* relay.create({
+          handoffKey: reservation.handoffKey,
+          invocationId: "ws-inv-1",
+          credential: grant.credential,
+          expectedCardKind: "relayed_question",
+          caller: { kind: "thread", role: "pm", threadId: pmThreadId, projectId: pmProjectId },
+        });
+        yield* relay.attach({ handoffKey: reservation.handoffKey });
+
+        const baseServices = Layer.mergeAll(
+          layerUnusedConfigRpcServices,
+          Layer.succeed(DeskRelay.DeskRelay, relay),
+          Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+          Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+          Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+          Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+          Layer.mock(ServerEnvironment.ServerEnvironment)({
+            getEnvironmentId: Effect.succeed(environmentId),
+          }),
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+        );
+
+        const makeClient = (session: EnvironmentAuth.AuthenticatedSession) =>
+          RpcTest.makeClient(deskRelayRpcs).pipe(
+            Effect.provide(
+              layerWsRpc(session, {}, serverBrowser, () => Effect.void, {
+                secretReferences: true,
+              }).pipe(
+                Layer.provide(baseServices),
+                Layer.merge(RpcAuthorization.layer(session.scopes)),
+              ),
+            ),
+          );
+
+        const humanClient = yield* makeClient({
+          sessionId: AuthSessionId.make("ws-human-1"),
+          subject: "desktop-bootstrap",
+          method: "browser-session-cookie",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          provenance: { authKind: "ownerUi", agentOriginated: false },
+        });
+        const agentClient = yield* makeClient({
+          sessionId: AuthSessionId.make("ws-agent-1"),
+          subject: "cli-issued-session",
+          method: "bearer-access-token",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          provenance: { authKind: "agentToken", agentOriginated: true },
+        });
+        const readOnlyClient = yield* makeClient({
+          sessionId: AuthSessionId.make("ws-readonly-1"),
+          subject: "desktop-bootstrap",
+          method: "browser-session-cookie",
+          scopes: [AuthOrchestrationReadScope],
+          provenance: { authKind: "ownerUi", agentOriginated: false },
+        });
+
+        // Read-only client can list, but is blocked by RpcAuthorization on ackDisplayed & answer.
+        const listed = yield* readOnlyClient[WS_METHODS.deskRelayList]({ deskThreadId });
+        assert.deepEqual(
+          listed.relays.map((entry) => entry.handoffKey),
+          ["ws-relay-1"],
+        );
+        const readOnlyAnswerErr = yield* Effect.flip(
+          readOnlyClient[WS_METHODS.deskRelayAnswer]({
+            handoffKey: "ws-relay-1",
+            commandId: CommandId.make("ws-cmd-ro"),
+            deskThreadId,
+            deskGeneration: 1,
+            originRevision: 1,
+            answer: { kind: "relayed_question", optionId: "approve" },
+          }),
+        );
+        assert.strictEqual(readOnlyAnswerErr._tag, "EnvironmentAuthorizationError");
+
+        // Agent token with operate scope is rejected by the human-only guard with DeskRelayRpcError.
+        const agentAckErr = yield* Effect.flip(
+          agentClient[WS_METHODS.deskRelayAckDisplayed]({
+            handoffKey: "ws-relay-1",
+            deskThreadId,
+            deskSurfaceGeneration: 1,
+          }),
+        );
+        assert.strictEqual(agentAckErr._tag, "DeskRelayRpcError");
+        if (agentAckErr._tag === "DeskRelayRpcError") {
+          assert.strictEqual(agentAckErr.code, "human_caller_required");
+        }
+
+        const agentAnswerErr = yield* Effect.flip(
+          agentClient[WS_METHODS.deskRelayAnswer]({
+            handoffKey: "ws-relay-1",
+            commandId: CommandId.make("ws-cmd-agent"),
+            deskThreadId,
+            deskGeneration: 1,
+            originRevision: 1,
+            answer: { kind: "relayed_question", optionId: "approve" },
+          }),
+        );
+        assert.strictEqual(agentAnswerErr._tag, "DeskRelayRpcError");
+        if (agentAnswerErr._tag === "DeskRelayRpcError") {
+          assert.strictEqual(agentAnswerErr.code, "human_caller_required");
+        }
+
+        // Verified human subscribes with replayCurrent, acks display, and answers over WS RPC.
+        const streamQueue = yield* humanClient[WS_METHODS.deskRelaySubscribe]({
+          deskThreadId,
+          replayCurrent: true,
+        }).pipe(Stream.toQueue({ capacity: "unbounded" }));
+        const firstEvent = yield* Queue.take(streamQueue);
+        assert.strictEqual(firstEvent.type, "desk-relay.updated");
+        assert.strictEqual(firstEvent.relay.state, "attached_to_desk");
+        assert.isNull(firstEvent.relay.clientAckedAt);
+
+        const acked = yield* humanClient[WS_METHODS.deskRelayAckDisplayed]({
+          handoffKey: "ws-relay-1",
+          deskThreadId,
+          deskSurfaceGeneration: 1,
+        });
+        assert.isFalse(acked.alreadyAcked);
+        assert.isNotNull(acked.relay.clientAckedAt);
+        const secondEvent = yield* Queue.take(streamQueue);
+        assert.strictEqual(secondEvent.type, "desk-relay.updated");
+        assert.strictEqual(secondEvent.relay.state, "attached_to_desk");
+        assert.isNotNull(secondEvent.relay.clientAckedAt);
+
+        const answered = yield* humanClient[WS_METHODS.deskRelayAnswer]({
+          handoffKey: "ws-relay-1",
+          commandId: CommandId.make("ws-cmd-human"),
+          deskThreadId,
+          deskGeneration: 1,
+          originRevision: 1,
+          answer: { kind: "relayed_question", optionId: "approve" },
+        });
+        assert.isFalse(answered.replayed);
+        assert.strictEqual(answered.relay.state, "answer_committed");
+        const thirdEvent = yield* Queue.take(streamQueue);
+        assert.strictEqual(thirdEvent.type, "desk-relay.updated");
+        assert.strictEqual(thirdEvent.relay.state, "answer_committed");
+        assert.isNotNull(thirdEvent.relay.clientAckedAt);
+      }).pipe(Effect.provide(deskServices));
+    }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );
