@@ -65,6 +65,7 @@ import {
   type ServerProvider,
   type ServerProviderModel,
   ThreadId,
+  type TurnTokenUsage,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   orchestratorMcpThreadReadOnly,
@@ -1274,6 +1275,15 @@ function runExecutedModel(
     : (latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId)?.model ?? null);
 }
 
+function runTurnTokenUsage(
+  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
+  run: Pick<OrchestrationV2Run, "activeAttemptId"> | undefined,
+): TurnTokenUsage | undefined {
+  return run === undefined
+    ? undefined
+    : latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId)?.turnTokenUsage;
+}
+
 function threadRun(
   projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
   run: OrchestrationV2Run,
@@ -2300,6 +2310,10 @@ const make = Effect.gen(function* () {
         instanceId: task.providerInstanceId,
         model: task.model,
       };
+    const turnTokenUsage = runTurnTokenUsage(childControls, executionRun);
+    const usageLimits = (yield* loadProviders).find(
+      (provider) => provider.instanceId === modelSelection.instanceId,
+    )?.usageLimits;
     const result = {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -2315,6 +2329,8 @@ const make = Effect.gen(function* () {
       providerInstanceId: modelSelection.instanceId,
       model: modelSelection.model,
       executedModel: runExecutedModel(childControls, executionRun),
+      ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }),
+      ...(usageLimits === undefined ? {} : { usageLimits }),
       options: modelSelection.options ?? [],
       summary: derivedResult,
       resultContextTransferId,

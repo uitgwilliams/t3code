@@ -262,6 +262,7 @@ interface ActiveTurn {
     cacheWrite: number;
     output: number;
     reasoning: number;
+    rawCostUsd: number | undefined;
   };
   // Steps OpenCode started; a step that ends without tokens leaves the total partial.
   startedSteps: number;
@@ -845,12 +846,15 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
     turn.models.size === 0 || turn.missedEvents || turn.steps > turn.startedSteps
       ? {}
       : { models: [...turn.models] };
+  const rawCostUsd =
+    turn.usage.rawCostUsd === undefined ? {} : { rawCostUsd: turn.usage.rawCostUsd };
   return turn.steps === 0
     ? {
         usageScope: "main_agent" as const,
         usageStatus: "unavailable" as const,
         hasSubagents: turn.usedSubagents,
         ...models,
+        ...rawCostUsd,
       }
     : {
         ...models,
@@ -865,6 +869,7 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
         outputTokens: turn.usage.output,
         reasoningTokens: turn.usage.reasoning,
         hasSubagents: turn.usedSubagents,
+        ...rawCostUsd,
       };
 };
 
@@ -1861,7 +1866,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       startedAt: new Map(),
       ordinals: new Map(),
       nextOrdinal: providerTurn.ordinal * 100 + 1,
-      usage: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0 },
+      usage: {
+        input: 0,
+        cached: 0,
+        cacheWrite: 0,
+        output: 0,
+        reasoning: 0,
+        rawCostUsd: undefined,
+      },
       startedSteps: 0,
       missedEvents: false,
       steps: 0,
@@ -3207,6 +3219,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return;
         case "session.step.ended":
         case "session.step.failed": {
+          const cost = event.data.cost;
+          if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+            turn.usage.rawCostUsd = (turn.usage.rawCostUsd ?? 0) + cost;
+          }
           const tokens = event.data.tokens;
           if (tokens === undefined) return;
           turn.steps += 1;

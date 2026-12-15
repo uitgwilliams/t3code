@@ -47,6 +47,7 @@ import {
   decodeProviderReplayNdjson,
   materializeReplayTranscriptWorkspace,
 } from "@t3tools/provider-testing/replayTranscript";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -120,9 +121,45 @@ const readDelegatedTaskStatusTranscript = Effect.fn("readDelegatedTaskStatusTran
     // The recording ends when the recorder closes the app-server while the parent
     // turn is still open. This test keeps acting as that parent afterwards, and
     // replaying the exit would kill the shared process and fail the parent run.
+    const entries = transcript.entries.filter((entry) => entry.type !== "runtime_exit");
+    const completedIndex = entries.findIndex(
+      (entry) => entry.type === "emit_inbound" && entry.label === "child.original.turn/completed",
+    );
+    if (completedIndex !== -1) {
+      entries.splice(completedIndex, 0, {
+        type: "emit_inbound",
+        label: "child.original.thread/tokenUsage/updated",
+        frame: {
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "019f1000-0000-7000-8000-000000000003",
+            turnId: "019f1000-0000-7000-8000-000000000004",
+            tokenUsage: {
+              total: {
+                totalTokens: 1245,
+                inputTokens: 1200,
+                cachedInputTokens: 300,
+                cacheWriteInputTokens: 0,
+                outputTokens: 45,
+                reasoningOutputTokens: 10,
+              },
+              last: {
+                totalTokens: 1245,
+                inputTokens: 1200,
+                cachedInputTokens: 300,
+                cacheWriteInputTokens: 0,
+                outputTokens: 45,
+                reasoningOutputTokens: 10,
+              },
+              modelContextWindow: 258400,
+            },
+          },
+        },
+      });
+    }
     return {
       ...transcript,
-      entries: transcript.entries.filter((entry) => entry.type !== "runtime_exit"),
+      entries,
     };
   },
   Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -133,6 +170,7 @@ function makeProviderSnapshot(input: {
   readonly driver: ProviderDriverKind;
   readonly model: string;
   readonly optionDescriptors?: ReadonlyArray<ProviderOptionDescriptor>;
+  readonly usageLimits?: ServerProvider["usageLimits"];
 }): ServerProvider {
   return {
     instanceId: input.instanceId,
@@ -143,6 +181,7 @@ function makeProviderSnapshot(input: {
     status: "ready",
     auth: { status: "authenticated" },
     checkedAt: "2026-06-17T00:00:00.000Z",
+    ...(input.usageLimits === undefined ? {} : { usageLimits: input.usageLimits }),
     models: [
       {
         slug: input.model,
@@ -275,13 +314,44 @@ describe("orchestrator MCP toolkit", () => {
           ),
         ),
       );
-      const layerProviderRegistry = ProviderRegistryMock.layer([
-        makeProviderSnapshot({
-          instanceId: codexInstanceId,
-          driver: ProviderDriverKind.make("codex"),
-          model: codexModel,
+      const cachedUsageLimits: NonNullable<ServerProvider["usageLimits"]> = {
+        checkedAt: "2026-06-17T00:00:00.000Z",
+        windows: [
+          {
+            id: "session",
+            kind: "session",
+            label: "5h limit",
+            usedPercent: 42,
+            resetsAt: "2026-06-17T05:00:00.000Z",
+            windowDurationMins: 300,
+          },
+        ],
+      };
+      let usageLimitsRefreshes = 0;
+      const layerProviderRegistry = Layer.effect(
+        ProviderRegistry.ProviderRegistry,
+        Effect.gen(function* () {
+          const registry = yield* ProviderRegistry.ProviderRegistry;
+          return ProviderRegistry.ProviderRegistry.of({
+            ...registry,
+            refreshUsageLimits: (provider) =>
+              Effect.sync(() => {
+                usageLimitsRefreshes += 1;
+              }).pipe(Effect.andThen(registry.refreshUsageLimits(provider))),
+          });
         }),
-      ]);
+      ).pipe(
+        Layer.provide(
+          ProviderRegistryMock.layer([
+            makeProviderSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: codexModel,
+              usageLimits: cachedUsageLimits,
+            }),
+          ]),
+        ),
+      );
       const layerTest = layerOrchestratorToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provideMerge(layerOrchestration),
@@ -402,6 +472,8 @@ describe("orchestrator MCP toolkit", () => {
         expect(delegatedStart.link).toContain(delegatedStart.childThreadId);
         expect(delegatedStart).not.toHaveProperty("childNodeId");
         expect(delegatedStart).not.toHaveProperty("options");
+        expect(delegatedStart).not.toHaveProperty("turnTokenUsage");
+        expect(delegatedStart).toMatchObject({ usageLimits: cachedUsageLimits });
         const fullDelegate = yield* invoke("delegate_task", { ...delegateArgs, detail: "full" });
         expect(fullDelegate.structuredContent).toMatchObject({
           taskId: delegatedStart.taskId,
@@ -409,6 +481,7 @@ describe("orchestrator MCP toolkit", () => {
           childRunId: delegatedStart.childRunId,
           childNodeId: delegatedStart.taskId,
           providerInstanceId: codexInstanceId,
+          usageLimits: cachedUsageLimits,
         });
         yield* orchestrator
           .streamStoredEventsFrom({
@@ -438,6 +511,15 @@ describe("orchestrator MCP toolkit", () => {
         const delegated = yield* decodeDelegateTaskResult(
           delegatedStatusCall.structuredContent,
         ).pipe(Effect.orDie);
+        const expectedTurnTokenUsage = {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          inputTokens: 1200,
+          cachedInputTokens: 300,
+          outputTokens: 45,
+          reasoningTokens: 10,
+          hasSubagents: false,
+        };
         expect(delegated).toMatchObject({
           status: "completed",
           summary: delegatedResult,
@@ -447,8 +529,20 @@ describe("orchestrator MCP toolkit", () => {
           latestTerminalStatus: "completed",
           latestTerminalSummary: null,
           latestTerminalResultContextTransferId: null,
+          turnTokenUsage: expectedTurnTokenUsage,
+          usageLimits: cachedUsageLimits,
         });
         expect(delegated.resultContextTransferId).not.toBeNull();
+        expect(usageLimitsRefreshes).toBe(0);
+        // Readers tolerate unknown keys on delegate_task / task_status results.
+        yield* decodeDelegateTaskResult({
+          ...(delegatedStatusCall.structuredContent as Record<string, unknown>),
+          futureUnknownField: { nested: true },
+        }).pipe(Effect.orDie);
+        yield* decodeTaskResponse({
+          ...(delegatedCall.structuredContent as Record<string, unknown>),
+          futureUnknownField: "ignored",
+        }).pipe(Effect.orDie);
 
         const delegatedChild = yield* orchestrator.getThreadProjection(
           localChild(delegated.childThreadId),
@@ -875,6 +969,8 @@ describe("orchestrator MCP toolkit", () => {
           summaryAlreadyRead: true,
           latestTerminalRunId: queuedFollowup.runId,
           ...(latestSummary === null ? {} : { latestTerminalSummary: latestSummary }),
+          turnTokenUsage: expectedTurnTokenUsage,
+          usageLimits: cachedUsageLimits,
         });
         expect(statusAgain.structuredContent).not.toHaveProperty("summary");
         expect(statusAgain.structuredContent).not.toHaveProperty("workState");

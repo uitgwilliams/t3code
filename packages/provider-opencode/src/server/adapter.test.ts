@@ -1093,7 +1093,7 @@ describe("OpenCodeAdapterV2", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
-  it.effect.each(["completed", "failed", "unavailable", "ambiguous"] as const)(
+  it.effect.each(["completed", "zero-cost", "failed", "unavailable", "ambiguous"] as const)(
     "normalizes OpenCode step usage for %s turns",
     (ending) =>
       Effect.gen(function* () {
@@ -1147,7 +1147,7 @@ describe("OpenCodeAdapterV2", () => {
               sessionID: "root",
               messageID,
               reason: "stop",
-              cost: 0.01,
+              cost: ending === "zero-cost" ? 0 : 0.01,
               tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 3, write: 4 } },
             },
           },
@@ -1257,6 +1257,7 @@ describe("OpenCodeAdapterV2", () => {
                 outputTokens: 14,
                 reasoningTokens: 4,
                 hasSubagents: false,
+                rawCostUsd: ending === "zero-cost" ? 0 : 0.02,
               },
         );
         // The thread's context window reads tokenUsage: the last step's context fill.
