@@ -85,9 +85,12 @@ const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, 
 
 const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
 
-it.effect("refuses an OpenCode trial on a configured external server", () =>
+it.effect.each([
+  { serverUrl: "http://localhost:4096", reason: "require a locally owned OpenCode 2 server" },
+  { serverUrl: "", reason: "Router config does not admit this OpenCode trial model" },
+])("refuses an OpenCode trial before opening a server when $reason", ({ serverUrl, reason }) =>
   Effect.gen(function* () {
-    const instance = yield* create({ serverUrl: "http://localhost:4096" }, noHttp, false);
+    const instance = yield* create({ serverUrl }, noHttp, false);
     const error = yield* instance.orchestrationAdapter
       .openSession({
         threadId: ThreadId.make("trial-thread"),
@@ -102,7 +105,7 @@ it.effect("refuses an OpenCode trial on a configured external server", () =>
       .pipe(Effect.flip);
     assert(error._tag === "ProviderAdapterOpenSessionError");
     assert(OpenCodeRuntime.isOpenCodeRuntimeError(error.cause));
-    assert.include(error.cause.detail, "require a locally owned OpenCode 2 server");
+    assert.include(error.cause.detail, reason);
   }).pipe(Effect.provide(layer)),
 );
 

@@ -68,6 +68,7 @@ import {
   type ProbedOpenCode,
 } from "./versionProbe.ts";
 import * as OpenCodeServerOwner from "./OpenCodeServerOwner.ts";
+import { eligibleTrialConfig } from "./OpenCodeTrialConfig.ts";
 import * as OpenCodeTrialSandbox from "./OpenCodeTrialSandbox.ts";
 import * as OpenCode2Client from "./v2/OpenCode2Client.ts";
 import * as OpenCode2Server from "./v2/OpenCode2Server.ts";
@@ -201,13 +202,15 @@ function selectOpenCodeRuntimeAdapter(input: {
       };
     }),
     planSelectionTransition: (transition) => {
+      const current = OpenCodeTrialSandbox.trialSandboxOption(transition.current);
+      const target = OpenCodeTrialSandbox.trialSandboxOption(transition.target);
       if (
-        OpenCodeTrialSandbox.trialSandboxOption(transition.current) !==
-        OpenCodeTrialSandbox.trialSandboxOption(transition.target)
+        current !== target ||
+        (current !== undefined && transition.current.model !== transition.target.model)
       ) {
         return Effect.succeed({
           type: "reject",
-          reason: "Start a new thread to change OpenCode trial isolation.",
+          reason: "Start a new thread to change the OpenCode trial model or sandbox mode.",
         });
       }
       return Effect.flatMap(hot, (adapter) => adapter.planSelectionTransition(transition));
@@ -443,14 +446,16 @@ export const OpenCodeDriver: ProviderDriver<
             detail: "OpenCode trials require a single worktree.",
           });
         }
-        const sandbox = yield* OpenCodeTrialSandbox.prepare({
-          mode,
-          cwd: policy.cwd,
-          worktreesRoot: pathService.join(host.paths.baseDir, "worktrees"),
-          binaryPath: effectiveConfig.binaryPath,
+        const config = eligibleTrialConfig(
+          yield* host.readOpenCodeTrialConfig ?? Effect.succeed(null),
           model,
-          environment: processEnv,
-        });
+        );
+        if (config === null) {
+          return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+            operation: "trialSandbox",
+            detail: "The Router config does not admit this OpenCode trial model.",
+          });
+        }
         const goKey = yield* readTrialGoKey(processEnv);
         if (goKey === undefined) {
           return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
@@ -458,14 +463,31 @@ export const OpenCodeDriver: ProviderDriver<
             detail: "OpenCode trials require a dedicated OpenCode Go API credential.",
           });
         }
-        return yield* OpenCode2Server.make({
+        const goCredential = Redacted.make(goKey);
+        const sandbox = yield* OpenCodeTrialSandbox.prepare({
+          mode,
+          cwd: policy.cwd,
+          worktreesRoot: pathService.join(host.paths.baseDir, "worktrees"),
+          binaryPath: effectiveConfig.binaryPath,
+          model,
+          environment: processEnv,
+          extraProtectedPathGlobs: config.extraProtectedPathGlobs,
+          goCredential,
+        });
+        const server = yield* OpenCode2Server.make({
           binaryPath: effectiveConfig.binaryPath,
           serverUrl: "",
           serverPassword: "",
           directory: sandbox.cwd,
           environment: {},
-          trialSandbox: { ...sandbox, goCredential: Redacted.make(goKey) },
+          trialSandbox: { ...sandbox, goCredential },
         });
+        return {
+          server,
+          sandbox,
+          enrolledProjects: config.enrolledProjects,
+          allowGeneral: config.allowGeneral,
+        };
       },
       (effect) =>
         effect.pipe(

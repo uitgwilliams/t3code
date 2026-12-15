@@ -1,4 +1,5 @@
-// oxlint-disable effecttsgo/node-builtin-import -- The mount plan needs Linux lstat and opendir without following worktree symlinks.
+// oxlint-disable effecttsgo/node-builtin-import -- Validate the Linux mount sources and the linked worktree before assembling Bubblewrap arguments.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -15,6 +16,7 @@ import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import { prepareWorktree, TrialWorkspaceError } from "./OpenCodeTrialWorktree.ts";
 
 const BWRAP = "/usr/bin/bwrap";
 const SANDBOX_HOME = "/trial-home";
@@ -52,6 +54,12 @@ const protectedNames = [
   ".opencode",
   ".claude",
   ".codex",
+  ".agent",
+  ".agents",
+  ".gemini",
+  ".ssh",
+  ".gnupg",
+  "uit-agent",
   ".t3",
   "opencode.json",
   "opencode.jsonc",
@@ -66,6 +74,10 @@ const protectedNames = [
   "migration",
   "migrations",
   "systemd",
+  "bair-ci",
+  "codeowners",
+  "dependabot.yml",
+  "dependabot.yaml",
   "sudoers",
   "sudoers.d",
   "uit-safe-merge",
@@ -115,12 +127,44 @@ export function permissionRules(
 
 const protectedBasenames = new Set(protectedNames.map((name) => name.toLowerCase()));
 
-function protectedPath(relative: string): boolean {
-  const name = NodePath.basename(relative).toLowerCase();
-  return (
-    protectedBasenames.has(name) ||
-    /\.env|\.(pem|key|p12|pfx)$|credential|secret|token|auth/.test(name) ||
-    relative.toLowerCase().split("/").slice(-2).join("/") === "scripts/root"
+function matchesPathGlob(parts: ReadonlyArray<string>, glob: string): boolean {
+  const matches = (part: string, pattern: string) =>
+    NodePath.posix.matchesGlob(`x${part}`, `x${pattern.replace(/[{}()]/g, "\\$&")}`);
+  if (!glob.includes("/")) return parts.some((part) => matches(part, glob));
+  let offsets = new Set([0]);
+  for (const pattern of glob.split("/")) {
+    const next = new Set<number>();
+    for (const offset of offsets) {
+      if (pattern === "**") {
+        for (let index = offset; index <= parts.length; index++) next.add(index);
+      } else {
+        const part = parts[offset];
+        if (part !== undefined && matches(part, pattern)) next.add(offset + 1);
+      }
+    }
+    offsets = next;
+  }
+  return offsets.size > 0;
+}
+
+function protectedPath(relative: string, extraGlobs: ReadonlyArray<string>): boolean {
+  const parts = relative.split("/");
+  if (
+    parts.some((part) => {
+      const name = part.toLowerCase();
+      return (
+        protectedBasenames.has(name) ||
+        /\.env|\.(pem|key|p12|pfx)$|credential|secret|token|auth/.test(name)
+      );
+    }) ||
+    /(?:^|\/)scripts\/root(?:\/|$)/i.test(relative)
+  )
+    return true;
+  return extraGlobs.some((glob) =>
+    matchesPathGlob(
+      parts.map((part) => part.toLowerCase()),
+      glob.toLowerCase(),
+    ),
   );
 }
 
@@ -129,9 +173,14 @@ export interface TrialSandbox {
   readonly cwd: string;
   readonly command: string;
   readonly argv: ReadonlyArray<string>;
+  readonly checkInputs: (
+    text: string,
+    attachments: ReadonlyArray<string>,
+  ) => Effect.Effect<void, TrialWorkspaceError>;
+  readonly writeBack: Effect.Effect<void, TrialWorkspaceError>;
 }
 
-export interface TrialLaunch extends TrialSandbox {
+export interface TrialLaunch extends Pick<TrialSandbox, "mode" | "cwd" | "command" | "argv"> {
   readonly goCredential: Redacted.Redacted<string>;
 }
 
@@ -162,27 +211,110 @@ async function rejectNestedMounts(cwd: string): Promise<void> {
   }
 }
 
-async function worktreeMasks(cwd: string, directory: string, masks: string[]): Promise<void> {
-  const entries = await NodeFSP.opendir(directory);
-  for await (const entry of entries) {
-    const file = NodePath.join(directory, entry.name);
-    const info = await NodeFSP.lstat(file);
-    if (protectedPath(NodePath.relative(cwd, file))) {
-      if (info.isDirectory()) {
-        masks.push("--tmpfs", file, "--remount-ro", file);
-      } else if (info.isFile() && info.nlink === 1) {
-        masks.push("--ro-bind", "/dev/null", file);
-      } else {
-        throw new Error("A protected path cannot be masked safely.");
-      }
-      continue;
-    }
-    if (info.isDirectory()) {
-      await worktreeMasks(cwd, file, masks);
-    } else if (!(info.isFile() && info.nlink === 1) && !info.isSymbolicLink()) {
-      throw new Error("The trial worktree contains a hard link or special file.");
-    }
+const protectedRepos = new Set(["uit-router", "uit-gwserver-setup", "uit-mac-setup"]);
+const leadClaim = Schema.Struct({
+  repo: Schema.String,
+  paths: Schema.NonEmptyArray(Schema.String),
+});
+const decodeClaim = Schema.decodeUnknownSync(Schema.fromJsonString(leadClaim));
+
+async function checkRepository(cwd: string): Promise<void> {
+  const env = {
+    PATH: "/usr/bin:/bin",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  const root = await new Promise<string>((resolve, reject) => {
+    NodeChildProcess.execFile(
+      "/usr/bin/git",
+      ["rev-parse", "--show-toplevel"],
+      {
+        cwd,
+        env,
+        timeout: 5_000,
+        maxBuffer: 64 * 1024,
+      },
+      (error, stdout) => (error === null ? resolve(stdout.trimEnd()) : reject(error)),
+    );
+  });
+  if (root !== cwd) throw new Error("The trial cwd must be a linked Git worktree.");
+  const remotes = await new Promise<string>((resolve, reject) => {
+    NodeChildProcess.execFile(
+      "/usr/bin/git",
+      ["config", "--local", "--no-includes", "--get-regexp", "^remote\\..*\\.url$"],
+      { cwd, env, timeout: 5_000, maxBuffer: 64 * 1024 },
+      (error, stdout) => {
+        if (error === null || error.code === 1) resolve(stdout);
+        else reject(error);
+      },
+    );
+  });
+  for (const remote of remotes.trim().split("\n")) {
+    const url = remote.slice(remote.indexOf(" ") + 1).split(/[?#]/)[0] ?? "";
+    const name = url
+      .replace(/\/+$/, "")
+      .split(/[:/]/)
+      .at(-1)
+      ?.toLowerCase()
+      .replace(/\.git$/, "");
+    if (name !== undefined && protectedRepos.has(name))
+      throw new Error("OpenCode trials exclude protected repositories.");
   }
+}
+
+function taskInputs(cwd: string, isOmitted: (relative: string) => boolean) {
+  let admitted = false;
+  return Effect.fn("OpenCodeTrialSandbox.checkInputs")(function* (
+    text: string,
+    attachments: ReadonlyArray<string>,
+  ) {
+    yield* Effect.try({
+      try: () => {
+        const claims = Array.from(text.matchAll(/^Lead claim:\s*(\{[^\r\n]*\})\s*$/gm));
+        if (claims.length > 1 || (claims.length === 0 && !admitted))
+          throw new Error("OpenCode trials require a single protected-work claim.");
+        const claim = claims[0]?.[1] === undefined ? undefined : decodeClaim(claims[0][1]);
+        if (
+          claim &&
+          (!/^[\w.-]+\/[\w.-]+$/.test(claim.repo) ||
+            protectedRepos.has(claim.repo.split("/")[1]!.toLowerCase()))
+        ) {
+          throw new Error("OpenCode trials exclude protected repositories.");
+        }
+        for (const entry of claim?.paths ?? []) {
+          const [path, relative] = entry.split(":");
+          const candidate = relative ?? path ?? "";
+          if (
+            (relative !== undefined && entry !== `${claim!.repo}:${relative}`) ||
+            candidate.split("/").some((part) => part === "" || part === "." || part === "..") ||
+            /[*?\x5b\x5d\\]/.test(candidate) ||
+            isOmitted(candidate)
+          ) {
+            throw new Error("The trial claim touches a protected, omitted, or invalid path.");
+          }
+        }
+        const mentions = text.match(/[\w.~/*?\x5b\x5d-]+/g) ?? [];
+        for (const mention of [...mentions.filter((entry) => /[./]/.test(entry)), ...attachments]) {
+          const path = mention.replace(/^(?:\.\/|~\/)+/, "").replace(/[.?]+$/, "");
+          const relative = NodePath.relative(cwd, NodePath.resolve(cwd, path));
+          if (
+            path &&
+            (isOmitted(path.replace(/^\/+/, "")) ||
+              (relative && !relative.startsWith("../") && relative !== ".." && isOmitted(relative)))
+          ) {
+            throw new Error("OpenCode trial inputs touch a protected or omitted path.");
+          }
+        }
+        admitted = true;
+      },
+      catch: (cause) =>
+        new TrialWorkspaceError({
+          detail:
+            cause instanceof Error ? cause.message : "Could not screen OpenCode trial inputs.",
+        }),
+    });
+  });
 }
 
 export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (input: {
@@ -192,6 +324,8 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
   readonly binaryPath: string;
   readonly model: string;
   readonly environment: NodeJS.ProcessEnv;
+  readonly extraProtectedPathGlobs: ReadonlyArray<string>;
+  readonly goCredential: Redacted.Redacted<string>;
 }) {
   if ((yield* HostProcess.Platform) !== "linux" || input.cwd === null) {
     return yield* new TrialSandboxError({
@@ -200,8 +334,8 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
   }
   const executable = yield* resolveCommandPath(input.binaryPath, { env: input.environment });
   const cwd = input.cwd;
-  return yield* Effect.tryPromise({
-    try: async (): Promise<TrialSandbox> => {
+  const binary = yield* Effect.tryPromise({
+    try: async () => {
       await NodeFSP.access(BWRAP, NodeFS.constants.X_OK);
       if (executable === null) throw new Error("The OpenCode executable could not be resolved.");
       const binary = await NodeFSP.realpath(executable);
@@ -232,93 +366,103 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       if (!git.isFile() || git.nlink !== 1) {
         throw new Error("The trial cwd must be a linked Git worktree.");
       }
+      if (protectedRepos.has(NodePath.basename(NodePath.dirname(cwd)).toLowerCase())) {
+        throw new Error("OpenCode trials exclude protected repositories.");
+      }
+      await checkRepository(cwd);
       await rejectNestedMounts(cwd);
-      const masks: string[] = [];
-      await worktreeMasks(cwd, cwd, masks);
-      return {
-        mode: input.mode,
-        cwd,
-        command: BWRAP,
-        argv: [
-          // Keep namespace and toolchain flags aligned with uit-router's bench/opencode/bench.py.
-          "--unshare-all",
-          "--unshare-user",
-          "--disable-userns",
-          "--share-net",
-          "--cap-drop",
-          "ALL",
-          "--new-session",
-          "--die-with-parent",
-          "--proc",
-          "/proc",
-          "--remount-ro",
-          "/proc",
-          "--dev",
-          "/dev",
-          "--tmpfs",
-          "/tmp",
-          "--tmpfs",
-          SANDBOX_HOME,
-          "--ro-bind",
-          "/usr",
-          "/usr",
-          "--tmpfs",
-          "/usr/local",
-          "--remount-ro",
-          "/usr/local",
-          "--symlink",
-          "usr/bin",
-          "/bin",
-          "--symlink",
-          "usr/lib",
-          "/lib",
-          "--symlink",
-          "usr/lib64",
-          "/lib64",
-          "--ro-bind",
-          "/etc/ssl/certs/ca-certificates.crt",
-          "/etc/ssl/certs/ca-certificates.crt",
-          "--ro-bind",
-          "/etc/resolv.conf",
-          "/etc/resolv.conf",
-          "--ro-bind",
-          "/etc/nsswitch.conf",
-          "/etc/nsswitch.conf",
-          "--ro-bind",
-          binary,
-          SANDBOX_BINARY,
-          input.mode === "opencode-trial-ro" ? "--ro-bind" : "--bind",
-          cwd,
-          cwd,
-          ...masks,
-          "--perms",
-          "0600",
-          "--file",
-          "0",
-          LAUNCH_FILE,
-          "--remount-ro",
-          "/",
-          "--clearenv",
-          ...Object.entries(trialEnvironment(input.model)).flatMap(([key, value]) => [
-            "--setenv",
-            key,
-            value,
-          ]),
-          "--chdir",
-          cwd,
-          "--",
-          "/bin/sh",
-          "-ec",
-          bootstrap,
-          "opencode-trial",
-        ],
-      };
+      return binary;
     },
     catch: (cause) =>
       new TrialSandboxError({
         detail: `OpenCode trial sandbox setup refused: ${cause instanceof Error ? cause.message : String(cause)}`,
       }),
   });
+  const workspace = yield* prepareWorktree({
+    cwd,
+    goCredential: input.goCredential,
+    protectedPath: (path) => protectedPath(path, input.extraProtectedPathGlobs),
+    writable: input.mode === "opencode-trial-rw-sandbox",
+  });
+  return {
+    mode: input.mode,
+    cwd,
+    command: BWRAP,
+    checkInputs: taskInputs(cwd, workspace.isOmitted),
+    writeBack: input.mode === "opencode-trial-rw-sandbox" ? workspace.writeBack : Effect.void,
+    argv: [
+      // Keep namespace and toolchain flags aligned with uit-router's bench/opencode/bench.py.
+      "--unshare-all",
+      "--unshare-user",
+      "--disable-userns",
+      "--share-net",
+      "--cap-drop",
+      "ALL",
+      "--new-session",
+      "--die-with-parent",
+      "--proc",
+      "/proc",
+      "--remount-ro",
+      "/proc",
+      "--dev",
+      "/dev",
+      "--tmpfs",
+      "/tmp",
+      "--tmpfs",
+      SANDBOX_HOME,
+      "--ro-bind",
+      "/usr",
+      "/usr",
+      "--tmpfs",
+      "/usr/local",
+      "--remount-ro",
+      "/usr/local",
+      "--symlink",
+      "usr/bin",
+      "/bin",
+      "--symlink",
+      "usr/lib",
+      "/lib",
+      "--symlink",
+      "usr/lib64",
+      "/lib64",
+      "--ro-bind",
+      "/etc/ssl/certs/ca-certificates.crt",
+      "/etc/ssl/certs/ca-certificates.crt",
+      "--ro-bind",
+      "/etc/resolv.conf",
+      "/etc/resolv.conf",
+      "--ro-bind",
+      "/etc/nsswitch.conf",
+      "/etc/nsswitch.conf",
+      "--ro-bind",
+      binary,
+      SANDBOX_BINARY,
+      input.mode === "opencode-trial-ro" ? "--ro-bind" : "--bind",
+      workspace.directory,
+      cwd,
+      "--perms",
+      "0600",
+      "--file",
+      "0",
+      LAUNCH_FILE,
+      "--remount-ro",
+      "/",
+      "--clearenv",
+      ...Object.entries(trialEnvironment(input.model)).flatMap(([key, value]) => [
+        "--setenv",
+        key,
+        value,
+      ]),
+      "--chdir",
+      cwd,
+      "--",
+      "/bin/sh",
+      "-ec",
+      bootstrap,
+      "opencode-trial",
+    ],
+  } satisfies TrialSandbox;
 });
 
 function trialEnvironment(model: string): Record<string, string> {
