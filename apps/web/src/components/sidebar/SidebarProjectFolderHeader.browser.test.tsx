@@ -125,7 +125,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     ).toBeLessThanOrEqual(7);
   });
 
-  it("omits only the local host icon regardless of kind and keeps remote laptops", async () => {
+  it("omits only the local host icon regardless of kind and shows every non-local host", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -187,14 +187,13 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     );
     expect(button.textContent?.trim()).toBe("mac-app");
 
-    // When the client runs locally against a laptop, omit that local laptop and keep remote hosts.
+    // When the client runs locally against a laptop, omit that local laptop and show all remote hosts including servers.
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(laptopEnv);
     await screen.rerender(
       <ul className="w-72">
         <SidebarProjectFolderHeader
           group={group}
           collapsed={false}
-          defaultEnvironmentId={LOCAL_ENV}
           hosts={[
             { id: LOCAL_ENV, name: "uit-gwserver", kind: "server" },
             { id: laptopEnv, name: "uit-gwmbp", kind: "laptop" },
@@ -208,13 +207,38 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
         />
       </ul>,
     );
-    expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).not.toBeNull();
     expect(button.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
     expect(button.querySelector('[role="img"][aria-label="uit-work-mbp"]')).not.toBeNull();
     expect(button.querySelector('[role="img"][aria-label="uit-macstudio"]')).not.toBeNull();
+
+    // When the client runs locally against a desktop, omit that local desktop and show all remote hosts.
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(REMOTE_ENV);
+    await screen.rerender(
+      <ul className="w-72">
+        <SidebarProjectFolderHeader
+          group={group}
+          collapsed={false}
+          hosts={[
+            { id: LOCAL_ENV, name: "uit-gwserver", kind: "server" },
+            { id: laptopEnv, name: "uit-gwmbp", kind: "laptop" },
+            { id: remoteLaptopEnv, name: "uit-work-mbp", kind: "laptop" },
+            { id: REMOTE_ENV, name: "uit-macstudio", kind: "desktop" },
+          ]}
+          allThreads={[t1]}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+      </ul>,
+    );
+    expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).not.toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="uit-gwmbp"]')).not.toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="uit-work-mbp"]')).not.toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="uit-macstudio"]')).toBeNull();
   });
 
-  it("omits the server glyph even when a different host is the default", async () => {
+  it("shows a remote default host icon while hiding the local host", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -269,16 +293,19 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     );
 
     const button = screen.container.querySelector<HTMLElement>("[data-sidebar-row]")!;
-    expect(button.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="uit-gwmbp"]')).not.toBeNull();
     expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
   });
 
-  it("keeps General folder icon and hides default host while showing non-default collapsed hosts before General", async () => {
+  it("hides the local host while showing non-local collapsed hosts before General", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
     document.head.append(style);
     stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
 
     vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
     stack.defer(() => vi.mocked(useNowMinute).mockRestore());
@@ -325,6 +352,37 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     const remoteHost = button.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
     expect(remoteHost).not.toBeNull();
     expect(remoteHost.getBoundingClientRect().right).toBeLessThanOrEqual(
+      generalName.getBoundingClientRect().left + 1,
+    );
+
+    // When a laptop is local and default, collapsing General hides the local laptop and shows the remote server.
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      defaultEnvironmentId: REMOTE_ENV,
+    });
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(REMOTE_ENV);
+    await screen.rerender(
+      <ul className="w-72">
+        <SidebarProjectFolderHeader
+          group={general}
+          collapsed
+          hosts={[
+            { id: LOCAL_ENV, name: "uit-gwserver", kind: "server" },
+            { id: REMOTE_ENV, name: "uit-gwmbp", kind: "laptop" },
+          ]}
+          allThreads={[t1]}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+      </ul>,
+    );
+    expect(button.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
+    const remoteServer = button.querySelector<HTMLElement>(
+      '[role="img"][aria-label="uit-gwserver"]',
+    )!;
+    expect(remoteServer).not.toBeNull();
+    expect(remoteServer.getBoundingClientRect().right).toBeLessThanOrEqual(
       generalName.getBoundingClientRect().left + 1,
     );
   });
