@@ -20,6 +20,7 @@ import { RefreshCwIcon } from "lucide-react";
 import { useState } from "react";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
 import { useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
@@ -52,6 +53,7 @@ export function RolesSettingsContent(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
+  const isPhone = useMediaQuery("max-md");
   const data = props.denied ? null : props.data;
   const hash = props.hash.replace(/^#/, "");
   const isHistoryTab = hash === "history";
@@ -60,10 +62,10 @@ export function RolesSettingsContent(props: {
   const scope = selection?.scope;
   const snapshot = data?.snapshot.status === "available" ? data.snapshot : undefined;
   const writes =
-    data?.writeSupported && snapshot && !snapshot.invalid && !snapshot.handEdited
+    !isPhone && data?.writeSupported && snapshot && !snapshot.invalid && !snapshot.handEdited
       ? props.writes
       : undefined;
-  const isReadOnly = !writes;
+  const isReadOnly = isPhone || !writes;
 
   const [sheetState, setSheetState] = useState<{
     readonly roleId: RoleRoutingRole | null;
@@ -71,7 +73,7 @@ export function RolesSettingsContent(props: {
   }>({ roleId: null, dismissedHashRole: undefined });
 
   const activeSheetRole: RoleRoutingRole | null =
-    !isHistoryTab && scope
+    !isPhone && !isHistoryTab && scope
       ? (sheetState.roleId ??
         (selection?.role && selection.role !== sheetState.dismissedHashRole
           ? selection.role
@@ -132,8 +134,8 @@ export function RolesSettingsContent(props: {
         title={gt`Roles`}
         description={description}
         headerAction={
-          data ? (
-            <Button variant="outline" size="sm" onClick={props.onRefresh}>
+          data && !isPhone ? (
+            <Button variant="outline" size="sm-touch" onClick={props.onRefresh}>
               <RefreshCwIcon />
               {gt`Refresh`}
             </Button>
@@ -160,7 +162,7 @@ export function RolesSettingsContent(props: {
                   aria-selected={!isHistoryTab}
                   onClick={() => handleSelectTab("")}
                   className={cn(
-                    "-mb-px min-h-10 border-b-2 px-0.5 py-2 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                    "-mb-px min-h-11 border-b-2 px-0.5 py-2 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring sm:min-h-10",
                     !isHistoryTab
                       ? "border-primary text-foreground"
                       : "border-transparent text-muted-foreground hover:text-foreground",
@@ -175,7 +177,7 @@ export function RolesSettingsContent(props: {
                   aria-selected={isHistoryTab}
                   onClick={() => handleSelectTab("history")}
                   className={cn(
-                    "-mb-px min-h-10 border-b-2 px-0.5 py-2 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                    "-mb-px min-h-11 border-b-2 px-0.5 py-2 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring sm:min-h-10",
                     isHistoryTab
                       ? "border-primary text-foreground"
                       : "border-transparent text-muted-foreground hover:text-foreground",
@@ -214,6 +216,7 @@ export function RolesSettingsContent(props: {
                   writes={writes}
                   undo={undo}
                   canValidateDraft={props.canValidateDraft}
+                  isPhone={isPhone}
                   isQueryPending={props.isQueryPending ?? false}
                   onSelectScope={handleSelectScope}
                   onOpenRoleEditor={openRoleEditor}

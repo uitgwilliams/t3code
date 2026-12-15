@@ -157,3 +157,88 @@ export function formatDraftRuleSummary(draft: RoleDraftState, resolve: M): strin
   }
   return formatComparisonChain(draft.targets, resolve);
 }
+
+const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  claude: "Claude",
+  codex: "Codex",
+  gemini: "Gemini",
+  opencode: "OpenCode",
+  "opencode-go": "OpenCode",
+};
+
+const KNOWN_MODEL_TOKENS: Readonly<Record<string, string>> = {
+  deepseek: "DeepSeek",
+  kimi: "Kimi",
+  qwen: "Qwen",
+  glm: "GLM",
+  opus: "Opus",
+  sonnet: "Sonnet",
+  haiku: "Haiku",
+  fable: "Fable",
+  sol: "Sol",
+  terra: "Terra",
+  astra: "Astra",
+  neon: "Neon",
+  flash: "Flash",
+  pro: "Pro",
+  mini: "Mini",
+  nano: "Nano",
+  turbo: "Turbo",
+  max: "Max",
+  lite: "Lite",
+};
+
+function formatModelToken(token: string): string {
+  const known = KNOWN_MODEL_TOKENS[token.toLowerCase()];
+  if (known) return known;
+  if (/^[a-z]\d/i.test(token)) {
+    return `${token[0]!.toUpperCase()}${token.slice(1)}`;
+  }
+  if (/^\d/.test(token)) return token;
+  return token.length > 0 ? `${token[0]!.toUpperCase()}${token.slice(1)}` : token;
+}
+
+export function formatModelDisplayName(
+  provider: string,
+  model?: string | null,
+  tier?: string | null,
+): string {
+  const providerLabel = PROVIDER_DISPLAY_NAMES[provider] ?? provider;
+  const raw = model?.trim();
+  if (!raw) {
+    return tier ? `${providerLabel} @${tier}` : providerLabel;
+  }
+  if (raw.startsWith("@")) {
+    return `${providerLabel} ${raw}`;
+  }
+
+  const slashIndex = raw.lastIndexOf("/");
+  const base = slashIndex >= 0 ? raw.slice(slashIndex + 1) : raw;
+
+  const claudeMatch = /^claude-([a-z]+)-(\d+)(?:-(\d+))?(?:-(.+))?$/i.exec(base);
+  if (claudeMatch) {
+    const [, family, major, minor, rest] = claudeMatch;
+    const version = minor ? `${major}.${minor}` : major;
+    const suffix = rest ? ` ${rest.split("-").map(formatModelToken).join(" ")}` : "";
+    return `${formatModelToken(family!)} ${version}${suffix}`;
+  }
+
+  const gptCodenameMatch = /^gpt-(\d+(?:\.\d+)?)-([a-z][a-z0-9]*)(?:-(.+))?$/i.exec(base);
+  if (gptCodenameMatch) {
+    const [, version, codename, rest] = gptCodenameMatch;
+    const suffix = rest ? ` ${rest.split("-").map(formatModelToken).join(" ")}` : "";
+    return `${formatModelToken(codename!)} ${version}${suffix}`;
+  }
+
+  const geminiMatch = /^gemini-(.+)$/i.exec(base);
+  if (geminiMatch) {
+    const parts = geminiMatch[1]!.split("-").map(formatModelToken);
+    return ["Gemini", ...parts].join(" ");
+  }
+
+  if (base.includes("-")) {
+    return base.split("-").map(formatModelToken).join(" ");
+  }
+
+  return raw;
+}

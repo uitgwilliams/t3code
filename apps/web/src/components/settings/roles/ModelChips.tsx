@@ -3,6 +3,7 @@ import type { RoleAvailabilityBadge, rolesForScope } from "@t3tools/client-runti
 import { useGT } from "gt-react";
 import { Badge } from "~/components/ui/badge";
 import { cn } from "~/lib/utils";
+import { formatModelDisplayName } from "./rolesRedesign.logic";
 import type { CoreRoleId, ScopeRuleTarget } from "./types";
 
 type ProviderTone = "claude" | "codex" | "gemini" | "opencode" | "default";
@@ -93,7 +94,7 @@ export function Lines({ values }: { readonly values: readonly string[] }) {
 }
 
 export function targetChipProps(target: ScopeRuleTarget, index: number) {
-  const name = target.model ?? (target.tier ? `@${target.tier}` : target.provider);
+  const name = formatModelDisplayName(target.provider, target.model, target.tier);
   const effort =
     target.variant != null
       ? target.variant
@@ -116,9 +117,8 @@ function catalogModelName(
   tier: "mid" | "main" | "frontier" | "neon",
   fallback: string,
 ): string {
-  return (
-    catalog?.find((entry) => entry.provider === provider && entry.tier === tier)?.model ?? fallback
-  );
+  const model = catalog?.find((entry) => entry.provider === provider && entry.tier === tier)?.model;
+  return model ? formatModelDisplayName(provider, model) : fallback;
 }
 
 function WorkerClassTable({ catalog }: { readonly catalog: RoleRoutingView["catalog"] }) {
@@ -258,7 +258,7 @@ export function RoleSummaryBody({
           />
         </div>
         <p className="text-xs text-muted-foreground">
-          {gt`General threads compare weekly room across Claude, Gemini, and Codex.`}
+          {gt`One role table, the same in every scope. General threads compare weekly room across Claude, Gemini, and Codex.`}
         </p>
       </div>
     );

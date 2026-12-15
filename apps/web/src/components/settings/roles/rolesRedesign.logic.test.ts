@@ -6,6 +6,7 @@ import {
   draftValidationSignature,
   formatDraftRuleSummary,
   formatLiveRuleSummary,
+  formatModelDisplayName,
   getReviewedPlanStatus,
   partitionSnapshotCoreRoles,
   resolveOptionsStatus,
@@ -283,5 +284,23 @@ describe("pre-apply comparison summaries", () => {
     expect(formatDraftRuleSummary({ mode: "strategy", strategy: "neon-then-codex" }, m)).toBe(
       "Neon then Codex",
     );
+  });
+});
+
+describe("formatModelDisplayName", () => {
+  it("formats raw model IDs and symbolic tiers into human display names", () => {
+    expect(formatModelDisplayName("claude", "claude-opus-5-5")).toBe("Opus 5.5");
+    expect(formatModelDisplayName("claude", "claude-sonnet-5-5")).toBe("Sonnet 5.5");
+    expect(formatModelDisplayName("claude", "claude-fable-5-2")).toBe("Fable 5.2");
+    expect(formatModelDisplayName("codex", "gpt-6.2-sol")).toBe("Sol 6.2");
+    expect(formatModelDisplayName("codex", "gpt-6.1-terra")).toBe("Terra 6.1");
+    expect(formatModelDisplayName("codex", "gpt-6.3-astra")).toBe("Astra 6.3");
+    expect(formatModelDisplayName("gemini", "gemini-4-neon")).toBe("Gemini 4 Neon");
+    expect(formatModelDisplayName("codex", "@cu")).toBe("Codex @cu");
+    expect(formatModelDisplayName("codex", undefined, "cu")).toBe("Codex @cu");
+    expect(formatModelDisplayName("opencode", "opencode-go/deepseek-v4.1-flash")).toBe(
+      "DeepSeek V4.1 Flash",
+    );
+    expect(formatModelDisplayName("opencode", "opencode-go/kimi-k3.1-pro")).toBe("Kimi K3.1 Pro");
   });
 });

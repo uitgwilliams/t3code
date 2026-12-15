@@ -40,7 +40,7 @@ export function ScopeRail({
             item.id === "general"
               ? deskScopeId === "general"
                 ? gt`Desk resolves here`
-                : gt`Host general scope`
+                : gt`Host scope`
               : item.id === "project"
                 ? inheritedScopes.length > 0
                   ? inheritedScopes.length === 1
@@ -85,7 +85,7 @@ export function ScopeRail({
             type="button"
             aria-expanded={showInherited}
             onClick={() => setInheritedExpanded((current) => !current)}
-            className="flex min-h-9 w-full cursor-pointer items-center justify-between gap-2 text-left font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring md:min-h-0"
+            className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 text-left font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring md:min-h-0"
           >
             <span>
               {inheritedScopes.length === 1
@@ -111,7 +111,7 @@ export function ScopeRail({
                         aria-current={selected ? "page" : undefined}
                         onClick={() => onSelectScope(board.id)}
                         className={cn(
-                          "flex min-h-9 w-full items-center justify-between rounded px-1.5 py-1 text-left text-xs font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring md:min-h-0",
+                          "flex min-h-11 w-full items-center justify-between rounded px-1.5 py-1 text-left text-xs font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring md:min-h-0",
                           selected && "bg-accent/70 text-foreground no-underline",
                         )}
                       >
@@ -127,6 +127,119 @@ export function ScopeRail({
                 })}
               </ul>
             </>
+          ) : null}
+        </div>
+      ) : null}
+    </nav>
+  );
+}
+
+export function PhoneScopeList({
+  scopes,
+  deskScopeId,
+  onSelectScope,
+}: {
+  readonly scopes: readonly RoleRoutingScope[];
+  readonly deskScopeId: string | undefined;
+  readonly onSelectScope: (scopeId: string) => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const [inheritedExpanded, setInheritedExpanded] = useState(false);
+
+  const ownScopes = scopes.filter((scope) => !isInheritedScope(scope));
+  const inheritedScopes = scopes.filter(isInheritedScope);
+
+  return (
+    <nav aria-label={gt`Routing scope`} className="space-y-3">
+      <div className="space-y-2">
+        <p className="text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
+          {gt`Scopes with own rules`}
+        </p>
+        {ownScopes.map((item) => {
+          const isChild = isExplicitBoardSnapshot(item);
+          const overrideCount = isChild ? explicitOverrideRoleIds(item).length : 0;
+          const subtitle =
+            item.id === "general"
+              ? deskScopeId === "general"
+                ? gt`Desk resolves here`
+                : gt`Host scope`
+              : item.id === "project"
+                ? inheritedScopes.length > 0
+                  ? inheritedScopes.length === 1
+                    ? gt`Default for 1 board`
+                    : gt`Default for ${{ count: inheritedScopes.length }} boards`
+                  : gt`Default for boards`
+                : gt`Board snapshot`;
+
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onSelectScope(item.id)}
+              className="flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5 text-left transition-colors hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-ring"
+            >
+              <span className="min-w-0">
+                <span className="block truncate text-sm font-semibold text-foreground">
+                  {scopeLabel(item, m)}
+                </span>
+                <span className="block truncate text-xs text-muted-foreground">{subtitle}</span>
+              </span>
+              <span className="flex shrink-0 items-center gap-2 text-muted-foreground">
+                {overrideCount > 0 ? (
+                  <Badge variant="info" size="sm">
+                    {overrideCount === 1
+                      ? gt`1 override`
+                      : gt`${{ count: overrideCount }} overrides`}
+                  </Badge>
+                ) : null}
+                <span aria-hidden="true">›</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {inheritedScopes.length > 0 ? (
+        <div className="rounded-xl border border-dashed border-border p-3">
+          <button
+            type="button"
+            aria-expanded={inheritedExpanded}
+            onClick={() => setInheritedExpanded((current) => !current)}
+            className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+          >
+            <span>
+              {inheritedScopes.length === 1
+                ? gt`1 board inherits Projects`
+                : gt`${{ count: inheritedScopes.length }} boards inherit Projects`}
+            </span>
+            <span aria-hidden="true" className="text-muted-foreground">
+              {inheritedExpanded ? "▴" : "▾"}
+            </span>
+          </button>
+          {inheritedExpanded ? (
+            <div className="mt-2 space-y-2">
+              {inheritedScopes.map((board) => (
+                <button
+                  key={board.id}
+                  type="button"
+                  onClick={() => onSelectScope(board.id)}
+                  className="flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5 text-left transition-colors hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-ring"
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate text-sm font-semibold text-foreground">
+                      {scopeLabel(board, m)}
+                    </span>
+                    <span className="block truncate text-xs text-muted-foreground">
+                      {gt`Resolves to Projects · ${{ hash: board.hashPrefix }}`}
+                    </span>
+                  </span>
+                  <span aria-hidden="true" className="shrink-0 text-muted-foreground">
+                    ›
+                  </span>
+                </button>
+              ))}
+            </div>
           ) : null}
         </div>
       ) : null}

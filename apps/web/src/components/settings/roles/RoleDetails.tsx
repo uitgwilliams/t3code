@@ -14,7 +14,7 @@ import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
 import { AvailabilityBadge, Lines } from "./ModelChips";
 import { resolveOptionsStatus } from "./rolesRedesign.logic";
-import type { CoreRoleId } from "./types";
+import { strategyLabel, type CoreRoleId } from "./types";
 
 export function ReferenceLadders({
   data,
@@ -182,7 +182,7 @@ export function EligibleOptionsDetails({
           <ul className="space-y-1 text-sm text-muted-foreground">
             {eligible.strategies.map((strategy) => (
               <li key={strategy.id} className="break-words">
-                <span className="font-medium text-foreground">{strategy.id}</span>
+                <span className="font-medium text-foreground">{strategyLabel(strategy.id, m)}</span>
                 {strategy.requirement ? `: ${strategy.requirement}` : ""}
               </li>
             ))}
@@ -224,7 +224,7 @@ export function RoleCardDisclosure({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
-        className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+        className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 text-left text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring sm:min-h-0"
       >
         <span>{gt`Conditional routes, eligible models and ladders`}</span>
         <span aria-hidden="true">{open ? "▴" : "▾"}</span>

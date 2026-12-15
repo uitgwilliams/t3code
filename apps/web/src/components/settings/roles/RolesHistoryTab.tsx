@@ -49,7 +49,6 @@ export function RolesHistoryTab({
             <tr className="border-b border-border text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
               <th scope="col" className="px-4 py-2.5">{gt`Rev`}</th>
               <th scope="col" className="px-3 py-2.5">{gt`When (Eastern)`}</th>
-              <th scope="col" className="px-3 py-2.5">{gt`Actor`}</th>
               <th scope="col" className="px-3 py-2.5">{gt`Scope`}</th>
               <th scope="col" className="px-3 py-2.5">{gt`Change`}</th>
               <th scope="col" className="px-3 py-2.5">{gt`Detail`}</th>
@@ -76,9 +75,6 @@ export function RolesHistoryTab({
                     <td className="whitespace-nowrap px-3 py-3 text-muted-foreground">
                       {row?.timestampEt ?? "-"}
                     </td>
-                    <td className="whitespace-nowrap px-3 py-3 text-muted-foreground">
-                      {row?.actorKind ?? "-"}
-                    </td>
                     <td className="whitespace-nowrap px-3 py-3 text-foreground">
                       {target ? scopeLabel(target, m) : (row?.scope ?? "-")}
                     </td>
@@ -88,14 +84,14 @@ export function RolesHistoryTab({
                       {canRestore ? (
                         <Button
                           variant="outline"
-                          size="xs"
+                          size="sm-touch"
                           onClick={() =>
                             setExpandedAuditId((current) =>
                               current === entry.id ? null : entry.id,
                             )
                           }
                         >
-                          {isExpanded ? gt`Hide` : isLatest ? gt`Undo` : gt`Restore…`}
+                          {isExpanded ? gt`Hide` : isLatest ? gt`Undo latest` : gt`Restore…`}
                         </Button>
                       ) : null}
                     </td>
@@ -106,7 +102,7 @@ export function RolesHistoryTab({
                   snapshotRevision !== undefined &&
                   writes?.rollback ? (
                     <tr className="border-t border-border/60 bg-muted/10">
-                      <td colSpan={7} className="px-4 py-3">
+                      <td colSpan={6} className="px-4 py-3">
                         <RestoreScopePanel
                           row={row}
                           scope={target}
@@ -146,12 +142,12 @@ export function RolesHistoryTab({
                 {canRestore ? (
                   <Button
                     variant="outline"
-                    size="xs"
+                    size="sm-touch"
                     onClick={() =>
                       setExpandedAuditId((current) => (current === entry.id ? null : entry.id))
                     }
                   >
-                    {isExpanded ? gt`Hide` : isLatest ? gt`Undo` : gt`Restore…`}
+                    {isExpanded ? gt`Hide` : isLatest ? gt`Undo latest` : gt`Restore…`}
                   </Button>
                 ) : null}
               </div>

@@ -1,16 +1,10 @@
-import {
-  OPENCODE_ROUTING_ROLES,
-  type RoleRoutingRole,
-  type RoleRoutingScope,
-  type RoleRoutingView,
-} from "@t3tools/contracts";
+import type { RoleRoutingRole, RoleRoutingScope, RoleRoutingView } from "@t3tools/contracts";
 import {
   activeRouterGaps,
   openCodeJobs,
   rolesForScope,
   rolesTiming,
   scopeLabel,
-  scopeSources,
 } from "@t3tools/client-runtime/state/server";
 import { useGT, useMessages } from "gt-react";
 import { useState, type ReactNode } from "react";
@@ -26,9 +20,10 @@ import {
 } from "./RoleDetails";
 import { partitionSnapshotCoreRoles } from "./rolesRedesign.logic";
 import { ScopeActionsPanel } from "./ScopeActionsPanel";
-import { ScopeRail } from "./ScopeRail";
+import { PhoneScopeList, ScopeRail } from "./ScopeRail";
 import {
   explicitOverrideRoleIds,
+  formatRoleLabel,
   isExplicitBoardSnapshot,
   isInheritedScope,
   openCodeRoleLabel,
@@ -42,7 +37,7 @@ function TimingNotice() {
   const m = useMessages();
   return (
     <details className="rounded-xl border border-primary/25 bg-primary/6 px-3.5 py-2.5 text-sm">
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 focus-visible:outline-2 focus-visible:outline-ring">
+      <summary className="flex min-h-11 cursor-pointer list-none flex-col items-start justify-between gap-1.5 sm:min-h-0 sm:flex-row sm:items-center sm:gap-3 focus-visible:outline-2 focus-visible:outline-ring">
         <span className="text-foreground">
           {gt`Saved rules apply to new work at its first routed pick. Running and linked work keeps its model.`}
         </span>
@@ -81,7 +76,7 @@ function SharedCatalogDisclosure({ data }: { readonly data: RoleRoutingView }) {
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
-        className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+        className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring sm:min-h-0"
       >
         <span>{gt`Model catalog, provider switches and escalation ranking`}</span>
         <span aria-hidden="true" className="text-xs text-muted-foreground">
@@ -138,6 +133,8 @@ function ScopeHeader({
   scope,
   data,
   inheritedBoardNames,
+  overrideRoleIds,
+  coreLabelById,
   canOpenScopeActions,
   scopeActionsOpen,
   onToggleScopeActions,
@@ -145,6 +142,8 @@ function ScopeHeader({
   readonly scope: RoleRoutingScope;
   readonly data: RoleRoutingView;
   readonly inheritedBoardNames: readonly string[];
+  readonly overrideRoleIds: readonly RoleRoutingRole[];
+  readonly coreLabelById: ReadonlyMap<RoleRoutingRole, string>;
   readonly canOpenScopeActions: boolean;
   readonly scopeActionsOpen: boolean;
   readonly onToggleScopeActions: () => void;
@@ -159,11 +158,30 @@ function ScopeHeader({
     ? data.activeBindings.filter((binding) => binding.scope === scope.id).length
     : null;
 
+  const singleOverrideLabel =
+    overrideRoleIds.length === 1
+      ? formatRoleLabel(overrideRoleIds[0]!, coreLabelById, m)
+      : undefined;
+
   const badgeText = inherited
     ? gt`inherits Projects`
     : explicitSnapshot
-      ? gt`Board snapshot`
-      : m(scopeSources[scope.source]);
+      ? singleOverrideLabel !== undefined
+        ? gt`Board snapshot · overrides ${{ role: singleOverrideLabel }}`
+        : overrideRoleIds.length > 1
+          ? gt`Board snapshot · ${{ count: overrideRoleIds.length }} overrides`
+          : gt`Board snapshot · no overrides`
+      : scope.source === "general"
+        ? singleOverrideLabel !== undefined
+          ? gt`Host scope · overrides ${{ role: singleOverrideLabel }}`
+          : overrideRoleIds.length > 1
+            ? gt`Host scope · ${{ count: overrideRoleIds.length }} overrides`
+            : gt`Host scope · no overrides`
+        : singleOverrideLabel !== undefined
+          ? gt`Projects default · overrides ${{ role: singleOverrideLabel }}`
+          : overrideRoleIds.length > 1
+            ? gt`Projects default · ${{ count: overrideRoleIds.length }} overrides`
+            : gt`Projects default · no overrides`;
 
   const breadcrumbText = inherited
     ? gt`Preset ${{ preset: scope.preset }} → Projects → ${{ scope: label }}`
@@ -194,18 +212,6 @@ function ScopeHeader({
             ? ` · ${gt`Active work bindings: ${{ count: activeBindingCount }}`}`
             : ""}
         </p>
-        <p className="text-xs text-muted-foreground">
-          {deskScope ? (
-            <>
-              {gt`Desk resolves from ${{ scope: deskScope.scope }}`} · {gt`Live scope hash`}{" "}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-2xs text-foreground">
-                {deskScope.hashPrefix}
-              </code>
-            </>
-          ) : (
-            gt`Desk resolution unavailable.`
-          )}
-        </p>
         {scope.inheritsCoordinator ? (
           <p className="text-xs text-muted-foreground">
             {gt`Inherits the Projects coordinator cutover.`}
@@ -224,7 +230,7 @@ function ScopeHeader({
       {canOpenScopeActions ? (
         <Button
           variant="outline"
-          size="sm"
+          size="sm-touch"
           aria-expanded={scopeActionsOpen}
           onClick={onToggleScopeActions}
         >
@@ -275,7 +281,7 @@ function CompactRoleList({
                 ) : null}
               </div>
               <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
-                <Button variant="ghost" size="xs" onClick={() => onToggleExpand(role.id)}>
+                <Button variant="ghost" size="sm-touch" onClick={() => onToggleExpand(role.id)}>
                   {expanded ? gt`Hide` : gt`Show`}
                 </Button>
                 {renderRoleAction(role.id)}
@@ -306,6 +312,7 @@ export function RolesLiveTab({
   writes,
   undo,
   canValidateDraft,
+  isPhone = false,
   isQueryPending = false,
   onSelectScope,
   onOpenRoleEditor,
@@ -317,6 +324,7 @@ export function RolesLiveTab({
   readonly writes: RoleWrites | undefined;
   readonly undo: HistoryRow | undefined;
   readonly canValidateDraft: boolean;
+  readonly isPhone?: boolean;
   readonly isQueryPending?: boolean;
   readonly onSelectScope: (scopeId: string) => void;
   readonly onOpenRoleEditor: (roleId: RoleRoutingRole) => void;
@@ -327,7 +335,7 @@ export function RolesLiveTab({
   const [scopeActionsOpenFor, setScopeActionsOpenFor] = useState<string | null>(null);
   const [expandedRoleId, setExpandedRoleId] = useState<string | null>(null);
   const [openCodeExpanded, setOpenCodeExpanded] = useState(false);
-  const [bannerRoleId, setBannerRoleId] = useState<RoleRoutingRole>("orchestrator");
+  const [phoneScreen, setPhoneScreen] = useState<"list" | "detail">("list");
 
   if (data.snapshot.status === "unavailable") {
     return (
@@ -363,17 +371,24 @@ export function RolesLiveTab({
   const inheritedBoards = scopes.filter(isInheritedScope);
   const inheritedBoardNames = inheritedBoards.map((board) => scopeLabel(board, m));
   const assignments = scope ? rolesForScope(scope, data.catalog, m) : [];
+  const coreLabelById = new Map<RoleRoutingRole, string>(
+    assignments.map((role) => [role.id, role.label]),
+  );
   const jobs = scope ? openCodeJobs(scope, m, data.options) : [];
   const inherited = scope ? isInheritedScope(scope) : false;
   const explicitSnapshot = scope ? isExplicitBoardSnapshot(scope) : false;
-  const overrideRoleIds = scope && explicitSnapshot ? explicitOverrideRoleIds(scope) : [];
+  const overrideRoleIds = scope ? explicitOverrideRoleIds(scope) : [];
   const overrideRoleSet = new Set<RoleRoutingRole>(overrideRoleIds);
   const showSnapshotOverrideSplit = explicitSnapshot && overrideRoleIds.length > 0;
 
-  const canWriteRole = Boolean(writes?.setRole);
-  const canInspectRole = canValidateDraft && data.options !== null;
+  const canWriteRole = !isPhone && Boolean(writes?.setRole);
+  const canInspectRole = !isPhone && canValidateDraft && data.options !== null;
   const canOpenScopeActions = Boolean(
-    scope && writes && (writes.setPreset || writes.resetScope || (undo && writes.rollback)),
+    !isPhone &&
+    !inherited &&
+    scope &&
+    writes &&
+    (writes.setPreset || writes.resetScope || (undo && writes.rollback)),
   );
   const scopeActionsOpen = scope !== undefined && scopeActionsOpenFor === scope.id;
 
@@ -390,22 +405,18 @@ export function RolesLiveTab({
     inheritsCoordinator: Boolean(scope?.inheritsCoordinator),
   });
 
-  const bannerRoleOptions: readonly { readonly id: RoleRoutingRole; readonly label: string }[] = [
-    ...orderedCoreRoles.map((role) => ({ id: role.id as RoleRoutingRole, label: role.label })),
-    ...OPENCODE_ROUTING_ROLES.map((id) => ({ id, label: openCodeRoleLabel(id, m) })),
-  ];
-
   const renderRoleAction = (roleId: RoleRoutingRole) => {
+    if (isPhone || inherited) return null;
     if (canWriteRole) {
       return (
-        <Button variant="outline" size="xs" onClick={() => onOpenRoleEditor(roleId)}>
+        <Button variant="outline" size="sm-touch" onClick={() => onOpenRoleEditor(roleId)}>
           {gt`Edit`}
         </Button>
       );
     }
     if (canInspectRole) {
       return (
-        <Button variant="ghost" size="xs" onClick={() => onOpenRoleEditor(roleId)}>
+        <Button variant="ghost" size="sm-touch" onClick={() => onOpenRoleEditor(roleId)}>
           {gt`Inspect`}
         </Button>
       );
@@ -413,16 +424,47 @@ export function RolesLiveTab({
     return null;
   };
 
+  if (isPhone && phoneScreen === "list") {
+    return (
+      <div className="space-y-4">
+        <TimingNotice />
+        <PhoneScopeList
+          scopes={scopes}
+          deskScopeId={data.snapshot.desk?.scope}
+          onSelectScope={(scopeId) => {
+            onSelectScope(scopeId);
+            setPhoneScreen("detail");
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col gap-5 md:flex-row md:items-start">
-      <ScopeRail
-        scopes={scopes}
-        selectedScopeId={scope?.id}
-        deskScopeId={data.snapshot.desk?.scope}
-        onSelectScope={onSelectScope}
-      />
+      {!isPhone ? (
+        <ScopeRail
+          scopes={scopes}
+          selectedScopeId={scope?.id}
+          deskScopeId={data.snapshot.desk?.scope}
+          onSelectScope={onSelectScope}
+        />
+      ) : null}
       <div className="min-w-0 flex-1 space-y-4">
-        <TimingNotice />
+        {isPhone ? (
+          <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
+            <button
+              type="button"
+              onClick={() => setPhoneScreen("list")}
+              className="inline-flex min-h-11 items-center gap-1 text-sm font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+            >
+              <span aria-hidden="true">‹</span>
+              <span>{gt`Roles`}</span>
+            </button>
+          </div>
+        ) : (
+          <TimingNotice />
+        )}
 
         {scope ? (
           <>
@@ -430,6 +472,8 @@ export function RolesLiveTab({
               scope={scope}
               data={data}
               inheritedBoardNames={inheritedBoardNames}
+              overrideRoleIds={overrideRoleIds}
+              coreLabelById={coreLabelById}
               canOpenScopeActions={canOpenScopeActions}
               scopeActionsOpen={scopeActionsOpen}
               onToggleScopeActions={() =>
@@ -449,48 +493,37 @@ export function RolesLiveTab({
             ) : null}
 
             {inherited ? (
-              <div className="space-y-2.5 rounded-xl border border-primary/25 bg-primary/6 px-3.5 py-2.5 text-sm text-foreground">
+              <div className="rounded-xl border border-primary/25 bg-primary/6 px-3.5 py-2.5 text-sm text-foreground">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span>
                     {gt`${{ scope: scopeLabel(scope, m) }} has no rules of its own. These are Projects' rules, live.`}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => onSelectScope("project")}
-                    className="font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
-                  >
-                    {canWriteRole ? gt`Edit in Projects` : gt`View in Projects`}
-                  </button>
+                  {!isPhone ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onSelectScope("project")}
+                        className="font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                      >
+                        {canWriteRole ? gt`Edit in Projects` : gt`View in Projects`}
+                      </button>
+                      {canWriteRole ? (
+                        <>
+                          <span aria-hidden="true" className="text-muted-foreground">
+                            ·
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onOpenRoleEditor("orchestrator")}
+                            className="font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                          >
+                            {gt`Add an override for ${{ scope: scopeLabel(scope, m) }}…`}
+                          </button>
+                        </>
+                      ) : null}
+                    </>
+                  ) : null}
                 </div>
-                {canWriteRole || canInspectRole ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <label className="sr-only" htmlFor="inherited-board-role-picker">
-                      {gt`Role to override or validate`}
-                    </label>
-                    <select
-                      id="inherited-board-role-picker"
-                      aria-label={gt`Role to override or validate`}
-                      value={bannerRoleId}
-                      onChange={(event) => setBannerRoleId(event.target.value as RoleRoutingRole)}
-                      className="min-h-8 rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground"
-                    >
-                      {bannerRoleOptions.map((option) => (
-                        <option key={option.id} value={option.id}>
-                          {option.label}
-                        </option>
-                      ))}
-                    </select>
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      onClick={() => onOpenRoleEditor(bannerRoleId)}
-                    >
-                      {canWriteRole
-                        ? gt`Add override for ${{ scope: scopeLabel(scope, m) }}`
-                        : gt`Validate draft`}
-                    </Button>
-                  </div>
-                ) : null}
               </div>
             ) : null}
 
@@ -633,7 +666,7 @@ export function RolesLiveTab({
                   type="button"
                   aria-expanded={openCodeExpanded || jobs.some((job) => job.targets.length > 0)}
                   onClick={() => setOpenCodeExpanded((current) => !current)}
-                  className="flex w-full cursor-pointer items-center justify-between text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                  className="flex min-h-11 w-full cursor-pointer items-center justify-between text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring sm:min-h-0"
                 >
                   <span>{gt`OpenCode job roles`}</span>
                   <span aria-hidden="true" className="text-xs text-muted-foreground">
