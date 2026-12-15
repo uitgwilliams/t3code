@@ -20,7 +20,7 @@ import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import * as Sandbox from "./OpenCodeTrialSandbox.ts";
 import { openTrialNetwork, trialGoBaseUrl } from "./OpenCodeTrialNetwork.ts";
-import { trialGit } from "./OpenCodeTrialWorktree.ts";
+import { prepareWorktree, trialGit } from "./OpenCodeTrialWorktree.ts";
 
 const fakeCli = `#!/bin/sh
 case "$1" in
@@ -492,8 +492,46 @@ for family, address in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "refuses trial worktrees with Git command drivers and rechecks config before write-back",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const worktree = {
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: true,
+      };
+      const trial = yield* prepareWorktree(worktree);
+      yield* fs.writeFileString(NodePath.join(trial.directory, "edit.txt"), "trial edit");
+      const included = NodePath.join(fixture.worktreesRoot, "settings");
+      git(fixture.cwd, "config", "include.path", included);
+      yield* fs.writeFileString(included, '[filter "fixture"]\n\tclean = fixture-command\n');
+      const lateRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.strictEqual(lateRefusal.reason, "git-command-driver");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
+      git(fixture.cwd, "config", "--unset", "include.path");
+
+      for (const setting of [
+        "filter.fixture.clean",
+        "filter.fixture.smudge",
+        "filter.fixture.process",
+        "diff.external",
+        "diff.fixture.textconv",
+        "diff.fixture.command",
+        "merge.fixture.driver",
+      ]) {
+        git(fixture.cwd, "config", setting, "fixture-command");
+        const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
+        assert.strictEqual(refusal.reason, "git-command-driver", setting);
+        git(fixture.cwd, "config", "--unset", setting);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
-  "rejects Git hooks, fsmonitor, ignored output, pointers, and config before applying edits",
+  "rejects Git hooks, fsmonitor, attributes, ignored output, pointers, and config before applying edits",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -526,6 +564,12 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
         ["write", NodePath.join(fixture.cwd, "nested", ".git"), "protected or omitted path"],
         ["pointer", NodePath.join(fixture.cwd, "nested", "metadata"), "Git directory pointer"],
         ["write", NodePath.join(fixture.cwd, ".gitconfig"), "protected or omitted path"],
+        ["write", NodePath.join(fixture.cwd, ".gitattributes"), "protected or omitted path"],
+        [
+          "write",
+          NodePath.join(fixture.cwd, "nested", ".gitattributes"),
+          "protected or omitted path",
+        ],
         ["write", includePath, "protected or omitted path"],
       ] as const) {
         yield* Effect.scoped(

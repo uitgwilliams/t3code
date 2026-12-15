@@ -30,6 +30,7 @@ export class TrialWorkspaceError extends Schema.TaggedError<TrialWorkspaceError>
   "OpenCodeTrialWorkspaceError",
   {
     detail: Schema.String,
+    reason: Schema.optional(Schema.Literal("git-command-driver")),
   },
 ) {
   override get message() {
@@ -37,11 +38,16 @@ export class TrialWorkspaceError extends Schema.TaggedError<TrialWorkspaceError>
   }
 }
 
+const isTrialWorkspaceError = Schema.is(TrialWorkspaceError);
 const workspaceError = (cause: unknown) =>
-  new TrialWorkspaceError({
-    detail:
-      cause instanceof Error ? cause.message : "Could not validate the OpenCode trial worktree.",
-  });
+  isTrialWorkspaceError(cause)
+    ? cause
+    : new TrialWorkspaceError({
+        detail:
+          cause instanceof Error
+            ? cause.message
+            : "Could not validate the OpenCode trial worktree.",
+      });
 
 async function snapshot(
   root: string,
@@ -271,6 +277,24 @@ async function gitConfigPaths(cwd: string): Promise<ReadonlyArray<string>> {
   return Promise.all(Array.from(paths, (file) => canonicalPath(file)));
 }
 
+async function rejectGitCommandDrivers(cwd: string): Promise<void> {
+  // Git driver values can invoke a shell, so checking only an executable path is insufficient.
+  const result = await trialGit(cwd, [
+    "config",
+    "--includes",
+    "--name-only",
+    "--get-regexp",
+    "^(filter\\..*\\.(clean|smudge|process)|diff\\.(external|.*\\.(textconv|command))|merge\\..*\\.driver)$",
+  ]);
+  if (result.found) {
+    throw new TrialWorkspaceError({
+      reason: "git-command-driver",
+      detail:
+        "OpenCode trials require a worktree without configured Git filter, diff, or merge commands.",
+    });
+  }
+}
+
 async function rejectIgnored(
   cwd: string,
   gitDirectory: string,
@@ -332,6 +356,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
 
   const workspace = yield* Effect.tryPromise({
     try: async (): Promise<DetachedWorktree> => {
+      await rejectGitCommandDrivers(input.cwd);
       if (input.writable) {
         const left = NodePath.join(root, "exchange-left");
         const right = NodePath.join(root, "exchange-right");
@@ -469,6 +494,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               if (!sameTree(baseline, await snapshot(input.cwd))) {
                 throw new Error("The task worktree changed while trial output was being staged.");
               }
+              await rejectGitCommandDrivers(input.cwd);
               await exchange(staged, input.cwd);
               baseline = next;
               visible = output;

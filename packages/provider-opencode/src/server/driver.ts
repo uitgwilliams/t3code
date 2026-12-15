@@ -69,7 +69,11 @@ import {
   type ProbedOpenCode,
 } from "./versionProbe.ts";
 import * as OpenCodeServerOwner from "./OpenCodeServerOwner.ts";
-import { checkTrialConfig } from "./OpenCodeTrialConfig.ts";
+import {
+  checkTrialConfig,
+  OPENCODE_TRIAL_GO_API_KEY,
+  withoutTrialGoCredential,
+} from "./OpenCodeTrialConfig.ts";
 import * as OpenCodeTrialSandbox from "./OpenCodeTrialSandbox.ts";
 import * as OpenCode2Client from "./v2/OpenCode2Client.ts";
 import * as OpenCode2Server from "./v2/OpenCode2Server.ts";
@@ -308,7 +312,9 @@ export const OpenCodeDriver: ProviderDriver<
     const random = yield* SecureRandom.SecureRandom;
     const platform = yield* HostProcess.Platform;
     const home = yield* HostProcess.HomeDirectory;
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const mergedEnvironment = yield* mergeProviderInstanceEnvironment(environment);
+    const trialGoKey = mergedEnvironment[OPENCODE_TRIAL_GO_API_KEY]?.trim();
+    const processEnv = withoutTrialGoCredential(mergedEnvironment);
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -464,14 +470,13 @@ export const OpenCodeDriver: ProviderDriver<
           });
         }
         const config = yield* admitTrial(model);
-        const goKey = processEnv.OPENCODE_TRIAL_GO_API_KEY?.trim();
-        if (!goKey) {
+        if (!trialGoKey) {
           return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
             operation: "trialSandbox",
             detail: "OpenCode trials require a dedicated OpenCode Go API credential.",
           });
         }
-        const goCredential = Redacted.make(goKey);
+        const goCredential = Redacted.make(trialGoKey);
         const sandbox = yield* OpenCodeTrialSandbox.prepare({
           mode,
           cwd: policy.cwd,
@@ -481,7 +486,13 @@ export const OpenCodeDriver: ProviderDriver<
           model,
           environment: processEnv,
           extraProtectedPathGlobs: config.extraProtectedPathGlobs,
-        });
+        }).pipe(
+          Effect.tapError((failure) =>
+            failure._tag === "OpenCodeTrialWorkspaceError" && failure.reason !== undefined
+              ? Effect.logWarning("OpenCode trial admission refused.", { reason: failure.reason })
+              : Effect.void,
+          ),
+        );
         const server = yield* OpenCode2Server.make({
           binaryPath: effectiveConfig.binaryPath,
           serverUrl: "",

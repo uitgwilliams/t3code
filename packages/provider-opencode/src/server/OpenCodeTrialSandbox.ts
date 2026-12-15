@@ -52,6 +52,7 @@ export function trialSandboxMode(selection: ModelSelection): OpenCodeTrialSandbo
 const protectedNames = [
   ".git",
   ".gitconfig",
+  ".gitattributes",
   ".gitmodules",
   "gitconfig",
   "gitdir",

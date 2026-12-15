@@ -12,6 +12,7 @@ import * as Redacted from "effect/Redacted";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
+import { OPENCODE_TRIAL_GO_API_KEY } from "./OpenCodeTrialConfig.ts";
 
 describe("resolveOpenCodeServerPassword", () => {
   it("does not send an inherited local password to an external server", () => {
@@ -105,7 +106,7 @@ describe("startOpenCodeServerProcess", () => {
         binaryPath,
         [
           "#!/bin/sh",
-          `printf %s "$OPENCODE_SERVER_PASSWORD" > "${receivedPath}"`,
+          `printf '%s\\n%s\\n%s' "$OPENCODE_SERVER_PASSWORD" "\${${OPENCODE_TRIAL_GO_API_KEY}+set}" "$OPENCODE_TEST_SETTING" > "${receivedPath}"`,
           'echo "opencode server listening on http://127.0.0.1:4096"',
           "",
         ].join("\n"),
@@ -118,7 +119,12 @@ describe("startOpenCodeServerProcess", () => {
             binaryPath,
             directory: tempDir,
             port: 4096,
-            environment: { PATH: process.env.PATH, OPENCODE_SERVER_PASSWORD: "" },
+            environment: {
+              PATH: process.env.PATH,
+              OPENCODE_SERVER_PASSWORD: "",
+              [OPENCODE_TRIAL_GO_API_KEY]: "trial-fixture",
+              OPENCODE_TEST_SETTING: "ordinary-fixture",
+            },
             verify: () => Effect.succeed("1.0.0"),
           }),
         ),
@@ -137,7 +143,9 @@ describe("startOpenCodeServerProcess", () => {
       );
 
       expect(server.serverPassword).toMatch(/^[\w-]{43}$/);
-      expect(yield* fs.readFileString(receivedPath)).toBe(server.serverPassword);
+      expect(yield* fs.readFileString(receivedPath)).toBe(
+        `${server.serverPassword}\n\nordinary-fixture`,
+      );
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });
