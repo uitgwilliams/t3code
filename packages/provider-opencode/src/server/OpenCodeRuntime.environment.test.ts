@@ -1,10 +1,12 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
@@ -21,6 +23,44 @@ describe("resolveOpenCodeServerPassword", () => {
 });
 
 describe("startOpenCodeServerProcess", () => {
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "refuses a failed trial launcher without running OpenCode directly",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-trial-refusal-" });
+        const binaryPath = path.join(cwd, "opencode");
+        const marker = path.join(cwd, "uncontained-launch");
+        yield* fs.writeFileString(binaryPath, `#!/bin/sh\ntouch "${marker}"\n`);
+        yield* fs.chmod(binaryPath, 0o755);
+        const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+        const error = yield* runtime
+          .startOpenCodeServerProcess({
+            binaryPath,
+            directory: cwd,
+            environment: { PATH: "/usr/bin:/bin" },
+            trialSandbox: {
+              mode: "opencode-trial-ro",
+              cwd,
+              command: "/usr/bin/false",
+              argv: [],
+              goCredential: Redacted.make("fixture"),
+            },
+          })
+          .pipe(Effect.flip);
+        expect(error.detail).toContain("OpenCode trial sandbox exited before startup completed");
+        expect(yield* fs.exists(marker)).toBe(false);
+      }).pipe(
+        Effect.provide(
+          OpenCodeRuntime.layer.pipe(
+            Layer.provide(OpenCodeServerLedger.layerTest),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      ),
+  );
+
   it.effect("gives a server started without a configured password a generated one", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

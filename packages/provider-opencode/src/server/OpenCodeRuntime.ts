@@ -22,6 +22,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as P from "effect/Predicate";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
@@ -47,6 +48,7 @@ import {
 } from "@t3tools/shared/model";
 import { parseSemver } from "@t3tools/shared/semver";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { launchInput, type TrialLaunch } from "./OpenCodeTrialSandbox.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 const OPENCODE_EMPTY_CONFIG_CONTENT = "{}";
 
@@ -346,6 +348,7 @@ export class OpenCodeRuntime extends Context.Service<
       readonly hostname?: string;
       readonly timeoutMs?: number;
       readonly verify?: (url: string) => Effect.Effect<string, OpenCodeRuntimeError>;
+      readonly trialSandbox?: TrialLaunch;
     }) => Effect.Effect<OpenCodeServerProcess, OpenCodeRuntimeError, Scope.Scope>;
     readonly connectToOpenCodeServer: (input: {
       readonly binaryPath: string;
@@ -613,6 +616,8 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     "OpenCodeRuntime.startServerAttempt",
   )(function* (input) {
     const runtimeScope = yield* Scope.Scope;
+    const trial = input.trialSandbox;
+    const environment = input.environment;
 
     const hostname = input.hostname ?? DEFAULT_HOSTNAME;
     const port =
@@ -629,28 +634,28 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       ));
     const timeoutMs =
       input.timeoutMs ??
-      resolveProviderProbeTimeoutMs(
-        "opencode",
-        DEFAULT_OPENCODE_SERVER_TIMEOUT_MS,
-        input.environment,
-      );
+      resolveProviderProbeTimeoutMs("opencode", DEFAULT_OPENCODE_SERVER_TIMEOUT_MS, environment);
     const args = ["serve", `--hostname=${hostname}`, `--port=${port}`];
-    const launch = yield* agentScope.wrap({
-      command: input.binaryPath,
-      args,
-      name: "opencode",
-      env: input.environment,
-      shared: true,
-    });
-    const spawnCommand = yield* resolveCommand(launch.command, launch.args, input.environment);
+    const launch = trial
+      ? { command: trial.command, args: [...trial.argv, ...args], unit: undefined }
+      : yield* agentScope.wrap({
+          command: input.binaryPath,
+          args,
+          name: "opencode",
+          env: environment,
+          shared: true,
+        });
+    const spawnCommand = yield* resolveCommand(launch.command, launch.args, environment);
     // A server T3 starts always has a password; without a configured one it is generated and
     // kept in memory.
     const serverPassword =
-      resolveOpenCodeServerPassword({
-        external: false,
-        ...(input.serverPassword !== undefined ? { serverPassword: input.serverPassword } : {}),
-        ...(input.environment !== undefined ? { environment: input.environment } : {}),
-      }) || Base64Url.encode(yield* random.randomBytes(32));
+      (trial
+        ? environment?.OPENCODE_PASSWORD
+        : resolveOpenCodeServerPassword({
+            external: false,
+            ...(input.serverPassword !== undefined ? { serverPassword: input.serverPassword } : {}),
+            ...(environment !== undefined ? { environment } : {}),
+          })) || Base64Url.encode(yield* random.randomBytes(32));
 
     // Scopes close in reverse order. Forking this before the group kill is
     // registered forgets the ledger entry only once the group is stopped.
@@ -664,14 +669,20 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         ChildProcess.make(spawnCommand.command, spawnCommand.args, {
           detached: hostPlatform !== "win32",
           shell: spawnCommand.shell,
-          env: {
-            ...input.environment,
-            OPENCODE_SERVER_PASSWORD: serverPassword,
-            // The value is set explicitly (rather than relying on inheritance) because
-            // `extendEnv` is false whenever `input.environment` is provided.
-            OPENCODE_CONFIG_CONTENT: resolveOpenCodeConfigContent(input.environment),
-          },
-          extendEnv: input.environment === undefined,
+          ...(trial
+            ? {
+                env: {},
+                extendEnv: false,
+                stdin: Stream.make(launchInput(Redacted.value(trial.goCredential), serverPassword)),
+              }
+            : {
+                env: {
+                  ...environment,
+                  OPENCODE_SERVER_PASSWORD: serverPassword,
+                  OPENCODE_CONFIG_CONTENT: resolveOpenCodeConfigContent(environment),
+                },
+                extendEnv: environment === undefined,
+              }),
         }),
       )
       .pipe(
@@ -708,8 +719,10 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           return [null, null] as const;
         }
         const nextStdout = `${stdout}${chunk}`;
+        const reportedUrl = parseServerUrlFromOutput(nextStdout);
+        const expectedUrl = `http://${hostname}:${port}`;
         return [
-          parseServerUrlFromOutput(nextStdout),
+          trial && reportedUrl !== expectedUrl ? null : reportedUrl,
           nextStdout.slice(-OPENCODE_SERVER_STARTUP_MAX_OUTPUT_CHARS),
         ] as const;
       }).pipe(
@@ -756,14 +769,16 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
             new OpenCodeRuntimeError({
               operation: "startOpenCodeServerProcess",
               ...(reason ? { reason } : {}),
-              detail: [
-                `OpenCode server exited before startup completed (code: ${String(exitCode)}).`,
-                stdout.trim() ? `stdout:\n${stdout.trim()}` : null,
-                stderr.trim() ? `stderr:\n${stderr.trim()}` : null,
-              ]
-                .filter(Boolean)
-                .join("\n\n"),
-              cause: { exitCode, stdout, stderr },
+              detail: trial
+                ? `OpenCode trial sandbox exited before startup completed (code: ${String(exitCode)}).`
+                : [
+                    `OpenCode server exited before startup completed (code: ${String(exitCode)}).`,
+                    stdout.trim() ? `stdout:\n${stdout.trim()}` : null,
+                    stderr.trim() ? `stderr:\n${stderr.trim()}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n"),
+              cause: trial ? { exitCode } : { exitCode, stdout, stderr },
             }),
           ).pipe(Effect.ignore);
         }),

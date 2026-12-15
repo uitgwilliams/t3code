@@ -83,6 +83,31 @@ const readStoredApiKey = (databasePath: string, integrationId: "opencode" | "ope
     catch: (cause) => new OpenCodeCredentialReadError({ databasePath, cause }),
   }).pipe(Effect.orElseSucceed(() => undefined));
 
+export const readTrialGoKey = Effect.fn("OpenCodeUsage.readTrialGoKey")(function* (
+  environment: NodeJS.ProcessEnv,
+) {
+  const dedicatedKey = environment.OPENCODE_TRIAL_GO_API_KEY?.trim();
+  if (dedicatedKey) return dedicatedKey;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const dataHome =
+    environment.XDG_DATA_HOME ||
+    path.join(environment.HOME || (yield* HostProcess.HomeDirectory), ".local", "share");
+  const data = path.join(dataHome, "opencode");
+  const database = environment.OPENCODE_DB ?? "opencode.db";
+  if (!environment.OPENCODE_AUTH_CONTENT && database !== ":memory:") {
+    const storedKey = yield* readStoredApiKey(path.resolve(data, database), "opencode-go");
+    if (storedKey) return storedKey;
+  }
+  const contents =
+    environment.OPENCODE_AUTH_CONTENT ||
+    (yield* fs.readFileString(path.join(data, "auth.json")).pipe(Effect.orElseSucceed(() => "{}")));
+  const auth = yield* decodeAuthFile(contents).pipe(Effect.option);
+  if (Option.isNone(auth)) return undefined;
+  const credential = decodeApiAuth(auth.value["opencode-go"]);
+  return Option.isSome(credential) ? credential.value.key.trim() || undefined : undefined;
+});
+
 /** External OpenCode servers own their credentials; never read the host's account for them. */
 export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(function* (input: {
   readonly enabled: boolean;

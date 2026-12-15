@@ -6,7 +6,12 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import {
+  OPENCODE_TRIAL_SANDBOX_OPTION,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ThreadId,
+} from "@t3tools/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
@@ -79,6 +84,27 @@ const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, 
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
 
 const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
+
+it.effect("refuses an OpenCode trial on a configured external server", () =>
+  Effect.gen(function* () {
+    const instance = yield* create({ serverUrl: "http://localhost:4096" }, noHttp, false);
+    const error = yield* instance.orchestrationAdapter
+      .openSession({
+        threadId: ThreadId.make("trial-thread"),
+        providerSessionId: ProviderSessionId.make("trial-session"),
+        modelSelection: {
+          instanceId: instance.instanceId,
+          model: "opencode-go/deepseek-v4.1-flash",
+          options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+        },
+        runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+      })
+      .pipe(Effect.flip);
+    assert(error._tag === "ProviderAdapterOpenSessionError");
+    assert(OpenCodeRuntime.isOpenCodeRuntimeError(error.cause));
+    assert.include(error.cause.detail, "require a locally owned OpenCode 2 server");
+  }).pipe(Effect.provide(layer)),
+);
 
 const openCode2Project = "/work/project-with-config";
 const openCode2Model = (providerID: string, id: string, name: string) => ({

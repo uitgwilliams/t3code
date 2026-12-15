@@ -7,6 +7,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
+import type { TrialLaunch } from "./OpenCodeTrialSandbox.ts";
 
 const OPENCODE_SERVER_IDLE_TTL = "30 seconds";
 
@@ -34,6 +35,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
   readonly serverPassword?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly verify?: (url: string) => Effect.Effect<string, OpenCodeRuntime.OpenCodeRuntimeError>;
+  readonly trialSandbox?: TrialLaunch;
 }) {
   const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
   const ownerScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
@@ -109,6 +111,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
                     : {}),
                   ...(input.environment ? { environment: input.environment } : {}),
                   ...(input.verify ? { verify: input.verify } : {}),
+                  ...(input.trialSandbox ? { trialSandbox: input.trialSandbox } : {}),
                 })
                 .pipe(Effect.provideService(Scope.Scope, serverScope)),
             ),

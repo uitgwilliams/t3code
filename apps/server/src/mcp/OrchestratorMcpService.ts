@@ -6,6 +6,8 @@ import {
   isProviderAvailable,
   MessageId,
   type ModelSelection,
+  OPENCODE_TRIAL_SANDBOX_OPTION,
+  OpenCodeTrialSandboxMode,
   NodeId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   TurnItemId,
@@ -638,6 +640,8 @@ function invalidOptionSelections(
   return problems;
 }
 
+const isOpenCodeTrialSandboxMode = Schema.is(OpenCodeTrialSandboxMode);
+
 /** Validate and normalize requested options against the model's advertised option descriptors. */
 export const validateModelOptions = (
   provider: ServerProvider,
@@ -648,7 +652,19 @@ export const validateModelOptions = (
   const descriptors = descriptorModel?.capabilities?.optionDescriptors;
   const normalized = withLegacyUltracodeEffort(descriptors, options);
   if (normalized === undefined) return Effect.undefined;
-  const invalid = invalidOptionSelections(normalized, descriptors);
+  const trial = normalized.filter((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION);
+  if (
+    trial.length > 0 &&
+    (provider.driver !== "opencode" ||
+      trial.length !== 1 ||
+      !isOpenCodeTrialSandboxMode(trial[0]?.value))
+  ) {
+    return Effect.fail(failure("invalid_request", "Invalid OpenCode trial sandbox option."));
+  }
+  const invalid = invalidOptionSelections(
+    normalized.filter((option) => option.id !== OPENCODE_TRIAL_SANDBOX_OPTION),
+    descriptors,
+  );
   return invalid.length > 0
     ? Effect.fail(
         failure(
@@ -3240,6 +3256,12 @@ const make = Effect.gen(function* () {
         input.target === undefined
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
+      if (
+        (environmentId !== undefined || input.isolation !== "worktree") &&
+        input.target?.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION)
+      ) {
+        return yield* failure("invalid_request", "OpenCode trials require a local task worktree.");
+      }
       if (input.target !== undefined && environmentId !== undefined) {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
@@ -3292,6 +3314,13 @@ const make = Effect.gen(function* () {
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });
+      if (
+        !isRetryOfAcceptedDelegation &&
+        input.isolation !== "worktree" &&
+        target.modelSelection.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION)
+      ) {
+        return yield* failure("invalid_request", "OpenCode trials require worktree isolation.");
+      }
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
