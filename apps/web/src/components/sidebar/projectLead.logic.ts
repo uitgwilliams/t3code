@@ -635,7 +635,7 @@ export function planSidebarLeadGroups(input: {
   const leadKeys = new Set<string>();
   const deskLeadKeys = new Set<string>();
   const leadsByProjectKey = new Map<string, LeadThread>();
-  const renderedLeads: LeadThread[] = [];
+  const renderedLeads = new Map<string, LeadThread>();
 
   for (const project of input.configuredProjects) {
     const projectKey = `${project.environmentId}:${project.id}`;
@@ -648,15 +648,15 @@ export function planSidebarLeadGroups(input: {
     }
     leadKeys.add(key);
     if (renderedKeys.has(key)) {
-      if (isDeskProject(project)) {
+      if (project.id === lead.projectId && isDeskProject(project)) {
         deskLeadKeys.add(key);
       }
       leadsByProjectKey.set(projectKey, lead);
-      renderedLeads.push(lead);
+      renderedLeads.set(key, lead);
     }
   }
 
-  if (renderedLeads.length > 0) {
+  if (renderedLeads.size > 0) {
     const childrenByParentKey = new Map<string, LeadThread[]>();
     const projectThreadsByLeadKey = new Map<string, LeadThread[]>();
 
@@ -696,14 +696,14 @@ export function planSidebarLeadGroups(input: {
       memberKeys.add(key);
     };
 
-    for (const lead of renderedLeads) {
-      const leadKey = projectLeadThreadKey(lead);
+    for (const [leadKey, lead] of renderedLeads) {
       const visited = new Set<string>([leadKey]);
       const subagents = buildSubagentNodes(leadKey, 1, childrenByParentKey, visited, claimKey);
 
       const rawProjectThreads = projectThreadsByLeadKey.get(leadKey) ?? [];
       const projectThreads: LeadProjectThreadItem[] = [];
       for (const thread of rawProjectThreads) {
+        if (deskLeadKeys.has(leadKey) && thread.projectId !== lead.projectId) continue;
         const threadKey = projectLeadThreadKey(thread);
         if (visited.has(threadKey)) continue;
         visited.add(threadKey);

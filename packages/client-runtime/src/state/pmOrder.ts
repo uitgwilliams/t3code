@@ -110,12 +110,14 @@ export function createPmMovePlanner(input: {
     input.pms.filter((thread) => input.writableEnvironmentIds.has(thread.environmentId)).map(keyOf),
   );
   const manualOrder = [
-    ...sortPinnedThreadsByOrderKey(input.pms.filter((thread) => thread.pinnedAt != null)).map(
-      keyOf,
-    ),
-    ...input.projects
-      .map((project) => `${project.environmentId}:${project.leadThreadId}`)
-      .filter((key) => pms.some((pm) => pm.id === key && pm.pinnedAt == null)),
+    ...new Set([
+      ...sortPinnedThreadsByOrderKey(input.pms.filter((thread) => thread.pinnedAt != null)).map(
+        keyOf,
+      ),
+      ...input.projects
+        .map((project) => `${project.environmentId}:${project.leadThreadId}`)
+        .filter((key) => pms.some((pm) => pm.id === key && pm.pinnedAt == null)),
+    ]),
   ];
   return (activeId: string, target: PmDropTarget | "up" | "down") => {
     const index = pms.findIndex(({ id }) => id === activeId);

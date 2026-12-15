@@ -1069,13 +1069,16 @@ function useSidebarThreadPlan(
   const resolvedLeadProjectKeys = new Set(
     resolvedLeadEntries.map(([project]) => `${project.environmentId}:${project.id}`),
   );
-  const folderLeadKeys = new Set(resolvedLeadEntries.map(([, lead]) => projectLeadThreadKey(lead)));
+  const resolvedLeadsByKey = new Map(
+    resolvedLeadEntries.map(([, lead]) => [projectLeadThreadKey(lead), lead]),
+  );
+  const folderLeadKeys = new Set(resolvedLeadsByKey.keys());
   const deskKeys = new Set(
     resolvedLeadEntries
-      .filter(([project]) => isDeskProject(project))
+      .filter(([project, lead]) => project.id === lead.projectId && isDeskProject(project))
       .map(([, lead]) => projectLeadThreadKey(lead)),
   );
-  const resolvedLeads = resolvedLeadEntries.map(([, lead]) => lead);
+  const resolvedLeads = [...resolvedLeadsByKey.values()];
   const withoutFolderLeads = (rows: readonly EnvironmentThreadShell[]) =>
     folderLeadKeys.size === 0
       ? rows
@@ -1259,9 +1262,8 @@ const confirmedMissingLeadProjectsAtom = Atom.family((key: string) =>
     for (const [environmentId, projectId, leadThreadId] of refs) {
       const snapshot = get(environmentSnapshotAtom(environmentId));
       if (snapshot == null) continue;
-      const shellRow = snapshot.threads.find((thread) => thread.id === leadThreadId);
-      if (shellRow?.projectId === projectId) continue;
-      if (shellRow === undefined && snapshot.olderSettled != null) {
+      if (snapshot.threads.some((thread) => thread.id === leadThreadId)) continue;
+      if (snapshot.olderSettled != null) {
         const removedAt = get(environmentShell.stateValueAtom(environmentId)).removedAt;
         const read = get(threadFamilies.familyAtom(environmentId, leadThreadId));
         if (
@@ -1269,9 +1271,7 @@ const confirmedMissingLeadProjectsAtom = Atom.family((key: string) =>
           !AsyncResult.isSuccess(read) ||
           read.value.snapshotSequence < snapshot.olderSettled.asOfSequence ||
           ((removedAt.get(leadThreadId) ?? -1) <= read.value.snapshotSequence &&
-            read.value.threads.some(
-              (thread) => thread.id === leadThreadId && thread.projectId === projectId,
-            ))
+            read.value.threads.some((thread) => thread.id === leadThreadId))
         )
           continue;
       } else if (get(environmentShell.statusAtom(environmentId)) !== "live") {

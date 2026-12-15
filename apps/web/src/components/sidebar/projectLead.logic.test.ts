@@ -11,7 +11,7 @@ import {
   setProjectLeadUnlocked,
 } from "@t3tools/client-runtime/state/threads";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
-import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { makeThreadFixture } from "../../test-fixtures";
 import {
@@ -124,6 +124,19 @@ describe("project lead hub groups", () => {
     expect(plan.memberKeys).toEqual(
       new Set([worker, nestedWorker, projectThread].map(projectLeadThreadKey)),
     );
+    const member = { ...makeProject(), id: ProjectId.make("member") };
+    const memberThread = makeThreadFixture({
+      id: ThreadId.make("member-thread"),
+      projectId: member.id,
+    });
+    const legacy = planSidebarLeadGroups({
+      configuredProjects: [member, { ...makeProject(), workspaceRoot: "/work/uit-desk" }],
+      threads: [...threads, memberThread],
+      renderedThreads: [...threads, memberThread],
+      now,
+      folderMode: true,
+    });
+    expect(legacy.memberKeys.has(projectLeadThreadKey(memberThread))).toBe(false);
     expect(plan.byLead.get(projectLeadThreadKey(lead))).toEqual({
       lead,
       subagents: [],
@@ -131,19 +144,41 @@ describe("project lead hub groups", () => {
     });
   });
 
-  it("resolves only a live lead in its project and environment", () => {
-    const project = {
-      id: lead.projectId,
-      environmentId: lead.environmentId,
-      leadThreadId: lead.id,
-    };
-    expect(resolveProjectLead(project, [lead])).toBe(lead);
-    expect(resolveProjectLead(project, [])).toBeUndefined();
-    expect(resolveProjectLead(project, [{ ...lead, archivedAt: now }])).toBeUndefined();
-    expect(resolveProjectLead(project, [{ ...lead, deletedAt: now }])).toBeUndefined();
+  it.each([
+    { name: "live", threads: [lead], grouped: true },
+    { name: "missing", threads: [], grouped: false },
+    { name: "archived", threads: [{ ...lead, archivedAt: now }], grouped: false },
+    { name: "deleted", threads: [{ ...lead, deletedAt: now }], grouped: false },
+    {
+      name: "in another environment",
+      threads: [{ ...lead, environmentId: EnvironmentId.make("remote") }],
+      grouped: false,
+    },
+  ])("groups member projects when the lead is $name", ({ threads, grouped }) => {
+    const project = makeProject();
+    const member = { ...project, id: ProjectId.make("member") };
+    const projectThread = makeThreadFixture({ id: ThreadId.make("own-thread") });
+    const memberThread = makeThreadFixture({
+      id: ThreadId.make("member-thread"),
+      projectId: member.id,
+    });
+    const allThreads = [...threads, projectThread, memberThread];
+    const plan = planSidebarLeadGroups({
+      configuredProjects: [member, project],
+      threads: allThreads,
+      renderedThreads: allThreads,
+      now,
+      folderMode: true,
+    });
+
+    expect(resolveProjectLead(member, threads)).toBe(grouped ? lead : undefined);
+    expect([...plan.byLead.keys()]).toEqual(grouped ? [projectLeadThreadKey(lead)] : []);
     expect(
-      resolveProjectLead(project, [{ ...lead, projectId: ProjectId.make("other") }]),
-    ).toBeUndefined();
+      plan.byLead.get(projectLeadThreadKey(lead))?.projectThreads.map(({ thread }) => thread),
+    ).toEqual(grouped ? [projectThread, memberThread] : undefined);
+    expect(plan.memberKeys).toEqual(
+      new Set(grouped ? [projectThread, memberThread].map(projectLeadThreadKey) : []),
+    );
   });
 
   it("strips trailing PM from lead display titles", () => {
