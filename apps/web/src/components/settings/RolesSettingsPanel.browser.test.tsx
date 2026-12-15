@@ -279,17 +279,20 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
     .element(strategySelect.getByRole("option", { name: "Neon then Codex" }))
     .toHaveAttribute("value", "neon-then-codex");
   await userEvent.selectOptions(strategySelect, "neon-then-codex");
-  await userEvent.type(
-    editor.getByRole("textbox", { name: "Reason" }),
-    "Use the coordinator fallback",
-  );
-  const applyButton = editor.getByRole("button", { name: "Apply role" });
-  await expect.element(applyButton).toBeDisabled();
 
-  await userEvent.click(editor.getByRole("button", { name: "Review plan" }));
+  // Step 1: check draft and advance to Step 2 review plan
+  await userEvent.click(editor.getByRole("button", { name: "Check draft and review plan" }));
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
   await expect.element(dialog.getByText("Live now")).toBeVisible();
   await expect.element(dialog.getByText("After apply")).toBeVisible();
   await expect.element(dialog.getByText("Neon then Codex").last()).toBeVisible();
+
+  const applyButton = dialog.getByRole("button", { name: "Apply", exact: true });
+  await expect.element(applyButton).toBeDisabled();
+  await userEvent.type(
+    dialog.getByRole("textbox", { name: "Reason" }),
+    "Use the coordinator fallback",
+  );
   await expect.element(applyButton).toBeEnabled();
 
   await userEvent.click(applyButton);
@@ -309,17 +312,18 @@ it("preserves a role draft and its reason when a config conflict reloads the sco
   });
   await screen.rerender(renderRoles(7, "fedcba98"));
   await expect
-    .element(editor.getByRole("textbox", { name: "Reason" }))
+    .element(dialog.getByRole("textbox", { name: "Reason" }))
     .toHaveValue("Use the coordinator fallback");
-  await expect
-    .element(dialog.getByRole("combobox", { name: "Draft strategy" }))
-    .toHaveValue("neon-then-codex");
   await expect
     .element(
       dialog.getByText("Configuration revision changed. Review the plan again before applying."),
     )
     .toBeVisible();
   await expect.element(applyButton).toBeDisabled();
+  await userEvent.click(dialog.getByRole("button", { name: "Back" }));
+  await expect
+    .element(dialog.getByRole("combobox", { name: "Draft strategy" }))
+    .toHaveValue("neon-then-codex");
 });
 
 it("collapses inherited boards in the scope rail and highlights board snapshot overrides", async () => {
@@ -418,10 +422,10 @@ it("collapses inherited boards in the scope rail and highlights board snapshot o
   await expect.element(screen.getByRole("button", { name: /^G3/ })).not.toBeInTheDocument();
 });
 
-it("renders phone view as read-only drill-down and keeps the inherited-board role picker on desktop", async () => {
+function buildBoardView(): RoleRoutingView {
   if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
   const projectScope = sampleView.snapshot.scopes.find((scope) => scope.id === "project")!;
-  const boardView: RoleRoutingView = {
+  return {
     ...sampleView,
     writeSupported: true,
     history: [
@@ -474,7 +478,10 @@ it("renders phone view as read-only drill-down and keeps the inherited-board rol
       ],
     },
   };
+}
 
+it("renders phone view as read-only drill-down and hides Edit on inherited boards on desktop", async () => {
+  const boardView = buildBoardView();
   await page.viewport(390, 844);
   try {
     let selectedScope = "project:router";
@@ -557,6 +564,23 @@ it("renders phone view as read-only drill-down and keeps the inherited-board rol
       .toBeVisible();
     await expect.element(screen.getByText("Codex @cu")).toBeVisible();
 
+    // An inherited board has no rules of its own to edit: no per-role Edit,
+    // and the banner picker offers every role, core and OpenCode alike.
+    await expect.element(screen.getByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+    const rolePicker = screen.getByRole("combobox", { name: "Role to override or validate" });
+    const pickerValues = Array.from(
+      (rolePicker.element() as HTMLSelectElement).options,
+      (option) => option.value,
+    );
+    expect(pickerValues).toEqual(
+      expect.arrayContaining(["orchestrator", "worker", "reviewer", "opencode_mechanical"]),
+    );
+
+    await userEvent.selectOptions(rolePicker, "worker");
+    await userEvent.click(screen.getByRole("button", { name: "Add override for G3" }));
+    await expect.element(page.getByRole("dialog").getByText(/Worker · G3/)).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Close" }));
+
     await userEvent.selectOptions(
       screen.getByRole("combobox", { name: "Role to override or validate" }),
       "opencode_mechanical",
@@ -565,6 +589,66 @@ it("renders phone view as read-only drill-down and keeps the inherited-board rol
     await expect
       .element(page.getByRole("dialog").getByText(/OpenCode mechanical · G3/))
       .toBeVisible();
+  } finally {
+    await page.viewport(1280, 720);
+  }
+});
+
+function undersizedTouchTargets(): string[] {
+  return Array.from(
+    document.querySelectorAll<HTMLElement>("button, summary, select, a[href], [role='tab']"),
+  ).flatMap((element) => {
+    const { width, height } = element.getBoundingClientRect();
+    if (width === 0 || height === 0 || height >= 44) return [];
+    const name = element.getAttribute("aria-label") ?? element.textContent?.trim() ?? "";
+    return [`${element.tagName.toLowerCase()} "${name.slice(0, 48)}" ${Math.round(height)}px`];
+  });
+}
+
+it.each([390, 700])("keeps every phone control at least 44px tall at %ipx", async (width) => {
+  await page.viewport(width, 844);
+  try {
+    let selectedScope = "project:router";
+    const renderPhone = (scopeId: string, hash = "") => (
+      <RolesSettingsContent
+        environmentLabel="uit-gwserver"
+        requestedScope={scopeId}
+        hash={hash}
+        data={buildBoardView()}
+        error={null}
+        denied={false}
+        canValidateDraft={true}
+        onRefresh={vi.fn()}
+        onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+        writes={{ setRole: vi.fn(async () => "saved" as const) }}
+        selectScope={(scopeId: string) => {
+          selectedScope = scopeId;
+        }}
+        selectAnchor={vi.fn()}
+      />
+    );
+    await using screen = await render(renderPhone(selectedScope));
+
+    // Scope list screen, with the timing notice opened
+    await expect.element(screen.getByText("Scopes with own rules")).toBeVisible();
+    await userEvent.click(screen.getByText(/How timing works/));
+    expect(undersizedTouchTargets()).toEqual([]);
+
+    // Scope detail screen, with a role card's details opened
+    await userEvent.click(screen.getByRole("button", { name: /Router/ }));
+    await screen.rerender(renderPhone(selectedScope));
+    await expect.element(screen.getByText("Overrides (1)")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Show" }).first());
+    await userEvent.click(
+      screen
+        .getByRole("button", { name: /Conditional routes, eligible models and ladders/ })
+        .first(),
+    );
+    expect(undersizedTouchTargets()).toEqual([]);
+
+    // History tab
+    await screen.rerender(renderPhone(selectedScope, "#history"));
+    expect(undersizedTouchTargets()).toEqual([]);
   } finally {
     await page.viewport(1280, 720);
   }
@@ -613,11 +697,11 @@ it("renders RoleEditorSheet visible and interactive above a z-50 Settings dialog
   expect(sheetEl!.contains(topElement)).toBe(true);
 
   // Interactive draft -> review -> apply works on top of the dialog
+  await userEvent.click(page.getByRole("button", { name: "Check draft and review plan" }));
   await userEvent.type(page.getByRole("textbox", { name: "Reason" }), "Confirm above dialog");
-  await userEvent.click(page.getByRole("button", { name: "Review plan" }));
-  await userEvent.click(page.getByRole("button", { name: "Apply role" }));
+  await userEvent.click(page.getByRole("button", { name: "Apply", exact: true }));
   expect(setRole).toHaveBeenCalledTimes(1);
-  await expect.element(page.getByText("Roles updated.", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("Roles updated", { exact: true })).toBeVisible();
 });
 
 it("renders single hash line, Host scope badge, Undo latest without Actor column, unavailable snapshot reads, and completed missing-options state", async () => {
@@ -796,12 +880,7 @@ it("shows live and proposed target chains with min, default, and max effort side
     "high",
   );
 
-  await userEvent.type(editor.getByRole("textbox", { name: "Reason" }), "Raise effort floor");
-
-  const applyButton = editor.getByRole("button", { name: "Apply role" });
-  await expect.element(applyButton).toBeDisabled();
-
-  await userEvent.click(editor.getByRole("button", { name: "Review plan" }));
+  await userEvent.click(editor.getByRole("button", { name: "Check draft and review plan" }));
   await expect
     .element(
       dialog.getByText(
@@ -816,6 +895,9 @@ it("shows live and proposed target chains with min, default, and max effort side
       ),
     )
     .toBeVisible();
+  const applyButton = dialog.getByRole("button", { name: "Apply", exact: true });
+  await expect.element(applyButton).toBeDisabled();
+  await userEvent.type(dialog.getByRole("textbox", { name: "Reason" }), "Raise effort floor");
   await expect.element(applyButton).toBeEnabled();
 });
 
@@ -1052,4 +1134,96 @@ it("shows the effective escalation order alongside stored escalation targets", a
     "The escalation runtime ignores the stored target list.",
   );
   expect(escalationCard!.textContent).toContain("Opus 5.5");
+});
+
+function renderOrchestratorEditor(
+  revision: number,
+  onValidateDraft: (
+    input: RoleRoutingValidateDraftInput,
+  ) => Promise<RoleRoutingValidateDraftResult | null>,
+) {
+  if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  return (
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope="project"
+      hash="#role-orchestrator"
+      data={{
+        ...sampleView,
+        writeSupported: true,
+        snapshot: { ...sampleView.snapshot, revision },
+      }}
+      error={null}
+      denied={false}
+      canValidateDraft={true}
+      onRefresh={vi.fn()}
+      onValidateDraft={onValidateDraft}
+      writes={{ setRole: vi.fn(async () => "saved" as const) }}
+      selectScope={vi.fn()}
+      selectAnchor={vi.fn()}
+    />
+  );
+}
+
+it("ignores a draft check that a newer draft has superseded", async () => {
+  await page.viewport(1280, 720);
+  let resolveStaleCheck: (result: RoleRoutingValidateDraftResult | null) => void = () => {};
+  const onValidateDraft = vi
+    .fn<(input: RoleRoutingValidateDraftInput) => Promise<RoleRoutingValidateDraftResult | null>>()
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStaleCheck = resolve;
+        }),
+    )
+    .mockResolvedValueOnce({
+      status: "invalid",
+      errors: [{ code: "roles-strategy-scope", detail: "newer draft check result" }],
+    });
+  await using _screen = await render(renderOrchestratorEditor(6, onValidateDraft));
+  const dialog = page.getByRole("dialog");
+  const strategySelect = dialog.getByRole("combobox", { name: "Draft strategy" });
+  const checkButton = dialog.getByRole("button", { name: "Check draft and review plan" });
+
+  await userEvent.selectOptions(strategySelect, "neon-then-codex");
+  await userEvent.click(checkButton);
+  await expect.element(dialog.getByRole("button", { name: "Validating…" })).toBeVisible();
+
+  // The draft changes while the check is in flight; its answer no longer applies.
+  await userEvent.selectOptions(strategySelect, "role-table");
+  resolveStaleCheck({ status: "valid", errors: [] });
+  await onValidateDraft.mock.results[0]!.value;
+
+  // Checking the newer draft lands after the stale answer, so its result is the one shown.
+  await userEvent.click(checkButton);
+  await expect.element(dialog.getByText(/newer draft check result/)).toBeVisible();
+  await expect.element(dialog.getByText("Live now")).not.toBeInTheDocument();
+  await expect.element(strategySelect).toHaveValue("role-table");
+});
+
+it("shows a failed recheck's error on the review screen", async () => {
+  await page.viewport(1280, 720);
+  const onValidateDraft = vi
+    .fn<(input: RoleRoutingValidateDraftInput) => Promise<RoleRoutingValidateDraftResult | null>>()
+    .mockResolvedValueOnce({ status: "valid", errors: [] })
+    .mockResolvedValueOnce(null);
+  await using screen = await render(renderOrchestratorEditor(6, onValidateDraft));
+  const dialog = page.getByRole("dialog");
+
+  await userEvent.selectOptions(
+    dialog.getByRole("combobox", { name: "Draft strategy" }),
+    "neon-then-codex",
+  );
+  await userEvent.click(dialog.getByRole("button", { name: "Check draft and review plan" }));
+  await expect.element(dialog.getByText("Live now")).toBeVisible();
+
+  // Roles change elsewhere; the plan must be checked again, and that check fails.
+  await screen.rerender(renderOrchestratorEditor(7, onValidateDraft));
+  await userEvent.click(dialog.getByRole("button", { name: "Re-check plan" }));
+
+  await expect
+    .element(dialog.getByText("Could not validate draft on this environment."))
+    .toBeVisible();
+  await expect.element(dialog.getByText("Live now")).toBeVisible();
+  await expect.element(dialog.getByRole("button", { name: "Apply", exact: true })).toBeDisabled();
 });

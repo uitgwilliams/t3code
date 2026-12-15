@@ -30,7 +30,7 @@ export function SaveStatus({
             ? gt`Roles changed elsewhere. Review the reloaded configuration before trying again.`
             : gt`Could not confirm the change. Reload Roles to check the current configuration.`}
         </p>
-        <Button variant="outline" size="sm" onClick={onRefresh}>
+        <Button variant="outline" size="sm-touch-md" onClick={onRefresh}>
           {gt`Reload Roles`}
         </Button>
       </div>
@@ -57,7 +57,7 @@ export function ChangeReason({
         onChange={(event) => onChange(event.target.value)}
         placeholder={placeholder}
         maxLength={4096}
-        className="mt-1 block min-h-9 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground"
+        className="mt-1 block min-h-11 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground md:min-h-9"
       />
     </label>
   );
@@ -124,7 +124,7 @@ export function RestoreScopePanel({
         <ChangeReason value={reason} onChange={setReason} placeholder={gt`Reason (required)`} />
         <Button
           variant="default"
-          size="sm"
+          size="sm-touch-md"
           disabled={!reason.trim()}
           onClick={() => void restore()}
         >
@@ -182,7 +182,7 @@ export function ScopeActionsPanel({
                   onChange={(event) =>
                     setPreset(event.target.value === "neon-orch" ? "neon-orch" : "current")
                   }
-                  className="mt-1 block min-h-9 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground sm:w-40"
+                  className="mt-1 block min-h-11 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground md:min-h-9 sm:w-40"
                 >
                   <option value="current">current</option>
                   <option value="neon-orch">neon-orch</option>
@@ -195,7 +195,7 @@ export function ScopeActionsPanel({
             {writes.setPreset ? (
               <Button
                 variant="outline"
-                size="sm"
+                size="sm-touch-md"
                 disabled={!reason.trim()}
                 onClick={() => void apply("preset")}
               >
@@ -207,7 +207,7 @@ export function ScopeActionsPanel({
             {writes.resetScope ? (
               <Button
                 variant="outline"
-                size="sm"
+                size="sm-touch-md"
                 disabled={!reason.trim()}
                 onClick={() => void apply("reset")}
               >
@@ -219,7 +219,7 @@ export function ScopeActionsPanel({
             {undo && writes.rollback ? (
               <Button
                 variant="ghost"
-                size="sm"
+                size="sm-touch-md"
                 onClick={() => setShowUndo((previous) => !previous)}
               >
                 {gt`Undo last change`}
@@ -228,7 +228,11 @@ export function ScopeActionsPanel({
           </div>
         </fieldset>
       ) : undo && writes.rollback ? (
-        <Button variant="ghost" size="sm" onClick={() => setShowUndo((previous) => !previous)}>
+        <Button
+          variant="ghost"
+          size="sm-touch-md"
+          onClick={() => setShowUndo((previous) => !previous)}
+        >
           {gt`Undo last change`}
         </Button>
       ) : null}

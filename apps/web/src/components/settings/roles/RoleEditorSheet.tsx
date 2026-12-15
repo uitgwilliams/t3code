@@ -31,6 +31,8 @@ import {
   formatLiveRuleSummary,
   getReviewedPlanStatus,
   resolveOptionsStatus,
+  settleDraftValidation,
+  type DraftValidationEntry,
   type DraftValidationView,
 } from "./rolesRedesign.logic";
 import { ChangeReason, SaveStatus } from "./ScopeActionsPanel";
@@ -73,14 +75,16 @@ function RoleDraftEditor({
     readonly key: string;
     readonly draft: RoleDraftState;
   } | null>(null);
-  const [validation, setValidation] = useState<{
-    readonly key: string;
-    readonly state: DraftValidationView;
-  }>({ key: draftKey, state: { status: "idle" } });
+  const [validation, setValidation] = useState<DraftValidationEntry>({
+    key: draftKey,
+    state: { status: "idle" },
+    reviewOpen: false,
+  });
 
   const draft = draftState?.key === draftKey ? draftState.draft : initialDraft;
   const validationState: DraftValidationView =
     validation.key === draftKey ? validation.state : { status: "idle" };
+  const reviewOpen = validation.key === draftKey && validation.reviewOpen;
 
   const optionsStatus = resolveOptionsStatus({
     options: data.options,
@@ -134,12 +138,17 @@ function RoleDraftEditor({
 
   const updateDraft = (next: RoleDraftState) => {
     setDraftState({ key: draftKey, draft: next });
-    setValidation({ key: draftKey, state: { status: "idle" } });
+    setValidation({ key: draftKey, state: { status: "idle" }, reviewOpen: false });
     if (saveStatus === "saved") setSaveStatus("idle");
   };
 
   const runValidate = async () => {
-    const pending = { key: draftKey, state: { status: "checking" } } as const;
+    // A recheck from the review step stays there, whatever its result.
+    const pending: DraftValidationEntry = {
+      key: draftKey,
+      state: { status: "checking" },
+      reviewOpen,
+    };
     setValidation(pending);
     const input = buildValidateDraftInput(scope, roleId, draft);
     const reviewedSignature = draftValidationSignature(input);
@@ -149,7 +158,7 @@ function RoleDraftEditor({
       result !== null
         ? { status: "done", result, reviewedSignature, reviewedRevision }
         : { status: "failed" };
-    setValidation((previous) => (previous === pending ? { key: draftKey, state: next } : previous));
+    setValidation((current) => settleDraftValidation(current, pending, next, Boolean(onSave)));
   };
 
   const runApply = async () => {
@@ -167,7 +176,7 @@ function RoleDraftEditor({
     setSaveStatus(outcome);
     if (outcome === "saved") {
       setDraftState(null);
-      setValidation({ key: draftKey, state: { status: "idle" } });
+      setValidation({ key: draftKey, state: { status: "idle" }, reviewOpen: false });
       setReason("");
     }
   };
@@ -186,10 +195,40 @@ function RoleDraftEditor({
         )
       : undefined;
 
-  const activeStep = saveStatus === "saved" ? 3 : hasReviewedPlan ? 2 : 1;
+  const activeStep: 1 | 2 | 3 = saveStatus === "saved" ? 3 : onSave && reviewOpen ? 2 : 1;
 
   const liveNowSummary = formatLiveRuleSummary(scope, roleId, m);
   const afterApplySummary = formatDraftRuleSummary(draft, m);
+  // Shown on the draft step and on the review step, so a failed recheck from
+  // review reports its error where the user is.
+  const validationFeedback =
+    validationState.status === "failed" ? (
+      <p role="alert" className="text-sm text-destructive">
+        {gt`Could not validate draft on this environment.`}
+      </p>
+    ) : validationState.status === "done" ? (
+      validationState.result.status === "valid" ? (
+        !onSave ? (
+          <p role="status" className="text-sm font-medium text-success-foreground">
+            {gt`Draft is valid for this scope.`}
+          </p>
+        ) : null
+      ) : validationState.result.status === "invalid" ? (
+        <ul role="alert" className="space-y-1 text-sm text-destructive">
+          {validationState.result.errors.map((error) => (
+            <li key={`${error.code}:${error.detail}`} className="break-words">
+              {formatValidationError(error, m)}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p role="status" className="text-sm text-muted-foreground">
+          {validationState.result.reason === "router-gap-draft-validation"
+            ? gt`Draft validation is unavailable on this router version.`
+            : gt`The router did not return a valid draft validation response.`}
+        </p>
+      )
+    ) : null;
 
   return (
     <div className="space-y-4">
@@ -203,378 +242,387 @@ function RoleDraftEditor({
 
       <SaveStatus status={saveStatus} onRefresh={onRefresh} />
 
-      <fieldset disabled={saveStatus === "saving"} className="min-w-0 space-y-3">
-        <legend className="sr-only">
-          {onSave ? gt`Edit role` : gt`Draft validation (read-only)`}
-        </legend>
-
-        {strategyChoices.length > 0 ? (
-          <div className="inline-flex rounded-lg border border-border p-0.5">
-            <button
-              type="button"
-              aria-pressed={draft.mode === "strategy"}
-              onClick={() =>
-                updateDraft({
-                  mode: "strategy",
-                  strategy: draft.mode === "strategy" ? draft.strategy : strategyChoices[0]!,
-                })
-              }
-              className={cn(
-                "min-h-8 rounded-md px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
-                draft.mode === "strategy"
-                  ? "bg-accent text-foreground"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {gt`Strategy`}
-            </button>
-            <button
-              type="button"
-              aria-pressed={draft.mode === "targets"}
-              onClick={() =>
-                updateDraft({
-                  mode: "targets",
-                  targets:
-                    draft.mode === "targets"
-                      ? draft.targets
-                      : roleOptions.targets[0]
-                        ? [draftTargetFromOption(roleOptions.targets[0], openCode)]
-                        : [],
-                })
-              }
-              className={cn(
-                "min-h-8 rounded-md px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
-                draft.mode === "targets"
-                  ? "bg-accent text-foreground"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {gt`Ordered targets (1–4)`}
-            </button>
-          </div>
-        ) : null}
-
-        {draft.mode === "strategy" ? (
-          <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-muted-foreground">
-              {gt`Strategy`}
-              <select
-                aria-label={gt`Draft strategy`}
-                value={draft.strategy}
-                onChange={(event) =>
-                  updateDraft({ mode: "strategy", strategy: event.target.value })
-                }
-                className="mt-1 block min-h-9 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground"
-              >
-                {currentStrategyMissing ? (
-                  <option value={draft.strategy}>{strategyLabel(draft.strategy, m)}</option>
-                ) : null}
-                {strategyChoices.map((name) => (
-                  <option key={name} value={name}>
-                    {strategyLabel(name, m)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {selectedStrategyRequirement ? (
-              <p className="text-xs text-muted-foreground">{selectedStrategyRequirement}</p>
-            ) : null}
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {draft.targets.length === 0 ? (
-              <p className="text-xs text-muted-foreground">
-                {gt`No targets selected. Add a target or validate to see the router error.`}
-              </p>
-            ) : null}
-            {draft.targets.map((target, index) => {
-              const key = roleOptionKey(target);
-              const matchedOption = optionByKey.get(key);
-              const offered = matchedOption?.offeredEfforts ?? null;
-              return (
-                <div
-                  key={target.id}
-                  className="space-y-2 rounded-lg border border-border/80 bg-background p-2.5"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-muted-foreground">
-                      {gt`Target #${{ number: index + 1 }}`}
-                    </span>
-                    <div className="flex flex-wrap gap-1">
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        disabled={index === 0}
-                        onClick={() => {
-                          const next = [...draft.targets];
-                          const [moved] = next.splice(index, 1);
-                          if (moved) next.splice(index - 1, 0, moved);
-                          updateDraft({ mode: "targets", targets: next });
-                        }}
-                      >
-                        {gt`Up`}
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        disabled={index === draft.targets.length - 1}
-                        onClick={() => {
-                          const next = [...draft.targets];
-                          const [moved] = next.splice(index, 1);
-                          if (moved) next.splice(index + 1, 0, moved);
-                          updateDraft({ mode: "targets", targets: next });
-                        }}
-                      >
-                        {gt`Down`}
-                      </Button>
-                      <Button
-                        variant="ghost-muted"
-                        size="xs"
-                        onClick={() => {
-                          updateDraft({
-                            mode: "targets",
-                            targets: draft.targets.filter((_, itemIndex) => itemIndex !== index),
-                          });
-                        }}
-                      >
-                        {gt`Remove`}
-                      </Button>
-                    </div>
-                  </div>
-                  <select
-                    aria-label={gt`Target #${{ number: index + 1 }} model`}
-                    value={key}
-                    onChange={(event) => {
-                      const selected = optionByKey.get(event.target.value);
-                      if (!selected) return;
-                      const next = draft.targets.map((item, itemIndex) =>
-                        itemIndex === index ? draftTargetFromOption(selected, openCode) : item,
-                      );
-                      updateDraft({ mode: "targets", targets: next });
-                    }}
-                    className="block min-h-9 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground"
-                  >
-                    {!matchedOption ? (
-                      <option value={key}>{`${target.provider} · ${target.model}`}</option>
-                    ) : null}
-                    {eligible.tierTargets.length > 0 ? (
-                      <optgroup label={gt`Auto-adopt (@tier)`}>
-                        {eligible.tierTargets.map((item) => (
-                          <option key={item.key} value={item.key}>
-                            {`${item.primary} (${item.availability.label})`}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ) : null}
-                    {eligible.pinnedTargets.length > 0 ? (
-                      <optgroup label={gt`Pinned models`}>
-                        {eligible.pinnedTargets.map((item) => (
-                          <option key={item.key} value={item.key}>
-                            {`${item.primary} (${item.availability.label})`}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ) : null}
-                  </select>
-                  {offered === null ? (
-                    <p className="text-xs text-muted-foreground">{gt`Effort: null`}</p>
-                  ) : openCode ? (
-                    <label className="block text-xs text-muted-foreground">
-                      {gt`Variant`}
-                      <select
-                        aria-label={gt`Target #${{ number: index + 1 }} variant`}
-                        value={target.variant ?? ""}
-                        onChange={(event) => {
-                          const next = draft.targets.map((item, itemIndex) =>
-                            itemIndex === index
-                              ? { ...item, variant: event.target.value || null }
-                              : item,
-                          );
-                          updateDraft({ mode: "targets", targets: next });
-                        }}
-                        className="mt-1 block min-h-9 w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm text-foreground"
-                      >
-                        {offered.map((variant) => (
-                          <option key={variant} value={variant}>
-                            {variant}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  ) : offered.length > 0 && target.effort !== null ? (
-                    <div className="grid grid-cols-3 gap-2">
-                      {(["min", "default", "max"] as const).map((bound) => (
-                        <label key={bound} className="block text-xs text-muted-foreground">
-                          {bound === "min"
-                            ? gt`Min effort`
-                            : bound === "default"
-                              ? gt`Default effort`
-                              : gt`Max effort`}
-                          <select
-                            aria-label={
-                              bound === "min"
-                                ? gt`Target #${{ number: index + 1 }} min effort`
-                                : bound === "default"
-                                  ? gt`Target #${{ number: index + 1 }} default effort`
-                                  : gt`Target #${{ number: index + 1 }} max effort`
-                            }
-                            value={target.effort![bound]}
-                            onChange={(event) => {
-                              const next = draft.targets.map((item, itemIndex) =>
-                                itemIndex === index && item.effort !== null
-                                  ? {
-                                      ...item,
-                                      effort: { ...item.effort, [bound]: event.target.value },
-                                    }
-                                  : item,
-                              );
-                              updateDraft({ mode: "targets", targets: next });
-                            }}
-                            className="mt-1 block min-h-9 w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm text-foreground"
-                          >
-                            {offered.map((level) => (
-                              <option key={level} value={level}>
-                                {level}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={draft.targets.length >= 4 || roleOptions.targets.length === 0}
-              onClick={() => {
-                const first = roleOptions.targets[0];
-                if (!first) return;
-                updateDraft({
-                  mode: "targets",
-                  targets: [...draft.targets, draftTargetFromOption(first, openCode)],
-                });
-              }}
-            >
-              {gt`Add fallback target`}
+      {activeStep === 3 ? (
+        <div className="space-y-3">
+          <Badge variant="success">{gt`Roles updated`}</Badge>
+          <p className="text-sm text-foreground">
+            {currentRevision !== null
+              ? gt`Revision ${{ revision: currentRevision }} is live for new work.`
+              : gt`New rules are live for new work.`}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm-touch-md" onClick={onClose}>
+              {gt`Done`}
             </Button>
           </div>
-        )}
-
-        <div className="flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!canValidate || validationState.status === "checking"}
-            onClick={() => void runValidate()}
-          >
-            {validationState.status === "checking"
-              ? gt`Validating…`
-              : onSave
-                ? hasReviewedPlan
-                  ? gt`Re-check plan`
-                  : gt`Review plan`
-                : gt`Validate draft`}
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => {
-              setDraftState(null);
-              setValidation({ key: draftKey, state: { status: "idle" } });
-            }}
-          >
-            {gt`Reset draft`}
-          </Button>
         </div>
-
-        {validationState.status === "failed" ? (
-          <p role="alert" className="text-sm text-destructive">
-            {gt`Could not validate draft on this environment.`}
-          </p>
-        ) : validationState.status === "done" ? (
-          validationState.result.status === "valid" ? (
-            hasReviewedPlan ? (
-              <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3">
-                <p role="status" className="text-sm font-medium text-success-foreground">
-                  {gt`Draft is valid for this scope.`}
-                </p>
-                {onSave ? (
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <div className="rounded-md border border-border bg-background p-2 text-xs">
-                      <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
-                        {gt`Live now`}
-                      </p>
-                      <p className="break-words text-foreground">{liveNowSummary}</p>
-                    </div>
-                    <div className="rounded-md border border-border bg-background p-2 text-xs">
-                      <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
-                        {gt`After apply`}
-                      </p>
-                      <p className="break-words text-foreground">{afterApplySummary}</p>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            ) : planStatus === "stale-revision" ? (
-              <p role="status" className="text-xs text-warning-foreground">
-                {gt`Configuration revision changed. Review the plan again before applying.`}
-              </p>
-            ) : null
-          ) : validationState.result.status === "invalid" ? (
-            <ul role="alert" className="space-y-1 text-sm text-destructive">
-              {validationState.result.errors.map((error) => (
-                <li key={`${error.code}:${error.detail}`} className="break-words">
-                  {formatValidationError(error, m)}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p role="status" className="text-sm text-muted-foreground">
-              {validationState.result.reason === "router-gap-draft-validation"
-                ? gt`Draft validation is unavailable on this router version.`
-                : gt`The router did not return a valid draft validation response.`}
+      ) : activeStep === 2 && onSave ? (
+        <fieldset disabled={saveStatus === "saving"} className="min-w-0 space-y-3">
+          <legend className="sr-only">{gt`Review plan`}</legend>
+          {hasReviewedPlan ? (
+            <Badge variant="success">{gt`Draft is valid for this scope`}</Badge>
+          ) : planStatus === "stale-revision" ? (
+            <p role="status" className="text-xs text-warning-foreground">
+              {gt`Configuration revision changed. Review the plan again before applying.`}
             </p>
-          )
-        ) : null}
+          ) : null}
 
-        {onSave ? (
-          <div className="space-y-2.5 border-t border-border pt-3">
+          <div className="grid gap-2 sm:grid-cols-2">
+            <div className="rounded-md border border-border bg-background p-2.5 text-xs">
+              <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
+                {gt`Live now`}
+              </p>
+              <p className="break-words text-foreground">{liveNowSummary}</p>
+            </div>
+            <div className="rounded-md border border-border bg-background p-2.5 text-xs">
+              <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
+                {gt`After apply`}
+              </p>
+              <p className="break-words text-foreground">{afterApplySummary}</p>
+            </div>
+          </div>
+
+          <div className="space-y-1 text-xs text-muted-foreground">
             {scope.id === "project" && inheritedBoardNames.length > 0 ? (
-              <p className="text-xs text-muted-foreground">
+              <p>
                 {gt`Also changes what ${{ boards: inheritedBoardNames.join(", ") }} resolve to.`}
               </p>
             ) : null}
-            {data.snapshot.status === "available" ? (
-              <p className="text-xs text-muted-foreground">
-                {gt`Expected revision ${{ revision: data.snapshot.revision }}.`}
-              </p>
+            {currentRevision !== null ? (
+              <p>{gt`Expected revision ${{ revision: currentRevision }}.`}</p>
             ) : null}
-            <ChangeReason
-              value={reason}
-              onChange={setReason}
-              placeholder={gt`Why this change (required)`}
-            />
-            <div className="flex flex-wrap gap-2">
+          </div>
+
+          <ChangeReason
+            value={reason}
+            onChange={setReason}
+            placeholder={gt`Why this change (required)`}
+          />
+
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="default"
+              size="sm-touch-md"
+              disabled={!hasReviewedPlan || !reason.trim() || validationState.status === "checking"}
+              onClick={() => void runApply()}
+            >
+              {saveStatus === "saving" ? gt`Applying…` : gt`Apply`}
+            </Button>
+            {!hasReviewedPlan ? (
               <Button
-                variant="default"
-                size="sm"
-                disabled={
-                  !hasReviewedPlan || !reason.trim() || validationState.status === "checking"
-                }
-                onClick={() => void runApply()}
+                variant="outline"
+                size="sm-touch-md"
+                disabled={!canValidate || validationState.status === "checking"}
+                onClick={() => void runValidate()}
               >
-                {saveStatus === "saving" ? gt`Applying…` : gt`Apply role`}
+                {validationState.status === "checking" ? gt`Validating…` : gt`Re-check plan`}
               </Button>
-              <Button variant="ghost" size="sm" onClick={onClose}>
-                {saveStatus === "saved" ? gt`Done` : gt`Cancel`}
+            ) : null}
+            <Button
+              variant="outline"
+              size="sm-touch-md"
+              onClick={() => setValidation((current) => ({ ...current, reviewOpen: false }))}
+            >
+              {gt`Back`}
+            </Button>
+          </div>
+          {validationFeedback}
+        </fieldset>
+      ) : (
+        <fieldset disabled={saveStatus === "saving"} className="min-w-0 space-y-3">
+          <legend className="sr-only">
+            {onSave ? gt`Edit role` : gt`Draft validation (read-only)`}
+          </legend>
+
+          {strategyChoices.length > 0 ? (
+            <div className="inline-flex rounded-lg border border-border p-0.5">
+              <button
+                type="button"
+                aria-pressed={draft.mode === "strategy"}
+                onClick={() =>
+                  updateDraft({
+                    mode: "strategy",
+                    strategy: draft.mode === "strategy" ? draft.strategy : strategyChoices[0]!,
+                  })
+                }
+                className={cn(
+                  "min-h-11 rounded-md px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring md:min-h-8",
+                  draft.mode === "strategy"
+                    ? "bg-accent text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {gt`Strategy`}
+              </button>
+              <button
+                type="button"
+                aria-pressed={draft.mode === "targets"}
+                onClick={() =>
+                  updateDraft({
+                    mode: "targets",
+                    targets:
+                      draft.mode === "targets"
+                        ? draft.targets
+                        : roleOptions.targets[0]
+                          ? [draftTargetFromOption(roleOptions.targets[0], openCode)]
+                          : [],
+                  })
+                }
+                className={cn(
+                  "min-h-11 rounded-md px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring md:min-h-8",
+                  draft.mode === "targets"
+                    ? "bg-accent text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {gt`Ordered targets (1–4)`}
+              </button>
+            </div>
+          ) : null}
+
+          {draft.mode === "strategy" ? (
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-muted-foreground">
+                {gt`Strategy`}
+                <select
+                  aria-label={gt`Draft strategy`}
+                  value={draft.strategy}
+                  onChange={(event) =>
+                    updateDraft({ mode: "strategy", strategy: event.target.value })
+                  }
+                  className="mt-1 block min-h-11 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground md:min-h-9"
+                >
+                  {currentStrategyMissing ? (
+                    <option value={draft.strategy}>{strategyLabel(draft.strategy, m)}</option>
+                  ) : null}
+                  {strategyChoices.map((name) => (
+                    <option key={name} value={name}>
+                      {strategyLabel(name, m)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {selectedStrategyRequirement ? (
+                <p className="text-xs text-muted-foreground">{selectedStrategyRequirement}</p>
+              ) : null}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {draft.targets.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {gt`No targets selected. Add a target or validate to see the router error.`}
+                </p>
+              ) : null}
+              {draft.targets.map((target, index) => {
+                const key = roleOptionKey(target);
+                const matchedOption = optionByKey.get(key);
+                const offered = matchedOption?.offeredEfforts ?? null;
+                return (
+                  <div
+                    key={target.id}
+                    className="space-y-2 rounded-lg border border-border/80 bg-background p-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        {gt`Target #${{ number: index + 1 }}`}
+                      </span>
+                      <div className="flex flex-wrap gap-1">
+                        <Button
+                          variant="outline"
+                          size="sm-touch-md"
+                          disabled={index === 0}
+                          onClick={() => {
+                            const next = [...draft.targets];
+                            const [moved] = next.splice(index, 1);
+                            if (moved) next.splice(index - 1, 0, moved);
+                            updateDraft({ mode: "targets", targets: next });
+                          }}
+                        >
+                          {gt`Up`}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm-touch-md"
+                          disabled={index === draft.targets.length - 1}
+                          onClick={() => {
+                            const next = [...draft.targets];
+                            const [moved] = next.splice(index, 1);
+                            if (moved) next.splice(index + 1, 0, moved);
+                            updateDraft({ mode: "targets", targets: next });
+                          }}
+                        >
+                          {gt`Down`}
+                        </Button>
+                        <Button
+                          variant="ghost-muted"
+                          size="sm-touch-md"
+                          onClick={() => {
+                            updateDraft({
+                              mode: "targets",
+                              targets: draft.targets.filter((_, itemIndex) => itemIndex !== index),
+                            });
+                          }}
+                        >
+                          {gt`Remove`}
+                        </Button>
+                      </div>
+                    </div>
+                    <select
+                      aria-label={gt`Target #${{ number: index + 1 }} model`}
+                      value={key}
+                      onChange={(event) => {
+                        const selected = optionByKey.get(event.target.value);
+                        if (!selected) return;
+                        const next = draft.targets.map((item, itemIndex) =>
+                          itemIndex === index ? draftTargetFromOption(selected, openCode) : item,
+                        );
+                        updateDraft({ mode: "targets", targets: next });
+                      }}
+                      className="block min-h-11 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground md:min-h-9"
+                    >
+                      {!matchedOption ? (
+                        <option value={key}>{`${target.provider} · ${target.model}`}</option>
+                      ) : null}
+                      {eligible.tierTargets.length > 0 ? (
+                        <optgroup label={gt`Auto-adopt (@tier)`}>
+                          {eligible.tierTargets.map((item) => (
+                            <option key={item.key} value={item.key}>
+                              {`${item.primary} (${item.availability.label})`}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : null}
+                      {eligible.pinnedTargets.length > 0 ? (
+                        <optgroup label={gt`Pinned models`}>
+                          {eligible.pinnedTargets.map((item) => (
+                            <option key={item.key} value={item.key}>
+                              {`${item.primary} (${item.availability.label})`}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : null}
+                    </select>
+                    {offered === null ? (
+                      <p className="text-xs text-muted-foreground">{gt`Effort: null`}</p>
+                    ) : openCode ? (
+                      <label className="block text-xs text-muted-foreground">
+                        {gt`Variant`}
+                        <select
+                          aria-label={gt`Target #${{ number: index + 1 }} variant`}
+                          value={target.variant ?? ""}
+                          onChange={(event) => {
+                            const next = draft.targets.map((item, itemIndex) =>
+                              itemIndex === index
+                                ? { ...item, variant: event.target.value || null }
+                                : item,
+                            );
+                            updateDraft({ mode: "targets", targets: next });
+                          }}
+                          className="mt-1 block min-h-11 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground md:min-h-9"
+                        >
+                          {offered.map((variant) => (
+                            <option key={variant} value={variant}>
+                              {variant}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : offered.length > 0 && target.effort !== null ? (
+                      <div className="grid grid-cols-3 gap-2">
+                        {(["min", "default", "max"] as const).map((bound) => (
+                          <label key={bound} className="block text-xs text-muted-foreground">
+                            {bound === "min"
+                              ? gt`Min effort`
+                              : bound === "default"
+                                ? gt`Default effort`
+                                : gt`Max effort`}
+                            <select
+                              aria-label={
+                                bound === "min"
+                                  ? gt`Target #${{ number: index + 1 }} min effort`
+                                  : bound === "default"
+                                    ? gt`Target #${{ number: index + 1 }} default effort`
+                                    : gt`Target #${{ number: index + 1 }} max effort`
+                              }
+                              value={target.effort![bound]}
+                              onChange={(event) => {
+                                const next = draft.targets.map((item, itemIndex) =>
+                                  itemIndex === index && item.effort !== null
+                                    ? {
+                                        ...item,
+                                        effort: { ...item.effort, [bound]: event.target.value },
+                                      }
+                                    : item,
+                                );
+                                updateDraft({ mode: "targets", targets: next });
+                              }}
+                              className="mt-1 block min-h-11 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground md:min-h-9"
+                            >
+                              {offered.map((level) => (
+                                <option key={level} value={level}>
+                                  {level}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+              <Button
+                variant="outline"
+                size="sm-touch-md"
+                disabled={draft.targets.length >= 4 || roleOptions.targets.length === 0}
+                onClick={() => {
+                  const first = roleOptions.targets[0];
+                  if (!first) return;
+                  updateDraft({
+                    mode: "targets",
+                    targets: [...draft.targets, draftTargetFromOption(first, openCode)],
+                  });
+                }}
+              >
+                {gt`Add fallback target`}
               </Button>
             </div>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant={onSave ? "default" : "outline"}
+              size="sm-touch-md"
+              disabled={!canValidate || validationState.status === "checking"}
+              onClick={() => void runValidate()}
+            >
+              {validationState.status === "checking"
+                ? gt`Validating…`
+                : onSave
+                  ? gt`Check draft and review plan`
+                  : gt`Validate draft`}
+            </Button>
+            {onSave ? (
+              <Button variant="ghost" size="sm-touch-md" onClick={onClose}>
+                {gt`Discard`}
+              </Button>
+            ) : (
+              <Button
+                variant="ghost"
+                size="sm-touch-md"
+                onClick={() => {
+                  setDraftState(null);
+                  setValidation({ key: draftKey, state: { status: "idle" }, reviewOpen: false });
+                }}
+              >
+                {gt`Reset draft`}
+              </Button>
+            )}
           </div>
-        ) : null}
-      </fieldset>
+
+          {validationFeedback}
+        </fieldset>
+      )}
     </div>
   );
 }
