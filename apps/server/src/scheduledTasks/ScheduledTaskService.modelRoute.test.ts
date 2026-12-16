@@ -4526,3 +4526,194 @@ it.effect("disables a strict timer task when a departed thread produces a reject
     ),
   ),
 );
+
+it.effect(
+  "guards hold writes against intervening schedule edits such as timed-to-webhook or rescheduled timer",
+  () =>
+    Effect.gen(function* () {
+      const startMillis = Date.parse("2026-07-02T13:00:00.000Z");
+      const tick = yield* Ref.make(Effect.void);
+      const resolverGates = new Map<
+        string,
+        { readonly started: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
+      >();
+      let holdActive = true;
+
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (command._tag !== "StandardCommand") {
+              return yield* Effect.die("Expected StandardCommand");
+            }
+            const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+            const taskArg = args[args.indexOf("--scheduled-task") + 1]!;
+            const runArg = args[args.indexOf("--run") + 1]!;
+            const roleArg = args[args.indexOf("--role") + 1]!;
+            const gate = resolverGates.get(taskArg);
+            if (gate !== undefined) {
+              resolverGates.delete(taskArg);
+              yield* Deferred.succeed(gate.started, undefined);
+              yield* Deferred.await(gate.release);
+            }
+            const payload = holdActive
+              ? {
+                  action: "hold",
+                  allow: false,
+                  ok: false,
+                  reason: "coordinator_busy",
+                  scheduled_task: taskArg,
+                  run: runArg,
+                  role: roleArg,
+                }
+              : {
+                  action: "run",
+                  allow: true,
+                  ok: true,
+                  scheduled_task: taskArg,
+                  run: runArg,
+                  role: roleArg,
+                  target: {
+                    providerInstanceId: exactSelection.instanceId,
+                    model: exactSelection.model,
+                    options: exactSelection.options,
+                  },
+                };
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(97),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        ),
+      );
+
+      const scheduler = Layer.mock(Scheduler.Scheduler)({
+        register: (name, work) =>
+          name !== "scheduled-tasks"
+            ? Effect.void
+            : Effect.context<Effect.Services<typeof work>>().pipe(
+                Effect.flatMap((context) =>
+                  Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                ),
+              ),
+      });
+
+      yield* TestClock.setTime(startMillis);
+      const harness = makeHarness({
+        settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
+        providers: providersWithExactModel,
+        spawner,
+        scheduler,
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+        // Case A: timed task edited to webhook while resolver is pending.
+        const timedToWebhook = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Timed then webhook",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        const gateA = {
+          started: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        resolverGates.set(timedToWebhook.task.id, gateA);
+
+        yield* TestClock.setTime(startMillis + 60_000);
+        yield* yield* Ref.get(tick);
+        yield* Deferred.await(gateA.started);
+
+        // Intervening edit at the exact same TestClock instant converts timed task to webhook.
+        yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: timedToWebhook.task.id,
+            title: "Timed then webhook",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "webhook", signature: null },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        yield* Deferred.succeed(gateA.release, undefined);
+        const afterWebhookEdit = yield* service.findSettled(timedToWebhook.task.id);
+        expect(afterWebhookEdit?.schedule.type).toBe("webhook");
+        expect(afterWebhookEdit?.nextRunAt).toBeNull();
+        expect(afterWebhookEdit?.lastRunStatus).not.toBe("running");
+        expect(afterWebhookEdit?.lastRunStatus).not.toBe("held");
+
+        // Advancing 10 minutes must never fire the webhook task without a webhook.
+        holdActive = false;
+        yield* TestClock.setTime(startMillis + 11 * 60_000);
+        yield* yield* Ref.get(tick);
+        expect(harness.sends).toHaveLength(0);
+        expect(harness.launches).toHaveLength(0);
+
+        // Case B: timed task rescheduled to a 2h interval while resolver is pending.
+        holdActive = true;
+        const rescheduled = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Rescheduled mid-hold",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        const gateB = {
+          started: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        resolverGates.set(rescheduled.task.id, gateB);
+
+        const fireB = startMillis + 12 * 60_000;
+        yield* TestClock.setTime(fireB);
+        yield* yield* Ref.get(tick);
+        yield* Deferred.await(gateB.started);
+
+        const twoHoursMs = 2 * 60 * 60_000;
+        yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: rescheduled.task.id,
+            title: "Rescheduled mid-hold",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: twoHoursMs },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        yield* Deferred.succeed(gateB.release, undefined);
+        const afterReschedule = yield* service.findSettled(rescheduled.task.id);
+        const expectedTwoHourNext = DateTime.formatIso(DateTime.makeUnsafe(fireB + twoHoursMs));
+        expect(afterReschedule?.nextRunAt).toBe(expectedTwoHourNext);
+        expect(afterReschedule?.lastRunStatus).not.toBe("running");
+        expect(afterReschedule?.lastRunStatus).not.toBe("held");
+
+        // At +5m (where stale Hold would have fired), nothing runs; at +2h it runs cleanly.
+        holdActive = false;
+        yield* TestClock.setTime(fireB + 5 * 60_000);
+        yield* yield* Ref.get(tick);
+        expect(harness.sends).toHaveLength(0);
+
+        yield* TestClock.setTime(fireB + twoHoursMs);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        expect(harness.sends).toHaveLength(1);
+        expect((yield* service.find(rescheduled.task.id))?.lastRunStatus).toBe("succeeded");
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
