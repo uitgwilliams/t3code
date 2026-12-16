@@ -88,6 +88,7 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
   readonly enabled: boolean;
   readonly serverUrl: string;
   readonly environment: NodeJS.ProcessEnv;
+  readonly treatForbiddenAsProbeFailure?: boolean;
 }) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const unsupported = makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
@@ -146,8 +147,9 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
       apiKey = key;
       response = yield* readUsage(apiKey);
     }
-    // A valid Zen key can exist without a Go subscription.
-    if (response.status === 403) return unsupported;
+    // A valid Zen key can exist without a Go subscription. Once Go usage is active,
+    // treat 403 as a transient probe failure so prior limits and headless ticks survive.
+    if (response.status === 403 && !input.treatForbiddenAsProbeFailure) return unsupported;
     const body = yield* HttpClientResponse.filterStatusOk(response).pipe(
       Effect.flatMap(HttpClientResponse.schemaBodyJson(UsageResponse)),
     );

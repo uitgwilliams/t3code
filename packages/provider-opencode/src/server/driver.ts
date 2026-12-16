@@ -714,11 +714,14 @@ export const OpenCodeDriver: ProviderDriver<
     // Reads OpenCode's auth.json and credential table for the Go key.
     const legacyUsageLimits = withUsageAccess(
       usageAccess,
-      readOpenCodeGoUsageLimits({
-        enabled: effectiveConfig.enabled,
-        serverUrl: effectiveConfig.serverUrl,
-        environment: processEnv,
-      }),
+      Effect.suspend(() =>
+        readOpenCodeGoUsageLimits({
+          enabled: effectiveConfig.enabled,
+          serverUrl: effectiveConfig.serverUrl,
+          environment: processEnv,
+          treatForbiddenAsProbeFailure: goKeyUsageActive,
+        }),
+      ),
     ).pipe(
       Effect.tap((limits) =>
         Effect.sync(() => {
