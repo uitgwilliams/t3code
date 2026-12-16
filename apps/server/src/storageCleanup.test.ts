@@ -2945,6 +2945,7 @@ describe("storage cleanup reports and local file policies", () => {
     ["MERGE_HEAD", "Git operation in progress"],
     ["rebase-merge", "Git operation in progress"],
     ["CHERRY_PICK_HEAD", "Git operation in progress"],
+    ["sequencer", "Git operation in progress"],
     ["config.worktree", "Has private Git configuration"],
     ["index.lock", "Git worktree metadata is locked"],
   ] as const)(
@@ -2956,7 +2957,7 @@ describe("storage cleanup reports and local file policies", () => {
           yield* command(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
           const { stdout } = yield* command(worktree, ["rev-parse", "--absolute-git-dir"]);
           const marker = `${stdout.trim()}/${state}`;
-          if (state === "rebase-merge") yield* fs.makeDirectory(marker);
+          if (state === "rebase-merge" || state === "sequencer") yield* fs.makeDirectory(marker);
           else if (state === "config.worktree") yield* fs.writeFileString(marker, "[core]\n");
           else {
             const head = yield* command(worktree, ["rev-parse", "HEAD"]);
@@ -3065,12 +3066,13 @@ describe("storage cleanup reports and local file policies", () => {
     ["non-cache-files", ".t3/setup-done", "removed", null],
     ["non-cache-files", ".t3/setup-notes", "kept", "ignored files (.t3/setup-notes)"],
     ["non-cache-files", "build", "kept", "ignored files (build)"],
+    ["non-cache-files", "tools/build/notes.txt", "kept", "ignored files (tools/build/notes.txt)"],
     ["non-cache-files", ".env", "kept", "ignored files (.env)"],
     ["uncommitted-changes", ".env", "removed", null],
     ["uncommitted-changes", "notes.txt", "kept", "uncommitted changes (1 file)"],
     ["tracked-changes", "notes.txt", "removed", null],
     ["tracked-changes", "tracked.txt", "kept", "uncommitted changes (1 file)"],
-  ] as const)("applies %j", ([policy, file, outcome, reason]) =>
+  ] as const)("applies %s to %s", ([policy, file, outcome, reason]) =>
     runCleanupTest(
       Effect.gen(function* () {
         const { service, fs, repo, worktree, setPolicy, command } = yield* cleanupFixture();

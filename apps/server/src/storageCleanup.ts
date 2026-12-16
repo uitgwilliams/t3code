@@ -341,7 +341,7 @@ const REPRODUCIBLE_CACHE_DIRECTORIES = new Set([
 ]);
 const WORKTREE_SETUP_MARKERS = new Set([".t3/setup-running", ".t3/setup-done", ".t3/setup-failed"]);
 const GIT_OPERATION_STATE =
-  /^(MERGE_HEAD|MERGE_AUTOSTASH|CHERRY_PICK_HEAD|REVERT_HEAD|rebase-merge|rebase-apply|BISECT_LOG)$/i;
+  /^(MERGE_HEAD|MERGE_AUTOSTASH|CHERRY_PICK_HEAD|REVERT_HEAD|rebase-merge|rebase-apply|sequencer|BISECT_LOG)$/i;
 
 export class StorageCleanup extends Context.Service<
   StorageCleanup,
@@ -1060,12 +1060,10 @@ const make = Effect.gen(function* () {
             progress: {
               onStdoutLine: (line) => {
                 const entry = line.startsWith('"') ? unquoteGitPatchPath(line) : line;
+                const slash = entry.indexOf("/");
                 const cache = nonCacheOnly
                   ? WORKTREE_SETUP_MARKERS.has(entry) ||
-                    entry
-                      .split("/")
-                      .slice(0, -1)
-                      .some((dir) => REPRODUCIBLE_CACHE_DIRECTORIES.has(dir))
+                    (slash > 0 && REPRODUCIBLE_CACHE_DIRECTORIES.has(entry.slice(0, slash)))
                   : /(^|\/)node_modules\/$/.test(entry);
                 return entry === "" || cache
                   ? Effect.void
