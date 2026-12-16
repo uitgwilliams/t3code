@@ -22,11 +22,11 @@ it.effect("decodes legacy #155 SwitchApplyInput without options or expectedSelec
     });
     assert.strictEqual(decoded.expected.instanceId, ProviderInstanceId.make("codex"));
     assert.strictEqual(decoded.expected.model, "gpt-6.3-astra");
-    assert.isUndefined(Reflect.get(decoded.expected, "options"));
-    assert.isUndefined(Reflect.get(decoded, "expectedSelectionSequence"));
+    assert.isUndefined(decoded.expected.options);
+    assert.isUndefined(decoded.expectedSelectionSequence);
     const encoded = yield* encodeApplyInput(decoded);
-    assert.isUndefined(Reflect.get(encoded, "expectedSelectionSequence"));
-    assert.isUndefined(Reflect.get(encoded.expected, "options"));
+    assert.isUndefined(encoded.expectedSelectionSequence);
+    assert.isUndefined(encoded.expected.options);
   }),
 );
 
@@ -50,11 +50,11 @@ it.effect(
           options: { thought_level: "medium" },
         },
       });
-      assert.deepStrictEqual(Reflect.get(fromMap.expected, "options"), [
+      assert.deepStrictEqual(fromMap.expected.options, [
         { id: "reasoningEffort", value: "medium" },
         { id: "fastMode", value: false },
       ]);
-      assert.strictEqual(Reflect.get(fromMap, "expectedSelectionSequence"), 7);
+      assert.strictEqual(fromMap.expectedSelectionSequence, 7);
 
       const fromNull = yield* decodeApplyInput({
         requestId: "full-null",
@@ -63,7 +63,7 @@ it.effect(
         generation: 1,
         target: { instanceId: "antigravity", model: "gemini-4-neon" },
       });
-      assert.deepStrictEqual(Reflect.get(fromNull.expected, "options"), []);
+      assert.deepStrictEqual(fromNull.expected.options, []);
     }),
 );
 
@@ -71,7 +71,7 @@ it.effect(
   "accepts selection_sequence_mismatch and decodes applied receipts with or without selectionSequence",
   () =>
     Effect.gen(function* () {
-      assert.strictEqual<string>(
+      assert.strictEqual(
         yield* decodeRejectionReason("selection_sequence_mismatch"),
         "selection_sequence_mismatch",
       );
@@ -90,7 +90,7 @@ it.effect(
       const extended = yield* decodeReceipt({ ...base, selectionSequence: 12 });
       assert.strictEqual(extended.state, "applied");
       if (extended.state === "applied") {
-        assert.strictEqual(Reflect.get(extended, "selectionSequence"), 12);
+        assert.strictEqual(extended.selectionSequence, 12);
       }
     }),
 );

@@ -1,6 +1,9 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { IsoDateTime, NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ProviderOptionSelection, ProviderOptionSelections } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
@@ -33,10 +36,27 @@ export const SwitchAckRecordInput = Schema.Struct({
   generation: SwitchGeneration,
 });
 
+const SwitchExpectedOptions = Schema.NullOr(ProviderOptionSelections).pipe(
+  Schema.decodeTo(
+    Schema.Array(ProviderOptionSelection),
+    SchemaTransformation.transformEffect({
+      decode: (value) => Effect.succeed(value ?? []),
+      encode: (value) => Effect.succeed(value),
+    }),
+  ),
+);
+
+const SwitchExpectedSelection = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  model: TrimmedNonEmptyString,
+  options: Schema.optionalKey(SwitchExpectedOptions),
+});
+
 export const SwitchApplyInput = Schema.Struct({
   requestId: SwitchRequestId,
   threadId: ThreadId,
-  expected: Schema.Struct({ instanceId: ProviderInstanceId, model: TrimmedNonEmptyString }),
+  expected: SwitchExpectedSelection,
+  expectedSelectionSequence: Schema.optionalKey(NonNegativeInt),
   generation: SwitchGeneration,
   target: ModelSelection,
 });
@@ -46,6 +66,7 @@ export const SwitchRejectionReason = Schema.Literals([
   "generation_mismatch",
   "writer_ack_missing",
   "source_mismatch",
+  "selection_sequence_mismatch",
   "thread_not_found",
   "thread_archived",
   "run_active",
@@ -66,6 +87,7 @@ export const SwitchReceipt = Schema.Union([
     selection: ModelSelection,
     generation: SwitchGeneration,
     sequence: NonNegativeInt,
+    selectionSequence: Schema.optionalKey(NonNegativeInt),
     decidedAt: IsoDateTime,
   }),
   Schema.Struct({
@@ -100,3 +122,61 @@ export const SWITCH_FENCE_WS_METHODS = {
   apply: "orchestration.switch.apply",
   lookupReceipt: "orchestration.switch.receipt.lookup",
 } as const;
+
+// Known T3 options where off/default is semantically identical to omitted across web, mobile, and CLI.
+const DEFAULT_OMITTED_OPTION_VALUES: ReadonlyMap<string, string | boolean> = new Map<
+  string,
+  string | boolean
+>([
+  ["fastMode", false],
+  ["ultracode", false],
+  ["variant", "t3:default"],
+]);
+
+function canonicalizeSwitchSelection(selection: {
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+  readonly options?: ReadonlyArray<ProviderOptionSelection> | undefined;
+}) {
+  const trimmed: Array<ProviderOptionSelection> = [];
+  const idCounts = new Map<string, number>();
+  for (const option of selection.options ?? []) {
+    const id = option.id.trim();
+    const value = typeof option.value === "string" ? option.value.trim() : option.value;
+    if (id.length === 0 || (typeof value === "string" && value.length === 0)) continue;
+    trimmed.push({ id, value });
+    idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+  }
+  const options = trimmed.filter(
+    (option) =>
+      (idCounts.get(option.id) ?? 0) > 1 ||
+      DEFAULT_OMITTED_OPTION_VALUES.get(option.id) !== option.value,
+  );
+  options.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  return {
+    instanceId: selection.instanceId,
+    model: selection.model.trim(),
+    options,
+  };
+}
+
+export function canonicalSwitchSelectionsEqual(
+  left: Parameters<typeof canonicalizeSwitchSelection>[0],
+  right: Parameters<typeof canonicalizeSwitchSelection>[0],
+): boolean {
+  const a = canonicalizeSwitchSelection(left);
+  const b = canonicalizeSwitchSelection(right);
+  return (
+    a.instanceId === b.instanceId &&
+    a.model === b.model &&
+    a.options.length === b.options.length &&
+    a.options.every(
+      (option, index) =>
+        option.id === b.options[index]?.id && option.value === b.options[index]?.value,
+    )
+  );
+}
+
+export function usesFullSelectionFence(input: SwitchApplyInput): boolean {
+  return input.expected.options !== undefined || input.expectedSelectionSequence !== undefined;
+}

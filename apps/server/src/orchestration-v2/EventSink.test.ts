@@ -352,7 +352,8 @@ it.effect(
           WHERE thread_id = ${threadId}
         `.pipe(Effect.map((rows) => rows[0]?.selection_sequence ?? 0));
 
-      const initialSeq = yield* readSelectionSequence(thread.id);
+      const initialSeq = yield* fence.readSelectionSequence(thread.id);
+      assert.strictEqual(initialSeq, yield* readSelectionSequence(thread.id));
       assert.isAbove(initialSeq, 0);
 
       const initialWithEffort = {
@@ -437,11 +438,10 @@ it.effect(
         ],
       });
       assert.isFalse(staleCommit.committed);
-      const staleLookup = yield* fence.lookup(staleRequest);
-      assert.strictEqual(staleLookup.state, "rejected");
-      if (staleLookup.state === "rejected") {
-        assert.strictEqual<string>(staleLookup.reason, "selection_sequence_mismatch");
-      }
+      assert.include(yield* fence.lookup(staleRequest), {
+        state: "rejected",
+        reason: "selection_sequence_mismatch",
+      });
       assert.deepEqual((yield* projections.getThread(thread.id)).modelSelection, initialWithEffort);
       assert.deepEqual(yield* outbox.listByCommandId(staleCommandId), []);
       assert.strictEqual(yield* readSelectionSequence(thread.id), afterAbaSeq);
@@ -526,9 +526,11 @@ it.effect(
       const receipt = yield* fence.lookup(freshRequest);
       assert.strictEqual(receipt.state, "applied");
       if (receipt.state === "applied") {
-        const nextSequence = Number(Reflect.get(receipt, "selectionSequence") ?? 0);
-        assert.isAbove(nextSequence, afterAbaSeq);
-        assert.deepEqual(yield* sql`SELECT seq FROM test_tx_observed_seq`, [{ seq: nextSequence }]);
+        assert.isDefined(receipt.selectionSequence);
+        assert.isAbove(receipt.selectionSequence!, afterAbaSeq);
+        assert.deepEqual(yield* sql`SELECT seq FROM test_tx_observed_seq`, [
+          { seq: receipt.selectionSequence },
+        ]);
       }
     }).pipe(Effect.provide(layer)),
 );

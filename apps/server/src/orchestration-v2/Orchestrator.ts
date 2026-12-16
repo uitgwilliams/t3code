@@ -530,6 +530,7 @@ export interface OrchestratorV2Shape {
   readonly advanceSwitchGeneration: SwitchFence.SwitchFence["Service"]["advance"];
   readonly recordSwitchAck: SwitchFence.SwitchFence["Service"]["recordAck"];
   readonly lookupSwitchReceipt: SwitchFence.SwitchFence["Service"]["lookup"];
+  readonly readSwitchSelectionSequence: SwitchFence.SwitchFence["Service"]["readSelectionSequence"];
   readonly applySwitch: (
     input: SwitchApplyInput,
   ) => Effect.Effect<
@@ -20765,6 +20766,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     advanceSwitchGeneration: switchFence.advance,
     recordSwitchAck: switchFence.recordAck,
     lookupSwitchReceipt: switchFence.lookup,
+    readSwitchSelectionSequence: switchFence.readSelectionSequence,
     applySwitch,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(

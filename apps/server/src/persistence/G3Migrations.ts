@@ -11,6 +11,7 @@ import NativeRequestReservations from "./G3Migrations/007_NativeRequestReservati
 import SwitchFence from "./G3Migrations/008_SwitchFence.ts";
 import DeskCardFoundation from "./G3Migrations/009_DeskCardFoundation.ts";
 import McpLogicalRequests from "./G3Migrations/010_McpLogicalRequests.ts";
+import SwitchFenceSelectionSequence from "./G3Migrations/011_SwitchFenceSelectionSequence.ts";
 
 type MigrationRow = { readonly id: number; readonly name: string };
 
@@ -28,6 +29,7 @@ export const g3MigrationEntries = [
   [8, "SwitchFence", SwitchFence],
   [9, "DeskCardFoundation", DeskCardFoundation],
   [10, "McpLogicalRequests", McpLogicalRequests],
+  [11, "SwitchFenceSelectionSequence", SwitchFenceSelectionSequence],
 ] as const;
 
 // G3 builds before g3_sql_migrations recorded ProjectLeadThread as upstream 121. That receipt stays

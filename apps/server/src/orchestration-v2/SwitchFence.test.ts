@@ -255,7 +255,8 @@ const createFencedThread = Effect.fn("SwitchFence.test.createFencedThread")(func
   if (admit) {
     for (const writerId of writers) yield* fence.recordAck({ writerId, generation: 0 });
   }
-  const selectionSequence = yield* readThreadSelectionSequence(threadId);
+  const selectionSequence = yield* orchestrator.readSwitchSelectionSequence(threadId);
+  assert.strictEqual(selectionSequence, yield* readThreadSelectionSequence(threadId));
   return { orchestrator, fence, worker, selectionSequence };
 });
 
@@ -396,9 +397,13 @@ it.effect.each([
     if (outcome === "applied") {
       assert.strictEqual(receipt.state, "applied");
       if (receipt.state === "applied") {
-        const nextSequence = Number(Reflect.get(receipt, "selectionSequence") ?? 0);
-        assert.isAbove(nextSequence, selectionSequence);
-        assert.strictEqual(yield* readThreadSelectionSequence(threadId), nextSequence);
+        assert.isDefined(receipt.selectionSequence);
+        assert.isAbove(receipt.selectionSequence!, selectionSequence);
+        assert.strictEqual(
+          yield* orchestrator.readSwitchSelectionSequence(threadId),
+          receipt.selectionSequence,
+        );
+        assert.strictEqual(yield* readThreadSelectionSequence(threadId), receipt.selectionSequence);
         assert.deepEqual((yield* projections.getThread(threadId)).modelSelection, target);
       }
     } else {
@@ -452,10 +457,7 @@ it.effect(
         }),
       );
       yield* worker.drain();
-      assert.strictEqual(stale.state, "rejected");
-      if (stale.state === "rejected") {
-        assert.strictEqual<string>(stale.reason, "selection_sequence_mismatch");
-      }
+      assert.include(stale, { state: "rejected", reason: "selection_sequence_mismatch" });
       assert.deepEqual(yield* fence.lookup({ requestId: "aba-stale" }), stale);
       assert.deepEqual((yield* projections.getThread(threadId)).modelSelection, neonMedium);
       assert.strictEqual(yield* readThreadSelectionSequence(threadId), afterAba);
@@ -477,10 +479,10 @@ it.effect(
         }),
       );
       yield* worker.drain();
-      assert.strictEqual(staleAfterPrune.state, "rejected");
-      if (staleAfterPrune.state === "rejected") {
-        assert.strictEqual<string>(staleAfterPrune.reason, "selection_sequence_mismatch");
-      }
+      assert.include(staleAfterPrune, {
+        state: "rejected",
+        reason: "selection_sequence_mismatch",
+      });
 
       const fresh = yield* orchestrator.applySwitch(
         yield* decodeApply({
@@ -495,9 +497,9 @@ it.effect(
       yield* worker.drain();
       assert.strictEqual(fresh.state, "applied");
       if (fresh.state === "applied") {
-        const nextSequence = Number(Reflect.get(fresh, "selectionSequence") ?? 0);
-        assert.isAbove(nextSequence, afterAba);
-        assert.strictEqual(yield* readThreadSelectionSequence(threadId), nextSequence);
+        assert.isDefined(fresh.selectionSequence);
+        assert.isAbove(fresh.selectionSequence!, afterAba);
+        assert.strictEqual(yield* readThreadSelectionSequence(threadId), fresh.selectionSequence);
       }
     }).pipe(Effect.provide(makeFullSwitchLayer())),
 );
@@ -537,12 +539,9 @@ it.effect("serializes concurrent sequence contenders so only one applies", () =>
     assert.isDefined(winner);
     assert.isDefined(loser);
     if (winner?.state === "applied" && loser?.state === "rejected") {
-      assert.strictEqual<string>(loser.reason, "selection_sequence_mismatch");
+      assert.strictEqual(loser.reason, "selection_sequence_mismatch");
       assert.deepEqual((yield* projections.getThread(threadId)).modelSelection, winner.selection);
-      assert.strictEqual(
-        yield* readThreadSelectionSequence(threadId),
-        Number(Reflect.get(winner, "selectionSequence") ?? 0),
-      );
+      assert.strictEqual(yield* readThreadSelectionSequence(threadId), winner.selectionSequence);
     }
   }).pipe(Effect.provide(makeFullSwitchLayer())),
 );
