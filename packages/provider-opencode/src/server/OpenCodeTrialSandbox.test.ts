@@ -102,6 +102,11 @@ const bwrapAvailable = (() => {
   }
 })();
 
+const mvExchangeAvailable = (() => {
+  const result = NodeChildProcess.spawnSync("/usr/bin/mv", ["--help"], { encoding: "utf8" });
+  return !result.error && result.status === 0 && result.stdout.includes("--exchange");
+})();
+
 const goCredential = Redacted.make("go-fixture");
 const git = (cwd: string, ...args: string[]) =>
   NodeChildProcess.execFileSync("/usr/bin/git", args, {
@@ -499,7 +504,7 @@ function setGitConfig(value: string | undefined) {
   return previous;
 }
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
   "refuses trial worktrees with Git command drivers and rechecks config before write-back",
   () =>
     Effect.gen(function* () {
