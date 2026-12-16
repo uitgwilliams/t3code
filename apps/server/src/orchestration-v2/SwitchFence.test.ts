@@ -581,6 +581,146 @@ it.effect(
     }).pipe(Effect.provide(makeFullSwitchLayer())),
 );
 
+it.effect(
+  "maintains selection sequence across pre-11 rollback writes, event pruning, and stale table rows",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:rollback-reconcile");
+      const sql = yield* SqlClient.SqlClient;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const {
+        orchestrator,
+        fence,
+        worker,
+        selectionSequence: initialSeq,
+      } = yield* createFencedThread(threadId, neonMedium);
+
+      const insertPre11SwitchEvent = Effect.fn("SwitchFence.test.insertPre11SwitchEvent")(
+        function* (eventId: string, eventType: string) {
+          const [row] = yield* sql<{ readonly sequence: number }>`
+            INSERT INTO orchestration_events (
+              event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+              command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json,
+              application_event_version
+            ) VALUES (
+              ${eventId},
+              'thread',
+              ${threadId},
+              COALESCE(
+                (
+                  SELECT MAX(stream_version) + 1
+                  FROM orchestration_events
+                  WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+                ),
+                1
+              ),
+              ${eventType},
+              '2026-12-16T00:00:00.000Z',
+              NULL,
+              NULL,
+              NULL,
+              'server',
+              '{}',
+              '{}',
+              2
+            )
+            RETURNING sequence
+          `;
+          return row!.sequence;
+        },
+      );
+
+      // Part 1: A pre-11 writer inserts A -> B -> A selection events without touching build-11 code,
+      // then prunes those events before this build runs again.
+      yield* insertPre11SwitchEvent("pre11-aba-away", "thread.provider-switched");
+      const afterPre11Aba = yield* insertPre11SwitchEvent(
+        "pre11-aba-back",
+        "thread.provider-switched",
+      );
+      assert.isAbove(afterPre11Aba, initialSeq);
+      assert.strictEqual(yield* readThreadSelectionSequence(threadId), afterPre11Aba);
+
+      yield* sql`
+        DELETE FROM orchestration_events
+        WHERE stream_id = ${threadId}
+          AND event_type IN ('thread.provider-switched', 'thread.model-selection-updated')
+      `;
+      assert.strictEqual(yield* orchestrator.readSwitchSelectionSequence(threadId), afterPre11Aba);
+      const staleAfterPre11Prune = yield* orchestrator.applySwitch(
+        yield* decodeApply({
+          requestId: "rollback-pre11-pruned-stale",
+          threadId,
+          expected: neonMedium,
+          expectedSelectionSequence: initialSeq,
+          generation: 0,
+          target: astraMedium,
+        }),
+      );
+      yield* worker.drain();
+      assert.include(staleAfterPre11Prune, {
+        state: "rejected",
+        reason: "selection_sequence_mismatch",
+      });
+      assert.deepEqual(
+        yield* fence.lookup({ requestId: "rollback-pre11-pruned-stale" }),
+        staleAfterPre11Prune,
+      );
+
+      // Part 2: Even if orchestration_switch_thread_sequences holds a stale row behind newer switch
+      // events in orchestration_events, readSelectionSequence and check reconcile to the event log.
+      yield* insertPre11SwitchEvent("stale-row-away", "thread.provider-switched");
+      const newerEventSeq = yield* insertPre11SwitchEvent(
+        "stale-row-back",
+        "thread.provider-switched",
+      );
+      assert.isAbove(newerEventSeq, afterPre11Aba);
+      yield* sql`
+        UPDATE orchestration_switch_thread_sequences
+        SET selection_sequence = ${afterPre11Aba}
+        WHERE thread_id = ${threadId}
+      `;
+      assert.strictEqual(yield* orchestrator.readSwitchSelectionSequence(threadId), newerEventSeq);
+
+      const staleBehindEventLog = yield* orchestrator.applySwitch(
+        yield* decodeApply({
+          requestId: "rollback-stale-row-behind-log",
+          threadId,
+          expected: neonMedium,
+          expectedSelectionSequence: afterPre11Aba,
+          generation: 0,
+          target: astraMedium,
+        }),
+      );
+      yield* worker.drain();
+      assert.include(staleBehindEventLog, {
+        state: "rejected",
+        reason: "selection_sequence_mismatch",
+      });
+      assert.deepEqual((yield* projections.getThread(threadId)).modelSelection, neonMedium);
+
+      const reconciledApply = yield* orchestrator.applySwitch(
+        yield* decodeApply({
+          requestId: "rollback-reconciled-fresh",
+          threadId,
+          expected: neonMedium,
+          expectedSelectionSequence: newerEventSeq,
+          generation: 0,
+          target: astraMedium,
+        }),
+      );
+      yield* worker.drain();
+      assert.strictEqual(reconciledApply.state, "applied");
+      if (reconciledApply.state === "applied") {
+        assert.isDefined(reconciledApply.selectionSequence);
+        assert.isAbove(reconciledApply.selectionSequence!, newerEventSeq);
+        assert.strictEqual(
+          yield* readThreadSelectionSequence(threadId),
+          reconciledApply.selectionSequence,
+        );
+      }
+    }).pipe(Effect.provide(makeFullSwitchLayer())),
+);
+
 it.effect("serializes concurrent sequence contenders so only one applies", () =>
   Effect.gen(function* () {
     const threadId = ThreadId.make("thread:sequence-race");

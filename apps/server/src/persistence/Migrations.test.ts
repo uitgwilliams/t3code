@@ -748,6 +748,23 @@ it.effect(
       assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_writer_acks`, []);
       assert.isFalse(yield* hasPendingMigrations());
       assert.deepStrictEqual(yield* runMigrations(), []);
+
+      // Trigger maintains selection_sequence for raw v2 selection inserts (including pre-11 writers)
+      // while ignoring non-selection and v1 events.
+      yield* insertEvent("e8", "thread-switched", 5, "thread.provider-switched", 2);
+      const afterTriggerSwitch = (yield* sql<{ readonly sequence: number }>`
+        SELECT sequence FROM orchestration_events WHERE event_id = 'e8'
+      `)[0]!.sequence;
+      yield* insertEvent("e9", "thread-switched", 6, "message.updated", 2);
+      yield* insertEvent("e10", "thread-switched", 7, "thread.provider-switched", 1);
+      assert.deepEqual(
+        yield* sql`
+          SELECT selection_sequence
+          FROM orchestration_switch_thread_sequences
+          WHERE thread_id = 'thread-switched'
+        `,
+        [{ selection_sequence: afterTriggerSwitch }],
+      );
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
