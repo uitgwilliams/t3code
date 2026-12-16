@@ -173,6 +173,7 @@ const makeLayer = (
   const layerTest = Layer.merge(
     OrchestratorMcpService.layer.pipe(
       Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
+      Layer.provide(SqlitePersistence.layerMemory),
       Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
     ),
     layerRecovery,

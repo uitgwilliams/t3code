@@ -219,6 +219,7 @@ describe("runMigrations", () => {
         [7, "NativeRequestReservations"],
         [8, "SwitchFence"],
         [9, "DeskCardFoundation"],
+        [10, "McpLogicalRequests"],
       ]);
 
       assert.deepStrictEqual(
@@ -595,6 +596,7 @@ it.effect(
       assert.deepStrictEqual(yield* runMigrations(), [
         [8, "SwitchFence"],
         [9, "DeskCardFoundation"],
+        [10, "McpLogicalRequests"],
       ]);
       assert.deepEqual(
         yield* sql`

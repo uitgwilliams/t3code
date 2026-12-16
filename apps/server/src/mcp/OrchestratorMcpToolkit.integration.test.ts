@@ -1,4 +1,5 @@
 import * as NodeURL from "node:url";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -11,29 +12,34 @@ import {
   OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpTaskResponse,
   OrchestratorMcpThreadInterruptResult,
+  OrchestratorMcpThreadSendInput,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadReadResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   type ProviderOptionDescriptor,
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Effect from "effect/Effect";
+import * as Context from "effect/Context";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
-import { McpSchema, McpServer } from "effect/ai";
+import { McpSchema, McpServer, Toolkit } from "effect/ai";
 
 import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapterV2.testkit.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -59,10 +65,181 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import {
+  descriptorOf,
+  layerLinkingEnvironment,
+  linkTo,
+  servePeer,
+} from "../peer/PeerLinks.testkit.ts";
+import * as McpToolAccess from "./McpToolAccess.ts";
+import {
+  idleThreadProjection,
+  liveThreadShell,
+  liveThreadsLayer,
+} from "./McpToolAccess.testkit.ts";
+import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
+import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 
 const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
+  Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+);
+
+const legacySendToolkit = Toolkit.make(
+  OrchestratorToolkit.tools.t3_thread_send.setParameters(
+    OrchestratorMcpThreadSendInput.mapFields(({ logicalRequestId: _, ...fields }) => fields),
+  ),
+);
+const layerLegacySend = McpHttpServer.toolkitRegistration(
+  legacySendToolkit,
+  McpToolAccess.toLayer(legacySendToolkit, {
+    t3_thread_send: McpToolAccess.writesThreads(
+      (input) => [input.threadId],
+      (input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* service.sendToThread(scope, input);
+        }),
+    ),
+  }),
+).pipe(
+  Layer.provide(OrchestratorMcpService.layer),
+  Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+);
+
+const logicalSendSource = descriptorOf("environment-mcp-logical-source", "Laptop");
+const logicalSendDestination = descriptorOf("environment-mcp-logical-destination", "Peer");
+const logicalSendThreadId = ThreadId.make("thread:logical-send-destination");
+const logicalSendInput = {
+  threadId: logicalSendThreadId,
+  message: "Once.",
+  logicalRequestId: "send-once",
+};
+const logicalSendCaller = (
+  caller: string,
+  session = caller,
+): McpInvocationContext.McpInvocationScope => ({
+  environmentId: logicalSendSource.environmentId,
+  requestNamespace: `provider-session:${session}`,
+  thread: {
+    threadId: ThreadId.make(caller),
+    providerSessionId: `provider-session:${session}`,
+    providerInstanceId: ProviderInstanceId.make("codex"),
+  },
+  client: undefined,
+  capabilities: new Set(["orchestration"]),
+  issuedAt: 1,
+});
+
+it.effect.each(["current", "legacy"] as const)(
+  "scopes a %s peer's logical send to the source thread across provider sessions",
+  (version) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sends = yield* Ref.make<ReadonlyArray<CommandId>>([]);
+        const linkSession = yield* Ref.make("");
+        const shell = Ref.get(linkSession).pipe(
+          Effect.map((sessionId) => ({
+            ...liveThreadShell(logicalSendThreadId, { runtimeMode: "auto" }),
+            linkOrigin: { sessionId, label: "T3 Code · Laptop" },
+          })),
+        );
+        const layerTools = (version === "legacy" ? layerLegacySend : layerOrchestratorToolkit).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeCrypto.layer,
+              ServerSettings.layerTest(),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: () => shell,
+                getProjectThreadRecords: () => shell.pipe(Effect.map(idleThreadProjection)),
+                sendToThread: ({ commandId }) =>
+                  Ref.update(sends, (ids) => [...ids, commandId]).pipe(
+                    Effect.as({
+                      run: { id: RunId.make("run:logical-send"), status: "running" },
+                      delivery: "started",
+                    } as never),
+                  ),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+              Layer.mock(ProjectService.ProjectService)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              Layer.mock(PeerForwarding.PeerForwarding)({}),
+              Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+              Layer.mock(PeerLinks.PeerLinks)({}),
+              HandoffTestkit.layerUnused,
+            ),
+          ),
+        );
+        const peer = yield* servePeer(logicalSendDestination, layerTools);
+        const linking = yield* Layer.build(layerLinkingEnvironment(logicalSendSource));
+        yield* linkTo(Context.get(linking, PeerLinks.PeerLinks), peer, "auto");
+        yield* Ref.set(linkSession, (yield* peer.linkedSessions)[0]!.sessionId);
+
+        const forwarding = PeerForwarding.layer.pipe(
+          Layer.provide(liveThreadsLayer),
+          Layer.provide(Layer.succeedContext(linking)),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* PeerForwarding.PeerForwarding;
+          const send = (caller: string, session?: string) =>
+            service.call(
+              logicalSendCaller(caller, session),
+              OrchestratorToolkit.tools.t3_thread_send,
+              logicalSendDestination.environmentId,
+              logicalSendInput,
+            );
+          const first = yield* send("thread:logical-send-before");
+          const retry = yield* send("thread:logical-send-before", "rotated");
+          expect(retry).toEqual(first);
+          const separate = yield* send("thread:logical-send-other");
+          expect(separate.messageId).not.toEqual(first.messageId);
+          const dispatched = yield* Ref.get(sends);
+          expect(dispatched).toHaveLength(version === "legacy" ? 3 : 2);
+          if (version === "legacy") expect(dispatched[1]).toEqual(dispatched[0]);
+        }).pipe(Effect.provide(forwarding));
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("does not retry a logical send when the peer reply is lost", () =>
+  Effect.gen(function* () {
+    const attempts = yield* Ref.make(0);
+    const lost = PeerMcpClient.transportFailure.replyLost;
+    const forwarding = PeerForwarding.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          NodeCrypto.layer,
+          liveThreadsLayer,
+          Layer.mock(PeerMcpClient.PeerMcpClient)({
+            call: () =>
+              Ref.update(attempts, (count) => count + 1).pipe(Effect.andThen(Effect.fail(lost))),
+          }),
+          Layer.mock(PeerLinks.PeerLinks)({ disabled: undefined }),
+        ),
+      ),
+    );
+    const failure = yield* Effect.gen(function* () {
+      const service = yield* PeerForwarding.PeerForwarding;
+      return yield* service
+        .call(
+          logicalSendCaller("thread:logical-send-before"),
+          OrchestratorToolkit.tools.t3_thread_send,
+          logicalSendDestination.environmentId,
+          logicalSendInput,
+        )
+        .pipe(Effect.flip);
+    }).pipe(Effect.provide(forwarding));
+    expect(failure).toBe(lost);
+    expect(yield* Ref.get(attempts)).toBe(1);
+  }),
 );
 
 /** A task delegated here always has a local child thread. */

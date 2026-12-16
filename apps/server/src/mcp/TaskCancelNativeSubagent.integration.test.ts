@@ -52,6 +52,7 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 
 const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
+  Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
 

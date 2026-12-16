@@ -187,9 +187,6 @@ const make = Effect.gen(function* () {
         message: "A launch in a linked environment cannot carry attachments yet.",
       });
     }
-    if (typeof args.clientRequestId === "string") {
-      args.clientRequestId = yield* scopedRequestId(scope.requestNamespace, args.clientRequestId);
-    }
     // So a message sent there names the thread that sent it, even to a client that cannot reach here.
     const sender =
       caller === undefined
@@ -199,14 +196,48 @@ const make = Effect.gen(function* () {
             threadId: caller.id,
             title: caller.title,
           };
-    return yield* peers.call({
-      environmentId,
-      tool: toolName,
-      arguments: args,
-      limits,
-      ...(sender === undefined ? {} : { sender }),
-      success: success as Schema.Decoder<A>,
-    });
+    const call = (arguments_: Record<string, unknown>) =>
+      peers.call({
+        environmentId,
+        tool: toolName,
+        arguments: arguments_,
+        limits,
+        ...(sender === undefined ? {} : { sender }),
+        success: success as Schema.Decoder<A>,
+      });
+    if (
+      toolName === "t3_thread_send" &&
+      typeof args.logicalRequestId === "string" &&
+      typeof args.threadId === "string"
+    ) {
+      const { logicalRequestId, ...legacyArgs } = args;
+      const logicalScope = [
+        "logical-send",
+        scope.environmentId,
+        environmentId,
+        args.threadId,
+        ...McpInvocationContext.logicalRequestOwner(scope),
+      ]
+        .map(encodeURIComponent)
+        .join(":");
+      const scopedId = yield* scopedRequestId(logicalScope, logicalRequestId);
+      const keyed = { ...legacyArgs, clientRequestId: scopedId };
+      // An older peer's parameter validation rejects the call before its send handler runs.
+      return yield* call({ ...keyed, logicalRequestId: scopedId }).pipe(
+        Effect.catchIf(
+          (error) =>
+            error.code === "invalid_request" &&
+            error.message.startsWith(
+              `Invalid parameters for tool 't3_thread_send': Unknown argument "logicalRequestId". Accepted arguments: `,
+            ),
+          () => call(keyed),
+        ),
+      );
+    }
+    if (typeof args.clientRequestId === "string") {
+      args.clientRequestId = yield* scopedRequestId(scope.requestNamespace, args.clientRequestId);
+    }
+    return yield* call(args);
   });
 
   const readThread: PeerForwarding["Service"]["readThread"] = (scope, environmentId, input) =>
