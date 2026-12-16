@@ -107,6 +107,7 @@ const decodeOpenCodeSettings = Schema.decodeSync(OpenCodeSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("opencode");
 const GO_CATALOG_REFRESH_AGE = Duration.minutes(20);
+const GO_USAGE_REFRESH_INTERVAL = Duration.minutes(10);
 
 // A loopback server runs on this environment, but can outlive its CLI installation.
 // Its reported version may therefore differ from the installed executable after an update.
@@ -709,6 +710,7 @@ export const OpenCodeDriver: ProviderDriver<
       ),
     );
 
+    let goKeyUsageActive = false;
     // Reads OpenCode's auth.json and credential table for the Go key.
     const legacyUsageLimits = withUsageAccess(
       usageAccess,
@@ -718,6 +720,12 @@ export const OpenCodeDriver: ProviderDriver<
         environment: processEnv,
       }),
     ).pipe(
+      Effect.tap((limits) =>
+        Effect.sync(() => {
+          goKeyUsageActive =
+            limits.unavailable?.reason !== "unsupported" && limits.needsUsageAccess !== true;
+        }),
+      ),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, pathService),
       Effect.provideService(HttpClient.HttpClient, httpClient),
@@ -733,7 +741,10 @@ export const OpenCodeDriver: ProviderDriver<
         connection.usageLimits(machineDirectory(connection)),
       );
       if (limits === undefined) unsupportedUsageVersion = runtime.version;
-      if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
+      if (limits !== undefined && limits.unavailable?.reason !== "unsupported") {
+        goKeyUsageActive = false;
+        return limits;
+      }
       // Without a Console workspace the server reports nothing, but a local Go key still has usage.
       const legacy = yield* legacyUsageLimits;
       return limits !== undefined && legacy.unavailable?.reason === "unsupported" ? limits : legacy;
@@ -947,6 +958,22 @@ export const OpenCodeDriver: ProviderDriver<
       checkProvider,
       checkUsageLimits,
       recoverUsageOnInterval: true,
+      ...(effectiveConfig.enabled && serverUrl.length === 0
+        ? {
+            headlessUsageRefresh: {
+              interval: GO_USAGE_REFRESH_INTERVAL,
+              shouldRefresh: (snapshot) =>
+                goKeyUsageActive &&
+                snapshot.enabled &&
+                snapshot.installed &&
+                snapshot.status === "ready" &&
+                snapshot.auth.status === "authenticated" &&
+                snapshot.usageLimits?.unavailable?.reason !== "unsupported" &&
+                snapshot.usageLimits?.needsUsageAccess !== true,
+              checkUsageLimits: legacyUsageLimits,
+            },
+          }
+        : {}),
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: Effect.fn("enrichSnapshot")(function ({
         settings,

@@ -19,12 +19,14 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as References from "effect/References";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
@@ -920,6 +922,391 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           snapshot?.usageLimits?.windows.map((window) => window.kind),
           ["session", "weekly", "monthly"],
         );
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  const makeHeadlessGoUsageFixture = (options?: {
+    readonly enabled?: boolean;
+    readonly environment?: Parameters<typeof OpenCodeDriver.create>[0]["environment"];
+    readonly instanceName?: string;
+    readonly authFile?: { readonly path: string; readonly read: () => string };
+    readonly onGoUsageRequest?: () => Effect.Effect<{
+      readonly status: number;
+      readonly percent: number;
+    }>;
+  }) =>
+    Effect.gen(function* () {
+      const counts = {
+        goUsageReads: 0,
+        goUsageInFlight: 0,
+        maxGoUsageInFlight: 0,
+        serverStarts: 0,
+        versionProbes: 0,
+        modelReads: 0,
+        providerReads: 0,
+        workspaceUsageReads: 0,
+      };
+      const baseFs = yield* FileSystem.FileSystem;
+      const fs =
+        options?.authFile === undefined
+          ? baseFs
+          : {
+              ...baseFs,
+              readFileString: (path: string, encoding?: string) =>
+                path === options.authFile!.path
+                  ? Effect.sync(() => options.authFile!.read())
+                  : baseFs.readFileString(path, encoding),
+            };
+      const server = HttpClient.make((request) => {
+        if (request.url === "https://opencode.ai/zen/go/v1/usage") {
+          return Effect.acquireUseRelease(
+            Effect.sync(() => {
+              counts.goUsageReads += 1;
+              counts.goUsageInFlight += 1;
+              counts.maxGoUsageInFlight = Math.max(
+                counts.maxGoUsageInFlight,
+                counts.goUsageInFlight,
+              );
+            }),
+            () =>
+              (options?.onGoUsageRequest
+                ? options.onGoUsageRequest()
+                : Effect.succeed({ status: 200, percent: 10 })
+              ).pipe(
+                Effect.map(({ status, percent }) => {
+                  const window = { percent, resetsAt: "2026-12-20T00:00:00.000Z" };
+                  return HttpClientResponse.fromWeb(
+                    request,
+                    status === 200
+                      ? Response.json({
+                          usage: { rolling: window, weekly: window, monthly: window },
+                        })
+                      : new Response("upstream error", { status }),
+                  );
+                }),
+              ),
+            () =>
+              Effect.sync(() => {
+                counts.goUsageInFlight -= 1;
+              }),
+          );
+        }
+        const path = new URL(request.url).pathname;
+        if (path === "/api/experimental/usage/limits") {
+          counts.workspaceUsageReads += 1;
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({ location: { directory: "/work" }, data: null }),
+            ),
+          );
+        }
+        if (path === "/api/model") {
+          counts.modelReads += 1;
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                location: { directory: "/work" },
+                data: [openCode2Model("opencode", "big-pickle", "Big Pickle")],
+              }),
+            ),
+          );
+        }
+        if (path === "/api/provider") {
+          counts.providerReads += 1;
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({ location: { directory: "/work" }, data: [] }),
+            ),
+          );
+        }
+        if (path === "/api/info") {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json(JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)),
+            ),
+          );
+        }
+        if (path === "/api/event") {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(new ReadableStream(), {
+                headers: { "content-type": "text/event-stream" },
+              }),
+            ),
+          );
+        }
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            Response.json({ location: { directory: "/work" }, data: [] }),
+          ),
+        );
+      });
+      const runtime = {
+        ...openCode2Runtime,
+        runOpenCodeCommand: () =>
+          Effect.sync(() => {
+            counts.versionProbes += 1;
+            return { stdout: "opencode v2.0.18\n", stderr: "", code: 0 };
+          }),
+        startOpenCodeServerProcess: ({
+          verify,
+        }: Parameters<
+          OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
+        >[0]) =>
+          Effect.gen(function* () {
+            counts.serverStarts += 1;
+            const url = "http://127.0.0.1:4096";
+            const version = verify ? yield* verify(url) : "2.0.18";
+            return { url, version, isRunning: Effect.succeed(true), exitCode: Effect.never };
+          }),
+      };
+      const environment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] =
+        options?.environment ?? [
+          {
+            name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_AUTH_CONTENT"),
+            sensitive: true,
+            value: JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } }),
+          },
+          {
+            name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_API_KEY"),
+            sensitive: true,
+            value: "",
+          },
+        ];
+      const instance = yield* OpenCodeDriver.create({
+        instanceId: ProviderInstanceId.make(options?.instanceName ?? "opencode-headless-usage"),
+        usageAccess: Effect.succeed(true),
+        displayName: undefined,
+        environment,
+        enabled: options?.enabled ?? true,
+        config: OpenCodeDriver.defaultConfig(),
+      }).pipe(
+        Effect.provide(TestProviderHost.layer({ runBackgroundWork: false })),
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(HttpClient.HttpClient, server),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+      );
+      return { instance, counts };
+    });
+
+  it.effect(
+    "refreshes Go usage limits headlessly with no UI client attached and prevents overlapping reads",
+    () =>
+      Effect.gen(function* () {
+        let gate: Deferred.Deferred<void> | undefined;
+        let gateReached: Deferred.Deferred<void> | undefined;
+        const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+          onGoUsageRequest: () =>
+            Effect.gen(function* () {
+              if (gateReached) yield* Deferred.succeed(gateReached, undefined);
+              if (gate) yield* Deferred.await(gate);
+              return { status: 200, percent: 10 };
+            }),
+        });
+        yield* TestClock.adjust("5 seconds");
+        const initial = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(initial.status, "ready");
+        assert.strictEqual(counts.goUsageReads, 1);
+        assert.strictEqual(initial.usageLimits?.unavailable, undefined);
+
+        const changes: ServerProvider[] = [];
+        yield* instance.snapshot.streamChanges.pipe(
+          Stream.runForEach((snapshot) => Effect.sync(() => changes.push(snapshot))),
+          Effect.forkScoped,
+        );
+
+        yield* TestClock.adjust("9 minutes");
+        assert.strictEqual(counts.goUsageReads, 1);
+
+        yield* TestClock.adjust("1 minute");
+        assert.strictEqual(counts.goUsageReads, 2);
+        const refreshed = yield* instance.snapshot.getSnapshot;
+        assert.isAbove(
+          Date.parse(refreshed.usageLimits!.checkedAt),
+          Date.parse(initial.usageLimits!.checkedAt),
+        );
+        assert.strictEqual(
+          changes.at(-1)?.usageLimits?.checkedAt,
+          refreshed.usageLimits?.checkedAt,
+        );
+
+        // Advance to 2s before the next 10-minute tick so the in-flight read stays under its 5s timeout.
+        yield* TestClock.adjust("9 minutes");
+        yield* TestClock.adjust("53 seconds");
+        gate = yield* Deferred.make<void>();
+        gateReached = yield* Deferred.make<void>();
+        const manualRefresh = yield* Effect.forkChild(instance.snapshot.refreshUsage!());
+        yield* Deferred.await(gateReached);
+        assert.strictEqual(counts.goUsageInFlight, 1);
+        yield* TestClock.adjust("3 seconds");
+        assert.strictEqual(counts.goUsageInFlight, 1);
+        assert.strictEqual(counts.maxGoUsageInFlight, 1);
+        assert.strictEqual(counts.goUsageReads, 3);
+        yield* Deferred.succeed(gate, undefined);
+        yield* Fiber.join(manualRefresh);
+        assert.strictEqual(counts.maxGoUsageInFlight, 1);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "does not cold-start opencode serve or re-run a full probe on headless Go usage ticks",
+    () =>
+      Effect.gen(function* () {
+        const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-no-cold-start",
+        });
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual((yield* instance.snapshot.getSnapshot).status, "ready");
+        assert.strictEqual(counts.serverStarts, 1);
+        assert.strictEqual(counts.goUsageReads, 1);
+
+        // Let OpenCodeServerOwner's 30s idle TTL stop the startup server.
+        yield* TestClock.adjust("1 minute");
+        const afterStart = { ...counts };
+
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(counts.goUsageReads, 2);
+        assert.strictEqual(counts.serverStarts, afterStart.serverStarts);
+        assert.strictEqual(counts.versionProbes, afterStart.versionProbes);
+        assert.strictEqual(counts.modelReads, afterStart.modelReads);
+        assert.strictEqual(counts.providerReads, afterStart.providerReads);
+        assert.strictEqual(counts.workspaceUsageReads, afterStart.workspaceUsageReads);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("keeps the prior Go usage reading and checkedAt when a headless refresh fails", () =>
+    Effect.gen(function* () {
+      let response = { status: 200, percent: 10 };
+      const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+        instanceName: "opencode-headless-failure-keeps-prior",
+        onGoUsageRequest: () => Effect.sync(() => response),
+      });
+      yield* TestClock.adjust("5 seconds");
+      const initial = yield* instance.snapshot.getSnapshot;
+      assert.strictEqual(initial.status, "ready");
+      assert.strictEqual(counts.goUsageReads, 1);
+
+      const changes: ServerProvider[] = [];
+      yield* instance.snapshot.streamChanges.pipe(
+        Stream.runForEach((snapshot) => Effect.sync(() => changes.push(snapshot))),
+        Effect.forkScoped,
+      );
+
+      response = { status: 500, percent: 0 };
+      yield* TestClock.adjust("10 minutes");
+      assert.strictEqual(counts.goUsageReads, 2);
+      const afterFailure = yield* instance.snapshot.getSnapshot;
+      assert.strictEqual(afterFailure.usageLimits?.checkedAt, initial.usageLimits?.checkedAt);
+      assert.strictEqual(afterFailure.usageLimits?.unavailable, undefined);
+      assert.deepStrictEqual(afterFailure.usageLimits?.windows, initial.usageLimits?.windows);
+      assert.strictEqual(changes.length, 0);
+
+      response = { status: 200, percent: 27 };
+      yield* TestClock.adjust("10 minutes");
+      assert.strictEqual(counts.goUsageReads, 3);
+      const recovered = yield* instance.snapshot.getSnapshot;
+      assert.isAbove(
+        Date.parse(recovered.usageLimits!.checkedAt),
+        Date.parse(initial.usageLimits!.checkedAt),
+      );
+      assert.strictEqual(recovered.usageLimits?.windows[0]?.usedPercent, 27);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "stops headless Go usage ticks after the instance is removed, disabled, or has no Go key",
+    () =>
+      Effect.gen(function* () {
+        const instanceScope = yield* Scope.make();
+        const removed = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-removed",
+        }).pipe(Effect.provideService(Scope.Scope, instanceScope));
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual(removed.counts.goUsageReads, 1);
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(removed.counts.goUsageReads, 2);
+        yield* Scope.close(instanceScope, Exit.void);
+        yield* TestClock.adjust("30 minutes");
+        assert.strictEqual(removed.counts.goUsageReads, 2);
+
+        let authContent = JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } });
+        let authFileReads = 0;
+        const authPath = "/virtual-xdg/opencode/auth.json";
+        const keyRemoved = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-key-removed",
+          authFile: {
+            path: authPath,
+            read: () => {
+              authFileReads += 1;
+              return authContent;
+            },
+          },
+          environment: [
+            {
+              name: ProviderInstanceEnvironmentVariableName.make("XDG_DATA_HOME"),
+              sensitive: false,
+              value: "/virtual-xdg",
+            },
+            {
+              name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_AUTH_CONTENT"),
+              sensitive: true,
+              value: "",
+            },
+            {
+              name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_API_KEY"),
+              sensitive: true,
+              value: "",
+            },
+            {
+              name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_DB"),
+              sensitive: false,
+              value: ":memory:",
+            },
+          ],
+        });
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual(authFileReads, 1);
+        assert.strictEqual(keyRemoved.counts.goUsageReads, 1);
+
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(authFileReads, 2);
+        assert.strictEqual(keyRemoved.counts.goUsageReads, 2);
+
+        authContent = "{}";
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(authFileReads, 3);
+        assert.strictEqual(keyRemoved.counts.goUsageReads, 2);
+        assert.strictEqual(
+          (yield* keyRemoved.instance.snapshot.getSnapshot).usageLimits?.unavailable?.reason,
+          "unsupported",
+        );
+
+        yield* TestClock.adjust("30 minutes");
+        assert.strictEqual(authFileReads, 3);
+        assert.strictEqual(keyRemoved.counts.goUsageReads, 2);
+
+        const noKey = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-no-key",
+          environment: defaultEnvironment,
+        });
+        const disabled = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-disabled",
+          enabled: false,
+        });
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual(
+          (yield* noKey.instance.snapshot.getSnapshot).usageLimits?.unavailable?.reason,
+          "unsupported",
+        );
+        yield* TestClock.adjust("30 minutes");
+        assert.strictEqual(noKey.counts.goUsageReads, 0);
+        assert.strictEqual(disabled.counts.goUsageReads, 0);
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 });
