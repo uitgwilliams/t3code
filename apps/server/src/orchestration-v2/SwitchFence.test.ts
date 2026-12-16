@@ -260,29 +260,85 @@ const createFencedThread = Effect.fn("SwitchFence.test.createFencedThread")(func
   return { orchestrator, fence, worker, selectionSequence };
 });
 
-it.effect("keeps full-selection switches dark behind the unacknowledged fence gate", () =>
-  Effect.gen(function* () {
-    const threadId = ThreadId.make("thread:dark-full-selection");
-    const { orchestrator, fence, worker, selectionSequence } = yield* createFencedThread(
-      threadId,
-      astraMedium,
-      false,
-    );
-    assert.isAbove(selectionSequence, 0);
-    const input = yield* decodeApply({
-      requestId: "dark-full-switch",
-      threadId,
-      expected: astraMedium,
-      expectedSelectionSequence: selectionSequence + 99,
-      generation: 0,
-      target: astraMedium,
-    });
-    const receipt = yield* orchestrator.applySwitch(input);
-    yield* worker.drain();
-    assert.include(receipt, { state: "rejected", reason: "writer_ack_missing" });
-    assert.deepEqual(yield* fence.lookup({ requestId: "dark-full-switch" }), receipt);
-    assert.equal(yield* readThreadSelectionSequence(threadId), selectionSequence);
-  }).pipe(Effect.provide(makeFullSwitchLayer())),
+it.effect(
+  "keeps full-selection switches dark behind the unacknowledged fence gate while preserving legacy same-target precedence",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:dark-full-selection");
+      const { orchestrator, fence, worker, selectionSequence } = yield* createFencedThread(
+        threadId,
+        astraMedium,
+        false,
+      );
+      assert.isAbove(selectionSequence, 0);
+      const input = yield* decodeApply({
+        requestId: "dark-full-switch",
+        threadId,
+        expected: astraMedium,
+        expectedSelectionSequence: selectionSequence + 99,
+        generation: 0,
+        target: astraHigh,
+      });
+      const receipt = yield* orchestrator.applySwitch(input);
+      yield* worker.drain();
+      assert.include(receipt, { state: "rejected", reason: "writer_ack_missing" });
+      assert.deepEqual(yield* fence.lookup({ requestId: "dark-full-switch" }), receipt);
+      assert.equal(yield* readThreadSelectionSequence(threadId), selectionSequence);
+
+      // Legacy precedence: same-target rejects as target_unavailable before zero-ack and stale-generation gates.
+      const legacySameAtZeroAcks = yield* orchestrator.applySwitch({
+        requestId: "legacy-same-at-zero-acks",
+        threadId,
+        expected: { instanceId, model: "gpt-6.3-astra" },
+        generation: 0,
+        target: astraHigh,
+      });
+      yield* worker.drain();
+      assert.include(legacySameAtZeroAcks, {
+        state: "rejected",
+        reason: "target_unavailable",
+        detail: "target equals expected selection",
+        generation: 0,
+      });
+      assert.deepEqual(
+        yield* fence.lookup({ requestId: "legacy-same-at-zero-acks" }),
+        legacySameAtZeroAcks,
+      );
+
+      yield* fence.advance({ expected: 0 });
+      const legacySameAtStaleGen = yield* orchestrator.applySwitch({
+        requestId: "legacy-same-at-stale-gen",
+        threadId,
+        expected: { instanceId, model: "gpt-6.3-astra" },
+        generation: 0,
+        target: astraHigh,
+      });
+      yield* worker.drain();
+      assert.include(legacySameAtStaleGen, {
+        state: "rejected",
+        reason: "target_unavailable",
+        detail: "target equals expected selection",
+        generation: 1,
+      });
+      assert.deepEqual(
+        yield* fence.lookup({ requestId: "legacy-same-at-stale-gen" }),
+        legacySameAtStaleGen,
+      );
+
+      const legacyDiffAtStaleGen = yield* orchestrator.applySwitch({
+        requestId: "legacy-diff-at-stale-gen",
+        threadId,
+        expected: { instanceId, model: "gpt-6.3-astra" },
+        generation: 0,
+        target: neonMedium,
+      });
+      yield* worker.drain();
+      assert.include(legacyDiffAtStaleGen, {
+        state: "rejected",
+        reason: "generation_mismatch",
+        generation: 1,
+      });
+    }).pipe(Effect.provide(makeFullSwitchLayer())),
 );
 
 it.effect.each([
