@@ -745,7 +745,11 @@ export const OpenCodeDriver: ProviderDriver<
       );
       if (limits === undefined) unsupportedUsageVersion = runtime.version;
       if (limits !== undefined && limits.unavailable?.reason !== "unsupported") {
-        goKeyUsageActive = false;
+        // Only an authoritative workspace reading supersedes the local Go feed; a transient
+        // workspace probe failure must leave headless Go refreshes active.
+        if (limits.unavailable === undefined) {
+          goKeyUsageActive = false;
+        }
         return limits;
       }
       // Without a Console workspace the server reports nothing, but a local Go key still has usage.
