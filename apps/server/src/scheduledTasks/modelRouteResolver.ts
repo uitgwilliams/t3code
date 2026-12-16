@@ -168,25 +168,12 @@ function echoFieldsMatch(
     readonly threadId: ThreadId | null;
     readonly modelRoute: ScheduledTaskModelRoute;
   },
-  strict: boolean,
 ): boolean {
-  if (strict) {
-    return (
-      parsed.scheduled_task === input.taskId &&
-      parsed.run === input.fireKey &&
-      parsed.role === input.modelRoute.role &&
-      (input.modelRoute.class === undefined || parsed.class === input.modelRoute.class) &&
-      (parsed.project === undefined || parsed.project === input.projectId) &&
-      (parsed.thread === undefined || parsed.thread === input.threadId)
-    );
-  }
   return (
-    (parsed.scheduled_task === undefined || parsed.scheduled_task === input.taskId) &&
-    (parsed.run === undefined || parsed.run === input.fireKey) &&
-    (parsed.role === undefined || parsed.role === input.modelRoute.role) &&
-    (input.modelRoute.class === undefined ||
-      parsed.class === undefined ||
-      parsed.class === input.modelRoute.class) &&
+    parsed.scheduled_task === input.taskId &&
+    parsed.run === input.fireKey &&
+    parsed.role === input.modelRoute.role &&
+    (input.modelRoute.class === undefined || parsed.class === input.modelRoute.class) &&
     (parsed.project === undefined || parsed.project === input.projectId) &&
     (parsed.thread === undefined || parsed.thread === input.threadId)
   );
@@ -227,19 +214,21 @@ function parseModelRouteResolverOutput(
   }
 
   const strict = input.modelRoute.strict === true;
-  const action = parsed.action;
-  const isUnknownAction = action !== undefined && action !== "run" && action !== "hold";
-  const isHold =
-    (action !== undefined && action !== "run") || parsed.allow === false || parsed.ok === false;
-  if (isHold) {
-    if (!echoFieldsMatch(parsed, input, strict)) {
-      return { kind: "hold_mismatch" };
+  if (strict) {
+    const action = parsed.action;
+    const isUnknownAction = action !== undefined && action !== "run" && action !== "hold";
+    const isHold =
+      (action !== undefined && action !== "run") || parsed.allow === false || parsed.ok === false;
+    if (isHold) {
+      if (!echoFieldsMatch(parsed, input)) {
+        return { kind: "hold_mismatch" };
+      }
+      return {
+        kind: "hold",
+        holdCode: sanitizeHoldCode(parsed.reason, isUnknownAction),
+        holdDetail: sanitizeHoldDetail(parsed.detail),
+      };
     }
-    return {
-      kind: "hold",
-      holdCode: sanitizeHoldCode(parsed.reason, isUnknownAction),
-      holdDetail: sanitizeHoldDetail(parsed.detail),
-    };
   }
 
   const target = parsed.target;
@@ -248,7 +237,7 @@ function parseModelRouteResolverOutput(
   }
   if (
     strict &&
-    (!echoFieldsMatch(parsed, input, true) ||
+    (!echoFieldsMatch(parsed, input) ||
       (target.projectId !== undefined && target.projectId !== input.projectId))
   ) {
     return {
@@ -354,15 +343,16 @@ function unresolvedRoute(
   modelRoute: ScheduledTaskModelRoute,
   reason: ScheduledTaskModelRouteHoldReason,
   error: string,
-  stderr: string | null = null,
+  stderr?: string | null,
 ): ScheduledTaskModelRouteResolution {
-  if (modelRoute.strict === true) return modelRouteHold(modelRoute, reason, { stderr });
+  if (modelRoute.strict === true) {
+    return modelRouteHold(modelRoute, reason, stderr === undefined ? undefined : { stderr });
+  }
   return {
     modelRoute,
     resolvedModelSelection: null,
     modelRouteFallback: true,
     modelRouteError: error,
-    stderr,
   };
 }
 
@@ -423,6 +413,7 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
       return unresolvedRoute(input.modelRoute, "resolver_unconfigured", "resolver not configured");
     }
 
+    const strict = input.modelRoute.strict === true;
     const threadId = input.threadId ?? null;
     const args = [
       ...command.slice(1),
@@ -433,9 +424,9 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
       "--role",
       input.modelRoute.role,
       ...(input.modelRoute.class === undefined ? [] : ["--class", input.modelRoute.class]),
-      "--project",
-      input.projectId,
-      ...(threadId === null ? [] : ["--thread", threadId]),
+      ...(strict
+        ? ["--project", input.projectId, ...(threadId === null ? [] : ["--thread", threadId])]
+        : []),
       "--json",
     ];
     const timeoutMs = input.timeoutMs ?? MODEL_ROUTE_RESOLVER_TIMEOUT_MS;
@@ -448,7 +439,7 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
               shell: false,
               stdin: "ignore",
               stdout: "pipe",
-              stderr: "pipe",
+              stderr: strict ? "pipe" : "ignore",
               forceKillAfter: FORCE_KILL_AFTER,
             }),
           )
@@ -456,21 +447,30 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
             Effect.catchDefect((cause) => Effect.fail(new ModelRouteResolverRunError({ cause }))),
           );
 
-        const [stdout, stderrRaw] = yield* Effect.all(
-          [
-            collectUint8StreamText({
-              stream: child.stdout,
-              maxBytes: MODEL_ROUTE_MAX_OUTPUT_BYTES,
-              truncatedMarker: "",
-            }),
-            collectUint8StreamText({
-              stream: child.stderr,
-              maxBytes: MODEL_ROUTE_RAW_STDERR_BYTES,
-              truncatedMarker: "",
-            }),
-          ],
-          { concurrency: "unbounded" },
-        );
+        const [stdout, stderrRaw] = strict
+          ? yield* Effect.all(
+              [
+                collectUint8StreamText({
+                  stream: child.stdout,
+                  maxBytes: MODEL_ROUTE_MAX_OUTPUT_BYTES,
+                  truncatedMarker: "",
+                }),
+                collectUint8StreamText({
+                  stream: child.stderr,
+                  maxBytes: MODEL_ROUTE_RAW_STDERR_BYTES,
+                  truncatedMarker: "",
+                }),
+              ],
+              { concurrency: "unbounded" },
+            )
+          : ([
+              yield* collectUint8StreamText({
+                stream: child.stdout,
+                maxBytes: MODEL_ROUTE_MAX_OUTPUT_BYTES,
+                truncatedMarker: "",
+              }),
+              null,
+            ] as const);
         const exitCode = yield* child.exitCode;
         return { stdout, stderrRaw, exitCode };
       }),
@@ -488,7 +488,8 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
     }
 
     const { stdout, stderrRaw, exitCode } = execution.success.value;
-    const stderr = sanitizeResolverStderr(stderrRaw.text, stderrRaw.truncated);
+    const stderr =
+      stderrRaw === null ? undefined : sanitizeResolverStderr(stderrRaw.text, stderrRaw.truncated);
     if (exitCode !== 0) {
       return unresolvedRoute(
         input.modelRoute,
@@ -514,13 +515,17 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
       modelRoute: input.modelRoute,
     });
     if (parsed.kind === "hold_mismatch") {
-      return modelRouteHold(input.modelRoute, "target_unverifiable", { stderr });
+      return modelRouteHold(
+        input.modelRoute,
+        "target_unverifiable",
+        stderr === undefined ? undefined : { stderr },
+      );
     }
     if (parsed.kind === "hold") {
       return modelRouteCoordinatorHold(input.modelRoute, {
         holdCode: parsed.holdCode,
         holdDetail: parsed.holdDetail,
-        stderr,
+        stderr: stderr ?? null,
       });
     }
     if (parsed.kind === "error") {
@@ -532,12 +537,15 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
       );
     }
 
-    const currentSettings =
-      input.modelRoute.strict === true
-        ? yield* serverSettings.getSettings.pipe(Effect.option)
-        : Option.some(settings);
+    const currentSettings = strict
+      ? yield* serverSettings.getSettings.pipe(Effect.option)
+      : Option.some(settings);
     if (Option.isNone(currentSettings)) {
-      return modelRouteHold(input.modelRoute, "target_unverifiable", { stderr });
+      return modelRouteHold(
+        input.modelRoute,
+        "target_unverifiable",
+        stderr === undefined ? undefined : { stderr },
+      );
     }
     const providers = yield* providerRegistry.getProviders;
     const provider = providers.find(
@@ -566,11 +574,12 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
         stderr,
       );
     }
-    if (
-      input.modelRoute.strict === true &&
-      !advertisesExactSelection(provider, parsed.modelSelection)
-    ) {
-      return modelRouteHold(input.modelRoute, "target_unverifiable", { stderr });
+    if (strict && !advertisesExactSelection(provider, parsed.modelSelection)) {
+      return modelRouteHold(
+        input.modelRoute,
+        "target_unverifiable",
+        stderr === undefined ? undefined : { stderr },
+      );
     }
 
     return {
@@ -578,7 +587,7 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
       resolvedModelSelection: parsed.modelSelection,
       modelRouteFallback: false,
       modelRouteError: null,
-      stderr,
+      ...(stderr === undefined ? {} : { stderr }),
     };
   },
 );
