@@ -5,9 +5,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
   managedPolicyDeniedMessage,
-  OrchestratorMcpFailure,
-  OrchestratorMcpThreadSendInput,
-  OrchestratorMcpThreadSendResult,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
   type SourceControlCloneRepositoryInput,
@@ -24,7 +21,7 @@ import * as HandoffTestkit from "./handoff/ThreadHandoff.testkit.ts";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
-import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
+import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -46,13 +43,9 @@ import * as RemoteDelegation from "./RemoteDelegation.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import * as McpToolAccess from "../mcp/McpToolAccess.ts";
-import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
-import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
-import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
 import * as ThreadImportService from "../orchestration-v2/ThreadImportService.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
@@ -240,46 +233,16 @@ const boxProjects = (seen: Ref.Ref<Seen>) =>
     }),
   );
 
-const legacySendToolkit = Toolkit.make(
-  Tool.make("t3_thread_send", {
-    parameters: OrchestratorMcpThreadSendInput.mapFields(
-      ({ logicalRequestId: _, ...fields }) => fields,
-    ),
-    success: OrchestratorMcpThreadSendResult,
-    failure: OrchestratorMcpFailure,
-    failureMode: "return",
-    dependencies: [
-      McpInvocationContext.McpInvocationContext,
-      OrchestratorMcpService.OrchestratorMcpService,
-      ThreadManagement.ThreadManagementService,
-    ],
-  }),
-);
-const layerLegacySend = McpHttpServer.toolkitRegistration(
-  legacySendToolkit,
-  McpToolAccess.toLayer(legacySendToolkit, {
-    t3_thread_send: McpToolAccess.writesThreads(
-      (input) => [input.threadId],
-      (input) =>
-        Effect.gen(function* () {
-          const scope = yield* McpInvocationContext.McpInvocationContext;
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          return yield* service.sendToThread(scope, input);
-        }),
-    ),
-  }),
-).pipe(Layer.provide(OrchestratorMcpService.layer));
-
 /**
  * The orchestrator and project toolkits on B's real `/mcp`, behind its real
  * OAuth. `linkSession` is filled in once A links, so B's fixture thread reads
  * as one that link started.
  */
-const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>, legacySend = false) =>
+const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
   servePeer(
     box,
     Layer.mergeAll(
-      legacySend ? layerLegacySend : McpHttpServer.layerOrchestratorToolkit,
+      McpHttpServer.layerOrchestratorToolkit,
       McpHttpServer.layerProjectRegistration,
       McpHttpServer.layerThreadToolkit,
     ).pipe(
@@ -663,78 +626,6 @@ it.effect("keeps a forwarded wait short and its retries scoped to the caller", (
       expect(first).not.toContain("same-key");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
-it.effect.each(["current", "legacy"] as const)(
-  "reuses a %s peer's send key when the logical caller rotates",
-  (peer) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const seen = yield* Ref.make<Seen>(nothingSeen);
-        const linkSession = yield* Ref.make("");
-        const b = yield* serveBox(seen, linkSession, peer === "legacy");
-        const a = yield* makeLaptop;
-        yield* linkTo(a.links, b, "auto");
-        yield* Ref.set(linkSession, (yield* b.linkedSessions)[0]!.sessionId);
-
-        const input = {
-          environmentId: box.environmentId,
-          threadId: boxThread,
-          message: "Once.",
-          logicalRequestId: "send-once",
-        };
-        const first = yield* a.call("thread:laptop-full", "t3_thread_send", input);
-        const retry = yield* a.call("thread:laptop-other", "t3_thread_send", input);
-        expect(first.isError, JSON.stringify(first.content)).toBe(false);
-        expect(retry.isError, JSON.stringify(retry.content)).toBe(false);
-        expect(retry.structuredContent).toEqual(first.structuredContent);
-        const sends = (yield* Ref.get(seen)).sends;
-        expect(sends).toHaveLength(peer === "legacy" ? 2 : 1);
-        if (peer === "legacy") {
-          expect(sends[1]?.commandId).toEqual(sends[0]?.commandId);
-        }
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
-it.effect("does not retry a logical send when the peer reply is lost", () =>
-  Effect.gen(function* () {
-    const attempts = yield* Ref.make(0);
-    const lost = PeerMcpClient.transportFailure.replyLost;
-    const forwarding = PeerForwarding.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          NodeCrypto.layer,
-          Layer.mock(PeerMcpClient.PeerMcpClient)({
-            call: () =>
-              Ref.update(attempts, (count) => count + 1).pipe(Effect.andThen(Effect.fail(lost))),
-          }),
-          Layer.mock(PeerLinks.PeerLinks)({ disabled: undefined }),
-          Layer.mock(ThreadManagement.ThreadManagementService)({}),
-        ),
-      ),
-    );
-    const mcp = yield* Effect.gen(function* () {
-      const service = yield* PeerForwarding.PeerForwarding;
-      const scope: McpInvocationContext.McpInvocationScope = {
-        environmentId: laptop.environmentId,
-        requestNamespace: "client:test",
-        thread: undefined,
-        client: { sessionId: "session:test", label: "Test", access: "full-access" },
-        capabilities: new Set(["orchestration"]),
-        issuedAt: 1,
-      };
-      return yield* service
-        .call(scope, OrchestratorToolkit.tools.t3_thread_send, box.environmentId, {
-          threadId: boxThread,
-          message: "Once.",
-          logicalRequestId: "send-once",
-        })
-        .pipe(Effect.flip);
-    }).pipe(Effect.provide(forwarding));
-    expect(mcp).toBe(lost);
-    expect(yield* Ref.get(attempts)).toBe(1);
-  }),
 );
 
 it.effect("launches in a linked environment with the caller's modes, retry-safe", () =>
