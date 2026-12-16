@@ -1300,3 +1300,200 @@ it.effect.each(["immediate", "coalesced"] as const)(
       );
     }),
 );
+
+it.effect(
+  "tracks hold retry backoff attempts per webhook delivery independently across deliveries and intervening successes",
+  () =>
+    Effect.gen(function* () {
+      const startMillis = Date.parse("2026-07-03T14:00:00.000Z");
+      yield* TestClock.setTime(startMillis);
+      const workers = new Map<string, Effect.Effect<void>>();
+      let holdActive = true;
+      const resolvedModel = "gpt-6.1-terra";
+      const codexProvider: ServerProvider = {
+        driver: ProviderDriverKind.make("codex"),
+        instanceId: ProviderInstanceId.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-12-01T00:00:00.000Z",
+        models: [
+          {
+            slug: resolvedModel,
+            name: "GPT 6.1 Terra",
+            aliases: [],
+            isCustom: false,
+            capabilities: { optionDescriptors: [] },
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (command._tag !== "StandardCommand") {
+            return Effect.die("Expected StandardCommand");
+          }
+          const taskArg = command.args[command.args.indexOf("--scheduled-task") + 1];
+          const runArg = command.args[command.args.indexOf("--run") + 1];
+          const roleArg = command.args[command.args.indexOf("--role") + 1];
+          const payload = holdActive
+            ? {
+                action: "hold",
+                allow: false,
+                ok: false,
+                reason: "coordinator_busy",
+                scheduled_task: taskArg,
+                run: runArg,
+                role: roleArg,
+              }
+            : {
+                action: "run",
+                allow: true,
+                ok: true,
+                scheduled_task: taskArg,
+                run: runArg,
+                role: roleArg,
+                target: {
+                  providerInstanceId: "codex",
+                  model: resolvedModel,
+                },
+              };
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(89),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        }),
+      );
+
+      const bodyFor = (id: string) => {
+        const text = JSON.stringify({
+          id,
+          pull_request: { url: `https://github.com/org/repo/pull/${id}` },
+        });
+        return { body: new TextEncoder().encode(text), bodyText: text };
+      };
+
+      yield* withService(
+        ({ service, launches, sql }) =>
+          Effect.gen(function* () {
+            const { task } = yield* service.upsert(
+              yield* webhookTaskInput({
+                modelRoute: { role: "orchestrator", strict: true },
+                schedule: {
+                  type: "webhook",
+                  dedupe: { replayKey: "{{body.id}}" },
+                },
+              }),
+            );
+
+            // T0: Delivery A held -> 5m backoff (attempt 1).
+            yield* waitForSpan(
+              service.triggerWebhook(
+                requestFor(task, { ...bodyFor("A"), relayDeliveryId: "per-delivery-A" }),
+              ),
+              "ScheduledTaskService.runWebhookDelivery",
+            );
+            // T0 + 1m: Delivery B held -> MUST also get 5m backoff (attempt 1), not 10m from A.
+            yield* TestClock.setTime(startMillis + 60_000);
+            yield* waitForSpan(
+              service.triggerWebhook(
+                requestFor(task, { ...bodyFor("B"), relayDeliveryId: "per-delivery-B" }),
+              ),
+              "ScheduledTaskService.runWebhookDelivery",
+            );
+
+            const afterAB = yield* sql<{ delivery_id: string; due_at: number; state: string }>`
+              SELECT delivery_id, due_at, state FROM scheduled_task_webhook_pending
+              WHERE task_id = ${task.id} ORDER BY delivery_id
+            `;
+            assert.deepEqual(afterAB, [
+              {
+                delivery_id: "delivery:relay:per-delivery-A",
+                due_at: startMillis + 5 * 60_000,
+                state: "held",
+              },
+              {
+                delivery_id: "delivery:relay:per-delivery-B",
+                due_at: startMillis + 60_000 + 5 * 60_000,
+                state: "held",
+              },
+            ]);
+
+            // T0 + 2m: Delivery C succeeds in between -> overwrites task last_run_status to succeeded.
+            holdActive = false;
+            yield* TestClock.setTime(startMillis + 2 * 60_000);
+            yield* waitForSpan(
+              service.triggerWebhook(
+                requestFor(task, { ...bodyFor("C"), relayDeliveryId: "per-delivery-C" }),
+              ),
+              "ScheduledTaskService.runWebhookDelivery",
+            );
+            yield* Queue.take(launches);
+            assert.equal((yield* service.find(task.id))?.lastRunStatus, "succeeded");
+
+            // T0 + 5m: Hold returns; Delivery A retries -> MUST get 10m backoff (attempt 2), not reset to 5m.
+            holdActive = true;
+            yield* TestClock.setTime(startMillis + 5 * 60_000);
+            yield* drainPendingDispatch(workers);
+            const [rowAAfterRetry] = yield* sql<{ due_at: number; state: string }>`
+              SELECT due_at, state FROM scheduled_task_webhook_pending
+              WHERE delivery_id = 'delivery:relay:per-delivery-A'
+            `;
+            assert.deepEqual(rowAAfterRetry, {
+              due_at: startMillis + 5 * 60_000 + 10 * 60_000,
+              state: "held",
+            });
+
+            // T0 + 6m: Delivery B retries -> MUST also get 10m backoff (attempt 2).
+            yield* TestClock.setTime(startMillis + 6 * 60_000);
+            yield* drainPendingDispatch(workers);
+            const [rowBAfterRetry] = yield* sql<{ due_at: number; state: string }>`
+              SELECT due_at, state FROM scheduled_task_webhook_pending
+              WHERE delivery_id = 'delivery:relay:per-delivery-B'
+            `;
+            assert.deepEqual(rowBAfterRetry, {
+              due_at: startMillis + 6 * 60_000 + 10 * 60_000,
+              state: "held",
+            });
+
+            // Hold clears: A and B both dispatch once at their respective retry deadlines.
+            holdActive = false;
+            yield* TestClock.setTime(startMillis + 16 * 60_000);
+            yield* drainPendingDispatch(workers);
+            const dispatchedA = yield* Queue.take(launches);
+            const dispatchedB = yield* Queue.take(launches);
+            assert.sameMembers(
+              [dispatchedA.commandId, dispatchedB.commandId],
+              [
+                `scheduled-task:${task.id}:webhook:delivery:relay:per-delivery-A`,
+                `scheduled-task:${task.id}:webhook:delivery:relay:per-delivery-B`,
+              ],
+            );
+            assert.deepEqual(yield* sql`SELECT * FROM scheduled_task_webhook_pending`, []);
+            assert.equal((yield* service.find(task.id))?.runCount, 3);
+          }),
+        {
+          workers,
+          settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
+          providers: [codexProvider],
+          spawner,
+        },
+      );
+    }),
+);
