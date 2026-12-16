@@ -59,7 +59,13 @@ export const SwitchApplyInput = Schema.Struct({
   expectedSelectionSequence: Schema.optionalKey(NonNegativeInt),
   generation: SwitchGeneration,
   target: ModelSelection,
-});
+}).check(
+  Schema.makeFilter(
+    (input) =>
+      input.expected.options === undefined || input.expectedSelectionSequence !== undefined,
+    { expected: "expectedSelectionSequence whenever expected.options is provided" },
+  ),
+);
 export type SwitchApplyInput = typeof SwitchApplyInput.Type;
 
 export const SwitchRejectionReason = Schema.Literals([

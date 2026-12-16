@@ -86,7 +86,7 @@ export class SwitchFence extends Context.Service<
   }
 >()("t3/orchestration-v2/SwitchFence") {}
 
-const payloadJson = Schema.fromJsonString(SwitchApplyInput);
+const payloadJson = Schema.fromJsonString(Schema.Struct(SwitchApplyInput.fields));
 const encodePayload = Schema.encodeEffect(payloadJson);
 const decodePayload = Schema.decodeEffect(payloadJson);
 const receiptJson = Schema.fromJsonString(SwitchReceipt);
@@ -301,7 +301,14 @@ const make = Effect.gen(function* () {
       }
       const { thread, runs, runtimeRequests, providerThreads, subagents, turnItems } = projection;
       if (thread.archivedAt !== null) return { generation, reason: "thread_archived" };
-      if (input.expectedSelectionSequence !== undefined) {
+      if (fullSelection) {
+        if (input.expectedSelectionSequence === undefined) {
+          return {
+            generation,
+            reason: "selection_sequence_mismatch",
+            detail: "Full-selection switches require expectedSelectionSequence.",
+          };
+        }
         const currentSelectionSequence = yield* readSelectionSequence(input.threadId);
         if (currentSelectionSequence !== input.expectedSelectionSequence) {
           return { generation, reason: "selection_sequence_mismatch" };
