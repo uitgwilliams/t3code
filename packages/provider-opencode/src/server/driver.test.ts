@@ -1220,6 +1220,64 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
   );
 
   it.effect(
+    "keeps the prior Go usage reading and keeps ticking across a transient HTTP 403 while initial 403 stays unsupported",
+    () =>
+      Effect.gen(function* () {
+        let response = { status: 200, percent: 10 };
+        const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-403-keeps-prior",
+          onGoUsageRequest: () => Effect.sync(() => response),
+        });
+        yield* TestClock.adjust("5 seconds");
+        const initial = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(initial.status, "ready");
+        assert.strictEqual(counts.goUsageReads, 1);
+
+        const changes: ServerProvider[] = [];
+        yield* instance.snapshot.streamChanges.pipe(
+          Stream.runForEach((snapshot) => Effect.sync(() => changes.push(snapshot))),
+          Effect.forkScoped,
+        );
+
+        response = { status: 403, percent: 0 };
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(counts.goUsageReads, 2);
+        const afterForbidden = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(afterForbidden.usageLimits?.checkedAt, initial.usageLimits?.checkedAt);
+        assert.strictEqual(afterForbidden.usageLimits?.unavailable, undefined);
+        assert.deepStrictEqual(afterForbidden.usageLimits?.windows, initial.usageLimits?.windows);
+        assert.strictEqual(changes.length, 0);
+
+        response = { status: 200, percent: 33 };
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(counts.goUsageReads, 3);
+        const recovered = yield* instance.snapshot.getSnapshot;
+        assert.isAbove(
+          Date.parse(recovered.usageLimits!.checkedAt),
+          Date.parse(initial.usageLimits!.checkedAt),
+        );
+        assert.strictEqual(recovered.usageLimits?.windows[0]?.usedPercent, 33);
+
+        yield* TestClock.adjust("30 minutes");
+        assert.strictEqual(counts.goUsageReads, 6);
+
+        // An initial 403 (e.g. Zen-only key without a Go subscription) stays unsupported for the UI probe.
+        const zenOnly = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-zen-only-403",
+          onGoUsageRequest: () => Effect.succeed({ status: 403, percent: 0 }),
+        });
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual(zenOnly.counts.goUsageReads, 1);
+        assert.strictEqual(
+          (yield* zenOnly.instance.snapshot.getSnapshot).usageLimits?.unavailable?.reason,
+          "unsupported",
+        );
+        yield* TestClock.adjust("30 minutes");
+        assert.strictEqual(zenOnly.counts.goUsageReads, 1);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
     "stops headless Go usage ticks after the instance is removed, disabled, or has no Go key",
     () =>
       Effect.gen(function* () {
