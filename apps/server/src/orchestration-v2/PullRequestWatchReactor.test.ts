@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   IssueTrackerKind,
   MessageId,
@@ -17,9 +18,11 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -81,6 +84,7 @@ const layerTest = Layer.mergeAll(
   ),
   ProjectStore.layer.pipe(Layer.provide(layerDatabase)),
   ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+  FeatureFlags.layerTest(),
   layerProjectionReplayTest,
 ).pipe(Layer.provide(NodeCrypto.layer));
 
@@ -1187,6 +1191,731 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
           after.messages.map((message) => message.id),
           deliverable ? [wakeMessageId] : [],
         );
+      }),
+  );
+
+  it.effect.each([false, true] as const)(
+    "immediate baseline wakes owner on already-green checks only when pr_watch_fast_wake is %s",
+    (prWatchFastWake) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const suffix = prWatchFastWake ? "on" : "off";
+        const projectId = ProjectId.make(`pr-watch-fast-baseline-project-${suffix}`);
+        const seedThreadId = ThreadId.make(`pr-watch-fast-baseline-seed-${suffix}`);
+        const ownerThreadId = ThreadId.make(`pr-watch-fast-baseline-owner-${suffix}`);
+        yield* seedProject({
+          projectId,
+          title: "Fast baseline",
+          workspaceRoot: `/workspace/fast-baseline-${suffix}`,
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        for (const [threadId, title] of [
+          [seedThreadId, "Seed thread"],
+          [ownerThreadId, "Owner thread"],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}-create`),
+            threadId,
+            projectId,
+            title,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+        }
+        // Seed a quiet watch before start so awaiting its initial read proves the reactor's
+        // event stream and initial sweep are both live before the owner watch starts.
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`pr-watch-fast-baseline-seed-watch-${suffix}`),
+          threadId: seedThreadId,
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 200,
+          watching: true,
+          link: { url: "https://github.com/pingdotgg/t3code/pull/200", source: "agent" },
+        });
+
+        const reads = yield* Queue.unbounded<number>();
+        const host = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          FeatureFlags.layerTest({ prWatchFastWake }),
+          layerWatchSource({
+            detail: (ref) => {
+              const detail = {
+                ...watchedPullRequestDetail({
+                  projectId: ref.projectId,
+                  number: ref.number,
+                  at: "2026-10-02T12:00:00.000Z",
+                }),
+                headSha: "green111111",
+                checks: [
+                  {
+                    name: "ci",
+                    status: "success" as const,
+                    description: null,
+                    url: null,
+                    completedAt: "2026-10-02T12:00:00.000Z",
+                  },
+                ],
+              };
+              return ref.projectId === projectId
+                ? Queue.offer(reads, ref.number).pipe(Effect.as(detail))
+                : Effect.succeed(detail);
+            },
+          }),
+        );
+
+        const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
+        yield* reactor.start();
+        assert.equal(yield* Queue.take(reads), 200);
+
+        // Start the owner watch while the reactor is running; TestClock never advances.
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`pr-watch-fast-baseline-owner-watch-${suffix}`),
+          threadId: ownerThreadId,
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 201,
+          watching: true,
+          link: { url: "https://github.com/pingdotgg/t3code/pull/201", source: "agent" },
+        });
+        assert.equal(yield* Queue.take(reads), 201);
+        // Serialize behind the read pass in flight before reading projections.
+        yield* reactor.sweep;
+        yield* worker.drain();
+
+        const wakes = (yield* orchestrator.getThreadRecords(ownerThreadId, [
+          "messages",
+        ])).messages.filter((message) => message.notification != null);
+        const storedWatch = (yield* orchestrator.getThreadShell(ownerThreadId))?.pullRequests?.[0]
+          ?.watch;
+        if (prWatchFastWake) {
+          assert.lengthOf(wakes, 1);
+          assert.equal(wakes[0]!.notification?.summary, "#201: checks passed");
+          assert.include(wakes[0]!.text, "Next stage: start-review");
+        } else {
+          assert.deepEqual(wakes, []);
+          assert.isFalse(Object.hasOwn(storedWatch ?? {}, "fastWake"));
+        }
+
+        for (const [threadId, number] of [
+          [seedThreadId, 200],
+          [ownerThreadId, 201],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`pr-watch-fast-baseline-end-${suffix}-${number}`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number,
+            watching: false,
+          });
+        }
+      }),
+  );
+
+  it.effect(
+    "delivers missed transitions across restarts, reports stale ready PRs as informational, and deduplicates restarts",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("pr-watch-fast-missed-project");
+        const threadId = ThreadId.make("pr-watch-fast-missed-thread");
+        yield* seedProject({
+          projectId,
+          title: "Fast missed",
+          workspaceRoot: "/workspace/fast-missed",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("pr-watch-fast-missed-create"),
+          threadId,
+          projectId,
+          title: "Fast missed",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const key = { host: "github.com", repository: "pingdotgg/t3code", number: 202 };
+        const setWatch = (watching: boolean, id: string) =>
+          orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`pr-watch-fast-missed-${id}`),
+            threadId,
+            ...key,
+            watching,
+            ...(watching
+              ? { link: { url: "https://github.com/pingdotgg/t3code/pull/202", source: "agent" } }
+              : {}),
+          });
+        yield* setWatch(true, "start");
+
+        let state: PullRequestDetail["state"] = "open";
+        let isDraft = true;
+        let headSha = "aaa1111111";
+        let updatedAt = "2026-10-02T12:00:00.000Z";
+        let mergeCommitSha: string | undefined;
+        let checks: PullRequestDetail["checks"] = [
+          { name: "ci", status: "pending", description: null, url: null },
+        ];
+        const host = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          FeatureFlags.layerTest({ prWatchFastWake: true }),
+          layerWatchSource({
+            detail: () =>
+              Effect.sync(() => ({
+                ...watchedPullRequestDetail({ projectId, number: 202, at: updatedAt }),
+                state,
+                isDraft,
+                headSha,
+                updatedAt,
+                checks,
+                ...(mergeCommitSha !== undefined
+                  ? {
+                      mergedAt: updatedAt,
+                      mergeCommitSha,
+                      mergedBy: { login: "reviewer", name: null, avatarUrl: null },
+                    }
+                  : {}),
+              })),
+          }),
+        );
+        const wakes = Effect.map(
+          orchestrator.getThreadRecords(threadId, ["messages"]),
+          ({ messages }) => messages.filter((message) => message.notification != null),
+        );
+
+        // Baseline while draft with pending CI: no wake yet.
+        const r1 = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
+        yield* r1.sweep;
+        yield* worker.drain();
+        assert.deepEqual(yield* wakes, []);
+
+        // Server restarts after PR moved draft -> ready with only a pre-ready passing check
+        // and nothing pending: missed ready_for_review + informational stale notice, no CI action.
+        isDraft = false;
+        updatedAt = "2026-10-02T12:30:00.000Z";
+        checks = [
+          {
+            name: "ci",
+            status: "success",
+            description: null,
+            url: null,
+            completedAt: "2026-10-02T12:00:00.000Z",
+          },
+        ];
+        const r2 = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
+        yield* r2.sweep;
+        yield* worker.drain();
+        const afterReady = yield* wakes;
+        assert.lengthOf(afterReady, 1);
+        assert.include(afterReady[0]!.notification?.summary ?? "", "ready for review");
+        assert.include(afterReady[0]!.text, "Informational:");
+        assert.notInclude(afterReady[0]!.text, "Next stage:");
+
+        // Restart again with unchanged PR state: must never re-deliver.
+        const r3 = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
+        yield* r3.sweep;
+        yield* worker.drain();
+        assert.lengthOf(yield* wakes, 1);
+
+        // Fresh post-ready check finishes while server is down; restarted reactor delivers once.
+        yield* TestClock.adjust("1 millis");
+        checks = [
+          {
+            name: "ci",
+            status: "success",
+            description: null,
+            url: null,
+            completedAt: "2026-10-02T12:35:00.000Z",
+          },
+        ];
+        const r4 = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
+        yield* r4.sweep;
+        yield* worker.drain();
+        const afterPostReady = yield* wakes;
+        assert.lengthOf(afterPostReady, 2);
+        assert.equal(afterPostReady[1]!.notification?.summary, "#202: checks passed");
+        assert.include(afterPostReady[1]!.text, "Next stage: start-review");
+
+        // Another restart AND stop+rewatch on the same head must never re-deliver.
+        const r5 = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
+        yield* r5.sweep;
+        yield* worker.drain();
+        assert.lengthOf(yield* wakes, 2);
+        yield* setWatch(false, "stop-for-dedup");
+        yield* TestClock.adjust("1 millis");
+        yield* setWatch(true, "rewatch-same-head");
+        const r6 = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
+        yield* r6.sweep;
+        yield* worker.drain();
+        assert.lengthOf(yield* wakes, 2);
+
+        // Pushing a new head with green checks delivers once, then deduplicates across restart.
+        headSha = "bbb2222222";
+        updatedAt = "2026-10-02T12:40:00.000Z";
+        checks = [
+          {
+            name: "ci",
+            status: "success",
+            description: null,
+            url: null,
+            completedAt: "2026-10-02T12:42:00.000Z",
+          },
+        ];
+        yield* TestClock.adjust("10 minutes");
+        yield* r6.sweep;
+        yield* worker.drain();
+        assert.lengthOf(yield* wakes, 3);
+        const r7 = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
+        yield* r7.sweep;
+        yield* worker.drain();
+        assert.lengthOf(yield* wakes, 3);
+
+        // Merging wakes once, ends the watch, and does not re-deliver after restart.
+        state = "merged";
+        updatedAt = "2026-10-02T12:50:00.000Z";
+        mergeCommitSha = "deadbeef0123456789";
+        yield* TestClock.adjust("10 minutes");
+        yield* r7.sweep;
+        yield* worker.drain();
+        const afterMerge = yield* wakes;
+        assert.lengthOf(afterMerge, 4);
+        assert.equal(afterMerge[3]!.notification?.summary, "#202: merged, stopped watching");
+        assert.isUndefined(
+          (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch,
+        );
+        const r8 = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
+        yield* r8.sweep;
+        yield* worker.drain();
+        assert.lengthOf(yield* wakes, 4);
+      }),
+  );
+
+  it.effect(
+    "wakes only watch-owning threads and keeps provider-native subagent restrictions under pr_watch_fast_wake",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("pr-watch-fast-owner-project");
+        const ownerThreadId = ThreadId.make("pr-watch-fast-owner");
+        const linkedOnlyThreadId = ThreadId.make("pr-watch-fast-linked-only");
+        const parentThreadId = ThreadId.make("pr-watch-fast-delegated-parent");
+        const delegatedChildId = ThreadId.make("pr-watch-fast-delegated-child");
+        yield* seedProject({
+          projectId,
+          title: "Fast owner",
+          workspaceRoot: "/workspace/fast-owner",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        for (const [threadId, title] of [
+          [ownerThreadId, "Owner"],
+          [linkedOnlyThreadId, "Linked only"],
+          [parentThreadId, "Delegated parent"],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}-create`),
+            threadId,
+            projectId,
+            title,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+        }
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "agent",
+          creationSource: "server",
+          commandId: CommandId.make(`${delegatedChildId}-create`),
+          threadId: delegatedChildId,
+          projectId,
+          title: "Delegated PR owner",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("env-local"),
+            threadId: parentThreadId,
+            title: "Delegated parent",
+            taskOwnedPullRequestWatches: true,
+          },
+        });
+
+        const key = { host: "github.com", repository: "pingdotgg/t3code", number: 203 };
+        const url = "https://github.com/pingdotgg/t3code/pull/203";
+        for (const threadId of [linkedOnlyThreadId, parentThreadId]) {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.link",
+            commandId: CommandId.make(`${threadId}-link`),
+            threadId,
+            ...key,
+            url,
+            source: "agent",
+          });
+        }
+        for (const threadId of [ownerThreadId, delegatedChildId]) {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}-watch`),
+            threadId,
+            ...key,
+            watching: true,
+            link: { url, source: "agent" },
+          });
+        }
+
+        const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              FeatureFlags.layerTest({ prWatchFastWake: true }),
+              layerWatchSource({
+                detail: () =>
+                  Effect.succeed({
+                    ...watchedPullRequestDetail({
+                      projectId,
+                      number: 203,
+                      at: "2026-10-02T12:00:00.000Z",
+                    }),
+                    headSha: "owner111111",
+                    checks: [{ name: "ci", status: "success", description: null, url: null }],
+                  }),
+              }),
+            ),
+          ),
+        );
+        yield* reactor.sweep;
+        yield* worker.drain();
+
+        const wakeCount = (threadId: ThreadId) =>
+          Effect.map(
+            orchestrator.getThreadRecords(threadId, ["messages"]),
+            ({ messages }) => messages.filter((message) => message.notification != null).length,
+          );
+        assert.equal(yield* wakeCount(ownerThreadId), 1);
+        assert.equal(yield* wakeCount(delegatedChildId), 1);
+        assert.equal(yield* wakeCount(linkedOnlyThreadId), 0);
+        assert.equal(yield* wakeCount(parentThreadId), 0);
+
+        for (const threadId of [ownerThreadId, delegatedChildId]) {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}-unwatch`),
+            threadId,
+            ...key,
+            watching: false,
+          });
+        }
+      }),
+  );
+
+  it.effect.each([false, true] as const)(
+    "polls active-CI watches every 30s with TestClock only when pr_watch_fast_wake is %s",
+    (prWatchFastWake) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const suffix = prWatchFastWake ? "on" : "off";
+        const projectId = ProjectId.make(`pr-watch-fast-poll-project-${suffix}`);
+        const activeThreadId = ThreadId.make(`pr-watch-fast-poll-active-${suffix}`);
+        const quietThreadId = ThreadId.make(`pr-watch-fast-poll-quiet-${suffix}`);
+        yield* seedProject({
+          projectId,
+          title: "Fast poll",
+          workspaceRoot: `/workspace/fast-poll-${suffix}`,
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        for (const [threadId, number] of [
+          [activeThreadId, 210],
+          [quietThreadId, 211],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}-create`),
+            threadId,
+            projectId,
+            title: `Poll ${number}`,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}-watch`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number,
+            watching: true,
+            link: { url: `https://github.com/pingdotgg/t3code/pull/${number}`, source: "agent" },
+          });
+        }
+
+        let activeStatus: "pending" | "success" = "pending";
+        const reads = yield* Queue.unbounded<number>();
+        const following = yield* Queue.unbounded<number>();
+        const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              FeatureFlags.layerTest({ prWatchFastWake }),
+              layerWatchSource({
+                detail: (ref) => {
+                  const detail = {
+                    ...watchedPullRequestDetail({
+                      projectId: ref.projectId,
+                      number: ref.number,
+                      at: "2026-10-02T12:00:00.000Z",
+                    }),
+                    headSha: ref.number === 210 ? "active11111" : "quiet111111",
+                    checks: [
+                      {
+                        name: "ci",
+                        status:
+                          ref.projectId === projectId && ref.number === 210
+                            ? activeStatus
+                            : ("success" as const),
+                        description: null,
+                        url: null,
+                      },
+                    ],
+                  };
+                  return ref.projectId === projectId
+                    ? Queue.offer(reads, ref.number).pipe(Effect.as(detail))
+                    : Effect.succeed(detail);
+                },
+                changes: (ref) =>
+                  ref.projectId === projectId
+                    ? Stream.fromEffectDrain(Queue.offer(following, ref.number)).pipe(
+                        Stream.concat(Stream.never),
+                      )
+                    : Stream.never,
+              }),
+            ),
+          ),
+        );
+
+        yield* reactor.start();
+        // Wait for the initial sweep + follow on both PRs.
+        const initialReads = [yield* Queue.take(reads), yield* Queue.take(reads)].toSorted();
+        assert.deepEqual(initialReads, [210, 211]);
+        const initialFeeds = [
+          yield* Queue.take(following),
+          yield* Queue.take(following),
+        ].toSorted();
+        assert.deepEqual(initialFeeds, [210, 211]);
+
+        // At +30s: only the active-CI PR is polled when fast-wake is on.
+        yield* TestClock.adjust("30 seconds");
+        if (prWatchFastWake) {
+          assert.equal(yield* Queue.take(reads), 210);
+          assert.deepEqual(yield* Queue.clear(reads), []);
+        } else {
+          assert.deepEqual(yield* Queue.clear(reads), []);
+        }
+
+        // At +60s: the active-CI PR finishes green and wakes directly when fast-wake is on.
+        activeStatus = "success";
+        yield* TestClock.adjust("30 seconds");
+        if (prWatchFastWake) {
+          assert.equal(yield* Queue.take(reads), 210);
+          assert.deepEqual(yield* Queue.clear(reads), []);
+        } else {
+          assert.deepEqual(yield* Queue.clear(reads), []);
+        }
+
+        // At +90s: the active-CI PR is no longer pending, so neither PR polls on the 30s cadence.
+        yield* TestClock.adjust("30 seconds");
+        assert.deepEqual(yield* Queue.clear(reads), []);
+
+        // At +120s: the standard 2-minute sweep polls the active-CI PR when flag was off (it stayed
+        // inFlight from t=0) and runs the normal sweep cadence when flag is on.
+        yield* TestClock.adjust("30 seconds");
+        if (!prWatchFastWake) {
+          assert.equal(yield* Queue.take(reads), 210);
+        }
+        yield* reactor.sweep;
+        yield* worker.drain();
+
+        const activeWakes = (yield* orchestrator.getThreadRecords(activeThreadId, [
+          "messages",
+        ])).messages.filter((message) => message.notification != null);
+        assert.lengthOf(activeWakes, 1);
+        assert.equal(activeWakes[0]!.notification?.summary, "#210: checks passed");
+
+        for (const [threadId, number] of [
+          [activeThreadId, 210],
+          [quietThreadId, 211],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}-unwatch`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number,
+            watching: false,
+          });
+        }
+      }),
+  );
+
+  it.effect(
+    "delivers a stage-completing owner wake directly without waiting for slower reads in the same pass",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projectId = ProjectId.make("pr-watch-fast-direct-project");
+        const fastThreadId = ThreadId.make("pr-watch-fast-direct-fast");
+        const slowThreadId = ThreadId.make("pr-watch-fast-direct-slow");
+        yield* seedProject({
+          projectId,
+          title: "Fast direct",
+          workspaceRoot: "/workspace/fast-direct",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        for (const [threadId, number] of [
+          [fastThreadId, 220],
+          [slowThreadId, 221],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}-create`),
+            threadId,
+            projectId,
+            title: `Direct ${number}`,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}-watch`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number,
+            watching: true,
+            link: { url: `https://github.com/pingdotgg/t3code/pull/${number}`, source: "agent" },
+          });
+        }
+
+        const slowStarted = yield* Deferred.make<void>();
+        const releaseSlow = yield* Deferred.make<void>();
+        const fastWoken = yield* Deferred.make<void>();
+        yield* Effect.forkScoped(
+          Stream.runForEach(orchestrator.streamDomainEventsFrom(0), (event) =>
+            event.threadId === fastThreadId && event.type === "message.updated"
+              ? Deferred.succeed(fastWoken, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+        );
+
+        const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              FeatureFlags.layerTest({ prWatchFastWake: true }),
+              layerWatchSource({
+                detail: (ref) => {
+                  if (ref.number === 221) {
+                    return Deferred.succeed(slowStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseSlow)),
+                      Effect.as({
+                        ...watchedPullRequestDetail({
+                          projectId,
+                          number: 221,
+                          at: "2026-10-02T12:00:00.000Z",
+                        }),
+                        headSha: "slow2211111",
+                        checks: [{ name: "ci", status: "pending", description: null, url: null }],
+                      }),
+                    );
+                  }
+                  return Effect.succeed({
+                    ...watchedPullRequestDetail({
+                      projectId,
+                      number: 220,
+                      at: "2026-10-02T12:00:00.000Z",
+                    }),
+                    headSha: "fast2201111",
+                    checks: [{ name: "ci", status: "success", description: null, url: null }],
+                  });
+                },
+              }),
+            ),
+          ),
+        );
+
+        const sweepFiber = yield* Effect.forkScoped(reactor.sweep);
+        yield* Deferred.await(slowStarted);
+        // Thread 220's wake must land directly while PR 221's read is still blocked.
+        yield* Deferred.await(fastWoken);
+        const fastProjection = yield* orchestrator.getThreadProjection(fastThreadId);
+        assert.lengthOf(fastProjection.messages, 1);
+        assert.equal(fastProjection.messages[0]!.notification?.summary, "#220: checks passed");
+        assert.include(fastProjection.messages[0]!.text, "Next stage: start-review");
+        assert.equal(fastProjection.runs[0]?.status, "starting");
+
+        yield* Deferred.succeed(releaseSlow, undefined);
+        yield* Fiber.join(sweepFiber);
+
+        for (const [threadId, number] of [
+          [fastThreadId, 220],
+          [slowThreadId, 221],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}-unwatch`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number,
+            watching: false,
+          });
+        }
       }),
   );
 });

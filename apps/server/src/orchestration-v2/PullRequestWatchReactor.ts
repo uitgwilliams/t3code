@@ -13,6 +13,7 @@ import {
   type ThreadId,
   type ThreadPullRequestWatch,
 } from "@t3tools/contracts";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { commandIndicatesFailure, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import {
@@ -34,6 +35,7 @@ import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -52,6 +54,7 @@ import { isTerminalRunStatus } from "./ThreadManagementService.ts";
 import {
   combinePullRequestWatchWakes,
   evaluatePullRequestWatch,
+  evaluatePullRequestWatchFastWake,
   PULL_REQUEST_WATCH_NO_CHECKS_MS,
   pullRequestWatchEndMessage,
   pullRequestWatchMessage,
@@ -80,6 +83,10 @@ const changeRequestsMergedByTool = (
 
 /** Checks take minutes; faster sweeps waste the account's shared host quota. */
 const SWEEP_MINUTES = 2;
+const SWEEP_MS = SWEEP_MINUTES * 60_000;
+/** Poll cadence for watched PRs with pending checks when `pr_watch_fast_wake` is on. */
+const ACTIVE_CI_POLL_MS = 30_000;
+const FAST_WAKE_DEDUP_LIMIT = 32;
 const READ_FAILURE_LIMIT = 8;
 /** Group reads in flight at once, inside the host's own request limit. */
 const GROUP_READS = 4;
@@ -236,6 +243,53 @@ function planRead(
 const checksPendingBeforeOf = ({ watch }: WatchTarget) =>
   watch.checksPending === undefined ? {} : { checksPendingBefore: watch.checksPending };
 
+function fastWakeEqual(
+  left: ThreadPullRequestWatch["fastWake"],
+  right: ThreadPullRequestWatch["fastWake"],
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return (
+    left.isDraft === right.isDraft &&
+    left.readyForReviewAt === right.readyForReviewAt &&
+    left.deliveredTransitions.join("\n") === right.deliveredTransitions.join("\n")
+  );
+}
+
+const terminalTransitionKey = (
+  target: WatchTarget,
+  detail: {
+    readonly state: PullRequestDetail["state"];
+    readonly headSha?: string | undefined;
+    readonly mergeCommitSha?: string | undefined;
+    readonly mergedAt?: string | null | undefined;
+    readonly closedAt?: string | null | undefined;
+  },
+) => {
+  const head = detail.headSha ?? target.watch.headSha ?? "unknown";
+  return detail.state === "merged"
+    ? `merged:${head}:${detail.mergeCommitSha ?? detail.mergedAt ?? ""}`
+    : `closed:${head}:${detail.closedAt ?? ""}`;
+};
+
+const withDeliveredTransition = (
+  watch: ThreadPullRequestWatch,
+  key: string,
+): ThreadPullRequestWatch => {
+  const delivered = new Set(watch.fastWake?.deliveredTransitions ?? []);
+  delivered.add(key);
+  return {
+    ...watch,
+    fastWake: {
+      ...(watch.fastWake?.isDraft !== undefined ? { isDraft: watch.fastWake.isDraft } : {}),
+      ...(watch.fastWake?.readyForReviewAt !== undefined
+        ? { readyForReviewAt: watch.fastWake.readyForReviewAt }
+        : {}),
+      deliveredTransitions: [...delivered].slice(-FAST_WAKE_DEDUP_LIMIT),
+    },
+  };
+};
+
 function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatch): boolean {
   return (
     left.startedAt === right.startedAt &&
@@ -259,7 +313,8 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
     left.checksPending === right.checksPending &&
     left.until === right.until &&
     left.delegatedTaskId === right.delegatedTaskId &&
-    left.stopped === right.stopped
+    left.stopped === right.stopped &&
+    fastWakeEqual(left.fastWake, right.fastWake)
   );
 }
 
@@ -286,8 +341,12 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
   const engine = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const random = yield* SecureRandom.SecureRandom;
+  const flags = yield* FeatureFlags.FeatureFlags;
+  const fastWake = flags.prWatchFastWake;
   const bootedAt = yield* Clock.currentTimeMillis;
   const lives = new Map<string, WatchLife>();
+  const activeCiPolls = new Map<string, { readonly pullRequest: string; readonly at: number }>();
+  const activeCiWakeup = yield* Queue.sliding<void>(1);
 
   const lifeOf = (target: WatchTarget): WatchLife => {
     const existing = lives.get(lifeKey(target));
@@ -605,22 +664,48 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
   const finished = (
     groupKey: string,
     target: WatchTarget,
-    detail: Pick<PullRequestDetail, "state" | "baseBranch" | "mergeCommitSha" | "mergedBy">,
+    detail: Pick<PullRequestDetail, "state" | "baseBranch" | "mergeCommitSha" | "mergedBy"> & {
+      readonly headSha?: string | undefined;
+      readonly mergedAt?: string | null | undefined;
+      readonly closedAt?: string | null | undefined;
+    },
   ) => {
     const reason = detail.state === "merged" ? "merged" : "closed";
-    return endedByAgent(target)
-      ? record(target, null).pipe(Effect.tap(() => ended(target, reason)))
-      : hold({
-          groupKey,
-          target,
-          next: null,
-          wake: pullRequestWatchEndMessage({
-            number: target.link.number,
-            url: target.link.url,
-            detail,
-          }),
-          reason,
-        });
+    if (endedByAgent(target)) {
+      return record(target, null).pipe(Effect.tap(() => ended(target, reason)));
+    }
+    if (fastWake) {
+      const key = terminalTransitionKey(target, detail);
+      const endedWatch = withDeliveredTransition(target.watch, key);
+      if (target.watch.fastWake?.deliveredTransitions.includes(key)) {
+        return record(target, null, undefined, endedWatch).pipe(
+          Effect.tap(() => ended(target, reason)),
+        );
+      }
+      return sendOne({
+        groupKey,
+        target,
+        next: null,
+        endedWatch,
+        wake: pullRequestWatchEndMessage({
+          number: target.link.number,
+          url: target.link.url,
+          detail,
+        }),
+        reason,
+      });
+    }
+    return hold({
+      groupKey,
+      target,
+      next: null,
+      wake: pullRequestWatchEndMessage({
+        number: target.link.number,
+        url: target.link.url,
+        detail,
+      }),
+      reason,
+    });
   };
 
   // A merged snapshot still gets one read, so the wake can name the merge commit.
@@ -664,6 +749,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     const first = group.targets[0]!;
     return { projectId: first.thread.projectId, ...identityOf(first.link) };
   };
+  const pullRequestOf = (group: WatchGroup) => threadPullRequestKeyOf(group.targets[0]!.link);
 
   const fingerprintOf = (group: WatchGroup) =>
     pullRequests.watchFingerprint(referenceOf(group)).pipe(
@@ -716,8 +802,14 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       lastReads.delete(group.key);
       const unended = yield* endMergedSnapshots(group);
       if (unended.targets.length === 0) {
+        if (fastWake) activeCiPolls.delete(group.key);
         readFailures.delete(group.key);
         return;
+      }
+      if (fastWake && unended.targets.some((target) => target.watch.checksPending === true)) {
+        const wasActive = activeCiPolls.has(group.key);
+        activeCiPolls.set(group.key, { pullRequest: pullRequestOf(group), at: now });
+        if (!wasActive) yield* Queue.offer(activeCiWakeup, undefined);
       }
       const reason = providerFailureReason(detailRead.cause);
       if (reason === "rate-limited") return;
@@ -753,6 +845,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     }
     if (detail.state !== "open") {
       lastReads.delete(group.key);
+      if (fastWake) activeCiPolls.delete(group.key);
       return yield* eachTarget(group, (target) => finished(group.key, target, detail));
     }
 
@@ -780,22 +873,38 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
           fingerprint === null ? QUIET_REREAD_MS : FINGERPRINT_REREAD_MS,
         )
       : null;
+    const hasPendingChecks = detail.checks.some((check) => check.status === "pending");
     lastReads.set(group.key, {
       at:
         plan.activity || last === undefined
           ? (threadTails.get(group.key)?.fetchedAt ?? now)
           : last.at,
       fingerprint: group.fingerprint,
-      inFlight:
-        detail.mergeability === "unknown" ||
-        detail.checks.some((check) => check.status === "pending"),
+      inFlight: detail.mergeability === "unknown" || hasPendingChecks,
       remarksComplete: plan.activity ? remarks !== null : (last?.remarksComplete ?? false),
       watches: new Set(group.targets.map(watchKey)),
       status: fingerprint?.status ?? null,
       remarks: fingerprint?.remarks ?? null,
     });
+    if (fastWake) {
+      if (hasPendingChecks) {
+        const wasActive = activeCiPolls.has(group.key);
+        activeCiPolls.set(group.key, { pullRequest: pullRequestOf(group), at: now });
+        if (!wasActive) yield* Queue.offer(activeCiWakeup, undefined);
+      } else {
+        activeCiPolls.delete(group.key);
+      }
+    }
     yield* eachTarget(group, (target) => {
-      const report = evaluatePullRequestWatch(target.watch, detail, remarks, now);
+      const report = fastWake
+        ? evaluatePullRequestWatchFastWake(
+            target.watch,
+            detail,
+            remarks,
+            now,
+            target.link.snapshot?.reviewDecision ?? null,
+          )
+        : evaluatePullRequestWatch(target.watch, detail, remarks, now);
       if (report.changes.length > 0) {
         const wake = {
           ...pullRequestWatchMessage({
@@ -808,18 +917,27 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
           includesRemarks: report.changes.some((change) => change.kind === "remarks"),
         };
         // An ending watch keeps what this pass saw, so watching again starts from it.
-        return hold(
-          report.exhausted
-            ? {
-                groupKey: group.key,
-                target,
-                next: null,
-                endedWatch: report.next,
-                wake,
-                reason: "comment-limit",
-              }
-            : { groupKey: group.key, target, next: report.next, wake },
-        );
+        const item: HeldWake = report.exhausted
+          ? {
+              groupKey: group.key,
+              target,
+              next: null,
+              endedWatch: report.next,
+              wake,
+              reason: "comment-limit",
+            }
+          : { groupKey: group.key, target, next: report.next, wake };
+        const directWake =
+          fastWake &&
+          (report.nextStage !== undefined ||
+            report.changes.some(
+              (change) =>
+                change.kind === "ready-for-review" ||
+                change.kind === "checks-passed" ||
+                change.kind === "checks-finished" ||
+                change.kind === "stale-ready",
+            ));
+        return directWake ? sendOne(item) : hold(item);
       }
       return watchesEqual(report.next, target.watch) ? Effect.void : record(target, report.next);
     });
@@ -868,7 +986,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     }));
     if (changed === undefined) {
       currentGroups = groups;
-      for (const cache of [readFailures, lastReads, threadTails]) {
+      for (const cache of [readFailures, lastReads, threadTails, activeCiPolls]) {
         for (const key of cache.keys()) if (!byPullRequest.has(key)) cache.delete(key);
       }
     }
@@ -931,8 +1049,6 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     Effect.catchCause(logFailure("pull request watch sweep failed", {})),
     Effect.withSpan("PullRequestWatchReactor.sweep"),
   );
-
-  const pullRequestOf = (group: WatchGroup) => threadPullRequestKeyOf(group.targets[0]!.link);
 
   const readOnChange = (pullRequest: string) =>
     pass(pullRequest).pipe(
@@ -1059,13 +1175,61 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
         return Effect.forEach(new Set(unread), readOnChange, { discard: true });
       }).pipe(Effect.catchCause(logFailure("pull request watch event stream failed", {}))),
     );
-    yield* forkParked(
-      sweep.pipe(
-        Effect.andThen(follow),
-        Effect.repeat(Schedule.spaced(`${SWEEP_MINUTES} minutes`)),
-        Effect.asVoid,
-      ),
-    );
+    const nextActiveCiPollAt = () => {
+      let earliest = Number.POSITIVE_INFINITY;
+      for (const entry of activeCiPolls.values()) {
+        const dueAt = entry.at + ACTIVE_CI_POLL_MS;
+        if (dueAt < earliest) earliest = dueAt;
+      }
+      return earliest;
+    };
+    const dueActiveCiPullRequests = (now: number) => {
+      const due = new Set<string>();
+      for (const [key, entry] of activeCiPolls) {
+        if (now - entry.at >= ACTIVE_CI_POLL_MS) {
+          due.add(entry.pullRequest);
+          activeCiPolls.set(key, { ...entry, at: now });
+        }
+      }
+      return [...due];
+    };
+    if (fastWake) {
+      yield* forkParked(
+        Effect.gen(function* () {
+          let lastSweepAt = yield* Clock.currentTimeMillis;
+          yield* sweep.pipe(Effect.andThen(follow));
+          while (true) {
+            yield* Queue.clear(activeCiWakeup);
+            const now = yield* Clock.currentTimeMillis;
+            const nextSweepAt = lastSweepAt + SWEEP_MS;
+            const waitMs = Math.max(0, Math.min(nextSweepAt, nextActiveCiPollAt()) - now);
+            if (waitMs > 0) {
+              yield* Queue.take(activeCiWakeup).pipe(
+                Effect.timeoutOrElse({ duration: waitMs, orElse: () => Effect.void }),
+              );
+            }
+            const after = yield* Clock.currentTimeMillis;
+            if (after >= nextSweepAt) {
+              lastSweepAt = after;
+              yield* sweep.pipe(Effect.andThen(follow));
+            } else {
+              const due = dueActiveCiPullRequests(after);
+              if (due.length > 0) {
+                yield* Effect.forEach(due, readOnChange, { discard: true });
+              }
+            }
+          }
+        }).pipe(Effect.catchCause(logFailure("pull request watch scheduler failed", {}))),
+      );
+    } else {
+      yield* forkParked(
+        sweep.pipe(
+          Effect.andThen(follow),
+          Effect.repeat(Schedule.spaced(`${SWEEP_MINUTES} minutes`)),
+          Effect.asVoid,
+        ),
+      );
+    }
   });
 
   return { start, sweep } satisfies PullRequestWatchReactor["Service"];

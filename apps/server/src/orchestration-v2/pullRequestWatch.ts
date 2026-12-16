@@ -3,6 +3,7 @@ import type {
   PullRequestCheck,
   PullRequestComment,
   PullRequestDetail,
+  PullRequestReviewDecision,
   ThreadPullRequestWatch,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -27,12 +28,15 @@ export type PullRequestWatchChange =
   | { readonly kind: "no-checks"; readonly minutes: number }
   | { readonly kind: "conflicting" }
   | { readonly kind: "needs-rebase" }
-  | { readonly kind: "merge-queue-removed"; readonly reason: string | null };
+  | { readonly kind: "merge-queue-removed"; readonly reason: string | null }
+  | { readonly kind: "ready-for-review" }
+  | { readonly kind: "stale-ready"; readonly readyForReviewAt: string | null };
 
 export interface PullRequestWatchReport {
   readonly changes: ReadonlyArray<PullRequestWatchChange>;
   readonly next: ThreadPullRequestWatch;
   readonly exhausted: boolean;
+  readonly nextStage?: "start-review" | "safe-merge" | "fix-ci";
 }
 
 const isFailedCheck = (check: PullRequestCheck) =>
@@ -362,6 +366,176 @@ export function evaluatePullRequestWatch(
   };
 }
 
+export function evaluatePullRequestWatchFastWake(
+  watch: ThreadPullRequestWatch,
+  detail: Pick<
+    PullRequestDetail,
+    | "capabilities"
+    | "headSha"
+    | "checks"
+    | "mergeability"
+    | "viewer"
+    | "author"
+    | "rebaseRequired"
+    | "mergeQueueRemoval"
+    | "isDraft"
+    | "updatedAt"
+  >,
+  remarks: ReadonlyArray<PullRequestComment> | null,
+  now: number,
+  reviewDecision: PullRequestReviewDecision | null,
+): PullRequestWatchReport {
+  const baseReport = evaluatePullRequestWatch(watch, detail, remarks, now);
+  return applyFastWakeEvaluation(watch, detail, baseReport, reviewDecision);
+}
+
+const FAST_WAKE_DEDUP_LIMIT = 32;
+
+function applyFastWakeEvaluation(
+  watch: ThreadPullRequestWatch,
+  detail: Pick<PullRequestDetail, "headSha" | "checks" | "mergeability" | "rebaseRequired"> & {
+    readonly isDraft?: PullRequestDetail["isDraft"];
+    readonly updatedAt?: PullRequestDetail["updatedAt"];
+  },
+  baseReport: PullRequestWatchReport,
+  reviewDecision: PullRequestReviewDecision | null,
+): PullRequestWatchReport {
+  const prevFastWake = watch.fastWake;
+  const delivered = new Set(prevFastWake?.deliveredTransitions ?? []);
+  const headSha = baseReport.next.headSha;
+  const headMoved = watch.headSha !== null && headSha !== watch.headSha;
+  const headKey = headSha ?? "unknown";
+  const isDraft = detail.isDraft ?? prevFastWake?.isDraft;
+  const wasDraft = prevFastWake?.isDraft;
+  const becameReady = wasDraft === true && isDraft === false;
+  const readyForReviewAt = headMoved
+    ? becameReady
+      ? (detail.updatedAt ?? null)
+      : null
+    : becameReady
+      ? (detail.updatedAt ?? null)
+      : isDraft === true
+        ? null
+        : (prevFastWake?.readyForReviewAt ?? null);
+
+  const unread = detail.checks.some((check) => check.placeholder === true);
+  const checks = detail.checks.filter((check) => check.placeholder !== true);
+  const failed = checks.filter(isFailedCheck);
+  const successful = checks.filter((check) => check.status === "success");
+  const hasPending = checks.some((check) => check.status === "pending");
+  const awaitingApproval = baseReport.next.awaitingApproval ?? [];
+  const hasSuccess = successful.length > 0;
+  const readyMs = readyForReviewAt !== null ? Date.parse(readyForReviewAt) : Number.NaN;
+  const hasFreshSuccessAfterReady =
+    readyForReviewAt === null || Number.isNaN(readyMs)
+      ? hasSuccess
+      : successful.some((check) => {
+          if (check.completedAt !== undefined) {
+            const completedMs = Date.parse(check.completedAt);
+            if (!Number.isNaN(completedMs)) return completedMs > readyMs;
+          }
+          // Without a completion timestamp, only treat as fresh if it was not already passing before ready.
+          return !becameReady && !watch.passedChecks.includes(check.name);
+        });
+
+  const checkKinds = new Set([
+    "checks-failed",
+    "checks-passed",
+    "checks-finished",
+    "checks-awaiting-approval",
+    "no-checks",
+  ]);
+  const changes: Array<PullRequestWatchChange> = baseReport.changes.filter(
+    (change) => !checkKinds.has(change.kind),
+  );
+
+  if (becameReady) {
+    const key = `ready-for-review:${headKey}:${readyForReviewAt ?? ""}`;
+    if (!delivered.has(key)) {
+      changes.push({ kind: "ready-for-review" });
+      delivered.add(key);
+    }
+  }
+
+  const complete =
+    detail.headSha !== undefined &&
+    checks.length > 0 &&
+    !unread &&
+    !hasPending &&
+    (failed.length > 0 || awaitingApproval.length === 0);
+  if (complete) {
+    if (failed.length > 0) {
+      const failedSig = [...new Set(failed.map((check) => check.name))].toSorted().join(",");
+      const key = `checks-finished:${headKey}:${failedSig}`;
+      if (!delivered.has(key)) {
+        changes.push({
+          kind: "checks-finished",
+          passed: successful.length,
+          failing: failed,
+        });
+        delivered.add(key);
+      }
+    } else if (hasSuccess && (isDraft === true || hasFreshSuccessAfterReady)) {
+      const key =
+        readyForReviewAt !== null && isDraft === false
+          ? `checks-passed:${headKey}:post-ready:${readyForReviewAt}`
+          : `checks-passed:${headKey}`;
+      if (!delivered.has(key)) {
+        changes.push({ kind: "checks-passed", count: checks.length, required: false });
+        delivered.add(key);
+      }
+    }
+  }
+
+  // Informational only: ready PR with no successful check after ready_for_review and nothing pending.
+  const staleReady =
+    isDraft === false &&
+    !unread &&
+    !hasPending &&
+    failed.length === 0 &&
+    awaitingApproval.length === 0 &&
+    ((readyForReviewAt !== null && !hasFreshSuccessAfterReady) ||
+      (checks.length > 0 && !hasSuccess));
+  if (staleReady) {
+    const key = `stale-ready:${headKey}:${readyForReviewAt ?? "no-success"}`;
+    if (!delivered.has(key)) {
+      changes.push({ kind: "stale-ready", readyForReviewAt });
+      delivered.add(key);
+    }
+  }
+
+  const nextStage: PullRequestWatchReport["nextStage"] = changes.some(
+    (change) => change.kind === "checks-finished",
+  )
+    ? "fix-ci"
+    : changes.some((change) => change.kind === "checks-passed")
+      ? detail.mergeability === "conflicting" || detail.rebaseRequired === true
+        ? "fix-ci"
+        : isDraft === false && reviewDecision === "approved"
+          ? "safe-merge"
+          : "start-review"
+      : undefined;
+
+  const commentsOnly = changes.length > 0 && changes.every((change) => change.kind === "remarks");
+  const progress = headMoved || (changes.length > 0 && !commentsOnly);
+  const wakes = (progress ? 0 : watch.wakes) + (commentsOnly ? 1 : 0);
+
+  return {
+    changes,
+    ...(nextStage !== undefined ? { nextStage } : {}),
+    next: {
+      ...baseReport.next,
+      wakes,
+      fastWake: {
+        ...(isDraft !== undefined ? { isDraft } : {}),
+        ...(readyForReviewAt !== null ? { readyForReviewAt } : {}),
+        deliveredTransitions: [...delivered].slice(-FAST_WAKE_DEDUP_LIMIT),
+      },
+    },
+    exhausted: commentsOnly && wakes >= PULL_REQUEST_WATCH_WAKE_LIMIT,
+  };
+}
+
 // GitHub renders these, so in a remark's prose they are presentation, not what the reviewer said.
 // Lowercase only: `Promise<T>` is a type argument.
 const TAG_NAMES =
@@ -502,6 +676,14 @@ function changeLines(
       return [
         `- It was removed from the merge queue without merging${change.reason === null ? "" : `: ${change.reason}`}.`,
       ];
+    case "ready-for-review":
+      return [`- Pull request is now ready for review${context.commit}.`];
+    case "stale-ready":
+      return [
+        change.readyForReviewAt !== null
+          ? `- Informational: No successful check has completed after ready_for_review (${change.readyForReviewAt})${context.commit} and no checks are pending (informational only; no CI action taken).`
+          : `- Informational: Pull request is ready for review${context.commit} with no successful check and no checks pending (informational only; no CI action taken).`,
+      ];
   }
 }
 
@@ -515,6 +697,8 @@ const SUMMARY: Record<PullRequestWatchChange["kind"], string> = {
   conflicting: "merge conflict",
   "needs-rebase": "rebase required",
   "merge-queue-removed": "removed from merge queue",
+  "ready-for-review": "ready for review",
+  "stale-ready": "no fresh passing check (informational)",
 };
 
 const WATCHING_CLOSING =
@@ -596,6 +780,7 @@ export function pullRequestWatchMessage(input: {
   const text = [
     `Update on pull request #${input.number} (${input.url}), which T3 Code is watching for you:`,
     ...changes.flatMap((change) => changeLines(change, context)),
+    ...(input.report.nextStage !== undefined ? [`- Next stage: ${input.report.nextStage}.`] : []),
     "",
     exhausted
       ? `T3 Code stopped watching after ${PULL_REQUEST_WATCH_WAKE_LIMIT} comment-only updates in a row. Call watch_pull_request to watch it again.`

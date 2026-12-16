@@ -85,6 +85,18 @@ export const ThreadPullRequestKey = Schema.Struct({
 });
 export type ThreadPullRequestKey = typeof ThreadPullRequestKey.Type;
 
+const ThreadPullRequestWatchFastWake = Schema.Struct({
+  /** Last observed draft state, so `ready_for_review` transitions survive restarts. */
+  isDraft: Schema.optional(Schema.Boolean),
+  /** Host timestamp recorded when the PR transitioned from draft to ready on the current head. */
+  readyForReviewAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  /**
+   * Transition keys already delivered to this watch owner on the persisted head/PR
+   * so server restarts never re-deliver the same wake.
+   */
+  deliveredTransitions: Schema.Array(TrimmedNonEmptyString),
+});
+
 export const ThreadPullRequestWatch = Schema.Struct({
   startedAt: IsoDateTime,
   headSha: Schema.NullOr(TrimmedNonEmptyString),
@@ -133,6 +145,8 @@ export const ThreadPullRequestWatch = Schema.Struct({
   delegatedTaskId: Schema.optional(NodeId),
   /** Set on an ended watch when Stop cleared a watch that was still holding its task. */
   stopped: Schema.optional(Schema.Literal(true)),
+  /** Persisted baseline and delivery dedup state for `pr_watch_fast_wake`. Absent when off. */
+  fastWake: Schema.optional(ThreadPullRequestWatchFastWake),
 });
 export type ThreadPullRequestWatch = typeof ThreadPullRequestWatch.Type;
 

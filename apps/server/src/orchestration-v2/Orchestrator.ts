@@ -6266,6 +6266,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                         ...(existing.endedWatch?.checksAwaitedSince !== undefined && {
                           checksAwaitedSince: existing.endedWatch.checksAwaitedSince,
                         }),
+                        ...(existing.endedWatch?.fastWake !== undefined && {
+                          fastWake: existing.endedWatch.fastWake,
+                        }),
                         remarksThrough: startedAt,
                         remarkIds: [],
                         wakes: 0,
