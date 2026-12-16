@@ -934,6 +934,10 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       readonly status: number;
       readonly percent: number;
     }>;
+    readonly onWorkspaceUsageRequest?: () => Effect.Effect<{
+      readonly status: number;
+      readonly body?: unknown;
+    }>;
   }) =>
     Effect.gen(function* () {
       const counts = {
@@ -994,10 +998,21 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         const path = new URL(request.url).pathname;
         if (path === "/api/experimental/usage/limits") {
           counts.workspaceUsageReads += 1;
-          return Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              Response.json({ location: { directory: "/work" }, data: null }),
+          return (
+            options?.onWorkspaceUsageRequest
+              ? options.onWorkspaceUsageRequest()
+              : Effect.succeed({
+                  status: 200,
+                  body: { location: { directory: "/work" }, data: null },
+                })
+          ).pipe(
+            Effect.map(({ status, body }) =>
+              HttpClientResponse.fromWeb(
+                request,
+                status === 200
+                  ? Response.json(body ?? { location: { directory: "/work" }, data: null })
+                  : Response.json(body ?? { message: "workspace error" }, { status }),
+              ),
             ),
           );
         }
@@ -1274,6 +1289,48 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         );
         yield* TestClock.adjust("30 minutes");
         assert.strictEqual(zenOnly.counts.goUsageReads, 1);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "keeps headless Go usage ticks running after a temporary workspace usage HTTP 500",
+    () =>
+      Effect.gen(function* () {
+        let workspaceResponse: { readonly status: number; readonly body?: unknown } = {
+          status: 200,
+          body: { location: { directory: "/work" }, data: null },
+        };
+        let goPercent = 10;
+        const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-workspace-500",
+          onWorkspaceUsageRequest: () => Effect.sync(() => workspaceResponse),
+          onGoUsageRequest: () => Effect.sync(() => ({ status: 200, percent: goPercent })),
+        });
+        yield* TestClock.adjust("5 seconds");
+        const initial = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(initial.status, "ready");
+        assert.strictEqual(counts.goUsageReads, 1);
+        assert.strictEqual(counts.workspaceUsageReads, 1);
+
+        workspaceResponse = { status: 500, body: { message: "temporary workspace error" } };
+        yield* instance.snapshot.refreshUsage!();
+        assert.strictEqual(counts.workspaceUsageReads, 2);
+        const afterWorkspaceError = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(
+          afterWorkspaceError.usageLimits?.checkedAt,
+          initial.usageLimits?.checkedAt,
+        );
+        assert.strictEqual(afterWorkspaceError.usageLimits?.unavailable, undefined);
+
+        goPercent = 42;
+        yield* TestClock.adjust("40 minutes");
+        assert.strictEqual(counts.goUsageReads, 5);
+        const afterTicks = yield* instance.snapshot.getSnapshot;
+        assert.isAbove(
+          Date.parse(afterTicks.usageLimits!.checkedAt),
+          Date.parse(initial.usageLimits!.checkedAt),
+        );
+        assert.strictEqual(afterTicks.usageLimits?.windows[0]?.usedPercent, 42);
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
