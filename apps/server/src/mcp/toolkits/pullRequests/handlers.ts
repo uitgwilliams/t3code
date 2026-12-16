@@ -20,6 +20,7 @@ import {
   type ThreadPullRequestLink,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -79,6 +80,7 @@ import {
   PullRequestsToolkit,
   type ThreadPullRequestEntry,
   alreadyEndedWatchNext,
+  CHECKS_ALREADY_PASSED_FAST_WAKE_WATCH_NEXT,
   CHECKS_ALREADY_PASSED_WATCH_NEXT,
   snoozedUnwatchNext,
   CHILD_PULL_REQUEST_REPORT_NEXT,
@@ -442,6 +444,8 @@ const make = Effect.gen(function* () {
 
   const projects = yield* ProjectService.ProjectService;
   const random = yield* SecureRandom.SecureRandom;
+  const flags = yield* FeatureFlags.FeatureFlags;
+  const fastWake = flags.prWatchFastWake;
   // The administrator's limit, fixed for the server's life as it is where turns start.
   const maxRuntimeMode = (yield* ServerSettings.ServerSettingsService).managedPolicy?.limits
     ?.maxRuntimeMode;
@@ -545,7 +549,12 @@ const make = Effect.gen(function* () {
           result.state !== undefined
             ? { ...result, next: alreadyEndedWatchNext(result.state) }
             : result.checksState === "passing"
-              ? { ...result, next: CHECKS_ALREADY_PASSED_WATCH_NEXT }
+              ? {
+                  ...result,
+                  next: fastWake
+                    ? CHECKS_ALREADY_PASSED_FAST_WAKE_WATCH_NEXT
+                    : CHECKS_ALREADY_PASSED_WATCH_NEXT,
+                }
               : result.snoozedUntil !== undefined
                 ? { ...result, next: snoozedUnwatchNext(result.snoozedUntil) }
                 : result,

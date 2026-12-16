@@ -1370,6 +1370,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
 
         let state: PullRequestDetail["state"] = "open";
         let isDraft = true;
+        let readyForReviewAt: string | undefined;
         let headSha = "aaa1111111";
         let updatedAt = "2026-10-02T12:00:00.000Z";
         let mergeCommitSha: string | undefined;
@@ -1386,6 +1387,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
                 ...watchedPullRequestDetail({ projectId, number: 202, at: updatedAt }),
                 state,
                 isDraft,
+                ...(readyForReviewAt !== undefined ? { readyForReviewAt } : {}),
                 headSha,
                 updatedAt,
                 checks,
@@ -1413,6 +1415,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         // Server restarts after PR moved draft -> ready with only a pre-ready passing check
         // and nothing pending: missed ready_for_review + informational stale notice, no CI action.
         isDraft = false;
+        readyForReviewAt = "2026-10-02T12:30:00.000Z";
         updatedAt = "2026-10-02T12:30:00.000Z";
         checks = [
           {
@@ -1916,6 +1919,477 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
             watching: false,
           });
         }
+      }),
+  );
+
+  it.effect(
+    "preserves fastWake history across flag off -> on toggle so unchanged green does not re-wake",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("pr-watch-fast-toggle-project");
+        const threadId = ThreadId.make("pr-watch-fast-toggle-thread");
+        yield* seedProject({
+          projectId,
+          title: "Fast toggle",
+          workspaceRoot: "/workspace/fast-toggle",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("pr-watch-fast-toggle-create"),
+          threadId,
+          projectId,
+          title: "Fast toggle",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const key = { host: "github.com", repository: "pingdotgg/t3code", number: 230 };
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("pr-watch-fast-toggle-watch"),
+          threadId,
+          ...key,
+          watching: true,
+          link: { url: "https://github.com/pingdotgg/t3code/pull/230", source: "agent" },
+        });
+        const source = layerWatchSource({
+          detail: () =>
+            Effect.succeed({
+              ...watchedPullRequestDetail({
+                projectId,
+                number: 230,
+                at: "2026-10-02T12:00:00.000Z",
+              }),
+              headSha: "toggle11111",
+              checks: [{ name: "ci", status: "success", description: null, url: null }],
+            }),
+        });
+        const makeReactor = (prWatchFastWake: boolean) =>
+          PullRequestWatchReactor.makeFromSource.pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                NodeServices.layer,
+                NodeCrypto.layer,
+                FeatureFlags.layerTest({ prWatchFastWake }),
+                source,
+              ),
+            ),
+          );
+        const wakes = Effect.map(
+          orchestrator.getThreadRecords(threadId, ["messages"]),
+          ({ messages }) => messages.filter((message) => message.notification != null),
+        );
+
+        const rOn1 = yield* makeReactor(true);
+        yield* rOn1.sweep;
+        yield* worker.drain();
+        assert.lengthOf(yield* wakes, 1);
+
+        // Turn flag off and sweep unchanged green PR.
+        const rOff = yield* makeReactor(false);
+        yield* rOff.sweep;
+        yield* worker.drain();
+        assert.lengthOf(yield* wakes, 1);
+
+        // Re-enable flag and sweep unchanged green PR: must not re-wake.
+        const rOn2 = yield* makeReactor(true);
+        yield* rOn2.sweep;
+        yield* worker.drain();
+        assert.lengthOf(yield* wakes, 1);
+
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("pr-watch-fast-toggle-unwatch"),
+          threadId,
+          ...key,
+          watching: false,
+        });
+      }),
+  );
+
+  it.effect(
+    "batches all due active-CI PRs in one 30s pass so a slow host read does not delay later PRs",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projectId = ProjectId.make("pr-watch-fast-batch-project");
+        const slowThreadId = ThreadId.make("pr-watch-fast-batch-slow");
+        const fastThreadId = ThreadId.make("pr-watch-fast-batch-fast");
+        yield* seedProject({
+          projectId,
+          title: "Fast batch",
+          workspaceRoot: "/workspace/fast-batch",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        for (const [threadId, number] of [
+          [slowThreadId, 240],
+          [fastThreadId, 241],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}-create`),
+            threadId,
+            projectId,
+            title: `Batch ${number}`,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}-watch`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number,
+            watching: true,
+            link: { url: `https://github.com/pingdotgg/t3code/pull/${number}`, source: "agent" },
+          });
+        }
+
+        let initialDone = false;
+        const initialReads = yield* Queue.unbounded<number>();
+        const pollFingerprints = new Set<number>();
+        let firstDetailNumber: number | null = null;
+        const firstDetailStarted = yield* Deferred.make<number>();
+        const releaseFirstDetail = yield* Deferred.make<void>();
+        const wokenThreads = yield* Queue.unbounded<ThreadId>();
+        yield* Effect.forkScoped(
+          Stream.runForEach(orchestrator.streamDomainEventsFrom(0), (event) =>
+            (event.threadId === slowThreadId || event.threadId === fastThreadId) &&
+            event.type === "message.updated"
+              ? Queue.offer(wokenThreads, event.threadId).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+        );
+
+        const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              FeatureFlags.layerTest({ prWatchFastWake: true }),
+              layerWatchSource({
+                watchFingerprint: (ref) => {
+                  if (ref.projectId === projectId && initialDone) {
+                    pollFingerprints.add(ref.number);
+                  }
+                  return Effect.succeed({
+                    status: initialDone
+                      ? `OPEN ready head-${ref.number} done`
+                      : `OPEN ready head-${ref.number} pending`,
+                    remarks: "0  0  0",
+                    coversDetail: true,
+                  });
+                },
+                detail: (ref) => {
+                  if (ref.projectId !== projectId) {
+                    return Effect.succeed(
+                      watchedPullRequestDetail({
+                        projectId: ref.projectId,
+                        number: ref.number,
+                        at: "2026-10-02T12:00:00.000Z",
+                      }),
+                    );
+                  }
+                  if (!initialDone) {
+                    return Queue.offer(initialReads, ref.number).pipe(
+                      Effect.as({
+                        ...watchedPullRequestDetail({
+                          projectId,
+                          number: ref.number,
+                          at: "2026-10-02T12:00:00.000Z",
+                        }),
+                        headSha: `head-${ref.number}`,
+                        checks: [
+                          { name: "ci", status: "pending" as const, description: null, url: null },
+                        ],
+                      }),
+                    );
+                  }
+                  if (firstDetailNumber === null) {
+                    firstDetailNumber = ref.number;
+                    return Deferred.succeed(firstDetailStarted, ref.number).pipe(
+                      Effect.andThen(Deferred.await(releaseFirstDetail)),
+                      Effect.as({
+                        ...watchedPullRequestDetail({
+                          projectId,
+                          number: ref.number,
+                          at: "2026-10-02T12:00:30.000Z",
+                        }),
+                        headSha: `head-${ref.number}`,
+                        checks: [
+                          { name: "ci", status: "pending" as const, description: null, url: null },
+                        ],
+                      }),
+                    );
+                  }
+                  return Effect.succeed({
+                    ...watchedPullRequestDetail({
+                      projectId,
+                      number: ref.number,
+                      at: "2026-10-02T12:00:30.000Z",
+                    }),
+                    headSha: `head-${ref.number}`,
+                    checks: [
+                      { name: "ci", status: "success" as const, description: null, url: null },
+                    ],
+                  });
+                },
+              }),
+            ),
+          ),
+        );
+
+        yield* reactor.start();
+        assert.deepEqual(
+          [yield* Queue.take(initialReads), yield* Queue.take(initialReads)].toSorted(),
+          [240, 241],
+        );
+        initialDone = true;
+
+        // At +30s both PRs are due in one pass: both fingerprints run together, and whichever PR
+        // reads second wakes its owner while the first PR's slow host read is still blocked.
+        yield* TestClock.adjust("30 seconds");
+        const blockedNumber = yield* Deferred.await(firstDetailStarted);
+        const wokenThread = yield* Queue.take(wokenThreads);
+        assert.deepEqual([...pollFingerprints].toSorted(), [240, 241]);
+        assert.equal(wokenThread, blockedNumber === 240 ? fastThreadId : slowThreadId);
+        yield* Deferred.succeed(releaseFirstDetail, undefined);
+
+        for (const [threadId, number] of [
+          [slowThreadId, 240],
+          [fastThreadId, 241],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}-unwatch`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number,
+            watching: false,
+          });
+        }
+      }),
+  );
+
+  it.effect(
+    "does not recommend safe-merge from a cached snapshot reviewDecision without head SHA verification",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("pr-watch-fast-review-project");
+        const threadId = ThreadId.make("pr-watch-fast-review-thread");
+        yield* seedProject({
+          projectId,
+          title: "Fast review",
+          workspaceRoot: "/workspace/fast-review",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("pr-watch-fast-review-create"),
+          threadId,
+          projectId,
+          title: "Fast review",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const key = { host: "github.com", repository: "pingdotgg/t3code", number: 250 };
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("pr-watch-fast-review-watch"),
+          threadId,
+          ...key,
+          watching: true,
+          link: { url: "https://github.com/pingdotgg/t3code/pull/250", source: "agent" },
+        });
+        // Cached snapshot carries reviewDecision="approved" from an earlier commit (no headSha).
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-link.sync",
+          commandId: CommandId.make("pr-watch-fast-review-sync"),
+          threadId,
+          ...key,
+          snapshot: {
+            state: "open",
+            title: "PR 250",
+            headBranch: "feat/review",
+            baseBranch: "main",
+            isDraft: false,
+            updatedAt: "2026-10-02T11:00:00.000Z",
+            syncedAt: "2026-10-02T11:00:00.000Z",
+            reviewDecision: "approved",
+          },
+          stack: null,
+        });
+
+        const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              FeatureFlags.layerTest({ prWatchFastWake: true }),
+              layerWatchSource({
+                detail: () =>
+                  Effect.succeed({
+                    ...watchedPullRequestDetail({
+                      projectId,
+                      number: 250,
+                      at: "2026-10-02T12:00:00.000Z",
+                    }),
+                    isDraft: false,
+                    headSha: "newhead9999",
+                    checks: [{ name: "ci", status: "success", description: null, url: null }],
+                  }),
+              }),
+            ),
+          ),
+        );
+        yield* reactor.sweep;
+        yield* worker.drain();
+
+        const wakes = (yield* orchestrator.getThreadRecords(threadId, [
+          "messages",
+        ])).messages.filter((message) => message.notification != null);
+        assert.lengthOf(wakes, 1);
+        assert.notInclude(wakes[0]!.text, "safe-merge");
+        assert.include(wakes[0]!.text, "Next stage: start-review");
+        assert.include(wakes[0]!.text.toLowerCase(), "review state");
+        assert.include(wakes[0]!.text.toLowerCase(), "pending");
+
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("pr-watch-fast-review-unwatch"),
+          threadId,
+          ...key,
+          watching: false,
+        });
+      }),
+  );
+
+  it.effect(
+    "reads detail and wakes owner immediately when a quiet draft PR's fingerprint moves draft -> ready",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("pr-watch-fast-draft-fp-project");
+        const threadId = ThreadId.make("pr-watch-fast-draft-fp-thread");
+        yield* seedProject({
+          projectId,
+          title: "Fast draft fp",
+          workspaceRoot: "/workspace/fast-draft-fp",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("pr-watch-fast-draft-fp-create"),
+          threadId,
+          projectId,
+          title: "Fast draft fp",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const key = { host: "github.com", repository: "pingdotgg/t3code", number: 255 };
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("pr-watch-fast-draft-fp-watch"),
+          threadId,
+          ...key,
+          watching: true,
+          link: { url: "https://github.com/pingdotgg/t3code/pull/255", source: "agent" },
+        });
+
+        let isDraft = true;
+        const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              FeatureFlags.layerTest({ prWatchFastWake: true }),
+              layerWatchSource({
+                watchFingerprint: () =>
+                  Effect.sync(() => ({
+                    status: `OPEN ${isDraft ? "draft" : "ready"} MERGEABLE draftfp1111 SUCCESS:1  0`,
+                    remarks: "0  0  0",
+                    coversDetail: true,
+                  })),
+                detail: () =>
+                  Effect.sync(() => ({
+                    ...watchedPullRequestDetail({
+                      projectId,
+                      number: 255,
+                      at: "2026-10-02T12:00:00.000Z",
+                    }),
+                    isDraft,
+                    ...(!isDraft ? { readyForReviewAt: "2026-10-02T12:05:00.000Z" } : {}),
+                    headSha: "draftfp1111",
+                    checks: [
+                      {
+                        name: "ci",
+                        status: "success" as const,
+                        description: null,
+                        url: null,
+                        completedAt: "2026-10-02T12:00:00.000Z",
+                      },
+                    ],
+                  })),
+              }),
+            ),
+          ),
+        );
+        const wakes = Effect.map(
+          orchestrator.getThreadRecords(threadId, ["messages"]),
+          ({ messages }) => messages.filter((message) => message.notification != null),
+        );
+
+        yield* reactor.sweep;
+        yield* worker.drain();
+        assert.lengthOf(yield* wakes, 1);
+
+        // Quiet draft becomes ready with no new comments or checks; fingerprint changes so sweep reads detail now.
+        isDraft = false;
+        yield* TestClock.adjust("2 minutes");
+        yield* reactor.sweep;
+        yield* worker.drain();
+        const afterReady = yield* wakes;
+        assert.lengthOf(afterReady, 2);
+        assert.include(afterReady[1]!.notification?.summary ?? "", "ready for review");
+
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("pr-watch-fast-draft-fp-unwatch"),
+          threadId,
+          ...key,
+          watching: false,
+        });
       }),
   );
 });

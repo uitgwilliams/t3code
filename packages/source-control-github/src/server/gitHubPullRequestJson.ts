@@ -1215,6 +1215,7 @@ export function toPullRequestWatchFingerprint(
   return {
     status: [
       pr.state,
+      pr.isDraft ? "draft" : "ready",
       pr.mergeable,
       pr.headRefOid,
       stateCounts(contexts?.checkRunCountsByState ?? null),
@@ -1233,6 +1234,7 @@ export function toPullRequestWatchFingerprint(
 
 export interface GitHubPullRequestCore extends GitHubPullRequestDetail {
   readonly mergeQueueRemoval?: PullRequestMergeQueueRemoval;
+  readonly readyForReviewAt?: string;
   readonly maintainerCanModify: boolean;
   readonly canEditMaintainerEdits: boolean;
   readonly mergeCommitSha?: string | null;
@@ -1255,6 +1257,11 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
   if (repository == null || pr == null) return null;
   const contexts = nodesOf(pr.commits)[0]?.commit.statusCheckRollup?.contexts;
   const removal = nodesOf(pr.mergeQueueRemovals).at(-1);
+  const readyEvent = nodesOf(pr.readyForReviewEvents).at(-1);
+  const readyForReviewAt =
+    !pr.isDraft && readyEvent !== undefined && "createdAt" in readyEvent
+      ? trimmed(readyEvent.createdAt)
+      : null;
   return {
     ...(removal === undefined || !("id" in removal)
       ? {}
@@ -1265,6 +1272,7 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
             reason: trimmed(removal.reason),
           },
         }),
+    ...(readyForReviewAt === null ? {} : { readyForReviewAt }),
     reviewRequestTeams: nodesOf(pr.reviewRequests).flatMap(
       ({ requestedReviewer }) => toRequestedTeam(requestedReviewer) ?? [],
     ),

@@ -88,13 +88,14 @@ export type ThreadPullRequestKey = typeof ThreadPullRequestKey.Type;
 const ThreadPullRequestWatchFastWake = Schema.Struct({
   /** Last observed draft state, so `ready_for_review` transitions survive restarts. */
   isDraft: Schema.optional(Schema.Boolean),
-  /** Host timestamp recorded when the PR transitioned from draft to ready on the current head. */
+  /** Host timestamp of the latest `ready_for_review` event while not draft. */
   readyForReviewAt: Schema.optional(Schema.NullOr(IsoDateTime)),
-  /**
-   * Transition keys already delivered to this watch owner on the persisted head/PR
-   * so server restarts never re-deliver the same wake.
-   */
-  deliveredTransitions: Schema.Array(TrimmedNonEmptyString),
+  /** Head SHA of the last delivered check or stale-ready outcome. */
+  deliveredCheckHeadSha: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  /** Last delivered check or stale-ready state on `deliveredCheckHeadSha`. */
+  deliveredCheckState: Schema.optional(TrimmedNonEmptyString),
+  /** Last delivered terminal state (`merged:...` or `closed:...`); cleared if reopened. */
+  deliveredTerminalState: Schema.optional(TrimmedNonEmptyString),
 });
 
 export const ThreadPullRequestWatch = Schema.Struct({

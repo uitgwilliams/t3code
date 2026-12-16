@@ -500,6 +500,7 @@ describe("pull request detail decoding", () => {
             headRef: null,
             author: null,
             autoMergeRequest: null,
+            readyForReviewEvents: { nodes: [] },
             isInMergeQueue: false,
             mergeQueueEntry: null,
             viewerCanUpdate: true,
@@ -687,6 +688,24 @@ describe("pull request detail decoding", () => {
     });
     expect(detailOf([], { mergeQueueRemovals: { nodes: [] } }).mergeQueueRemoval).toBeUndefined();
     expect(detailOf([]).mergeQueueRemoval).toBeUndefined();
+  });
+
+  it("reads the latest readyForReviewAt timestamp only when the PR is not draft", () => {
+    const readyEvent = {
+      __typename: "ReadyForReviewEvent",
+      createdAt: "2026-07-05T12:10:00Z",
+    };
+    expect(
+      detailOf([], { isDraft: false, readyForReviewEvents: { nodes: [readyEvent] } })
+        .readyForReviewAt,
+    ).toBe("2026-07-05T12:10:00Z");
+    expect(
+      detailOf([], { isDraft: true, readyForReviewEvents: { nodes: [readyEvent] } })
+        .readyForReviewAt,
+    ).toBeUndefined();
+    expect(
+      detailOf([], { isDraft: false, readyForReviewEvents: { nodes: [] } }).readyForReviewAt,
+    ).toBeUndefined();
   });
 
   it("shows a re-running check once, as the run that is happening now", () => {
@@ -1392,8 +1411,9 @@ describe("repository references", () => {
 });
 
 describe("pull request watch fingerprints", () => {
-  it("moves status with checks and queue removals, and remarks with comments, not across", () => {
+  it("moves status with checks, draft state and queue removals, and remarks with comments, not across", () => {
     const pullRequest = (input: {
+      readonly isDraft?: boolean;
       readonly running: number;
       readonly failed: number;
       readonly commentEditedAt: string | null;
@@ -1402,6 +1422,7 @@ describe("pull request watch fingerprints", () => {
       readonly timelineItems: number;
     }) => ({
       state: "OPEN",
+      isDraft: input.isDraft ?? false,
       mergeable: "MERGEABLE",
       headRefOid: "abc123",
       comments: { totalCount: 1, nodes: [{ lastEditedAt: input.commentEditedAt }] },
@@ -1430,6 +1451,7 @@ describe("pull request watch fingerprints", () => {
     const fingerprint = (input: Parameters<typeof pullRequest>[0]) =>
       toPullRequestWatchFingerprint(decodeWatched(pullRequest(input)));
     const base = {
+      isDraft: true,
       running: 2,
       failed: 0,
       commentEditedAt: null,
@@ -1438,10 +1460,13 @@ describe("pull request watch fingerprints", () => {
       timelineItems: 3,
     };
     const before = fingerprint(base);
+    const markedReady = fingerprint({ ...base, isDraft: false });
     const checkFinished = fingerprint({ ...base, running: 1, failed: 1 });
     const summaryEdited = fingerprint({ ...base, commentEditedAt: "2026-10-05T23:47:43Z" });
     const replied = fingerprint({ ...base, reviews: 2 });
 
+    expect(markedReady.status).not.toBe(before.status);
+    expect(markedReady.remarks).toBe(before.remarks);
     expect(checkFinished.status).not.toBe(before.status);
     expect(checkFinished.remarks).toBe(before.remarks);
     expect(summaryEdited.remarks).not.toBe(before.remarks);

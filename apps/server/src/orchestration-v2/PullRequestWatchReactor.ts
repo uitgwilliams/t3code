@@ -86,7 +86,6 @@ const SWEEP_MINUTES = 2;
 const SWEEP_MS = SWEEP_MINUTES * 60_000;
 /** Poll cadence for watched PRs with pending checks when `pr_watch_fast_wake` is on. */
 const ACTIVE_CI_POLL_MS = 30_000;
-const FAST_WAKE_DEDUP_LIMIT = 32;
 const READ_FAILURE_LIMIT = 8;
 /** Group reads in flight at once, inside the host's own request limit. */
 const GROUP_READS = 4;
@@ -252,7 +251,9 @@ function fastWakeEqual(
   return (
     left.isDraft === right.isDraft &&
     left.readyForReviewAt === right.readyForReviewAt &&
-    left.deliveredTransitions.join("\n") === right.deliveredTransitions.join("\n")
+    left.deliveredCheckHeadSha === right.deliveredCheckHeadSha &&
+    left.deliveredCheckState === right.deliveredCheckState &&
+    left.deliveredTerminalState === right.deliveredTerminalState
   );
 }
 
@@ -272,23 +273,25 @@ const terminalTransitionKey = (
     : `closed:${head}:${detail.closedAt ?? ""}`;
 };
 
-const withDeliveredTransition = (
+const withDeliveredTerminalState = (
   watch: ThreadPullRequestWatch,
-  key: string,
-): ThreadPullRequestWatch => {
-  const delivered = new Set(watch.fastWake?.deliveredTransitions ?? []);
-  delivered.add(key);
-  return {
-    ...watch,
-    fastWake: {
-      ...(watch.fastWake?.isDraft !== undefined ? { isDraft: watch.fastWake.isDraft } : {}),
-      ...(watch.fastWake?.readyForReviewAt !== undefined
-        ? { readyForReviewAt: watch.fastWake.readyForReviewAt }
-        : {}),
-      deliveredTransitions: [...delivered].slice(-FAST_WAKE_DEDUP_LIMIT),
-    },
-  };
-};
+  deliveredTerminalState: string,
+): ThreadPullRequestWatch => ({
+  ...watch,
+  fastWake: {
+    ...(watch.fastWake?.isDraft !== undefined ? { isDraft: watch.fastWake.isDraft } : {}),
+    ...(watch.fastWake?.readyForReviewAt !== undefined
+      ? { readyForReviewAt: watch.fastWake.readyForReviewAt }
+      : {}),
+    ...(watch.fastWake?.deliveredCheckHeadSha !== undefined
+      ? { deliveredCheckHeadSha: watch.fastWake.deliveredCheckHeadSha }
+      : {}),
+    ...(watch.fastWake?.deliveredCheckState !== undefined
+      ? { deliveredCheckState: watch.fastWake.deliveredCheckState }
+      : {}),
+    deliveredTerminalState,
+  },
+});
 
 function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatch): boolean {
   return (
@@ -676,8 +679,8 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     }
     if (fastWake) {
       const key = terminalTransitionKey(target, detail);
-      const endedWatch = withDeliveredTransition(target.watch, key);
-      if (target.watch.fastWake?.deliveredTransitions.includes(key)) {
+      const endedWatch = withDeliveredTerminalState(target.watch, key);
+      if (target.watch.fastWake?.deliveredTerminalState === key) {
         return record(target, null, undefined, endedWatch).pipe(
           Effect.tap(() => ended(target, reason)),
         );
@@ -896,14 +899,9 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       }
     }
     yield* eachTarget(group, (target) => {
+      // Cached link snapshots carry no head SHA, so approval cannot be verified for detail.headSha.
       const report = fastWake
-        ? evaluatePullRequestWatchFastWake(
-            target.watch,
-            detail,
-            remarks,
-            now,
-            target.link.snapshot?.reviewDecision ?? null,
-          )
+        ? evaluatePullRequestWatchFastWake(target.watch, detail, remarks, now, null)
         : evaluatePullRequestWatch(target.watch, detail, remarks, now);
       if (report.changes.length > 0) {
         const wake = {
@@ -943,15 +941,15 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     });
   });
 
-  /** Every watch, or with `changed`, only that pull request's after its host reported a change. */
+  /** Every watch, or with `changed`, only those pull requests' after a change or active-CI poll. */
   // The sweep and change reads each name their own span.
-  const pass = Effect.fnUntraced(function* (changed: string | undefined) {
+  const pass = Effect.fnUntraced(function* (changed: ReadonlySet<string> | undefined) {
     held = [];
     const threads = yield* projections.getThreadsWithPullRequests();
     const targets = threads.flatMap((thread) =>
       visibleThreadPullRequests(thread.pullRequests ?? []).flatMap((link) =>
         link.watch === undefined ||
-        (changed !== undefined && threadPullRequestKeyOf(link) !== changed)
+        (changed !== undefined && !changed.has(threadPullRequestKeyOf(link)))
           ? []
           : [{ thread, link, watch: link.watch }],
       ),
@@ -1050,11 +1048,19 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     Effect.withSpan("PullRequestWatchReactor.sweep"),
   );
 
-  const readOnChange = (pullRequest: string) =>
-    pass(pullRequest).pipe(
-      Effect.catchCause(logFailure("pull request watch change read failed", { pullRequest })),
-      Effect.withSpan("PullRequestWatchReactor.readOnChange"),
-    );
+  const readOnChanges = (pullRequestsToRead: ReadonlySet<string>) =>
+    pullRequestsToRead.size === 0
+      ? Effect.void
+      : pass(pullRequestsToRead).pipe(
+          Effect.catchCause(
+            logFailure("pull request watch change read failed", {
+              pullRequests: [...pullRequestsToRead],
+            }),
+          ),
+          Effect.withSpan("PullRequestWatchReactor.readOnChange"),
+        );
+
+  const readOnChange = (pullRequest: string) => readOnChanges(new Set([pullRequest]));
 
   // A full read, since an unchanged fingerprint or snapshot would otherwise skip the detail.
   const readThreadWatches = (threadId: ThreadId) =>
@@ -1172,7 +1178,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
             ? []
             : [threadPullRequestKeyOf(link)],
         );
-        return Effect.forEach(new Set(unread), readOnChange, { discard: true });
+        return readOnChanges(new Set(unread));
       }).pipe(Effect.catchCause(logFailure("pull request watch event stream failed", {}))),
     );
     const nextActiveCiPollAt = () => {
@@ -1215,7 +1221,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
             } else {
               const due = dueActiveCiPullRequests(after);
               if (due.length > 0) {
-                yield* Effect.forEach(due, readOnChange, { discard: true });
+                yield* readOnChanges(new Set(due));
               }
             }
           }

@@ -8,6 +8,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   PULL_REQUEST_WATCH_WAKE_LIMIT,
   evaluatePullRequestWatch as evaluate,
+  evaluatePullRequestWatchFastWake,
   pullRequestWatchMessage,
 } from "./pullRequestWatch.ts";
 
@@ -925,5 +926,186 @@ describe("evaluatePullRequestWatch", () => {
       anHourLater(watch({ awaitingBaseline: "all" }), detail({ checks: [] })).flat(),
       [],
     );
+  });
+
+  it("preserves persisted fastWake state when legacy evaluation runs with flag off", () => {
+    const fastWakeState = {
+      isDraft: false,
+      readyForReviewAt: "2026-10-02T12:10:00.000Z",
+      deliveredCheckHeadSha: "aaaaaaaaaa",
+      deliveredCheckState: "passed",
+    };
+    const next = evaluatePullRequestWatch(
+      watch({ headSha: "aaaaaaaaaa", passed: true, fastWake: fastWakeState }),
+      detail({ checks: [check("lint", "success")] }),
+      noRemarks,
+    ).next;
+    assert.deepEqual(next.fastWake, fastWakeState);
+  });
+});
+
+describe("evaluatePullRequestWatchFastWake", () => {
+  const fastDetail = (
+    overrides: Partial<Parameters<typeof evaluatePullRequestWatchFastWake>[1]> = {},
+  ): Parameters<typeof evaluatePullRequestWatchFastWake>[1] => ({
+    ...detail(),
+    isDraft: false,
+    ...overrides,
+  });
+
+  it("does not treat a title edit after CI passes as a stale ready_for_review", () => {
+    // Draft PR with pending CI at baseline.
+    const draft = evaluatePullRequestWatchFastWake(
+      watch(),
+      fastDetail({
+        isDraft: true,
+        checks: [check("ci", "pending")],
+      }),
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(draft.changes, []);
+
+    // Marked ready at 12:10, CI passes at 12:15, title edited later (updatedAt would be 12:20).
+    // Works both when host supplies real readyForReviewAt (12:10) and when it omits it.
+    for (const readyForReviewAt of ["2026-10-02T12:10:00.000Z", undefined] as const) {
+      const afterTitleEdit = evaluatePullRequestWatchFastWake(
+        draft.next,
+        fastDetail({
+          isDraft: false,
+          ...(readyForReviewAt !== undefined ? { readyForReviewAt } : {}),
+          checks: [
+            {
+              ...check("ci", "success"),
+              completedAt: "2026-10-02T12:15:00.000Z",
+            },
+          ],
+        }),
+        noRemarks,
+        0,
+        null,
+      );
+      assert.deepEqual(
+        afterTitleEdit.changes.map((c) => c.kind),
+        ["ready-for-review", "checks-passed"],
+      );
+      assert.equal(afterTitleEdit.nextStage, "start-review");
+    }
+
+    // Contrast: check completed at 12:00 BEFORE readyForReviewAt (12:10) IS stale.
+    const staleAfterReady = evaluatePullRequestWatchFastWake(
+      draft.next,
+      fastDetail({
+        isDraft: false,
+        readyForReviewAt: "2026-10-02T12:10:00.000Z",
+        checks: [
+          {
+            ...check("ci", "success"),
+            completedAt: "2026-10-02T12:00:00.000Z",
+          },
+        ],
+      }),
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      staleAfterReady.changes.map((c) => c.kind),
+      ["ready-for-review", "stale-ready"],
+    );
+    assert.isUndefined(staleAfterReady.nextStage);
+  });
+
+  it("delivers green -> failed -> green on the same head and does not re-wake after >32 transitions", () => {
+    const greenDetail = fastDetail({ checks: [check("ci", "success")] });
+    const firstGreen = evaluatePullRequestWatchFastWake(watch(), greenDetail, noRemarks, 0, null);
+    assert.deepEqual(
+      firstGreen.changes.map((c) => c.kind),
+      ["checks-passed"],
+    );
+
+    const failed = evaluatePullRequestWatchFastWake(
+      firstGreen.next,
+      fastDetail({ checks: [check("ci", "failure")] }),
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      failed.changes.map((c) => c.kind),
+      ["checks-finished"],
+    );
+
+    // Same head recovers from failed -> green: must wake again.
+    const recoveredGreen = evaluatePullRequestWatchFastWake(
+      failed.next,
+      greenDetail,
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      recoveredGreen.changes.map((c) => c.kind),
+      ["checks-passed"],
+    );
+
+    // After >32 distinct transitions, repeating an unchanged outcome must still stay quiet.
+    let current = recoveredGreen.next;
+    for (let i = 0; i < 40; i++) {
+      current = evaluatePullRequestWatchFastWake(
+        current,
+        fastDetail({ checks: [check(`ci-${i}`, "failure")] }),
+        noRemarks,
+        0,
+        null,
+      ).next;
+    }
+    const finalFail = fastDetail({ checks: [check("ci-39", "failure")] });
+    assert.deepEqual(
+      evaluatePullRequestWatchFastWake(current, finalFail, noRemarks, 0, null).changes,
+      [],
+    );
+  });
+
+  it("recommends safe-merge only when approval is verified for the current head and reports review state pending otherwise", () => {
+    const green = fastDetail({
+      headSha: "bbbbbbbbbb",
+      checks: [check("ci", "success")],
+    });
+    const verified = evaluatePullRequestWatchFastWake(watch(), green, noRemarks, 0, {
+      decision: "approved",
+      headSha: "bbbbbbbbbb",
+    });
+    assert.equal(verified.nextStage, "safe-merge");
+    assert.include(
+      pullRequestWatchMessage({
+        number: 1,
+        url: "https://github.com/o/r/pull/1",
+        baseBranch: "main",
+        headSha: "bbbbbbbbbb",
+        report: verified,
+      }).text,
+      "Next stage: safe-merge.",
+    );
+
+    for (const staleApproval of [
+      { decision: "approved" as const, headSha: "aaaaaaaaaa" },
+      { decision: "approved" as const, headSha: null },
+      null,
+    ]) {
+      const report = evaluatePullRequestWatchFastWake(watch(), green, noRemarks, 0, staleApproval);
+      assert.equal(report.nextStage, "start-review");
+      const text = pullRequestWatchMessage({
+        number: 1,
+        url: "https://github.com/o/r/pull/1",
+        baseBranch: "main",
+        headSha: "bbbbbbbbbb",
+        report,
+      }).text;
+      assert.notInclude(text, "safe-merge");
+      assert.include(text, "Next stage: start-review");
+      assert.include(text, "review state is pending");
+    }
   });
 });

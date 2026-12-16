@@ -288,6 +288,7 @@ export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
   readonly mergeQueue?: PullRequestMergeQueueEntry;
   readonly workflowApprovalsRequired?: number;
   readonly mergeQueueRemoval?: PullRequestMergeQueueRemoval;
+  readonly readyForReviewAt?: string | null;
 }
 
 export interface ProviderChangeRequestActivity {

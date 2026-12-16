@@ -361,9 +361,16 @@ export function evaluatePullRequestWatch(
       checksPending,
       ...(watch.until !== undefined && { until: watch.until }),
       ...(watch.delegatedTaskId !== undefined && { delegatedTaskId: watch.delegatedTaskId }),
+      ...(watch.fastWake !== undefined && { fastWake: watch.fastWake }),
     },
     exhausted: commentsOnly && wakes >= PULL_REQUEST_WATCH_WAKE_LIMIT,
   };
+}
+
+export interface PullRequestHeadReviewApproval {
+  readonly decision: PullRequestReviewDecision | null;
+  /** Exact head SHA this review decision applies to; null when unverified for the head. */
+  readonly headSha: string | null;
 }
 
 export function evaluatePullRequestWatchFastWake(
@@ -379,44 +386,40 @@ export function evaluatePullRequestWatchFastWake(
     | "rebaseRequired"
     | "mergeQueueRemoval"
     | "isDraft"
-    | "updatedAt"
+    | "readyForReviewAt"
   >,
   remarks: ReadonlyArray<PullRequestComment> | null,
   now: number,
-  reviewDecision: PullRequestReviewDecision | null,
+  reviewApproval: PullRequestHeadReviewApproval | null = null,
 ): PullRequestWatchReport {
   const baseReport = evaluatePullRequestWatch(watch, detail, remarks, now);
-  return applyFastWakeEvaluation(watch, detail, baseReport, reviewDecision);
+  return applyFastWakeEvaluation(watch, detail, baseReport, reviewApproval);
 }
-
-const FAST_WAKE_DEDUP_LIMIT = 32;
 
 function applyFastWakeEvaluation(
   watch: ThreadPullRequestWatch,
   detail: Pick<PullRequestDetail, "headSha" | "checks" | "mergeability" | "rebaseRequired"> & {
     readonly isDraft?: PullRequestDetail["isDraft"];
-    readonly updatedAt?: PullRequestDetail["updatedAt"];
+    readonly readyForReviewAt?: PullRequestDetail["readyForReviewAt"];
   },
   baseReport: PullRequestWatchReport,
-  reviewDecision: PullRequestReviewDecision | null,
+  reviewApproval: PullRequestHeadReviewApproval | null,
 ): PullRequestWatchReport {
   const prevFastWake = watch.fastWake;
-  const delivered = new Set(prevFastWake?.deliveredTransitions ?? []);
   const headSha = baseReport.next.headSha;
   const headMoved = watch.headSha !== null && headSha !== watch.headSha;
-  const headKey = headSha ?? "unknown";
   const isDraft = detail.isDraft ?? prevFastWake?.isDraft;
   const wasDraft = prevFastWake?.isDraft;
   const becameReady = wasDraft === true && isDraft === false;
-  const readyForReviewAt = headMoved
-    ? becameReady
-      ? (detail.updatedAt ?? null)
-      : null
-    : becameReady
-      ? (detail.updatedAt ?? null)
-      : isDraft === true
-        ? null
-        : (prevFastWake?.readyForReviewAt ?? null);
+  const hostReadyAt = isDraft === false ? (detail.readyForReviewAt ?? null) : null;
+  const readyForReviewAt =
+    isDraft === true
+      ? null
+      : hostReadyAt !== null
+        ? hostReadyAt
+        : headMoved
+          ? null
+          : (prevFastWake?.readyForReviewAt ?? null);
 
   const unread = detail.checks.some((check) => check.placeholder === true);
   const checks = detail.checks.filter((check) => check.placeholder !== true);
@@ -427,16 +430,20 @@ function applyFastWakeEvaluation(
   const hasSuccess = successful.length > 0;
   const readyMs = readyForReviewAt !== null ? Date.parse(readyForReviewAt) : Number.NaN;
   const hasFreshSuccessAfterReady =
-    readyForReviewAt === null || Number.isNaN(readyMs)
-      ? hasSuccess
-      : successful.some((check) => {
+    readyForReviewAt !== null && !Number.isNaN(readyMs)
+      ? successful.some((check) => {
           if (check.completedAt !== undefined) {
             const completedMs = Date.parse(check.completedAt);
             if (!Number.isNaN(completedMs)) return completedMs > readyMs;
           }
-          // Without a completion timestamp, only treat as fresh if it was not already passing before ready.
-          return !becameReady && !watch.passedChecks.includes(check.name);
-        });
+          return !becameReady && (headMoved || !watch.passedChecks.includes(check.name));
+        })
+      : becameReady &&
+          !headMoved &&
+          hasSuccess &&
+          successful.every((check) => watch.passedChecks.includes(check.name))
+        ? false
+        : hasSuccess;
 
   const checkKinds = new Set([
     "checks-failed",
@@ -450,11 +457,7 @@ function applyFastWakeEvaluation(
   );
 
   if (becameReady) {
-    const key = `ready-for-review:${headKey}:${readyForReviewAt ?? ""}`;
-    if (!delivered.has(key)) {
-      changes.push({ kind: "ready-for-review" });
-      delivered.add(key);
-    }
+    changes.push({ kind: "ready-for-review" });
   }
 
   const complete =
@@ -463,30 +466,6 @@ function applyFastWakeEvaluation(
     !unread &&
     !hasPending &&
     (failed.length > 0 || awaitingApproval.length === 0);
-  if (complete) {
-    if (failed.length > 0) {
-      const failedSig = [...new Set(failed.map((check) => check.name))].toSorted().join(",");
-      const key = `checks-finished:${headKey}:${failedSig}`;
-      if (!delivered.has(key)) {
-        changes.push({
-          kind: "checks-finished",
-          passed: successful.length,
-          failing: failed,
-        });
-        delivered.add(key);
-      }
-    } else if (hasSuccess && (isDraft === true || hasFreshSuccessAfterReady)) {
-      const key =
-        readyForReviewAt !== null && isDraft === false
-          ? `checks-passed:${headKey}:post-ready:${readyForReviewAt}`
-          : `checks-passed:${headKey}`;
-      if (!delivered.has(key)) {
-        changes.push({ kind: "checks-passed", count: checks.length, required: false });
-        delivered.add(key);
-      }
-    }
-  }
-
   // Informational only: ready PR with no successful check after ready_for_review and nothing pending.
   const staleReady =
     isDraft === false &&
@@ -494,16 +473,45 @@ function applyFastWakeEvaluation(
     !hasPending &&
     failed.length === 0 &&
     awaitingApproval.length === 0 &&
-    ((readyForReviewAt !== null && !hasFreshSuccessAfterReady) ||
+    (((readyForReviewAt !== null || becameReady) && !hasFreshSuccessAfterReady) ||
       (checks.length > 0 && !hasSuccess));
-  if (staleReady) {
-    const key = `stale-ready:${headKey}:${readyForReviewAt ?? "no-success"}`;
-    if (!delivered.has(key)) {
+
+  let deliveredCheckHeadSha = headMoved ? undefined : prevFastWake?.deliveredCheckHeadSha;
+  let deliveredCheckState = headMoved ? undefined : prevFastWake?.deliveredCheckState;
+
+  const currentCheckState: string | null =
+    complete && failed.length > 0
+      ? `failed:${[...new Set(failed.map((check) => check.name))].toSorted().join(",")}`
+      : complete && hasSuccess && (isDraft === true || hasFreshSuccessAfterReady)
+        ? "passed"
+        : staleReady
+          ? "stale-ready"
+          : null;
+
+  if (
+    currentCheckState !== null &&
+    (deliveredCheckHeadSha !== headSha || deliveredCheckState !== currentCheckState)
+  ) {
+    if (currentCheckState.startsWith("failed:")) {
+      changes.push({
+        kind: "checks-finished",
+        passed: successful.length,
+        failing: failed,
+      });
+    } else if (currentCheckState === "passed") {
+      changes.push({ kind: "checks-passed", count: checks.length, required: false });
+    } else {
       changes.push({ kind: "stale-ready", readyForReviewAt });
-      delivered.add(key);
     }
+    deliveredCheckHeadSha = headSha;
+    deliveredCheckState = currentCheckState;
   }
 
+  const approvedForHead =
+    reviewApproval !== null &&
+    reviewApproval.decision === "approved" &&
+    headSha !== null &&
+    reviewApproval.headSha === headSha;
   const nextStage: PullRequestWatchReport["nextStage"] = changes.some(
     (change) => change.kind === "checks-finished",
   )
@@ -511,7 +519,7 @@ function applyFastWakeEvaluation(
     : changes.some((change) => change.kind === "checks-passed")
       ? detail.mergeability === "conflicting" || detail.rebaseRequired === true
         ? "fix-ci"
-        : isDraft === false && reviewDecision === "approved"
+        : isDraft === false && approvedForHead
           ? "safe-merge"
           : "start-review"
       : undefined;
@@ -529,7 +537,8 @@ function applyFastWakeEvaluation(
       fastWake: {
         ...(isDraft !== undefined ? { isDraft } : {}),
         ...(readyForReviewAt !== null ? { readyForReviewAt } : {}),
-        deliveredTransitions: [...delivered].slice(-FAST_WAKE_DEDUP_LIMIT),
+        ...(deliveredCheckHeadSha !== undefined ? { deliveredCheckHeadSha } : {}),
+        ...(deliveredCheckState !== undefined ? { deliveredCheckState } : {}),
       },
     },
     exhausted: commentsOnly && wakes >= PULL_REQUEST_WATCH_WAKE_LIMIT,
@@ -780,7 +789,13 @@ export function pullRequestWatchMessage(input: {
   const text = [
     `Update on pull request #${input.number} (${input.url}), which T3 Code is watching for you:`,
     ...changes.flatMap((change) => changeLines(change, context)),
-    ...(input.report.nextStage !== undefined ? [`- Next stage: ${input.report.nextStage}.`] : []),
+    ...(input.report.nextStage !== undefined
+      ? [
+          input.report.nextStage === "start-review"
+            ? `- Next stage: start-review (review state is pending${context.commit}).`
+            : `- Next stage: ${input.report.nextStage}.`,
+        ]
+      : []),
     "",
     exhausted
       ? `T3 Code stopped watching after ${PULL_REQUEST_WATCH_WAKE_LIMIT} comment-only updates in a row. Call watch_pull_request to watch it again.`

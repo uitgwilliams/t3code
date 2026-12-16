@@ -30,6 +30,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { McpSchema, type Tool } from "effect/ai";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 
 import * as GitManager from "../../../git/GitManager.ts";
@@ -167,6 +168,7 @@ interface HarnessOptions {
   readonly watches?: Partial<PullRequestWatchService.PullRequestWatchService["Service"]>;
   readonly git?: Partial<GitManager.GitManager["Service"]>;
   readonly managedPolicy?: Parameters<typeof ServerSettings.layerTest>[1];
+  readonly featureFlags?: Parameters<typeof FeatureFlags.layerTest>[0];
 }
 
 const NO_GUIDE: PullRequestReviewGuideResult = { guide: null, run: null, currentHeadSha: "head-1" };
@@ -242,6 +244,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     }),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
     NodeServices.layer,
+    FeatureFlags.layerTest(options.featureFlags),
     ServerSettings.layerTest({}, options.managedPolicy),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadShell: (id) =>
@@ -400,6 +403,37 @@ describe("pull request toolkit handlers", () => {
         ]);
       }
     }),
+  );
+
+  it.effect.each([false, true] as const)(
+    "watch_pull_request next text matches reactor behavior for already-passing checks when pr_watch_fast_wake is %s",
+    (prWatchFastWake) =>
+      Effect.gen(function* () {
+        const { host, repository, number, url } = makeLink(123);
+        const harness = yield* makeHarness({
+          featureFlags: { prWatchFastWake },
+          watches: {
+            setWatching: () =>
+              Effect.succeed({
+                host,
+                repository,
+                number,
+                url,
+                watching: true,
+                wasWatching: false,
+                checksState: "passing" as const,
+              }),
+          },
+        });
+        const result = yield* harness.call("watch_pull_request", { url });
+        if (prWatchFastWake) {
+          expect(result.next).toBeDefined();
+          expect(result.next).not.toContain("no wake will come");
+          expect(result.next).toContain("wake");
+        } else {
+          expect(result.next).toContain("no wake will come");
+        }
+      }),
   );
 
   it.effect("points a bare thread uuid at the mcp: thread it belongs to", () =>
