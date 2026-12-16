@@ -8,7 +8,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
-import { currentFixedTimeSlot, isSameSchedule } from "./Schedule.ts";
+import { currentFixedTimeSlot, isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
 
 const COORDINATOR_HOLD_INITIAL_BACKOFF_MS = 5 * 60_000;
 const COORDINATOR_HOLD_MAX_BACKOFF_MS = 30 * 60_000;
@@ -25,10 +25,14 @@ const HeldRouteDiagnostics = Schema.Struct({
   version: Schema.Literal(1),
   attempts: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   retryAt: IsoDateTime,
+  slotAt: Schema.optional(IsoDateTime),
+  trigger: Schema.optional(Schema.Literals(["scheduled", "manual", "webhook"])),
+  cancelled: Schema.optional(Schema.Boolean),
   code: Schema.NullOr(Schema.String),
   detail: Schema.NullOr(Schema.String),
   stderr: Schema.NullOr(Schema.String),
 });
+export type HeldRouteDiagnostics = typeof HeldRouteDiagnostics.Type;
 
 const HeldRouteJson = Schema.fromJsonString(
   Schema.Struct({
@@ -44,6 +48,8 @@ const TimerAttempt = Schema.Struct({
   state: Schema.Literals(["initial", "used", "invalidated"]),
   dueAt: IsoDateTime,
   slotAt: IsoDateTime,
+  holdRetryAt: Schema.optional(IsoDateTime),
+  holdAttempts: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   projectId: ProjectId,
   threadId: Schema.NullOr(ThreadId),
   schedule: ScheduledTask.fields.schedule,
@@ -68,10 +74,18 @@ export function timerStillEligible(
 ): boolean {
   const slotMillis = Date.parse(attempt.slotAt);
   const dueMillis = Date.parse(attempt.dueAt);
+  const nowMillis = DateTime.toEpochMillis(now);
+  const holdRetryMillis =
+    attempt.holdRetryAt === undefined ? null : Date.parse(attempt.holdRetryAt);
   if (
     !Number.isFinite(slotMillis) ||
     !Number.isFinite(dueMillis) ||
-    slotMillis < dueMillis ||
+    (holdRetryMillis === null
+      ? slotMillis < dueMillis || slotMillis > nowMillis
+      : !Number.isFinite(holdRetryMillis) ||
+        holdRetryMillis !== dueMillis ||
+        slotMillis > holdRetryMillis ||
+        holdRetryMillis > nowMillis) ||
     route.strict !== true ||
     !task.enabled ||
     effectiveTaskRoute?.strict !== true ||
@@ -81,14 +95,24 @@ export function timerStillEligible(
     task.threadId !== attempt.threadId ||
     task.projectId !== attempt.projectId ||
     task.nextRunAt !== attempt.dueAt ||
-    !isSameSchedule(task.schedule, attempt.schedule) ||
-    slotMillis > DateTime.toEpochMillis(now)
+    !isSameSchedule(task.schedule, attempt.schedule)
   ) {
     return false;
   }
 
+  if (task.schedule.type === "webhook") return false;
+  if (holdRetryMillis !== null) {
+    if (task.schedule.type !== "fixed_time") return true;
+    const slotZoned = DateTime.setZone(DateTime.makeUnsafe(slotMillis), now.zone);
+    const matchedSlot = currentFixedTimeSlot(task.schedule, slotZoned);
+    if (matchedSlot === null || DateTime.toEpochMillis(matchedSlot) !== slotMillis) {
+      return false;
+    }
+    const nextSlot = nextScheduledRunAt(task.schedule, slotZoned);
+    return nextSlot === null || DateTime.toEpochMillis(nextSlot) > nowMillis;
+  }
   if (task.schedule.type !== "fixed_time") {
-    return task.schedule.type !== "webhook" && slotMillis === dueMillis;
+    return slotMillis === dueMillis;
   }
   const currentSlot = currentFixedTimeSlot(task.schedule, now);
   return currentSlot !== null && DateTime.toEpochMillis(currentSlot) === slotMillis;

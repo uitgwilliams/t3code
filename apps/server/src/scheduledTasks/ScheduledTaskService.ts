@@ -1758,6 +1758,7 @@ export const layer = Layer.effect(
         readonly deliveryId: string;
         readonly request?: WebhookRequest;
       },
+      originSlotAt?: string,
     ) {
       const completedAt = yield* localNow;
       const completedAtIso = iso(completedAt);
@@ -1776,6 +1777,8 @@ export const layer = Layer.effect(
                 version: 1,
                 attempts,
                 retryAt: retryAtIso,
+                ...(originSlotAt === undefined ? {} : { slotAt: originSlotAt }),
+                trigger,
                 code: routeResolution.holdCode ?? null,
                 detail: routeResolution.holdDetail ?? null,
                 stderr: routeResolution.stderr ?? null,
@@ -2154,13 +2157,27 @@ export const layer = Layer.effect(
         const [priorRow] = yield* getRows(active.id).pipe(
           Effect.orElseSucceed(() => [] as ReadonlyArray<ScheduledTaskRow>),
         );
-        const previousHoldAttempts =
+        const priorHold =
           priorRow?.last_run_status === "held" && priorRow.last_run_model_route_json !== null
             ? Option.match(decodeHeldRoute(priorRow.last_run_model_route_json), {
-                onNone: () => 0,
-                onSome: (decoded) => decoded._hold.attempts,
+                onNone: () => null,
+                onSome: (decoded) => decoded._hold,
               })
-            : 0;
+            : null;
+        const activeScheduledHold =
+          trigger === "scheduled" &&
+          timerRetry === undefined &&
+          priorHold !== null &&
+          priorHold.cancelled !== true &&
+          priorHold.retryAt === active.nextRunAt
+            ? priorHold
+            : null;
+        const previousHoldAttempts =
+          timerRetry !== undefined
+            ? (timerRetry.attempt.holdAttempts ?? 0)
+            : trigger === "scheduled"
+              ? (activeScheduledHold?.attempts ?? 0)
+              : (priorHold?.attempts ?? 0);
 
         const effectiveModelRoute = yield* resolveEffectiveModelRoute(active);
         const strictRoute = effectiveModelRoute?.strict === true ? effectiveModelRoute : null;
@@ -2207,7 +2224,13 @@ export const layer = Layer.effect(
                 version: 1,
                 state: "initial",
                 dueAt: active.nextRunAt,
-                slotAt: iso(slot),
+                slotAt: activeScheduledHold?.slotAt ?? iso(slot),
+                ...(activeScheduledHold === null
+                  ? {}
+                  : {
+                      holdRetryAt: active.nextRunAt,
+                      holdAttempts: activeScheduledHold.attempts,
+                    }),
                 projectId: active.projectId,
                 threadId: active.threadId,
                 schedule: active.schedule,
@@ -2358,6 +2381,10 @@ export const layer = Layer.effect(
           return yield* Effect.uninterruptible(
             Effect.gen(function* () {
               if (webhook !== undefined) yield* Ref.set(webhook.disposition, "deferred");
+              const originSlotAt =
+                timerRetry?.attempt.slotAt ??
+                activeScheduledHold?.slotAt ??
+                (trigger === "scheduled" && slot !== undefined ? iso(slot) : undefined);
               const { recorded, attempts, retryAtIso } = yield* deferHeldOccurrence(
                 active,
                 startedAtIso,
@@ -2370,6 +2397,7 @@ export const layer = Layer.effect(
                       deliveryId: webhook.deliveryId,
                       ...(webhook.request === undefined ? {} : { request: webhook.request }),
                     },
+                originSlotAt,
               );
               yield* Effect.logWarning("Scheduled task held by coordinator router", {
                 taskId: active.id,
