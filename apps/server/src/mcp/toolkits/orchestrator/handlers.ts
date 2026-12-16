@@ -12,7 +12,6 @@ import * as Struct from "effect/Struct";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
-import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
 import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -316,8 +315,8 @@ const handlers = {
     (input, environmentId, sent) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
-        const remote = yield* RemoteDelegation.RemoteDelegation;
-        return yield* remote.followUp(scope, environmentId, input, sent);
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.recordForwardedSend(scope, environmentId, input, sent);
       }),
   ),
   t3_thread_wait: McpToolAccess.reads((input) =>

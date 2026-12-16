@@ -70,6 +70,18 @@ export const OrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Schema
   )
   .annotate({ description: "Reuse it to retry the same call. A new call gets a new key." });
 
+const OrchestratorMcpLogicalRequestId = Schema.optional(
+  TrimmedNonEmptyString.check(Schema.isMaxLength(256)).check(
+    Schema.makeFilter((value) =>
+      hasOnlyPairedSurrogates(value)
+        ? true
+        : "logicalRequestId must contain valid paired Unicode surrogates.",
+    ),
+  ),
+).annotate({
+  description: "Reuse for the same request across sessions. Takes precedence over clientRequestId.",
+});
+
 // OpenCode 1.15 serializes nested MCP union objects as JSON strings; decode that form at the boundary.
 const OrchestratorMcpScheduleFromJsonString = Schema.fromJsonString(
   ScheduledTaskUpsertSchedule,
@@ -226,6 +238,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     description: "Mode 'wait' only. At most 45 s. A timeout does not cancel the child.",
   }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  logicalRequestId: OrchestratorMcpLogicalRequestId,
   runtimeMode: Schema.optional(
     OrchestratorMcpRuntimeMode.annotate({
       description:
@@ -724,6 +737,7 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  logicalRequestId: OrchestratorMcpLogicalRequestId,
 });
 export type OrchestratorMcpThreadSendInput = typeof OrchestratorMcpThreadSendInput.Type;
 

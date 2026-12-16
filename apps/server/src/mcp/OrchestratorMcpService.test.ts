@@ -44,6 +44,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -84,7 +85,11 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 
 const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
 
-const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
+const layerOrchestratorWithSql = OrchestratorMcpService.layer.pipe(
+  Layer.provide(SqlitePersistence.layerMemory),
+);
+
+const layerOrchestratorService = layerOrchestratorWithSql.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
@@ -1505,6 +1510,184 @@ describe("OrchestratorMcpService provider resolution", () => {
     turnItems: [],
   } as unknown as OrchestrationV2ThreadProjection;
 
+  it.effect.each(["delegate_task", "t3_thread_send"] as const)(
+    "replays logical requests for %s across sessions and restart until retention expires",
+    (tool) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-logical-" });
+        const driver = ProviderDriverKind.make("codex");
+        const adapters = ProviderAdapterRegistry.layerFromAdapters([
+          {
+            instanceId: codexInstanceId,
+            driver,
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () => Effect.die("The effect worker is disabled."),
+          },
+        ]);
+        const settings = ServerSettings.layerTest({
+          providerInstances: { [codexInstanceId]: { driver: "codex", enabled: true } },
+        });
+        const fixture = () => {
+          const database = SqlitePersistence.layerFromPath(`${directory}/state.sqlite`).pipe(
+            Layer.provide(NodeServices.layer),
+          );
+          const orchestration = ProviderReplayHarness.layerWithRegistry(
+            { name: "mcp-logical-requests" },
+            adapters,
+            { databaseLayer: database, runEffectWorker: false },
+          );
+          const threads = ThreadManagementService.layer.pipe(
+            Layer.provideMerge(orchestration),
+            Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+            Layer.provideMerge(settings),
+          );
+          return OrchestratorMcpService.layer.pipe(
+            Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
+            Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+            Layer.provideMerge(threads),
+            Layer.provide(
+              Layer.mergeAll(
+                NodeCrypto.layer,
+                adapters,
+                providerRegistryLayer([
+                  providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" }),
+                ]),
+                Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+                Layer.mock(SecretRequests.SecretRequests)({}),
+                Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+              ),
+            ),
+            Layer.provideMerge(database),
+          );
+        };
+        const rotated = ThreadId.make("thread:mcp-logical-rotated");
+        const otherProject = ThreadId.make("thread:mcp-logical-other-project");
+        const before = {
+          ...scope,
+          requestNamespace: "before",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "before",
+            providerInstanceId: codexInstanceId,
+          },
+        };
+        const after = {
+          ...before,
+          requestNamespace: "after",
+          thread: {
+            ...before.thread,
+            providerSessionId: "after",
+          },
+        };
+        const send = {
+          message: "Read the diff.",
+          mode: "queue" as const,
+        };
+        const invoke = Effect.fn("test.invokeRetryableMcpTool")(function* (
+          caller: typeof before,
+          target: ThreadId,
+          variant: "logical" | "changed" | "legacy",
+        ) {
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const keys =
+            variant === "legacy" ? { clientRequestId: "legacy" } : { logicalRequestId: "review" };
+          return yield* tool === "delegate_task"
+            ? mcp
+                .delegateTask(caller, {
+                  task: variant === "changed" ? "Different task." : "Inspect the change.",
+                  ...keys,
+                })
+                .pipe(Effect.map((receipt) => ({ id: receipt.taskId, receipt })))
+            : mcp
+                .sendToThread(caller, {
+                  threadId: target,
+                  mode: send.mode,
+                  message: variant === "changed" ? "Different message." : send.message,
+                  ...keys,
+                })
+                .pipe(Effect.map((receipt) => ({ id: receipt.messageId, receipt })));
+        });
+        const receipt = yield* Effect.gen(function* () {
+          const orchestration = yield* Orchestrator.OrchestratorV2;
+          for (const threadId of [parentThreadId, rotated, otherProject]) {
+            yield* orchestration.dispatch({
+              type: "thread.create",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`create:${threadId}`),
+              threadId,
+              projectId:
+                threadId === otherProject ? ProjectId.make("project:logical-other") : projectId,
+              title: "MCP caller",
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            });
+            yield* orchestration.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`start:${threadId}`),
+              threadId,
+              messageId: MessageId.make(`message:${threadId}`),
+              text: "Start a turn.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            });
+          }
+          const [first, retry] = yield* Effect.all(
+            [invoke(before, parentThreadId, "logical"), invoke(after, parentThreadId, "logical")],
+            { concurrency: 2 },
+          );
+          assert.deepEqual(retry, first);
+          const projection = yield* orchestration.getThreadProjection(parentThreadId);
+          assert.lengthOf(
+            tool === "delegate_task"
+              ? projection.subagents
+              : projection.messages.filter((message) => message.text === send.message),
+            1,
+          );
+          return first;
+        }).pipe(Effect.provide(fixture()));
+
+        yield* Effect.gen(function* () {
+          const forThread = (threadId: ThreadId) => ({
+            ...after,
+            thread: { ...after.thread, threadId },
+          });
+          assert.deepEqual(yield* invoke(forThread(rotated), parentThreadId, "logical"), receipt);
+
+          const sql = yield* SqlClient.SqlClient;
+          // The orchestration command committed, but the server lost its reply before saving it.
+          yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+          assert.equal(
+            (yield* invoke(forThread(rotated), parentThreadId, "logical")).id,
+            receipt.id,
+          );
+
+          assert.notEqual(
+            (yield* invoke(forThread(otherProject), rotated, "logical")).id,
+            receipt.id,
+          );
+          const conflict = yield* invoke(after, parentThreadId, "changed").pipe(Effect.flip);
+          assert.equal(conflict.code, "invalid_request");
+          assert.include(conflict.message, "logicalRequestId");
+
+          const legacy = yield* invoke(before, parentThreadId, "legacy");
+          assert.equal((yield* invoke(before, parentThreadId, "legacy")).id, legacy.id);
+          assert.notEqual((yield* invoke(after, parentThreadId, "legacy")).id, legacy.id);
+
+          yield* TestClock.adjust(Duration.days(7));
+          assert.notEqual((yield* invoke(after, parentThreadId, "logical")).id, receipt.id);
+        }).pipe(Effect.provide(fixture()));
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
   it.effect.each([
     "parent completion",
     "nested child completion",
@@ -2552,7 +2735,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             cwd,
             detail: "fatal: not a git repository (or any of the parent directories): .git",
           });
-        const layerService = OrchestratorMcpService.layer.pipe(
+        const layerService = layerOrchestratorWithSql.pipe(
           Layer.provide(
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({
               isNonGitProject: () => Effect.succeed(true),
@@ -2680,7 +2863,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             "release",
             "the child's workspace names only the parent's commit, so other repositories fall back to their default branch",
           );
-        }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provide(dependencies))));
+        }).pipe(Effect.provide(layerOrchestratorWithSql.pipe(Layer.provide(dependencies))));
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -2884,7 +3067,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
           ServerSettings.layerTest(),
         );
-        const layerService = OrchestratorMcpService.layer.pipe(
+        const layerService = layerOrchestratorWithSql.pipe(
           Layer.provide(
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({
               prepareRun: (input) =>
@@ -3645,7 +3828,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       /** Stores each keyed create under the id its key derives, as the real service does. */
       created?: Ref.Ref<ReadonlyArray<ScheduledTask>>,
     ) =>
-      OrchestratorMcpService.layer.pipe(
+      layerOrchestratorWithSql.pipe(
         Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
         Layer.provide(
           Layer.mock(GitVcsDriver.GitVcsDriver)({
@@ -3873,7 +4056,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         readonly environment?: ScheduledTask["modelSelection"];
       } = { project: existing.modelSelection },
     ) =>
-      OrchestratorMcpService.layer.pipe(
+      layerOrchestratorWithSql.pipe(
         Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
         Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)(git)),
         Layer.provide(

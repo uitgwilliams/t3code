@@ -93,6 +93,12 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 export class RemoteDelegation extends Context.Service<
   RemoteDelegation,
   {
+    readonly resolveProject: (
+      scope: ThreadScope,
+      environmentId: EnvironmentId,
+      parentProjectId: ProjectId,
+      requested: ProjectId | undefined,
+    ) => Effect.Effect<ProjectId, OrchestratorMcpFailure>;
     readonly delegate: (
       scope: ThreadScope,
       input: OrchestratorMcpDelegateTaskInput & {
@@ -100,6 +106,7 @@ export class RemoteDelegation extends Context.Service<
           readonly environmentId: EnvironmentId;
         };
       },
+      logicalKey?: string,
     ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
     /**
      * A `t3_thread_send` there that started or queued a run on the thread of
@@ -110,7 +117,10 @@ export class RemoteDelegation extends Context.Service<
     readonly followUp: (
       scope: McpInvocationContext.McpInvocationScope,
       environmentId: EnvironmentId,
-      request: Pick<OrchestratorMcpThreadSendInput, "message" | "clientRequestId">,
+      request: Pick<
+        OrchestratorMcpThreadSendInput,
+        "message" | "clientRequestId" | "logicalRequestId"
+      >,
       sent: OrchestratorMcpThreadSendResult,
     ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
     /**
@@ -146,6 +156,11 @@ export class RemoteDelegation extends Context.Service<
 const isModeRefusal = (error: OrchestratorMcpFailure) =>
   error.code === "runtime_mode_escalation_denied" ||
   error.code === "interaction_mode_escalation_denied";
+
+export const logicalFollowUpCommandId = (environmentId: EnvironmentId, messageId: string) =>
+  CommandId.make(
+    `command:remote-followup:logical:${encodeURIComponent(environmentId)}:${encodeURIComponent(messageId)}`,
+  );
 
 /**
  * Refusals that following again cannot change: the link was revoked, expired
@@ -270,7 +285,7 @@ const make = Effect.gen(function* () {
   });
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
-    function* (scope, input) {
+    function* (scope, input, logicalKey) {
       const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
         Effect.mapError(
           () =>
@@ -364,10 +379,7 @@ const make = Effect.gen(function* () {
         parent.thread.projectId,
         target.projectId,
       );
-      // One key for the launch there and the record here, so a retry finds both.
-      // Both are scoped to the provider session, as every key a caller passes is:
-      // the forwarder scopes the launch's, and the record's names it.
-      const key = input.clientRequestId ?? (yield* random.uuidV4());
+      const key = logicalKey ?? input.clientRequestId ?? (yield* random.uuidV4());
       const task = taskPrompt(input);
       const title = input.title ?? parent.thread.title;
       const launched = yield* forwarding.call(
@@ -381,7 +393,10 @@ const make = Effect.gen(function* () {
           ...(runtimeMode === undefined ? {} : { runtimeMode }),
           ...(interactionMode === undefined ? {} : { interactionMode }),
           message: task,
-          clientRequestId: `delegate:${scope.thread.threadId}:${key}`,
+          clientRequestId:
+            logicalKey === undefined
+              ? `delegate:${scope.thread.threadId}:${key}`
+              : `delegate:logical:${logicalKey}`,
           // The thread there shows it is this thread's subagent, with a way back.
           delegatedFrom: {
             environmentId: hereId,
@@ -492,9 +507,12 @@ const make = Effect.gen(function* () {
       )
         return sent;
       // The message id there is the send's, so a retry that reached the same send records once.
-      const commandId = CommandId.make(
-        `command:remote-followup:${encodeURIComponent(parentThreadId)}:${encodeURIComponent(environmentId)}:${encodeURIComponent(sent.messageId)}`,
-      );
+      const commandId =
+        request.logicalRequestId === undefined
+          ? CommandId.make(
+              `command:remote-followup:${encodeURIComponent(parentThreadId)}:${encodeURIComponent(environmentId)}:${encodeURIComponent(sent.messageId)}`,
+            )
+          : logicalFollowUpCommandId(environmentId, sent.messageId);
       const recorded = yield* threads
         .dispatch({
           type: "delegated_task.remote.request",
@@ -527,9 +545,11 @@ const make = Effect.gen(function* () {
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message:
-                  request.clientRequestId === undefined
-                    ? "The message was sent, but its task was not recorded; read the thread for its answer instead of sending it again."
-                    : "The message was sent, but its task was not recorded; send it again with the same clientRequestId to record it.",
+                  request.logicalRequestId !== undefined
+                    ? "The message was sent, but its task was not recorded; send it again with the same logicalRequestId to record it."
+                    : request.clientRequestId === undefined
+                      ? "The message was sent, but its task was not recorded; read the thread for its answer instead of sending it again."
+                      : "The message was sent, but its task was not recorded; send it again with the same clientRequestId to record it.",
               }),
           ),
         );
@@ -1178,7 +1198,14 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, start });
+  return RemoteDelegation.of({
+    resolveProject: resolveRemoteProject,
+    delegate,
+    followUp,
+    cancel,
+    runStatus,
+    start,
+  });
 });
 
 /** A defect, logged, as a failure, so a retry covers it. */

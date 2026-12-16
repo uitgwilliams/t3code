@@ -62,6 +62,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 
 const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
+  Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
 
