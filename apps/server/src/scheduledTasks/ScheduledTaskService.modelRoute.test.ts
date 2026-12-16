@@ -815,6 +815,8 @@ it.effect.each([
       const interruptFirst = yield* Deferred.make<void>();
       const firstRunEnded = yield* Deferred.make<void>();
       const retryStarted = yield* Deferred.make<void>();
+      const interruptRetry = yield* Deferred.make<void>();
+      const retryRunEnded = yield* Deferred.make<void>();
       const blocked = "blocked" in variant ? variant.blocked : null;
       const tick = yield* Ref.make(Effect.void);
       const runTaskSpanTracer = Tracer.make({
@@ -886,7 +888,8 @@ it.effect.each([
               }
               if (blocked === "retry-interrupted") {
                 yield* Deferred.succeed(retryStarted, undefined);
-                return yield* Effect.never;
+                yield* Deferred.await(interruptRetry);
+                return yield* Effect.interrupt;
               }
               return ChildProcessSpawner.makeHandle({
                 pid: ChildProcessSpawner.ProcessId(42),
@@ -996,13 +999,31 @@ it.effect.each([
         }
         yield* TestClock.setTime(dueMillis + delay);
         if (blocked === "retry-interrupted") {
-          const retried = yield* Effect.forkChild(yield* Ref.get(tick));
+          const retrySpanTracer = Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              const end = span.end.bind(span);
+              span.end = (...args) => {
+                end(...args);
+                if (span.name === "ScheduledTaskService.recoverInterruptedTimer") {
+                  Deferred.doneUnsafe(retryRunEnded, Effect.void);
+                }
+              };
+              return span;
+            },
+          });
+          const retried = yield* Effect.forkChild(
+            (yield* Ref.get(tick)).pipe(Effect.withTracer(retrySpanTracer)),
+          );
           yield* Deferred.await(retryStarted);
+          yield* Deferred.succeed(interruptRetry, undefined);
+          yield* Deferred.await(retryRunEnded);
           yield* Fiber.interrupt(retried);
         }
         const check = Effect.gen(function* () {
           const recovered = yield* ScheduledTaskService.ScheduledTaskService;
           yield* yield* Ref.get(tick);
+          yield* recovered.findSettled(reportTaskId);
           expect(resolverFires).toEqual(
             retry || blocked === "retry-interrupted" ? [fireKey, fireKey] : [fireKey],
           );
@@ -1451,7 +1472,10 @@ it.live.each([
         }
         [ran] = yield* Effect.gen(function* () {
           const restarted = yield* ScheduledTaskService.ScheduledTaskService;
-          if (acceptedTimer) yield* yield* Ref.get(timerPoll);
+          if (acceptedTimer) {
+            yield* yield* Ref.get(timerPoll);
+            yield* restarted.findSettled(task.id);
+          }
           const { runs } = yield* restarted.listRuns({ id: task.id });
           expect(runs).toHaveLength(1);
           expect(runs[0]).toMatchObject({
@@ -4157,5 +4181,170 @@ it.effect(
         );
       }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
       yield* Fiber.interrupt(stuckTick);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "forks interrupted timer recovery so a hanging recovered dispatch never blocks unrelated due timers",
+  () =>
+    Effect.gen(function* () {
+      const startMillis = Date.parse("2026-07-02T11:00:00.000Z");
+      const firstRunBlocked = yield* Deferred.make<void>();
+      const recoveryDispatchStarted = yield* Deferred.make<void>();
+      const releaseRecoveryDispatch = yield* Deferred.make<void>();
+      let phase: "initial" | "restarted" = "initial";
+      const taskAId = ScheduledTaskId.make("scheduled-task:hung-recovery-a");
+      const taskBId = ScheduledTaskId.make("scheduled-task:healthy-due-b");
+      let recoveryCallsForA = 0;
+      const sends: Array<
+        Parameters<ThreadManagementService.ThreadManagementService["Service"]["sendToThread"]>[0]
+      > = [];
+      const sql = yield* SqlClient.SqlClient;
+
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (command._tag !== "StandardCommand") {
+              return yield* Effect.die("Expected StandardCommand");
+            }
+            const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+            const taskArg = args[args.indexOf("--scheduled-task") + 1];
+            const runArg = args[args.indexOf("--run") + 1];
+            const roleArg = args[args.indexOf("--role") + 1];
+            if (taskArg === taskAId && phase === "initial") {
+              yield* Deferred.succeed(firstRunBlocked, undefined);
+              return yield* Effect.never;
+            }
+            if (taskArg === taskAId && phase === "restarted") {
+              recoveryCallsForA += 1;
+            }
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(95),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(
+                new TextEncoder().encode(
+                  JSON.stringify({
+                    action: "run",
+                    allow: true,
+                    ok: true,
+                    scheduled_task: taskArg,
+                    run: runArg,
+                    role: roleArg,
+                    target: {
+                      providerInstanceId: exactSelection.instanceId,
+                      model: exactSelection.model,
+                      options: exactSelection.options,
+                    },
+                  }),
+                ),
+              ),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        ),
+      );
+
+      const serviceLayer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeCrypto.layer,
+            Scheduler.layer,
+            ManagedPolicy.layerTest(),
+            ServerSettings.layerTest({
+              scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providersWithExactModel),
+            }),
+            spawner,
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              isNonGitProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (threadId) =>
+                Effect.succeed({
+                  id: threadId,
+                  projectId,
+                  archivedAt: null,
+                  deletedAt: null,
+                } as never),
+              getThreadRecords: () => Effect.succeed({ runs: [], providerThreads: [] } as never),
+              getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+              sendToThread: (input) =>
+                Effect.gen(function* () {
+                  sends.push(input);
+                  if (input.scheduledTaskId === taskAId && phase === "restarted") {
+                    yield* Deferred.succeed(recoveryDispatchStarted, undefined);
+                    yield* Deferred.await(releaseRecoveryDispatch);
+                  }
+                  return {} as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+          ),
+        ),
+        Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+      );
+
+      yield* TestClock.setTime(startMillis);
+      // Phase 1: taskA starts at 11:01 and hard-stops while resolving.
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: taskAId,
+            title: "Hung recovered timer",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        yield* TestClock.adjust("61 seconds");
+        yield* Deferred.await(firstRunBlocked);
+      }).pipe(Effect.provide(serviceLayer));
+
+      // Phase 2: restart service; taskA's recovered dispatch hangs while taskB is due.
+      phase = "restarted";
+      yield* Effect.gen(function* () {
+        const restarted = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* restarted.upsert(
+          yield* makeBaseTaskInput({
+            id: taskBId,
+            title: "Unrelated due timer",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        // Advance through multiple scheduler ticks while taskA's recovered dispatch stays hung.
+        yield* TestClock.adjust("61 seconds");
+        yield* Deferred.await(recoveryDispatchStarted);
+        yield* TestClock.adjust("61 seconds");
+
+        // taskB must have dispatched despite taskA's hanging recovery, and taskA must not double-recover.
+        expect(sends.some((send) => send.scheduledTaskId === taskBId)).toBe(true);
+        expect(recoveryCallsForA).toBe(1);
+
+        // Unblocking taskA lets its recovery finish cleanly.
+        yield* Deferred.succeed(releaseRecoveryDispatch, undefined);
+        const settledA = yield* restarted.findSettled(taskAId);
+        expect(settledA?.lastRunStatus).toBe("succeeded");
+        expect(settledA?.runCount).toBe(1);
+      }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
