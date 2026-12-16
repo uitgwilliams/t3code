@@ -340,6 +340,34 @@ describe("scheduledTaskModelRouteCommand", () => {
   });
 });
 
+describe("scheduledTaskStrictCoordinatorRouting", () => {
+  it("defaults off, decodes booleans in settings and patches, and requires providers:manage scope", () => {
+    expect(Reflect.get(DEFAULT_SERVER_SETTINGS, "scheduledTaskStrictCoordinatorRouting")).toBe(
+      false,
+    );
+    expect(Reflect.get(decodeServerSettings({}), "scheduledTaskStrictCoordinatorRouting")).toBe(
+      false,
+    );
+    expect(
+      Reflect.get(
+        decodeServerSettings({ scheduledTaskStrictCoordinatorRouting: true }),
+        "scheduledTaskStrictCoordinatorRouting",
+      ),
+    ).toBe(true);
+    expect(decodeServerSettingsPatch({ scheduledTaskStrictCoordinatorRouting: true })).toEqual({
+      scheduledTaskStrictCoordinatorRouting: true,
+    });
+    expect(decodeServerSettingsPatch({ scheduledTaskStrictCoordinatorRouting: false })).toEqual({
+      scheduledTaskStrictCoordinatorRouting: false,
+    });
+    expect(
+      requiredScopesForServerSettingsPatch(
+        decodeServerSettingsPatch({ scheduledTaskStrictCoordinatorRouting: true }),
+      ),
+    ).toEqual(["providers:manage"]);
+  });
+});
+
 describe("ClientSettings defaultEnvironmentId", () => {
   it("defaults to null and accepts an EnvironmentId or null in full settings and patches", () => {
     expect(decodeClientSettings({}).defaultEnvironmentId).toBeNull();
