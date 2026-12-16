@@ -3665,3 +3665,153 @@ it.live.each([false, true])(
       }).pipe(Effect.provide(harness.layer));
     }),
 );
+
+it.effect(
+  "fires a due holder-bound orchestrator timer when scheduledTaskStrictCoordinatorRouting is on and strict is unset",
+  () =>
+    Effect.gen(function* () {
+      const startMillis = Date.parse("2026-07-02T10:00:00.000Z");
+      const holderThreadId = ThreadId.make("thread:timer-holder");
+      const tick = yield* Ref.make(Effect.void);
+      const capturedArgvs: Array<ReadonlyArray<string>> = [];
+      let holdActive = false;
+
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (command._tag !== "StandardCommand") {
+            return Effect.die("Expected StandardCommand");
+          }
+          const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+          capturedArgvs.push(args);
+          const taskArg = args[args.indexOf("--scheduled-task") + 1];
+          const runArg = args[args.indexOf("--run") + 1];
+          const roleArg = args[args.indexOf("--role") + 1];
+          const payload = holdActive
+            ? {
+                action: "hold",
+                allow: false,
+                ok: false,
+                reason: "quota_exhausted",
+                scheduled_task: taskArg,
+                run: runArg,
+                role: roleArg,
+              }
+            : {
+                action: "run",
+                allow: true,
+                ok: true,
+                scheduled_task: taskArg,
+                run: runArg,
+                role: roleArg,
+                target: {
+                  providerInstanceId: exactSelection.instanceId,
+                  model: exactSelection.model,
+                  options: exactSelection.options,
+                },
+              };
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(91),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        }),
+      );
+
+      const scheduler = Layer.mock(Scheduler.Scheduler)({
+        register: (name, work) =>
+          name !== "scheduled-tasks"
+            ? Effect.void
+            : Effect.context<Effect.Services<typeof work>>().pipe(
+                Effect.flatMap((context) =>
+                  Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                ),
+              ),
+      });
+
+      yield* TestClock.setTime(startMillis);
+      const harness = makeHarness({
+        settings: {
+          scheduledTaskStrictCoordinatorRouting: true,
+          scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+        },
+        providers: providersWithExactModel,
+        spawner,
+        scheduler,
+      });
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(startMillis));
+        yield* sql`
+          INSERT INTO projection_projects (
+            project_id, title, has_custom_title, workspace_root,
+            default_model_selection_json, default_thread_env_mode, auto_pull,
+            lead_thread_id, schedule_holder_thread_id, favicon_path,
+            project_icon_json, scripts_json, tracked_folders_json,
+            pinned_at, archived_at, created_at, updated_at, deleted_at
+          ) VALUES (
+            ${projectId}, 'Coordinator project', 0, '/projects/coord',
+            NULL, 'local', 0,
+            NULL, ${holderThreadId}, NULL,
+            NULL, '[]', '[]',
+            NULL, NULL, ${nowIso}, ${nowIso}, NULL
+          )
+        `;
+
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Holder timer inheriting strict default",
+            threadId: holderThreadId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator" },
+          }),
+        );
+        const [storedRow] = yield* sql<{ model_route_json: string }>`
+          SELECT model_route_json FROM scheduled_tasks WHERE task_id = ${task.id}
+        `;
+        expect(JSON.parse(storedRow!.model_route_json)).toEqual({ role: "orchestrator" });
+
+        // First due fire: strict inherited timer must reserve cleanly, reach resolver, and dispatch.
+        yield* TestClock.setTime(startMillis + 60_000);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+
+        expect(capturedArgvs).toHaveLength(1);
+        expect(capturedArgvs[0]).toContain("--project");
+        expect(capturedArgvs[0]).toContain("--thread");
+        expect(harness.sends).toHaveLength(1);
+        expect(harness.sends[0]?.modelSelection).toEqual(exactSelection);
+        const afterRun = yield* service.find(task.id);
+        expect(afterRun?.lastRunStatus).toBe("succeeded");
+        expect(afterRun?.runCount).toBe(1);
+        expect(afterRun?.nextRunAt).toBe(
+          DateTime.formatIso(DateTime.makeUnsafe(startMillis + 120_000)),
+        );
+
+        // Second due fire under coordinator_hold: inherits strict Hold and defers without dispatching.
+        holdActive = true;
+        yield* TestClock.setTime(startMillis + 120_000);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        expect(harness.sends).toHaveLength(1);
+        const afterHold = yield* service.find(task.id);
+        expect(afterHold?.lastRunStatus).toBe("held");
+        expect(afterHold?.runCount).toBe(1);
+        expect(afterHold?.nextRunAt).toBe(
+          DateTime.formatIso(DateTime.makeUnsafe(startMillis + 120_000 + 5 * 60_000)),
+        );
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
