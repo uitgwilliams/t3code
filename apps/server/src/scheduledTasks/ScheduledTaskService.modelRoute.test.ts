@@ -4348,3 +4348,181 @@ it.effect(
       }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect("disables a strict timer task when a departed thread produces a rejected receipt", () =>
+  Effect.gen(function* () {
+    const startMillis = Date.parse("2026-07-02T12:00:00.000Z");
+    const tick = yield* Ref.make(Effect.void);
+    const sql = yield* SqlClient.SqlClient;
+    const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+    const resolverCalls: Array<string> = [];
+    const departedTaskId = ScheduledTaskId.make("scheduled-task:strict-departed");
+    const departingTaskId = ScheduledTaskId.make("scheduled-task:strict-departing");
+    const departedThreadId = ThreadId.make("thread:departed-holder");
+    const departingThreadId = ThreadId.make("thread:departing-holder");
+
+    const spawner = Layer.succeed(
+      ChildProcessSpawner.ChildProcessSpawner,
+      ChildProcessSpawner.make((command) => {
+        if (command._tag !== "StandardCommand") {
+          return Effect.die("Expected StandardCommand");
+        }
+        const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+        const taskArg = args[args.indexOf("--scheduled-task") + 1]!;
+        const runArg = args[args.indexOf("--run") + 1]!;
+        const roleArg = args[args.indexOf("--role") + 1]!;
+        resolverCalls.push(taskArg);
+        return Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(96),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.die("unused"),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.die("unused"),
+            stdin: null as never,
+            stdout: Stream.succeed(
+              new TextEncoder().encode(
+                JSON.stringify({
+                  action: "run",
+                  allow: true,
+                  ok: true,
+                  scheduled_task: taskArg,
+                  run: runArg,
+                  role: roleArg,
+                  target: {
+                    providerInstanceId: exactSelection.instanceId,
+                    model: exactSelection.model,
+                    options: exactSelection.options,
+                  },
+                }),
+              ),
+            ),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => null as never,
+            getOutputFd: () => Stream.empty,
+          }),
+        );
+      }),
+    );
+
+    const serviceLayer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          NodeCrypto.layer,
+          ManagedPolicy.layerTest(),
+          ServerSettings.layerTest({
+            scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+          }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(providersWithExactModel),
+          }),
+          spawner,
+          Layer.mock(Scheduler.Scheduler)({
+            register: (name, work) =>
+              name !== "scheduled-tasks"
+                ? Effect.void
+                : Effect.context<Effect.Services<typeof work>>().pipe(
+                    Effect.flatMap((context) =>
+                      Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                    ),
+                  ),
+          }),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            isNonGitProject: () => Effect.succeed(false),
+          }),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: (threadId) =>
+              Effect.succeed({
+                id: threadId,
+                projectId,
+                archivedAt: null,
+                deletedAt: null,
+              } as never),
+            getThreadRecords: () => Effect.succeed({ runs: [], providerThreads: [] } as never),
+            getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+            sendToThread: (input) =>
+              Effect.gen(function* () {
+                const state = input.threadId === departedThreadId ? "departed" : "departing";
+                yield* receipts
+                  .insertIfAbsent({
+                    commandId: input.commandId,
+                    threadId: input.threadId,
+                    commandType: "message.dispatch",
+                    status: "rejected",
+                    error: `Thread is ${state}.`,
+                    acceptedAt: yield* DateTime.now,
+                    resultSequence: 0,
+                  })
+                  .pipe(Effect.orDie);
+                return yield* new Orchestrator.OrchestratorThreadMovedError({
+                  commandId: input.commandId,
+                  threadId: input.threadId,
+                  label: "Work laptop",
+                  state,
+                });
+              }),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+        ),
+      ),
+      Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+    );
+
+    yield* TestClock.setTime(startMillis);
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      yield* service.upsert(
+        yield* makeBaseTaskInput({
+          id: departedTaskId,
+          threadId: departedThreadId,
+          threadMode: "continue",
+          schedule: { type: "interval", everyMs: 60_000 },
+          modelRoute: { role: "orchestrator", strict: true },
+        }),
+      );
+      yield* service.upsert(
+        yield* makeBaseTaskInput({
+          id: departingTaskId,
+          threadId: departingThreadId,
+          threadMode: "continue",
+          schedule: { type: "interval", everyMs: 60_000 },
+          modelRoute: { role: "orchestrator", strict: true },
+        }),
+      );
+
+      yield* TestClock.setTime(startMillis + 60_000);
+      yield* yield* Ref.get(tick);
+      const departed = yield* service.findSettled(departedTaskId);
+      const departing = yield* service.findSettled(departingTaskId);
+
+      expect(departed?.enabled).toBe(false);
+      expect(departed?.nextRunAt).toBeNull();
+      expect(departed?.lastRunStatus).toBe("failed");
+      expect(departed?.lastRunError).not.toBe(
+        "The original scheduled dispatch could not be verified.",
+      );
+
+      expect(departing?.enabled).toBe(true);
+      expect(departing?.lastRunStatus).toBe("failed");
+      expect(departing?.lastRunError).not.toBe(
+        "The original scheduled dispatch could not be verified.",
+      );
+
+      // Advancing another interval must NOT re-fire the disabled departed task.
+      yield* TestClock.setTime(startMillis + 120_000);
+      yield* yield* Ref.get(tick);
+      yield* service.findSettled(departingTaskId);
+      expect(resolverCalls.filter((id) => id === departedTaskId)).toHaveLength(1);
+    }).pipe(Effect.provide(serviceLayer));
+  }).pipe(
+    Effect.provide(
+      CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+    ),
+  ),
+);
