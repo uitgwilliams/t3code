@@ -1354,7 +1354,23 @@ it.live.each([
             Stream.runHead,
           ),
         );
-        const received = yield* schedules.triggerWebhook(delivery);
+        const webhookDeliveryDone = yield* Deferred.make<void>();
+        const webhookDeliveryTracer = Tracer.make({
+          span: (options) => {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (...args) => {
+              end(...args);
+              if (span.name === "ScheduledTaskService.runWebhookDelivery") {
+                Deferred.doneUnsafe(webhookDeliveryDone, Effect.void);
+              }
+            };
+            return span;
+          },
+        });
+        const received = yield* refused
+          ? schedules.triggerWebhook(delivery).pipe(Effect.withTracer(webhookDeliveryTracer))
+          : schedules.triggerWebhook(delivery);
         expect(received).toMatchObject({ outcome: "accepted" });
         if (received._tag !== "accepted") throw new Error("Expected a fixture delivery");
         expect(received.deliveryId).toBe("delivery:relay:strict-route-delivery");
@@ -1393,7 +1409,17 @@ it.live.each([
           yield* yield* Deferred.await(pendingWebhookWorker);
         }
         yield* Fiber.join(completion);
-        if (!acceptedBeforeReplay) {
+        if (refused) {
+          yield* Deferred.await(webhookDeliveryDone);
+          const sql = yield* SqlClient.SqlClient;
+          const deliveries = (yield* schedules.listWebhookDeliveries({
+            id: task.id,
+            acceptAnyOutcome: true,
+          })).deliveries;
+          expect(deliveries[0]?.outcome).toBe("dispatch_failed");
+          expect(yield* sql`SELECT * FROM scheduled_task_webhook_replay_keys`).toEqual([]);
+          expect(yield* sql`SELECT * FROM scheduled_task_webhook_relay_deliveries`).toEqual([]);
+        } else if (!acceptedBeforeReplay) {
           expect(yield* schedules.triggerWebhook(delivery)).toMatchObject({
             outcome: "duplicate",
             deliveryId: received.deliveryId,

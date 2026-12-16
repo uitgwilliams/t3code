@@ -960,45 +960,86 @@ it.effect("start failures release both replay keys and relay claims for redelive
   ),
 );
 
-it.effect("consumes a strict webhook hold so duplicated delivery cannot run again", () =>
-  withService(({ service, sql, launches }) =>
+it.effect.each(["immediate", "coalesced"] as const)(
+  "marks a strict resolver error as a failed %s delivery and releases replay and relay claims for redelivery",
+  (mode) =>
     Effect.gen(function* () {
-      const { task } = yield* service.upsert(
-        yield* webhookTaskInput({
-          modelRoute: { role: "report", strict: true },
-          schedule: { type: "webhook", dedupe: { replayKey: "{{body}}" } },
-        }),
+      const startMillis = Date.parse("2026-07-03T13:00:00.000Z");
+      yield* TestClock.setTime(startMillis);
+      const workers = new Map<string, Effect.Effect<void>>();
+      yield* withService(
+        ({ service, sql, launches }) =>
+          Effect.gen(function* () {
+            const { task } = yield* service.upsert(
+              yield* webhookTaskInput({
+                modelRoute: { role: "report", strict: true },
+                schedule: {
+                  type: "webhook",
+                  dedupe: {
+                    replayKey: "{{body}}",
+                    ...(mode === "coalesced"
+                      ? { coalesceKey: "{{body}}", coalesceWindowSeconds: 10 }
+                      : {}),
+                  },
+                },
+              }),
+            );
+            const delivery = requestFor(task, { relayDeliveryId: `strict-err-${mode}-1` });
+            if (mode === "immediate") {
+              const first = yield* waitForSpan(
+                service.triggerWebhook(delivery),
+                "ScheduledTaskService.runWebhookDelivery",
+              );
+              assert.equal(first._tag === "accepted" && first.outcome, "accepted");
+            } else {
+              const first = yield* service.triggerWebhook(delivery);
+              assert.equal(first._tag === "accepted" && first.outcome, "accepted");
+              yield* TestClock.setTime(startMillis + 10_000);
+              yield* drainPendingDispatch(workers);
+            }
+
+            assert.equal(yield* Queue.size(launches), 0);
+            assert.deepEqual(yield* sql`SELECT * FROM orchestration_command_receipts`, []);
+            const { runs } = yield* service.listRuns({ id: task.id });
+            assert.lengthOf(runs, 1);
+            assert.include(runs[0]!, {
+              fireKey: `${task.id}:webhook:delivery:relay:strict-err-${mode}-1`,
+              status: "failed",
+              modelRouteError: "resolver_unconfigured",
+              modelRouteFallback: false,
+              resolvedModelSelection: null,
+              threadId: null,
+            });
+
+            // Strict resolver errors take the failed-delivery path and release both claims.
+            const deliveries = (yield* service.listWebhookDeliveries({
+              id: task.id,
+              acceptAnyOutcome: true,
+            })).deliveries;
+            assert.equal(deliveries[0]?.outcome, "dispatch_failed");
+            assert.equal(deliveries[0]?.pendingWindow, false);
+            assert.deepEqual(yield* sql`SELECT * FROM scheduled_task_webhook_replay_keys`, []);
+            assert.deepEqual(yield* sql`SELECT * FROM scheduled_task_webhook_relay_deliveries`, []);
+            assert.deepEqual(yield* sql`SELECT * FROM scheduled_task_webhook_pending`, []);
+
+            // Redelivery with the same relayDeliveryId is accepted (not deduplicated) and retries.
+            const redelivery =
+              mode === "immediate"
+                ? yield* waitForSpan(
+                    service.triggerWebhook(delivery),
+                    "ScheduledTaskService.runWebhookDelivery",
+                  )
+                : yield* service.triggerWebhook(delivery);
+            assert.equal(redelivery._tag === "accepted" && redelivery.outcome, "accepted");
+            if (mode === "coalesced") {
+              yield* TestClock.setTime(startMillis + 20_000);
+              yield* drainPendingDispatch(workers);
+            }
+            assert.lengthOf((yield* service.listRuns({ id: task.id })).runs, 2);
+          }),
+        { workers },
       );
-      const delivery = requestFor(task, { relayDeliveryId: "strict-held" });
-      const first = yield* waitForSpan(
-        service.triggerWebhook(delivery),
-        "ScheduledTaskService.runWebhookDelivery",
-      );
-      assert.equal(first._tag === "accepted" && first.outcome, "accepted");
-      const duplicate = yield* service.triggerWebhook(delivery);
-      assert.equal(duplicate._tag === "accepted" && duplicate.outcome, "duplicate");
-      const duplicateWithNewId = yield* service.triggerWebhook({
-        ...delivery,
-        relayDeliveryId: "strict-held-2",
-      });
-      assert.equal(
-        duplicateWithNewId._tag === "accepted" && duplicateWithNewId.outcome,
-        "duplicate",
-      );
-      assert.equal(yield* Queue.size(launches), 0);
-      assert.deepEqual(yield* sql`SELECT * FROM orchestration_command_receipts`, []);
-      const { runs } = yield* service.listRuns({ id: task.id });
-      assert.lengthOf(runs, 1);
-      assert.include(runs[0]!, {
-        fireKey: `${task.id}:webhook:delivery:relay:strict-held`,
-        status: "failed",
-        modelRouteError: "resolver_unconfigured",
-        modelRouteFallback: false,
-        resolvedModelSelection: null,
-        threadId: null,
-      });
     }),
-  ),
 );
 
 it.effect("main retention keeps fifty runs and preserves filtered and dedupe buckets", () =>
