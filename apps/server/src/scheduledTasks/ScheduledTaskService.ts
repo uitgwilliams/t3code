@@ -1081,7 +1081,17 @@ export const layer = Layer.effect(
               AND project_id = ${timerSource.projectId} AND thread_id IS ${timerSource.threadId}
               AND thread_mode = ${scheduledTaskThreadMode(timerSource)}
               AND enabled = 1 AND next_run_at = ${timerSource.nextRunAt}
-              AND json_extract(model_route_json, '$.strict') = 1
+              AND ${
+                timerSource.modelRoute?.strict === true
+                  ? sql`json_extract(model_route_json, '$.strict') = 1`
+                  : sql`json_extract(model_route_json, '$.strict') IS NULL
+                AND EXISTS (
+                  SELECT 1 FROM projection_projects
+                  WHERE project_id = scheduled_tasks.project_id
+                    AND schedule_holder_thread_id = scheduled_tasks.thread_id
+                    AND deleted_at IS NULL
+                )`
+              }
               AND trim(json_extract(model_route_json, '$.role')) = ${timerSource.modelRoute?.role ?? null}
               AND trim(json_extract(model_route_json, '$.class')) IS ${timerSource.modelRoute?.class ?? null}`
           }
@@ -2888,8 +2898,9 @@ export const layer = Layer.effect(
                       DateTime.toEpochMillis(scheduledNext.value) <= DateTime.toEpochMillis(slot)
                     ? Option.some(slot)
                     : Option.none();
+              const effectiveRoute = yield* resolveEffectiveModelRoute(task);
               const retry =
-                task.modelRoute?.strict !== true &&
+                effectiveRoute?.strict !== true &&
                 Option.isSome(retryAt) &&
                 Option.isSome(startedAt) &&
                 (yield* sql`
