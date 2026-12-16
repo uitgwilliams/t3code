@@ -120,6 +120,7 @@ const PendingRequestJson = Schema.fromJsonString(
     query: Schema.String,
     headers: Schema.Record(Schema.String, Schema.String),
     bodyText: Schema.String,
+    holdAttempts: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   }),
 );
 export const encodePendingRequest = Schema.encodeEffect(PendingRequestJson);

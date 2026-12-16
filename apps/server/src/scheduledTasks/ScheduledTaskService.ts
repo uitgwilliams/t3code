@@ -1822,6 +1822,7 @@ export const layer = Layer.effect(
               query: webhook.request.query,
               headers: webhook.request.headers,
               bodyText: webhook.request.bodyText,
+              holdAttempts: attempts,
             }).pipe(Effect.mapError(dedupeError))
           : null;
       const origin = yield* readWebhookOrigin;
@@ -1980,7 +1981,9 @@ export const layer = Layer.effect(
           if (existingPending.length > 0) {
             yield* sql`
               UPDATE scheduled_task_webhook_pending
-              SET state = 'held', due_at = ${retryAtMillis}
+              SET state = 'held',
+                  due_at = ${retryAtMillis},
+                  request_json = json_set(request_json, '$.holdAttempts', ${attempts})
               WHERE delivery_id = ${webhook.deliveryId}
                 AND state NOT IN ('completed', 'failed')
             `;
@@ -2314,14 +2317,29 @@ export const layer = Layer.effect(
             deferredHold: false,
           };
         }
+        const pendingHoldAttempts =
+          webhook === undefined
+            ? 0
+            : yield* sql<{ hold_attempts: number | null }>`
+                SELECT CAST(json_extract(request_json, '$.holdAttempts') AS INTEGER) AS hold_attempts
+                FROM scheduled_task_webhook_pending
+                WHERE delivery_id = ${webhook.deliveryId}
+              `.pipe(
+                NodeSqliteClient.readOnly,
+                Effect.map((rows) => {
+                  const value = rows[0]?.hold_attempts;
+                  return typeof value === "number" && value >= 1 ? value : 0;
+                }),
+                Effect.orElseSucceed(() => 0),
+              );
         const previousHoldAttempts =
-          timerRetry !== undefined
-            ? (timerRetry.attempt.holdAttempts ?? 0)
-            : trigger === "scheduled"
-              ? (activeScheduledHold?.attempts ?? 0)
-              : trigger === "manual"
-                ? (activeManualHold?.attempts ?? 0)
-                : (priorHold?.attempts ?? 0);
+          webhook !== undefined
+            ? pendingHoldAttempts
+            : timerRetry !== undefined
+              ? (timerRetry.attempt.holdAttempts ?? 0)
+              : trigger === "scheduled"
+                ? (activeScheduledHold?.attempts ?? 0)
+                : (activeManualHold?.attempts ?? 0);
 
         const effectiveModelRoute = yield* resolveEffectiveModelRoute(active);
         const strictRoute = effectiveModelRoute?.strict === true ? effectiveModelRoute : null;
@@ -4064,32 +4082,32 @@ export const layer = Layer.effect(
       }).pipe(
         Effect.flatMap(({ dispatchFailed, held, deferredHold }) =>
           deferredHold
-            ? runOutcome("skipped").pipe(Effect.as(false))
+            ? runOutcome("skipped").pipe(Effect.as("deferred" as const))
             : held
-              ? runOutcome("skipped").pipe(Effect.as(true))
+              ? runOutcome("skipped").pipe(Effect.as("done" as const))
               : dispatchFailed
                 ? runOutcome("failed").pipe(
                     Effect.andThen(markDeliveryFailed(deliveryId, "The run failed to start.")),
                     Effect.andThen(releaseFailedDelivery(deliveryId)),
-                    Effect.as(true),
+                    Effect.as("done" as const),
                   )
-                : runOutcome("started").pipe(Effect.as(true)),
+                : runOutcome("started").pipe(Effect.as("done" as const)),
         ),
         Effect.catchTags({
           WebhookDeliverySkipped: (skipped) =>
             runOutcome("skipped").pipe(
               Effect.andThen(markDeliveryFailed(deliveryId, skipped.reason)),
               Effect.andThen(releaseFailedDelivery(deliveryId)),
-              Effect.as(true),
+              Effect.as("done" as const),
             ),
         }),
         // Dispatch success owns the replay key even if later bookkeeping fails.
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             const state = yield* Ref.get(disposition);
-            if (state === "deferred") return false;
-            if (state === "held") return true;
-            if (state === "reconcile") return false;
+            if (state === "deferred") return "deferred" as const;
+            if (state === "held") return "done" as const;
+            if (state === "reconcile") return "stop" as const;
             const started = state === "dispatched";
             yield* Effect.logWarning("Webhook dispatch failed", { taskId: task.id, cause });
             yield* runOutcome(started ? "started" : "failed");
@@ -4141,7 +4159,7 @@ export const layer = Layer.effect(
               yield* releaseFailedDelivery(deliveryId);
             }
             // Pending windows retry the same command id to finish bookkeeping.
-            return !started;
+            return started ? ("stop" as const) : ("done" as const);
           }),
         ),
       );
@@ -4657,7 +4675,13 @@ export const layer = Layer.effect(
                 if (taskJson !== null)
                   yield* sql`UPDATE scheduled_task_webhook_pending SET task_json = ${taskJson} WHERE delivery_id = ${entry.delivery_id}`;
                 yield* sql`UPDATE scheduled_task_webhook_deliveries SET outcome = 'accepted', error = NULL, rendered_prompt = ${loggedWebhookPrompt(rendered.prompt)}, missing_fields_json = ${encodeMissingFieldsJson(rendered.missing)} WHERE delivery_id = ${entry.delivery_id}`;
-                if (!(yield* runWebhookDelivery(task, entry.delivery_id, rendered.prompt))) return;
+                const deliveryOutcome = yield* runWebhookDelivery(
+                  task,
+                  entry.delivery_id,
+                  rendered.prompt,
+                );
+                if (deliveryOutcome === "stop") return;
+                if (deliveryOutcome === "deferred") continue;
               }
               yield* remove;
             }
