@@ -503,6 +503,26 @@ it.effect(
       const afterAba = yield* readThreadSelectionSequence(threadId);
       assert.isAbove(afterAba, initialSeq);
 
+      // Even if a caller bypasses schema decode, options-only without sequence cannot slip past ABA.
+      const optionsOnlyAba = yield* orchestrator.applySwitch({
+        requestId: "aba-options-only-no-seq",
+        threadId,
+        expected: neonMedium,
+        generation: 0,
+        target: astraMedium,
+      });
+      yield* worker.drain();
+      assert.include(optionsOnlyAba, {
+        state: "rejected",
+        reason: "selection_sequence_mismatch",
+      });
+      assert.deepEqual(
+        yield* fence.lookup({ requestId: "aba-options-only-no-seq" }),
+        optionsOnlyAba,
+      );
+      assert.deepEqual((yield* projections.getThread(threadId)).modelSelection, neonMedium);
+      assert.strictEqual(yield* readThreadSelectionSequence(threadId), afterAba);
+
       const stale = yield* orchestrator.applySwitch(
         yield* decodeApply({
           requestId: "aba-stale",

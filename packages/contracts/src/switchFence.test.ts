@@ -65,10 +65,38 @@ it.effect(
         requestId: "full-null",
         threadId: "thread-1",
         expected: { instanceId: "codex", model: "gpt-6.3-astra", options: null },
+        expectedSelectionSequence: 7,
         generation: 1,
         target: { instanceId: "antigravity", model: "gemini-4-neon" },
       });
       assert.deepStrictEqual(fromNull.expected.options, []);
+
+      const sequenceOnly = yield* decodeApplyInput({
+        requestId: "full-seq-only",
+        threadId: "thread-1",
+        expected: { instanceId: "codex", model: "gpt-6.3-astra" },
+        expectedSelectionSequence: 7,
+        generation: 1,
+        target: { instanceId: "antigravity", model: "gemini-4-neon" },
+      });
+      assert.isUndefined(sequenceOnly.expected.options);
+      assert.strictEqual(sequenceOnly.expectedSelectionSequence, 7);
+
+      for (const options of [
+        { reasoningEffort: "medium" },
+        [{ id: "reasoningEffort", value: "medium" }],
+        [],
+        null,
+      ]) {
+        const missingSequence = yield* decodeApplyInput({
+          requestId: "options-without-seq",
+          threadId: "thread-1",
+          expected: { instanceId: "codex", model: "gpt-6.3-astra", options },
+          generation: 1,
+          target: { instanceId: "antigravity", model: "gemini-4-neon" },
+        }).pipe(Effect.result);
+        assert.strictEqual(missingSequence._tag, "Failure");
+      }
     }),
 );
 

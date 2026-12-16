@@ -446,7 +446,43 @@ it.effect(
       assert.deepEqual(yield* outbox.listByCommandId(staleCommandId), []);
       assert.strictEqual(yield* readSelectionSequence(thread.id), afterAbaSeq);
 
-      // Post-plan options-only mutation rejects atomically as source_mismatch when sequence is omitted.
+      // Options-only request without expectedSelectionSequence cannot slip past ABA at commit time.
+      const optionsOnlyAbaRequest = {
+        requestId: "options-only-aba-commit",
+        threadId: thread.id,
+        expected: initialWithEffort,
+        generation: 0,
+        target,
+      };
+      const optionsOnlyAbaCommit = yield* sink.commitCommand({
+        commandId: CommandId.make("switch:options-only-aba-commit"),
+        threadId: thread.id,
+        commandType: "thread.switch.fenced",
+        acceptedAt: now,
+        switchFence: {
+          request: optionsOnlyAbaRequest,
+          probeBackgroundWork: () => Effect.succeed(false),
+        },
+        events: [
+          {
+            id: EventId.make("options-only-aba-commit:switched"),
+            type: "thread.provider-switched",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: { ...thread, modelSelection: target },
+          },
+        ],
+        effects: [],
+      });
+      assert.isFalse(optionsOnlyAbaCommit.committed);
+      assert.include(yield* fence.lookup(optionsOnlyAbaRequest), {
+        state: "rejected",
+        reason: "selection_sequence_mismatch",
+      });
+      assert.deepEqual((yield* projections.getThread(thread.id)).modelSelection, initialWithEffort);
+      assert.strictEqual(yield* readSelectionSequence(thread.id), afterAbaSeq);
+
+      // Post-plan options mismatch with current sequence rejects atomically as source_mismatch.
       const optionsRaceTarget = { ...thread.modelSelection, model: "other-target" };
       const optionsRaceRequest = yield* decodeSwitchApply({
         requestId: "options-commit-race",
@@ -455,6 +491,7 @@ it.effect(
           ...thread.modelSelection,
           options: [{ id: "reasoningEffort", value: "high" as const }],
         },
+        expectedSelectionSequence: afterAbaSeq,
         generation: 0,
         target: optionsRaceTarget,
       });
