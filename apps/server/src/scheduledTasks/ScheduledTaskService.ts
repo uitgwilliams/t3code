@@ -1926,13 +1926,14 @@ export const layer = Layer.effect(
           : ({ status: "unverified" } as const);
       }
       const stored = receipt.success.value;
-      if (
-        stored.status !== "accepted" ||
-        (threadId === null
-          ? stored.commandType !== "thread.create"
-          : stored.commandType !== "message.dispatch" || stored.threadId !== threadId)
-      )
-        return { status: "unverified" } as const;
+      const matchesCommand =
+        threadId === null
+          ? stored.commandType === "thread.create"
+          : stored.commandType === "message.dispatch" && stored.threadId === threadId;
+      if (stored.status === "rejected" && matchesCommand) {
+        return { status: "rejected" } as const;
+      }
+      if (stored.status !== "accepted" || !matchesCommand) return { status: "unverified" } as const;
       const accepted = yield* findAcceptedOccurrence(occurrence, route).pipe(Effect.option);
       return Option.isSome(accepted) &&
         accepted.value !== null &&
@@ -2557,7 +2558,10 @@ export const layer = Layer.effect(
                 }
                 return yield* complete(receipt.outcome);
               }
-              if (receipt.status === "unverified") {
+              if (
+                receipt.status === "unverified" ||
+                (receipt.status === "rejected" && Cause.hasInterruptsOnly(result.cause))
+              ) {
                 return yield* complete({
                   threadId: null,
                   lastRunError: TIMER_RECOVERY_UNVERIFIED,
@@ -2671,7 +2675,7 @@ export const layer = Layer.effect(
         }
         const effectiveTaskRoute = yield* resolveEffectiveModelRoute(task);
         let problem =
-          receipt.status === "unverified"
+          receipt.status === "unverified" || receipt.status === "rejected"
             ? TIMER_RECOVERY_UNVERIFIED
             : attempt.state === "used"
               ? TIMER_RECOVERY_INTERRUPTED
