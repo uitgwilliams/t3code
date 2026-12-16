@@ -593,15 +593,6 @@ const layerBase: Layer.Layer<
         yield* Effect.forEach(storedEvents, (stored) => projectionStore.apply(stored.event), {
           concurrency: 1,
         });
-        for (const stored of storedEvents) {
-          if (
-            stored.event.type === "thread.created" ||
-            stored.event.type === "thread.provider-switched" ||
-            stored.event.type === "thread.model-selection-updated"
-          ) {
-            yield* switchFence.recordSelectionSequence(stored.event.threadId, stored.sequence);
-          }
-        }
         const sequence = storedEvents.at(-1)?.sequence;
         if (sequence !== undefined) {
           const batch = yield* CurrentProviderBatch;

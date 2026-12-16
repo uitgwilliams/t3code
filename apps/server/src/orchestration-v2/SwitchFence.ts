@@ -65,10 +65,6 @@ export class SwitchFence extends Context.Service<
     readonly readSelectionSequence: (
       threadId: ThreadId,
     ) => Effect.Effect<number, SwitchFenceStorageError>;
-    readonly recordSelectionSequence: (
-      threadId: ThreadId,
-      sequence: number,
-    ) => Effect.Effect<number, SwitchFenceStorageError>;
     readonly matchReceipt: (
       input: SwitchApplyInput,
     ) => Effect.Effect<
@@ -198,46 +194,34 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
   ) {
     const [row] = yield* sql<{ readonly selection_sequence: number }>`
-      SELECT selection_sequence
-      FROM orchestration_switch_thread_sequences
-      WHERE thread_id = ${threadId}
-    `;
-    if (row !== undefined) return row.selection_sequence;
-    const [eventRow] = yield* sql<{ readonly selection_sequence: number | null }>`
-      SELECT MAX(sequence) AS selection_sequence
-      FROM orchestration_events
-      WHERE application_event_version = 2
-        AND aggregate_kind = 'thread'
-        AND stream_id = ${threadId}
-        AND event_type IN (
-          'thread.created',
-          'thread.provider-switched',
-          'thread.model-selection-updated'
+      SELECT MAX(
+        COALESCE(
+          (
+            SELECT selection_sequence
+            FROM orchestration_switch_thread_sequences
+            WHERE thread_id = ${threadId}
+          ),
+          0
+        ),
+        COALESCE(
+          (
+            SELECT MAX(sequence)
+            FROM orchestration_events
+            WHERE application_event_version = 2
+              AND aggregate_kind = 'thread'
+              AND stream_id = ${threadId}
+              AND event_type IN (
+                'thread.created',
+                'thread.provider-switched',
+                'thread.model-selection-updated'
+              )
+          ),
+          0
         )
+      ) AS selection_sequence
     `;
-    return eventRow?.selection_sequence ?? 0;
+    return row?.selection_sequence ?? 0;
   }, Effect.mapError(storageError));
-
-  const recordSelectionSequence = Effect.fn("SwitchFence.recordSelectionSequence")(function* (
-    threadId: ThreadId,
-    sequence: number,
-  ) {
-    const [row] = yield* sql<{ readonly selection_sequence: number }>`
-      INSERT INTO orchestration_switch_thread_sequences (thread_id, selection_sequence)
-      VALUES (${threadId}, ${sequence})
-      ON CONFLICT (thread_id) DO UPDATE SET
-        selection_sequence = CASE
-          WHEN excluded.selection_sequence > orchestration_switch_thread_sequences.selection_sequence
-            THEN excluded.selection_sequence
-          ELSE orchestration_switch_thread_sequences.selection_sequence + 1
-        END
-      RETURNING selection_sequence
-    `.pipe(Effect.mapError(storageError));
-    if (row === undefined) {
-      return yield* storageError("The thread selection sequence did not commit.");
-    }
-    return row.selection_sequence;
-  });
 
   return SwitchFence.of({
     read,
@@ -248,7 +232,6 @@ const make = Effect.gen(function* () {
       return existing?.receipt ?? { state: "unknown", requestId };
     }),
     readSelectionSequence,
-    recordSelectionSequence,
     matchReceipt: Effect.fn("SwitchFence.matchReceipt")(function* (input) {
       const existing = yield* readReceipt(input.requestId);
       if (existing === null) return null;
