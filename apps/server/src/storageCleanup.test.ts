@@ -1019,6 +1019,15 @@ it.live("removes a task folder's clean worktrees and keeps the one with uncommit
         ),
       );
       expect(yield* fs.exists(`${root}/dist/api`)).toBe(false);
+      const unrelated = `${yield* fs.makeTempDirectoryScoped()}/unrelated`;
+      yield* command(api.path, ["worktree", "add", "--detach", unrelated]);
+      const unrelatedAdmin = (
+        yield* command(unrelated, ["rev-parse", "--absolute-git-dir"])
+      ).stdout.trim();
+      yield* fs.writeFileString(`${unrelated}/tracked.txt`, "unpublished detached work\n");
+      yield* command(unrelated, ["commit", "-am", "unpublished"]);
+      yield* fs.remove(unrelated, { recursive: true });
+      yield* fs.utimes(`${unrelatedAdmin}/gitdir`, 1, 1);
       // The checkout is gone, so the folder goes and only the record keeps the metadata in view.
       expect(
         (yield* service.runNow).entries.filter((entry) => entry.path?.startsWith(root)),
@@ -1028,6 +1037,7 @@ it.live("removes a task folder's clean worktrees and keeps the one with uncommit
           { path: root, outcome: "removed" },
         ].map((entry) => expect.objectContaining(entry)),
       );
+      expect(yield* fs.exists(`${unrelatedAdmin}/logs/HEAD`)).toBe(true);
       expect(yield* fs.exists(root)).toBe(false);
       yield* fs.chmod(stuck, 0o755);
       expect((yield* service.runNow).entries).toEqual([
