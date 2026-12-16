@@ -28,11 +28,13 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -658,6 +660,334 @@ it.effect.each([false, true])("handles a resolver timeout with strict routing %s
   }),
 );
 
+it.effect.each([
+  { name: "interval hard stop", type: "interval", restart: true, delay: 1_000, retry: true },
+  {
+    name: "interval with multiple elapsed slots",
+    type: "interval",
+    restart: false,
+    delay: 180_000,
+    retry: true,
+  },
+  { name: "interval graceful stop", type: "interval", restart: false, delay: 1_000, retry: true },
+  { name: "once hard stop", type: "once", restart: true, delay: 1_000, retry: true },
+  { name: "fixed time inside grace", type: "fixed_time", restart: true, delay: 1_000, retry: true },
+  {
+    name: "fixed time outside grace",
+    type: "fixed_time",
+    restart: false,
+    delay: 660_000,
+    retry: false,
+  },
+  {
+    name: "interval with a rejected receipt",
+    type: "interval",
+    restart: true,
+    delay: 1_000,
+    retry: false,
+    blocked: "receipt",
+  },
+  {
+    name: "interval after pause and resume",
+    type: "interval",
+    restart: false,
+    delay: 1_000,
+    retry: false,
+    blocked: "edit",
+  },
+  {
+    name: "interval with a different thread receipt",
+    type: "interval",
+    restart: true,
+    delay: 1_000,
+    retry: false,
+    blocked: "mismatch",
+  },
+  {
+    name: "interval with an unreadable receipt",
+    type: "interval",
+    restart: true,
+    delay: 1_000,
+    retry: false,
+    blocked: "unreadable",
+  },
+  {
+    name: "interval with an interrupted retry",
+    type: "interval",
+    restart: false,
+    delay: 1_000,
+    retry: false,
+    blocked: "retry-interrupted",
+  },
+  {
+    name: "interval after an edit was reverted",
+    type: "interval",
+    restart: true,
+    delay: 1_000,
+    retry: false,
+    blocked: "restored settings",
+  },
+] as const)(
+  "recovers the original timer fire after $name",
+  ({ type, restart, delay, retry, ...variant }) =>
+    Effect.gen(function* () {
+      const dueAt = DateTime.makeZonedUnsafe(
+        { year: 2026, month: 7, day: 1, hour: 9, minute: 0, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+      const dueMillis = DateTime.toEpochMillis(dueAt);
+      const fireKey = `${reportTaskId}:${dueMillis}:scheduled`;
+      const commandId = CommandId.make(`scheduled-task:${fireKey}`);
+      const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
+      const resolverStarted = yield* Deferred.make<void>();
+      const interruptFirst = yield* Deferred.make<void>();
+      const firstRunEnded = yield* Deferred.make<void>();
+      const retryStarted = yield* Deferred.make<void>();
+      const blocked = "blocked" in variant ? variant.blocked : null;
+      const tick = yield* Ref.make(Effect.void);
+      const runTaskSpanTracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          const end = span.end.bind(span);
+          span.end = (...args) => {
+            end(...args);
+            if (span.name === "ScheduledTaskService.runTask") {
+              Deferred.doneUnsafe(firstRunEnded, Effect.void);
+            }
+          };
+          return span;
+        },
+      });
+      const resolverFires: string[] = [];
+      const sends: Array<
+        Parameters<ThreadManagementService.ThreadManagementService["Service"]["sendToThread"]>[0]
+      > = [];
+      const sql = yield* SqlClient.SqlClient;
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      yield* TestClock.setTime(dueMillis - 60_000);
+      const dependencies = Layer.mergeAll(
+        NodeCrypto.layer,
+        ManagedPolicy.layerTest(),
+        ServerSettings.layerTest({ scheduledTaskModelRouteCommand: ["fixture-report-resolver"] }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(providersWithExactModel),
+        }),
+        Layer.mock(Scheduler.Scheduler)({
+          register: (name, work) =>
+            name !== "scheduled-tasks"
+              ? Effect.void
+              : Effect.context<Effect.Services<typeof work>>().pipe(
+                  Effect.flatMap((context) =>
+                    Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                  ),
+                ),
+        }),
+        Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (command._tag !== "StandardCommand")
+                throw new Error("Expected a plain resolver command");
+              const run = command.args[command.args.indexOf("--run") + 1];
+              if (typeof run !== "string") throw new Error("Expected a literal timer fire key");
+              resolverFires.push(run);
+              expect(command.args).toEqual([
+                "--scheduled-task",
+                reportTaskId,
+                "--run",
+                fireKey,
+                "--role",
+                "report",
+                "--json",
+              ]);
+              if (resolverFires.length === 1) {
+                yield* Deferred.succeed(resolverStarted, undefined);
+                if (!restart) {
+                  yield* Deferred.await(interruptFirst);
+                  return yield* Effect.interrupt;
+                }
+                return yield* Effect.never;
+              }
+              if (blocked === "retry-interrupted") {
+                yield* Deferred.succeed(retryStarted, undefined);
+                return yield* Effect.never;
+              }
+              return ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(42),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                exitStatus: Effect.die("unused"),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.die("unused"),
+                stdin: null as never,
+                stdout: Stream.succeed(
+                  new TextEncoder().encode(
+                    JSON.stringify({
+                      scheduled_task: reportTaskId,
+                      run,
+                      role: "report",
+                      class: null,
+                      target: {
+                        providerInstanceId: exactSelection.instanceId,
+                        model: exactSelection.model,
+                        options: exactSelection.options,
+                      },
+                    }),
+                  ),
+                ),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => null as never,
+                getOutputFd: () => Stream.empty,
+              });
+            }),
+          ),
+        ),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          namedProjectsRoot: "/fixture/projects",
+          isScratchProject: () => Effect.succeed(false),
+        }),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: () =>
+            Effect.succeed({ projectId, archivedAt: null, deletedAt: null } as never),
+          getThreadRecords: () => Effect.succeed({ runs: [], providerThreads: [] } as never),
+          getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+          sendToThread: (input) =>
+            Effect.sync(() => {
+              sends.push(input);
+              return {} as never;
+            }),
+        }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+      );
+      const layer = ScheduledTaskService.layer.pipe(Layer.provide(dependencies));
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const input = yield* makeBaseTaskInput({
+          id: reportTaskId,
+          threadId: reportHolderId,
+          modelRoute: strictRoute,
+          schedule:
+            type === "interval"
+              ? { type, everyMs: 60_000 }
+              : type === "once"
+                ? { type, runAt: DateTime.formatIso(DateTime.toUtc(dueAt)) }
+                : { type, timeOfDay: "9:00" },
+        });
+        yield* service.upsert(input);
+        yield* TestClock.setTime(dueMillis);
+        const first = yield* Effect.forkChild(
+          (yield* Ref.get(tick)).pipe(Effect.withTracer(runTaskSpanTracer)),
+        );
+        yield* Deferred.await(resolverStarted);
+        const [interrupted] = yield* sql<{ last_run_model_route_json: string }>`
+        SELECT last_run_model_route_json FROM scheduled_tasks WHERE task_id = ${reportTaskId}
+      `;
+        expect(JSON.parse(interrupted!.last_run_model_route_json)).toMatchObject({
+          ...strictRoute,
+          _strictTimer: { version: 1, state: "initial" },
+        });
+        expect((yield* service.list()).tasks[0]?.modelRoute).toEqual(strictRoute);
+        expect((yield* receipts.getByCommandId(commandId))._tag).toBe("None");
+        if (!restart) {
+          yield* Deferred.succeed(interruptFirst, undefined);
+          yield* Deferred.await(firstRunEnded);
+          yield* Fiber.interrupt(first);
+        }
+        if (blocked === "receipt" || blocked === "mismatch" || blocked === "unreadable") {
+          yield* receipts.insertIfAbsent({
+            commandId,
+            threadId:
+              blocked === "mismatch" ? ThreadId.make("thread:mismatched-fixture") : reportHolderId,
+            commandType: "message.dispatch",
+            status: blocked === "receipt" ? "rejected" : "accepted",
+            error: "PRIVATE_CANARY",
+            acceptedAt: yield* DateTime.now,
+            resultSequence: 0,
+          });
+          if (blocked === "unreadable") {
+            yield* sql`UPDATE orchestration_command_receipts SET accepted_at = 'invalid' WHERE command_id = ${commandId}`;
+          }
+        }
+        if (blocked === "edit") {
+          yield* service.setEnabled({ id: reportTaskId, enabled: false });
+          yield* service.setEnabled({ id: reportTaskId, enabled: true });
+        }
+        if (blocked === "restored settings") {
+          yield* service.upsert({ ...input, title: "Edited synthetic report" });
+          yield* service.upsert(input);
+        }
+        yield* TestClock.setTime(dueMillis + delay);
+        if (blocked === "retry-interrupted") {
+          const retried = yield* Effect.forkChild(yield* Ref.get(tick));
+          yield* Deferred.await(retryStarted);
+          yield* Fiber.interrupt(retried);
+        }
+        const check = Effect.gen(function* () {
+          const recovered = yield* ScheduledTaskService.ScheduledTaskService;
+          yield* yield* Ref.get(tick);
+          expect(resolverFires).toEqual(
+            retry || blocked === "retry-interrupted" ? [fireKey, fireKey] : [fireKey],
+          );
+          expect(sends).toEqual(
+            retry
+              ? [
+                  expect.objectContaining({
+                    projectId,
+                    threadId: reportHolderId,
+                    commandId,
+                    messageId,
+                    scheduledTaskId: reportTaskId,
+                    modelSelection: exactSelection,
+                    preserveThreadModelSelection: true,
+                  }),
+                ]
+              : [],
+          );
+          const { runs } = yield* recovered.listRuns({ id: reportTaskId });
+          expect(runs).toHaveLength(1);
+          expect(runs[0]).toMatchObject({
+            fireKey,
+            trigger: "scheduled",
+            status: retry ? "succeeded" : "failed",
+            modelRoute: strictRoute,
+            modelRouteFallback: false,
+            resolvedModelSelection: retry ? exactSelection : null,
+          });
+          if (blocked === "receipt" || blocked === "mismatch" || blocked === "unreadable") {
+            expect(runs[0]?.error).toBe("The original scheduled dispatch could not be verified.");
+          }
+          if (blocked === "retry-interrupted") {
+            expect(runs[0]?.error).toBe("The retry of this scheduled occurrence was interrupted.");
+          }
+          const [stored] = (yield* recovered.list()).tasks;
+          expect(stored?.runCount).toBe(1);
+          const next =
+            type === "interval"
+              ? dueMillis + (blocked === "edit" ? 0 : delay) + 60_000
+              : type === "fixed_time"
+                ? DateTime.toEpochMillis(DateTime.add(dueAt, { days: 1 }))
+                : null;
+          expect(stored?.nextRunAt).toBe(
+            next === null ? null : DateTime.formatIso(DateTime.makeUnsafe(next)),
+          );
+        });
+        if (restart) {
+          // The new service sees the committed timer marker before the original fiber runs a finalizer.
+          yield* check.pipe(Effect.provide(Layer.fresh(layer)));
+          yield* Fiber.interrupt(first);
+        } else {
+          yield* check;
+        }
+      }).pipe(Effect.provide(layer));
+    }).pipe(
+      Effect.provide(
+        CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+      ),
+    ),
+);
+
 it.live(
   "skips resolver when modelRoute is absent, preserves on omitted edit, and clears on null",
   () =>
@@ -716,6 +1046,7 @@ it.live.each([
   "lost",
   "interrupted",
   "recovered after restart",
+  "accepted timer after restart",
   "duplicate webhook",
   "refused webhook replay",
   "pending webhook replay before enqueue",
@@ -728,8 +1059,10 @@ it.live.each([
     const refused = reply === "refused webhook replay";
     const webhook = pendingReplay || refused || reply === "duplicate webhook";
     const moved = reply === "holder moves during resolution";
+    const acceptedTimer = reply === "accepted timer after restart";
     const destination = ProjectId.make("project:fixture-report-moved");
     const pendingWebhookWorker = yield* Deferred.make<Effect.Effect<void>>();
+    const timerPoll = yield* Ref.make(Effect.void);
     const spawned = yield* Deferred.make<void>();
     const resumeResolver = yield* Deferred.make<void>();
     const stalledResolver = Layer.effect(
@@ -795,12 +1128,14 @@ it.live.each([
       Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
     );
     const accepted = yield* Deferred.make<void>();
+    let originalTimer: { last_run_model_route_json: string; next_run_at: string } | undefined;
     const boundSends: Array<
       Parameters<ThreadManagementService.ThreadManagementService["Service"]["sendToThread"]>[0]
     > = [];
     const layerSchedules = Layer.unwrap(
       Effect.gen(function* () {
         const threads = yield* ThreadManagementService.ThreadManagementService;
+        const sql = yield* SqlClient.SqlClient;
         return ScheduledTaskService.layer.pipe(
           Layer.provide(
             Layer.succeed(ThreadManagementService.ThreadManagementService, {
@@ -808,6 +1143,12 @@ it.live.each([
               sendToThread: (input) =>
                 Effect.gen(function* () {
                   boundSends.push(input);
+                  if (acceptedTimer) {
+                    [originalTimer] = yield* sql<NonNullable<typeof originalTimer>>`
+                      SELECT last_run_model_route_json, next_run_at FROM scheduled_tasks
+                      WHERE task_id = ${reportTaskId}
+                    `.pipe(Effect.orDie);
+                  }
                   const sent = yield* threads.sendToThread(input);
                   yield* Deferred.succeed(accepted, undefined);
                   if (reply === "lost")
@@ -824,16 +1165,15 @@ it.live.each([
         Layer.mergeAll(
           NodeCrypto.layer,
           moved ? stalledResolver : NodeServices.layer,
-          pendingReplay
+          pendingReplay || acceptedTimer
             ? Layer.succeed(Scheduler.Scheduler, {
                 register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
                   Effect.gen(function* () {
-                    if (name !== "webhook-coalescing") return;
                     const context = yield* Effect.context<R>();
-                    yield* Deferred.succeed(
-                      pendingWebhookWorker,
-                      work.pipe(Effect.provideContext(context), Effect.orDie),
-                    );
+                    const run = work.pipe(Effect.provideContext(context), Effect.orDie);
+                    if (name === "webhook-coalescing")
+                      yield* Deferred.succeed(pendingWebhookWorker, run);
+                    if (name === "scheduled-tasks") yield* Ref.set(timerPoll, run);
                   }),
               })
             : Scheduler.layer,
@@ -962,6 +1302,14 @@ it.live.each([
             deliveryId: received.deliveryId,
           });
         }
+      } else if (acceptedTimer) {
+        const sql = yield* SqlClient.SqlClient;
+        const due = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`UPDATE scheduled_tasks SET next_run_at = ${due} WHERE task_id = ${reportTaskId}`;
+        yield* yield* Ref.get(timerPoll);
+        yield* Deferred.await(accepted);
+        yield* schedules.findSettled(reportTaskId);
+        expect(originalTimer?.next_run_at).toBe(due);
       } else {
         const firing = yield* Effect.forkChild(schedules.runNow({ id: task.id }));
         if (reply === "interrupted") {
@@ -1011,7 +1359,7 @@ it.live.each([
         }
       }
       let ran = (yield* schedules.list()).tasks[0];
-      if (reply === "recovered after restart") {
+      if (reply === "recovered after restart" || acceptedTimer) {
         // Simulate a server loss after the orchestration transaction but before scheduler completion.
         const sql = yield* SqlClient.SqlClient;
         yield* sql`DELETE FROM scheduled_task_runs WHERE task_id = ${task.id}`;
@@ -1020,12 +1368,18 @@ it.live.each([
             pending_outcome_thread_id = NULL, pending_outcome_message_id = NULL,
             last_run_resolved_model_selection_json = NULL
             WHERE task_id = ${task.id}`;
+        if (originalTimer !== undefined) {
+          yield* sql`UPDATE scheduled_tasks SET next_run_at = ${originalTimer.next_run_at},
+            last_run_model_route_json = ${originalTimer.last_run_model_route_json}
+            WHERE task_id = ${task.id}`;
+        }
         [ran] = yield* Effect.gen(function* () {
           const restarted = yield* ScheduledTaskService.ScheduledTaskService;
+          if (acceptedTimer) yield* yield* Ref.get(timerPoll);
           const { runs } = yield* restarted.listRuns({ id: task.id });
           expect(runs).toHaveLength(1);
           expect(runs[0]).toMatchObject({
-            trigger: "manual",
+            trigger: acceptedTimer ? "scheduled" : "manual",
             status: "succeeded",
             resolvedModelSelection: exactSelection,
             modelRouteError: null,
