@@ -21,7 +21,6 @@ import {
   type ScheduledTaskListRunsInput,
   type ScheduledTaskListRunsResult,
   ScheduledTaskModelRoute,
-  ScheduledTaskModelRouteHoldReason,
   type ScheduledTaskMutationResult,
   ScheduledTaskRun,
   type ScheduledTaskRunNowInput,
@@ -163,9 +162,6 @@ const TIMER_RECOVERY_UNVERIFIED = "The original scheduled dispatch could not be 
 const TIMER_RECOVERY_INTERRUPTED = "The retry of this scheduled occurrence was interrupted.";
 
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
-const isModelRouteHoldReason = Schema.is(ScheduledTaskModelRouteHoldReason);
-const isHoldModelRouteError = (error: string | null): boolean =>
-  error !== null && (isModelRouteHoldReason(error) || error.startsWith("coordinator_hold"));
 const isStrictRouteProjectChanged = Schema.is(StrictRouteProjectChanged);
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 const isThreadLaunchError = Schema.is(ThreadLaunchService.ThreadLaunchError);
@@ -1676,7 +1672,7 @@ export const layer = Layer.effect(
           if (pending.length === 0) completionResult = yield* completion;
           else {
             const counted =
-              yield* sql`UPDATE scheduled_task_webhook_pending SET state = ${threadId !== null || routeResolution.holdReason !== undefined ? "completed" : "failed"}
+              yield* sql`UPDATE scheduled_task_webhook_pending SET state = ${threadId !== null ? "completed" : "failed"}
               WHERE delivery_id = ${deliveryId} AND state NOT IN ('completed', 'failed') RETURNING delivery_id`;
             if (counted.length > 0) completionResult = yield* completion;
           }
@@ -2071,7 +2067,7 @@ export const layer = Layer.effect(
         readonly deliveryId: string;
         readonly prompt: string;
         readonly request?: WebhookRequest | undefined;
-        readonly disposition: Ref.Ref<"pending" | "dispatched" | "reconcile" | "held" | "deferred">;
+        readonly disposition: Ref.Ref<"pending" | "dispatched" | "reconcile" | "deferred">;
       },
       slot?: DateTime.DateTime,
       timerRetry?: StrictTimerRetry,
@@ -2360,10 +2356,10 @@ export const layer = Layer.effect(
         if (strictRoute !== null) {
           const [previous] = yield* sql<{
             thread_id: ThreadId | null;
-            model_route_error: string | null;
           }>`
-            SELECT thread_id, model_route_error FROM scheduled_task_runs
+            SELECT thread_id FROM scheduled_task_runs
             WHERE task_id = ${active.id} AND fire_key = ${fireKey}
+              ${trigger === "webhook" ? sql`AND thread_id IS NOT NULL` : sql``}
             LIMIT 1
           `.pipe(NodeSqliteClient.readOnly);
           if (previous !== undefined) {
@@ -2371,7 +2367,6 @@ export const layer = Layer.effect(
               task: active,
               threadId: previous.thread_id,
               dispatchFailed: false,
-              held: isHoldModelRouteError(previous.model_route_error),
               deferredHold: false,
             };
           }
@@ -2473,16 +2468,14 @@ export const layer = Layer.effect(
               ? undefined
               : (task, now) => nextRunAfterTimerRecovery(task, now, timerRetry.attempt.dueAt),
           );
-          const held = outcome.routeResolution.holdReason !== undefined;
-          if (webhook !== undefined && held) yield* Ref.set(webhook.disposition, "held");
           if (written && threadId !== null) {
             yield* watchRunOutcome(active.id, startedAtIso, threadId, messageId, runRowId);
           }
           return {
             task: recorded,
             threadId,
-            dispatchFailed: threadId === null && !held,
-            held,
+            dispatchFailed: threadId === null,
+            dispatchError: outcome.routeResolution.holdReason ?? null,
             deferredHold: false,
           };
         });
@@ -4071,27 +4064,31 @@ export const layer = Layer.effect(
           Effect.annotateCurrentSpan({ "scheduled_task.webhook.run_outcome": outcome }),
           Metrics.increment(Metrics.webhookRunsTotal, { outcome }),
         ]);
-      const disposition = yield* Ref.make<
-        "pending" | "dispatched" | "reconcile" | "held" | "deferred"
-      >("pending");
+      const disposition = yield* Ref.make<"pending" | "dispatched" | "reconcile" | "deferred">(
+        "pending",
+      );
       return yield* runTask(task, "webhook", {
         deliveryId,
         prompt,
         ...(request === undefined ? {} : { request }),
         disposition,
       }).pipe(
-        Effect.flatMap(({ dispatchFailed, held, deferredHold }) =>
-          deferredHold
+        Effect.flatMap((result) =>
+          result.deferredHold
             ? runOutcome("skipped").pipe(Effect.as("deferred" as const))
-            : held
-              ? runOutcome("skipped").pipe(Effect.as("done" as const))
-              : dispatchFailed
-                ? runOutcome("failed").pipe(
-                    Effect.andThen(markDeliveryFailed(deliveryId, "The run failed to start.")),
-                    Effect.andThen(releaseFailedDelivery(deliveryId)),
-                    Effect.as("done" as const),
-                  )
-                : runOutcome("started").pipe(Effect.as("done" as const)),
+            : result.dispatchFailed
+              ? runOutcome("failed").pipe(
+                  Effect.andThen(
+                    markDeliveryFailed(
+                      deliveryId,
+                      ("dispatchError" in result && result.dispatchError) ||
+                        "The run failed to start.",
+                    ),
+                  ),
+                  Effect.andThen(releaseFailedDelivery(deliveryId)),
+                  Effect.as("done" as const),
+                )
+              : runOutcome("started").pipe(Effect.as("done" as const)),
         ),
         Effect.catchTags({
           WebhookDeliverySkipped: (skipped) =>
@@ -4106,7 +4103,6 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             const state = yield* Ref.get(disposition);
             if (state === "deferred") return "deferred" as const;
-            if (state === "held") return "done" as const;
             if (state === "reconcile") return "stop" as const;
             const started = state === "dispatched";
             yield* Effect.logWarning("Webhook dispatch failed", { taskId: task.id, cause });
