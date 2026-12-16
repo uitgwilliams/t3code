@@ -1,9 +1,12 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
+  DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
   ProviderDriverKind,
   settingsSecretLiteral,
+  type ServerProvider,
   type ServerProviderModel,
 } from "@t3tools/contracts";
+import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
@@ -11,6 +14,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -33,7 +37,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { compareSemverVersions } from "@t3tools/shared/semver";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as OpenCodeAdapterV2 from "./adapter.ts";
 import * as OpenCode2AdapterV2 from "./v2/adapter.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -102,6 +106,7 @@ import {
 const decodeOpenCodeSettings = Schema.decodeSync(OpenCodeSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("opencode");
+const GO_CATALOG_REFRESH_AGE = Duration.minutes(20);
 
 // A loopback server runs on this environment, but can outlive its CLI installation.
 // Its reported version may therefore differ from the installed executable after an update.
@@ -826,7 +831,13 @@ export const OpenCodeDriver: ProviderDriver<
           ...commandInventory,
         })),
       );
-    const loadWorkspaceForCwd = (cwd: string) =>
+    const withOpenCode1Client = <A, E>(
+      cwd: string,
+      use: (
+        client: Parameters<typeof OpenCodeRuntime.loadOpenCodeCommands>[0],
+        version: string,
+      ) => Effect.Effect<A, E>,
+    ) =>
       effectiveConfig.serverUrl.trim().length > 0
         ? Effect.scoped(
             Effect.gen(function* () {
@@ -846,11 +857,11 @@ export const OpenCodeDriver: ProviderDriver<
                   ? { serverPassword: effectiveConfig.serverPassword }
                   : {}),
               });
-              return yield* loadWorkspaceInventory(client);
+              return yield* use(client, server.version);
             }),
           )
         : serverOwner.withServer((server) =>
-            loadWorkspaceInventory(
+            use(
               openCodeRuntime.createOpenCodeSdkClient({
                 baseUrl: server.url,
                 directory: cwd,
@@ -858,8 +869,40 @@ export const OpenCodeDriver: ProviderDriver<
                   ? { serverPassword: server.serverPassword }
                   : {}),
               }),
+              server.version,
             ),
           );
+    const loadWorkspaceForCwd = (cwd: string) => withOpenCode1Client(cwd, loadWorkspaceInventory);
+
+    const refreshGoModels = Effect.fn("OpenCodeDriver.refreshGoModels")((version: string) =>
+      ((parseSemver(version)?.major ?? 0) >= 2
+        ? openCode2Server.withConnection((connection) =>
+            connection.version !== version
+              ? Effect.succeedNone
+              : readSettledOpenCode2Catalog(
+                  loadOpenCode2DirectoryCatalog(connection.client, machineDirectory(connection)),
+                  processEnv,
+                  true,
+                ).pipe(
+                  Effect.map(
+                    Option.map((models) => openCode2ProviderModels(effectiveConfig, models)),
+                  ),
+                ),
+          )
+        : withOpenCode1Client(host.paths.cwd, (client, serverVersion) =>
+            version !== serverVersion
+              ? Effect.succeedNone
+              : OpenCodeRuntime.loadOpenCodeProviderCatalog(client).pipe(
+                  Effect.map((catalog) =>
+                    Option.fromNullishOr(openCodeProviderModels(effectiveConfig, catalog)),
+                  ),
+                ),
+          )
+      ).pipe(
+        Effect.timeout("30 seconds"),
+        Effect.orElseSucceed(() => Option.none<ReadonlyArray<ServerProviderModel>>()),
+      ),
+    );
 
     const serverUrl = effectiveConfig.serverUrl.trim();
     const afterUpdate =
@@ -893,8 +936,7 @@ export const OpenCodeDriver: ProviderDriver<
       streamSettings: snapshotSettings.streamSettings,
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       checkProviderOnSettingsChange: () => false,
-      // A failed or still-loading catalog must recover without a manual
-      // refresh. Healthy instances need no recurring server starts.
+      // Unhealthy instances keep the existing full-probe recovery path.
       refreshOnInterval: (snapshot) =>
         snapshot.enabled &&
         snapshot.installed &&
@@ -909,23 +951,76 @@ export const OpenCodeDriver: ProviderDriver<
       enrichSnapshot: Effect.fn("enrichSnapshot")(function ({
         settings,
         snapshot,
+        getSnapshot,
         publishSnapshot,
         signalEnriched,
       }) {
         let enriched = snapshot;
-        let catalog: ReadonlyArray<OpenCode2Model> | undefined;
+        let catalog: Stream.Success<typeof catalogWatch.changes>;
+        let refreshed:
+          | (Pick<ServerProvider, "models"> & { readonly catalogFetchedAt: string })
+          | undefined;
         let advisoryReady = false;
-        // Each publication replaces the whole snapshot, so both sources publish their combination.
+        // Each publication replaces the whole snapshot, so merge the sources under the same lock.
         const publishing = Semaphore.makeUnsafe(1);
         const publish = publishing.withPermit(
-          Effect.suspend(() =>
-            publishSnapshot(
+          Effect.suspend(() => {
+            const watched =
               catalog === undefined
                 ? enriched
-                : withOpenCode2Catalog(enriched, effectiveConfig, catalog),
-            ),
-          ),
+                : withOpenCode2Catalog(enriched, effectiveConfig, catalog);
+            return publishSnapshot(
+              refreshed !== undefined &&
+                refreshed.catalogFetchedAt > (watched.catalogFetchedAt ?? watched.checkedAt)
+                ? {
+                    ...watched,
+                    ...refreshed,
+                    message: `OpenCode ${watched.version} lists ${refreshed.models.length} model${refreshed.models.length === 1 ? "" : "s"}.`,
+                  }
+                : watched,
+            );
+          }),
         );
+        // Healthy managed Go instances refresh at most every 20 minutes, subject to the 30-second timeout and background-activity setting.
+        const refreshIfDue = Effect.gen(function* () {
+          const current = yield* getSnapshot;
+          if (
+            current.status !== "ready" ||
+            current.version === null ||
+            !current.models.some(
+              (model) => !model.isCustom && model.slug.startsWith("opencode-go/"),
+            )
+          )
+            return;
+          const now = yield* DateTime.now;
+          const lastFetchedAt = [refreshed?.catalogFetchedAt, current.catalogFetchedAt]
+            .filter((timestamp) => timestamp !== undefined)
+            .sort()
+            .at(-1);
+          if (
+            lastFetchedAt !== undefined &&
+            DateTime.toEpochMillis(now) - Date.parse(lastFetchedAt) <
+              Duration.toMillis(GO_CATALOG_REFRESH_AGE)
+          )
+            return;
+          const settings = yield* host.settings.get.pipe(Effect.option);
+          if (
+            settings._tag === "None" ||
+            Duration.toMillis(
+              resolveServerBackgroundActivitySettings(settings.value).providerHealthRefreshInterval,
+            ) <= 0
+          )
+            return;
+          const fetchedAt = DateTime.formatIso(yield* DateTime.now);
+          const models = yield* refreshGoModels(current.version);
+          if (models._tag === "None") return;
+          refreshed = {
+            models: models.value,
+            catalogFetchedAt: fetchedAt,
+          };
+          if (!Equal.equals(current.models, models.value) || current.catalogFetchedAt !== fetchedAt)
+            yield* publish;
+        });
         return Effect.all(
           [
             resolveMaintenance().pipe(
@@ -957,6 +1052,11 @@ export const OpenCodeDriver: ProviderDriver<
               catalog = listed;
               return advisoryReady ? publish : Effect.void;
             }),
+            // Headless Go routing reads this inventory even when no client holds a status lease.
+            Effect.sleep(DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL).pipe(
+              Effect.andThen(refreshIfDue),
+              Effect.forever,
+            ),
           ],
           { concurrency: "unbounded", discard: true },
         );

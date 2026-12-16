@@ -15,7 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { beforeEach } from "vite-plus/test";
-import { settingsSecretLiteral } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, settingsSecretLiteral } from "@t3tools/contracts";
 
 import { OpenCodeSettings } from "../settings.ts";
 import type { ProviderCompatibilityLookup } from "@t3tools/provider-core/server/compatibility";
@@ -25,6 +25,7 @@ import {
   checkOpenCodeProviderStatus,
   makeOpenCode2CatalogWatch,
   makeOpenCode2ModelLoader,
+  withOpenCode2Catalog,
   type OpenCode2Model,
 } from "./status.ts";
 import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
@@ -344,7 +345,13 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntime.OpenCodeRuntime["Service"] = {
             cause: runtimeMock.state.inventoryError,
           }),
         )
-      : Effect.succeed(runtimeMock.state.inventory as OpenCodeRuntime.OpenCodeInventory),
+      : Effect.succeed({
+          ...(runtimeMock.state.inventory as Omit<
+            OpenCodeRuntime.OpenCodeInventory,
+            "agentsListed"
+          >),
+          agentsListed: true,
+        }),
   loadOpenCodeSkills: () => Effect.succeed([]),
 };
 
@@ -396,7 +403,7 @@ const checkProvider = Effect.fn("checkProvider")(function* (
         settings,
         cwd,
         probe,
-        openCode2Models,
+        openCode2Models.pipe(Effect.map((models) => ({ models }))),
         environment,
         compatibility,
       ).pipe(Effect.provideService(OpenCodeServerOwner.OpenCodeServerOwner, serverOwner));
@@ -418,6 +425,7 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
       NodeAssert.equal(empty.status, "warning");
       NodeAssert.equal(empty.auth.status, "unknown");
       NodeAssert.deepEqual(empty.models, []);
+      NodeAssert.equal(empty.catalogFetchedAt, undefined);
 
       upstream.models = {
         "gpt-5.4": { id: "gpt-5.4", name: "GPT-5.4", variants: {} },
@@ -425,6 +433,7 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
       const ready = yield* checkProvider(settings);
       NodeAssert.equal(ready.status, "ready");
       NodeAssert.equal(ready.auth.status, "authenticated");
+      NodeAssert.ok(ready.catalogFetchedAt);
       NodeAssert.deepEqual(
         ready.models.map((model) => model.slug),
         ["openai/gpt-5.4"],
@@ -748,6 +757,20 @@ it.layer(layerTest)("checkOpenCodeProviderStatus with configured server URL", (i
       );
 
       NodeAssert.equal(snapshot.status, "warning");
+      const listed = withOpenCode2Catalog(
+        {
+          ...snapshot,
+          instanceId: ProviderInstanceId.make("opencode"),
+          driver: ProviderDriverKind.make("opencode"),
+          checkedAt: "2026-01-01T00:00:01.000Z",
+        },
+        settings,
+        {
+          fetchedAt: "2026-01-01T00:00:00.000Z",
+          models: [{ providerID: "opencode-go", id: "test", name: "Test", variants: [] }],
+        },
+      );
+      NodeAssert.equal(listed.models.length, 1);
       NodeAssert.equal(snapshot.version, "2.0.18");
       NodeAssert.equal("installedVersion" in snapshot, false);
       NodeAssert.deepEqual(snapshot.supportedRuntimeModes, [
@@ -801,16 +824,17 @@ it.effect("publishes the catalog OpenCode lists after its startup snapshot had s
     const watch = yield* makeOpenCode2CatalogWatch();
     const seen: Array<ReadonlyArray<OpenCode2Model> | undefined> = [];
     yield* Stream.runForEach(watch.changes, (catalog) =>
-      Effect.sync(() => seen.push(catalog)),
+      Effect.sync(() => seen.push(catalog?.models)),
     ).pipe(Effect.forkScoped);
     const load = yield* makeOpenCode2ModelLoader(
-      watch
-        .follow("server", Effect.succeed(Stream.fromQueue(events)), read)
-        .pipe(Effect.andThen(read)),
+      watch.follow("server", Effect.succeed(Stream.fromQueue(events)), read).pipe(
+        Effect.andThen(read),
+        Effect.map((models) => ({ models, providersListed: true })),
+      ),
     );
     const check = yield* Effect.forkChild(load);
     yield* TestClock.adjust("1 second");
-    NodeAssert.deepEqual(yield* Fiber.join(check), startup);
+    NodeAssert.deepEqual((yield* Fiber.join(check)).models, startup);
 
     // Discovery ends long after two reads agreed, and only the event says so.
     yield* TestClock.adjust("6 seconds");
@@ -842,7 +866,7 @@ it.effect("keeps the last listed catalog once its server has stopped", () =>
     const watch = yield* makeOpenCode2CatalogWatch();
     const seen: Array<ReadonlyArray<OpenCode2Model> | undefined> = [];
     yield* Stream.runForEach(watch.changes, (catalog) =>
-      Effect.sync(() => seen.push(catalog)),
+      Effect.sync(() => seen.push(catalog?.models)),
     ).pipe(Effect.forkScoped);
     const follow = watch.follow("server", Effect.succeed(Stream.fromQueue(events)), read);
     yield* follow;

@@ -316,6 +316,8 @@ export const ServerProvider = Schema.Struct({
   status: ServerProviderState,
   auth: ServerProviderAuth,
   checkedAt: IsoDateTime,
+  /** When this instance finished fetching the real inventory behind its machine models. */
+  catalogFetchedAt: Schema.optionalKey(IsoDateTime),
   message: Schema.optional(TrimmedNonEmptyString),
   availability: Schema.optional(ServerProviderAvailability),
   unavailableReason: Schema.optional(TrimmedNonEmptyString),

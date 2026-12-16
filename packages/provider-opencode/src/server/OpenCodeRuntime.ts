@@ -218,6 +218,7 @@ export interface OpenCodeCommandResult {
 export interface OpenCodeInventory {
   readonly providerList: ProviderListResponse;
   readonly agents: ReadonlyArray<Agent>;
+  readonly agentsListed: boolean;
   readonly skills: ReadonlyArray<OpenCodeSkill>;
   readonly commands?: ReadonlyArray<OpenCodeSlashCommand>;
 }
@@ -258,7 +259,18 @@ const loadOpenCodeProviders = (client: OpencodeClient) =>
 
 const loadOpenCodeAgents = (client: OpencodeClient) =>
   runOpenCodeSdk("app.agents", (signal) => client.app.agents(undefined, { signal })).pipe(
-    Effect.map((result): ReadonlyArray<Agent> => result.data ?? []),
+    Effect.filterMapOrFail(
+      (result) =>
+        result.data === undefined
+          ? Result.fail(
+              new OpenCodeRuntimeError({
+                operation: "app.agents",
+                detail: "OpenCode did not return its agent list.",
+              }),
+            )
+          : Result.succeed(result.data),
+      (result) => result,
+    ),
   );
 
 /** The providers and agents OpenCode resolves for the client's directory. Fails if either read does. */
@@ -945,7 +957,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     Effect.all(
       [
         loadOpenCodeProviders(client),
-        loadOpenCodeAgents(client).pipe(Effect.orElseSucceed((): ReadonlyArray<Agent> => [])),
+        loadOpenCodeAgents(client).pipe(Effect.option),
         loadSkills(client),
         loadOpenCodeCommands(client).pipe(Effect.orElseSucceed(() => [])),
       ],
@@ -955,7 +967,8 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     ).pipe(
       Effect.map(([providerList, agents, skills, commands]) => ({
         providerList,
-        agents,
+        agents: Option.getOrElse(agents, () => []),
+        agentsListed: Option.isSome(agents),
         skills,
         commands,
       })),

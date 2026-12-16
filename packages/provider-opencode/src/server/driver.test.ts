@@ -8,14 +8,16 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   OPENCODE_TRIAL_SANDBOX_OPTION,
-  ProviderInstanceId,
   ProviderInstanceEnvironmentVariableName,
+  ProviderInstanceId,
   ProviderSessionId,
+  type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -76,14 +78,28 @@ const layer = Layer.mergeAll(
   Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, openCode2Runtime),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
+const defaultEnvironment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] = [
+  {
+    name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_AUTH_CONTENT"),
+    sensitive: true,
+    value: "{}",
+  },
+  {
+    name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_API_KEY"),
+    sensitive: true,
+    value: "",
+  },
+];
+
 const create = (
   config: Partial<OpenCodeSettings>,
   http: HttpClient.HttpClient,
   enabled = true,
-  environment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] = [],
+  environment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] = defaultEnvironment,
+  instanceName = "opencode-test",
 ) =>
   OpenCodeDriver.create({
-    instanceId: ProviderInstanceId.make("opencode-test"),
+    instanceId: ProviderInstanceId.make(instanceName),
     displayName: undefined,
     environment,
     enabled,
@@ -278,6 +294,199 @@ const makeOpenCode2ProjectInstance = (
   });
 
 it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
+  it.effect(
+    "refreshes only a due Go inventory and publishes its variants with the settled receipt",
+    () =>
+      Effect.gen(function* () {
+        const requested: string[] = [];
+        let change: "initial" | "failed" | "empty" | "updated" = "initial";
+        const replay = replayOpenCodeServer(OPENCODE_2_RESPONSES, "secret", requested);
+        const server = HttpClient.make((request) => {
+          const { hostname, pathname } = new URL(request.url);
+          assert.strictEqual(request.method, "GET");
+          const go = hostname === "127.0.0.1";
+          const catalog = go ? change : "initial";
+          if (pathname === "/api/model") {
+            requested.push(pathname);
+            const model = openCode2Model(
+              go ? "opencode-go" : "opencode",
+              "test-model",
+              "Test Model",
+            );
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  location: { directory: "/work" },
+                  data:
+                    catalog === "empty"
+                      ? []
+                      : [
+                          {
+                            ...model,
+                            variants: [
+                              { id: catalog === "updated" ? "high" : "low", settings: {} },
+                            ],
+                          },
+                          ...(catalog === "updated"
+                            ? [openCode2Model("opencode-go", "new-model", "New Model")]
+                            : []),
+                        ],
+                }),
+              ),
+            );
+          }
+          if (pathname === "/api/provider") {
+            requested.push(pathname);
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                catalog === "failed"
+                  ? Response.json(
+                      { _tag: "InternalServerError", message: "synthetic failure" },
+                      { status: 500 },
+                    )
+                  : Response.json({ location: { directory: "/work" }, data: [] }),
+              ),
+            );
+          }
+          if (pathname === "/api/experimental/usage/limits") {
+            requested.push(pathname);
+            const window = { percent: 12, limited: false, resetsAt: 4_000_000_000_000 };
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  location: { directory: "/work" },
+                  data: {
+                    workspace: {
+                      id: "ws_go",
+                      name: "Go",
+                      usageURL: "https://example.invalid/usage",
+                    },
+                    go: { rolling: window, weekly: window, monthly: window },
+                    budgets: [],
+                  },
+                }),
+              ),
+            );
+          }
+          return replay.execute(request);
+        });
+        const go = yield* create(
+          { serverUrl: "http://127.0.0.1:4096", serverPassword: "secret" },
+          server,
+        );
+        const other = yield* create(
+          { serverUrl: "http://localhost:4097", serverPassword: "secret" },
+          server,
+          true,
+          undefined,
+          "opencode-other",
+        );
+        const changes: ServerProvider[] = [];
+        yield* go.snapshot.streamChanges.pipe(
+          Stream.runForEach((snapshot) => Effect.sync(() => changes.push(snapshot))),
+          Effect.forkScoped,
+        );
+        yield* TestClock.adjust("5 seconds");
+        const initial = yield* go.snapshot.getSnapshot;
+        const otherInitial = yield* other.snapshot.getSnapshot;
+        assert.strictEqual(initial.status, "ready");
+        assert.isAbove(Date.parse(initial.catalogFetchedAt!), Date.parse(initial.checkedAt));
+        assert.strictEqual(otherInitial.instanceId, "opencode-other");
+        assert.strictEqual(otherInitial.models[0]?.slug, "opencode/test-model");
+        const initialReads = requested.filter((path) => path === "/api/provider").length;
+        const usageReads = requested.filter(
+          (path) => path === "/api/experimental/usage/limits",
+        ).length;
+        yield* TestClock.adjust("19 minutes");
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/provider").length,
+          initialReads,
+        );
+
+        const publicationsBeforeUnchangedRefresh = changes.length;
+        yield* TestClock.adjust("1 minute");
+        const unchangedReads = requested.filter((path) => path === "/api/provider").length;
+        assert.isAbove(unchangedReads, initialReads);
+        const unchangedPublications = changes.length;
+        const unchangedFetchedAt = (yield* go.snapshot.getSnapshot).catalogFetchedAt;
+        yield* TestClock.adjust(Duration.millis(20 * 60_000 - 1));
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/provider").length,
+          unchangedReads,
+        );
+
+        change = "failed";
+        yield* TestClock.adjust("1 millis");
+        assert.isAbove(requested.filter((path) => path === "/api/provider").length, unchangedReads);
+        assert.isAbove(unchangedPublications, publicationsBeforeUnchangedRefresh);
+        assert.isAbove(Date.parse(unchangedFetchedAt!), Date.parse(initial.catalogFetchedAt!));
+        assert.strictEqual((yield* go.snapshot.getSnapshot).catalogFetchedAt, unchangedFetchedAt);
+        change = "empty";
+        yield* TestClock.adjust("5 minutes");
+        assert.strictEqual((yield* go.snapshot.getSnapshot).catalogFetchedAt, unchangedFetchedAt);
+        const modelsBeforeUpdate = requested.filter((path) => path === "/api/model").length;
+
+        change = "updated";
+        yield* TestClock.adjust("5 minutes");
+        yield* TestClock.adjust("250 millis");
+        const updated = yield* go.snapshot.getSnapshot;
+        assert.strictEqual(updated.checkedAt, initial.checkedAt);
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/model").length,
+          modelsBeforeUpdate + 2,
+        );
+        assert.isAbove(
+          Date.parse(updated.catalogFetchedAt!),
+          Date.parse(initial.catalogFetchedAt!),
+        );
+        assert.deepStrictEqual(
+          updated.models.map((model) => model.slug),
+          ["opencode-go/new-model", "opencode-go/test-model"],
+        );
+        const variants = (provider: ServerProvider) =>
+          provider.models
+            .find((model) => model.slug === "opencode-go/test-model")
+            ?.capabilities?.optionDescriptors?.find((descriptor) => descriptor.id === "variant");
+        assert.include(JSON.stringify(variants(updated)), '"id":"high"');
+        assert.equal(
+          changes
+            .filter((candidate) => candidate.catalogFetchedAt === initial.catalogFetchedAt)
+            .every((candidate) => JSON.stringify(variants(candidate)).includes('"id":"low"')),
+          true,
+        );
+        assert.equal(
+          changes
+            .filter((candidate) => candidate.catalogFetchedAt === updated.catalogFetchedAt)
+            .every((candidate) => JSON.stringify(variants(candidate)).includes('"id":"high"')),
+          true,
+        );
+        assert.strictEqual(
+          (yield* other.snapshot.getSnapshot).catalogFetchedAt,
+          otherInitial.catalogFetchedAt,
+        );
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/experimental/usage/limits").length,
+          usageReads,
+        );
+        yield* go.snapshot.refreshUsage?.() ?? Effect.void;
+        assert.strictEqual(
+          (yield* go.snapshot.getSnapshot).catalogFetchedAt,
+          updated.catalogFetchedAt,
+        );
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/experimental/usage/limits").length,
+          usageReads + 1,
+        );
+        assert.strictEqual(
+          requested.filter((path) => path.includes("session") || path.includes("prompt")).length,
+          0,
+        );
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("never starts a 1.x server for an OpenCode 2 instance", () =>
     Effect.gen(function* () {
       serverStarts.length = 0;
@@ -855,7 +1064,12 @@ const openCode1Runtime = {
     command: { list: () => Promise.resolve({ data: [] }) },
   }),
   loadOpenCodeInventory: () =>
-    Effect.succeed({ providerList: openCode1Providers("/machine"), agents: [], skills: [] }),
+    Effect.succeed({
+      providerList: openCode1Providers("/machine"),
+      agents: [],
+      agentsListed: true,
+      skills: [],
+    }),
   loadOpenCodeSkills: () => Effect.succeed([]),
 } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
 
