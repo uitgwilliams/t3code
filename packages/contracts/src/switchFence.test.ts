@@ -4,7 +4,12 @@ import * as Schema from "effect/Schema";
 
 import { ThreadId } from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
-import { SwitchApplyInput, SwitchReceipt, SwitchRejectionReason } from "./switchFence.ts";
+import {
+  canonicalSwitchSelectionsEqual,
+  SwitchApplyInput,
+  SwitchReceipt,
+  SwitchRejectionReason,
+} from "./switchFence.ts";
 
 const decodeApplyInput = Schema.decodeUnknownEffect(SwitchApplyInput);
 const encodeApplyInput = Schema.encodeUnknownEffect(SwitchApplyInput);
@@ -94,3 +99,59 @@ it.effect(
       }
     }),
 );
+
+it("keeps Claude Ultracode on and off distinct in canonical comparison", () => {
+  const claude = ProviderInstanceId.make("claude");
+  assert.isFalse(
+    canonicalSwitchSelectionsEqual(
+      {
+        instanceId: claude,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "ultracode" }],
+      },
+      {
+        instanceId: claude,
+        model: "claude-opus-5-5",
+        options: [
+          { id: "effort", value: "ultracode" },
+          { id: "ultracode", value: false },
+        ],
+      },
+    ),
+  );
+  assert.isFalse(
+    canonicalSwitchSelectionsEqual(
+      {
+        instanceId: claude,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "high" }],
+      },
+      {
+        instanceId: claude,
+        model: "claude-opus-5-5",
+        options: [
+          { id: "effort", value: "high" },
+          { id: "ultracode", value: false },
+        ],
+      },
+    ),
+  );
+  assert.isTrue(
+    canonicalSwitchSelectionsEqual(
+      {
+        instanceId: claude,
+        model: "claude-opus-5-5",
+        options: [
+          { id: "fastMode", value: false },
+          { id: "variant", value: "t3:default" },
+          { id: "effort", value: "high" },
+        ],
+      },
+      {
+        instanceId: claude,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "high" }],
+      },
+    ),
+  );
+});

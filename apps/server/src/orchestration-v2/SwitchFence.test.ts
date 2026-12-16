@@ -308,20 +308,77 @@ it.effect.each([
     outcome: "applied" as const,
   },
   {
-    name: "omitted defaults (fastMode=false, ultracode=false, variant=t3:default) match canonically",
+    name: "omitted defaults (fastMode=false, variant=t3:default) match canonically",
     initial: {
       instanceId,
       model: "gpt-6.3-astra",
       options: [
         { id: "reasoningEffort", value: "medium" },
         { id: "fastMode", value: false },
-        { id: "ultracode", value: false },
         { id: "variant", value: "t3:default" },
       ],
     } satisfies ModelSelection,
     expected: astraMedium,
     target: neonMedium,
     outcome: "applied" as const,
+  },
+  {
+    name: "legacy Claude ultracode effort distinguishes omitted ultracode from ultracode=false",
+    initial: {
+      instanceId,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "ultracode" }],
+    } satisfies ModelSelection,
+    expected: {
+      instanceId,
+      model: "claude-opus-5-5",
+      options: [
+        { id: "effort", value: "ultracode" },
+        { id: "ultracode", value: false },
+      ],
+    },
+    target: neonMedium,
+    outcome: "source_mismatch" as const,
+  },
+  {
+    name: "legacy Claude ultracode effort can switch to explicit ultracode=false",
+    initial: {
+      instanceId,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "ultracode" }],
+    } satisfies ModelSelection,
+    expected: {
+      instanceId,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "ultracode" }],
+    },
+    target: {
+      instanceId,
+      model: "claude-opus-5-5",
+      options: [
+        { id: "effort", value: "ultracode" },
+        { id: "ultracode", value: false },
+      ],
+    },
+    outcome: "applied" as const,
+  },
+  {
+    name: "explicit ultracode=false is not treated as omitted default",
+    initial: {
+      instanceId,
+      model: "claude-opus-5-5",
+      options: [
+        { id: "effort", value: "high" },
+        { id: "ultracode", value: false },
+      ],
+    } satisfies ModelSelection,
+    expected: {
+      instanceId,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "high" }],
+    },
+    target: neonMedium,
+    outcome: "source_mismatch" as const,
   },
   {
     name: "empty expected options matches omitted projected options",
@@ -632,6 +689,59 @@ it.effect(
         )
         .pipe(Effect.flip);
       assert.include(optionConflict, { _tag: "SwitchRequestConflictError", requestId });
+
+      const legacyBoundaryConflict = yield* orchestrator
+        .applySwitch({
+          requestId,
+          threadId,
+          expected: { instanceId, model: "gpt-6.3-astra" },
+          generation: 0,
+          target: neonMedium,
+        })
+        .pipe(Effect.flip);
+      assert.include(legacyBoundaryConflict, { _tag: "SwitchRequestConflictError", requestId });
+
+      const ultracodeRequestId = "retry-ultracode-target";
+      const currentSeq = yield* readThreadSelectionSequence(threadId);
+      const ultracodeTarget: ModelSelection = {
+        instanceId,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "ultracode" }],
+      };
+      const appliedUltracode = yield* orchestrator.applySwitch(
+        yield* decodeApply({
+          requestId: ultracodeRequestId,
+          threadId,
+          expected: neonMedium,
+          expectedSelectionSequence: currentSeq,
+          generation: 0,
+          target: ultracodeTarget,
+        }),
+      );
+      yield* worker.drain();
+      assert.strictEqual(appliedUltracode.state, "applied");
+      const ultracodeConflict = yield* orchestrator
+        .applySwitch(
+          yield* decodeApply({
+            requestId: ultracodeRequestId,
+            threadId,
+            expected: neonMedium,
+            expectedSelectionSequence: currentSeq,
+            generation: 0,
+            target: {
+              ...ultracodeTarget,
+              options: [
+                { id: "effort", value: "ultracode" },
+                { id: "ultracode", value: false },
+              ],
+            },
+          }),
+        )
+        .pipe(Effect.flip);
+      assert.include(ultracodeConflict, {
+        _tag: "SwitchRequestConflictError",
+        requestId: ultracodeRequestId,
+      });
     }).pipe(Effect.provide(makeFullSwitchLayer())),
 );
 
