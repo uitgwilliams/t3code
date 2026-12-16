@@ -751,6 +751,7 @@ export const layer = Layer.effect(
     >(new Map());
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const interruptedTimers = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
+    const recoveringTimers = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const resumeTimerOnPoll = (id: ScheduledTaskId) =>
       Ref.update(interruptedTimers, (ids) => new Set(ids).add(id));
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
@@ -2764,22 +2765,50 @@ export const layer = Layer.effect(
 
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks", { attributes: routineSpan })(
       function* () {
-        for (const id of yield* Ref.get(interruptedTimers)) {
-          const finished = yield* recoverInterruptedTimer(id).pipe(
-            Effect.catch((cause) =>
-              Effect.logWarning("Could not reconcile scheduled dispatch", {
-                taskId: id,
-                cause,
-              }).pipe(Effect.as(false)),
+        yield* Effect.forEach(
+          yield* Ref.get(interruptedTimers),
+          (id) =>
+            Effect.acquireUseRelease(
+              Ref.modify(recoveringTimers, (active) =>
+                active.has(id)
+                  ? ([false, active] as const)
+                  : ([true, new Set(active).add(id)] as const),
+              ),
+              (reserved) =>
+                reserved
+                  ? recoverInterruptedTimer(id).pipe(
+                      Effect.catch((cause) =>
+                        Effect.logWarning("Could not reconcile scheduled dispatch", {
+                          taskId: id,
+                          cause,
+                        }).pipe(Effect.as(false)),
+                      ),
+                      Effect.flatMap((finished) =>
+                        finished
+                          ? Ref.update(interruptedTimers, (ids) => {
+                              const next = new Set(ids);
+                              next.delete(id);
+                              return next;
+                            })
+                          : Effect.void,
+                      ),
+                    )
+                  : Effect.void,
+              (reserved) =>
+                reserved
+                  ? Ref.update(recoveringTimers, (active) => {
+                      const next = new Set(active);
+                      next.delete(id);
+                      return next;
+                    })
+                  : Effect.void,
+            ).pipe(
+              // Not awaited: a recovered dispatch that hangs must not hold the scheduler
+              // permit and block unrelated due timers. recoveringTimers keeps each task to one recovery.
+              Effect.forkIn(serviceScope, { startImmediately: true }),
             ),
-          );
-          if (finished)
-            yield* Ref.update(interruptedTimers, (ids) => {
-              const next = new Set(ids);
-              next.delete(id);
-              return next;
-            });
-        }
+          { discard: true },
+        );
         const now = yield* localNow;
         const nowMs = DateTime.toEpochMillis(now);
         if (yield* dueTasks.isIdle(nowMs)) return;
