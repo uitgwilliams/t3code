@@ -334,7 +334,7 @@ const cleanupFixture = (
     yield* command(repo, ["config", "user.email", "cleanup@example.test"]);
     yield* command(repo, ["config", "user.name", "Cleanup test"]);
     yield* fs.writeFileString(`${repo}/tracked.txt`, "original\n");
-    yield* fs.writeFileString(`${repo}/.gitignore`, ".env\ndist/\nnode_modules/\n");
+    yield* fs.writeFileString(`${repo}/.gitignore`, ".env\ndist/\nnode_modules/\n.t3/\nbuild\n");
     yield* command(repo, ["add", "."]);
     yield* command(repo, ["commit", "-m", "initial"]);
     yield* fs.makeDirectory(config.worktreesDir, { recursive: true });
@@ -2907,18 +2907,87 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
+  it.live.each(["MERGE_HEAD", "rebase-merge", "CHERRY_PICK_HEAD"] as const)(
+    "keeps an attached worktree with %s even when its checkout is clean",
+    (operation) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, repo, worktree, command } = yield* cleanupFixture();
+          yield* command(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+          const { stdout } = yield* command(worktree, ["rev-parse", "--absolute-git-dir"]);
+          const marker = `${stdout.trim()}/${operation}`;
+          if (operation === "rebase-merge") yield* fs.makeDirectory(marker);
+          else {
+            const head = yield* command(worktree, ["rev-parse", "HEAD"]);
+            yield* fs.writeFileString(marker, head.stdout);
+          }
+          expect((yield* service.runNow).entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: "Git operation in progress",
+          });
+          expect(yield* fs.exists(marker)).toBe(true);
+        }),
+      ),
+  );
   it.live.each([
-    ["any-local-files", ".env", "kept"],
-    ["uncommitted-changes", ".env", "removed"],
-    ["uncommitted-changes", "notes.txt", "kept"],
-    ["tracked-changes", "notes.txt", "removed"],
-    ["tracked-changes", "tracked.txt", "kept"],
-  ] as const)("applies %j", ([policy, file, outcome]) =>
+    ["unpushed", "kept", "Unpublished commits"],
+    ["pushed", "removed", expect.stringMatching(/^Settled for /)],
+    ["reflog only", "kept", "Unpublished commits"],
+    ["ORIG_HEAD only", "kept", "Unpublished commits"],
+  ] as const)("checks %s commits before settled-age removal", ([state, outcome, reason]) =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { service, fs, worktree, setPolicy } = yield* cleanupFixture();
+        const { service, fs, repo, worktree, setThreads, command } = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeSettledAfterDays: 1,
+        });
+        setThreads([
+          shell({ branch: "feature", worktreePath: worktree, settledAt: at(-2 * DAY_MS) }),
+        ]);
+        yield* command(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        yield* fs.writeFileString(`${worktree}/tracked.txt`, "local commit\n");
+        yield* command(worktree, ["commit", "-am", "local commit"]);
+        if (state === "pushed") {
+          const remote = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+          yield* command(remote, ["init", "--bare", "-b", "main"]);
+          yield* command(repo, ["remote", "add", "origin", remote]);
+          yield* command(worktree, ["push", "origin", "feature"]);
+        }
+        if (state.endsWith("only")) {
+          yield* command(worktree, ["reset", "--hard", "main"]);
+          if (state === "reflog only") yield* command(worktree, ["update-ref", "-d", "ORIG_HEAD"]);
+          else yield* command(worktree, ["reflog", "expire", "--expire=all", "HEAD"]);
+        }
+        expect((yield* service.runNow).entries[0]).toMatchObject({ outcome, reason });
+        expect(yield* fs.exists(worktree)).toBe(outcome === "kept");
+      }),
+    ),
+  );
+  it.live.each([
+    ["tracked-changes", ".keep", "kept", ".keep"],
+    ["any-local-files", ".env", "kept", "ignored files (.env)"],
+    ["any-local-files", "dist/nested/index.js", "kept", "ignored files (dist/)"],
+    ["non-cache-files", "node_modules/index.js", "removed", null],
+    ["non-cache-files", "dist/nested/index.js", "removed", null],
+    ["non-cache-files", ".t3/setup-done", "removed", null],
+    ["non-cache-files", ".t3/setup-notes", "kept", "ignored files (.t3/setup-notes)"],
+    ["non-cache-files", "build", "kept", "ignored files (build)"],
+    ["non-cache-files", ".env", "kept", "ignored files (.env)"],
+    ["uncommitted-changes", ".env", "removed", null],
+    ["uncommitted-changes", "notes.txt", "kept", "uncommitted changes (1 file)"],
+    ["tracked-changes", "notes.txt", "removed", null],
+    ["tracked-changes", "tracked.txt", "kept", "uncommitted changes (1 file)"],
+  ] as const)("applies %j", ([policy, file, outcome, reason]) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, repo, worktree, setPolicy, command } = yield* cleanupFixture();
+        yield* command(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
         setPolicy(policy);
         expect(yield* service.latestReport).toBeNull();
+        if (file.includes("/"))
+          yield* fs.makeDirectory(`${worktree}/${file.slice(0, file.lastIndexOf("/"))}`, {
+            recursive: true,
+          });
         yield* fs.writeFileString(`${worktree}/${file}`, "local data\n");
         const sizes = yield* Effect.forEach(yield* fs.readDirectory(worktree), (name) =>
           allocatedBytes(fs, `${worktree}/${name}`),
@@ -2940,10 +3009,7 @@ describe("storage cleanup reports and local file policies", () => {
         expect(report.bytesFreed).toBe(outcome === "removed" ? bytes : 0);
         expect(yield* fs.exists(worktree)).toBe(outcome === "kept");
         expect(yield* service.latestReport).toEqual(report);
-        if (outcome === "kept")
-          expect(report.entries[0]?.reason).toContain(
-            file === ".env" ? "ignored files (.env)" : "uncommitted changes (1 file)",
-          );
+        if (reason !== null) expect(report.entries[0]?.reason).toContain(reason);
       }),
     ),
   );
