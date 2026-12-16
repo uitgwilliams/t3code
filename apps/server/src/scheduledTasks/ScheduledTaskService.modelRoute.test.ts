@@ -12,6 +12,7 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
+  ScheduledTaskId,
   ScheduledTaskUpsertInput,
   type ServerProvider,
   type ServerSettings as ServerSettingsData,
@@ -27,6 +28,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -37,8 +39,10 @@ import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexA
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import { planProjectCommand } from "../orchestration-v2/ProjectCommands.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { continueRestartedRun } from "../orchestration-v2/RestartContinuation.ts";
@@ -59,7 +63,7 @@ const FIXTURE_PATH = NodeURL.fileURLToPath(
 );
 
 const decodeUpsert = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
-const projectId = ProjectId.make("project:model-route");
+const projectId = ProjectId.make("mcp:setup-fixture");
 const codexInstanceId = ProviderInstanceId.make("codex");
 const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
 const storedSelection = { instanceId: claudeInstanceId, model: "claude-opus-5-5" };
@@ -87,6 +91,39 @@ function providerSnapshot(
 const defaultProviders: ReadonlyArray<ServerProvider> = [
   providerSnapshot(codexInstanceId, "codex", true),
   providerSnapshot(claudeInstanceId, "claudeAgent", true),
+];
+
+const strictRoute = { role: "report", strict: true };
+const reportTaskId = ScheduledTaskId.make("scheduled-task:setup-report-fixture");
+const reportHolderId = ThreadId.make("mcp:setup-schedules-fixture");
+const exactSelection = {
+  instanceId: codexInstanceId,
+  model: "gpt-6.1-terra",
+  options: [{ id: "reasoningEffort", value: "medium" }],
+};
+const providersWithExactModel: ReadonlyArray<ServerProvider> = [
+  {
+    ...providerSnapshot(codexInstanceId, "codex"),
+    models: [
+      {
+        slug: exactSelection.model,
+        name: "GPT 6.1 Terra",
+        aliases: ["terra"],
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              type: "select",
+              id: "reasoningEffort",
+              label: "Reasoning effort",
+              options: [{ id: "medium", label: "Medium" }],
+            },
+          ],
+        },
+      },
+    ],
+  },
+  providerSnapshot(claudeInstanceId, "claudeAgent"),
 ];
 
 function makeBaseTaskInput(overrides: Record<string, unknown> = {}) {
@@ -454,7 +491,109 @@ it.live.each([
     }),
 );
 
-it.effect("falls back after the 20s resolver timeout without waiting on wall clock", () =>
+it.live.each([
+  { name: "missing resolver", args: null, reason: "resolver_unconfigured" },
+  {
+    name: "nonzero exit",
+    args: ["--mode", "nonzero", "--stderr-text", "PRIVATE_CANARY"],
+    reason: "resolver_failed",
+  },
+  {
+    name: "nonzero exit with a valid success envelope on stdout",
+    args: ["--mode", "router", "--fail-after-output"],
+    reason: "resolver_failed",
+  },
+  {
+    name: "bad JSON",
+    args: ["--mode", "bad-json", "--stdout-text", "PRIVATE_CANARY"],
+    reason: "resolver_invalid_output",
+  },
+  { name: "missing target", args: ["--mode", "missing-target"], reason: "resolver_invalid_output" },
+  {
+    name: "wrong fire",
+    args: ["--mode", "router", "--response-run", "PRIVATE_CANARY"],
+    reason: "target_unverifiable",
+  },
+  {
+    name: "unadvertised model alias",
+    args: ["--mode", "router", "--model", "terra"],
+    reason: "target_unverifiable",
+  },
+  {
+    name: "unadvertised option",
+    args: ["--mode", "router", "--effort", "low"],
+    reason: "target_unverifiable",
+  },
+  {
+    name: "ineligible provider instance",
+    args: ["--mode", "router", "--provider", "unconfigured"],
+    reason: "target_unverifiable",
+  },
+  {
+    name: "target disabled for the report project",
+    args: ["--mode", "router"],
+    projectSettingsOverrides: {
+      [projectId]: { providerInstances: { [codexInstanceId]: { enabled: false } } },
+    },
+    reason: "target_unverifiable",
+  },
+])(
+  "holds strict report occurrences on $name without a launch or enqueue",
+  ({ args, reason, projectSettingsOverrides }) =>
+    Effect.gen(function* () {
+      const harness = makeHarness({
+        ...(args === null
+          ? {}
+          : {
+              settings: {
+                scheduledTaskModelRouteCommand: [process.execPath, FIXTURE_PATH, ...args],
+                ...(projectSettingsOverrides === undefined ? {} : { projectSettingsOverrides }),
+              },
+            }),
+        providers: providersWithExactModel.map((provider) =>
+          provider.instanceId === claudeInstanceId ? { ...provider, enabled: false } : provider,
+        ),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        for (const threadId of [undefined, reportHolderId]) {
+          const { task } = yield* service.upsert(
+            yield* makeBaseTaskInput({
+              id: threadId === undefined ? "scheduled-task:fixture-unbound-report" : reportTaskId,
+              modelRoute: strictRoute,
+              threadId,
+            }),
+          );
+          const ran = yield* service.runNow({ id: task.id });
+          expect(ran.task).toMatchObject({
+            lastRunStatus: "failed",
+            lastRunError: reason,
+            modelRoute: strictRoute,
+            modelRouteError: reason,
+            resolvedModelSelection: null,
+            modelRouteFallback: false,
+            threadId: threadId ?? null,
+            modelSelection: storedSelection,
+            runCount: 1,
+          });
+          const { runs } = yield* service.listRuns({ id: task.id });
+          expect(runs).toHaveLength(1);
+          expect(runs[0]).toMatchObject({
+            error: reason,
+            modelRouteError: reason,
+            modelRouteFallback: false,
+            resolvedModelSelection: null,
+            threadId: null,
+            trigger: "manual",
+          });
+        }
+        expect(harness.sends).toHaveLength(0);
+        expect(harness.launches).toHaveLength(0);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect.each([false, true])("handles a resolver timeout with strict routing %s", (strict) =>
   Effect.gen(function* () {
     const spawned = yield* Deferred.make<void>();
     const hangingSpawner = Layer.succeed(
@@ -487,18 +626,34 @@ it.effect("falls back after the 20s resolver timeout without waiting on wall clo
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const { task } = yield* service.upsert(
-        yield* makeBaseTaskInput({ modelRoute: { role: "worker" } }),
+        yield* makeBaseTaskInput(
+          strict
+            ? { id: reportTaskId, threadId: reportHolderId, modelRoute: strictRoute }
+            : { modelRoute: { role: "worker" } },
+        ),
       );
       const fiber = yield* Effect.forkChild(service.runNow({ id: task.id }));
       yield* Deferred.await(spawned);
       yield* TestClock.adjust("20 seconds");
       const ran = yield* Fiber.join(fiber);
 
-      expect(harness.launches).toHaveLength(1);
-      expect(harness.launches[0]?.modelSelection).toEqual(storedSelection);
+      expect(harness.launches).toHaveLength(strict ? 0 : 1);
+      if (!strict) expect(harness.launches[0]?.modelSelection).toEqual(storedSelection);
       expect(ran.task.resolvedModelSelection).toBeNull();
-      expect(ran.task.modelRouteFallback).toBe(true);
-      expect(ran.task.modelRouteError).toBe("resolver timed out after 20s");
+      expect(ran.task.modelRouteFallback).toBe(!strict);
+      expect(ran.task.modelRouteError).toBe(
+        strict ? "resolver_timeout" : "resolver timed out after 20s",
+      );
+      if (strict) {
+        expect(harness.sends).toHaveLength(0);
+        const { runs } = yield* service.listRuns({ id: reportTaskId });
+        expect(runs).toHaveLength(1);
+        expect(runs[0]).toMatchObject({
+          status: "failed",
+          modelRouteError: "resolver_timeout",
+          threadId: null,
+        });
+      }
     }).pipe(Effect.provide(harness.layer));
   }),
 );
@@ -556,145 +711,454 @@ it.live(
     }),
 );
 
-it.live(
-  "runs a routed bound task on the resolved model without changing the thread's saved model",
-  () =>
-    Effect.gen(function* () {
-      const makeStubAdapter = (instanceId: ProviderInstanceId, driver: string) =>
-        ({
-          instanceId,
-          driver: ProviderDriverKind.make(driver),
-          getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
-          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
-          openSession: () => Effect.die("Tests here do not start provider turns"),
-        }) as ProviderAdapter.ProviderAdapterV2["Service"];
-
-      const layerDatabase = SqlitePersistence.layerMemory;
-      const settingsLayer = ServerSettings.layerTest({
-        scheduledTaskModelRouteCommand: [
-          process.execPath,
-          FIXTURE_PATH,
-          "--mode",
-          "ok-array",
-          "--provider",
-          "codex",
-          "--model",
-          "gpt-6-astra",
-        ],
-      });
-      const layerThreads = ThreadManagementService.layer.pipe(
-        Layer.provideMerge(
-          Layer.mergeAll(
-            layerDatabase,
-            ProjectionStore.layer.pipe(
-              Layer.provide(NodeCrypto.layerDigest),
-              Layer.provide(layerDatabase),
-            ),
-            EventStore.layer.pipe(Layer.provide(layerDatabase)),
-            EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
-            ProviderReplayHarness.layerWithRegistry(
-              { name: "scheduled-model-route" },
-              ProviderAdapterRegistry.layerFromAdapters([
-                makeStubAdapter(claudeInstanceId, "claudeAgent"),
-                makeStubAdapter(codexInstanceId, "codex"),
-              ]),
-              { databaseLayer: layerDatabase, runEffectWorker: false },
-            ),
+it.live.each([
+  "delivered",
+  "lost",
+  "interrupted",
+  "recovered after restart",
+  "duplicate webhook",
+  "refused webhook replay",
+  "pending webhook replay before enqueue",
+  "pending webhook replay after pause",
+  "holder moves during resolution",
+] as const)("admits a strict report only for the original project and fire (%s)", (reply) =>
+  Effect.gen(function* () {
+    const acceptedBeforeReplay = reply === "pending webhook replay after pause";
+    const pendingReplay = acceptedBeforeReplay || reply === "pending webhook replay before enqueue";
+    const refused = reply === "refused webhook replay";
+    const webhook = pendingReplay || refused || reply === "duplicate webhook";
+    const moved = reply === "holder moves during resolution";
+    const destination = ProjectId.make("project:fixture-report-moved");
+    const pendingWebhookWorker = yield* Deferred.make<Effect.Effect<void>>();
+    const spawned = yield* Deferred.make<void>();
+    const resumeResolver = yield* Deferred.make<void>();
+    const stalledResolver = Layer.effect(
+      ChildProcessSpawner.ChildProcessSpawner,
+      Effect.gen(function* () {
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        return ChildProcessSpawner.make((command) =>
+          spawner.spawn(command).pipe(
+            Effect.tap(() => Deferred.succeed(spawned, undefined)),
+            Effect.tap(() => Deferred.await(resumeResolver)),
           ),
-        ),
-        Layer.provideMerge(settingsLayer),
-        Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
-      );
-      const layer = ScheduledTaskService.layer.pipe(
-        Layer.provideMerge(layerThreads),
-        Layer.provide(
-          Layer.mergeAll(
-            NodeCrypto.layer,
-            NodeServices.layer,
-            Scheduler.layer,
-            ManagedPolicy.layerTest(),
-            Layer.mock(ProviderRegistry.ProviderRegistry)({
-              getProviders: Effect.succeed(defaultProviders),
-            }),
-            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-              namedProjectsRoot: "/projects",
-              isScratchProject: () => Effect.succeed(false),
-            }),
-            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-            Layer.mock(SecretRequests.SecretRequests)({}),
-          ),
-        ),
-      );
-
-      yield* Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const threads = yield* ThreadManagementService.ThreadManagementService;
-        const schedules = yield* ScheduledTaskService.ScheduledTaskService;
-
-        const threadId = ThreadId.make("thread:bound-route");
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("create-bound-thread"),
-          threadId,
-          projectId,
-          title: "Bound thread",
-          modelSelection: storedSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          createdBy: "user",
-          creationSource: "web",
-        });
-
-        const { task } = yield* schedules.upsert(
-          yield* makeBaseTaskInput({
-            threadId,
-            threadMode: "continue",
-            modelRoute: { role: "worker", class: "hard" },
-          }),
         );
+      }),
+    ).pipe(Layer.provide(NodeServices.layer));
+    const makeStubAdapter = (instanceId: ProviderInstanceId, driver: string) =>
+      ({
+        instanceId,
+        driver: ProviderDriverKind.make(driver),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () => Effect.die("Tests here do not start provider turns"),
+      }) as ProviderAdapter.ProviderAdapterV2["Service"];
 
-        const ran = yield* schedules.runNow({ id: task.id });
-        expect(ran.task.lastRunStatus).toBe("succeeded");
-        expect(ran.task.resolvedModelSelection).toEqual({
-          instanceId: codexInstanceId,
-          model: "gpt-6-astra",
-          options: [{ id: "reasoningEffort", value: "high" }],
-        });
-        expect(ran.task.modelRouteFallback).toBe(false);
-        expect(ran.task.modelRouteError).toBeNull();
+    const layerDatabase = SqlitePersistence.layerMemory;
+    const settingsLayer = ServerSettings.layerTest({
+      scheduledTaskModelRouteCommand: [
+        process.execPath,
+        FIXTURE_PATH,
+        "--mode",
+        "router",
+        ...(reply === "delivered" ? ["--diagnostics"] : []),
+        ...(refused ? ["--refuse-report"] : []),
+        "--provider",
+        "codex",
+        "--model",
+        exactSelection.model,
+      ],
+      projectSettingsOverrides: {
+        [destination]: { providerInstances: { [codexInstanceId]: { enabled: false } } },
+      },
+    });
+    const layerThreads = ThreadManagementService.layer.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          layerDatabase,
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provide(layerDatabase),
+          ),
+          EventStore.layer.pipe(Layer.provide(layerDatabase)),
+          EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "scheduled-model-route" },
+            ProviderAdapterRegistry.layerFromAdapters([
+              makeStubAdapter(claudeInstanceId, "claudeAgent"),
+              makeStubAdapter(codexInstanceId, "codex"),
+            ]),
+            { databaseLayer: layerDatabase, runEffectWorker: false },
+          ),
+        ),
+      ),
+      Layer.provideMerge(settingsLayer),
+      Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+    );
+    const accepted = yield* Deferred.make<void>();
+    const boundSends: Array<
+      Parameters<ThreadManagementService.ThreadManagementService["Service"]["sendToThread"]>[0]
+    > = [];
+    const layerSchedules = Layer.unwrap(
+      Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        return ScheduledTaskService.layer.pipe(
+          Layer.provide(
+            Layer.succeed(ThreadManagementService.ThreadManagementService, {
+              ...threads,
+              sendToThread: (input) =>
+                Effect.gen(function* () {
+                  boundSends.push(input);
+                  const sent = yield* threads.sendToThread(input);
+                  yield* Deferred.succeed(accepted, undefined);
+                  if (reply === "lost")
+                    return yield* Effect.die("response lost after dispatch committed");
+                  if (reply === "interrupted") return yield* Effect.never;
+                  return sent;
+                }),
+            }),
+          ),
+        );
+      }),
+    ).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          NodeCrypto.layer,
+          moved ? stalledResolver : NodeServices.layer,
+          pendingReplay
+            ? Layer.succeed(Scheduler.Scheduler, {
+                register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+                  Effect.gen(function* () {
+                    if (name !== "webhook-coalescing") return;
+                    const context = yield* Effect.context<R>();
+                    yield* Deferred.succeed(
+                      pendingWebhookWorker,
+                      work.pipe(Effect.provideContext(context), Effect.orDie),
+                    );
+                  }),
+              })
+            : Scheduler.layer,
+          ManagedPolicy.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(providersWithExactModel),
+          }),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+        ),
+      ),
+    );
 
-        const afterRoute = yield* threads.getThreadRecords(threadId, ["runs"]);
-        expect(afterRoute.runs).toHaveLength(1);
-        expect(afterRoute.runs[0]?.modelSelection).toEqual({
-          instanceId: codexInstanceId,
-          model: "gpt-6-astra",
-          options: [{ id: "reasoningEffort", value: "high" }],
-        });
-        // The bound thread's saved model and provider instance must NOT change.
-        expect(afterRoute.thread.modelSelection).toEqual(storedSelection);
-        expect(afterRoute.thread.providerInstanceId).toBe(claudeInstanceId);
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const schedules = yield* ScheduledTaskService.ScheduledTaskService;
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      let webhookFireKey: string | null = null;
 
-        // A follow-up message queued without an explicit model still follows the thread's saved model.
-        yield* threads.sendToThread({
-          projectId,
-          commandId: CommandId.make("followup-after-route"),
+      const threadId = reportHolderId;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-bound-thread"),
+        threadId,
+        projectId,
+        title: "Bound thread",
+        modelSelection: storedSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const { task } = yield* schedules.upsert(
+        yield* makeBaseTaskInput({
+          id: reportTaskId,
+          prompt: "Read the synthetic report status.",
           threadId,
-          messageId: MessageId.make("message:followup-after-route"),
-          text: "Follow up",
-          attachments: [],
-          mode: "queue",
-          createdBy: "user",
-          creationSource: "web",
+          threadMode: "continue",
+          modelRoute: strictRoute,
+          ...(webhook
+            ? {
+                schedule: {
+                  type: "webhook",
+                  dedupe: {
+                    replayKey: "{{body}}",
+                    ...(pendingReplay
+                      ? { coalesceKey: "{{body}}", coalesceWindowSeconds: 10 }
+                      : {}),
+                  },
+                },
+              }
+            : {}),
+        }),
+      );
+
+      if (webhook) {
+        const delivery = {
+          hookId: task.id,
+          token: task.webhook!.path.split("/").at(-1)!,
+          method: "POST",
+          path: task.webhook!.path,
+          query: "",
+          headers: { "content-type": "application/json" },
+          body: new TextEncoder().encode("{}"),
+          bodyText: "{}",
+          relayDeliveryId: "strict-route-delivery",
+        };
+        const completion = yield* Effect.forkChild(
+          schedules.subscribeList().pipe(
+            Stream.filter(({ tasks }) =>
+              tasks.some(({ id, runCount }) => id === task.id && runCount === 1),
+            ),
+            Stream.runHead,
+          ),
+        );
+        const received = yield* schedules.triggerWebhook(delivery);
+        expect(received).toMatchObject({ outcome: "accepted" });
+        if (received._tag !== "accepted") throw new Error("Expected a fixture delivery");
+        expect(received.deliveryId).toBe("delivery:relay:strict-route-delivery");
+        webhookFireKey = `${reportTaskId}:webhook:${received.deliveryId}`;
+        if (pendingReplay) {
+          const commandId = CommandId.make(`scheduled-task:${webhookFireKey}`);
+          if (acceptedBeforeReplay) {
+            yield* threads.sendToThread({
+              commandId,
+              messageId: MessageId.make(`scheduled-task-message:${webhookFireKey}`),
+              scheduledTaskId: task.id,
+              projectId,
+              threadId,
+              text: task.prompt,
+              attachments: [],
+              modelSelection: exactSelection,
+              preserveThreadModelSelection: true,
+              mode: "queue",
+              createdBy: task.createdBy,
+              creationSource: task.creationSource,
+            });
+            yield* schedules.setEnabled({ id: task.id, enabled: false });
+          } else {
+            expect((yield* receipts.getByCommandId(commandId))._tag).toBe("None");
+          }
+          const sql = yield* SqlClient.SqlClient;
+          const startedAt = DateTime.formatIso(yield* DateTime.now);
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`UPDATE scheduled_tasks SET last_run_status = 'running', last_run_at = ${startedAt},
+              last_run_model_route_json = ${JSON.stringify(strictRoute)},
+              last_run_webhook_delivery_id = ${received.deliveryId} WHERE task_id = ${task.id}`;
+              yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ${received.deliveryId}`;
+            }),
+          );
+          yield* yield* Deferred.await(pendingWebhookWorker);
+        }
+        yield* Fiber.join(completion);
+        if (!acceptedBeforeReplay) {
+          expect(yield* schedules.triggerWebhook(delivery)).toMatchObject({
+            outcome: "duplicate",
+            deliveryId: received.deliveryId,
+          });
+        }
+      } else {
+        const firing = yield* Effect.forkChild(schedules.runNow({ id: task.id }));
+        if (reply === "interrupted") {
+          yield* Deferred.await(accepted);
+          yield* Fiber.interrupt(firing);
+        } else {
+          if (moved) {
+            yield* Deferred.await(spawned);
+            const workspaceRoot = yield* checkpointWorkspace("scheduled-report-move");
+            const sink = yield* EventSink.EventSinkV2;
+            const now = yield* DateTime.now;
+            const commandId = CommandId.make("create-report-destination");
+            const event = Result.getOrThrow(
+              planProjectCommand({
+                command: {
+                  type: "project.create",
+                  commandId,
+                  projectId: destination,
+                  title: "Report destination",
+                  workspaceRoot,
+                },
+                state: { project: undefined, workspaceOwner: undefined },
+                eventId: EventId.make("report-destination-created"),
+                now,
+              }),
+            );
+            yield* sink.commitProjectCommand({
+              commandId,
+              projectId: destination,
+              commandType: "project.create",
+              acceptedAt: now,
+              event,
+            });
+            yield* orchestrator.dispatch({
+              type: "thread.workspace.move",
+              commandId: CommandId.make("move-report-holder"),
+              threadId,
+              projectId: destination,
+              worktreePath: null,
+              expectedProjectId: projectId,
+              expectedWorktreePath: null,
+            });
+            yield* schedules.moveThreadTasks({ projectId: destination, threadIds: [threadId] });
+            yield* Deferred.succeed(resumeResolver, undefined);
+          }
+          yield* Fiber.join(firing);
+        }
+      }
+      let ran = (yield* schedules.list()).tasks[0];
+      if (reply === "recovered after restart") {
+        // Simulate a server loss after the orchestration transaction but before scheduler completion.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM scheduled_task_runs WHERE task_id = ${task.id}`;
+        yield* sql`UPDATE scheduled_tasks SET
+            last_run_status = 'running', run_count = 0,
+            pending_outcome_thread_id = NULL, pending_outcome_message_id = NULL,
+            last_run_resolved_model_selection_json = NULL
+            WHERE task_id = ${task.id}`;
+        [ran] = yield* Effect.gen(function* () {
+          const restarted = yield* ScheduledTaskService.ScheduledTaskService;
+          const { runs } = yield* restarted.listRuns({ id: task.id });
+          expect(runs).toHaveLength(1);
+          expect(runs[0]).toMatchObject({
+            trigger: "manual",
+            status: "succeeded",
+            resolvedModelSelection: exactSelection,
+            modelRouteError: null,
+            threadId,
+          });
+          return (yield* restarted.list()).tasks;
+        }).pipe(
+          Effect.provide(
+            Layer.fresh(layerSchedules.pipe(Layer.provide(ServerSettings.layerTest()))),
+          ),
+        );
+      }
+      const { runs } = yield* schedules.listRuns({ id: task.id });
+      expect(runs).toHaveLength(1);
+      const fireKey = runs[0]!.fireKey;
+      if (webhookFireKey !== null) expect(fireKey).toBe(webhookFireKey);
+      const commandId = CommandId.make(`scheduled-task:${fireKey}`);
+      const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
+      const receipt = yield* receipts.getByCommandId(commandId);
+      const afterRoute = yield* threads.getThreadRecords(threadId, [
+        "runs",
+        "messages",
+        "providerTurns",
+      ]);
+      expect(afterRoute.thread).toMatchObject({
+        id: threadId,
+        projectId: moved ? destination : projectId,
+        modelSelection: storedSelection,
+      });
+      if (refused || moved) {
+        const reason = refused ? "resolver_failed" : "target_unverifiable";
+        expect(ran).toMatchObject({
+          id: reportTaskId,
+          projectId: moved ? destination : projectId,
+          threadId,
+          modelSelection: storedSelection,
+          lastRunStatus: "failed",
+          lastRunError: reason,
+          runCount: 1,
         });
-        const afterFollowup = yield* threads.getThreadRecords(threadId, ["runs"]);
-        expect(afterFollowup.runs).toHaveLength(2);
-        expect(afterFollowup.runs[1]?.modelSelection).toEqual(storedSelection);
-        expect(afterFollowup.thread.modelSelection).toEqual(storedSelection);
-        expect(afterFollowup.thread.providerInstanceId).toBe(claudeInstanceId);
-      }).pipe(Effect.provide(layer));
-    }),
+        expect(runs[0]).toMatchObject({
+          status: "failed",
+          threadId: null,
+          resolvedModelSelection: null,
+          modelRouteError: reason,
+          modelRouteFallback: false,
+        });
+        expect(receipt._tag).toBe("None");
+        expect(afterRoute.runs).toHaveLength(0);
+        expect(afterRoute.messages).toHaveLength(0);
+        expect(afterRoute.providerTurns).toHaveLength(0);
+        expect(boundSends).toEqual(
+          refused ? [] : [expect.objectContaining({ projectId, threadId, commandId, messageId })],
+        );
+        if (refused) {
+          const { task: other } = yield* schedules.upsert(
+            yield* makeBaseTaskInput({
+              id: "scheduled-task:fixture-other-report",
+              threadId,
+              modelRoute: { role: "report" },
+            }),
+          );
+          const control = yield* schedules.runNow({ id: other.id });
+          expect(control.task).toMatchObject({
+            lastRunStatus: "succeeded",
+            modelRouteFallback: true,
+          });
+          const afterControl = yield* threads.getThreadRecords(threadId, ["runs"]);
+          expect(afterControl.runs.map(({ modelSelection }) => modelSelection)).toEqual([
+            storedSelection,
+          ]);
+        }
+        return;
+      }
+      expect(ran).toMatchObject({
+        id: reportTaskId,
+        projectId,
+        lastRunStatus: "succeeded",
+        resolvedModelSelection: exactSelection,
+        modelRouteFallback: false,
+        modelRouteError: null,
+        runCount: 1,
+        threadId,
+        modelSelection: storedSelection,
+      });
+      expect(runs[0]).toMatchObject({
+        status: "succeeded",
+        threadId,
+        resolvedModelSelection: exactSelection,
+        modelRouteFallback: false,
+        modelRouteError: null,
+      });
+      expect(boundSends).toEqual(
+        acceptedBeforeReplay
+          ? []
+          : [
+              expect.objectContaining({
+                projectId,
+                threadId,
+                commandId,
+                messageId,
+                scheduledTaskId: reportTaskId,
+                modelSelection: exactSelection,
+              }),
+            ],
+      );
+      expect(receipt).toMatchObject({ _tag: "Some", value: { status: "accepted", threadId } });
+      expect(afterRoute.runs).toHaveLength(1);
+      expect(afterRoute.runs[0]?.modelSelection).toEqual(exactSelection);
+      expect(afterRoute.runs[0]?.userMessageId).toBe(messageId);
+      // The bound thread's saved model and provider instance must NOT change.
+      expect(afterRoute.thread.modelSelection).toEqual(storedSelection);
+      expect(afterRoute.thread.providerInstanceId).toBe(claudeInstanceId);
+
+      // A follow-up message queued without an explicit model still follows the thread's saved model.
+      yield* threads.sendToThread({
+        projectId,
+        commandId: CommandId.make("followup-after-route"),
+        threadId,
+        messageId: MessageId.make("message:followup-after-route"),
+        text: "Follow up",
+        attachments: [],
+        mode: "queue",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const afterFollowup = yield* threads.getThreadRecords(threadId, ["runs"]);
+      expect(afterFollowup.runs).toHaveLength(2);
+      expect(afterFollowup.runs[1]?.modelSelection).toEqual(storedSelection);
+      expect(afterFollowup.thread.modelSelection).toEqual(storedSelection);
+      expect(afterFollowup.thread.providerInstanceId).toBe(claudeInstanceId);
+    }).pipe(Effect.provide(layerSchedules.pipe(Layer.provideMerge(layerThreads))));
+  }),
 );
 
 it.live(

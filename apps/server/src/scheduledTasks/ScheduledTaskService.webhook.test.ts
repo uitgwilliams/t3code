@@ -949,6 +949,47 @@ it.effect("start failures release both replay keys and relay claims for redelive
   ),
 );
 
+it.effect("consumes a strict webhook hold so duplicated delivery cannot run again", () =>
+  withService(({ service, sql, launches }) =>
+    Effect.gen(function* () {
+      const { task } = yield* service.upsert(
+        yield* webhookTaskInput({
+          modelRoute: { role: "report", strict: true },
+          schedule: { type: "webhook", dedupe: { replayKey: "{{body}}" } },
+        }),
+      );
+      const delivery = requestFor(task, { relayDeliveryId: "strict-held" });
+      const first = yield* waitForSpan(
+        service.triggerWebhook(delivery),
+        "ScheduledTaskService.runWebhookDelivery",
+      );
+      assert.equal(first._tag === "accepted" && first.outcome, "accepted");
+      const duplicate = yield* service.triggerWebhook(delivery);
+      assert.equal(duplicate._tag === "accepted" && duplicate.outcome, "duplicate");
+      const duplicateWithNewId = yield* service.triggerWebhook({
+        ...delivery,
+        relayDeliveryId: "strict-held-2",
+      });
+      assert.equal(
+        duplicateWithNewId._tag === "accepted" && duplicateWithNewId.outcome,
+        "duplicate",
+      );
+      assert.equal(yield* Queue.size(launches), 0);
+      assert.deepEqual(yield* sql`SELECT * FROM orchestration_command_receipts`, []);
+      const { runs } = yield* service.listRuns({ id: task.id });
+      assert.lengthOf(runs, 1);
+      assert.include(runs[0]!, {
+        fireKey: `${task.id}:webhook:delivery:relay:strict-held`,
+        status: "failed",
+        modelRouteError: "resolver_unconfigured",
+        modelRouteFallback: false,
+        resolvedModelSelection: null,
+        threadId: null,
+      });
+    }),
+  ),
+);
+
 it.effect("main retention keeps fifty runs and preserves filtered and dedupe buckets", () =>
   withService(({ service, sql, launches }) =>
     Effect.gen(function* () {

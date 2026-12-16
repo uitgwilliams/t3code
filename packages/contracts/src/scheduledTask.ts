@@ -254,8 +254,22 @@ export function scheduledTaskThreadMode(
 export const ScheduledTaskModelRoute = Schema.Struct({
   role: TrimmedNonEmptyString,
   class: Schema.optional(TrimmedNonEmptyString),
+  strict: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Hold the occurrence if the resolver cannot supply an eligible exact target. Default: false.",
+  }),
 });
 export type ScheduledTaskModelRoute = typeof ScheduledTaskModelRoute.Type;
+
+/** Stored in modelRouteError for a strict hold. Legacy route errors are free-form. */
+export const ScheduledTaskModelRouteHoldReason = Schema.Literals([
+  "resolver_unconfigured",
+  "resolver_failed",
+  "resolver_timeout",
+  "resolver_invalid_output",
+  "target_unverifiable",
+]);
+export type ScheduledTaskModelRouteHoldReason = typeof ScheduledTaskModelRouteHoldReason.Type;
 
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
