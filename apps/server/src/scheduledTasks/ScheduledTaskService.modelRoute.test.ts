@@ -354,7 +354,23 @@ it.live("passes exact argv flags with and without --class and no shell", () =>
       );
       yield* service.runNow({ id: boundTask.task.id });
 
-      expect(capturedArgvs).toHaveLength(3);
+      const strictUnboundTask = yield* service.upsert(
+        yield* makeBaseTaskInput({
+          modelRoute: { role: "orchestrator", strict: true },
+        }),
+      );
+      yield* service.runNow({ id: strictUnboundTask.task.id });
+
+      const strictBoundTask = yield* service.upsert(
+        yield* makeBaseTaskInput({
+          threadId: boundThreadId,
+          threadMode: "continue",
+          modelRoute: { role: "orchestrator", strict: true },
+        }),
+      );
+      yield* service.runNow({ id: strictBoundTask.task.id });
+
+      expect(capturedArgvs).toHaveLength(5);
       const first = capturedArgvs[0]!;
       expect(first.slice(0, 4)).toEqual([
         "/usr/local/bin/router",
@@ -364,15 +380,7 @@ it.live("passes exact argv flags with and without --class and no shell", () =>
       ]);
       expect(first[4]).toBe("--run");
       expect(first[5]).toContain(withClass.task.id);
-      expect(first.slice(6)).toEqual([
-        "--role",
-        "worker",
-        "--class",
-        "cheap",
-        "--project",
-        projectId,
-        "--json",
-      ]);
+      expect(first.slice(6)).toEqual(["--role", "worker", "--class", "cheap", "--json"]);
 
       const second = capturedArgvs[1]!;
       expect(second.slice(0, 4)).toEqual([
@@ -382,7 +390,7 @@ it.live("passes exact argv flags with and without --class and no shell", () =>
         withoutClass.task.id,
       ]);
       expect(second[4]).toBe("--run");
-      expect(second.slice(6)).toEqual(["--role", "pm", "--project", projectId, "--json"]);
+      expect(second.slice(6)).toEqual(["--role", "pm", "--json"]);
 
       const third = capturedArgvs[2]!;
       expect(third.slice(0, 4)).toEqual([
@@ -392,7 +400,27 @@ it.live("passes exact argv flags with and without --class and no shell", () =>
         boundTask.task.id,
       ]);
       expect(third[4]).toBe("--run");
-      expect(third.slice(6)).toEqual([
+      expect(third.slice(6)).toEqual(["--role", "orchestrator", "--json"]);
+
+      const fourth = capturedArgvs[3]!;
+      expect(fourth.slice(0, 4)).toEqual([
+        "/usr/local/bin/router",
+        "pick",
+        "--scheduled-task",
+        strictUnboundTask.task.id,
+      ]);
+      expect(fourth[4]).toBe("--run");
+      expect(fourth.slice(6)).toEqual(["--role", "orchestrator", "--project", projectId, "--json"]);
+
+      const fifth = capturedArgvs[4]!;
+      expect(fifth.slice(0, 4)).toEqual([
+        "/usr/local/bin/router",
+        "pick",
+        "--scheduled-task",
+        strictBoundTask.task.id,
+      ]);
+      expect(fifth[4]).toBe("--run");
+      expect(fifth.slice(6)).toEqual([
         "--role",
         "orchestrator",
         "--project",
@@ -3065,9 +3093,9 @@ it.live.each([
     expectedErrorIncludes: ["coordinator_hold", "quota_exhausted", "5h window at 98%"],
   },
   {
-    name: "action hold with ignored target on non-strict route",
+    name: "action hold with ignored target on strict route",
     args: ["--mode", "hold", "--include-target", "--reason", "provider_cooldown"],
-    strict: false,
+    strict: true,
     expectedStatus: "held" as const,
     expectedErrorIncludes: ["coordinator_hold", "provider_cooldown"],
   },
@@ -3138,7 +3166,7 @@ it.live.each([
       "--reason",
       "quota_exhausted",
     ],
-    strict: false,
+    strict: true,
     expectedStatus: "failed" as const,
     expectedErrorIncludes: ["target_unverifiable"],
   },
@@ -3812,6 +3840,125 @@ it.effect(
         expect(afterHold?.nextRunAt).toBe(
           DateTime.formatIso(DateTime.makeUnsafe(startMillis + 120_000 + 5 * 60_000)),
         );
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "preserves dark-by-default legacy parity when scheduledTaskStrictCoordinatorRouting is off",
+  () =>
+    Effect.gen(function* () {
+      let responseMode: "allow-false-with-target" | "hold-without-target" =
+        "allow-false-with-target";
+      const capturedArgvs: Array<ReadonlyArray<string>> = [];
+      const capturedStderrModes: Array<unknown> = [];
+
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (command._tag !== "StandardCommand") {
+            return Effect.die("Expected StandardCommand");
+          }
+          const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+          capturedArgvs.push(args);
+          capturedStderrModes.push(command.options.stderr);
+          if (args.includes("--project") || args.includes("--thread")) {
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(92),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(2)),
+                exitStatus: Effect.die("unused"),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.die("unused"),
+                stdin: null as never,
+                stdout: Stream.empty,
+                stderr: Stream.succeed(new TextEncoder().encode("unknown flag\n")),
+                all: Stream.empty,
+                getInputFd: () => null as never,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }
+          const payload =
+            responseMode === "allow-false-with-target"
+              ? {
+                  action: "hold",
+                  allow: false,
+                  ok: false,
+                  reason: "quota_exhausted",
+                  target: {
+                    providerInstanceId: exactSelection.instanceId,
+                    model: exactSelection.model,
+                    options: exactSelection.options,
+                  },
+                }
+              : {
+                  action: "hold",
+                  allow: false,
+                  ok: false,
+                  reason: "quota_exhausted",
+                };
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(93),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        }),
+      );
+
+      const harness = makeHarness({
+        settings: {
+          scheduledTaskModelRouteCommand: ["/usr/local/bin/legacy-router"],
+        },
+        providers: providersWithExactModel,
+        spawner,
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            threadId: reportHolderId,
+            threadMode: "continue",
+            modelRoute: { role: "orchestrator" },
+          }),
+        );
+
+        // With setting off, allow:false + valid target must select the target like base 858d5426e5f.
+        responseMode = "allow-false-with-target";
+        const firstRun = yield* service.runNow({ id: task.id });
+        expect(firstRun.threadId).toBe(reportHolderId);
+        expect(firstRun.task.lastRunStatus).toBe("succeeded");
+        expect(firstRun.task.modelRouteFallback).toBe(false);
+        expect(firstRun.task.modelRouteError).toBeNull();
+        expect(firstRun.task.resolvedModelSelection).toEqual(exactSelection);
+        expect(harness.sends).toHaveLength(1);
+        expect(harness.sends[0]?.modelSelection).toEqual(exactSelection);
+        expect(capturedArgvs[0]).not.toContain("--project");
+        expect(capturedArgvs[0]).not.toContain("--thread");
+        expect(capturedStderrModes[0]).toBe("ignore");
+
+        // Without target, legacy route falls back to stored model selection rather than holding.
+        responseMode = "hold-without-target";
+        const secondRun = yield* service.runNow({ id: task.id });
+        expect(secondRun.threadId).toBe(reportHolderId);
+        expect(secondRun.task.lastRunStatus).toBe("succeeded");
+        expect(secondRun.task.modelRouteFallback).toBe(true);
+        expect(secondRun.task.modelRouteError).toBe("resolver output missing target");
+        expect(secondRun.task.resolvedModelSelection).toBeNull();
+        expect(harness.sends).toHaveLength(2);
       }).pipe(Effect.provide(harness.layer));
     }),
 );
