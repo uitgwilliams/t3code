@@ -120,12 +120,15 @@ const logicalSendInput = {
   message: "Once.",
   logicalRequestId: "send-once",
 };
-const logicalSendCaller = (caller: string): McpInvocationContext.McpInvocationScope => ({
+const logicalSendCaller = (
+  caller: string,
+  session = caller,
+): McpInvocationContext.McpInvocationScope => ({
   environmentId: logicalSendSource.environmentId,
-  requestNamespace: `provider-session:${caller}`,
+  requestNamespace: `provider-session:${session}`,
   thread: {
     threadId: ThreadId.make(caller),
-    providerSessionId: `provider-session:${caller}`,
+    providerSessionId: `provider-session:${session}`,
     providerInstanceId: ProviderInstanceId.make("codex"),
   },
   client: undefined,
@@ -134,7 +137,7 @@ const logicalSendCaller = (caller: string): McpInvocationContext.McpInvocationSc
 });
 
 it.effect.each(["current", "legacy"] as const)(
-  "reuses a %s peer's send key when the logical caller rotates",
+  "scopes a %s peer's logical send to the source thread across provider sessions",
   (version) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -186,18 +189,20 @@ it.effect.each(["current", "legacy"] as const)(
         );
         yield* Effect.gen(function* () {
           const service = yield* PeerForwarding.PeerForwarding;
-          const send = (caller: string) =>
+          const send = (caller: string, session?: string) =>
             service.call(
-              logicalSendCaller(caller),
+              logicalSendCaller(caller, session),
               OrchestratorToolkit.tools.t3_thread_send,
               logicalSendDestination.environmentId,
               logicalSendInput,
             );
           const first = yield* send("thread:logical-send-before");
-          const retry = yield* send("thread:logical-send-after");
+          const retry = yield* send("thread:logical-send-before", "rotated");
           expect(retry).toEqual(first);
+          const separate = yield* send("thread:logical-send-other");
+          expect(separate.messageId).not.toEqual(first.messageId);
           const dispatched = yield* Ref.get(sends);
-          expect(dispatched).toHaveLength(version === "legacy" ? 2 : 1);
+          expect(dispatched).toHaveLength(version === "legacy" ? 3 : 2);
           if (version === "legacy") expect(dispatched[1]).toEqual(dispatched[0]);
         }).pipe(Effect.provide(forwarding));
       }),

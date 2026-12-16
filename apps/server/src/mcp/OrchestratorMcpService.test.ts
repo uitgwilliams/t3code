@@ -1612,7 +1612,7 @@ describe("OrchestratorMcpService provider resolution", () => {
   });
 
   it.effect.each(["delegate_task", "t3_thread_send"] as const)(
-    "replays logical requests for %s across sessions and restart until retention expires",
+    "replays logical requests for %s only within the calling thread across sessions and restart",
     (tool) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -1695,18 +1695,25 @@ describe("OrchestratorMcpService provider resolution", () => {
             ...after,
             thread: { ...after.thread, threadId },
           });
-          assert.deepEqual(yield* invoke(forThread(rotated), parentThreadId, "logical"), receipt);
+          assert.deepEqual(yield* invoke(after, parentThreadId, "logical"), receipt);
+          const independent = yield* invoke(forThread(rotated), parentThreadId, "logical");
+          assert.notEqual(independent.id, receipt.id);
+          assert.deepEqual(
+            yield* invoke(forThread(rotated), parentThreadId, "logical"),
+            independent,
+          );
 
           const sql = yield* SqlClient.SqlClient;
           // The orchestration command committed, but the server lost its reply before saving it.
           yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+          assert.equal((yield* invoke(after, parentThreadId, "logical")).id, receipt.id);
           assert.equal(
             (yield* invoke(forThread(rotated), parentThreadId, "logical")).id,
-            receipt.id,
+            independent.id,
           );
 
           assert.notEqual(
-            (yield* invoke(forThread(otherProject), rotated, "logical")).id,
+            (yield* invoke(forThread(otherProject), parentThreadId, "logical")).id,
             receipt.id,
           );
           const conflict = yield* invoke(after, parentThreadId, "changed").pipe(Effect.flip);
@@ -1776,10 +1783,11 @@ describe("OrchestratorMcpService provider resolution", () => {
     }).pipe(Effect.provide(logicalRequestFixture())),
   );
 
-  it.effect("an uncertain linked delegation retains the reserved command generation", () =>
+  it.effect("reuses an uncertain launch's generation when the peer project changes", () =>
     Effect.gen(function* () {
-      const generations: Array<string | undefined> = [];
-      const target = { environmentId: EnvironmentId.make("environment:peer"), projectId };
+      const attempts: Array<{ key: string | undefined; projectId: ProjectId | undefined }> = [];
+      const target = { environmentId: EnvironmentId.make("environment:peer") };
+      let resolvedProjectId = projectId;
       yield* Effect.gen(function* () {
         yield* seedLogicalCaller(parentThreadId);
         const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -1790,19 +1798,24 @@ describe("OrchestratorMcpService provider resolution", () => {
           .delegateTask(scope, { ...input, task: "Different." })
           .pipe(Effect.flip);
         assert.equal(conflict.code, "invalid_request");
+        resolvedProjectId = ProjectId.make("project:peer-replacement");
         yield* mcp.delegateTask(scope, input).pipe(Effect.flip);
-        assert.isDefined(generations[0]);
-        assert.deepEqual(generations, [generations[0], generations[0]]);
+        const key = attempts[0]?.key;
+        assert.isDefined(key);
+        assert.deepEqual(attempts, [
+          { key, projectId },
+          { key, projectId: resolvedProjectId },
+        ]);
       }).pipe(
         Effect.provide(
           logicalRequestFixture(
             undefined,
             undefined,
             Layer.mock(RemoteDelegation.RemoteDelegation)({
-              resolveProject: () => Effect.succeed(projectId),
-              delegate: (_scope, _input, key, beforePeerLaunch) =>
+              resolveProject: () => Effect.sync(() => resolvedProjectId),
+              delegate: (_scope, input, key, beforePeerLaunch) =>
                 Effect.gen(function* () {
-                  generations.push(key);
+                  attempts.push({ key, projectId: input.target.projectId });
                   yield* beforePeerLaunch ?? Effect.void;
                   return yield* PeerMcpClient.transportFailure.replyLost;
                 }),
@@ -1820,12 +1833,18 @@ describe("OrchestratorMcpService provider resolution", () => {
         threadId: childThreadId,
         label: "Peer",
       };
+      let peerOffline = false;
       let waiting = yield* Deferred.make<void>();
       const remote = Layer.unwrap(
         Effect.gen(function* () {
           const orchestration = yield* Orchestrator.OrchestratorV2;
           return Layer.mock(RemoteDelegation.RemoteDelegation)({
-            resolveProject: () => Effect.succeed(projectId),
+            resolveProject: () =>
+              Effect.suspend(() =>
+                peerOffline
+                  ? Effect.fail(PeerMcpClient.transportFailure.unreachable("Peer is offline."))
+                  : Effect.succeed(projectId),
+              ),
             runStatus: () => Effect.succeed(null),
             delegate: (_scope, input, key) =>
               Effect.gen(function* () {
@@ -1859,7 +1878,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           mode: "wait" as const,
           timeoutMs: 100,
           logicalRequestId: "recovered-wait",
-          target: { environmentId: remoteChild.environmentId, projectId },
+          target: { environmentId: remoteChild.environmentId },
         };
         const first = yield* mcp.delegateTask(scope, input).pipe(Effect.forkChild);
         yield* Deferred.await(waiting);
@@ -1889,6 +1908,11 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.equal(completed.summary, "Done.");
         const parent = yield* orchestration.getThreadProjection(parentThreadId);
         assert.equal(parent.subagents[0]?.completionDelivery?.state, "acknowledged");
+        peerOffline = true;
+        const cached = yield* mcp.delegateTask(scope, input);
+        assert.equal(cached.taskId, completed.taskId);
+        assert.equal(cached.status, "completed");
+        assert.equal(cached.summary, "Done.");
       }).pipe(
         Effect.provide(
           logicalRequestFixture(

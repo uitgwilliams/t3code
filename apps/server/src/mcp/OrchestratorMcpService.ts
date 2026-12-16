@@ -142,6 +142,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as ServerSettings from "../serverSettings.ts";
 import {
   clientModeCeiling,
+  logicalRequestOwner,
   type McpInvocationScope,
   type McpThreadInvocationScope,
   requireThreadScope,
@@ -3553,15 +3554,8 @@ const make = Effect.gen(function* () {
       if (logicalRequestId === undefined)
         return yield* dispatchDelegation(callerScope, input, environmentId);
       const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-      const projectId =
-        environmentId === undefined
-          ? parent.thread.projectId
-          : yield* remoteDelegation.resolveProject(
-              scope,
-              environmentId,
-              parent.thread.projectId,
-              input.target?.projectId,
-            );
+      const targetProjectId =
+        environmentId === undefined ? parent.thread.projectId : input.target?.projectId;
       const logicalScope = { ...scope, requestNamespace: LOGICAL_REQUEST_NAMESPACE };
       const commandId = (key: string) =>
         stableCommandId({
@@ -3571,7 +3565,13 @@ const make = Effect.gen(function* () {
         });
       const peerLaunchStarted = yield* Ref.make(false);
       return yield* logicalRequests.run(
-        [environmentId ?? scope.environmentId, projectId, "delegate-task", logicalRequestId],
+        [
+          environmentId ?? scope.environmentId,
+          "delegate-task",
+          scope.thread.threadId,
+          logicalRequestId,
+          ...(targetProjectId === undefined ? [] : [targetProjectId]),
+        ],
         content,
         OrchestratorMcpDelegateTaskResult,
         (key, replay) =>
@@ -3579,26 +3579,31 @@ const make = Effect.gen(function* () {
             if (replay) {
               const task = yield* readCommittedDelegation(commandId(key));
               if (task !== undefined) {
-                const owner = {
-                  ...logicalScope,
-                  thread: { ...scope.thread, threadId: task.threadId },
-                };
                 return yield* input.mode === "wait"
                   ? awaitTask(
-                      owner,
+                      logicalScope,
                       task.id,
                       environmentId === undefined ? key : task.id,
                       input.timeoutMs,
                     )
-                  : readTask(owner, task.id, false, true);
+                  : readTask(logicalScope, task.id, false, true);
               }
             }
+            const remoteProject =
+              environmentId === undefined
+                ? undefined
+                : yield* remoteDelegation.resolveProject(
+                    scope,
+                    environmentId,
+                    parent.thread.projectId,
+                    targetProjectId,
+                  );
             return yield* dispatchDelegation(
               logicalScope,
               input,
               environmentId,
               key,
-              projectId,
+              remoteProject,
               Ref.set(peerLaunchStarted, true),
             );
           }),
@@ -4368,6 +4373,7 @@ const make = Effect.gen(function* () {
               target.thread.projectId,
               "thread-send",
               input.threadId,
+              ...logicalRequestOwner(scope),
               logicalRequestId,
             ],
             content,
@@ -4391,7 +4397,13 @@ const make = Effect.gen(function* () {
         if (input.logicalRequestId === undefined) return yield* record;
         // The destination has already deduplicated the send and supplied its durable message ID.
         return yield* logicalRequests.run(
-          [environmentId, "forwarded-thread-send", sent.threadId, sent.messageId],
+          [
+            environmentId,
+            "forwarded-thread-send",
+            sent.threadId,
+            sent.messageId,
+            ...logicalRequestOwner(scope),
+          ],
           input.message,
           OrchestratorMcpThreadSendResult,
           () => record,

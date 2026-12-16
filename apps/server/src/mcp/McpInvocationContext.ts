@@ -207,6 +207,20 @@ export class McpInvocationContext extends Context.Service<
 export const pendingUploadOwner = (scope: McpInvocationScope): string =>
   scope.thread?.threadId ?? scope.requestNamespace;
 
+export const logicalRequestOwner = (scope: McpInvocationScope): ReadonlyArray<string> => {
+  if (scope.thread !== undefined) return ["thread", scope.thread.threadId];
+  const client = scope.client;
+  if (client?.senderThread !== undefined) {
+    return [
+      "linked-thread",
+      client.sessionId,
+      client.senderThread.environmentId,
+      client.senderThread.threadId,
+    ];
+  }
+  return ["client", client?.sessionId ?? scope.requestNamespace];
+};
+
 /**
  * `McpSchema.EnabledWhen` for tools a delegated child must not see or call.
  * EnabledWhen only receives the MCP client profile, so read the T3 caller from the request fiber.

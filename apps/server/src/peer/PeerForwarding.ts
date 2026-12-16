@@ -211,13 +211,19 @@ const make = Effect.gen(function* () {
       typeof args.threadId === "string"
     ) {
       const { logicalRequestId, ...legacyArgs } = args;
-      const logicalScope = ["logical-send", scope.environmentId, environmentId, args.threadId]
+      const logicalScope = [
+        "logical-send",
+        scope.environmentId,
+        environmentId,
+        args.threadId,
+        ...McpInvocationContext.logicalRequestOwner(scope),
+      ]
         .map(encodeURIComponent)
         .join(":");
-      const clientRequestId = yield* scopedRequestId(logicalScope, logicalRequestId);
-      const keyed = { ...legacyArgs, clientRequestId };
+      const scopedId = yield* scopedRequestId(logicalScope, logicalRequestId);
+      const keyed = { ...legacyArgs, clientRequestId: scopedId };
       // An older peer's parameter validation rejects the call before its send handler runs.
-      return yield* call({ ...keyed, logicalRequestId }).pipe(
+      return yield* call({ ...keyed, logicalRequestId: scopedId }).pipe(
         Effect.catchIf(
           (error) =>
             error.code === "invalid_request" &&
