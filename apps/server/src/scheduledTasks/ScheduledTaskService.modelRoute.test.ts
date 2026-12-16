@@ -4903,3 +4903,181 @@ it.effect(
       }).pipe(Effect.provide(harness.layer));
     }),
 );
+
+it.effect(
+  "redacts quoted JSON secret fields, quoted values with spaces, and truncated PEM blocks in resolver stderr and hold detail",
+  () =>
+    Effect.gen(function* () {
+      const jsonPass = "jsonPassSecret99";
+      const jsonClientSecret = "jsonClientSec88";
+      const jsonAccessToken = "jsonAccessTok77";
+      const jsonApiKey = "jsonApiKey66";
+      const spacedDouble = "correct horse battery staple";
+      const spacedSingle = "multi word single secret";
+      const escapedJson = 'spaced \\"escaped\\" secret';
+      const unclosedTail = "unclosed truncated tail value";
+      const pemChunk = "MIIEowIBAAKCAQEA";
+
+      const stderrWithJsonAndSpaces = [
+        "quota error",
+        `{"password": "${jsonPass}", "client_secret": "${jsonClientSecret}", "access_token": "${jsonAccessToken}", "api_key": "${jsonApiKey}"}`,
+        `password="${spacedDouble}"`,
+        `secret='${spacedSingle}'`,
+        `{"password": "${escapedJson}"}`,
+        `token="${unclosedTail}`,
+      ].join("\n");
+
+      const truncatedPemStderr = [
+        "before pem error",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        pemChunk.repeat(320),
+        "-----END RSA PRIVATE KEY-----",
+        "after pem trailing",
+      ].join("\n");
+
+      const completePemStderr = [
+        "before complete",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "AAAAB3NzaC1yc2ESecretBody",
+        "-----END OPENSSH PRIVATE KEY-----",
+        "after complete ok",
+      ].join("\n");
+
+      const makeHoldSpawner = (stderrText: string, detailText: string) =>
+        Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) => {
+            if (command._tag !== "StandardCommand") {
+              return Effect.die("Expected StandardCommand");
+            }
+            const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+            const payload = {
+              action: "hold",
+              allow: false,
+              ok: false,
+              reason: "quota_exhausted",
+              detail: detailText,
+              scheduled_task: args[args.indexOf("--scheduled-task") + 1],
+              run: args[args.indexOf("--run") + 1],
+              role: args[args.indexOf("--role") + 1],
+            };
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(99),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                exitStatus: Effect.die("unused"),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.die("unused"),
+                stdin: null as never,
+                stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+                stderr: Stream.succeed(new TextEncoder().encode(stderrText)),
+                all: Stream.empty,
+                getInputFd: () => null as never,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }),
+        );
+
+      const resolveWith = (stderrText: string, detailText: string) =>
+        resolveScheduledTaskModelRoute({
+          taskId: reportTaskId,
+          fireKey: "fire:redact-gaps",
+          projectId,
+          threadId: reportHolderId,
+          modelRoute: { role: "orchestrator", strict: true },
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providersWithExactModel),
+              }),
+              makeHoldSpawner(stderrText, detailText),
+            ),
+          ),
+        );
+
+      // 1. Quoted JSON fields + quoted values with spaces + unclosed quoted value.
+      const res1 = yield* resolveWith(
+        stderrWithJsonAndSpaces,
+        `auth failed {"password": "${jsonPass}"} password="${spacedDouble}"`,
+      );
+      expect(res1.holdReason).toBe("coordinator_hold");
+      expect(res1.stderr).toContain("quota error");
+      for (const leaked of [
+        jsonPass,
+        jsonClientSecret,
+        jsonAccessToken,
+        jsonApiKey,
+        "correct",
+        "horse",
+        "battery",
+        "staple",
+        "multi",
+        "single",
+        "escaped",
+        "unclosed",
+        "truncated tail",
+      ]) {
+        expect(res1.stderr ?? "").not.toContain(leaked);
+        expect(res1.holdDetail ?? "").not.toContain(leaked);
+        expect(res1.modelRouteError ?? "").not.toContain(leaked);
+      }
+
+      // 2. Truncated PEM block (>4096 bytes raw cap): everything from BEGIN onward is dropped.
+      const res2 = yield* resolveWith(truncatedPemStderr, "pem hold");
+      expect(res2.stderr).toContain("before pem error");
+      expect(res2.stderr).toContain("[REDACTED]");
+      expect(res2.stderr ?? "").not.toContain("BEGIN RSA");
+      expect(res2.stderr ?? "").not.toContain(pemChunk);
+      expect(res2.stderr ?? "").not.toContain("after pem trailing");
+
+      // 3. Complete PEM block preserves benign text before and after.
+      const res3 = yield* resolveWith(completePemStderr, "complete pem hold");
+      expect(res3.stderr).toContain("before complete");
+      expect(res3.stderr).toContain("after complete ok");
+      expect(res3.stderr ?? "").not.toContain("AAAAB3NzaC1yc2ESecretBody");
+
+      // 4. Persisted _hold.stderr in SQLite also contains none of the truncated PEM or JSON secrets.
+      const harness = makeHarness({
+        settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
+        providers: providersWithExactModel,
+        spawner: makeHoldSpawner(
+          `${stderrWithJsonAndSpaces}\n${truncatedPemStderr}`,
+          `{"token": "${jsonAccessToken}"}`,
+        ),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const sql = yield* SqlClient.SqlClient;
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            threadId: reportHolderId,
+            threadMode: "continue",
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        const ran = yield* service.runNow({ id: task.id });
+        expect(ran.task.lastRunStatus).toBe("held");
+        const [row] = yield* sql<{ last_run_model_route_json: string | null }>`
+          SELECT last_run_model_route_json FROM scheduled_tasks WHERE task_id = ${task.id}
+        `;
+        const persisted = row?.last_run_model_route_json ?? "";
+        for (const leaked of [
+          jsonPass,
+          jsonAccessToken,
+          "horse",
+          "battery",
+          "unclosed",
+          pemChunk,
+          "BEGIN RSA",
+        ]) {
+          expect(persisted).not.toContain(leaked);
+        }
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
