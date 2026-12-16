@@ -656,30 +656,35 @@ it.each([390, 700])("keeps every phone control at least 44px tall at %ipx", asyn
 
 it("renders RoleEditorSheet visible and interactive above a z-50 Settings dialog", async () => {
   if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  const snapshot = sampleView.snapshot;
   const setRole = vi.fn(async () => "saved" as const);
   const onValidateDraft = vi.fn(async () => ({ status: "valid" as const, errors: [] }));
-
-  await page.viewport(1280, 800);
-  await using _screen = await render(
+  const onRefresh = vi.fn();
+  const selectScope = vi.fn();
+  const selectAnchor = vi.fn();
+  const renderAboveDialog = (revision: number) => (
     <Dialog open={true}>
       <DialogPopup>
         <RolesSettingsContent
           environmentLabel="uit-gwserver"
           requestedScope="project"
           hash=""
-          data={{ ...sampleView, writeSupported: true }}
+          data={{ ...sampleView, writeSupported: true, snapshot: { ...snapshot, revision } }}
           error={null}
           denied={false}
           canValidateDraft={true}
-          onRefresh={vi.fn()}
+          onRefresh={onRefresh}
           onValidateDraft={onValidateDraft}
           writes={{ setRole }}
-          selectScope={vi.fn()}
-          selectAnchor={vi.fn()}
+          selectScope={selectScope}
+          selectAnchor={selectAnchor}
         />
       </DialogPopup>
-    </Dialog>,
+    </Dialog>
   );
+
+  await page.viewport(1280, 800);
+  await using screen = await render(renderAboveDialog(6));
 
   await userEvent.click(page.getByRole("button", { name: "Edit" }).first());
   const sheetEl = document.querySelector<HTMLElement>('[data-slot="role-editor-sheet"]');
@@ -702,6 +707,12 @@ it("renders RoleEditorSheet visible and interactive above a z-50 Settings dialog
   await userEvent.click(page.getByRole("button", { name: "Apply", exact: true }));
   expect(setRole).toHaveBeenCalledTimes(1);
   await expect.element(page.getByText("Roles updated", { exact: true })).toBeVisible();
+  // Before the async refresh lands, confirmation must not show the stale pre-write revision.
+  await expect.element(page.getByText("New rules are live for new work.")).toBeVisible();
+  await expect.element(page.getByText("Revision 6 is live for new work.")).not.toBeInTheDocument();
+
+  await screen.rerender(renderAboveDialog(7));
+  await expect.element(page.getByText("Revision 7 is live for new work.")).toBeVisible();
 });
 
 it("renders single hash line, Host scope badge, Undo latest without Actor column, unavailable snapshot reads, and completed missing-options state", async () => {
@@ -1201,12 +1212,19 @@ it("ignores a draft check that a newer draft has superseded", async () => {
   await expect.element(strategySelect).toHaveValue("role-table");
 });
 
-it("shows a failed recheck's error on the review screen", async () => {
+it("shows a failed recheck's error on the review screen and cancels an in-flight recheck on Back", async () => {
   await page.viewport(1280, 720);
+  let resolveCancelledRecheck: (result: RoleRoutingValidateDraftResult | null) => void = () => {};
   const onValidateDraft = vi
     .fn<(input: RoleRoutingValidateDraftInput) => Promise<RoleRoutingValidateDraftResult | null>>()
     .mockResolvedValueOnce({ status: "valid", errors: [] })
-    .mockResolvedValueOnce(null);
+    .mockResolvedValueOnce(null)
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCancelledRecheck = resolve;
+        }),
+    );
   await using screen = await render(renderOrchestratorEditor(6, onValidateDraft));
   const dialog = page.getByRole("dialog");
 
@@ -1226,4 +1244,22 @@ it("shows a failed recheck's error on the review screen", async () => {
     .toBeVisible();
   await expect.element(dialog.getByText("Live now")).toBeVisible();
   await expect.element(dialog.getByRole("button", { name: "Apply", exact: true })).toBeDisabled();
+
+  // Starting another recheck and clicking Back before it settles returns to an editable draft.
+  await userEvent.click(dialog.getByRole("button", { name: "Re-check plan" }));
+  await expect.element(dialog.getByRole("button", { name: "Validating…" })).toBeVisible();
+  await userEvent.click(dialog.getByRole("button", { name: "Back" }));
+
+  const checkButton = dialog.getByRole("button", { name: "Check draft and review plan" });
+  await expect.element(checkButton).toBeEnabled();
+  await expect.element(dialog.getByText("Live now")).not.toBeInTheDocument();
+
+  resolveCancelledRecheck({ status: "valid", errors: [] });
+  await onValidateDraft.mock.results[2]!.value;
+
+  await expect.element(checkButton).toBeEnabled();
+  await expect.element(dialog.getByText("Live now")).not.toBeInTheDocument();
+  await expect
+    .element(dialog.getByRole("combobox", { name: "Draft strategy" }))
+    .toHaveValue("neon-then-codex");
 });

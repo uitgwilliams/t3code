@@ -30,6 +30,7 @@ import {
   formatDraftRuleSummary,
   formatLiveRuleSummary,
   getReviewedPlanStatus,
+  leaveDraftReview,
   resolveOptionsStatus,
   settleDraftValidation,
   type DraftValidationEntry,
@@ -69,7 +70,11 @@ function RoleDraftEditor({
   const openCode = isOpenCodeRoutingRole(roleId);
   const draftKey = onSave ? `${scope.id}:${roleId}` : `${scope.id}:${scope.hashPrefix}:${roleId}`;
   const [reason, setReason] = useState("");
-  const [saveStatus, setSaveStatus] = useState<WriteStatus>("idle");
+  const [saveState, setSaveState] = useState<{
+    readonly status: WriteStatus;
+    readonly appliedFromRevision: number | null;
+  }>({ status: "idle", appliedFromRevision: null });
+  const saveStatus = saveState.status;
   const initialDraft = initialRoleDraft(scope, roleId, roleOptions);
   const [draftState, setDraftState] = useState<{
     readonly key: string;
@@ -139,7 +144,9 @@ function RoleDraftEditor({
   const updateDraft = (next: RoleDraftState) => {
     setDraftState({ key: draftKey, draft: next });
     setValidation({ key: draftKey, state: { status: "idle" }, reviewOpen: false });
-    if (saveStatus === "saved") setSaveStatus("idle");
+    if (saveState.status === "saved") {
+      setSaveState({ status: "idle", appliedFromRevision: null });
+    }
   };
 
   const runValidate = async () => {
@@ -165,19 +172,22 @@ function RoleDraftEditor({
     if (!onSave || !hasReviewedPlan || currentRevision === null || !reason.trim()) return;
     const rule = currentInput.overrides[roleId];
     if (!rule) return;
-    setSaveStatus("saving");
+    const expectRevision = currentRevision;
+    setSaveState({ status: "saving", appliedFromRevision: null });
     const outcome = await onSave({
       scope: scope.id,
       role: roleId,
       rule,
       reason: reason.trim(),
-      expectRevision: currentRevision,
+      expectRevision,
     });
-    setSaveStatus(outcome);
     if (outcome === "saved") {
+      setSaveState({ status: "saved", appliedFromRevision: expectRevision });
       setDraftState(null);
       setValidation({ key: draftKey, state: { status: "idle" }, reviewOpen: false });
       setReason("");
+    } else {
+      setSaveState({ status: outcome, appliedFromRevision: null });
     }
   };
 
@@ -196,6 +206,12 @@ function RoleDraftEditor({
       : undefined;
 
   const activeStep: 1 | 2 | 3 = saveStatus === "saved" ? 3 : onSave && reviewOpen ? 2 : 1;
+  const confirmedRevision =
+    saveState.appliedFromRevision !== null &&
+    currentRevision !== null &&
+    currentRevision > saveState.appliedFromRevision
+      ? currentRevision
+      : null;
 
   const liveNowSummary = formatLiveRuleSummary(scope, roleId, m);
   const afterApplySummary = formatDraftRuleSummary(draft, m);
@@ -246,8 +262,8 @@ function RoleDraftEditor({
         <div className="space-y-3">
           <Badge variant="success">{gt`Roles updated`}</Badge>
           <p className="text-sm text-foreground">
-            {currentRevision !== null
-              ? gt`Revision ${{ revision: currentRevision }} is live for new work.`
+            {confirmedRevision !== null
+              ? gt`Revision ${{ revision: confirmedRevision }} is live for new work.`
               : gt`New rules are live for new work.`}
           </p>
           <div className="flex flex-wrap gap-2">
@@ -321,7 +337,7 @@ function RoleDraftEditor({
             <Button
               variant="outline"
               size="sm-touch-md"
-              onClick={() => setValidation((current) => ({ ...current, reviewOpen: false }))}
+              onClick={() => setValidation(leaveDraftReview)}
             >
               {gt`Back`}
             </Button>

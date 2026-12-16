@@ -75,6 +75,14 @@ export function settleDraftValidation(
   return { key: pending.key, state: next, reviewOpen: pending.reviewOpen || (canSave && valid) };
 }
 
+/** Leave review; cancels an in-flight recheck so its discarded response cannot strand the draft. */
+export function leaveDraftReview(current: DraftValidationEntry): DraftValidationEntry {
+  if (current.state.status === "checking") {
+    return { key: current.key, state: { status: "idle" }, reviewOpen: false };
+  }
+  return { ...current, reviewOpen: false };
+}
+
 export type RoleCardAction = "edit" | "inspect" | null;
 
 /**
