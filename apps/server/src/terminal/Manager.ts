@@ -1916,6 +1916,7 @@ function toSessionKey(threadId: string, terminalId: string): string {
 
 function shouldExcludeTerminalEnvKey(key: string): boolean {
   const normalizedKey = key.toUpperCase();
+  if (normalizedKey === "OPENCODE_TRIAL_GO_API_KEY") return true;
   if (normalizedKey.startsWith("T3CODE_")) {
     return true;
   }
@@ -1963,6 +1964,7 @@ function createTerminalSpawnEnv(
   spawnEnv.TERM_PROGRAM_VERSION = packageJson.version;
   if (runtimeEnv) {
     for (const [key, value] of Object.entries(runtimeEnv)) {
+      if (key.toUpperCase() === "OPENCODE_TRIAL_GO_API_KEY") continue;
       const existingKey =
         platform === "win32"
           ? Object.keys(spawnEnv).find((candidate) => candidate.toLowerCase() === key.toLowerCase())
@@ -2114,7 +2116,10 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
 
   return {
     env: Object.fromEntries(
-      Object.entries(resolved).filter((entry): entry is [string, string] => entry[1] !== undefined),
+      Object.entries(resolved).filter(
+        (entry): entry is [string, string] =>
+          entry[1] !== undefined && entry[0].toUpperCase() !== "OPENCODE_TRIAL_GO_API_KEY",
+      ),
     ),
     unset: (instance.environment ?? []).flatMap((variable) =>
       typeof variable.value === "string" ? [] : [variable.name],

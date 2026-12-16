@@ -37,6 +37,7 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderMaintenance from "@t3tools/provider-core/server/maintenanceResolver";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
+import { OPENCODE_TRIAL_GO_API_KEY } from "./OpenCodeTrialConfig.ts";
 import { OpenCodeDriver, openCodeUpdateFor } from "./driver.ts";
 import {
   OPENCODE_2_RESPONSES,
@@ -160,7 +161,7 @@ it.effect.each([
           sensitive: true,
         },
         {
-          name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_TRIAL_GO_API_KEY"),
+          name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
           value: " ",
           sensitive: true,
         },

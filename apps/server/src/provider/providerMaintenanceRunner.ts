@@ -143,7 +143,10 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
             ),
           );
         }
-        const env = { env: environment, extendEnv: true };
+        for (const name of Object.keys(environment)) {
+          if (name.toUpperCase() === "OPENCODE_TRIAL_GO_API_KEY") delete environment[name];
+        }
+        const env = { env: environment, extendEnv: false };
         // Windows batch shims require shell dispatch through resolveSpawnCommand.
         const resolved = yield* resolveSpawnCommand(input.command, input.args, env);
         const child = yield* input.spawner

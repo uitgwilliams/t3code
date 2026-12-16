@@ -34,10 +34,17 @@ it.layer(NodeServices.layer)("replaceOutdatedService", (it) => {
           PATH: binDirectory,
           OPENCODE_CONFIG_DIR: home,
           ELECTRON_RUN_AS_NODE: "1",
+          OPENCODE_TRIAL_GO_API_KEY: "fixture",
         };
         yield* fileSystem.writeFileString(
           path.join(home, "service.json"),
-          JSON.stringify({ env: { PATH: "/nowhere", XDG_STATE_HOME: "/elsewhere" } }),
+          JSON.stringify({
+            env: {
+              PATH: "/nowhere",
+              XDG_STATE_HOME: "/elsewhere",
+              opencode_trial_go_api_key: "fixture",
+            },
+          }),
         );
         const file = path.join(home, ".local", "state", "opencode", "service.json");
         const run = (binary: string, serverUrl = "http://127.0.0.1:49374") =>
@@ -89,7 +96,12 @@ it.layer(NodeServices.layer)("replaceOutdatedService", (it) => {
         expect(service.ensure).toHaveBeenCalledWith({
           file,
           command: [path.join(binDirectory, "opencode"), "serve", "--service"],
-          env: { ...environment, PATH: "/nowhere", ELECTRON_RUN_AS_NODE: undefined },
+          env: {
+            ...environment,
+            PATH: "/nowhere",
+            ELECTRON_RUN_AS_NODE: undefined,
+            OPENCODE_TRIAL_GO_API_KEY: undefined,
+          },
         });
       }),
   );

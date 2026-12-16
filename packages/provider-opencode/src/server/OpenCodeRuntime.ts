@@ -47,6 +47,7 @@ import {
 } from "@t3tools/shared/model";
 import { parseSemver } from "@t3tools/shared/semver";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { withoutTrialGoCredential } from "./OpenCodeTrialConfig.ts";
 import { launchInput, trialServerArgs, type TrialLaunch } from "./OpenCodeTrialSandbox.ts";
 import { openTrialNetwork, TRIAL_CONTROL_PORT } from "./OpenCodeTrialNetwork.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
@@ -550,13 +551,15 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     "OpenCodeRuntime.runOpenCodeCommand",
   )(
     function* (input) {
-      const spawnCommand = yield* resolveCommand(input.binaryPath, input.args, input.environment);
+      const environment = withoutTrialGoCredential(input.environment ?? process.env);
+      const spawnCommand = yield* resolveCommand(input.binaryPath, input.args, environment);
       const child = yield* spawner.spawn(
         ChildProcess.make(spawnCommand.command, spawnCommand.args, {
           detached: hostPlatform !== "win32",
           shell: spawnCommand.shell,
           ...(input.cwd ? { cwd: input.cwd } : {}),
-          ...(input.environment ? { env: input.environment } : { extendEnv: true }),
+          env: environment,
+          extendEnv: false,
         }),
       );
       const terminateCommandGroup =
@@ -617,7 +620,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
   )(function* (input) {
     const runtimeScope = yield* Scope.Scope;
     const trial = input.trialSandbox;
-    const environment = input.environment;
+    const environment = withoutTrialGoCredential(input.environment ?? (trial ? {} : process.env));
 
     const hostname = trial ? DEFAULT_HOSTNAME : (input.hostname ?? DEFAULT_HOSTNAME);
     const trialNetwork = trial
@@ -666,11 +669,11 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     // kept in memory.
     const serverPassword =
       (trial
-        ? environment?.OPENCODE_PASSWORD
+        ? environment.OPENCODE_PASSWORD
         : resolveOpenCodeServerPassword({
             external: false,
             ...(input.serverPassword !== undefined ? { serverPassword: input.serverPassword } : {}),
-            ...(environment !== undefined ? { environment } : {}),
+            environment,
           })) || Base64Url.encode(yield* random.randomBytes(32));
 
     // Scopes close in reverse order. Forking this before the group kill is
@@ -697,7 +700,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
                   OPENCODE_SERVER_PASSWORD: serverPassword,
                   OPENCODE_CONFIG_CONTENT: resolveOpenCodeConfigContent(environment),
                 },
-                extendEnv: environment === undefined,
+                extendEnv: false,
               }),
         }),
       )

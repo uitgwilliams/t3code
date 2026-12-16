@@ -2,6 +2,16 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+export const OPENCODE_TRIAL_GO_API_KEY = "OPENCODE_TRIAL_GO_API_KEY";
+
+export function withoutTrialGoCredential(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(environment).filter(
+      ([name]) => name.toUpperCase() !== OPENCODE_TRIAL_GO_API_KEY,
+    ),
+  );
+}
+
 const TrialCategory = Schema.Struct({
   enabled: Schema.Boolean,
   variant: Schema.Literals(["low", "high", "max"]),
