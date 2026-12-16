@@ -69,10 +69,16 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const SENSITIVE_KEY_WORD =
+  "(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|secret|password|passwd|passphrase|token|credential|authorization|cookie|jwt)";
+const SENSITIVE_KEY_PREFIX = `(?:["'][^"'\\r\\n]{0,40}${SENSITIVE_KEY_WORD}[^"'\\r\\n]{0,20}["']|\\b[A-Za-z0-9_.-]{0,30}${SENSITIVE_KEY_WORD}[A-Za-z0-9_.-]{0,20})\\s*[:=]\\s*`;
+
 const REDACTION_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----/g, "[REDACTED]"],
+  [/-----BEGIN [A-Z0-9 -]+-----[\s\S]*?-----END [A-Z0-9 -]+-----/g, "[REDACTED]"],
+  [/-----BEGIN\b[\s\S]*/g, "[REDACTED]"],
+  [/(\b(?:proxy-)?authorization\s*:\s*|\b(?:set-)?cookie\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]"],
   [/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]"],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]"],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?/g, "[REDACTED]"],
   [/\bsk-(?:ant-|proj-|svcacct-|live-|test-|or-v1-)?[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]"],
   [/\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{12,}\b/g, "[REDACTED]"],
   [/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]"],
@@ -83,9 +89,14 @@ const REDACTION_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   ],
   [/(https?:\/\/[^:\s/@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2"],
   [
-    /(\b(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|token|credential|authorization|cookie|private[_-]?key)\s*[:=]\s*["']?)[^\s"',;}{]+/gi,
-    "$1[REDACTED]",
+    new RegExp(`(${SENSITIVE_KEY_PREFIX}")(?:\\\\.|[^"\\\\\\r\\n])*(?:"|(?=\\r|\\n)|$)`, "gi"),
+    '$1[REDACTED]"',
   ],
+  [
+    new RegExp(`(${SENSITIVE_KEY_PREFIX}')(?:\\\\.|[^'\\\\\\r\\n])*(?:'|(?=\\r|\\n)|$)`, "gi"),
+    "$1[REDACTED]'",
+  ],
+  [new RegExp(`(${SENSITIVE_KEY_PREFIX})[^\\s"',;}{]+`, "gi"), "$1[REDACTED]"],
   [/\b(?=[A-Za-z0-9_+/-]{32,}\b)(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_+/-]{32,}\b/g, "[REDACTED]"],
 ];
 
