@@ -1233,6 +1233,7 @@ const SettledWorktreeRetentionDays = Schema.NullOr(
 
 export const WorktreeKeepWhen = Schema.Literals([
   "any-local-files",
+  "non-cache-files",
   "uncommitted-changes",
   "tracked-changes",
 ]);

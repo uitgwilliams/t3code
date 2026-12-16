@@ -22452,6 +22452,7 @@
     "/ 30 s"
   ],
   "cabd8a3de13ec801": "Dowolne lokalne pliki",
+  "bb5c628bd736d9bb": "Pliki lokalne poza katalogami pamięci podręcznej",
   "4d6851557ad60082": "Niezacommitowane zmiany",
   "768b9a26068535b1": "Edytowane pliki śledzone",
   "80efb3b748eec039": [["counts"], " na każdym komputerze"],
@@ -22572,6 +22573,7 @@
   "4b1741f3c194a123": "Usuwaj niezmienione worktree",
   "c05ccb338ab7c6a5": "Usuwaj worktree bez commitów poza domyślną gałęzią.",
   "3a8efe91af5691da": "Uwzględnia pliki ignorowane, poza node_modules.",
+  "4e971e8cf6aeb651": "Zachowuje zmiany, pliki nieśledzone oraz pliki ignorowane poza znanymi katalogami pamięci podręcznej.",
   "57b6da999c6ba69d": "Usuwa pliki nieśledzone i ignorowane, w tym .env.",
   "1076a32182269155": "Zachowuje edycje i pliki nieśledzone. Usuwa pliki ignorowane, w tym .env.",
   "574584b1cd0a6a88": "Zachowuj worktree z lokalnymi zmianami",

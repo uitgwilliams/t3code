@@ -21101,6 +21101,7 @@
     "/ 30 s"
   ],
   "cabd8a3de13ec801": "Tous les fichiers locaux",
+  "bb5c628bd736d9bb": "Fichiers locaux hors des caches",
   "4d6851557ad60082": "Modifications non commitées",
   "768b9a26068535b1": "Fichiers suivis modifiés",
   "80efb3b748eec039": [["counts"], " sur chaque machine"],
@@ -21199,6 +21200,7 @@
   "4b1741f3c194a123": "Supprimer les worktrees inchangés",
   "c05ccb338ab7c6a5": "Supprime les worktrees sans commits au-delà de la branche par défaut.",
   "3a8efe91af5691da": "Inclut les fichiers ignorés, sauf node_modules.",
+  "4e971e8cf6aeb651": "Conserve les modifications, les fichiers non suivis et les fichiers ignorés hors des caches connus.",
   "57b6da999c6ba69d": "Supprime les fichiers non suivis et ignorés, y compris .env.",
   "1076a32182269155": "Conserve les modifications et les fichiers non suivis. Supprime les fichiers ignorés, y compris .env.",
   "574584b1cd0a6a88": "Conserver les worktrees avec des modifications locales",

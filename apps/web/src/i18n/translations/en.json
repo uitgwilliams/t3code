@@ -20752,6 +20752,7 @@
     "/ 30 s"
   ],
   "cabd8a3de13ec801": "Any local files",
+  "bb5c628bd736d9bb": "Local files outside caches",
   "4d6851557ad60082": "Uncommitted changes",
   "768b9a26068535b1": "Edited tracked files",
   "80efb3b748eec039": [["counts"], " on every machine"],
@@ -20843,6 +20844,7 @@
   "4b1741f3c194a123": "Delete unchanged worktrees",
   "c05ccb338ab7c6a5": "Remove worktrees with no commits beyond the default branch.",
   "3a8efe91af5691da": "Includes ignored files, except node_modules.",
+  "4e971e8cf6aeb651": "Keeps edits, untracked files, and ignored files outside known caches.",
   "57b6da999c6ba69d": "Deletes untracked and ignored files, including .env.",
   "1076a32182269155": "Keeps edits and untracked files. Deletes ignored files, including .env.",
   "574584b1cd0a6a88": "Keep worktrees with local changes",

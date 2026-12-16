@@ -337,6 +337,7 @@ const cleanupFixture = (
     yield* fs.writeFileString(`${repo}/.gitignore`, ".env\ndist/\nnode_modules/\n.t3/\nbuild\n");
     yield* command(repo, ["add", "."]);
     yield* command(repo, ["commit", "-m", "initial"]);
+    yield* command(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
     yield* fs.makeDirectory(config.worktreesDir, { recursive: true });
     const worktree = `${config.worktreesDir}/feature`;
     yield* command(repo, ["worktree", "add", "-b", "feature", worktree]);
@@ -850,7 +851,7 @@ it.live.each(["repository", "uppercase", "bare"] as const)(
     runCleanupTest(
       Effect.gen(function* () {
         const { service, fs, repo, worktree, command, setPolicy } = yield* cleanupFixture();
-        setPolicy("tracked-changes");
+        setPolicy(kind === "uppercase" ? "non-cache-files" : "tracked-changes");
         const nested = `${worktree}/dist/nested`;
         if (kind === "uppercase") {
           yield* command(repo, ["worktree", "add", "-b", "nested", nested]);
@@ -909,6 +910,7 @@ const submoduleCleanupFixture = () =>
         yield* command(submodule, ["commit", "-am", "record child"]);
         yield* command(submodule, ["push", "origin", "HEAD:submodule"]);
         yield* command(worktree, ["commit", "-am", "record module"]);
+        yield* command(worktree, ["update-ref", "refs/remotes/origin/feature", "HEAD"]);
       });
     yield* recordSubmodules();
     return { ...fixture, submodule, child, recordSubmodules };
@@ -927,6 +929,7 @@ it.live("removes a task folder's clean worktrees and keeps the one with uncommit
         yield* fs.writeFileString(`${folder}/tracked.txt`, "original\n");
         yield* command(folder, ["add", "."]);
         yield* command(folder, ["commit", "-m", "initial"]);
+        yield* command(folder, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
         return { name, path: folder };
       });
       const api = yield* trackedRepository("api");
@@ -1019,31 +1022,36 @@ it.live("removes a task folder's clean worktrees and keeps the one with uncommit
         ),
       );
       expect(yield* fs.exists(`${root}/dist/api`)).toBe(false);
+      yield* fs.remove(`${adminDir}/gitdir`, { force: true });
       const unrelated = `${yield* fs.makeTempDirectoryScoped()}/unrelated`;
       yield* command(api.path, ["worktree", "add", "--detach", unrelated]);
-      const unrelatedAdmin = (
-        yield* command(unrelated, ["rev-parse", "--absolute-git-dir"])
-      ).stdout.trim();
+      const unrelatedAdmin = (yield* command(unrelated, [
+        "rev-parse",
+        "--absolute-git-dir",
+      ])).stdout.trim();
       yield* fs.writeFileString(`${unrelated}/tracked.txt`, "unpublished detached work\n");
       yield* command(unrelated, ["commit", "-am", "unpublished"]);
       yield* fs.remove(unrelated, { recursive: true });
       yield* fs.utimes(`${unrelatedAdmin}/gitdir`, 1, 1);
-      // The checkout is gone, so the folder goes and only the record keeps the metadata in view.
-      expect(
-        (yield* service.runNow).entries.filter((entry) => entry.path?.startsWith(root)),
-      ).toEqual(
-        [
-          { path: `${root}/dist/api`, outcome: "failed" },
-          { path: root, outcome: "removed" },
-        ].map((entry) => expect.objectContaining(entry)),
+      const third = (yield* service.runNow).entries.filter((entry) => entry.path?.startsWith(root));
+      expect(third).toHaveLength(2);
+      expect(third).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ path: `${root}/dist/api`, outcome: "kept" }),
+          expect.objectContaining({ path: root, outcome: "removed" }),
+        ]),
       );
       expect(yield* fs.exists(`${unrelatedAdmin}/logs/HEAD`)).toBe(true);
       expect(yield* fs.exists(root)).toBe(false);
       yield* fs.chmod(stuck, 0o755);
       expect((yield* service.runNow).entries).toEqual([
-        expect.objectContaining({ path: `${root}/dist/api`, outcome: "removed" }),
+        expect.objectContaining({
+          path: `${root}/dist/api`,
+          outcome: "kept",
+          reason: "Could not verify leftover Git metadata",
+        }),
       ]);
-      expect(yield* fs.exists(adminDir)).toBe(false);
+      expect(yield* fs.exists(adminDir)).toBe(true);
       expect(yield* fs.readFileString(`${api.path}/tracked.txt`)).toBe("original\n");
     }),
   ),
@@ -1089,6 +1097,7 @@ it.live.each([
       yield* fs.writeFileString(`${folder}/tracked.txt`, "original\n");
       yield* command(folder, ["add", "."]);
       yield* command(folder, ["commit", "-m", "initial"]);
+      yield* command(folder, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
       const context = yield* Layer.build(
         layerTaskFoldersWithGit({
           workspaceRoot: repo,
@@ -1198,6 +1207,7 @@ const mergedTaskFolderWithNestedCheckout = (
       if (ignoredNestedCheckout) yield* fs.writeFileString(`${folder}/.gitignore`, "/task-cache\n");
       yield* command(folder, ["add", "."]);
       yield* command(folder, ["commit", "-m", "initial"]);
+      yield* command(folder, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
       if (ignoredNestedCheckout) {
         yield* fs.writeFileString(`${repo}/.gitignore`, "/nested/\n");
         yield* command(repo, ["add", ".gitignore"]);
@@ -1731,6 +1741,9 @@ describe("subagent worktree ownership", () => {
         yield* command(repo, ["push", "origin", "pr-branch"]);
         const prHead = (yield* command(repo, ["rev-parse", "pr-branch"])).stdout.trim();
         // The review worktree checks out the pull request head detached.
+        yield* command(worktree, ["checkout", "--detach"]);
+        yield* command(worktree, ["commit", "--allow-empty", "-m", "private review work"]);
+        const privateHead = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
         yield* command(worktree, ["checkout", "--detach", prHead]);
         yield* command(repo, ["checkout", "main"]);
         yield* command(repo, ["branch", "-D", "feature"]);
@@ -1764,6 +1777,11 @@ describe("subagent worktree ownership", () => {
           }),
         ]);
 
+        expect((yield* fixture.service.runNow).entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Unpublished commits",
+        });
+        yield* command(worktree, ["update-ref", "refs/remotes/origin/review-work", privateHead]);
         const report = yield* fixture.service.runNow;
         expect(report.entries[0]).toMatchObject({ outcome: "removed" });
         expect(yield* fs.exists(worktree)).toBe(false);
@@ -2889,7 +2907,7 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
-  it.live("removes a clean detached worktree only when every commit is on a branch", () =>
+  it.live("keeps a detached worktree until its private history is published", () =>
     runCleanupTest(
       Effect.gen(function* () {
         const { service, fs, worktree, command } = yield* cleanupFixture();
@@ -2897,12 +2915,18 @@ describe("storage cleanup reports and local file policies", () => {
         yield* fs.writeFileString(`${worktree}/tracked.txt`, "unpushed\n");
         yield* command(worktree, ["commit", "-am", "unpushed"]);
         expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "kept" });
+        yield* command(worktree, ["update-ref", "refs/remotes/origin/detached", "HEAD"]);
         yield* command(worktree, ["checkout", "--detach", "main"]);
         yield* command(worktree, ["-c", "sequence.editor=echo break >>", "rebase", "-i", "--root"]);
-        expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "kept" });
+        expect((yield* service.runNow).entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Git operation in progress",
+        });
+        yield* command(worktree, ["update-ref", "refs/remotes/origin/rebase-start", "HEAD@{1}"]);
         yield* command(worktree, ["rebase", "--abort"]);
         yield* command(worktree, ["checkout", "-b", "topic", "main"]);
         yield* command(worktree, ["commit", "--allow-empty", "-m", "topic"]);
+        yield* command(worktree, ["update-ref", "refs/remotes/origin/topic", "HEAD"]);
         yield* command(worktree, ["checkout", "--detach", "main"]);
         yield* fs.writeFileString(`${worktree}/tracked.txt`, "autostashed\n");
         yield* command(worktree, ["merge", "--autostash", "--no-ff", "--no-commit", "topic"]);
@@ -2922,7 +2946,7 @@ describe("storage cleanup reports and local file policies", () => {
     ["rebase-merge", "Git operation in progress"],
     ["CHERRY_PICK_HEAD", "Git operation in progress"],
     ["config.worktree", "Has private Git configuration"],
-    ["locked", "Git worktree is locked"],
+    ["index.lock", "Git worktree metadata is locked"],
   ] as const)(
     "keeps an attached worktree with %s even when its checkout is clean",
     ([state, reason]) =>
@@ -2933,6 +2957,7 @@ describe("storage cleanup reports and local file policies", () => {
           const { stdout } = yield* command(worktree, ["rev-parse", "--absolute-git-dir"]);
           const marker = `${stdout.trim()}/${state}`;
           if (state === "rebase-merge") yield* fs.makeDirectory(marker);
+          else if (state === "config.worktree") yield* fs.writeFileString(marker, "[core]\n");
           else {
             const head = yield* command(worktree, ["rev-parse", "HEAD"]);
             yield* fs.writeFileString(marker, head.stdout);
@@ -2960,32 +2985,34 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
-  it.live("keeps a detached stash base until published and leaves the shared stash history intact", () =>
-    runCleanupTest(
-      Effect.gen(function* () {
-        const { service, fs, repo, worktree, command } = yield* cleanupFixture();
-        yield* command(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        yield* command(worktree, ["checkout", "--detach"]);
-        yield* fs.writeFileString(`${worktree}/tracked.txt`, "stash base\n");
-        yield* command(worktree, ["commit", "-am", "detached stash base"]);
-        const base = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
-        yield* fs.writeFileString(`${worktree}/tracked.txt`, "older stash\n");
-        yield* command(worktree, ["stash", "push", "-m", "older stash"]);
-        yield* command(worktree, ["checkout", "feature"]);
-        yield* fs.writeFileString(`${worktree}/tracked.txt`, "newer stash\n");
-        yield* command(worktree, ["stash", "push", "-m", "newer stash"]);
-        const stash = (yield* command(repo, ["rev-parse", "refs/stash"])).stdout;
-        const stashLog = yield* fs.readFileString(`${repo}/.git/logs/refs/stash`);
-        expect((yield* service.runNow).entries[0]).toMatchObject({
-          outcome: "kept",
-          reason: "Unpublished commits",
-        });
-        yield* command(repo, ["update-ref", "refs/remotes/origin/stash-base", base]);
-        expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "removed" });
-        expect((yield* command(repo, ["rev-parse", "refs/stash"])).stdout).toBe(stash);
-        expect(yield* fs.readFileString(`${repo}/.git/logs/refs/stash`)).toBe(stashLog);
-      }),
-    ),
+  it.live(
+    "keeps a detached stash base until published and leaves the shared stash history intact",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, repo, worktree, command } = yield* cleanupFixture();
+          yield* command(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+          yield* command(worktree, ["checkout", "--detach"]);
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "stash base\n");
+          yield* command(worktree, ["commit", "-am", "detached stash base"]);
+          const base = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "older stash\n");
+          yield* command(worktree, ["stash", "push", "-m", "older stash"]);
+          yield* command(worktree, ["checkout", "feature"]);
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "newer stash\n");
+          yield* command(worktree, ["stash", "push", "-m", "newer stash"]);
+          const stash = (yield* command(repo, ["rev-parse", "refs/stash"])).stdout;
+          const stashLog = yield* fs.readFileString(`${repo}/.git/logs/refs/stash`);
+          expect((yield* service.runNow).entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: "Unpublished commits",
+          });
+          yield* command(repo, ["update-ref", "refs/remotes/origin/stash-base", base]);
+          expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "removed" });
+          expect((yield* command(repo, ["rev-parse", "refs/stash"])).stdout).toBe(stash);
+          expect(yield* fs.readFileString(`${repo}/.git/logs/refs/stash`)).toBe(stashLog);
+        }),
+      ),
   );
   it.live.each([
     ["unpushed", "kept", "Unpublished commits"],
@@ -3013,8 +3040,16 @@ describe("storage cleanup reports and local file policies", () => {
         }
         if (state.endsWith("only")) {
           yield* command(worktree, ["reset", "--hard", "main"]);
-          if (state === "reflog only") yield* command(worktree, ["update-ref", "-d", "ORIG_HEAD"]);
-          else yield* command(worktree, ["reflog", "expire", "--expire=all", "HEAD"]);
+          if (state === "reflog only") {
+            yield* command(worktree, ["update-ref", "-d", "ORIG_HEAD"]);
+            const admin = (yield* command(worktree, [
+              "rev-parse",
+              "--absolute-git-dir",
+            ])).stdout.trim();
+            const log = `${admin}/logs/HEAD`;
+            const reset = (yield* fs.readFileString(log)).trimEnd().split("\n").at(-1)!;
+            yield* fs.writeFileString(log, `${reset}\n`);
+          } else yield* command(worktree, ["reflog", "expire", "--expire=all", "HEAD"]);
         }
         expect((yield* service.runNow).entries[0]).toMatchObject({ outcome, reason });
         expect(yield* fs.exists(worktree)).toBe(outcome === "kept");
@@ -3072,7 +3107,7 @@ describe("storage cleanup reports and local file policies", () => {
     ),
   );
   it.effect.each([
-    ["unchanged", "removed", "No commits beyond the project branch"],
+    ["unchanged", "kept", "Unpublished commits"],
     ["unmerged", "kept", "Has commits beyond the project branch"],
     ["detached", "kept", "Project branch is unavailable"],
     ["merged-only", "kept", "No remote is configured for merged-worktree cleanup"],
@@ -3086,6 +3121,7 @@ describe("storage cleanup reports and local file policies", () => {
             worktreeUnchanged: state !== "merged-only",
             worktreeOnMerge: true,
           });
+        yield* command(repo, ["update-ref", "-d", "refs/remotes/origin/main"]);
         yield* command(repo, ["branch", "-m", "main", "trunk"]);
         setThreads([shell({ branch: "feature", worktreePath: worktree, archivedAt: at(-DAY_MS) })]);
         if (state === "unmerged") {
@@ -3098,7 +3134,7 @@ describe("storage cleanup reports and local file policies", () => {
         expect(report.entries[0]).toMatchObject({ outcome, reason });
         expect(yield* fs.exists(worktree)).toBe(outcome === "kept");
         // A full status walks the whole checkout; only a removable worktree pays for it.
-        if (outcome === "kept") expect(statusCommands()).toBe(0);
+        if (state !== "unchanged") expect(statusCommands()).toBe(0);
         expect(
           (yield* command(repo, ["show-ref", "--verify", "refs/heads/feature"])).stdout,
         ).not.toBe("");
@@ -3106,7 +3142,7 @@ describe("storage cleanup reports and local file policies", () => {
     ),
   );
   it.effect.each(["thread", "subagent"] as const)(
-    "removes a settled %s worktree whose commits landed on the default branch by cherry-pick",
+    "keeps a settled %s worktree when a cherry-pick is the only publication evidence",
     (kind) =>
       runCleanupTest(
         Effect.gen(function* () {
@@ -3157,9 +3193,10 @@ describe("storage cleanup reports and local file policies", () => {
 
           const report = yield* fixture.service.runNow;
           expect(report.entries.find((entry) => entry.threadId === thread.id)).toMatchObject({
-            outcome: "removed",
+            outcome: "kept",
+            reason: "Unpublished commits",
           });
-          expect(yield* fs.exists(worktree)).toBe(false);
+          expect(yield* fs.exists(worktree)).toBe(true);
         }),
       ),
   );
@@ -3325,20 +3362,25 @@ describe("storage cleanup reports and local file policies", () => {
         }),
       ),
   );
-  it.live("reports git failures without aborting the remaining categories", () =>
+  it.live("keeps a locked worktree without aborting the remaining categories", () =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { service, worktree, command, enableFiles } = yield* cleanupFixture();
+        const { service, fs, worktree, command, enableFiles, setPolicy } = yield* cleanupFixture();
         enableFiles();
+        setPolicy("tracked-changes");
+        yield* fs.writeFileString(`${worktree}/notes.txt`, "local notes\n");
         yield* command(worktree, ["worktree", "lock", worktree]);
         const report = yield* service.runNow;
-        expect(report.entries[0]).toMatchObject({ outcome: "failed" });
-        expect(report.entries[0]?.reason).toContain("git worktree remove: fatal:");
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Git worktree is locked",
+        });
         expect(report.entries.map((entry) => entry.kind)).toEqual([
           "worktree",
           "browser-artifacts",
           "logs",
         ]);
+        expect(yield* fs.exists(`${worktree}/notes.txt`)).toBe(true);
       }),
     ),
   );
@@ -3361,6 +3403,7 @@ describe("storage cleanup reports and local file policies", () => {
           yield* fs.writeFileString(`${worktree}/${deepDir}/keep.txt`, "tracked\n");
           yield* command(worktree, ["add", `${deepDir}/keep.txt`]);
           yield* command(worktree, ["commit", "-m", "add deep tracked dir"]);
+          yield* command(worktree, ["update-ref", "refs/remotes/origin/feature", "HEAD"]);
           yield* Effect.forEach(
             Array.from({ length: 1_450 }, (_, index) => index),
             (index) =>
@@ -3402,6 +3445,7 @@ describe("storage cleanup reports and local file policies", () => {
           );
           yield* command(worktree, ["add", "pkgs"]);
           yield* command(worktree, ["commit", "-m", "add workspace packages"]);
+          yield* command(worktree, ["update-ref", "refs/remotes/origin/feature", "HEAD"]);
 
           const ignoredRelPath =
             platform === "win32" ? `${base}/pkg-129/.env` : `${base}/pkg-z"quoted"/.env`;
