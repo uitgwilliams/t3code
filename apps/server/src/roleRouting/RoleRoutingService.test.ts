@@ -5,13 +5,15 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "@effect/vitest";
-import { makeRoleRouting, type RoleRoutingCommand } from "./RoleRoutingService.ts";
+import { commandArgs, makeRoleRouting, type RoleRoutingCommand } from "./RoleRoutingService.ts";
 import {
   projectCatalog,
+  projectGaps,
   projectHistory,
   projectOptions,
   projectProviderAvailability,
   projectSnapshot,
+  projectTarget,
   serializeDraftConfig,
 } from "./roleRoutingProjection.ts";
 import { verifyRank } from "./roleRoutingRank.ts";
@@ -940,5 +942,680 @@ describe("RoleRoutingService", () => {
     expect(
       verifyRank(duplicate, { history: [{ ...row, file_sha256: digest(duplicate) }] }, 1700000000),
     ).toEqual({ status: "unavailable" });
+  });
+
+  const targetRouterFixture = {
+    schema: 1,
+    readOnly: true,
+    status: "available",
+    host: "server",
+    chartVersion: 1,
+    chartSha256: "abcdef01".repeat(8),
+    updatedAt: "2026-12-14T16:13:00Z",
+    invariants: ["Independent PR review excludes every authoring provider."],
+    decisions: [
+      {
+        id: "d-2026-12-14-astra-neon-orch",
+        decidedAt: "2026-12-14T16:13:00Z",
+        decidedBy: "graham",
+        channel: "desk-card",
+        summary: "Astra primary, Neon backup across Desk, project PMs, and schedule holders.",
+        supersedes: ["Staged Sol fallbacks"],
+      },
+    ],
+    scopes: {
+      desk: {
+        label: "Desk",
+        source: "target-desk",
+        roles: {
+          orchestrator: {
+            decisionStatus: "decided",
+            decisionId: "d-2026-12-14-astra-neon-orch",
+            rule: [
+              {
+                provider: "codex",
+                model: "gpt-6.3-astra",
+                effort: { min: "medium", default: "medium", max: "medium" },
+              },
+              {
+                provider: "gemini",
+                model: "@neon",
+                effort: { min: "high", default: "high", max: "high" },
+              },
+            ],
+            failover: {
+              triggerWeeklyPercent: 95,
+              backupUntilExhausted: true,
+              autoReturn: true,
+              returnMarginPercent: 10,
+              returnDwellSeconds: 300,
+            },
+            requiresGrant: "desk-astra-grant",
+            summary: "Astra (gpt-6.3-astra @medium) primary, Neon backup.",
+            blockerIds: [
+              "orch-routing-change",
+              "orch-codex-guard-exception",
+              "orch-desk-grant-neon-fallback",
+              "orch-live-canary",
+              "orch-graham-activation-card",
+            ],
+            trialIds: ["trial-astra-orchestrator-canary"],
+            notes: [],
+          },
+        },
+      },
+      project: {
+        label: "Projects",
+        source: "target-project-default",
+        roles: {
+          opencode_mechanical: {
+            decisionStatus: "decided",
+            decisionId: "d-2026-12-14-astra-neon-orch",
+            rule: [
+              { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", effort: "low" },
+            ],
+            summary: "DeepSeek Flash mechanical canary.",
+            blockerIds: [],
+            trialIds: [],
+            notes: [],
+          },
+        },
+      },
+    },
+    trials: [
+      {
+        id: "trial-astra-orchestrator-canary",
+        subject: "astra",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        effort: "medium",
+        role: "orchestrator",
+        scope: "desk",
+        trialKind: "canary",
+        decisionRule: {
+          ruleId: "astra-orchestrator-canary-v1",
+          summary: "Verified Desk, PM, and schedule-holder canaries plus bound approval.",
+          requiresGrahamDecision: true,
+          requiresReviewedPr: true,
+        },
+        ownerRepo: "tehss1/uit-router",
+        refs: [{ repo: "tehss1/uit-router", kind: "pr", number: 349, label: "uit-router#349" }],
+      },
+    ],
+    backlogItems: [
+      {
+        id: "backlog-kimi-three-author-hold",
+        kind: "change",
+        blockerKind: "engineering",
+        backlog: true,
+        ownerRepo: "tehss1/uit-router",
+        role: "reviewer",
+        text: "Harden all-3-authored PR gate hold before offering Kimi fallback.",
+      },
+    ],
+    futureExtraField: "ignored",
+  };
+
+  // Complete transitive-closure fixture: all 5 Astra->Neon blockers referenced by
+  // roleComparisons[0].blockerIds and orch-graham-activation-card.dependsOn are present.
+  const completeGapsRouterFixture = {
+    schema: 1,
+    readOnly: true,
+    status: "available",
+    degraded: false,
+    host: "server",
+    evaluatedAt: "2026-12-14T16:15:00Z",
+    scope: "project",
+    liveRevision: 7,
+    liveConfigStatus: "ok",
+    chartVersion: 1,
+    chartSha256: "abcdef01".repeat(8),
+    summary: {
+      matches: 0,
+      gaps: 0,
+      staged: 0,
+      trialRoles: 0,
+      blocked: 1,
+      unknown: 0,
+      activeTrials: 1,
+      openItems: 5,
+      needsGrahamCount: 1,
+    },
+    roleComparisons: [
+      {
+        id: "cmp:desk:orchestrator",
+        scope: "desk",
+        role: "orchestrator",
+        status: "blocked",
+        liveSummary: "role-table (current preset; Desk grant absent)",
+        targetSummary: "Astra (gpt-6.3-astra @medium) primary, Neon backup.",
+        decisionStatus: "decided",
+        decisionId: "d-2026-12-14-astra-neon-orch",
+        blockerIds: [
+          "orch-routing-change",
+          "orch-codex-guard-exception",
+          "orch-desk-grant-neon-fallback",
+          "orch-live-canary",
+          "orch-graham-activation-card",
+        ],
+        trialIds: ["trial-astra-orchestrator-canary"],
+        error: null,
+      },
+    ],
+    items: [
+      {
+        id: "orch-routing-change",
+        kind: "blocker",
+        status: "blocked",
+        text: "Reviewed routing and failover change for Astra @medium primary, Neon backup.",
+        blockerKind: "engineering",
+        backlog: false,
+        ownerRepo: "tehss1/uit-router",
+        scope: "project",
+        role: "orchestrator",
+        dependsOn: [],
+        refs: [],
+        deskCard: null,
+        trialId: null,
+        evidence: null,
+      },
+      {
+        id: "orch-codex-guard-exception",
+        kind: "blocker",
+        status: "blocked",
+        text: "Scoped codex-not-orchestrator guard exception for Astra @medium.",
+        blockerKind: "engineering",
+        backlog: false,
+        ownerRepo: "tehss1/uit-router",
+        scope: "project",
+        role: "orchestrator",
+        dependsOn: [],
+        refs: [],
+        deskCard: null,
+        trialId: null,
+        evidence: null,
+      },
+      {
+        id: "orch-desk-grant-neon-fallback",
+        kind: "blocker",
+        status: "blocked",
+        text: "Update Desk Astra grant/native path to bind Neon backup.",
+        blockerKind: "engineering",
+        backlog: false,
+        ownerRepo: "tehss1/uit-router",
+        scope: "desk",
+        role: "orchestrator",
+        dependsOn: [],
+        refs: [{ repo: "tehss1/uit-router", kind: "pr", number: 349, label: "uit-router#349" }],
+        deskCard: null,
+        trialId: null,
+        evidence: null,
+      },
+      {
+        id: "orch-live-canary",
+        kind: "trial",
+        status: "blocked",
+        text: "Verified live canary across Desk, PM, and schedule holder.",
+        blockerKind: "trial-pending",
+        backlog: false,
+        ownerRepo: "tehss1/uit-router",
+        scope: "project",
+        role: "orchestrator",
+        dependsOn: [
+          "orch-routing-change",
+          "orch-codex-guard-exception",
+          "orch-desk-grant-neon-fallback",
+        ],
+        refs: [],
+        deskCard: null,
+        trialId: "trial-astra-orchestrator-canary",
+        evidence: {
+          status: "missing",
+          routeMatchesTarget: false,
+          activationCard: null,
+          canary: {
+            status: "absent",
+            trialId: "trial-astra-orchestrator-canary",
+            observed: 0,
+            required: 3,
+            verifiedReceipts: [],
+          },
+          reason: "no-bound-activation-card-or-canary",
+        },
+      },
+      {
+        id: "orch-graham-activation-card",
+        kind: "blocker",
+        status: "blocked",
+        text: "Graham bound activation approval and verified canary evidence required.",
+        blockerKind: "needs-graham-decision",
+        backlog: false,
+        ownerRepo: "tehss1/uit-gwserver-setup",
+        scope: "project",
+        role: "orchestrator",
+        dependsOn: [
+          "orch-routing-change",
+          "orch-codex-guard-exception",
+          "orch-desk-grant-neon-fallback",
+          "orch-live-canary",
+        ],
+        refs: [],
+        deskCard: {
+          state: "none-open",
+          itemId: null,
+          deskThreadId: null,
+          label: "Awaiting Desk card",
+        },
+        trialId: "trial-astra-orchestrator-canary",
+        evidence: {
+          status: "missing",
+          routeMatchesTarget: false,
+          activationCard: {
+            status: "absent",
+            auditId: null,
+            actorKind: null,
+            transportClass: null,
+            opSha256Prefix: null,
+            configRevision: null,
+            approvedAt: null,
+          },
+          canary: {
+            status: "absent",
+            trialId: "trial-astra-orchestrator-canary",
+            observed: 0,
+            required: 3,
+            verifiedReceipts: [],
+          },
+          reason: "no-bound-activation-card-or-canary",
+        },
+      },
+    ],
+    trials: [
+      {
+        id: "trial-astra-orchestrator-canary",
+        subject: "astra",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        effort: "medium",
+        role: "orchestrator",
+        scope: "desk",
+        trialKind: "canary",
+        status: "blocked",
+        summary: "Desk Astra grant absent; 0/3 verified canaries.",
+        evidence: {
+          status: "ok",
+          grantState: "absent",
+          grantFallbackTarget: null,
+          verifiedRuns: 0,
+          catalogAdvertised: true,
+          quotaState: "available",
+          notes: [],
+        },
+        sampleSize: {
+          observed: 0,
+          required: 3,
+          unit: "verified-canaries",
+          breakdown: {
+            desk: { observed: 0, required: 1 },
+            projectPm: { observed: 0, required: 1 },
+            scheduleHolder: { observed: 0, required: 1 },
+          },
+        },
+        decisionRule: {
+          ruleId: "astra-orchestrator-canary-v1",
+          summary: "Verified Desk, PM, and schedule-holder canaries plus bound approval.",
+          requiresGrahamDecision: true,
+          requiresReviewedPr: true,
+        },
+        ownerRepo: "tehss1/uit-router",
+        refs: [{ repo: "tehss1/uit-router", kind: "pr", number: 349, label: "uit-router#349" }],
+      },
+    ],
+    sources: {
+      "roles-config": { status: "ok", note: null },
+      "target-chart": { status: "ok", note: null },
+      "cached-quota": { status: "ok", note: null },
+    },
+  };
+
+  it("builds fixed argv for target and gaps and rejects invalid scopes", () => {
+    expect(commandArgs({ kind: "target" })).toEqual(["uit-roles", "target", "--json"]);
+    expect(commandArgs({ kind: "gaps" })).toEqual(["uit-roles", "gaps", "--json"]);
+    expect(commandArgs({ kind: "gaps", scope: "project" })).toEqual([
+      "uit-roles",
+      "gaps",
+      "--scope",
+      "project",
+      "--json",
+    ]);
+    expect(commandArgs({ kind: "gaps", scope: "--bad-flag" })).toBeNull();
+  });
+
+  it.effect(
+    "gates target and gaps on capabilities, keeps capability probes on a 60s TTL, and never caches catalog, availability, target, or gaps",
+    () =>
+      Effect.gen(function* () {
+        let targetCalls = 0;
+        let gapsCalls = 0;
+        const serviceWithoutCaps = yield* makeRoleRouting("/missing-roles-fixtures", (command) =>
+          Effect.sync(() => {
+            if (command.kind === "capabilities") {
+              return { exitCode: 0, stdout: { schema: 1, capabilities: ["show-read-only"] } };
+            }
+            if (command.kind === "snapshot") return { exitCode: 0, stdout: show };
+            if (command.kind === "target") {
+              targetCalls += 1;
+              return { exitCode: 0, stdout: targetRouterFixture };
+            }
+            if (command.kind === "gaps") {
+              gapsCalls += 1;
+              return { exitCode: 0, stdout: completeGapsRouterFixture };
+            }
+            return null;
+          }),
+        );
+        const gated = yield* serviceWithoutCaps.read({ include: ["target", "gaps"] });
+        expect(targetCalls).toBe(0);
+        expect(gapsCalls).toBe(0);
+        expect(gated.snapshot.status).toBe("available");
+        expect(gated.target).toEqual({ status: "unavailable", reason: "router-gap-target" });
+        expect(gated.gaps).toEqual({ status: "unavailable", reason: "router-gap-gaps" });
+
+        // Support probes (service.capabilities) keep a 60s TTL, while catalog, provider
+        // availability, target, and gaps are read fresh on every request — including right
+        // after a successful write without advancing the clock.
+        let capabilityProbeCalls = 0;
+        let catalogCalls = 0;
+        let revision = 6;
+        let codexAvailability: "available" | "unavailable" = "available";
+        let codexFrontierModel = "gpt-6-astra";
+        const freshService = yield* makeRoleRouting(
+          "/missing-roles-fixtures",
+          (command) =>
+            Effect.sync(() => {
+              if (command.kind === "capabilities") {
+                capabilityProbeCalls += 1;
+                return {
+                  exitCode: 0,
+                  stdout: {
+                    schema: 1,
+                    capabilities: ["show-read-only", "catalog-options", "plan", "target", "gaps"],
+                  },
+                };
+              }
+              if (command.kind === "snapshot") {
+                return { exitCode: 0, stdout: { ...show, revision } };
+              }
+              if (command.kind === "catalog") {
+                catalogCalls += 1;
+                return {
+                  exitCode: 0,
+                  stdout: {
+                    ...catalogWithAvailability,
+                    tiers: {
+                      ...catalogWithAvailability.tiers,
+                      codex: {
+                        ...catalogWithAvailability.tiers.codex,
+                        frontier: codexFrontierModel,
+                      },
+                    },
+                    availability: {
+                      ...catalogWithAvailability.availability,
+                      codex: {
+                        availability: codexAvailability,
+                        availabilityNote:
+                          codexAvailability === "unavailable" ? "model-pool-full" : null,
+                      },
+                    },
+                  },
+                };
+              }
+              if (command.kind === "target") {
+                targetCalls += 1;
+                return { exitCode: 0, stdout: targetRouterFixture };
+              }
+              if (command.kind === "gaps") {
+                gapsCalls += 1;
+                return {
+                  exitCode: 0,
+                  stdout: { ...completeGapsRouterFixture, liveRevision: revision },
+                };
+              }
+              return null;
+            }),
+          async () => {
+            revision = 7;
+            codexAvailability = "unavailable";
+            codexFrontierModel = "gpt-6.1-astra";
+            return { exitCode: 0, stdout: { revision: 7 } };
+          },
+        );
+
+        // Capability probe stays cached for 60s
+        yield* freshService.capabilities;
+        yield* freshService.capabilities;
+        expect(capabilityProbeCalls).toBe(1);
+        expect(catalogCalls).toBe(1);
+
+        // Consecutive reads without advancing the clock return fresh catalog and availability
+        const firstRead = yield* freshService.read({});
+        expect(
+          firstRead.catalog?.find(
+            (entry) => entry.provider === "codex" && entry.tier === "frontier",
+          )?.model,
+        ).toBe("gpt-6-astra");
+        expect(
+          firstRead.providerAvailability?.find((entry) => entry.provider === "codex")?.availability,
+        ).toBe("available");
+
+        codexAvailability = "unavailable";
+        const secondRead = yield* freshService.read({});
+        expect(catalogCalls).toBe(3);
+        const secondCodexAvailability = secondRead.providerAvailability?.find(
+          (entry) => entry.provider === "codex",
+        );
+        expect(secondCodexAvailability?.availability).toBe("unavailable");
+        expect(secondCodexAvailability?.availabilityNote).toBe("model-pool-full");
+
+        // Post-write read without advancing the clock returns fresh catalog, availability, and revision
+        codexAvailability = "available";
+        const writeResult = yield* freshService.setPreset(presetInput).pipe(owner);
+        expect(writeResult).toEqual({ revision: 7 });
+        const postWriteRead = yield* freshService.read({});
+        expect(postWriteRead.snapshot.status).toBe("available");
+        if (postWriteRead.snapshot.status === "available") {
+          expect(postWriteRead.snapshot.revision).toBe(7);
+        }
+        expect(
+          postWriteRead.catalog?.find(
+            (entry) => entry.provider === "codex" && entry.tier === "frontier",
+          )?.model,
+        ).toBe("gpt-6.1-astra");
+        expect(
+          postWriteRead.providerAvailability?.find((entry) => entry.provider === "codex")
+            ?.availability,
+        ).toBe("unavailable");
+
+        // Target and gaps are never cached
+        yield* freshService.read({ include: ["target"] });
+        yield* freshService.read({ include: ["target"] });
+        expect(targetCalls).toBe(2);
+
+        const gapsRead1 = yield* freshService.read({ include: ["gaps"] });
+        const gapsRead2 = yield* freshService.read({ include: ["gaps"] });
+        expect(gapsCalls).toBe(2);
+        expect(gapsRead1.gaps?.status).toBe("available");
+        expect(gapsRead2.gaps?.status).toBe("available");
+
+        // Capability probe refreshes after 60s
+        const probesBeforeExpiry = capabilityProbeCalls;
+        yield* TestClock.adjust("60 seconds");
+        yield* freshService.capabilities;
+        expect(capabilityProbeCalls).toBe(probesBeforeExpiry + 1);
+      }),
+  );
+
+  it("projects exit-0 unavailable envelopes, partial gaps, revision rules, ISO timestamps, and 200-char board scopes", () => {
+    expect(
+      projectTarget({
+        exitCode: 0,
+        stdout: {
+          schema: 1,
+          readOnly: true,
+          status: "unavailable",
+          error: "roles-target-unavailable",
+          detail: "Canonical target chart is missing or failed validation.",
+        },
+      }),
+    ).toEqual({
+      status: "unavailable",
+      reason: "roles-target-unavailable",
+      detail: "Canonical target chart is missing or failed validation.",
+    });
+    expect(projectTarget(null)).toEqual({ status: "unavailable", reason: "command-failed" });
+    expect(
+      projectGaps({
+        exitCode: 0,
+        stdout: {
+          schema: 1,
+          readOnly: true,
+          status: "unavailable",
+          error: "roles-state-unreadable",
+          detail: "Live config unreadable.",
+        },
+      }),
+    ).toEqual({
+      status: "unavailable",
+      reason: "roles-state-unreadable",
+      detail: "Live config unreadable.",
+    });
+
+    // All five Astra-to-Neon blockers remain wired from roleComparisons to items.
+    const fullGaps = projectGaps({ exitCode: 0, stdout: completeGapsRouterFixture });
+    expect(fullGaps.status).toBe("available");
+    if (fullGaps.status === "available") {
+      const itemIds = new Set(fullGaps.items.map((item) => item.id));
+      for (const cmp of fullGaps.roleComparisons) {
+        for (const blockerId of cmp.blockerIds) {
+          expect(itemIds.has(blockerId)).toBe(true);
+        }
+      }
+      expect(itemIds.size).toBe(5);
+    }
+
+    // Missing revision key is invalid, while explicit null stays allowed for unreadable revision.
+    const { liveRevision: _omitted, ...withoutRevision } = completeGapsRouterFixture;
+    expect(projectGaps({ exitCode: 0, stdout: withoutRevision })).toEqual({
+      status: "unavailable",
+      reason: "invalid-response",
+    });
+    const explicitNullRevision = projectGaps({
+      exitCode: 0,
+      stdout: { ...withoutRevision, liveRevision: null, liveConfigStatus: "unreadable" },
+    });
+    expect(explicitNullRevision.status).toBe("available");
+    if (explicitNullRevision.status === "available") {
+      expect(explicitNullRevision.liveRevision).toBeNull();
+    }
+
+    // Snake_case live_revision and explicit-offset ISO timestamps are accepted.
+    const partial = projectGaps({
+      exitCode: 0,
+      stdout: {
+        ...withoutRevision,
+        status: "partial",
+        degraded: true,
+        evaluatedAt: "2026-12-14T11:15:00-05:00",
+        live_revision: 9,
+        sources: {
+          ...completeGapsRouterFixture.sources,
+          "cached-quota": { status: "unavailable", note: "stale" },
+        },
+      },
+    });
+    expect(partial.status).toBe("partial");
+    if (partial.status === "partial") {
+      expect(partial.degraded).toBe(true);
+      expect(partial.liveRevision).toBe(9);
+      expect(partial.evaluatedAtEt).toContain("Dec 14, 2026");
+    }
+
+    // Non-ISO timestamps, offset-less ISO timestamps, and impossible calendar dates are rejected.
+    for (const invalidTimestamp of [
+      "Dec 14, 2026",
+      "2026-12-14T16:15:00",
+      "2026-02-30T12:00:00Z",
+    ]) {
+      expect(
+        projectGaps({
+          exitCode: 0,
+          stdout: { ...completeGapsRouterFixture, evaluatedAt: invalidTimestamp },
+        }),
+      ).toEqual({ status: "unavailable", reason: "invalid-response" });
+      expect(
+        projectTarget({
+          exitCode: 0,
+          stdout: { ...targetRouterFixture, updatedAt: invalidTimestamp },
+        }),
+      ).toEqual({ status: "unavailable", reason: "invalid-response" });
+    }
+
+    // 200-character board scopes decode in both scoped and global Remaining responses.
+    const longBoardScope = `project:${"b".repeat(200)}`;
+    const longComparisonId = `cmp:${longBoardScope}:alternate_reviewer`;
+    const scopedLong = projectGaps({
+      exitCode: 0,
+      stdout: {
+        ...completeGapsRouterFixture,
+        scope: longBoardScope,
+        roleComparisons: [
+          {
+            ...completeGapsRouterFixture.roleComparisons[0]!,
+            id: longComparisonId,
+            scope: longBoardScope,
+            role: "alternate_reviewer",
+          },
+        ],
+        items: [
+          {
+            ...completeGapsRouterFixture.items[0]!,
+            scope: longBoardScope,
+          },
+        ],
+        trials: [
+          {
+            ...completeGapsRouterFixture.trials[0]!,
+            scope: longBoardScope,
+          },
+        ],
+      },
+    });
+    expect(scopedLong.status).toBe("available");
+    if (scopedLong.status === "available") {
+      expect(scopedLong.roleComparisons[0]?.id).toBe(longComparisonId);
+      expect(scopedLong.roleComparisons[0]?.scope).toBe(longBoardScope);
+    }
+
+    const { scope: _scopeOmitted, ...globalWithoutScope } = completeGapsRouterFixture;
+    const globalLong = projectGaps({
+      exitCode: 0,
+      stdout: {
+        ...globalWithoutScope,
+        roleComparisons: [
+          completeGapsRouterFixture.roleComparisons[0]!,
+          {
+            ...completeGapsRouterFixture.roleComparisons[0]!,
+            id: longComparisonId,
+            scope: longBoardScope,
+            role: "alternate_reviewer",
+          },
+        ],
+      },
+    });
+    expect(globalLong.status).toBe("available");
+    if (globalLong.status === "available") {
+      expect(globalLong.roleComparisons[1]?.id).toBe(longComparisonId);
+      expect(globalLong.roleComparisons[1]?.scope).toBe(longBoardScope);
+    }
   });
 });

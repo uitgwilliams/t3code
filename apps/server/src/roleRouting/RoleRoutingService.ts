@@ -28,11 +28,13 @@ import * as Schema from "effect/Schema";
 import {
   projectBindings,
   projectCatalog,
+  projectGaps,
   projectHistory,
   projectLadders,
   projectOptions,
   projectProviderAvailability,
   projectSnapshot,
+  projectTarget,
   projectValidateDraft,
   record,
   routerRule,
@@ -47,7 +49,7 @@ import {
   type RoleRoutingCommandOutput,
 } from "./roleRoutingAuthority.ts";
 
-type Capabilities = typeof RoleRoutingCapabilities.Type;
+type Capabilities = RoleRoutingCapabilities;
 export type RoleRoutingCommand =
   | { readonly kind: "capabilities" }
   | { readonly kind: "snapshot" }
@@ -60,7 +62,9 @@ export type RoleRoutingCommand =
   | { readonly kind: "catalog"; readonly withAvailability: boolean }
   | { readonly kind: "ladders" }
   | { readonly kind: "options"; readonly scope: string }
-  | { readonly kind: "validate-draft"; readonly payload: string };
+  | { readonly kind: "validate-draft"; readonly payload: string }
+  | { readonly kind: "target" }
+  | { readonly kind: "gaps"; readonly scope?: string };
 
 const DRAFT_CONFIG_LIMIT_BYTES = 16 * 1024;
 const COMMAND_TIMEOUT_MS = 2500;
@@ -97,7 +101,7 @@ function revisionConflict(output: RoleRoutingCommandOutput) {
   });
 }
 
-function commandArgs(command: RoleRoutingCommand): readonly [string, ...string[]] | null {
+export function commandArgs(command: RoleRoutingCommand): readonly [string, ...string[]] | null {
   switch (command.kind) {
     case "capabilities":
       return ["uit-roles", "capabilities", "--json"];
@@ -127,6 +131,14 @@ function commandArgs(command: RoleRoutingCommand): readonly [string, ...string[]
         : null;
     case "validate-draft":
       return ["uit-roles", "validate", "--draft", "--json"];
+    case "target":
+      return ["uit-roles", "target", "--json"];
+    case "gaps":
+      return command.scope !== undefined
+        ? validScopeId(command.scope)
+          ? ["uit-roles", "gaps", "--scope", command.scope, "--json"]
+          : null
+        : ["uit-roles", "gaps", "--json"];
   }
 }
 
@@ -344,6 +356,8 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
       catalogOptions: list?.includes("catalog-options") ?? false,
       plan: list?.includes("plan") ?? false,
       bindings: list?.includes("bindings-read-only") ?? false,
+      targetRead: list?.includes("target") ?? false,
+      gapsRead: list?.includes("gaps") ?? false,
     };
     if (list !== null) {
       const now = yield* Clock.currentTimeMillis;
@@ -354,13 +368,15 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
     }
     return result;
   });
-  const readCatalog = (withAvailability: boolean) =>
-    runJson({ kind: "catalog", withAvailability }).pipe(
-      Effect.map((value) => ({
-        catalog: projectCatalog(value),
-        providerAvailability: withAvailability ? projectProviderAvailability(value) : null,
-      })),
-    );
+  const readCatalog = Effect.fn("RoleRoutingService.readCatalog")(function* (
+    withAvailability: boolean,
+  ) {
+    const value = yield* runJson({ kind: "catalog", withAvailability });
+    return {
+      catalog: projectCatalog(value),
+      providerAvailability: withAvailability ? projectProviderAvailability(value) : null,
+    };
+  });
   const readOptions = (scope: string) =>
     runJson({ kind: "options", scope }).pipe(Effect.map((value) => projectOptions(value, scope)));
   const capabilityProbe = Effect.gen(function* () {
@@ -377,7 +393,12 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
         { concurrency: "unbounded" },
       );
     return {
-      read: routerCaps.snapshotRead || history !== null || catalogResult.catalog !== null,
+      read:
+        routerCaps.snapshotRead ||
+        history !== null ||
+        catalogResult.catalog !== null ||
+        routerCaps.targetRead ||
+        routerCaps.gapsRead,
       snapshotRead: routerCaps.snapshotRead,
       historyRead: history !== null,
       boardDiscovery: boardMetadata !== null,
@@ -386,6 +407,8 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
       quotaTelemetry: routerCaps.catalogOptions && catalogResult.providerAvailability !== null,
       optionsRead: routerCaps.catalogOptions,
       draftValidation: routerCaps.catalogOptions,
+      targetRead: routerCaps.targetRead,
+      gapsRead: routerCaps.gapsRead,
     };
   });
   const capabilities = yield* Effect.cachedWithTTL(capabilityProbe, "1 minute");
@@ -403,8 +426,15 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
   const read = Effect.fn("RoleRoutingService.read")(function* (input: RoleRoutingInput) {
     const routerCaps = yield* readRouterCapabilities;
     const requestedScope = input.scope;
+    const includeTarget = input.include?.includes("target") ?? false;
+    const includeGaps = input.include?.includes("gaps") ?? false;
+    // Target and Remaining requests must skip catalog, options, and bindings so they never
+    // reach SQLite, journalctl, or pick-ledger locks.
+    const skipLiveFanout = includeTarget || includeGaps;
     const prefetchGeneralOptions =
-      routerCaps.catalogOptions && (requestedScope === undefined || requestedScope === "general");
+      !skipLiveFanout &&
+      routerCaps.catalogOptions &&
+      (requestedScope === undefined || requestedScope === "general");
     const [
       active,
       history,
@@ -414,23 +444,40 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
       ranking,
       generalOptions,
       bindings,
+      target,
+      gaps,
     ] = yield* Effect.all(
       [
         readSnapshot(routerCaps.snapshotRead),
         runJson({ kind: "history" }).pipe(Effect.map(projectHistory)),
-        readCatalog(routerCaps.catalogOptions),
+        skipLiveFanout
+          ? Effect.succeed({ catalog: null, providerAvailability: null })
+          : readCatalog(routerCaps.catalogOptions),
         runJson({ kind: "ladders" }).pipe(Effect.map(projectLadders)),
         providers,
         rank(),
         prefetchGeneralOptions ? readOptions("general") : Effect.succeed(null),
-        routerCaps.bindings
+        !skipLiveFanout && routerCaps.bindings
           ? runJson({ kind: "bindings" }).pipe(Effect.map(projectBindings))
           : Effect.undefined,
+        !includeTarget
+          ? Effect.undefined
+          : !routerCaps.targetRead
+            ? Effect.succeed({ status: "unavailable", reason: "router-gap-target" } as const)
+            : readCommand({ kind: "target" }).pipe(Effect.map(projectTarget)),
+        !includeGaps
+          ? Effect.undefined
+          : !routerCaps.gapsRead
+            ? Effect.succeed({ status: "unavailable", reason: "router-gap-gaps" } as const)
+            : readCommand({
+                kind: "gaps",
+                ...(requestedScope !== undefined ? { scope: requestedScope } : {}),
+              }).pipe(Effect.map(projectGaps)),
       ],
       { concurrency: "unbounded" },
     );
     let options: RoleRoutingView["options"] = generalOptions;
-    if (routerCaps.catalogOptions && !prefetchGeneralOptions) {
+    if (!skipLiveFanout && routerCaps.catalogOptions && !prefetchGeneralOptions) {
       const targetScope =
         active.status === "available"
           ? requestedScope && active.scopes.some((scope) => scope.id === requestedScope)
@@ -483,6 +530,8 @@ export const makeRoleRouting = Effect.fn("RoleRoutingService.make")(function* (
       ladders,
       providerSwitches,
       rank: ranking,
+      ...(target === undefined ? {} : { target }),
+      ...(gaps === undefined ? {} : { gaps }),
     };
   });
   const validateDraft = Effect.fn("RoleRoutingService.validateDraft")(function* (

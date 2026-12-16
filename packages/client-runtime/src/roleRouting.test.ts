@@ -1,6 +1,33 @@
-import { type RoleRoutingScope, type RoleRoutingView } from "@t3tools/contracts";
+import {
+  AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
+  EnvironmentId,
+  WS_METHODS,
+  type AuthSessionState,
+  type RoleRoutingGapsSection,
+  type RoleRoutingScope,
+  type RoleRoutingView,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import { mFallback } from "gt-i18n";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  PrimaryConnectionTarget,
+  type PreparedConnection,
+} from "./connection/model.ts";
+import { EnvironmentRegistry } from "./connection/registry.ts";
+import { EnvironmentSupervisor } from "./connection/supervisor.ts";
+import * as Persistence from "./platform/persistence.ts";
+import * as RpcHttp from "./rpc/http.ts";
+import type { RpcSession } from "./rpc/session.ts";
+import { createServerEnvironmentAtoms } from "./state/server.ts";
+import { createEnvironmentSessionAtoms } from "./state/session.ts";
 import {
   activeRouterGaps,
   buildValidateDraftInput,
@@ -9,11 +36,15 @@ import {
   formatStrategyRequirement,
   formatValidationError,
   initialRoleDraft,
+  isRoleRoutingGapsCompleteMatch,
+  isRoleRoutingGapsStale,
   openCodeJobs,
   providerAvailabilityBadges,
   resolveRoleRoutingCache,
   roleEligibleOptions,
+  roleRoutingUnhealthySources,
   rolesCatalog,
+  shouldShowStaticRouterGaps,
 } from "./roleRouting.ts";
 
 const t = mFallback;
@@ -368,4 +399,427 @@ describe("roleRouting presentation and draft helpers", () => {
       { id: "opencode_standard", targets: [] },
     ]);
   });
+
+  it("enforces strict complete-match gating, stale-after-write detection, and static disclosure replacement", () => {
+    const completeMatchGaps: Extract<RoleRoutingGapsSection, { status: "available" }> = {
+      status: "available",
+      degraded: false,
+      evaluatedAtEt: "Dec 14, 2026, 11:15:00 AM EST",
+      liveRevision: 6,
+      liveConfigStatus: "ok",
+      chartVersion: 1,
+      chartSha256Prefix: "abcdef01",
+      summary: {
+        matches: 1,
+        gaps: 0,
+        staged: 0,
+        trialRoles: 0,
+        blocked: 0,
+        unknown: 0,
+        activeTrials: 0,
+        openItems: 0,
+        needsGrahamCount: 0,
+      },
+      roleComparisons: [
+        {
+          id: "cmp:general:orchestrator",
+          scope: "general",
+          role: "orchestrator",
+          status: "match",
+          liveSummary: "role-table",
+          targetSummary: "role-table",
+          decisionStatus: "decided",
+          decisionId: "d-2026-12-14-general-most-room",
+          blockerIds: [],
+          trialIds: [],
+          error: null,
+        },
+      ],
+      items: [],
+      trials: [],
+      sources: {
+        "roles-config": { status: "ok", note: null },
+        "desk-astra-grant": { status: "absent", note: "not-issued" },
+      },
+    };
+
+    expect(isRoleRoutingGapsCompleteMatch(completeMatchGaps)).toBe(true);
+    expect(isRoleRoutingGapsCompleteMatch(undefined)).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        status: "partial",
+        degraded: true,
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        summary: { ...completeMatchGaps.summary, unknown: 1 },
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        summary: { ...completeMatchGaps.summary, activeTrials: 1 },
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        summary: { ...completeMatchGaps.summary, gaps: 1 },
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        sources: {
+          ...completeMatchGaps.sources,
+          "cached-quota": { status: "unavailable", note: "stale" },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        sources: {
+          ...completeMatchGaps.sources,
+          "pick-ledger": { status: "truncated", note: "tail-capped" },
+        },
+      }),
+    ).toBe(false);
+    // Counters saying zero open/unknown/gaps must not override row-level status or comparison errors.
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        items: [
+          {
+            id: "unknown-item-contradicting-summary",
+            kind: "blocker",
+            status: "unknown",
+            text: "Unknown blocker despite zero counters.",
+            blockerKind: null,
+            backlog: false,
+            ownerRepo: null,
+            scope: "general",
+            role: "orchestrator",
+            dependsOn: [],
+            refs: [],
+            deskCard: null,
+            trialId: null,
+            evidence: null,
+          },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        trials: [
+          {
+            id: "trial-contradicting-summary",
+            subject: "astra",
+            provider: "codex",
+            model: "gpt-6.3-astra",
+            effort: "medium",
+            role: "orchestrator",
+            scope: "general",
+            trialKind: "canary",
+            status: "trial",
+            summary: "Active trial despite zero counters.",
+            evidence: { status: "ok", notes: [] },
+            sampleSize: null,
+            decisionRule: {
+              ruleId: "rule-1",
+              summary: "Needs canary.",
+              requiresGrahamDecision: false,
+              requiresReviewedPr: false,
+            },
+            ownerRepo: "tehss1/uit-router",
+            refs: [],
+          },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        roleComparisons: [{ ...completeMatchGaps.roleComparisons[0]!, status: "unknown" }],
+      }),
+    ).toBe(false);
+    expect(
+      isRoleRoutingGapsCompleteMatch({
+        ...completeMatchGaps,
+        roleComparisons: [
+          { ...completeMatchGaps.roleComparisons[0]!, status: "match", error: "eval-error" },
+        ],
+      }),
+    ).toBe(false);
+
+    expect(
+      roleRoutingUnhealthySources({
+        ...completeMatchGaps,
+        status: "partial",
+        degraded: true,
+        sources: {
+          "roles-config": { status: "ok", note: null },
+          "cached-quota": { status: "unavailable", note: "stale" },
+          "pick-ledger": { status: "truncated", note: "tail-capped" },
+        },
+      }),
+    ).toEqual([
+      { name: "cached-quota", status: "unavailable", note: "stale" },
+      { name: "pick-ledger", status: "truncated", note: "tail-capped" },
+    ]);
+
+    expect(isRoleRoutingGapsStale(r1View.snapshot, completeMatchGaps)).toEqual({
+      stale: false,
+      gapsRevision: 6,
+      liveRevision: 6,
+    });
+    expect(
+      isRoleRoutingGapsStale(r1View.snapshot, { ...completeMatchGaps, liveRevision: 5 }),
+    ).toEqual({
+      stale: true,
+      gapsRevision: 5,
+      liveRevision: 6,
+    });
+
+    expect(shouldShowStaticRouterGaps(undefined)).toBe(true);
+    expect(
+      shouldShowStaticRouterGaps({
+        read: true,
+        snapshotRead: true,
+        historyRead: true,
+        boardDiscovery: true,
+        providerSwitches: true,
+        rankMetadata: false,
+        quotaTelemetry: false,
+        gapsRead: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowStaticRouterGaps({
+        read: true,
+        snapshotRead: true,
+        historyRead: true,
+        boardDiscovery: true,
+        providerSwitches: true,
+        rankMetadata: false,
+        quotaTelemetry: false,
+        gapsRead: true,
+      }),
+    ).toBe(false);
+  });
+
+  it.effect(
+    "refreshes mounted Remaining queries only for the written environment while keeping inactive queries lazy",
+    () =>
+      Effect.gen(function* () {
+        const envA = EnvironmentId.make("roles-env-a");
+        const envB = EnvironmentId.make("roles-env-b");
+        const registry = AtomRegistry.make();
+        yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+
+        const grantWrite: AuthSessionState = {
+          authenticated: true,
+          auth: {
+            policy: "remote-reachable",
+            bootstrapMethods: [],
+            sessionMethods: [],
+            sessionCookieName: "test",
+          },
+          scopes: [AuthOrchestrationReadScope, AuthProvidersManageScope],
+          permissions: [AuthOrchestrationReadScope, AuthProvidersManageScope],
+          roleRoutingWrite: true,
+        };
+
+        const revisions = new Map<EnvironmentId, number>([
+          [envA, 6],
+          [envB, 10],
+        ]);
+        const gapsCalls: Array<{ readonly environmentId: EnvironmentId; readonly scope?: string }> =
+          [];
+
+        const makeSupervisor = (environmentId: EnvironmentId) =>
+          Effect.gen(function* () {
+            const target = new PrimaryConnectionTarget({
+              environmentId,
+              label: environmentId,
+              httpBaseUrl: `https://${environmentId}.example.test`,
+              wsBaseUrl: `wss://${environmentId}.example.test`,
+            });
+            const prepared: PreparedConnection = {
+              environmentId,
+              label: environmentId,
+              httpBaseUrl: `https://${environmentId}.example.test`,
+              socketUrl: `wss://${environmentId}.example.test/ws`,
+              httpAuthorization: { _tag: "Bearer", token: "test-token" },
+              target,
+            };
+            const client = {
+              [WS_METHODS.roleRoutingGetView]: (input: {
+                readonly scope?: string;
+                readonly include?: ReadonlyArray<string>;
+              }) =>
+                Effect.sync(() => {
+                  if (input.include?.includes("gaps")) {
+                    gapsCalls.push({
+                      environmentId,
+                      ...(input.scope === undefined ? {} : { scope: input.scope }),
+                    });
+                  }
+                  const liveRevision = revisions.get(environmentId) ?? 0;
+                  return {
+                    ...r1View,
+                    gaps: {
+                      status: "available" as const,
+                      degraded: false as const,
+                      evaluatedAtEt: "Dec 14, 2026, 11:15:00 AM EST",
+                      liveRevision,
+                      liveConfigStatus: "ok",
+                      chartVersion: 1,
+                      chartSha256Prefix: "abcdef01",
+                      summary: {
+                        matches: 1,
+                        gaps: 0,
+                        staged: 0,
+                        trialRoles: 0,
+                        blocked: 0,
+                        unknown: 0,
+                        activeTrials: 0,
+                        openItems: 0,
+                        needsGrahamCount: 0,
+                      },
+                      roleComparisons: [
+                        {
+                          id: "cmp:general:orchestrator",
+                          scope: "general",
+                          role: "orchestrator",
+                          status: "match" as const,
+                          liveSummary: "role-table",
+                          targetSummary: "role-table",
+                          decisionStatus: "decided" as const,
+                          decisionId: "d-1",
+                          blockerIds: [],
+                          trialIds: [],
+                          error: null,
+                        },
+                      ],
+                      items: [],
+                      trials: [],
+                      sources: { "roles-config": { status: "ok" as const, note: null } },
+                    },
+                  };
+                }),
+              [WS_METHODS.roleRoutingSetPreset]: () =>
+                Effect.sync(() => {
+                  const next = (revisions.get(environmentId) ?? 0) + 1;
+                  revisions.set(environmentId, next);
+                  return { revision: next };
+                }),
+            };
+            return {
+              target,
+              prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+              session: yield* SubscriptionRef.make(
+                Option.some({ client } as unknown as RpcSession),
+              ),
+              state: yield* SubscriptionRef.make({
+                ...AVAILABLE_CONNECTION_STATE,
+                phase: "connected" as const,
+              }),
+            } as EnvironmentSupervisor["Service"];
+          });
+
+        const supervisors = new Map<EnvironmentId, EnvironmentSupervisor["Service"]>([
+          [envA, yield* makeSupervisor(envA)],
+          [envB, yield* makeSupervisor(envB)],
+        ]);
+        const envRuntime = Atom.runtime(
+          Layer.mergeAll(
+            Layer.succeed(EnvironmentRegistry, {
+              run: (id, effect) =>
+                Effect.provideService(effect, EnvironmentSupervisor, supervisors.get(id)!),
+              followStream: (id, stream) =>
+                Stream.provideService(stream, EnvironmentSupervisor, supervisors.get(id)!),
+            } as EnvironmentRegistry["Service"]),
+            RpcHttp.layerRemoteHttpClient(async () => Response.json(grantWrite)),
+            Layer.succeed(
+              Persistence.EnvironmentCacheStore,
+              {} as unknown as Persistence.EnvironmentCacheStore["Service"],
+            ),
+          ),
+        );
+
+        const sessionAtoms = createEnvironmentSessionAtoms(envRuntime);
+        for (const id of [envA, envB]) {
+          const sessionAtom = sessionAtoms.sessionStateAtom(id);
+          registry.mount(sessionAtom);
+          yield* AtomRegistry.getResult(registry, sessionAtom, { suspendOnWaiting: true });
+        }
+
+        const serverAtoms = createServerEnvironmentAtoms(envRuntime, {
+          initialConfigValueAtom: () => Atom.make(null),
+        });
+        const mountedEnvAGaps = serverAtoms.rolesGaps({ environmentId: envA, input: {} });
+        const mountedEnvBGaps = serverAtoms.rolesGaps({ environmentId: envB, input: {} });
+        const inactiveEnvAScopedGaps = serverAtoms.rolesGaps({
+          environmentId: envA,
+          input: { scope: "project" },
+        });
+
+        registry.mount(mountedEnvAGaps);
+        registry.mount(mountedEnvBGaps);
+        const initialA = yield* AtomRegistry.getResult(registry, mountedEnvAGaps, {
+          suspendOnWaiting: true,
+        });
+        const initialB = yield* AtomRegistry.getResult(registry, mountedEnvBGaps, {
+          suspendOnWaiting: true,
+        });
+        expect(initialA.gaps?.status === "available" ? initialA.gaps.liveRevision : null).toBe(6);
+        expect(initialB.gaps?.status === "available" ? initialB.gaps.liveRevision : null).toBe(10);
+        expect(gapsCalls).toEqual([{ environmentId: envA }, { environmentId: envB }]);
+
+        // A successful Roles write in envA refreshes mounted envA Remaining only, leaving envB untouched and inactive queries lazy.
+        const writeResult = yield* serverAtoms.setRoleRoutingPreset.run(registry, {
+          environmentId: envA,
+          input: { scope: "general", preset: "current", expectRevision: 6, reason: "Refresh test" },
+        });
+        expect(writeResult).toEqual({ revision: 7 });
+
+        const refreshedA = yield* AtomRegistry.getResult(registry, mountedEnvAGaps, {
+          suspendOnWaiting: true,
+        });
+        const untouchedB = yield* AtomRegistry.getResult(registry, mountedEnvBGaps, {
+          suspendOnWaiting: true,
+        });
+        expect(refreshedA.gaps?.status === "available" ? refreshedA.gaps.liveRevision : null).toBe(
+          7,
+        );
+        expect(untouchedB.gaps?.status === "available" ? untouchedB.gaps.liveRevision : null).toBe(
+          10,
+        );
+        expect(gapsCalls).toEqual([
+          { environmentId: envA },
+          { environmentId: envB },
+          { environmentId: envA },
+        ]);
+
+        // Inactive query stayed lazy until mounted.
+        registry.mount(inactiveEnvAScopedGaps);
+        const lazyScoped = yield* AtomRegistry.getResult(registry, inactiveEnvAScopedGaps, {
+          suspendOnWaiting: true,
+        });
+        expect(lazyScoped.gaps?.status === "available" ? lazyScoped.gaps.liveRevision : null).toBe(
+          7,
+        );
+        expect(gapsCalls).toEqual([
+          { environmentId: envA },
+          { environmentId: envB },
+          { environmentId: envA },
+          { environmentId: envA, scope: "project" },
+        ]);
+      }).pipe(Effect.scoped),
+  );
 });
