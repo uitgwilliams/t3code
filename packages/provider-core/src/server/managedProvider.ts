@@ -107,6 +107,15 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly checkUsageLimits?: Effect.Effect<UsageLimitsProbeResult>;
   /** While usage reads probeFailed, the interval reruns only `checkUsageLimits`, not the full check. */
   readonly recoverUsageOnInterval?: boolean;
+  /**
+   * Bounded periodic usage refresh that runs without a UI client lease, calling
+   * `checkUsageLimits` directly without running `checkProvider` or overlapping another usage read.
+   */
+  readonly headlessUsageRefresh?: {
+    readonly interval: Duration.Input;
+    readonly shouldRefresh: (snapshot: ServerProvider) => boolean;
+    readonly checkUsageLimits: Effect.Effect<UsageLimitsProbeResult>;
+  };
   readonly invalidateUsageCache?: Effect.Effect<void>;
   readonly enrichSnapshot?: (input: {
     readonly settings: Settings;
@@ -321,8 +330,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
 
     // A probe without usage must not erase a report published while its I/O was in flight.
     const usageBeforeProbe = (yield* Ref.get(snapshotStateRef)).snapshot.usageLimits;
-    const probedSnapshot = yield* input.checkProvider.pipe(
-      Effect.provideService(DeferringFailedCheck, options?.deferFailure === true),
+    // Always acquired after refreshSemaphore so full checks never overlap or deadlock with usage ticks.
+    const probedSnapshot = yield* usageRefreshSemaphore.withPermits(1)(
+      input.checkProvider.pipe(
+        Effect.provideService(DeferringFailedCheck, options?.deferFailure === true),
+      ),
     );
     // One failed periodic check over a ready provider is often transient; recheck before showing it.
     if (
@@ -639,7 +651,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       }
       return;
     }
-    yield* applyUsageLimitsProbe(input.checkUsageLimits);
+    yield* usageRefreshSemaphore.withPermits(1)(applyUsageLimitsProbe(input.checkUsageLimits));
   });
 
   const shouldRefreshOnInterval = Effect.gen(function* () {
@@ -731,6 +743,34 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     Effect.updateContext(Context.omit(Tracer.ParentSpan)<never>),
     Effect.forkScoped,
   );
+
+  if (
+    input.headlessUsageRefresh !== undefined &&
+    Duration.toMillis(Duration.fromInputUnsafe(input.headlessUsageRefresh.interval)) > 0
+  ) {
+    const { interval, shouldRefresh, checkUsageLimits } = input.headlessUsageRefresh;
+    yield* Effect.forever(
+      Effect.sleep(interval).pipe(
+        Effect.andThen(
+          Ref.get(snapshotStateRef).pipe(
+            Effect.flatMap((state) => {
+              if (!state.checked || !state.snapshot.enabled || !shouldRefresh(state.snapshot)) {
+                return Effect.void;
+              }
+              return usageRefreshSemaphore
+                .withPermitsIfAvailable(1)(applyUsageLimitsProbe(checkUsageLimits))
+                .pipe(Effect.asVoid);
+            }),
+          ),
+        ),
+        Effect.ignoreCause({ log: true }),
+      ),
+    ).pipe(
+      // Runs for the provider's lifetime; under this span every check would join one endless trace.
+      Effect.updateContext(Context.omit(Tracer.ParentSpan)<never>),
+      Effect.forkScoped,
+    );
+  }
 
   // Probes spawn provider CLIs; starting them during server startup slows the first client load.
   yield* (host.awaitServerReady ?? Effect.void).pipe(

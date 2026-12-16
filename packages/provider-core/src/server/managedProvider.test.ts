@@ -7,6 +7,7 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -1123,5 +1124,137 @@ describe("makeManagedServerProvider", () => {
           assert.deepStrictEqual(refreshed.versionAdvisory, behindAdvisory);
         }),
       ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "serializes headless usage ticks with full provider refresh without overlap or deadlock",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let usageInFlight = 0;
+          let maxUsageInFlight = 0;
+          let providerChecks = 0;
+          let headlessChecks = 0;
+          let providerGate: Deferred.Deferred<void> | undefined;
+          let providerGateReached: Deferred.Deferred<void> | undefined;
+          let tickGate: Deferred.Deferred<void> | undefined;
+          let tickGateReached: Deferred.Deferred<void> | undefined;
+
+          const trackUsageRead = <A>(effect: Effect.Effect<A>) =>
+            Effect.acquireUseRelease(
+              Effect.sync(() => {
+                usageInFlight += 1;
+                maxUsageInFlight = Math.max(maxUsageInFlight, usageInFlight);
+              }),
+              () => effect,
+              () =>
+                Effect.sync(() => {
+                  usageInFlight -= 1;
+                }),
+            );
+
+          const makeLimits = (usedPercent: number) =>
+            Effect.map(DateTime.now, (now) => ({
+              checkedAt: DateTime.formatIso(now),
+              windows: [
+                {
+                  id: "go_rolling",
+                  kind: "session" as const,
+                  label: "Go · Session",
+                  usedPercent,
+                },
+              ],
+            }));
+
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: trackUsageRead(
+              Effect.gen(function* () {
+                providerChecks += 1;
+                if (providerGateReached) yield* Deferred.succeed(providerGateReached, undefined);
+                if (providerGate) yield* Deferred.await(providerGate);
+                return {
+                  ...refreshedSnapshot,
+                  usageLimits: yield* makeLimits(providerChecks * 10),
+                };
+              }),
+            ),
+            refreshOnInterval: false,
+            headlessUsageRefresh: {
+              interval: "10 minutes",
+              shouldRefresh: (snapshot) => snapshot.status === "ready",
+              checkUsageLimits: trackUsageRead(
+                Effect.gen(function* () {
+                  headlessChecks += 1;
+                  if (tickGateReached) yield* Deferred.succeed(tickGateReached, undefined);
+                  if (tickGate) yield* Deferred.await(tickGate);
+                  return yield* makeLimits(50 + headlessChecks);
+                }),
+              ),
+            },
+          });
+
+          yield* provider.streamChanges.pipe(Stream.take(1), Stream.runDrain);
+          assert.strictEqual(providerChecks, 1);
+          assert.strictEqual(headlessChecks, 0);
+          assert.strictEqual(maxUsageInFlight, 1);
+
+          // Direction 1: full refresh is in flight when a headless tick fires -> tick skips.
+          yield* TestClock.adjust("9 minutes");
+          yield* TestClock.adjust("55 seconds");
+          providerGate = yield* Deferred.make<void>();
+          providerGateReached = yield* Deferred.make<void>();
+          const refreshDuringTick = yield* Effect.forkChild(provider.refresh, {
+            startImmediately: true,
+          });
+          yield* Deferred.await(providerGateReached);
+          assert.strictEqual(usageInFlight, 1);
+
+          yield* TestClock.adjust("10 seconds");
+          assert.strictEqual(usageInFlight, 1);
+          assert.strictEqual(maxUsageInFlight, 1);
+          assert.strictEqual(headlessChecks, 0);
+
+          yield* Deferred.succeed(providerGate, undefined);
+          providerGate = undefined;
+          providerGateReached = undefined;
+          yield* Fiber.join(refreshDuringTick);
+          assert.strictEqual(providerChecks, 2);
+          assert.strictEqual(maxUsageInFlight, 1);
+
+          // Direction 2: headless tick is in flight when UI triggers full refresh -> waits for that single read with no overlap or deadlock.
+          tickGate = yield* Deferred.make<void>();
+          tickGateReached = yield* Deferred.make<void>();
+          yield* TestClock.adjust("10 minutes");
+          yield* Deferred.await(tickGateReached);
+          assert.strictEqual(usageInFlight, 1);
+          assert.strictEqual(headlessChecks, 1);
+
+          const refreshAfterTick = yield* Effect.forkChild(provider.refresh, {
+            startImmediately: true,
+          });
+          yield* Effect.yieldNow;
+          assert.strictEqual(usageInFlight, 1);
+          assert.strictEqual(maxUsageInFlight, 1);
+          assert.strictEqual(providerChecks, 2);
+          assert.isUndefined(refreshAfterTick.pollUnsafe());
+
+          yield* Deferred.succeed(tickGate, undefined);
+          tickGate = undefined;
+          tickGateReached = undefined;
+          const refreshed = yield* Fiber.join(refreshAfterTick);
+          assert.strictEqual(providerChecks, 3);
+          assert.strictEqual(maxUsageInFlight, 1);
+          assert.strictEqual(refreshed.usageLimits?.windows[0]?.usedPercent, 30);
+        }),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(layerProviderHost({ runBackgroundWork: false }), TestClock.layer()),
+        ),
+      ),
   );
 });
