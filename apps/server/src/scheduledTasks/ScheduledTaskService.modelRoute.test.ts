@@ -4717,3 +4717,163 @@ it.effect(
       }).pipe(Effect.provide(harness.layer));
     }),
 );
+
+it.effect(
+  "gives an on-demand Hold (Run now) its own retry backoff instead of waiting behind a distant weekly nextRunAt",
+  () =>
+    Effect.gen(function* () {
+      // Tuesday 09:00 local -> next Monday 09:00 is 6 days away.
+      const tuesdayAtNine = DateTime.makeZonedUnsafe(
+        { year: 2026, month: 7, day: 7, hour: 9, minute: 0, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+      const tuesdayMillis = DateTime.toEpochMillis(tuesdayAtNine);
+      const nextMondayAtNine = DateTime.add(tuesdayAtNine, { days: 6 });
+      const nextMondayIso = DateTime.formatIso(DateTime.toUtc(nextMondayAtNine));
+      const tick = yield* Ref.make(Effect.void);
+      let holdActive = true;
+
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (command._tag !== "StandardCommand") {
+            return Effect.die("Expected StandardCommand");
+          }
+          const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+          const taskArg = args[args.indexOf("--scheduled-task") + 1];
+          const runArg = args[args.indexOf("--run") + 1];
+          const roleArg = args[args.indexOf("--role") + 1];
+          const payload = holdActive
+            ? {
+                action: "hold",
+                allow: false,
+                ok: false,
+                reason: "quota_exhausted",
+                scheduled_task: taskArg,
+                run: runArg,
+                role: roleArg,
+              }
+            : {
+                action: "run",
+                allow: true,
+                ok: true,
+                scheduled_task: taskArg,
+                run: runArg,
+                role: roleArg,
+                target: {
+                  providerInstanceId: exactSelection.instanceId,
+                  model: exactSelection.model,
+                  options: exactSelection.options,
+                },
+              };
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(98),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        }),
+      );
+
+      const scheduler = Layer.mock(Scheduler.Scheduler)({
+        register: (name, work) =>
+          name !== "scheduled-tasks"
+            ? Effect.void
+            : Effect.context<Effect.Services<typeof work>>().pipe(
+                Effect.flatMap((context) =>
+                  Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                ),
+              ),
+      });
+
+      yield* TestClock.setTime(tuesdayMillis);
+      const harness = makeHarness({
+        settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
+        providers: providersWithExactModel,
+        spawner,
+        scheduler,
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task: weekly } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Weekly coordinator task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00", weekdays: [1] },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        expect(weekly.nextRunAt).toBe(nextMondayIso);
+
+        // On-demand Run now held: gets 5m retry instead of sitting Held behind next Monday.
+        const ran = yield* service.runNow({ id: weekly.id });
+        expect(ran.task.lastRunStatus).toBe("held");
+        expect(ran.task.runCount).toBe(0);
+        expect(ran.task.nextRunAt).toBe(
+          DateTime.formatIso(DateTime.makeUnsafe(tuesdayMillis + 5 * 60_000)),
+        );
+        expect(harness.sends).toHaveLength(0);
+
+        // Retry 1 at +5m still held -> backs off 10m to +15m.
+        yield* TestClock.setTime(tuesdayMillis + 5 * 60_000);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        const afterRetry1 = yield* service.find(weekly.id);
+        expect(afterRetry1?.lastRunStatus).toBe("held");
+        expect(afterRetry1?.nextRunAt).toBe(
+          DateTime.formatIso(DateTime.makeUnsafe(tuesdayMillis + 15 * 60_000)),
+        );
+
+        // Hold clears -> retries at +15m as manual, succeeds, and restores weekly Monday nextRunAt.
+        holdActive = false;
+        yield* TestClock.setTime(tuesdayMillis + 15 * 60_000);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        expect(harness.sends).toHaveLength(1);
+        const afterClear = yield* service.find(weekly.id);
+        expect(afterClear?.lastRunStatus).toBe("succeeded");
+        expect(afterClear?.runCount).toBe(1);
+        expect(afterClear?.nextRunAt).toBe(nextMondayIso);
+        const { runs } = yield* service.listRuns({ id: weekly.id });
+        expect(runs).toHaveLength(1);
+        expect(runs[0]?.trigger).toBe("manual");
+
+        // Disabled task run manually while held also retries on its own backoff without enabling.
+        holdActive = true;
+        const { task: paused } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Paused manual task",
+            enabled: false,
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00", weekdays: [1] },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        const pausedHold = yield* service.runNow({ id: paused.id });
+        expect(pausedHold.task.lastRunStatus).toBe("held");
+        expect(pausedHold.task.enabled).toBe(false);
+        expect(pausedHold.task.nextRunAt).toBeNull();
+
+        holdActive = false;
+        yield* TestClock.setTime(tuesdayMillis + 20 * 60_000);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        const pausedCleared = yield* service.find(paused.id);
+        expect(pausedCleared?.lastRunStatus).toBe("succeeded");
+        expect(pausedCleared?.enabled).toBe(false);
+        expect(pausedCleared?.nextRunAt).toBeNull();
+        expect(pausedCleared?.runCount).toBe(1);
+        expect(harness.sends).toHaveLength(2);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
