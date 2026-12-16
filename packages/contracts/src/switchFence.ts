@@ -124,12 +124,12 @@ export const SWITCH_FENCE_WS_METHODS = {
 } as const;
 
 // Known T3 options where off/default is semantically identical to omitted across web, mobile, and CLI.
+// Exclude options like ultracode where omission can enable the feature (legacy effort or catalog default).
 const DEFAULT_OMITTED_OPTION_VALUES: ReadonlyMap<string, string | boolean> = new Map<
   string,
   string | boolean
 >([
   ["fastMode", false],
-  ["ultracode", false],
   ["variant", "t3:default"],
 ]);
 
