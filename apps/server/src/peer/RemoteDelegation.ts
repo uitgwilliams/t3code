@@ -117,10 +117,7 @@ export class RemoteDelegation extends Context.Service<
     readonly followUp: (
       scope: McpInvocationContext.McpInvocationScope,
       environmentId: EnvironmentId,
-      request: Pick<
-        OrchestratorMcpThreadSendInput,
-        "message" | "clientRequestId" | "logicalRequestId"
-      >,
+      request: Pick<OrchestratorMcpThreadSendInput, "message" | "clientRequestId">,
       sent: OrchestratorMcpThreadSendResult,
     ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
     /**
@@ -156,11 +153,6 @@ export class RemoteDelegation extends Context.Service<
 const isModeRefusal = (error: OrchestratorMcpFailure) =>
   error.code === "runtime_mode_escalation_denied" ||
   error.code === "interaction_mode_escalation_denied";
-
-export const logicalFollowUpCommandId = (environmentId: EnvironmentId, messageId: string) =>
-  CommandId.make(
-    `command:remote-followup:logical:${encodeURIComponent(environmentId)}:${encodeURIComponent(messageId)}`,
-  );
 
 /**
  * Refusals that following again cannot change: the link was revoked, expired
@@ -507,12 +499,9 @@ const make = Effect.gen(function* () {
       )
         return sent;
       // The message id there is the send's, so a retry that reached the same send records once.
-      const commandId =
-        request.logicalRequestId === undefined
-          ? CommandId.make(
-              `command:remote-followup:${encodeURIComponent(parentThreadId)}:${encodeURIComponent(environmentId)}:${encodeURIComponent(sent.messageId)}`,
-            )
-          : logicalFollowUpCommandId(environmentId, sent.messageId);
+      const commandId = CommandId.make(
+        `command:remote-followup:${encodeURIComponent(parentThreadId)}:${encodeURIComponent(environmentId)}:${encodeURIComponent(sent.messageId)}`,
+      );
       const recorded = yield* threads
         .dispatch({
           type: "delegated_task.remote.request",
@@ -545,11 +534,9 @@ const make = Effect.gen(function* () {
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message:
-                  request.logicalRequestId !== undefined
-                    ? "The message was sent, but its task was not recorded; send it again with the same logicalRequestId to record it."
-                    : request.clientRequestId === undefined
-                      ? "The message was sent, but its task was not recorded; read the thread for its answer instead of sending it again."
-                      : "The message was sent, but its task was not recorded; send it again with the same clientRequestId to record it.",
+                  request.clientRequestId === undefined
+                    ? "The message was sent, but its task was not recorded; read the thread for its answer instead of sending it again."
+                    : "The message was sent, but its task was not recorded; send it again with the same clientRequestId to record it.",
               }),
           ),
         );

@@ -4346,16 +4346,7 @@ const make = Effect.gen(function* () {
           [environmentId, "forwarded-thread-send", sent.threadId, sent.messageId],
           input.message,
           OrchestratorMcpThreadSendResult,
-          (_key, replay) =>
-            Effect.gen(function* () {
-              if (replay) {
-                const task = yield* readCommittedDelegation(
-                  RemoteDelegation.logicalFollowUpCommandId(environmentId, sent.messageId),
-                );
-                if (task !== undefined) return { ...sent, taskId: task.id };
-              }
-              return yield* record;
-            }),
+          () => record,
         );
       },
     ),
