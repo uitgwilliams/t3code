@@ -103,6 +103,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -1583,6 +1584,7 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const logicalRequests = yield* LogicalMcpRequests.LogicalMcpRequests;
   const events = yield* EventStore.EventStoreV2;
+  const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const delegatedTaskWatchStopped = makeDelegatedTaskWatchStopped((input) =>
     threadManagement.getTurnItem(input).pipe(
@@ -2804,12 +2806,21 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const commandDidNotCommit = Effect.fn("OrchestratorMcpService.commandDidNotCommit")(
+    (commandId: CommandId) =>
+      commandReceipts.getByCommandId(commandId).pipe(
+        Effect.map((receipt) => Option.isNone(receipt) || receipt.value.status === "rejected"),
+        Effect.orElseSucceed(() => false),
+      ),
+  );
+
   const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(function* (
     requestScope: McpInvocationScope,
     input: OrchestratorMcpDelegateTaskInput,
     environmentId: EnvironmentId | undefined,
     logicalKey?: string,
     remoteProject?: ProjectId,
+    beforePeerLaunch?: Effect.Effect<void>,
   ) {
     const title = firstLineTitle(input.title);
     if (input.target !== undefined && environmentId !== undefined) {
@@ -2828,6 +2839,7 @@ const make = Effect.gen(function* () {
           },
         },
         logicalKey,
+        beforePeerLaunch,
       );
       return yield* input.mode === "wait"
         ? awaitTask(scope, taskId, taskId, input.timeoutMs)
@@ -3550,30 +3562,55 @@ const make = Effect.gen(function* () {
               parent.thread.projectId,
               input.target?.projectId,
             );
+      const logicalScope = { ...scope, requestNamespace: LOGICAL_REQUEST_NAMESPACE };
+      const commandId = (key: string) =>
+        stableCommandId({
+          scope: logicalScope,
+          requestKey: key,
+          operation: environmentId === undefined ? "delegate-task" : "remote-delegate",
+        });
+      const peerLaunchStarted = yield* Ref.make(false);
       return yield* logicalRequests.run(
         [environmentId ?? scope.environmentId, projectId, "delegate-task", logicalRequestId],
         content,
         OrchestratorMcpDelegateTaskResult,
         (key, replay) =>
           Effect.gen(function* () {
-            const logicalScope = { ...scope, requestNamespace: LOGICAL_REQUEST_NAMESPACE };
             if (replay) {
-              const task = yield* readCommittedDelegation(
-                stableCommandId({
-                  scope: logicalScope,
-                  requestKey: key,
-                  operation: environmentId === undefined ? "delegate-task" : "remote-delegate",
-                }),
-              );
+              const task = yield* readCommittedDelegation(commandId(key));
               if (task !== undefined) {
-                return yield* readTask(
-                  { ...scope, thread: { ...scope.thread, threadId: task.threadId } },
-                  task.id,
-                );
+                const owner = {
+                  ...logicalScope,
+                  thread: { ...scope.thread, threadId: task.threadId },
+                };
+                return yield* input.mode === "wait"
+                  ? awaitTask(
+                      owner,
+                      task.id,
+                      environmentId === undefined ? key : task.id,
+                      input.timeoutMs,
+                    )
+                  : readTask(owner, task.id, false, true);
               }
             }
-            return yield* dispatchDelegation(logicalScope, input, environmentId, key, projectId);
+            return yield* dispatchDelegation(
+              logicalScope,
+              input,
+              environmentId,
+              key,
+              projectId,
+              Ref.set(peerLaunchStarted, true),
+            );
           }),
+        {
+          canReleaseOnFailure: (key, replay) =>
+            environmentId === undefined
+              ? commandDidNotCommit(commandId(key))
+              : replay
+                ? Effect.succeed(false)
+                : Ref.get(peerLaunchStarted).pipe(Effect.map((started) => !started)),
+          shouldCache: (result) => input.mode !== "wait" || isTerminalTaskStatus(result.status),
+        },
       );
     }),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(
@@ -4322,6 +4359,7 @@ const make = Effect.gen(function* () {
         } satisfies OrchestratorMcpThreadSendResult;
       });
       const { logicalRequestId, clientRequestId, environmentId: _environment, ...content } = input;
+      const logicalScope = { ...scope, requestNamespace: LOGICAL_REQUEST_NAMESPACE };
       return logicalRequestId === undefined
         ? yield* send(scope, yield* requestKey(clientRequestId))
         : yield* logicalRequests.run(
@@ -4334,7 +4372,17 @@ const make = Effect.gen(function* () {
             ],
             content,
             OrchestratorMcpThreadSendResult,
-            (key) => send({ ...scope, requestNamespace: LOGICAL_REQUEST_NAMESPACE }, key),
+            (key) => send(logicalScope, key),
+            {
+              canReleaseOnFailure: (key) =>
+                commandDidNotCommit(
+                  stableCommandId({
+                    scope: logicalScope,
+                    requestKey: key,
+                    operation: "thread-send",
+                  }),
+                ),
+            },
           );
     }),
     recordForwardedSend: Effect.fn("OrchestratorMcpService.recordForwardedSend")(
@@ -4600,4 +4648,5 @@ export const layer: Layer.Layer<
 > = Layer.effect(OrchestratorMcpService, make).pipe(
   Layer.provide(LogicalMcpRequests.layer),
   Layer.provide(EventStore.layer),
+  Layer.provide(CommandReceiptStore.layer),
 );

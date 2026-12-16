@@ -107,6 +107,7 @@ export class RemoteDelegation extends Context.Service<
         };
       },
       logicalKey?: string,
+      beforePeerLaunch?: Effect.Effect<void>,
     ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
     /**
      * A `t3_thread_send` there that started or queued a run on the thread of
@@ -277,7 +278,7 @@ const make = Effect.gen(function* () {
   });
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
-    function* (scope, input, logicalKey) {
+    function* (scope, input, logicalKey, beforePeerLaunch) {
       const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
         Effect.mapError(
           () =>
@@ -374,6 +375,7 @@ const make = Effect.gen(function* () {
       const key = logicalKey ?? input.clientRequestId ?? (yield* random.uuidV4());
       const task = taskPrompt(input);
       const title = input.title ?? parent.thread.title;
+      yield* beforePeerLaunch ?? Effect.void;
       const launched = yield* forwarding.call(
         scope,
         ProjectToolkit.tools.t3_thread_launch,

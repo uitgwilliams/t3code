@@ -25,6 +25,11 @@ function canonicalContent(value: unknown): unknown {
   return Object.fromEntries(fields.map(([key, item]) => [key, canonicalContent(item)]));
 }
 
+interface ReceiptPolicy<A> {
+  readonly canReleaseOnFailure?: (key: string, replay: boolean) => Effect.Effect<boolean>;
+  readonly shouldCache?: (result: A) => boolean;
+}
+
 export class LogicalMcpRequests extends Context.Service<
   LogicalMcpRequests,
   {
@@ -33,6 +38,7 @@ export class LogicalMcpRequests extends Context.Service<
       content: unknown,
       result: Schema.Codec<A, I>,
       execute: (key: string, replay: boolean) => Effect.Effect<A, OrchestratorMcpFailure>,
+      policy?: ReceiptPolicy<A>,
     ) => Effect.Effect<A, OrchestratorMcpFailure>;
   }
 >()("t3/mcp/LogicalMcpRequests") {}
@@ -54,6 +60,7 @@ const make = Effect.gen(function* () {
     content: unknown,
     result: Schema.Codec<A, I>,
     execute: (key: string, replay: boolean) => Effect.Effect<A, OrchestratorMcpFailure>,
+    policy?: ReceiptPolicy<A>,
   ) {
     const requestScope = yield* encodeScope(scope).pipe(Effect.mapError(storageFailure));
     const serialized = yield* encodeContent(canonicalContent(content)).pipe(
@@ -114,7 +121,26 @@ const make = Effect.gen(function* () {
           );
         }
         // The reserved generation also keys the orchestration commit, including after a crash.
-        const value = yield* execute(claim.generation, claim.replay);
+        const value = yield* execute(claim.generation, claim.replay).pipe(
+          Effect.tapError(() =>
+            Effect.gen(function* () {
+              const canRelease = policy?.canReleaseOnFailure;
+              if (canRelease === undefined || !(yield* canRelease(claim.generation, claim.replay)))
+                return;
+              yield* sql`
+                DELETE FROM g3_mcp_logical_requests
+                WHERE request_scope = ${requestScope} AND generation = ${claim.generation}
+                  AND receipt IS NULL
+              `.pipe(
+                Effect.tapError(() =>
+                  Effect.logWarning("Unable to release a rejected logical MCP request."),
+                ),
+                Effect.ignore,
+              );
+            }),
+          ),
+        );
+        if (policy?.shouldCache?.(value) === false) return value;
         const receipt = yield* Schema.encodeEffect(receiptSchema)(value).pipe(
           Effect.mapError(storageFailure),
         );
