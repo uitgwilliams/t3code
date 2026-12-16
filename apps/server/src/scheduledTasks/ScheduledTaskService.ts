@@ -907,6 +907,17 @@ export const layer = Layer.effect(
           ELSE scheduled_tasks.last_run_model_route_json END
         ELSE scheduled_tasks.last_run_model_route_json END
     `;
+    const invalidateTimerAndHold = sql`
+      CASE WHEN json_valid(scheduled_tasks.last_run_model_route_json) THEN
+        CASE
+          WHEN json_extract(scheduled_tasks.last_run_model_route_json, '$._strictTimer.version') = 1
+            THEN json_set(scheduled_tasks.last_run_model_route_json, '$._strictTimer.state', 'invalidated')
+          WHEN json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.version') = 1
+            THEN json_set(scheduled_tasks.last_run_model_route_json, '$._hold.cancelled', json('true'))
+          ELSE scheduled_tasks.last_run_model_route_json
+        END
+      ELSE scheduled_tasks.last_run_model_route_json END
+    `;
 
     // Run transitions own run-state columns; settings saves must not overwrite them.
     // Check existence in the write so edits cannot undo concurrent deletion.
@@ -1002,7 +1013,11 @@ export const layer = Layer.effect(
             WHEN ${modelRouteChanged ? 1 : 0} = 1 THEN excluded.model_route_json
             ELSE scheduled_tasks.model_route_json
           END,
-          last_run_model_route_json = ${invalidateTimerRetry},
+          last_run_model_route_json = ${
+            keptSchedule === null || modelRouteChanged
+              ? invalidateTimerAndHold
+              : invalidateTimerRetry
+          },
           runtime_mode = excluded.runtime_mode,
           interaction_mode = excluded.interaction_mode,
           gate_script = excluded.gate_script,
@@ -1825,12 +1840,7 @@ export const layer = Layer.effect(
         const nextRunAtIso =
           webhook !== undefined || current.schedule.type === "webhook" || !current.enabled
             ? null
-            : trigger === "scheduled"
-              ? retryAtIso
-              : current.nextRunAt !== null &&
-                  Date.parse(current.nextRunAt) > DateTime.toEpochMillis(completedAt)
-                ? current.nextRunAt
-                : retryAtIso;
+            : retryAtIso;
         const {
           resolvedModelSelection: _prevResolved,
           modelRouteFallback: _prevFallback,
@@ -2062,6 +2072,7 @@ export const layer = Layer.effect(
       },
       slot?: DateTime.DateTime,
       timerRetry?: StrictTimerRetry,
+      manualHoldRetryAt?: string,
     ) {
       // Read before reserving: nothing between the reservation and its release may fail.
       const now = yield* localNow;
@@ -2284,12 +2295,33 @@ export const layer = Layer.effect(
           priorHold.retryAt === active.nextRunAt
             ? priorHold
             : null;
+        const activeManualHold =
+          trigger === "manual" &&
+          priorHold !== null &&
+          priorHold.cancelled !== true &&
+          priorHold.trigger === "manual" &&
+          (manualHoldRetryAt === undefined ||
+            (priorHold.retryAt === manualHoldRetryAt &&
+              (!active.enabled || active.nextRunAt === manualHoldRetryAt)))
+            ? priorHold
+            : null;
+        if (manualHoldRetryAt !== undefined && activeManualHold === null) {
+          return {
+            task: active,
+            threadId: null,
+            dispatchFailed: false,
+            held: false,
+            deferredHold: false,
+          };
+        }
         const previousHoldAttempts =
           timerRetry !== undefined
             ? (timerRetry.attempt.holdAttempts ?? 0)
             : trigger === "scheduled"
               ? (activeScheduledHold?.attempts ?? 0)
-              : (priorHold?.attempts ?? 0);
+              : trigger === "manual"
+                ? (activeManualHold?.attempts ?? 0)
+                : (priorHold?.attempts ?? 0);
 
         const effectiveModelRoute = yield* resolveEffectiveModelRoute(active);
         const strictRoute = effectiveModelRoute?.strict === true ? effectiveModelRoute : null;
@@ -2740,7 +2772,7 @@ export const layer = Layer.effect(
         (reserved) =>
           reserved
             ? run
-            : trigger !== "scheduled"
+            : trigger !== "scheduled" && manualHoldRetryAt === undefined
               ? Effect.fail(taskError("Schedule task is already running.", { taskId: task.id }))
               : Effect.succeed({
                   task,
@@ -2941,8 +2973,19 @@ export const layer = Layer.effect(
         if (yield* dueTasks.isIdle(nowMs)) return;
         const readVersion = yield* dueTasks.version;
         const [next] = yield* sql<{ next_run_at: string | null }>`
-        SELECT MIN(next_run_at) AS next_run_at FROM scheduled_tasks
-        WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'
+        SELECT MIN(due_at) AS next_run_at FROM (
+          SELECT next_run_at AS due_at FROM scheduled_tasks
+          WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'
+          UNION ALL
+          SELECT json_extract(last_run_model_route_json, '$._hold.retryAt') AS due_at
+          FROM scheduled_tasks
+          WHERE enabled = 0 AND last_run_status = 'held'
+            AND json_valid(last_run_model_route_json)
+            AND json_extract(last_run_model_route_json, '$._hold.version') = 1
+            AND json_extract(last_run_model_route_json, '$._hold.trigger') = 'manual'
+            AND COALESCE(json_extract(last_run_model_route_json, '$._hold.cancelled'), 0) != 1
+            AND json_extract(last_run_model_route_json, '$._hold.retryAt') IS NOT NULL
+        )
       `.pipe(
           NodeSqliteClient.readOnly,
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
@@ -2962,6 +3005,57 @@ export const layer = Layer.effect(
         const tasks = yield* listDueTasks(now).pipe(
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
         );
+        const heldTaskIds = tasks
+          .filter((task) => task.lastRunStatus === "held")
+          .map((task) => task.id);
+        const heldRoutesById = new Map<string, string>();
+        if (heldTaskIds.length > 0) {
+          const heldRows = yield* sql<{
+            task_id: string;
+            last_run_model_route_json: string | null;
+          }>`
+            SELECT task_id, last_run_model_route_json FROM scheduled_tasks
+            WHERE task_id IN ${sql.in(heldTaskIds)} AND last_run_status = 'held'
+              AND last_run_model_route_json IS NOT NULL
+          `.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
+          );
+          for (const heldRow of heldRows) {
+            if (heldRow.last_run_model_route_json !== null) {
+              heldRoutesById.set(heldRow.task_id, heldRow.last_run_model_route_json);
+            }
+          }
+        }
+        const disabledManualHoldRows = yield* sql<ScheduledTaskRow>`
+          SELECT * FROM scheduled_tasks
+          WHERE enabled = 0 AND last_run_status = 'held'
+            AND json_valid(last_run_model_route_json)
+            AND json_extract(last_run_model_route_json, '$._hold.version') = 1
+            AND json_extract(last_run_model_route_json, '$._hold.trigger') = 'manual'
+            AND COALESCE(json_extract(last_run_model_route_json, '$._hold.cancelled'), 0) != 1
+            AND json_extract(last_run_model_route_json, '$._hold.retryAt') <= ${iso(now)}
+          ORDER BY json_extract(last_run_model_route_json, '$._hold.retryAt') ASC, task_id ASC
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
+        );
+        const disabledManualHolds: Array<{
+          readonly task: ScheduledTask;
+          readonly retryAt: string;
+        }> = [];
+        for (const row of disabledManualHoldRows) {
+          if (row.last_run_model_route_json === null) continue;
+          const decodedHold = decodeHeldRoute(row.last_run_model_route_json);
+          if (Option.isNone(decodedHold) || decodedHold.value._hold.cancelled === true) continue;
+          const decoded = yield* Effect.result(decodeRow(row));
+          if (Result.isSuccess(decoded)) {
+            disabledManualHolds.push({
+              task: decoded.success,
+              retryAt: decodedHold.value._hold.retryAt,
+            });
+          }
+        }
         const due = tasks.flatMap((task) =>
           task.nextRunAt === null ? [] : [{ task, dueAt: DateTime.makeUnsafe(task.nextRunAt) }],
         );
@@ -2969,9 +3063,23 @@ export const layer = Layer.effect(
           due,
           ({ task, dueAt }) =>
             Effect.suspend(() => {
+              const heldJson = heldRoutesById.get(task.id);
+              const activeHold =
+                heldJson === undefined
+                  ? null
+                  : Option.match(decodeHeldRoute(heldJson), {
+                      onNone: () => null,
+                      onSome: (decoded) =>
+                        decoded._hold.cancelled !== true && decoded._hold.retryAt === task.nextRunAt
+                          ? decoded._hold
+                          : null,
+                    });
+              if (activeHold?.trigger === "manual") {
+                return runTask(task, "manual", undefined, undefined, undefined, activeHold.retryAt);
+              }
               // A missed slot does not skip a later one the server is back in time for.
               const slot =
-                task.lastRunStatus !== "held" && isMissedFixedTimeRun(task.schedule, dueAt, now)
+                activeHold === null && isMissedFixedTimeRun(task.schedule, dueAt, now)
                   ? currentFixedTimeSlot(task.schedule, now)
                   : dueAt;
               return slot === null
@@ -2988,6 +3096,17 @@ export const layer = Layer.effect(
               ),
               // Not awaited: a dispatch that never returns would hold the scheduler's
               // permit and stop every other task. activeRuns keeps a task to one run.
+              Effect.forkIn(serviceScope, { startImmediately: true }),
+            ),
+          { discard: true },
+        );
+        yield* Effect.forEach(
+          disabledManualHolds,
+          ({ task, retryAt }) =>
+            runTask(task, "manual", undefined, undefined, undefined, retryAt).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
+              ),
               Effect.forkIn(serviceScope, { startImmediately: true }),
             ),
           { discard: true },
@@ -3496,7 +3615,7 @@ export const layer = Layer.effect(
           UPDATE scheduled_tasks
           SET enabled = ${input.enabled ? 1 : 0},
               next_run_at = ${next},
-              last_run_model_route_json = ${invalidateTimerRetry},
+              last_run_model_route_json = ${invalidateTimerAndHold},
               updated_at = ${iso(now)}
           WHERE task_id = ${input.id}
           RETURNING task_id
@@ -3591,7 +3710,7 @@ export const layer = Layer.effect(
       if (input.threadIds.length === 0) return;
       const moved = yield* sql<{ task_id: ScheduledTaskId }>`
         UPDATE scheduled_tasks SET project_id = ${input.projectId},
-          last_run_model_route_json = ${invalidateTimerRetry}
+          last_run_model_route_json = ${invalidateTimerAndHold}
         WHERE project_id != ${input.projectId} AND thread_id IN ${sql.in(input.threadIds)}
         RETURNING task_id
       `.pipe(
