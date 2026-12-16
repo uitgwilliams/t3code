@@ -242,8 +242,6 @@ const make = Effect.gen(function* () {
     }),
     check: Effect.fn("SwitchFence.check")(function* (input, probeBackgroundWork) {
       const { generation, admitted } = yield* read();
-      if (input.generation !== generation) return { generation, reason: "generation_mismatch" };
-      if (!admitted) return { generation, reason: "writer_ack_missing" };
       const fullSelection = usesFullSelectionFence(input);
       const sameTarget = fullSelection
         ? canonicalSwitchSelectionsEqual(input.expected, input.target)
@@ -256,6 +254,8 @@ const make = Effect.gen(function* () {
           detail: "target equals expected selection",
         };
       }
+      if (input.generation !== generation) return { generation, reason: "generation_mismatch" };
+      if (!admitted) return { generation, reason: "writer_ack_missing" };
       const projection = yield* projections
         .getThreadRecords(
           input.threadId,
