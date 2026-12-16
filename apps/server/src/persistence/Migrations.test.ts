@@ -653,9 +653,14 @@ it.effect(
 );
 
 it.effect(
-  "G3 migration 11 backfills per-thread selection sequence and leaves the switch fence blocked",
+  "G3 migration 11 registers contiguously after 10, backfills selection sequence, and keeps fence dark",
   () =>
     Effect.gen(function* () {
+      assert.deepStrictEqual(
+        g3MigrationEntries.map(([id]) => id),
+        g3MigrationEntries.map((_, index) => index + 1),
+      );
+
       const sql = yield* SqlClient.SqlClient;
       const latestUpstreamId = migrationManifest.at(-1)![0];
       yield* runMigrations({ toMigrationInclusive: latestUpstreamId });
@@ -715,7 +720,11 @@ it.effect(
         SELECT sequence FROM orchestration_events WHERE event_id = 'e6'
       `)[0]!.sequence;
 
-      assert.deepStrictEqual(yield* runMigrations(), [[11, "SwitchFenceSelectionSequence"]]);
+      assert.deepStrictEqual(yield* runMigrations(), [
+        [10, "McpLogicalRequests"],
+        [11, "SwitchFenceSelectionSequence"],
+      ]);
+      assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
       assert.deepEqual(
         yield* sql`
           SELECT thread_id, selection_sequence
@@ -737,6 +746,30 @@ it.effect(
         { id: 1, generation: 0 },
       ]);
       assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_writer_acks`, []);
+      assert.isFalse(yield* hasPendingMigrations());
       assert.deepStrictEqual(yield* runMigrations(), []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("upgrades a database already at G3 slot 10 cleanly to slot 11", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const latestUpstreamId = migrationManifest.at(-1)![0];
+    yield* runMigrations({ toMigrationInclusive: latestUpstreamId });
+    yield* Migrator.make({})({
+      table: g3MigrationTable,
+      loader: Migrator.fromRecord(
+        Object.fromEntries(
+          g3MigrationEntries
+            .filter(([id]) => id <= 10)
+            .map(([id, name, migration]) => [`${id}_${name}`, migration]),
+        ),
+      ),
+    });
+    assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
+    assert.deepStrictEqual(yield* runMigrations(), [[11, "SwitchFenceSelectionSequence"]]);
+    assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_thread_sequences`, []);
+    assert.isFalse(yield* hasPendingMigrations());
+    assert.deepStrictEqual(yield* runMigrations(), []);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
