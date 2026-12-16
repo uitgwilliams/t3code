@@ -6,6 +6,8 @@ import {
   type AuthClientSessionProvenance,
   type AuthEnvironmentScope,
   type AuthSessionId,
+  type DeskAdvanceGeneration,
+  type DeskFenceRow,
   type DeskRelayAckDisplayedInput,
   type DeskRelayAckDisplayedResult,
   type DeskRelayAnswerDeliveryMode,
@@ -45,7 +47,7 @@ import * as Stream from "effect/Stream";
 
 import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import type * as Native from "../orchestration-v2/NativeRequestReservation.ts";
-import type { DeskError } from "./DeskError.ts";
+import { DeskError } from "./DeskError.ts";
 import * as DeskFence from "./DeskFence.ts";
 import { canonicalDeskJson, deskSha256, parseDeskJson } from "./DeskJson.ts";
 import * as Authority from "./DeskReservationAuthority.ts";
@@ -162,6 +164,7 @@ interface DeskRelayAttachResult {
 }
 
 interface DeskRelayPolicy {
+  readonly canRecover?: boolean;
   readonly allows: (projectId: ProjectId, kind: DeskReservation["cardKind"]) => boolean;
   readonly ownerGeneration: (
     environmentId: EnvironmentId,
@@ -325,6 +328,9 @@ function mapDeskError(error: DeskError): DeskRelayError {
 export class DeskRelay extends Context.Service<
   DeskRelay,
   {
+    readonly advanceGeneration: (
+      input: DeskAdvanceGeneration,
+    ) => Effect.Effect<DeskFenceRow, DeskError | SqlError>;
     readonly create: (input: DeskRelayCreateInput) => Effect.Effect<DeskRelayEntry, DeskRelayError>;
     readonly attach: (
       input: DeskRelayAttachInput,
@@ -598,6 +604,32 @@ export const layer = (options: {
         return committed.success;
       });
 
+      const advanceGeneration = Effect.fn("DeskRelay.advanceGeneration")(function* (
+        input: DeskAdvanceGeneration,
+      ) {
+        const { fence, keys } = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            if (input.idempotencyKey.startsWith("recover:") && policy()?.canRecover !== true) {
+              return yield* new DeskError({ code: "desk_generation_mismatch" });
+            }
+            const previous = yield* fenceService.read();
+            const fence = yield* fenceService.advance(input);
+            if (previous.deskGeneration === fence.deskGeneration) return { fence, keys: [] };
+            const keys = yield* sql<{ readonly handoffKey: string }>`
+              SELECT handoff_key AS handoffKey FROM g3_desk_card_relays
+              WHERE environment_id = ${environmentId} AND desk_generation = ${fence.deskGeneration}
+                AND state IN ('attached_to_desk', 'needs_resurface')
+              ORDER BY handoff_key
+            `;
+            return { fence, keys };
+          }),
+        );
+        for (const { handoffKey } of keys) {
+          yield* publishUpdate(handoffKey);
+        }
+        return fence;
+      });
+
       const attach = Effect.fn("DeskRelay.attach")(function* (input: DeskRelayAttachInput) {
         const result = yield* sql
           .withTransaction(
@@ -625,11 +657,13 @@ export const layer = (options: {
                 return yield* new DeskRelayError({ code: "invalid_relay_state" });
               }
               const updatedAtIso = DateTime.formatIso(DateTime.makeUnsafe(now));
-              // Preserve the reservation-time 30s fallback_deadline_at unchanged across attach.
+              const surfaceGeneration = Math.max(1, row.deskSurfaceGeneration);
               const updated = yield* sql`
                 UPDATE g3_desk_card_relays
                 SET state = 'attached_to_desk',
-                    desk_surface_generation = CASE WHEN desk_surface_generation < 1 THEN 1 ELSE desk_surface_generation END,
+                    desk_surface_generation = ${surfaceGeneration},
+                    fallback_enqueued_at = CASE WHEN desk_surface_generation = ${surfaceGeneration}
+                      THEN fallback_enqueued_at ELSE NULL END,
                     updated_at = ${updatedAtIso}
                 WHERE environment_id = ${environmentId}
                   AND handoff_key = ${input.handoffKey}
@@ -638,6 +672,13 @@ export const layer = (options: {
               `;
               if (updated.length !== 1) {
                 return yield* new DeskRelayError({ code: "invalid_relay_state" });
+              }
+              if (surfaceGeneration !== row.deskSurfaceGeneration) {
+                yield* sql`
+                  UPDATE g3_desk_fallback_outbox SET status = 'cancelled'
+                  WHERE environment_id = ${environmentId} AND handoff_key = ${input.handoffKey}
+                    AND desk_surface_generation = ${row.deskSurfaceGeneration} AND status = 'pending'
+                `;
               }
               const next = yield* selectRelay(input.handoffKey);
               if (next === undefined) {
@@ -969,6 +1010,7 @@ export const layer = (options: {
         );
 
       return DeskRelay.of({
+        advanceGeneration,
         create,
         attach,
         list,

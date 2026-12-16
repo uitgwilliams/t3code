@@ -30,6 +30,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as DeskFallback from "./DeskFallback.ts";
 import * as DeskFence from "./DeskFence.ts";
 import { canonicalDeskJson, deskSha256 } from "./DeskJson.ts";
 import * as Evidence from "./DeskProviderEvidence.ts";
@@ -1564,5 +1565,358 @@ describe("DeskRelay", () => {
           [...capped.relays, live],
         );
       }).pipe(Effect.provide(makeLayer(defaultPolicy)), Effect.scoped),
+  );
+});
+
+const fallbackRows = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql<{
+    readonly generation: number;
+    readonly status: string;
+    readonly attempts: number;
+    readonly deliveredAt: string | null;
+  }>`
+    SELECT desk_surface_generation AS generation, status, attempt_count AS attempts,
+      delivered_at AS deliveredAt
+    FROM g3_desk_fallback_outbox WHERE environment_id = ${environmentId}
+    ORDER BY desk_surface_generation
+  `;
+});
+
+const withFallback = <A, E, R>(
+  test: Effect.Effect<A, E, R>,
+  send: (args: ReadonlyArray<string>) => Effect.Effect<boolean> = () => Effect.succeed(true),
+) => test.pipe(Effect.provide(DeskFallback.layer({ environmentId, send })));
+
+const rotateDesk = (from: ThreadId, to: ThreadId, expectedGeneration: number) =>
+  Effect.gen(function* () {
+    const relay = yield* DeskRelay.DeskRelay;
+    const now = DateTime.formatIso(yield* DateTime.now);
+    return yield* relay.advanceGeneration({
+      action: "rotate",
+      environmentId,
+      projectId: deskProjectId,
+      activeThreadId: to,
+      previousThreadId: from,
+      expectedGeneration,
+      idempotencyKey: `rotate:${environmentId}:${deskProjectId}:${from}:${expectedGeneration}->${expectedGeneration + 1}:${to}`,
+      rotatedAt: now,
+      updatedAt: now,
+      reason: "request",
+    });
+  });
+
+describe("Desk fallback", () => {
+  it.effect("enqueues one row per due surface and cancels the superseded surface", () =>
+    withFallback(
+      Effect.gen(function* () {
+        const relay = yield* DeskRelay.DeskRelay;
+        const fallback = yield* DeskFallback.DeskFallback;
+        const pushes: Array<ReadonlyArray<string>> = [];
+        yield* seedDeskAndPm;
+        const { created } = yield* issueAndCreateRelayedQuestion();
+        yield* issueAndCreateRelayedQuestion(
+          {
+            handoffKey: "relay-expiring",
+            originId: "origin-expiring",
+            itemId: "item-expiring",
+            expiresAt: "1970-01-01T00:00:30.000Z",
+          },
+          "inv-expiring",
+        );
+        yield* TestClock.adjust(29_999);
+        yield* fallback.scan();
+        assert.deepEqual(yield* fallbackRows, []);
+        yield* TestClock.adjust(1);
+        yield* Effect.all([fallback.scan(), fallback.scan()], { concurrency: 2 });
+        assert.deepEqual(yield* fallbackRows, [
+          { generation: 0, status: "pending", attempts: 0, deliveredAt: null },
+        ]);
+        const attached = yield* relay.attach({ handoffKey: created.handoffKey });
+        assert.strictEqual(attached.relay.fallbackDeadlineAtMs, 30_000);
+        yield* fallback.scan();
+        yield* fallback.scan();
+        assert.deepEqual(yield* fallbackRows, [
+          { generation: 0, status: "cancelled", attempts: 0, deliveredAt: null },
+          { generation: 1, status: "pending", attempts: 0, deliveredAt: null },
+        ]);
+        yield* withFallback(
+          Effect.flatMap(DeskFallback.DeskFallback, (worker) => worker.deliver()),
+          (args) =>
+            Effect.sync(() => {
+              pushes.push(args);
+              return true;
+            }),
+        );
+        assert.deepEqual(pushes, [
+          [
+            "-p",
+            "high",
+            "-t",
+            "bell",
+            "Desk input waiting",
+            "PM 1 (attached_to_desk) https://app.t3.codes/threads/env-desk-relay/pm-thread-1 [handoff:relay-q- g1]",
+          ],
+        ]);
+      }),
+    ).pipe(Effect.provide(makeLayer(defaultPolicy))),
+  );
+
+  it.effect(
+    "delivers a persisted row after the scanner has stopped and waits for push success",
+    () =>
+      Effect.gen(function* () {
+        yield* seedDeskAndPm;
+        yield* issueAndCreateRelayedQuestion();
+        yield* TestClock.adjust("30 seconds");
+        yield* withFallback(Effect.flatMap(DeskFallback.DeskFallback, (worker) => worker.scan()));
+        const started = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<boolean>();
+        const worker = yield* Effect.forkChild(
+          withFallback(
+            Effect.flatMap(DeskFallback.DeskFallback, (worker) => worker.deliver()),
+            () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(finish))),
+          ),
+        );
+        yield* Effect.raceFirst(Deferred.await(started), Fiber.join(worker));
+        assert.deepEqual(yield* fallbackRows, [
+          { generation: 0, status: "pending", attempts: 1, deliveredAt: null },
+        ]);
+        yield* Deferred.succeed(finish, true);
+        yield* Fiber.join(worker);
+        assert.deepEqual(yield* fallbackRows, [
+          {
+            generation: 0,
+            status: "delivered",
+            attempts: 1,
+            deliveredAt: "1970-01-01T00:00:30.000Z",
+          },
+        ]);
+      }).pipe(Effect.provide(makeLayer(defaultPolicy))),
+  );
+
+  it.effect("retries a failed push at its next attempt time", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* seedDeskAndPm;
+      yield* issueAndCreateRelayedQuestion();
+      yield* TestClock.adjust("30 seconds");
+      let attempts = 0;
+      yield* withFallback(
+        Effect.gen(function* () {
+          const fallback = yield* DeskFallback.DeskFallback;
+          yield* fallback.scan();
+          yield* fallback.deliver();
+          let [row] = yield* fallbackRows;
+          assert.include(row, { status: "pending", attempts: 1, deliveredAt: null });
+          yield* fallback.deliver();
+          assert.strictEqual(attempts, 1);
+          const [retry] = yield* sql<{ readonly next_attempt_at: number }>`
+            SELECT next_attempt_at FROM g3_desk_fallback_outbox
+          `;
+          assert.isAbove(retry!.next_attempt_at, 30_000);
+          yield* TestClock.adjust(retry!.next_attempt_at - 30_000);
+          yield* fallback.deliver();
+          [row] = yield* fallbackRows;
+          assert.include(row, { status: "delivered", attempts: 2 });
+        }),
+        () => Effect.sync(() => ++attempts > 1),
+      );
+    }).pipe(Effect.provide(makeLayer(defaultPolicy))),
+  );
+
+  it.effect("replays a successful push when its delivery transaction was lost", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* seedDeskAndPm;
+      yield* issueAndCreateRelayedQuestion();
+      yield* TestClock.adjust("30 seconds");
+      yield* sql`
+        CREATE TEMP TRIGGER lose_delivery BEFORE UPDATE OF status ON g3_desk_fallback_outbox
+        WHEN NEW.status = 'delivered' BEGIN SELECT RAISE(ABORT, 'lost delivery commit'); END
+      `;
+      let pushes = 0;
+      const send = () =>
+        Effect.sync(() => {
+          pushes += 1;
+          return true;
+        });
+      yield* withFallback(
+        Effect.gen(function* () {
+          const fallback = yield* DeskFallback.DeskFallback;
+          yield* fallback.scan();
+          const result = yield* Effect.result(fallback.deliver());
+          assert.isTrue(Result.isFailure(result));
+        }),
+        send,
+      );
+      assert.strictEqual(pushes, 1);
+      let [row] = yield* fallbackRows;
+      assert.include(row, { status: "pending", attempts: 1, deliveredAt: null });
+      yield* sql`DROP TRIGGER lose_delivery`;
+      const [retry] = yield* sql<{ readonly next_attempt_at: number }>`
+        SELECT next_attempt_at FROM g3_desk_fallback_outbox
+      `;
+      yield* TestClock.adjust(retry!.next_attempt_at - 30_000);
+      yield* withFallback(
+        Effect.flatMap(DeskFallback.DeskFallback, (worker) => worker.deliver()),
+        send,
+      );
+      assert.strictEqual(pushes, 2);
+      [row] = yield* fallbackRows;
+      assert.include(row, { status: "delivered", attempts: 2 });
+    }).pipe(Effect.provide(makeLayer(defaultPolicy))),
+  );
+
+  it.effect.each(["ack", "answer"] as const)(
+    "skips an outbox row cancelled by %s before delivery",
+    (action) =>
+      withFallback(
+        Effect.gen(function* () {
+          const relay = yield* DeskRelay.DeskRelay;
+          const fallback = yield* DeskFallback.DeskFallback;
+          yield* seedDeskAndPm;
+          const { created } = yield* issueAndCreateRelayedQuestion();
+          yield* relay.attach({ handoffKey: created.handoffKey });
+          yield* TestClock.adjust("30 seconds");
+          yield* fallback.scan();
+          assert.include((yield* fallbackRows)[0], { status: "pending" });
+          if (action === "ack") {
+            yield* relay.ackDisplayed(
+              { handoffKey: created.handoffKey, deskThreadId, deskSurfaceGeneration: 1 },
+              humanOwnerCaller,
+            );
+          } else {
+            yield* relay.answer(
+              {
+                handoffKey: created.handoffKey,
+                commandId: CommandId.make("fallback-answer"),
+                deskThreadId,
+                deskGeneration: 1,
+                originRevision: 1,
+                answer: { kind: "relayed_question", optionId: "yes" },
+              },
+              humanOwnerCaller,
+            );
+          }
+          yield* fallback.deliver();
+          yield* fallback.scan();
+          assert.deepEqual(yield* fallbackRows, [
+            { generation: 1, status: "cancelled", attempts: 0, deliveredAt: null },
+          ]);
+        }),
+        () => Effect.die("a cancelled row must not send"),
+      ).pipe(Effect.provide(makeLayer(defaultPolicy))),
+  );
+
+  it.effect(
+    "preserves the initial deadline across rapid rotations and rearms a delivered fallback on the next rotation",
+    () =>
+      withFallback(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const fallback = yield* DeskFallback.DeskFallback;
+          const relay = yield* DeskRelay.DeskRelay;
+          yield* seedDeskAndPm;
+          const extraDeskThreads = [
+            "desk-thread-3",
+            "desk-thread-4",
+            "desk-thread-5",
+            "desk-thread-6",
+          ].map((id) => ThreadId.make(id));
+          for (const threadId of extraDeskThreads) {
+            yield* sql`
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, payload_json, created_at, updated_at)
+            VALUES (${threadId}, ${deskProjectId}, 'Desk', 'instance', 'full-access', 'default', '{}', 'now', 'now')
+          `;
+          }
+          yield* sql`
+          INSERT INTO g3_desk_card_relays (
+            environment_id, handoff_key, project_id, item_id, pm_thread_id, owner_generation,
+            card_kind, origin_id, origin_revision, desk_thread_id, desk_generation, desk_surface_generation,
+            state, fallback_deadline_at, expires_at_ms, updated_at
+          ) VALUES (
+            ${environmentId}, 'secret-rotation', ${pmProjectId}, 'item-sec', ${pmThreadId}, ${ownerGeneration},
+            'secret_request', 'sec-origin', 1, ${deskThreadId}, 1, 1,
+            'attached_to_desk', 30000, 120000, '1970-01-01T00:00:00.000Z'
+          )
+        `;
+          const successors = [deskThread2Id, ...extraDeskThreads];
+          let previous = deskThreadId;
+          for (const [index, successor] of successors.slice(0, 3).entries()) {
+            yield* TestClock.adjust("8 seconds");
+            yield* rotateDesk(previous, successor, index + 1);
+            const { relays } = yield* relay.list({ deskThreadId: successor });
+            assert.include(relays[0], {
+              state: "needs_resurface",
+              deskSurfaceGeneration: index + 2,
+              fallbackDeadlineAtMs: 30_000,
+              clientAckedAt: null,
+            });
+            previous = successor;
+          }
+          yield* TestClock.adjust("6 seconds");
+          yield* fallback.scan();
+          assert.include((yield* fallbackRows)[0], { generation: 4, status: "pending" });
+          yield* rotateDesk(previous, successors[3]!, 4);
+          yield* fallback.scan();
+          yield* fallback.deliver();
+          const [superseded, delivered] = yield* fallbackRows;
+          assert.include(superseded, { generation: 4, status: "cancelled", attempts: 0 });
+          assert.include(delivered, { generation: 5, status: "delivered" });
+          yield* TestClock.adjust("2 seconds");
+          yield* rotateDesk(successors[3]!, successors[4]!, 5);
+          const { relays } = yield* relay.list({ deskThreadId: successors[4]! });
+          assert.include(relays[0], {
+            state: "needs_resurface",
+            deskSurfaceGeneration: 6,
+            fallbackDeadlineAtMs: 62_000,
+          });
+          const [stamps] = yield* sql<{
+            readonly enqueued: string | null;
+            readonly delivered: string | null;
+          }>`
+          SELECT fallback_enqueued_at AS enqueued, fallback_delivered_at AS delivered FROM g3_desk_card_relays
+        `;
+          assert.deepEqual(stamps, { enqueued: null, delivered: "1970-01-01T00:00:30.000Z" });
+          yield* fallback.scan();
+          assert.lengthOf(yield* fallbackRows, 2);
+        }),
+      ).pipe(Effect.provide(makeLayer(defaultPolicy))),
+  );
+
+  it.effect("publishes the reattached question to the successor once after the fence commits", () =>
+    Effect.gen(function* () {
+      const relay = yield* DeskRelay.DeskRelay;
+      const fence = yield* DeskFence.DeskFence;
+      yield* seedDeskAndPm;
+      yield* issueAndCreateRelayedQuestion();
+      const stream = yield* Effect.forkChild(
+        relay.subscribe({ deskThreadId: deskThread2Id }).pipe(
+          Stream.tap(() =>
+            Effect.map(fence.read(), (row) => assert.strictEqual(row.deskGeneration, 2)),
+          ),
+          Stream.takeUntil((event) => event.relay.clientAckedAt !== null),
+          Stream.runCollect,
+        ),
+        { startImmediately: true },
+      );
+      yield* rotateDesk(deskThreadId, deskThread2Id, 1);
+      yield* rotateDesk(deskThreadId, deskThread2Id, 1);
+      yield* relay.ackDisplayed(
+        { handoffKey: "relay-q-1", deskThreadId: deskThread2Id, deskSurfaceGeneration: 1 },
+        humanOwnerCaller,
+      );
+      const events = yield* Fiber.join(stream);
+      assert.lengthOf(events, 2);
+      assert.include(events[0]?.relay, {
+        state: "attached_to_desk",
+        deskGeneration: 2,
+        deskSurfaceGeneration: 1,
+        fallbackDeadlineAtMs: 30_000,
+        clientAckedAt: null,
+      });
+    }).pipe(Effect.provide(makeLayer(defaultPolicy))),
   );
 });

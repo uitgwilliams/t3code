@@ -1,5 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
-// oxlint-disable effecttsgo/node-builtin-import -- The service account home comes from the operating system, independently of HOME.
+// oxlint-disable effecttsgo/node-builtin-import -- Resolve the service account home from the OS account when available.
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -17,6 +17,10 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
@@ -26,6 +30,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { readDeskAdmission } from "./DeskAdmission.ts";
 import * as Closure from "./DeskClosure.ts";
 import { DeskError } from "./DeskError.ts";
+import * as Fallback from "./DeskFallback.ts";
 import * as Fence from "./DeskFence.ts";
 import * as Evidence from "./DeskProviderEvidence.ts";
 import * as Relay from "./DeskRelay.ts";
@@ -53,13 +58,53 @@ const getFence = Schema.decodeUnknownSync(DeskReadFence, options);
 const bootstrap = Schema.decodeUnknownSync(DeskBootstrapFence, options);
 const advance = Schema.decodeUnknownSync(DeskAdvanceGeneration, options);
 const grant = Schema.decodeUnknownSync(DeskIssueReservationGrant, options);
+
+export const ReadDeskAccountHome = Context.Reference<() => string>("t3/desk/ReadDeskAccountHome", {
+  defaultValue: () => () => NodeOS.userInfo().homedir,
+});
+
+function serviceAccountHome(readHome: () => string, fallback: string) {
+  try {
+    return readHome();
+  } catch (cause) {
+    if (
+      !Predicate.isObject(cause) ||
+      (cause.code !== "ENOENT" && !(Predicate.isObject(cause.info) && cause.info.code === "ENOENT"))
+    ) {
+      throw cause;
+    }
+    const home = process.env.HOME;
+    return home !== undefined && NodePath.isAbsolute(home) ? home : fallback;
+  }
+}
+
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* Config.ServerConfig;
     const identity = yield* ServerEnvironment.ServerEnvironmentIdentity;
     const environmentId = yield* identity.getEnvironmentId;
     const serverInstanceId = NodeCrypto.randomUUID();
-    const home = NodeOS.userInfo().homedir;
+    const readHome = yield* ReadDeskAccountHome;
+    const home = serviceAccountHome(readHome, config.baseDir);
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const pushPath = NodePath.join(home, ".local", "bin", "uit-push");
+    const send = Effect.fn("DeskRuntime.sendFallbackPush")((args: ReadonlyArray<string>) =>
+      spawner
+        .exitCode(
+          ChildProcess.make(pushPath, args, {
+            env: { HOME: home },
+            extendEnv: true,
+            stdin: "ignore",
+            stdout: "ignore",
+            stderr: "ignore",
+          }),
+        )
+        .pipe(
+          Effect.map((exitCode) => exitCode === 0),
+          Effect.orElseSucceed(() => false),
+          Effect.timeoutOrElse({ duration: "90 seconds", orElse: () => Effect.succeed(false) }),
+        ),
+    );
     const policy = () => readDeskAdmission(home);
     const bridge = makeDeskRouterBridge(
       NodePath.join(home, ".local", "bin", "uit-desk"),
@@ -78,9 +123,10 @@ export const layer = Layer.unwrap(
         hasProject: (project) => policy()?.hasProject(project),
       }),
     ).pipe(Layer.provideMerge(base));
-    const runtimeServices = Relay.layer({ environmentId, policy }).pipe(
-      Layer.provideMerge(services),
-    );
+    const runtimeServices = Layer.merge(
+      Relay.layer({ environmentId, policy }),
+      Fallback.layer({ environmentId, send }),
+    ).pipe(Layer.provideMerge(services));
 
     return Layer.effect(
       DeskRuntime,
@@ -90,6 +136,8 @@ export const layer = Layer.unwrap(
         const evidence = yield* Evidence.DeskProviderEvidence;
         const authority = yield* Authority.DeskReservationAuthority;
         const closure = yield* Closure.DeskClosure;
+        const relay = yield* Relay.DeskRelay;
+        const fallback = yield* Fallback.DeskFallback;
         const run = Effect.runPromiseWith(yield* Effect.context<never>());
         const dispatch = ({ method, params }: Record<string, unknown>) => {
           let operation: Effect.Effect<unknown, DeskError | SqlError>;
@@ -104,21 +152,9 @@ export const layer = Layer.unwrap(
               case DeskRelayMethods.bootstrapFence:
                 operation = fence.bootstrap(bootstrap(params));
                 break;
-              case DeskRelayMethods.advanceGeneration: {
-                const input = advance(params);
-                operation = sql.withTransaction(
-                  Effect.gen(function* () {
-                    if (
-                      input.idempotencyKey.startsWith("recover:") &&
-                      policy()?.canRecover !== true
-                    ) {
-                      return yield* new DeskError({ code: "desk_generation_mismatch" });
-                    }
-                    return yield* fence.advance(input);
-                  }),
-                );
+              case DeskRelayMethods.advanceGeneration:
+                operation = relay.advanceGeneration(advance(params));
                 break;
-              }
               case DeskRelayMethods.issueReservationGrant:
                 operation = authority.issue(grant(params));
                 break;
@@ -142,6 +178,16 @@ export const layer = Layer.unwrap(
         const start = Effect.gen(function* () {
           const platform = yield* HostProcess.Platform;
           if (platform !== "linux" && platform !== "darwin") return;
+          yield* fallback.scan().pipe(
+            Effect.catch(() => Effect.logWarning("Desk fallback scan failed")),
+            Effect.repeat(Schedule.spaced("1 second")),
+            Effect.forkScoped,
+          );
+          yield* fallback.deliver().pipe(
+            Effect.catch(() => Effect.logWarning("Desk fallback delivery pass failed")),
+            Effect.repeat(Schedule.spaced("1 second")),
+            Effect.forkScoped,
+          );
           const runtimeDir = yield* EffectConfig.option(EffectConfig.String("XDG_RUNTIME_DIR"));
           yield* authority.revokePreviousBoot;
           yield* Effect.acquireRelease(

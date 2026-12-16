@@ -157,6 +157,7 @@ export const layer = (environmentId: EnvironmentId) =>
             state = CASE WHEN card_kind = 'secret_request' THEN 'needs_resurface' ELSE 'attached_to_desk' END,
             resurface_requested_at = CASE WHEN card_kind = 'secret_request' THEN ${updatedAt} END,
             client_acked_at = NULL, client_ack_session_id = NULL, native_item_id = NULL,
+            fallback_enqueued_at = NULL,
             fallback_deadline_at = CASE WHEN fallback_delivered_at IS NULL
               THEN MIN(fallback_deadline_at, ${now + 30_000}) ELSE ${now + 30_000} END,
             updated_at = ${updatedAt}
