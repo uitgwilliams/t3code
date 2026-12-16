@@ -19,12 +19,17 @@ export function ScopeRail({
 }) {
   const gt = useGT();
   const m = useMessages();
-  const [inheritedExpanded, setInheritedExpanded] = useState(false);
-
   const ownScopes = scopes.filter((scope) => !isInheritedScope(scope));
   const inheritedScopes = scopes.filter(isInheritedScope);
   const selectedIsInherited = inheritedScopes.some((scope) => scope.id === selectedScopeId);
-  const showInherited = inheritedExpanded || selectedIsInherited;
+  const [inheritedExpanded, setInheritedExpanded] = useState(selectedIsInherited);
+  const [seenSelectedScopeId, setSeenSelectedScopeId] = useState(selectedScopeId);
+  if (seenSelectedScopeId !== selectedScopeId) {
+    setSeenSelectedScopeId(selectedScopeId);
+    if (selectedIsInherited) {
+      setInheritedExpanded(true);
+    }
+  }
 
   return (
     <nav aria-label={gt`Routing scope`} className="w-full shrink-0 md:w-52">
@@ -83,7 +88,7 @@ export function ScopeRail({
         <div className="mt-2.5 rounded-lg border border-dashed border-border px-2.5 py-2 text-xs md:ml-3.5">
           <button
             type="button"
-            aria-expanded={showInherited}
+            aria-expanded={inheritedExpanded}
             onClick={() => setInheritedExpanded((current) => !current)}
             className="flex min-h-9 w-full cursor-pointer items-center justify-between gap-2 text-left font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring md:min-h-0"
           >
@@ -93,10 +98,10 @@ export function ScopeRail({
                 : gt`${{ count: inheritedScopes.length }} boards inherit Projects`}
             </span>
             <span aria-hidden="true" className="text-muted-foreground">
-              {showInherited ? "▴" : "▾"}
+              {inheritedExpanded ? "▴" : "▾"}
             </span>
           </button>
-          {showInherited ? (
+          {inheritedExpanded ? (
             <>
               <p className="mt-1 text-muted-foreground">
                 {gt`No rules of their own. Pick one to see what it resolves to.`}

@@ -72,6 +72,13 @@ export function RolesSettingsContent(props: {
     readonly dismissedHashRole: string | undefined;
   }>({ roleId: null, dismissedHashRole: undefined });
 
+  if (
+    sheetState.dismissedHashRole !== undefined &&
+    selection?.role !== sheetState.dismissedHashRole
+  ) {
+    setSheetState({ roleId: sheetState.roleId, dismissedHashRole: undefined });
+  }
+
   const activeSheetRole: RoleRoutingRole | null =
     !isPhone && !isHistoryTab && scope
       ? (sheetState.roleId ??
@@ -218,6 +225,12 @@ export function RolesSettingsContent(props: {
                   canValidateDraft={props.canValidateDraft}
                   isPhone={isPhone}
                   isQueryPending={props.isQueryPending ?? false}
+                  targetedRoleId={selection?.role}
+                  onClearRoleAnchor={() => {
+                    if (requestedRole !== undefined) {
+                      props.selectAnchor("");
+                    }
+                  }}
                   onSelectScope={handleSelectScope}
                   onOpenRoleEditor={openRoleEditor}
                   onRefresh={props.onRefresh}

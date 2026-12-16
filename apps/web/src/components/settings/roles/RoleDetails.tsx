@@ -210,14 +210,21 @@ export function RoleCardDisclosure({
   scopeId,
   role,
   isQueryPending = false,
+  defaultOpen = false,
 }: {
   readonly data: RoleRoutingView;
   readonly scopeId: string;
   readonly role: ReturnType<typeof rolesForScope>[number];
   readonly isQueryPending?: boolean;
+  readonly defaultOpen?: boolean;
 }) {
   const gt = useGT();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
+  const [seenDefaultOpen, setSeenDefaultOpen] = useState(defaultOpen);
+  if (seenDefaultOpen !== defaultOpen) {
+    setSeenDefaultOpen(defaultOpen);
+    if (defaultOpen) setOpen(true);
+  }
   return (
     <div className="mt-2.5 border-t border-border/60 pt-2 text-xs">
       <button

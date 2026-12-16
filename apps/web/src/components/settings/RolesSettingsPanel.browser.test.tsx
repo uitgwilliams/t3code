@@ -378,10 +378,10 @@ it("collapses inherited boards in the scope rail and highlights board snapshot o
   };
 
   const selectScope = vi.fn();
-  await using screen = await render(
+  const renderMultiScope = (scopeId: string) => (
     <RolesSettingsContent
       environmentLabel="uit-gwserver"
-      requestedScope="project:router"
+      requestedScope={scopeId}
       hash=""
       data={multiScopeView}
       error={null}
@@ -392,8 +392,9 @@ it("collapses inherited boards in the scope rail and highlights board snapshot o
       writes={{ setRole: vi.fn(async () => "saved" as const) }}
       selectScope={selectScope}
       selectAnchor={vi.fn()}
-    />,
+    />
   );
+  await using screen = await render(renderMultiScope("project:router"));
 
   await expect.element(screen.getByText("2 boards inherit Projects")).toBeVisible();
   await expect.element(screen.getByText("1 override")).toBeVisible();
@@ -404,9 +405,17 @@ it("collapses inherited boards in the scope rail and highlights board snapshot o
   await expect.element(screen.getByText("DeepSeek V4.1 Flash")).toBeVisible();
   await expect.element(screen.getByText("Same as preset current (6)")).toBeVisible();
 
-  await userEvent.click(screen.getByText("2 boards inherit Projects"));
+  const inheritedToggle = screen.getByRole("button", { name: /2 boards inherit Projects/ });
+  await userEvent.click(inheritedToggle);
   await userEvent.click(screen.getByRole("button", { name: "G3" }));
   expect(selectScope).toHaveBeenCalledWith("project:g3");
+
+  // Inherited-board disclosure can still collapse while an inherited board is selected
+  await screen.rerender(renderMultiScope("project:g3"));
+  await expect.element(inheritedToggle).toHaveAttribute("aria-expanded", "true");
+  await userEvent.click(inheritedToggle);
+  await expect.element(inheritedToggle).toHaveAttribute("aria-expanded", "false");
+  await expect.element(screen.getByRole("button", { name: /^G3/ })).not.toBeInTheDocument();
 });
 
 it("renders phone view as read-only drill-down and keeps the inherited-board role picker on desktop", async () => {
@@ -808,4 +817,239 @@ it("shows live and proposed target chains with min, default, and max effort side
     )
     .toBeVisible();
   await expect.element(applyButton).toBeEnabled();
+});
+
+it("keeps saved OpenCode overrides and their Edit action visible in General and Projects", async () => {
+  await page.viewport(1280, 720);
+  if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  const openCodeOverride = [
+    { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", variant: "low" },
+  ] as const;
+  const openCodeOverrideView: RoleRoutingView = {
+    ...sampleView,
+    writeSupported: true,
+    snapshot: {
+      ...sampleView.snapshot,
+      scopes: sampleView.snapshot.scopes.map((scope) => ({
+        ...scope,
+        rules: {
+          ...scope.rules,
+          opencode_mechanical: [...openCodeOverride],
+        },
+        explicitEntry: {
+          preset: scope.preset,
+          overrides: {
+            opencode_mechanical: [...openCodeOverride],
+          },
+        },
+      })),
+    },
+  };
+
+  const renderScope = (scopeId: "general" | "project") => (
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope={scopeId}
+      hash=""
+      data={openCodeOverrideView}
+      error={null}
+      denied={false}
+      canValidateDraft={true}
+      onRefresh={vi.fn()}
+      onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+      writes={{ setRole: vi.fn(async () => "saved" as const) }}
+      selectScope={vi.fn()}
+      selectAnchor={vi.fn()}
+    />
+  );
+
+  await using screen = await render(renderScope("project"));
+  await expect
+    .element(screen.getByText("Projects default · overrides OpenCode mechanical"))
+    .toBeVisible();
+  await expect.element(screen.getByRole("heading", { name: "OpenCode mechanical" })).toBeVisible();
+  await expect.element(screen.getByText("DeepSeek V4.1 Flash")).toBeVisible();
+
+  const openCodeSection = screen.getByRole("heading", { name: "OpenCode mechanical" }).element()
+    .parentElement!.parentElement!;
+  const projectEditButton = openCodeSection.querySelector("button");
+  expect(projectEditButton?.textContent).toBe("Edit");
+  await userEvent.click(projectEditButton!);
+  await expect
+    .element(page.getByRole("dialog").getByText(/OpenCode mechanical · Projects/))
+    .toBeVisible();
+  await userEvent.click(page.getByRole("dialog").getByRole("button", { name: "Close" }));
+
+  await screen.rerender(renderScope("general"));
+  await expect
+    .element(screen.getByText("Host scope · overrides OpenCode mechanical"))
+    .toBeVisible();
+  await expect.element(screen.getByRole("heading", { name: "OpenCode mechanical" })).toBeVisible();
+  await expect.element(screen.getByText("DeepSeek V4.1 Flash")).toBeVisible();
+});
+
+it("opens the scope role list and targeted role card on a narrow deep link", async () => {
+  if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  const projectScope = sampleView.snapshot.scopes.find((scope) => scope.id === "project")!;
+  const snapshotView: RoleRoutingView = {
+    ...sampleView,
+    snapshot: {
+      ...sampleView.snapshot,
+      scopes: [
+        ...sampleView.snapshot.scopes,
+        {
+          id: "project:router",
+          label: "Router",
+          source: "explicit-board-snapshot",
+          preset: "current",
+          hashPrefix: "a96baaaa",
+          inheritsCoordinator: false,
+          rules: {
+            ...projectScope.rules,
+            opencode_mechanical: [
+              { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", variant: "low" },
+            ],
+          },
+          explicitEntry: {
+            preset: "current",
+            overrides: {
+              opencode_mechanical: [
+                { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", variant: "low" },
+              ],
+            },
+          },
+        },
+      ],
+    },
+  };
+
+  await page.viewport(390, 844);
+  try {
+    const selectAnchor = vi.fn();
+    const renderNarrow = (scopeId: string, hash: string) => (
+      <RolesSettingsContent
+        environmentLabel="uit-gwserver"
+        requestedScope={scopeId}
+        hash={hash}
+        data={snapshotView}
+        error={null}
+        denied={false}
+        canValidateDraft={true}
+        onRefresh={vi.fn()}
+        onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+        selectScope={vi.fn()}
+        selectAnchor={selectAnchor}
+      />
+    );
+
+    await using screen = await render(renderNarrow("project", "#role-worker"));
+    await expect.element(screen.getByText("Scopes with own rules")).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("button", { name: /Roles/ })).toBeVisible();
+    const workerCard = document.getElementById("role-worker");
+    expect(workerCard).not.toBeNull();
+    const workerToggle = workerCard!.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(workerToggle?.getAttribute("aria-expanded")).toBe("true");
+    const orchestratorCard = document.getElementById("role-orchestrator");
+    expect(
+      orchestratorCard
+        ?.querySelector<HTMLButtonElement>("button[aria-expanded]")
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+
+    // Going back to the scope list clears the anchor, and a later deep link re-opens Worker
+    await userEvent.click(screen.getByRole("button", { name: /Roles/ }));
+    expect(selectAnchor).toHaveBeenCalledWith("");
+    await screen.rerender(renderNarrow("project", ""));
+    await expect.element(screen.getByText("Scopes with own rules")).toBeVisible();
+
+    await screen.rerender(renderNarrow("project:router", "#role-worker"));
+    await expect.element(screen.getByText("Scopes with own rules")).not.toBeInTheDocument();
+    const snapshotWorkerRow = document.getElementById("role-worker");
+    expect(snapshotWorkerRow).not.toBeNull();
+    await expect.element(screen.getByRole("button", { name: "Hide" })).toBeVisible();
+  } finally {
+    await page.viewport(1280, 720);
+  }
+});
+
+it("reopens the desktop role sheet when the same role hash is selected again after closing", async () => {
+  await page.viewport(1280, 720);
+  const selectAnchor = vi.fn();
+  const renderDesktop = (hash: string) => (
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope="project"
+      hash={hash}
+      data={{ ...sampleView, writeSupported: true }}
+      error={null}
+      denied={false}
+      canValidateDraft={true}
+      onRefresh={vi.fn()}
+      onValidateDraft={vi.fn(async () => ({ status: "valid" as const, errors: [] }))}
+      writes={{ setRole: vi.fn(async () => "saved" as const) }}
+      selectScope={vi.fn()}
+      selectAnchor={selectAnchor}
+    />
+  );
+
+  await using screen = await render(renderDesktop("#role-worker"));
+  await expect.element(page.getByRole("dialog").getByText(/Worker · Projects/)).toBeVisible();
+
+  await userEvent.click(page.getByRole("dialog").getByRole("button", { name: "Close" }));
+  expect(selectAnchor).toHaveBeenCalledWith("");
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+
+  await screen.rerender(renderDesktop(""));
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+
+  await screen.rerender(renderDesktop("#role-worker"));
+  await expect.element(page.getByRole("dialog").getByText(/Worker · Projects/)).toBeVisible();
+});
+
+it("shows the effective escalation order alongside stored escalation targets", async () => {
+  await page.viewport(1280, 720);
+  if (sampleView.snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  const escalationTargetsView: RoleRoutingView = {
+    ...sampleView,
+    snapshot: {
+      ...sampleView.snapshot,
+      scopes: sampleView.snapshot.scopes.map((scope) =>
+        scope.id === "project"
+          ? {
+              ...scope,
+              rules: {
+                ...scope.rules,
+                escalation: [{ provider: "claude", model: "claude-opus-5-5", effort: null }],
+              },
+            }
+          : scope,
+      ),
+    },
+  };
+
+  await using _screen = await render(
+    <RolesSettingsContent
+      environmentLabel="uit-gwserver"
+      requestedScope="project"
+      hash=""
+      data={escalationTargetsView}
+      error={null}
+      denied={false}
+      canValidateDraft={false}
+      onRefresh={vi.fn()}
+      onValidateDraft={vi.fn(async () => null)}
+      selectScope={vi.fn()}
+      selectAnchor={vi.fn()}
+    />,
+  );
+
+  const escalationCard = document.getElementById("role-escalation");
+  expect(escalationCard).not.toBeNull();
+  expect(escalationCard!.textContent).toContain("Pre-cap canary and at cap, all builders");
+  expect(escalationCard!.textContent).toContain("Codex frontier");
+  expect(escalationCard!.textContent).toContain("Codex main");
+  expect(escalationCard!.textContent).toContain(
+    "The escalation runtime ignores the stored target list.",
+  );
+  expect(escalationCard!.textContent).toContain("Opus 5.5");
 });

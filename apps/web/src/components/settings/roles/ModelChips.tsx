@@ -215,17 +215,42 @@ export function RoleSummaryBody({
   const rule = scope.rules[role.id as CoreRoleId];
   const strategy = rule && "strategy" in rule ? rule.strategy : undefined;
 
-  if (rule && !("strategy" in rule)) {
+  if (role.id === "escalation") {
+    const storedTargets = rule && !("strategy" in rule) ? rule : null;
     return (
-      <div className="space-y-2">
-        <ModelChain items={rule.map(targetChipProps)} />
-        {role.id === "escalation" ? (
-          <p className="text-xs text-muted-foreground">
-            {gt`The escalation runtime ignores the stored target list.`}
+      <div className="space-y-2.5">
+        <div className="space-y-1">
+          <p className="text-2xs font-medium uppercase tracking-wider text-muted-foreground">
+            {strategy === "ranked"
+              ? gt`Pre-cap canary, all builders`
+              : gt`Pre-cap canary and at cap, all builders`}
           </p>
+          <ModelChain
+            items={[
+              { key: "esc-1", provider: "codex", name: "Codex frontier", effort: "high" },
+              { key: "esc-2", provider: "codex", name: "Codex main", effort: "xhigh" },
+            ]}
+          />
+        </div>
+        {strategy === "ranked" ? (
+          <p className="text-xs text-muted-foreground">
+            {gt`At cap: Claude builds use Claude, Codex builds use Codex, and Neon builds use Codex main@high → frontier@high.`}
+          </p>
+        ) : null}
+        {storedTargets && storedTargets.length > 0 ? (
+          <div className="space-y-1.5 border-t border-border/60 pt-2">
+            <p className="text-xs text-muted-foreground">
+              {gt`The escalation runtime ignores the stored target list.`}
+            </p>
+            <ModelChain items={storedTargets.map(targetChipProps)} />
+          </div>
         ) : null}
       </div>
     );
+  }
+
+  if (rule && !("strategy" in rule)) {
+    return <ModelChain items={rule.map(targetChipProps)} />;
   }
 
   if (role.id === "orchestrator" && strategy === "role-table") {
@@ -284,31 +309,6 @@ export function RoleSummaryBody({
       <p className="text-sm text-foreground">
         {gt`Independent fallback, chosen by who authored the change.`}
       </p>
-    );
-  }
-
-  if (role.id === "escalation") {
-    return (
-      <div className="space-y-2">
-        <div className="space-y-1">
-          <p className="text-2xs font-medium uppercase tracking-wider text-muted-foreground">
-            {strategy === "ranked"
-              ? gt`Pre-cap canary, all builders`
-              : gt`Pre-cap canary and at cap, all builders`}
-          </p>
-          <ModelChain
-            items={[
-              { key: "esc-1", provider: "codex", name: "Codex frontier", effort: "high" },
-              { key: "esc-2", provider: "codex", name: "Codex main", effort: "xhigh" },
-            ]}
-          />
-        </div>
-        {strategy === "ranked" ? (
-          <p className="text-xs text-muted-foreground">
-            {gt`At cap: Claude builds use Claude, Codex builds use Codex, and Neon builds use Codex main@high → frontier@high.`}
-          </p>
-        ) : null}
-      </div>
     );
   }
 

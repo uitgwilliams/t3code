@@ -250,7 +250,9 @@ function CompactRoleList({
   roles,
   scope,
   data,
+  isPhone,
   isQueryPending,
+  targetedRoleId,
   expandedRoleId,
   onToggleExpand,
   renderRoleAction,
@@ -259,7 +261,9 @@ function CompactRoleList({
   readonly roles: readonly ReturnType<typeof rolesForScope>[number][];
   readonly scope: RoleRoutingScope;
   readonly data: RoleRoutingView;
+  readonly isPhone: boolean;
   readonly isQueryPending: boolean;
+  readonly targetedRoleId?: RoleRoutingRole | undefined;
   readonly expandedRoleId: string | null;
   readonly onToggleExpand: (roleId: string) => void;
   readonly renderRoleAction: (roleId: RoleRoutingRole) => ReactNode;
@@ -300,6 +304,7 @@ function CompactRoleList({
                   scopeId={scope.id}
                   role={role}
                   isQueryPending={isQueryPending}
+                  defaultOpen={isPhone && targetedRoleId === role.id}
                 />
               </div>
             ) : null}
@@ -319,6 +324,8 @@ export function RolesLiveTab({
   canValidateDraft,
   isPhone = false,
   isQueryPending = false,
+  targetedRoleId,
+  onClearRoleAnchor,
   onSelectScope,
   onOpenRoleEditor,
   onRefresh,
@@ -331,17 +338,31 @@ export function RolesLiveTab({
   readonly canValidateDraft: boolean;
   readonly isPhone?: boolean;
   readonly isQueryPending?: boolean;
+  readonly targetedRoleId?: RoleRoutingRole | undefined;
+  readonly onClearRoleAnchor?: (() => void) | undefined;
   readonly onSelectScope: (scopeId: string) => void;
   readonly onOpenRoleEditor: (roleId: RoleRoutingRole) => void;
   readonly onRefresh: () => void;
 }) {
   const gt = useGT();
   const m = useMessages();
+  const targetKey = targetedRoleId ? `${scope?.id ?? ""}:${targetedRoleId}` : null;
+  const [seenTargetKey, setSeenTargetKey] = useState<string | null>(targetKey);
   const [scopeActionsOpenFor, setScopeActionsOpenFor] = useState<string | null>(null);
-  const [expandedRoleId, setExpandedRoleId] = useState<string | null>(null);
+  const [expandedRoleId, setExpandedRoleId] = useState<string | null>(() => targetedRoleId ?? null);
   const [openCodeExpanded, setOpenCodeExpanded] = useState(false);
-  const [phoneScreen, setPhoneScreen] = useState<"list" | "detail">("list");
+  const [phoneScreen, setPhoneScreen] = useState<"list" | "detail">(() =>
+    targetedRoleId ? "detail" : "list",
+  );
   const [bannerRoleId, setBannerRoleId] = useState<RoleRoutingRole>("orchestrator");
+
+  if (seenTargetKey !== targetKey) {
+    setSeenTargetKey(targetKey);
+    if (targetedRoleId) {
+      setPhoneScreen("detail");
+      setExpandedRoleId(targetedRoleId);
+    }
+  }
 
   if (data.snapshot.status === "unavailable") {
     return (
@@ -386,6 +407,10 @@ export function RolesLiveTab({
   const overrideRoleIds = scope ? explicitOverrideRoleIds(scope) : [];
   const overrideRoleSet = new Set<RoleRoutingRole>(overrideRoleIds);
   const showSnapshotOverrideSplit = explicitSnapshot && overrideRoleIds.length > 0;
+  const visibleJobs = showSnapshotOverrideSplit
+    ? jobs.filter((job) => !overrideRoleSet.has(job.id))
+    : jobs;
+  const openCodeIsOpen = openCodeExpanded || visibleJobs.some((job) => job.targets.length > 0);
 
   const canWriteRole = !isPhone && Boolean(writes?.setRole);
   const canInspectRole = !isPhone && canValidateDraft && data.options !== null;
@@ -466,7 +491,10 @@ export function RolesLiveTab({
           <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
             <button
               type="button"
-              onClick={() => setPhoneScreen("list")}
+              onClick={() => {
+                setPhoneScreen("list");
+                if (targetedRoleId) onClearRoleAnchor?.();
+              }}
               className="inline-flex min-h-11 items-center gap-1 text-sm font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
             >
               <span aria-hidden="true">‹</span>
@@ -591,6 +619,7 @@ export function RolesLiveTab({
                                 scopeId={scope.id}
                                 role={coreRole}
                                 isQueryPending={isQueryPending}
+                                defaultOpen={isPhone && targetedRoleId === coreRole.id}
                               />
                             </>
                           ) : rule && !("strategy" in rule) ? (
@@ -611,7 +640,9 @@ export function RolesLiveTab({
                       roles={inheritedCoordinatorRoles}
                       scope={scope}
                       data={data}
+                      isPhone={isPhone}
                       isQueryPending={isQueryPending}
+                      targetedRoleId={targetedRoleId}
                       expandedRoleId={expandedRoleId}
                       onToggleExpand={(roleId) =>
                         setExpandedRoleId((current) => (current === roleId ? null : roleId))
@@ -633,7 +664,9 @@ export function RolesLiveTab({
                       roles={presetRoles}
                       scope={scope}
                       data={data}
+                      isPhone={isPhone}
                       isQueryPending={isQueryPending}
+                      targetedRoleId={targetedRoleId}
                       expandedRoleId={expandedRoleId}
                       onToggleExpand={(roleId) =>
                         setExpandedRoleId((current) => (current === roleId ? null : roleId))
@@ -677,6 +710,7 @@ export function RolesLiveTab({
                         scopeId={scope.id}
                         role={role}
                         isQueryPending={isQueryPending}
+                        defaultOpen={isPhone && targetedRoleId === role.id}
                       />
                     </section>
                   );
@@ -684,54 +718,60 @@ export function RolesLiveTab({
               </div>
             )}
 
-            {jobs.filter((job) => !overrideRoleSet.has(job.id)).length > 0 ? (
+            {visibleJobs.length > 0 ? (
               <section className="rounded-xl border border-border bg-card px-4 py-3">
                 <button
                   type="button"
-                  aria-expanded={openCodeExpanded || jobs.some((job) => job.targets.length > 0)}
+                  aria-expanded={openCodeIsOpen}
                   onClick={() => setOpenCodeExpanded((current) => !current)}
                   className="flex w-full cursor-pointer items-center justify-between text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                 >
                   <span>{gt`OpenCode job roles`}</span>
                   <span aria-hidden="true" className="text-xs text-muted-foreground">
-                    {openCodeExpanded || jobs.some((job) => job.targets.length > 0) ? "▴" : "▾"}
+                    {openCodeIsOpen ? "▴" : "▾"}
                   </span>
                 </button>
-                {openCodeExpanded || jobs.some((job) => job.targets.length > 0) ? (
+                {openCodeIsOpen ? (
                   <div className="mt-3 space-y-4">
                     {scope.source === "inherited-project" &&
-                    jobs.some((job) => job.targets.length > 0) ? (
+                    visibleJobs.some((job) => job.targets.length > 0) ? (
                       <p className="text-xs text-muted-foreground">{gt`Inherited from Projects`}</p>
                     ) : null}
-                    {jobs
-                      .filter((job) => !overrideRoleSet.has(job.id))
-                      .map((job) => {
-                        const rule = scope.rules[job.id];
-                        return (
-                          <div
-                            key={job.id}
-                            className="space-y-2 border-t border-border/60 pt-3 first:border-t-0 first:pt-0"
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
+                    {visibleJobs.map((job) => {
+                      const rule = scope.rules[job.id];
+                      return (
+                        <div
+                          key={job.id}
+                          id={`role-${job.id}`}
+                          className="space-y-2 border-t border-border/60 pt-3 first:border-t-0 first:pt-0"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <h4 className="text-sm font-medium text-foreground">
                                 {openCodeRoleLabel(job.id, m)}
                               </h4>
-                              {renderRoleAction(job.id)}
+                              {overrideRoleSet.has(job.id) ? (
+                                <Badge variant="info" size="sm">
+                                  {gt`override`}
+                                </Badge>
+                              ) : null}
                             </div>
-                            {rule && !("strategy" in rule) ? (
-                              <ModelChain items={rule.map(targetChipProps)} />
-                            ) : null}
-                            {data.options ? (
-                              <EligibleOptionsDetails
-                                data={data}
-                                scopeId={scope.id}
-                                roleId={job.id}
-                                isQueryPending={isQueryPending}
-                              />
-                            ) : null}
+                            {renderRoleAction(job.id)}
                           </div>
-                        );
-                      })}
+                          {rule && !("strategy" in rule) ? (
+                            <ModelChain items={rule.map(targetChipProps)} />
+                          ) : null}
+                          {data.options ? (
+                            <EligibleOptionsDetails
+                              data={data}
+                              scopeId={scope.id}
+                              roleId={job.id}
+                              isQueryPending={isQueryPending}
+                            />
+                          ) : null}
+                        </div>
+                      );
+                    })}
                   </div>
                 ) : null}
               </section>
