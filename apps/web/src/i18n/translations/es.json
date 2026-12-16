@@ -20992,6 +20992,7 @@
     "/ 30 s"
   ],
   "cabd8a3de13ec801": "Cualquier archivo local",
+  "bb5c628bd736d9bb": "Archivos locales fuera de las cachés",
   "4d6851557ad60082": "Cambios sin commit",
   "768b9a26068535b1": "Archivos con seguimiento editados",
   "80efb3b748eec039": [["counts"], " en todas las máquinas"],
@@ -21090,6 +21091,7 @@
   "4b1741f3c194a123": "Eliminar los worktrees sin cambios",
   "c05ccb338ab7c6a5": "Quita los worktrees sin commits más allá de la rama predeterminada.",
   "3a8efe91af5691da": "Incluye los archivos ignorados, excepto node_modules.",
+  "4e971e8cf6aeb651": "Conserva los cambios, los archivos sin seguimiento y los archivos ignorados que estén fuera de las cachés conocidas.",
   "57b6da999c6ba69d": "Elimina los archivos sin seguimiento e ignorados, incluido .env.",
   "1076a32182269155": "Conserva las ediciones y los archivos sin seguimiento. Elimina los archivos ignorados, incluido .env.",
   "574584b1cd0a6a88": "Conservar los worktrees con cambios locales",

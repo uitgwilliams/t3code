@@ -304,6 +304,7 @@ function RetentionControl({
 
 const KEEP_WHEN_LABELS = {
   "any-local-files": msg("Any local files"),
+  "non-cache-files": msg("Local files outside caches"),
   "uncommitted-changes": msg("Uncommitted changes"),
   "tracked-changes": msg("Edited tracked files"),
 } as const;
@@ -847,9 +848,11 @@ export function WorktreeCleanupSection() {
                   description={
                     settings.worktreeKeepWhen === "any-local-files"
                       ? gt`Includes ignored files, except node_modules.`
-                      : settings.worktreeKeepWhen === "tracked-changes"
-                        ? gt`Deletes untracked and ignored files, including .env.`
-                        : gt`Keeps edits and untracked files. Deletes ignored files, including .env.`
+                      : settings.worktreeKeepWhen === "non-cache-files"
+                        ? gt`Keeps edits, untracked files, and ignored files outside known caches.`
+                        : settings.worktreeKeepWhen === "tracked-changes"
+                          ? gt`Deletes untracked and ignored files, including .env.`
+                          : gt`Keeps edits and untracked files. Deletes ignored files, including .env.`
                   }
                   serverScoped={!isProjectScope}
                   control={
@@ -858,6 +861,7 @@ export function WorktreeCleanupSection() {
                       onValueChange={(next) => {
                         if (
                           next === "any-local-files" ||
+                          next === "non-cache-files" ||
                           next === "uncommitted-changes" ||
                           next === "tracked-changes"
                         )
@@ -874,6 +878,9 @@ export function WorktreeCleanupSection() {
                       <SelectPopup align="end" alignItemWithTrigger={false}>
                         <SelectItem value="any-local-files">
                           <T>Any local files</T>
+                        </SelectItem>
+                        <SelectItem value="non-cache-files">
+                          {messages(KEEP_WHEN_LABELS["non-cache-files"])}
                         </SelectItem>
                         <SelectItem value="uncommitted-changes">
                           <T>Uncommitted changes</T>

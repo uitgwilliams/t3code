@@ -21061,6 +21061,7 @@
     "/ 30 s"
   ],
   "cabd8a3de13ec801": "Beliebige lokale Dateien",
+  "bb5c628bd736d9bb": "Lokale Dateien außerhalb von Cache-Verzeichnissen",
   "4d6851557ad60082": "Nicht committete Änderungen",
   "768b9a26068535b1": "Bearbeitete versionierte Dateien",
   "80efb3b748eec039": [["counts"], " auf jedem Rechner"],
@@ -21159,6 +21160,7 @@
   "4b1741f3c194a123": "Unveränderte Worktrees löschen",
   "c05ccb338ab7c6a5": "Worktrees ohne Commits über den Standard-Branch hinaus entfernen.",
   "3a8efe91af5691da": "Einschließlich ignorierter Dateien, außer node_modules.",
+  "4e971e8cf6aeb651": "Behält Änderungen, nicht versionierte Dateien und ignorierte Dateien außerhalb bekannter Cache-Verzeichnisse.",
   "57b6da999c6ba69d": "Löscht nicht versionierte und ignorierte Dateien, einschließlich .env.",
   "1076a32182269155": "Behält Bearbeitungen und nicht versionierte Dateien. Löscht ignorierte Dateien, einschließlich .env.",
   "574584b1cd0a6a88": "Worktrees mit lokalen Änderungen behalten",

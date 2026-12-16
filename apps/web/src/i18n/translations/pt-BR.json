@@ -21013,6 +21013,7 @@
     "/ 30 s"
   ],
   "cabd8a3de13ec801": "Quaisquer arquivos locais",
+  "bb5c628bd736d9bb": "Arquivos locais fora dos caches",
   "4d6851557ad60082": "Alterações sem commit",
   "768b9a26068535b1": "Arquivos rastreados editados",
   "80efb3b748eec039": [["counts"], " em todas as máquinas"],
@@ -21111,6 +21112,7 @@
   "4b1741f3c194a123": "Excluir worktrees sem alterações",
   "c05ccb338ab7c6a5": "Remove worktrees sem commits além do branch padrão.",
   "3a8efe91af5691da": "Inclui arquivos ignorados, exceto node_modules.",
+  "4e971e8cf6aeb651": "Preserva alterações, arquivos não rastreados e arquivos ignorados que estejam fora dos caches conhecidos.",
   "57b6da999c6ba69d": "Exclui arquivos não rastreados e ignorados, incluindo .env.",
   "1076a32182269155": "Mantém edições e arquivos não rastreados. Exclui arquivos ignorados, incluindo .env.",
   "574584b1cd0a6a88": "Manter worktrees com alterações locais",
