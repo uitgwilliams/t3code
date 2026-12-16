@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -30,6 +31,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as UrlParams from "effect/http/UrlParams";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -925,15 +927,22 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
+  type GoUsageMockResponse =
+    | {
+        readonly status: number;
+        readonly percent?: number;
+        readonly rolling?: number;
+        readonly weekly?: number;
+        readonly monthly?: number;
+      }
+    | { readonly networkError: string };
+
   const makeHeadlessGoUsageFixture = (options?: {
     readonly enabled?: boolean;
     readonly environment?: Parameters<typeof OpenCodeDriver.create>[0]["environment"];
     readonly instanceName?: string;
     readonly authFile?: { readonly path: string; readonly read: () => string };
-    readonly onGoUsageRequest?: () => Effect.Effect<{
-      readonly status: number;
-      readonly percent: number;
-    }>;
+    readonly onGoUsageRequest?: () => Effect.Effect<GoUsageMockResponse>;
     readonly onWorkspaceUsageRequest?: () => Effect.Effect<{
       readonly status: number;
       readonly body?: unknown;
@@ -972,23 +981,48 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
                 counts.goUsageInFlight,
               );
             }),
-            () =>
-              (options?.onGoUsageRequest
+            () => {
+              const responseEffect: Effect.Effect<GoUsageMockResponse> = options?.onGoUsageRequest
                 ? options.onGoUsageRequest()
-                : Effect.succeed({ status: 200, percent: 10 })
-              ).pipe(
-                Effect.map(({ status, percent }) => {
-                  const window = { percent, resetsAt: "2026-12-20T00:00:00.000Z" };
-                  return HttpClientResponse.fromWeb(
-                    request,
-                    status === 200
-                      ? Response.json({
-                          usage: { rolling: window, weekly: window, monthly: window },
-                        })
-                      : new Response("upstream error", { status }),
+                : Effect.succeed({ status: 200, percent: 10 });
+              return responseEffect.pipe(
+                Effect.flatMap((result) => {
+                  if ("networkError" in result) {
+                    return Effect.fail(
+                      new HttpClientError.HttpClientError({
+                        reason: new HttpClientError.TransportError({
+                          request,
+                          description: result.networkError,
+                        }),
+                      }),
+                    );
+                  }
+                  const { status } = result;
+                  const rolling = {
+                    percent: result.rolling ?? result.percent ?? 10,
+                    resetsAt: "2026-12-20T00:00:00.000Z",
+                  };
+                  const weekly = {
+                    percent: result.weekly ?? result.percent ?? 10,
+                    resetsAt: "2026-12-24T00:00:00.000Z",
+                  };
+                  const monthly = {
+                    percent: result.monthly ?? result.percent ?? 10,
+                    resetsAt: "2027-01-01T00:00:00.000Z",
+                  };
+                  return Effect.succeed(
+                    HttpClientResponse.fromWeb(
+                      request,
+                      status === 200
+                        ? Response.json({
+                            usage: { rolling, weekly, monthly },
+                          })
+                        : new Response("upstream error", { status }),
+                    ),
                   );
                 }),
-              ),
+              );
+            },
             () =>
               Effect.sync(() => {
                 counts.goUsageInFlight -= 1;
@@ -1116,12 +1150,22 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       Effect.gen(function* () {
         let gate: Deferred.Deferred<void> | undefined;
         let gateReached: Deferred.Deferred<void> | undefined;
+        const schedule = [
+          { status: 200, rolling: 10, weekly: 20, monthly: 30 },
+          { status: 200, rolling: 15, weekly: 25, monthly: 35 },
+          { status: 200, rolling: 22, weekly: 32, monthly: 42 },
+          { status: 200, rolling: 31, weekly: 41, monthly: 51 },
+          { status: 200, rolling: 38, weekly: 48, monthly: 58 },
+        ] as const;
+        let callIndex = 0;
         const { instance, counts } = yield* makeHeadlessGoUsageFixture({
           onGoUsageRequest: () =>
             Effect.gen(function* () {
+              const next = schedule[Math.min(callIndex, schedule.length - 1)]!;
+              callIndex += 1;
               if (gateReached) yield* Deferred.succeed(gateReached, undefined);
               if (gate) yield* Deferred.await(gate);
-              return { status: 200, percent: 10 };
+              return next;
             }),
         });
         yield* TestClock.adjust("5 seconds");
@@ -1139,17 +1183,44 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         yield* TestClock.adjust("9 minutes");
         assert.strictEqual(counts.goUsageReads, 1);
 
-        yield* TestClock.adjust("1 minute");
-        assert.strictEqual(counts.goUsageReads, 2);
-        const refreshed = yield* instance.snapshot.getSnapshot;
-        assert.isAbove(
-          Date.parse(refreshed.usageLimits!.checkedAt),
-          Date.parse(initial.usageLimits!.checkedAt),
-        );
-        assert.strictEqual(
-          changes.at(-1)?.usageLimits?.checkedAt,
-          refreshed.usageLimits?.checkedAt,
-        );
+        // 3 consecutive headless cycles with no UI client attached, each publishing fresh 5h, weekly, and monthly windows + new checkedAt.
+        let previousCheckedAt = Date.parse(initial.usageLimits!.checkedAt);
+        const expectedCycles = [
+          { adjust: "1 minute", reads: 2, rolling: 15, weekly: 25, monthly: 35 },
+          { adjust: "10 minutes", reads: 3, rolling: 22, weekly: 32, monthly: 42 },
+          { adjust: "10 minutes", reads: 4, rolling: 31, weekly: 41, monthly: 51 },
+        ] as const;
+        for (const expected of expectedCycles) {
+          const changesBefore = changes.length;
+          yield* TestClock.adjust(expected.adjust);
+          assert.strictEqual(counts.goUsageReads, expected.reads);
+          const current = yield* instance.snapshot.getSnapshot;
+          const currentCheckedAt = Date.parse(current.usageLimits!.checkedAt);
+          assert.isAbove(currentCheckedAt, previousCheckedAt);
+          const publishedUsage = changes
+            .slice(changesBefore)
+            .filter(
+              (snapshot) => snapshot.usageLimits?.checkedAt === current.usageLimits?.checkedAt,
+            );
+          assert.isAtLeast(publishedUsage.length, 1);
+          assert.strictEqual(
+            changes.at(-1)?.usageLimits?.checkedAt,
+            current.usageLimits?.checkedAt,
+          );
+          assert.deepStrictEqual(
+            current.usageLimits?.windows.map(({ id, kind, usedPercent }) => ({
+              id,
+              kind,
+              usedPercent,
+            })),
+            [
+              { id: "go_rolling", kind: "session", usedPercent: expected.rolling },
+              { id: "go_weekly", kind: "weekly", usedPercent: expected.weekly },
+              { id: "go_monthly", kind: "monthly", usedPercent: expected.monthly },
+            ],
+          );
+          previousCheckedAt = currentCheckedAt;
+        }
 
         // Advance to 2s before the next 10-minute tick so the in-flight read stays under its 5s timeout.
         yield* TestClock.adjust("9 minutes");
@@ -1162,7 +1233,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         yield* TestClock.adjust("3 seconds");
         assert.strictEqual(counts.goUsageInFlight, 1);
         assert.strictEqual(counts.maxGoUsageInFlight, 1);
-        assert.strictEqual(counts.goUsageReads, 3);
+        assert.strictEqual(counts.goUsageReads, 5);
         yield* Deferred.succeed(gate, undefined);
         yield* Fiber.join(manualRefresh);
         assert.strictEqual(counts.maxGoUsageInFlight, 1);
@@ -1195,43 +1266,111 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
-  it.effect("keeps the prior Go usage reading and checkedAt when a headless refresh fails", () =>
-    Effect.gen(function* () {
-      let response = { status: 200, percent: 10 };
-      const { instance, counts } = yield* makeHeadlessGoUsageFixture({
-        instanceName: "opencode-headless-failure-keeps-prior",
-        onGoUsageRequest: () => Effect.sync(() => response),
-      });
-      yield* TestClock.adjust("5 seconds");
-      const initial = yield* instance.snapshot.getSnapshot;
-      assert.strictEqual(initial.status, "ready");
-      assert.strictEqual(counts.goUsageReads, 1);
+  it.effect(
+    "keeps the prior Go usage reading and checkedAt across 403, 500, 429, and network outages, ages checkedAt while failing, and recovers automatically",
+    () =>
+      Effect.gen(function* () {
+        let response:
+          | { readonly status: number; readonly percent: number }
+          | { readonly networkError: string } = { status: 200, percent: 10 };
+        const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-failure-keeps-prior",
+          onGoUsageRequest: () => Effect.sync(() => response),
+        });
+        yield* TestClock.adjust("5 seconds");
+        let lastGood = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(lastGood.status, "ready");
+        assert.strictEqual(counts.goUsageReads, 1);
 
-      const changes: ServerProvider[] = [];
-      yield* instance.snapshot.streamChanges.pipe(
-        Stream.runForEach((snapshot) => Effect.sync(() => changes.push(snapshot))),
-        Effect.forkScoped,
-      );
+        const changes: ServerProvider[] = [];
+        yield* instance.snapshot.streamChanges.pipe(
+          Stream.runForEach((snapshot) => Effect.sync(() => changes.push(snapshot))),
+          Effect.forkScoped,
+        );
 
-      response = { status: 500, percent: 0 };
-      yield* TestClock.adjust("10 minutes");
-      assert.strictEqual(counts.goUsageReads, 2);
-      const afterFailure = yield* instance.snapshot.getSnapshot;
-      assert.strictEqual(afterFailure.usageLimits?.checkedAt, initial.usageLimits?.checkedAt);
-      assert.strictEqual(afterFailure.usageLimits?.unavailable, undefined);
-      assert.deepStrictEqual(afterFailure.usageLimits?.windows, initial.usageLimits?.windows);
-      assert.strictEqual(changes.length, 0);
+        const outages: ReadonlyArray<{
+          readonly failure:
+            | { readonly status: number; readonly percent: number }
+            | { readonly networkError: string };
+          readonly recoveredPercent: number;
+          readonly failedCycles: number;
+        }> = [
+          { failure: { status: 403, percent: 0 }, recoveredPercent: 18, failedCycles: 1 },
+          { failure: { status: 500, percent: 0 }, recoveredPercent: 27, failedCycles: 1 },
+          { failure: { status: 429, percent: 0 }, recoveredPercent: 34, failedCycles: 1 },
+          {
+            failure: { networkError: "connect ECONNRESET https://opencode.ai/zen/go/v1/usage" },
+            recoveredPercent: 45,
+            failedCycles: 3,
+          },
+        ];
 
-      response = { status: 200, percent: 27 };
-      yield* TestClock.adjust("10 minutes");
-      assert.strictEqual(counts.goUsageReads, 3);
-      const recovered = yield* instance.snapshot.getSnapshot;
-      assert.isAbove(
-        Date.parse(recovered.usageLimits!.checkedAt),
-        Date.parse(initial.usageLimits!.checkedAt),
-      );
-      assert.strictEqual(recovered.usageLimits?.windows[0]?.usedPercent, 27);
-    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+        for (const { failure, recoveredPercent, failedCycles } of outages) {
+          const readsBefore = counts.goUsageReads;
+          const changesBefore = changes.length;
+          response = failure;
+          yield* TestClock.adjust(`${failedCycles * 10} minutes`);
+          assert.strictEqual(counts.goUsageReads, readsBefore + failedCycles);
+          const duringOutage = yield* instance.snapshot.getSnapshot;
+          assert.strictEqual(duringOutage.usageLimits?.checkedAt, lastGood.usageLimits?.checkedAt);
+          assert.strictEqual(duringOutage.usageLimits?.unavailable, undefined);
+          assert.deepStrictEqual(duringOutage.usageLimits?.windows, lastGood.usageLimits?.windows);
+          assert.deepStrictEqual(
+            changes
+              .slice(changesBefore)
+              .filter(
+                (snapshot) => snapshot.usageLimits?.checkedAt !== lastGood.usageLimits?.checkedAt,
+              ),
+            [],
+          );
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          assert.isAtLeast(
+            nowMs - Date.parse(duringOutage.usageLimits!.checkedAt),
+            failedCycles * 10 * 60_000,
+          );
+
+          response = { status: 200, percent: recoveredPercent };
+          const changesBeforeRecovery = changes.length;
+          yield* TestClock.adjust("10 minutes");
+          assert.strictEqual(counts.goUsageReads, readsBefore + failedCycles + 1);
+          const recovered = yield* instance.snapshot.getSnapshot;
+          assert.isAbove(
+            Date.parse(recovered.usageLimits!.checkedAt),
+            Date.parse(lastGood.usageLimits!.checkedAt),
+          );
+          assert.strictEqual(recovered.usageLimits?.windows[0]?.usedPercent, recoveredPercent);
+          assert.isAtLeast(
+            changes
+              .slice(changesBeforeRecovery)
+              .filter(
+                (snapshot) => snapshot.usageLimits?.checkedAt === recovered.usageLimits?.checkedAt,
+              ).length,
+            1,
+          );
+          lastGood = recovered;
+        }
+
+        // Without any prior good reading, a startup outage surfaces probeFailed (never healthy) and recovers automatically.
+        let startupResponse:
+          | { readonly status: number; readonly percent: number }
+          | { readonly networkError: string } = {
+          networkError: "connect ETIMEDOUT https://opencode.ai/zen/go/v1/usage",
+        };
+        const startupOutage = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-startup-outage",
+          onGoUsageRequest: () => Effect.sync(() => startupResponse),
+        });
+        yield* TestClock.adjust("5 seconds");
+        const failedInitial = yield* startupOutage.instance.snapshot.getSnapshot;
+        assert.strictEqual(failedInitial.usageLimits?.unavailable?.reason, "probeFailed");
+        assert.deepStrictEqual(failedInitial.usageLimits?.windows, []);
+
+        startupResponse = { status: 200, percent: 12 };
+        yield* TestClock.adjust("10 minutes");
+        const recoveredInitial = yield* startupOutage.instance.snapshot.getSnapshot;
+        assert.strictEqual(recoveredInitial.usageLimits?.unavailable, undefined);
+        assert.strictEqual(recoveredInitial.usageLimits?.windows[0]?.usedPercent, 12);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
   it.effect(
@@ -1261,7 +1400,12 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         assert.strictEqual(afterForbidden.usageLimits?.checkedAt, initial.usageLimits?.checkedAt);
         assert.strictEqual(afterForbidden.usageLimits?.unavailable, undefined);
         assert.deepStrictEqual(afterForbidden.usageLimits?.windows, initial.usageLimits?.windows);
-        assert.strictEqual(changes.length, 0);
+        assert.deepStrictEqual(
+          changes.filter(
+            (snapshot) => snapshot.usageLimits?.checkedAt !== initial.usageLimits?.checkedAt,
+          ),
+          [],
+        );
 
         response = { status: 200, percent: 33 };
         yield* TestClock.adjust("10 minutes");
