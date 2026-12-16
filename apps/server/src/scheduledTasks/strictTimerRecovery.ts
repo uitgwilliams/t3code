@@ -10,6 +10,35 @@ import * as Schema from "effect/Schema";
 
 import { currentFixedTimeSlot, isSameSchedule } from "./Schedule.ts";
 
+const COORDINATOR_HOLD_INITIAL_BACKOFF_MS = 5 * 60_000;
+const COORDINATOR_HOLD_MAX_BACKOFF_MS = 30 * 60_000;
+
+export function coordinatorHoldBackoffMs(attempts: number): number {
+  const exponent = Math.min(Math.max(attempts - 1, 0), 10);
+  return Math.min(
+    COORDINATOR_HOLD_MAX_BACKOFF_MS,
+    COORDINATOR_HOLD_INITIAL_BACKOFF_MS * 2 ** exponent,
+  );
+}
+
+const HeldRouteDiagnostics = Schema.Struct({
+  version: Schema.Literal(1),
+  attempts: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  retryAt: IsoDateTime,
+  code: Schema.NullOr(Schema.String),
+  detail: Schema.NullOr(Schema.String),
+  stderr: Schema.NullOr(Schema.String),
+});
+
+const HeldRouteJson = Schema.fromJsonString(
+  Schema.Struct({
+    ...ScheduledTaskModelRoute.fields,
+    _hold: HeldRouteDiagnostics,
+  }),
+);
+export const decodeHeldRoute = Schema.decodeUnknownOption(HeldRouteJson);
+export const encodeHeldRoute = Schema.encodeEffect(HeldRouteJson);
+
 const TimerAttempt = Schema.Struct({
   version: Schema.Literal(1),
   state: Schema.Literals(["initial", "used", "invalidated"]),
@@ -35,6 +64,7 @@ export function timerStillEligible(
   route: ScheduledTaskModelRoute,
   attempt: TimerAttempt,
   now: DateTime.Zoned,
+  effectiveTaskRoute: ScheduledTaskModelRoute | null = task.modelRoute ?? null,
 ): boolean {
   const slotMillis = Date.parse(attempt.slotAt);
   const dueMillis = Date.parse(attempt.dueAt);
@@ -44,9 +74,9 @@ export function timerStillEligible(
     slotMillis < dueMillis ||
     route.strict !== true ||
     !task.enabled ||
-    task.modelRoute?.strict !== true ||
-    task.modelRoute.role !== route.role ||
-    task.modelRoute.class !== route.class ||
+    effectiveTaskRoute?.strict !== true ||
+    effectiveTaskRoute.role !== route.role ||
+    effectiveTaskRoute.class !== route.class ||
     task.threadId === null ||
     task.threadId !== attempt.threadId ||
     task.projectId !== attempt.projectId ||

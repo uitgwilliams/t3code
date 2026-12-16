@@ -3227,6 +3227,7 @@ it.live(
           taskId: reportTaskId,
           fireKey: "fire:stderr-check",
           projectId,
+          threadId: reportHolderId,
           modelRoute: { role: "orchestrator", strict: true },
         }).pipe(
           Effect.provide(
@@ -3240,13 +3241,11 @@ it.live(
             ),
           ),
         );
-        const capturedStderr = Reflect.get(resolved, "stderr");
-        expect(typeof capturedStderr).toBe("string");
-        const stderrText = typeof capturedStderr === "string" ? capturedStderr : "";
-        expect(stderrText).toContain("quota check failed");
-        expect(Buffer.byteLength(stderrText, "utf8")).toBeLessThanOrEqual(2048);
+        expect(resolved.stderr).toBeTruthy();
+        expect(resolved.stderr).toContain("quota check failed");
+        expect(Buffer.byteLength(resolved.stderr ?? "", "utf8")).toBeLessThanOrEqual(2048);
         for (const secret of [bearerSecret, anthropicSecret, githubSecret, kvSecret]) {
-          expect(stderrText).not.toContain(secret);
+          expect(resolved.stderr).not.toContain(secret);
           expect(resolved.modelRouteError ?? "").not.toContain(secret);
         }
         if (modeArgs.includes("nonzero")) {
@@ -3559,14 +3558,11 @@ it.live.each([false, true])(
     Effect.gen(function* () {
       const holderThreadId = ThreadId.make("thread:project-schedule-holder");
       const otherThreadId = ThreadId.make("thread:other-bound-thread");
-      const coordinatorSettings: DeepPartial<ServerSettingsData> = Object.assign(
-        {
+      const harness = makeHarness({
+        settings: {
+          scheduledTaskStrictCoordinatorRouting: settingEnabled,
           scheduledTaskModelRouteCommand: [process.execPath, FIXTURE_PATH, "--mode", "nonzero"],
         },
-        { scheduledTaskStrictCoordinatorRouting: settingEnabled },
-      );
-      const harness = makeHarness({
-        settings: coordinatorSettings,
         providers: providersWithExactModel,
       });
       yield* Effect.gen(function* () {

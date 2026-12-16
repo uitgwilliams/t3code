@@ -227,7 +227,13 @@ export const ScheduledTaskUpsertSchedule = Schema.Union([
 ]);
 export type ScheduledTaskUpsertSchedule = typeof ScheduledTaskUpsertSchedule.Type;
 
-export const ScheduledTaskRunStatus = Schema.Literals(["never", "running", "succeeded", "failed"]);
+export const ScheduledTaskRunStatus = Schema.Literals([
+  "never",
+  "running",
+  "succeeded",
+  "failed",
+  "held",
+]);
 export type ScheduledTaskRunStatus = typeof ScheduledTaskRunStatus.Type;
 
 export const ScheduledTaskWebhookEndpoint = Schema.Struct({
@@ -268,6 +274,7 @@ export const ScheduledTaskModelRouteHoldReason = Schema.Literals([
   "resolver_timeout",
   "resolver_invalid_output",
   "target_unverifiable",
+  "coordinator_hold",
 ]);
 export type ScheduledTaskModelRouteHoldReason = typeof ScheduledTaskModelRouteHoldReason.Type;
 

@@ -342,17 +342,11 @@ describe("scheduledTaskModelRouteCommand", () => {
 
 describe("scheduledTaskStrictCoordinatorRouting", () => {
   it("defaults off, decodes booleans in settings and patches, and requires providers:manage scope", () => {
-    expect(Reflect.get(DEFAULT_SERVER_SETTINGS, "scheduledTaskStrictCoordinatorRouting")).toBe(
-      false,
-    );
-    expect(Reflect.get(decodeServerSettings({}), "scheduledTaskStrictCoordinatorRouting")).toBe(
-      false,
-    );
+    expect(DEFAULT_SERVER_SETTINGS.scheduledTaskStrictCoordinatorRouting).toBe(false);
+    expect(decodeServerSettings({}).scheduledTaskStrictCoordinatorRouting).toBe(false);
     expect(
-      Reflect.get(
-        decodeServerSettings({ scheduledTaskStrictCoordinatorRouting: true }),
-        "scheduledTaskStrictCoordinatorRouting",
-      ),
+      decodeServerSettings({ scheduledTaskStrictCoordinatorRouting: true })
+        .scheduledTaskStrictCoordinatorRouting,
     ).toBe(true);
     expect(decodeServerSettingsPatch({ scheduledTaskStrictCoordinatorRouting: true })).toEqual({
       scheduledTaskStrictCoordinatorRouting: true,
@@ -361,9 +355,9 @@ describe("scheduledTaskStrictCoordinatorRouting", () => {
       scheduledTaskStrictCoordinatorRouting: false,
     });
     expect(
-      requiredScopesForServerSettingsPatch(
-        decodeServerSettingsPatch({ scheduledTaskStrictCoordinatorRouting: true }),
-      ),
+      requiredScopesForServerSettingsPatch({
+        scheduledTaskStrictCoordinatorRouting: true,
+      }),
     ).toEqual(["providers:manage"]);
   });
 });

@@ -404,12 +404,14 @@ const RUN_STATUS_LABELS: Record<ScheduledTask["lastRunStatus"], string | Msg> = 
   running: msg({ context: "scheduled task run status" })`Running`,
   succeeded: msg("Succeeded"),
   failed: msg({ context: "scheduled task run status" })`Failed`,
+  held: msg({ context: "scheduled task run status" })`Held`,
 };
 
 function statusVariant(status: ScheduledTask["lastRunStatus"]) {
   if (status === "failed") return "error";
   if (status === "succeeded") return "success";
   if (status === "running") return "info";
+  if (status === "held") return "warning";
   return "outline";
 }
 
@@ -1023,7 +1025,7 @@ function ScheduledTaskRow({
             <ScheduledTaskThreadLink environmentId={environmentId} threadId={task.threadId} />
           ) : null}
           {task.lastRunError ? <span className="text-destructive">{task.lastRunError}</span> : null}
-          {task.modelRouteFallback && task.modelRouteError ? (
+          {(task.modelRouteFallback || task.lastRunStatus === "held") && task.modelRouteError ? (
             <span className="text-muted-foreground">{task.modelRouteError}</span>
           ) : null}
         </div>
