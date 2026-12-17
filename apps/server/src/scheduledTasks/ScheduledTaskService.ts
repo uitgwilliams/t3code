@@ -749,13 +749,35 @@ export const layer = Layer.effect(
     const webhookFilteredLogWindows = yield* Ref.make<
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
+    type PendingRunRecovery =
+      | { readonly trigger: "scheduled"; readonly startedAt: string }
+      | {
+          readonly trigger: "manual";
+          readonly startedAt: string;
+          readonly preserveNextRunAt: boolean;
+          readonly bindTarget: {
+            readonly createdAt: string;
+            readonly projectId: ProjectId;
+          } | null;
+        };
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
-    const interruptedTimers = yield* Ref.make<
-      ReadonlyMap<ScheduledTaskId, { readonly startedAt: string }>
-    >(new Map());
+    const interruptedTimers = yield* Ref.make<ReadonlyMap<ScheduledTaskId, PendingRunRecovery>>(
+      new Map(),
+    );
     const recoveringTimers = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const resumeTimerOnPoll = (id: ScheduledTaskId, startedAt: string) =>
-      Ref.update(interruptedTimers, (entries) => new Map(entries).set(id, { startedAt }));
+      Ref.update(interruptedTimers, (entries) =>
+        new Map(entries).set(id, { trigger: "scheduled", startedAt }),
+      );
+    const resumeManualOnPoll = (
+      id: ScheduledTaskId,
+      startedAt: string,
+      preserveNextRunAt: boolean,
+      bindTarget: { readonly createdAt: string; readonly projectId: ProjectId } | null,
+    ) =>
+      Ref.update(interruptedTimers, (entries) =>
+        new Map(entries).set(id, { trigger: "manual", startedAt, preserveNextRunAt, bindTarget }),
+      );
     const clearPendingRecovery = (id: ScheduledTaskId) =>
       Ref.update(interruptedTimers, (entries) => {
         if (!entries.has(id)) return entries;
@@ -952,6 +974,7 @@ export const layer = Layer.effect(
       keptSchedule: ScheduledTask["schedule"] | null,
       /** The thread this save unbinds; any other stored thread is kept. */
       unboundThreadId: ThreadId | null,
+      explicitUnbind: boolean,
       webhook: {
         readonly token: string | null;
         readonly secret: string | null;
@@ -966,6 +989,12 @@ export const layer = Layer.effect(
         WHEN excluded.project_id != scheduled_tasks.project_id THEN excluded.thread_id
         ELSE COALESCE(excluded.thread_id, NULLIF(scheduled_tasks.thread_id, ${unboundThreadId}))
       END`;
+      const destinationChanged = sql`(
+        ${explicitUnbind ? 1 : 0} = 1
+        OR excluded.project_id != scheduled_tasks.project_id
+        OR excluded.thread_mode != scheduled_tasks.thread_mode
+        OR (${nextThreadIdExpr}) IS NOT scheduled_tasks.thread_id
+      )`;
       const cancelsHold = sql`(
         ${keptSchedule === null ? 1 : 0} = 1
         OR (${modelRouteChanged ? 1 : 0} = 1 AND (
@@ -1077,6 +1106,17 @@ export const layer = Layer.effect(
             ELSE scheduled_tasks.model_route_json
           END,
           last_run_model_route_json = CASE
+            WHEN ${destinationChanged}
+              AND json_valid(scheduled_tasks.last_run_model_route_json)
+              AND json_type(scheduled_tasks.last_run_model_route_json) = 'object'
+            THEN json_set(
+              CASE
+                WHEN ${cancelsHold} THEN ${invalidateTimerAndHold}
+                ELSE ${invalidateTimerRetry}
+              END,
+              '$._destinationChanged',
+              json('true')
+            )
             WHEN ${cancelsHold} THEN ${invalidateTimerAndHold}
             ELSE ${invalidateTimerRetry}
           END,
@@ -1208,7 +1248,12 @@ export const layer = Layer.effect(
           readonly messageId: MessageId;
         } | null;
         readonly webhookDeliveryId: string | null;
-        readonly strictTimerMode?: "require";
+        readonly strictTimerMode?: "require" | "forbid";
+        readonly bindThread?: {
+          readonly threadId: ThreadId;
+          readonly createdAt: string;
+          readonly projectId: ProjectId;
+        };
       }) {
         const modelRouteJson =
           input.routeResolution.modelRoute === null
@@ -1219,10 +1264,27 @@ export const layer = Layer.effect(
             ? null
             : yield* encodeModelSelectionJson(input.routeResolution.resolvedModelSelection);
         const fallbackInt = input.routeResolution.modelRouteFallback ? 1 : 0;
-        const rows = yield* sql`
+        const rows = yield* sql<{ task_id: string; thread_id: string | null }>`
           UPDATE scheduled_tasks
           SET updated_at = ${input.completedAtIso},
               ${input.disable ? sql`enabled = 0,` : sql``}
+              ${
+                input.bindThread === undefined
+                  ? sql``
+                  : sql`thread_id = CASE
+                        WHEN created_at = ${input.bindThread.createdAt}
+                          AND project_id = ${input.bindThread.projectId}
+                          AND thread_id IS NULL
+                          AND thread_mode != 'new_thread'
+                          AND (
+                            last_run_model_route_json IS NULL
+                            OR NOT json_valid(last_run_model_route_json)
+                            OR COALESCE(json_extract(last_run_model_route_json, '$._destinationChanged'), 0) != 1
+                          )
+                        THEN ${input.bindThread.threadId}
+                        ELSE thread_id
+                      END,`
+              }
               next_run_at = ${input.nextRunAtIso},
               last_run_status = ${input.status},
               last_run_error = ${input.error},
@@ -1241,11 +1303,22 @@ export const layer = Layer.effect(
               input.strictTimerMode === "require"
                 ? sql`AND json_valid(last_run_model_route_json)
             AND json_extract(last_run_model_route_json, '$._strictTimer.version') = 1`
-                : sql``
+                : input.strictTimerMode === "forbid"
+                  ? sql`AND (last_run_model_route_json IS NULL
+              OR NOT json_valid(last_run_model_route_json)
+              OR json_extract(last_run_model_route_json, '$._strictTimer.version') IS NULL)`
+                  : sql``
             }
-          RETURNING task_id
+          RETURNING task_id, thread_id
         `;
-        if (rows.length === 0) return { written: false, runRowId: null as number | null };
+        const updatedRow = rows[0];
+        if (updatedRow === undefined) {
+          return {
+            written: false,
+            runRowId: null as number | null,
+            threadId: null as ThreadId | null,
+          };
+        }
         const [inserted] = yield* sql<{ id: number }>`
           INSERT INTO scheduled_task_runs (
             task_id,
@@ -1287,7 +1360,11 @@ export const layer = Layer.effect(
               LIMIT ${RUN_HISTORY_RETENTION}
             )
         `;
-        return { written: true, runRowId: inserted?.id ?? null };
+        return {
+          written: true,
+          runRowId: inserted?.id ?? null,
+          threadId: updatedRow.thread_id === null ? null : ThreadId.make(updatedRow.thread_id),
+        };
       },
       (effect, input) =>
         effect.pipe(
@@ -1486,19 +1563,36 @@ export const layer = Layer.effect(
             : null;
     });
 
+    const cleanupDeletedBoundThread = Effect.fn("ScheduledTaskService.cleanupDeletedBoundThread")(
+      function* (threadId: ThreadId) {
+        const shell = yield* threadManagement.getThreadShell(threadId);
+        if (shell === null || shell.deletedAt != null) yield* deleteForThread(threadId);
+      },
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Could not verify bound thread for scheduled task.", cause),
+      ),
+    );
+
     // The run already started the thread, so a failed write only costs the binding.
     // A thread deleted before the binding landed already ran its task cleanup, so apply that
     // cleanup here; a later deletion finds the binding. An unconfirmed lookup keeps the binding.
     const bindThread = Effect.fn("ScheduledTaskService.bindThread")(
       function* (task: ScheduledTask, threadId: ThreadId) {
-        yield* sql`
+        const bound = yield* sql<{ task_id: string }>`
           UPDATE scheduled_tasks SET thread_id = ${threadId}
           WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
             AND project_id = ${task.projectId}
             AND thread_id IS NULL AND thread_mode != 'new_thread'
+            AND (
+              last_run_model_route_json IS NULL
+              OR NOT json_valid(last_run_model_route_json)
+              OR COALESCE(json_extract(last_run_model_route_json, '$._destinationChanged'), 0) != 1
+            )
+          RETURNING task_id
         `;
-        const shell = yield* threadManagement.getThreadShell(threadId);
-        if (shell === null || shell.deletedAt != null) yield* deleteForThread(threadId);
+        if (bound.length > 0) {
+          yield* cleanupDeletedBoundThread(threadId);
+        }
       },
       Effect.catchCause((cause) =>
         Effect.logWarning("Could not bind a scheduled task to its first thread.", cause),
@@ -1689,7 +1783,12 @@ export const layer = Layer.effect(
         readonly moved?: boolean;
       },
       nextOccurrence: (task: ScheduledTask, now: DateTime.Zoned) => string | null = nextRunAfterRun,
-      strictTimerMode?: "require",
+      strictTimerMode?: "require" | "forbid",
+      bindThreadOnComplete?: {
+        readonly threadId: ThreadId;
+        readonly createdAt: string;
+        readonly projectId: ProjectId;
+      },
     ) {
       const { fireKey, trigger, messageId, deliveryId } = occurrence;
       const { threadId, routeResolution } = outcome;
@@ -1732,7 +1831,14 @@ export const layer = Layer.effect(
           lastRunError,
           runCount: scheduleSource.runCount + 1,
         };
-        if (current === null) return { recorded: completed, written: false, runRowId: null };
+        if (current === null) {
+          return {
+            recorded: completed,
+            written: false,
+            runRowId: null,
+            boundThreadId: null as ThreadId | null,
+          };
+        }
         // startedAtIso in the guard ensures this writes only to the row this
         // run marked as running — a task deleted mid-run and recreated with
         // the same id (idempotent commandId replay) must not be stamped.
@@ -1751,10 +1857,16 @@ export const layer = Layer.effect(
           pendingOutcome: threadId === null ? null : { threadId, messageId },
           webhookDeliveryId: deliveryId ?? null,
           ...(strictTimerMode === undefined ? {} : { strictTimerMode }),
+          ...(bindThreadOnComplete === undefined ? {} : { bindThread: bindThreadOnComplete }),
         });
-        let completionResult: { readonly written: boolean; readonly runRowId: number | null } = {
+        let completionResult: {
+          readonly written: boolean;
+          readonly runRowId: number | null;
+          readonly threadId: ThreadId | null;
+        } = {
           written: false,
           runRowId: null,
+          threadId: null,
         };
         if (deliveryId === undefined) completionResult = yield* completion;
         else {
@@ -1768,14 +1880,24 @@ export const layer = Layer.effect(
             if (counted.length > 0) completionResult = yield* completion;
           }
         }
+        const boundThreadId =
+          completionResult.written &&
+          bindThreadOnComplete !== undefined &&
+          row?.thread_id === null &&
+          completionResult.threadId === bindThreadOnComplete.threadId
+            ? bindThreadOnComplete.threadId
+            : null;
         // A row recreated mid-run is not this run's, so report what is stored.
         return {
-          recorded: completionResult.written ? completed : current,
+          recorded: completionResult.written
+            ? { ...completed, threadId: completionResult.threadId }
+            : current,
           written: completionResult.written,
           runRowId: completionResult.runRowId,
+          boundThreadId,
         };
       });
-      const { recorded, written, runRowId } = yield* sql
+      const { recorded, written, runRowId, boundThreadId } = yield* sql
         .withTransaction(record)
         .pipe(
           Effect.mapError((cause) =>
@@ -1789,6 +1911,7 @@ export const layer = Layer.effect(
                 ),
           ),
         );
+      if (boundThreadId !== null) yield* cleanupDeletedBoundThread(boundThreadId);
       if (written) yield* notifyChanged;
       return { recorded, written, runRowId };
     });
@@ -1820,6 +1943,7 @@ export const layer = Layer.effect(
         );
         return {
           threadId: receipt.value.threadId,
+          createdThread: receipt.value.commandType === "thread.create",
           lastRunError: null,
           routeResolution: {
             ...NO_MODEL_ROUTE_RESOLUTION,
@@ -2232,6 +2356,10 @@ export const layer = Layer.effect(
       let reconcileOnError = false;
       let stampedTimer = timerRetry !== undefined;
       let preserveManualHoldNextRunAt = manualHoldRetryAt !== undefined;
+      let manualBindTarget: {
+        readonly createdAt: string;
+        readonly projectId: ProjectId;
+      } | null = null;
       const reconcile = Effect.fnUntraced(function* (
         active: ScheduledTask,
         occurrence: ReturnType<typeof occurrenceIdentity>,
@@ -2243,7 +2371,11 @@ export const layer = Layer.effect(
         if (accepted === null) {
           reconcileOnError = false;
           if (webhook !== undefined) yield* Ref.set(webhook.disposition, "pending");
-        } else if (active.threadId === null && scheduledTaskThreadMode(active) !== "new_thread") {
+        } else if (
+          accepted.createdThread &&
+          active.threadId === null &&
+          scheduledTaskThreadMode(active) !== "new_thread"
+        ) {
           yield* bindThread(active, accepted.threadId);
         }
         return accepted;
@@ -2675,6 +2807,9 @@ export const layer = Layer.effect(
 
         const prompt = webhook?.prompt ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
+        if (trigger === "manual" && active.threadId === null && threadMode !== "new_thread") {
+          manualBindTarget = { createdAt: active.createdAt, projectId: active.projectId };
+        }
         const complete = Effect.fnUntraced(function* (outcome: {
           readonly threadId: ThreadId | null;
           readonly lastRunError: string | null;
@@ -2682,7 +2817,9 @@ export const layer = Layer.effect(
           readonly moved?: boolean;
         }) {
           const { threadId } = outcome;
-          if (strictRoute !== null && threadId !== null) reconcileOnError = true;
+          if (strictRoute !== null && (threadId !== null || trigger === "manual")) {
+            reconcileOnError = true;
+          }
           if (webhook !== undefined && threadId !== null) {
             yield* Ref.set(webhook.disposition, strictRoute === null ? "dispatched" : "reconcile");
           }
@@ -2947,7 +3084,11 @@ export const layer = Layer.effect(
             if (stampedTimer) {
               const receipt = yield* inspectTimerReceipt(occurrence, strictRoute, active.threadId);
               if (receipt.status === "accepted") {
-                if (active.threadId === null && threadMode !== "new_thread") {
+                if (
+                  receipt.outcome.createdThread &&
+                  active.threadId === null &&
+                  threadMode !== "new_thread"
+                ) {
                   yield* bindThread(active, receipt.outcome.threadId);
                 }
                 return yield* complete(receipt.outcome);
@@ -2989,7 +3130,14 @@ export const layer = Layer.effect(
           stampedTimer
             ? resumeTimerOnPoll(task.id, startedAtIso)
             : reconcileOnError
-              ? Effect.void
+              ? trigger === "manual"
+                ? resumeManualOnPoll(
+                    task.id,
+                    startedAtIso,
+                    preserveManualHoldNextRunAt,
+                    manualBindTarget,
+                  )
+                : Effect.void
               : releaseStuckRun(
                   task,
                   startedAtIso,
@@ -3033,19 +3181,75 @@ export const layer = Layer.effect(
     });
 
     const recoverInterruptedTimer = Effect.fn("ScheduledTaskService.recoverInterruptedTimer")(
-      function* (id: ScheduledTaskId, startedAtIso: string) {
+      function* (id: ScheduledTaskId, pending: PendingRunRecovery) {
         const [row] = yield* getRows(id);
         if (
           row === undefined ||
           row.last_run_status !== "running" ||
           row.last_run_at === null ||
           row.last_run_model_route_json === null ||
-          row.last_run_at !== startedAtIso
+          row.last_run_at !== pending.startedAt
         )
           return true;
         const stored = decodeTimerRoute(row.last_run_model_route_json);
         const startedAt = DateTime.make(row.last_run_at);
-        if (Option.isNone(stored) || Option.isNone(startedAt)) return true;
+        if (Option.isNone(startedAt)) return true;
+        if (pending.trigger === "manual") {
+          if (Option.isSome(stored) || row.last_run_webhook_delivery_id !== null) return true;
+          const route = yield* decodeModelRouteJson(row.last_run_model_route_json).pipe(
+            Effect.option,
+          );
+          if (Option.isNone(route) || route.value.strict !== true) return true;
+          const task = yield* decodeRow(row);
+          const occurrence = occurrenceIdentity(id, startedAt.value, "manual");
+          const nextOccurrence = pending.preserveNextRunAt
+            ? (source: ScheduledTask) => (source.enabled ? source.nextRunAt : null)
+            : nextRunAfterRun;
+          const accepted = yield* findAcceptedOccurrence(occurrence, route.value);
+          if (accepted !== null) {
+            const bindThreadOnComplete =
+              pending.bindTarget !== null && accepted.createdThread
+                ? {
+                    threadId: accepted.threadId,
+                    createdAt: pending.bindTarget.createdAt,
+                    projectId: pending.bindTarget.projectId,
+                  }
+                : undefined;
+            const { written, runRowId } = yield* finishOccurrence(
+              task,
+              occurrence,
+              row.last_run_at,
+              accepted,
+              nextOccurrence,
+              "forbid",
+              bindThreadOnComplete,
+            );
+            if (written) {
+              yield* watchRunOutcome(
+                id,
+                row.last_run_at,
+                accepted.threadId,
+                occurrence.messageId,
+                runRowId,
+              );
+            }
+            return true;
+          }
+          yield* finishOccurrence(
+            task,
+            occurrence,
+            row.last_run_at,
+            {
+              threadId: null,
+              lastRunError: TIMER_RECOVERY_UNVERIFIED,
+              routeResolution: { ...NO_MODEL_ROUTE_RESOLUTION, modelRoute: route.value },
+            },
+            nextOccurrence,
+            "forbid",
+          );
+          return true;
+        }
+        if (Option.isNone(stored)) return true;
         const { _strictTimer: attempt, ...route } = stored.value;
         const task = yield* decodeRow(row);
         const now = yield* localNow;
@@ -3055,9 +3259,14 @@ export const layer = Layer.effect(
         const receipt = yield* inspectTimerReceipt(occurrence, route, attempt.threadId);
         if (receipt.status === "accepted") {
           const { threadId } = receipt.outcome;
-          if (task.threadId === null && scheduledTaskThreadMode(task) !== "new_thread") {
-            yield* bindThread(task, threadId);
-          }
+          const bindThreadOnComplete =
+            attempt.threadId === null && receipt.outcome.createdThread
+              ? {
+                  threadId,
+                  createdAt: task.createdAt,
+                  projectId: attempt.projectId,
+                }
+              : undefined;
           const { written, runRowId } = yield* finishOccurrence(
             task,
             occurrence,
@@ -3065,6 +3274,7 @@ export const layer = Layer.effect(
             receipt.outcome,
             nextOccurrence,
             "require",
+            bindThreadOnComplete,
           );
           if (written)
             yield* watchRunOutcome(id, row.last_run_at, threadId, occurrence.messageId, runRowId);
@@ -3178,7 +3388,7 @@ export const layer = Layer.effect(
               ),
               (reserved) =>
                 reserved
-                  ? recoverInterruptedTimer(id, pending.startedAt).pipe(
+                  ? recoverInterruptedTimer(id, pending).pipe(
                       Effect.catch((cause) =>
                         Effect.logWarning("Could not reconcile scheduled dispatch", {
                           taskId: id,
@@ -3420,15 +3630,21 @@ export const layer = Layer.effect(
                   );
                   const accepted = yield* findAcceptedOccurrence(occurrence, route.value);
                   if (accepted === null) continue;
-                  if (task.threadId === null && scheduledTaskThreadMode(task) !== "new_thread") {
-                    yield* bindThread(task, accepted.threadId);
-                  }
+                  const bindThreadOnComplete = accepted.createdThread
+                    ? {
+                        threadId: accepted.threadId,
+                        createdAt: task.createdAt,
+                        projectId: task.projectId,
+                      }
+                    : undefined;
                   yield* finishOccurrence(
                     task,
                     occurrence,
                     row.last_run_at,
                     accepted,
                     nextRunAfterInterruptedRun,
+                    undefined,
+                    bindThreadOnComplete,
                   );
                   return;
                 }
@@ -3832,6 +4048,7 @@ export const layer = Layer.effect(
         input.requireExisting === true,
         scheduleUnchanged ? existingTask.schedule : null,
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
+        threadId === null && input.unbindThread === true,
         webhook,
         input.modelRoute !== undefined,
         restoredNextRunAt,
@@ -3995,7 +4212,12 @@ export const layer = Layer.effect(
               yield* sql`
                 UPDATE scheduled_tasks
                 SET project_id = ${input.projectId},
-                    last_run_model_route_json = ${invalidateTimerAndHold},
+                    last_run_model_route_json = CASE
+                      WHEN json_valid(scheduled_tasks.last_run_model_route_json)
+                        AND json_type(scheduled_tasks.last_run_model_route_json) = 'object'
+                      THEN json_set(${invalidateTimerAndHold}, '$._destinationChanged', json('true'))
+                      ELSE ${invalidateTimerAndHold}
+                    END,
                     next_run_at = ${restoredNextRunAt}
                 WHERE task_id = ${row.task_id}
               `;
