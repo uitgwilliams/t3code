@@ -5860,6 +5860,185 @@ it.effect(
 );
 
 it.effect(
+  "keeps a hold cancelled when a route change A -> B -> A races a held retry's resolver call",
+  () =>
+    Effect.gen(function* () {
+      const day1AtNine = DateTime.makeZonedUnsafe(
+        { year: 2026, month: 7, day: 6, hour: 9, minute: 0, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+      const day2AtNine = DateTime.add(day1AtNine, { days: 1 });
+      const day3AtNine = DateTime.add(day1AtNine, { days: 2 });
+      const day1Millis = DateTime.toEpochMillis(day1AtNine);
+      const day2Millis = DateTime.toEpochMillis(day2AtNine);
+      const day3Iso = DateTime.formatIso(DateTime.toUtc(day3AtNine));
+      const retryDeadlineMillis = day2Millis + 15 * 60_000; // 09:15 (past 10m grace of 09:00)
+      const retryDeadlineIso = DateTime.formatIso(DateTime.makeUnsafe(retryDeadlineMillis));
+
+      const sql = yield* SqlClient.SqlClient;
+      const tick = yield* Ref.make(Effect.void);
+      let holdActive = false;
+      let gate: {
+        readonly started: Deferred.Deferred<void>;
+        readonly release: Deferred.Deferred<void>;
+      } | null = null;
+
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (command._tag !== "StandardCommand") {
+              return yield* Effect.die("Expected StandardCommand");
+            }
+            const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+            const taskArg = args[args.indexOf("--scheduled-task") + 1];
+            const runArg = args[args.indexOf("--run") + 1];
+            const roleArg = args[args.indexOf("--role") + 1];
+            if (gate !== null) {
+              const activeGate = gate;
+              gate = null;
+              yield* Deferred.succeed(activeGate.started, undefined);
+              yield* Deferred.await(activeGate.release);
+            }
+            const payload = holdActive
+              ? {
+                  action: "hold",
+                  allow: false,
+                  ok: false,
+                  reason: "coordinator_busy",
+                  scheduled_task: taskArg,
+                  run: runArg,
+                  role: roleArg,
+                }
+              : {
+                  action: "run",
+                  allow: true,
+                  ok: true,
+                  scheduled_task: taskArg,
+                  run: runArg,
+                  role: roleArg,
+                  target: {
+                    providerInstanceId: exactSelection.instanceId,
+                    model: exactSelection.model,
+                    options: exactSelection.options,
+                  },
+                };
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(108),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        ),
+      );
+
+      const scheduler = Layer.mock(Scheduler.Scheduler)({
+        register: (name, work) =>
+          name !== "scheduled-tasks"
+            ? Effect.void
+            : Effect.context<Effect.Services<typeof work>>().pipe(
+                Effect.flatMap((context) =>
+                  Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                ),
+              ),
+      });
+
+      yield* TestClock.setTime(day1Millis - 60_000);
+      const harness = makeHarness({
+        sql,
+        settings: {
+          scheduledTaskStrictCoordinatorRouting: true,
+          scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+        },
+        providers: providersWithExactModel,
+        spawner,
+        scheduler,
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Daily coordinator check",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00" },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+
+        // Day 1 09:00 succeeds so scheduled_task_runs has a prior succeeded row.
+        yield* TestClock.setTime(day1Millis);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        expect((yield* service.find(task.id))?.runCount).toBe(1);
+
+        // Day 2 09:00 -> hold 1 (retry at 09:05), then hold 2 (retry at 09:15).
+        holdActive = true;
+        yield* TestClock.setTime(day2Millis);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        yield* TestClock.setTime(day2Millis + 5 * 60_000);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        expect((yield* service.find(task.id))?.nextRunAt).toBe(retryDeadlineIso);
+
+        // Day 2 09:15 -> held retry blocks in resolver while route changes A -> B -> A.
+        const retryGate = {
+          started: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        gate = retryGate;
+        yield* TestClock.setTime(retryDeadlineMillis);
+        yield* yield* Ref.get(tick);
+        yield* Deferred.await(retryGate.started);
+
+        yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: task.id,
+            title: "Daily coordinator check",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00" },
+            modelRoute: { role: "worker", strict: true },
+          }),
+        );
+        yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: task.id,
+            title: "Daily coordinator check",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00" },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        yield* Deferred.succeed(retryGate.release, undefined);
+
+        const afterEdit = yield* service.findSettled(task.id);
+        expect(afterEdit?.lastRunStatus).toBe("succeeded");
+        expect(afterEdit?.nextRunAt).toBe(day3Iso);
+
+        // Hold clears: next tick at 09:15:05 must NOT dispatch the cancelled Day 2 slot.
+        holdActive = false;
+        yield* TestClock.setTime(retryDeadlineMillis + 5_000);
+        yield* yield* Ref.get(tick);
+        const afterClear = yield* service.findSettled(task.id);
+        expect(afterClear?.lastRunStatus).toBe("succeeded");
+        expect(afterClear?.runCount).toBe(1);
+        expect(afterClear?.nextRunAt).toBe(day3Iso);
+        expect(harness.sends).toHaveLength(1);
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
   "reconciles an accepted manual strict dispatch on poll when finishOccurrence fails transiently",
   () =>
     Effect.gen(function* () {

@@ -926,13 +926,18 @@ export const layer = Layer.effect(
         ELSE scheduled_tasks.last_run_model_route_json END
     `;
     const invalidateTimerAndHold = sql`
-      CASE WHEN json_valid(scheduled_tasks.last_run_model_route_json) THEN
+      CASE WHEN json_valid(scheduled_tasks.last_run_model_route_json)
+        AND json_type(scheduled_tasks.last_run_model_route_json) = 'object' THEN
         CASE
           WHEN json_extract(scheduled_tasks.last_run_model_route_json, '$._strictTimer.version') = 1
-            THEN json_set(scheduled_tasks.last_run_model_route_json, '$._strictTimer.state', 'invalidated')
+            THEN json_set(
+              scheduled_tasks.last_run_model_route_json,
+              '$._strictTimer.state', 'invalidated',
+              '$._holdCancelled', json('true')
+            )
           WHEN json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.version') = 1
             THEN json_set(scheduled_tasks.last_run_model_route_json, '$._hold.cancelled', json('true'))
-          ELSE scheduled_tasks.last_run_model_route_json
+          ELSE json_set(scheduled_tasks.last_run_model_route_json, '$._holdCancelled', json('true'))
         END
       ELSE scheduled_tasks.last_run_model_route_json END
     `;
@@ -973,17 +978,28 @@ export const layer = Layer.effect(
             )
           )
         ))
+        OR excluded.enabled != scheduled_tasks.enabled
         OR excluded.project_id != scheduled_tasks.project_id
         OR (${nextThreadIdExpr}) IS NOT scheduled_tasks.thread_id
       )`;
       const hasActiveScheduledHold = sql`(
-        scheduled_tasks.last_run_status = 'held'
-        AND json_valid(scheduled_tasks.last_run_model_route_json)
-        AND json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.version') = 1
-        AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.cancelled'), 0) != 1
-        AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.trigger'), 'scheduled') != 'manual'
+        json_valid(scheduled_tasks.last_run_model_route_json)
         AND scheduled_tasks.next_run_at IS NOT NULL
-        AND json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.retryAt') = scheduled_tasks.next_run_at
+        AND (
+          (
+            scheduled_tasks.last_run_status = 'held'
+            AND json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.version') = 1
+            AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.cancelled'), 0) != 1
+            AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.trigger'), 'scheduled') != 'manual'
+            AND json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.retryAt') = scheduled_tasks.next_run_at
+          )
+          OR (
+            scheduled_tasks.last_run_status = 'running'
+            AND json_extract(scheduled_tasks.last_run_model_route_json, '$._strictTimer.version') = 1
+            AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._holdCancelled'), 0) != 1
+            AND json_extract(scheduled_tasks.last_run_model_route_json, '$._strictTimer.holdRetryAt') = scheduled_tasks.next_run_at
+          )
+        )
       )`;
       return sql<{ task_id: string }>`
         INSERT INTO scheduled_tasks (
@@ -1976,9 +1992,35 @@ export const layer = Layer.effect(
             row.last_run_status === "running" &&
             row.last_run_at === startedAtIso
           ) {
-            const priorHoldPreserved =
+            const holdCancelledDuringRun = (() => {
+              if (row.last_run_model_route_json === null) return true;
+              try {
+                const parsed: unknown = JSON.parse(row.last_run_model_route_json);
+                if (typeof parsed !== "object" || parsed === null) return true;
+                const record = parsed as Record<string, unknown>;
+                if (record._holdCancelled === true) return true;
+                const hold = record._hold;
+                return (
+                  typeof hold === "object" &&
+                  hold !== null &&
+                  (hold as Record<string, unknown>).cancelled === true
+                );
+              } catch {
+                return true;
+              }
+            })();
+            const priorHasActiveHold =
               prior !== undefined &&
               prior.last_run_status === "held" &&
+              prior.last_run_model_route_json !== null &&
+              Option.isSome(
+                decodeHeldRoute(prior.last_run_model_route_json).pipe(
+                  Option.filter((decoded) => decoded._hold.cancelled !== true),
+                ),
+              );
+            const priorHoldPreserved =
+              priorHasActiveHold &&
+              !holdCancelledDuringRun &&
               stillStrictSameRoute &&
               row.schedule_json === prior.schedule_json &&
               row.enabled === prior.enabled &&
