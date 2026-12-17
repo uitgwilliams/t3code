@@ -18,6 +18,7 @@ import {
   matchesScheduledTaskScope,
   scheduleFromDraft,
   taskToDraft,
+  webhookDeliveryLabel,
 } from "./scheduledTasksSettings.logic";
 
 const laptopId = EnvironmentId.make("laptop");
@@ -233,5 +234,18 @@ describe("webhook scheduled tasks", () => {
         filters: [{ id: "f1", path: "body.action", op: "in", value: " , " }],
       }),
     ).toBeNull();
+  });
+
+  it("labels coordinator-held webhook deliveries as Held rather than Opened window", () => {
+    expect(webhookDeliveryLabel({ outcome: "accepted", pendingWindow: true, held: true })).toBe(
+      "Held",
+    );
+    expect(webhookDeliveryLabel({ outcome: "accepted", held: true })).toBe("Held");
+    expect(webhookDeliveryLabel({ outcome: "accepted", pendingWindow: true, held: false })).toBe(
+      "Opened window",
+    );
+    expect(webhookDeliveryLabel({ outcome: "accepted", pendingWindow: false, held: false })).toBe(
+      "Ran",
+    );
   });
 });

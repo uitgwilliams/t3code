@@ -387,6 +387,7 @@ function Field({
 function deliveryOutcomeVariant(outcome: string) {
   if (outcome === "accepted") return "success";
   if (
+    outcome === "held" ||
     outcome === "duplicate" ||
     outcome === "coalesced" ||
     outcome === "disabled" ||
@@ -1171,7 +1172,11 @@ function WebhookDeliveriesDialog({
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <Badge
                   variant={deliveryOutcomeVariant(
-                    selected.pendingWindow ? "coalesced" : selected.outcome,
+                    selected.held
+                      ? "held"
+                      : selected.pendingWindow
+                        ? "coalesced"
+                        : selected.outcome,
                   )}
                 >
                   {webhookDeliveryLabel(selected, messages)}
@@ -1197,7 +1202,11 @@ function WebhookDeliveriesDialog({
                 </p>
               ) : null}
               <DeliveryBlock
-                title={selected.pendingWindow ? gt`Scheduled run` : gt`Prompt sent to the agent`}
+                title={
+                  selected.held || selected.pendingWindow
+                    ? gt`Scheduled run`
+                    : gt`Prompt sent to the agent`
+                }
               >
                 {selected.renderedPrompt ??
                   (selected.pendingWindow
@@ -1240,7 +1249,11 @@ function WebhookDeliveriesDialog({
                   >
                     <Badge
                       variant={deliveryOutcomeVariant(
-                        delivery.pendingWindow ? "coalesced" : delivery.outcome,
+                        delivery.held
+                          ? "held"
+                          : delivery.pendingWindow
+                            ? "coalesced"
+                            : delivery.outcome,
                       )}
                     >
                       {webhookDeliveryLabel(delivery, messages)}
