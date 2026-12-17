@@ -139,6 +139,9 @@ query PullRequestWatchFingerprint(
         @include(if: $mergeQueue) {
         filteredCount
       }
+      readyForReviewEvents: timelineItems(itemTypes: [READY_FOR_REVIEW_EVENT]) {
+        filteredCount
+      }
       commits(last: 1) {
         nodes {
           commit {

@@ -1190,6 +1190,7 @@ export interface GitHubPullRequestWatchFingerprint {
   readonly status: string;
   readonly remarks: string;
   readonly isDraft: boolean;
+  readonly readyForReviewCount: number;
 }
 
 type EditedConnection = WatchedPullRequest["comments"] | WatchedPullRequest["reviews"];
@@ -1230,6 +1231,7 @@ export function toPullRequestWatchFingerprint(
       pr.reviewThreads.totalCount,
     ].join(" "),
     isDraft: pr.isDraft,
+    readyForReviewCount: pr.readyForReviewEvents.filteredCount,
   };
 }
 

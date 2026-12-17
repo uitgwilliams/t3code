@@ -131,6 +131,7 @@ interface LastRead {
   readonly status: string | null;
   readonly remarks: string | null;
   readonly isDraft?: boolean | undefined;
+  readonly readyForReviewCount?: number | undefined;
 }
 
 interface ReadPlan {
@@ -204,6 +205,8 @@ function planRead(
   fingerprint: ProviderChangeRequestWatchFingerprint | null,
   now: number,
   fastWake: boolean,
+  /** A `pr_watch_fast_wake` poll reads detail only when the fingerprint moves. */
+  poll = false,
 ): ReadPlan {
   if (last === undefined || group.targets.some((target) => !last.watches.has(watchKey(target)))) {
     return { detail: true, activity: true };
@@ -233,8 +236,10 @@ function planRead(
       activity ||
       checksDue ||
       last.status !== fingerprint.status ||
-      (fastWake && last.isDraft !== fingerprint.isDraft) ||
-      (last.inFlight && fingerprint.coversDetail !== true),
+      (fastWake &&
+        (last.isDraft !== fingerprint.isDraft ||
+          last.readyForReviewCount !== fingerprint.readyForReviewCount)) ||
+      (last.inFlight && fingerprint.coversDetail !== true && !poll),
     activity,
   };
 }
@@ -710,10 +715,11 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
   const readGroup = Effect.fn("PullRequestWatchReactor.readGroup")(function* (
     group: WatchGroup,
     fingerprint: ProviderChangeRequestWatchFingerprint | null,
+    poll: boolean,
   ) {
     const now = yield* Clock.currentTimeMillis;
     const last = lastReads.get(group.key);
-    const plan = planRead(group, last, fingerprint, now, fastWake);
+    const plan = planRead(group, last, fingerprint, now, fastWake, poll);
     if (!plan.detail) return;
     if (
       last === undefined ||
@@ -825,6 +831,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       status: fingerprint?.status ?? null,
       remarks: fingerprint?.remarks ?? null,
       isDraft: fingerprint?.isDraft,
+      readyForReviewCount: fingerprint?.readyForReviewCount,
     });
     yield* eachTarget(group, (target) => {
       const report = fastWake
@@ -859,15 +866,21 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     });
   });
 
-  /** Every watch, or with `changed`, only that pull request's after its host reported a change. */
+  /**
+   * Every watch, or with `changed`, only those pull requests': after their host reported a
+   * change, or on a fast-wake `poll` of running checks.
+   */
   // The sweep and change reads each name their own span.
-  const pass = Effect.fnUntraced(function* (changed: string | undefined) {
+  const pass = Effect.fnUntraced(function* (
+    changed: ReadonlySet<string> | undefined,
+    poll = false,
+  ) {
     held = [];
     const threads = yield* projections.getThreadsWithPullRequests();
     const targets = threads.flatMap((thread) =>
       visibleThreadPullRequests(thread.pullRequests ?? []).flatMap((link) =>
         link.watch === undefined ||
-        (changed !== undefined && threadPullRequestKeyOf(link) !== changed)
+        (changed !== undefined && !changed.has(threadPullRequestKeyOf(link)))
           ? []
           : [{ thread, link, watch: link.watch }],
       ),
@@ -948,7 +961,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
             fingerprint === "paused"
               ? endMergedSnapshots(group).pipe(Effect.asVoid)
               : reads.withPermit(
-                  readGroup(group, fingerprint).pipe(
+                  readGroup(group, fingerprint, poll).pipe(
                     Effect.catchCause(
                       logFailure("pull request watch check failed", { pullRequest: group.key }),
                     ),
@@ -969,7 +982,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
   const pullRequestOf = (group: WatchGroup) => threadPullRequestKeyOf(group.targets[0]!.link);
 
   const readOnChange = (pullRequest: string) =>
-    pass(pullRequest).pipe(
+    pass(new Set([pullRequest])).pipe(
       Effect.catchCause(logFailure("pull request watch change read failed", { pullRequest })),
       Effect.withSpan("PullRequestWatchReactor.readOnChange"),
     );
@@ -1101,12 +1114,14 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       ),
     );
     if (fastWake) {
-      // Only the fingerprint is read; `planRead` decides whether the detail follows.
-      yield* forkParked(
-        Effect.suspend(() =>
-          Effect.forEach(new Set(pendingPolls.values()), readOnChange, { discard: true }),
-        ).pipe(Effect.delay(`${PENDING_POLL_SECONDS} seconds`), Effect.forever),
+      // One pass for every pull request, so the host batches their fingerprints.
+      const poll = Effect.suspend(() =>
+        pendingPolls.size === 0 ? Effect.void : pass(new Set(pendingPolls.values()), true),
+      ).pipe(
+        Effect.catchCause(logFailure("pull request watch poll failed", {})),
+        Effect.withSpan("PullRequestWatchReactor.poll"),
       );
+      yield* forkParked(poll.pipe(Effect.delay(`${PENDING_POLL_SECONDS} seconds`), Effect.forever));
     }
   });
 

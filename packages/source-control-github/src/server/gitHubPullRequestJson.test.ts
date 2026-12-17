@@ -1418,6 +1418,7 @@ describe("pull request watch fingerprints", () => {
       readonly removals: number;
       readonly timelineItems: number;
       readonly isDraft?: boolean;
+      readonly readyEvents?: number;
     }) => ({
       state: "OPEN",
       isDraft: input.isDraft ?? false,
@@ -1427,6 +1428,10 @@ describe("pull request watch fingerprints", () => {
       reviews: { totalCount: input.reviews, nodes: [] },
       reviewThreads: { totalCount: 0 },
       mergeQueueRemovals: { totalCount: input.timelineItems, filteredCount: input.removals },
+      readyForReviewEvents: {
+        totalCount: input.timelineItems,
+        filteredCount: input.readyEvents ?? 0,
+      },
       commits: {
         nodes: [
           {
@@ -1477,5 +1482,13 @@ describe("pull request watch fingerprints", () => {
     const drafted = fingerprint({ ...base, isDraft: true });
     expect([drafted.status, drafted.remarks]).toEqual([before.status, before.remarks]);
     expect([before.isDraft, drafted.isDraft]).toEqual([false, true]);
+    // Back to draft and ready again between two reads shows only in the ready count.
+    const reReadied = fingerprint({ ...base, readyEvents: 1 });
+    expect([reReadied.status, reReadied.remarks, reReadied.isDraft]).toEqual([
+      before.status,
+      before.remarks,
+      false,
+    ]);
+    expect([before.readyForReviewCount, reReadied.readyForReviewCount]).toEqual([0, 1]);
   });
 });
