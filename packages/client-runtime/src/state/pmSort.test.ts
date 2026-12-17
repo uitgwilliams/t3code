@@ -3,7 +3,11 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import { presentThreadShell } from "./models.ts";
 import { v2Project, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
-import { buildThreadListV2LeadItems, buildThreadListV2ListItems } from "./threadListV2.ts";
+import {
+  buildThreadListV2LeadItems,
+  buildThreadListV2ListItems,
+  splitThreadListV2LeadThreads,
+} from "./threadListV2.ts";
 import { isInactivePm, PM_URGENCY, sortPmEntries, type PmUrgency } from "./pmSort.ts";
 
 const time = "2026-11-30T18:00:00.000Z";
@@ -135,6 +139,15 @@ describe("inactive PM fold", () => {
     { reason: "a running turn", pm: running, inactive: false },
     { reason: "a working child", member: { ...child, runtime: running.runtime }, inactive: false },
     {
+      reason: "an unseen failed child run",
+      member: {
+        ...child,
+        lastVisitedAt: null,
+        latestRun: { ...completed.latestRun!, status: "failed" as const },
+      },
+      inactive: false,
+    },
+    {
       reason: "a waiting child",
       member: { ...child, runtime: running.runtime, blockedOnThreadWait: true },
       inactive: false,
@@ -145,6 +158,20 @@ describe("inactive PM fold", () => {
       inactive: false,
     },
     { reason: "an unread final message", pm: unread, inactive: false },
+    {
+      reason: "an unsettled failed child",
+      pm: { ...lead, unsettledSubagentOutcomes: { done: 0, failed: 1 } },
+      inactive: false,
+    },
+    {
+      reason: "an unseen failed run",
+      pm: {
+        ...completed,
+        lastVisitedAt: null,
+        latestRun: { ...completed.latestRun!, status: "failed" as const },
+      },
+      inactive: false,
+    },
     {
       reason: "a read final message and idle child",
       pm: { ...completed, lastVisitedAt: completed.updatedAt },
@@ -177,7 +204,14 @@ describe("inactive PM fold", () => {
       wokeAt: null,
       isLast: false,
     });
-    const list = (expanded?: boolean) =>
+    const split = splitThreadListV2LeadThreads({
+      projects: [{ ...v2Project, environmentId, leadThreadId: unread.id }],
+      threads: [unread],
+      now: time,
+    });
+    expect(split.idlePmSortKeys.has(`${environmentId}:${unread.id}`)).toBe(true);
+    expect(split.inactivePmKeys.has(`${environmentId}:${unread.id}`)).toBe(false);
+    const list = (expanded?: boolean, selectedThreadKey?: string) =>
       buildThreadListV2ListItems({
         items: [
           { ...row(lead), leadKind: "desk" },
@@ -196,6 +230,7 @@ describe("inactive PM fold", () => {
           row({ ...lead, id: ThreadId.make("ordinary") }),
         ],
         pendingTasks: [],
+        selectedThreadKey: selectedThreadKey ?? null,
         showPinnedSections: true,
         ...(expanded === undefined ? {} : { inactivePmExpanded: expanded }),
         snoozeLabelNow: time,
@@ -205,6 +240,10 @@ describe("inactive PM fold", () => {
       "v2-inactive-pms",
       "v2-thread:local:ordinary",
     ]);
+    expect(list(false, `local:${older.id}`).map(({ key }) => key)).toContain(
+      "v2-thread:local:older",
+    );
+    expect(list(true)[1]).toMatchObject({ timeLabel: "" });
     expect(list(false)[1]).toMatchObject({ count: 2, timeLabel: "5m", expanded: false });
     expect(list().map(({ key }) => key)).toEqual([
       `v2-thread:local:${lead.id}`,

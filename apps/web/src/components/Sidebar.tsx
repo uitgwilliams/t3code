@@ -186,6 +186,7 @@ import {
 import { getClientSettings, updateClientSettings, useClientSettings } from "../hooks/useSettings";
 import {
   isInactivePm,
+  isVisibleInactivePm,
   PM_URGENCY,
   sortPmEntries,
   type PmSortPreferences,
@@ -773,7 +774,12 @@ function useSidebarThreads(input: {
   const activePmThreads = pmThreads.filter((thread) => !inactivePmKeys.has(threadShellKey(thread)));
   const visiblePmThreads = inactivePmExpanded
     ? [...activePmThreads, ...inactivePmThreads]
-    : activePmThreads;
+    : [
+        ...activePmThreads,
+        ...inactivePmThreads.filter((thread) =>
+          isVisibleInactivePm(threadShellKey(thread), false, routeThreadKey),
+        ),
+      ];
 
   const [showAllSubagentKeys, setShowAllSubagentKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -5449,7 +5455,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     type="button"
                                     aria-expanded={inactivePmExpanded}
                                     onClick={toggleInactivePm}
-                                    className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs font-medium text-sidebar-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+                                    style={{ letterSpacing: "0.06em" }}
+                                    className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs font-semibold uppercase text-sidebar-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
                                   >
                                     <ChevronDownIcon
                                       aria-hidden
@@ -5461,20 +5468,37 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     <span className="min-w-0 flex-1 truncate">
                                       {gt`Inactive · ${{ count: inactivePmThreads.length }}`}
                                     </span>
-                                    <span className="shrink-0 font-normal tabular-nums">
-                                      <RelativeTimeLabel timestamp={inactivePmActivity} />
-                                    </span>
+                                    {!inactivePmExpanded && (
+                                      <span className="shrink-0 font-normal tabular-nums">
+                                        <RelativeTimeLabel timestamp={inactivePmActivity} />
+                                      </span>
+                                    )}
                                   </button>
-                                  {inactivePmExpanded && (
-                                    <ul role="presentation" className="flex flex-col gap-px ps-2">
-                                      {inactivePmThreads.map((lead) =>
-                                        renderLeadAwareRow(
-                                          lead,
-                                          leadSection(lead),
-                                          undefined,
-                                          false,
-                                        ),
-                                      )}
+                                  {(inactivePmExpanded ||
+                                    inactivePmThreads.some((thread) =>
+                                      isVisibleInactivePm(
+                                        threadShellKey(thread),
+                                        false,
+                                        routeThreadKey,
+                                      ),
+                                    )) && (
+                                    <ul role="presentation" className="flex flex-col gap-px ps-3">
+                                      {inactivePmThreads
+                                        .filter((thread) =>
+                                          isVisibleInactivePm(
+                                            threadShellKey(thread),
+                                            inactivePmExpanded,
+                                            routeThreadKey,
+                                          ),
+                                        )
+                                        .map((lead) =>
+                                          renderLeadAwareRow(
+                                            lead,
+                                            leadSection(lead),
+                                            undefined,
+                                            false,
+                                          ),
+                                        )}
                                     </ul>
                                   )}
                                 </li>,

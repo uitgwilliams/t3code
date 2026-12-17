@@ -24,6 +24,7 @@ import { isDeskProject, workerDelegationParentRef } from "./projectLead.ts";
 import {
   PM_URGENCY,
   isInactivePm,
+  isVisibleInactivePm,
   isPmThreadBusy,
   pmThreadActivity,
   pmThreadUrgency,
@@ -497,6 +498,7 @@ export function buildProjectFolderSections(input: {
 export interface ThreadListV2Item {
   readonly leadKind?: ThreadListV2LeadKind;
   readonly pmInactive?: boolean;
+  readonly pmSortIdle?: boolean;
   readonly pmActivity?: number;
   readonly outline?: ThreadGroupRow | undefined;
   readonly thread: EnvironmentThreadShell;
@@ -568,7 +570,13 @@ export function buildThreadListV2LeadItems(input: {
       visited.add(key);
       if (member === thread || member.settledOverride !== "settled") {
         activity = Math.max(activity, pmThreadActivity(member));
-        if (member !== thread && isPmThreadBusy(member)) hasWorkingOrWaitingChild = true;
+        if (
+          member !== thread &&
+          (isPmThreadBusy(member) ||
+            (member.unsettledSubagentOutcomes?.failed ?? 0) > 0 ||
+            (member.latestRun?.status === "failed" && !isInactivePm(member, false, false)))
+        )
+          hasWorkingOrWaitingChild = true;
         const memberUrgency = pmThreadUrgency(member);
         if (memberUrgency < urgency) urgency = memberUrgency;
         if ((member.unsettledSubagentOutcomes?.failed ?? 0) > 0 && urgency > PM_URGENCY.failed) {
@@ -590,13 +598,14 @@ export function buildThreadListV2LeadItems(input: {
     return [{ thread, desk, urgency, activity, hasWorkingOrWaitingChild }];
   });
   return sortPmEntries(entries, input.pmSort).map(
-    ({ thread, desk, activity, hasWorkingOrWaitingChild }) => {
+    ({ thread, desk, urgency, activity, hasWorkingOrWaitingChild }) => {
       const snoozed = input.snoozed.has(thread);
       return {
         thread,
         variant: snoozed || input.settled.has(thread) ? "slim" : "card",
         leadKind: desk ? "desk" : "pm",
         pmInactive: isInactivePm(thread, desk, hasWorkingOrWaitingChild),
+        pmSortIdle: urgency === PM_URGENCY.idle,
         pmActivity: activity,
         snoozed,
         pinned: thread.pinnedAt != null,
@@ -630,6 +639,9 @@ export function splitThreadListV2LeadThreads(input: {
     ordinaryThreads,
     deskKeys: new Set(
       rows.filter((row) => row.leadKind === "desk").map(({ thread }) => keyOf(thread)),
+    ),
+    idlePmSortKeys: new Set(
+      rows.filter((row) => row.pmSortIdle).map(({ thread }) => keyOf(thread)),
     ),
     inactivePmKeys: new Set(
       rows.filter((row) => row.pmInactive).map(({ thread }) => keyOf(thread)),
@@ -897,6 +909,7 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
   readonly showPinnedSections?: boolean;
   /** Omit on clients that do not render the inactive PM header. */
   readonly inactivePmExpanded?: boolean;
+  readonly selectedThreadKey?: string | null;
   readonly projectFolders?: ThreadListV2Layout["projectFolders"];
   readonly workingCount?: number;
   readonly workingShelfExpanded?: boolean;
@@ -1004,15 +1017,24 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
         count: inactiveRows.length,
         disabled: shelfDisabled,
         expanded,
-        timeLabel: Number.isFinite(newest)
-          ? relativeTime(
-              new Date(newest).toISOString(),
-              input.snoozeLabelNow === undefined ? undefined : Date.parse(input.snoozeLabelNow),
-              resolve,
-            )
-          : "",
+        timeLabel:
+          !expanded && Number.isFinite(newest)
+            ? relativeTime(
+                new Date(newest).toISOString(),
+                input.snoozeLabelNow === undefined ? undefined : Date.parse(input.snoozeLabelNow),
+                resolve,
+              )
+            : "",
       });
-      if (expanded) result.push(...inactiveRows);
+      result.push(
+        ...inactiveRows.filter(({ item }) =>
+          isVisibleInactivePm(
+            `${item.thread.environmentId}:${item.thread.id}`,
+            expanded,
+            input.selectedThreadKey,
+          ),
+        ),
+      );
     }
     if (pinnedCount > 0) {
       result.push(

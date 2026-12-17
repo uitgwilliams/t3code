@@ -227,7 +227,7 @@ export function ThreadArrangementSheet() {
 
   const sections = useMemo(() => {
     const pmSort = { sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom };
-    const { pms, ordinaryThreads, deskKeys, inactivePmKeys } = splitThreadListV2LeadThreads({
+    const { pms, ordinaryThreads, deskKeys, idlePmSortKeys } = splitThreadListV2LeadThreads({
       projects,
       threads,
       now,
@@ -238,7 +238,7 @@ export function ThreadArrangementSheet() {
       threads,
       projects,
       deskKeys,
-      inactivePmKeys,
+      inactivePmKeys: idlePmSortKeys,
       preferences: pmSort,
       writableEnvironmentIds: listEnvironments.pinReorderEnvironmentIds,
     });

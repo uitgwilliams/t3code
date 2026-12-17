@@ -229,7 +229,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   });
   const sections = useMemo(() => {
     const pmSort = { sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom };
-    const { pms, ordinaryThreads, deskKeys, inactivePmKeys } = splitThreadListV2LeadThreads({
+    const { pms, ordinaryThreads, deskKeys, idlePmSortKeys } = splitThreadListV2LeadThreads({
       projects,
       threads,
       now,
@@ -240,7 +240,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       threads,
       projects,
       deskKeys,
-      inactivePmKeys,
+      inactivePmKeys: idlePmSortKeys,
       preferences: pmSort,
       writableEnvironmentIds: listEnvironments.pinReorderEnvironmentIds,
     });

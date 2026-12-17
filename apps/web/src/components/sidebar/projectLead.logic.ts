@@ -252,7 +252,13 @@ export function sidebarPmActivity(group: LeadGroupPlan) {
   function visit(thread: LeadThread, children: readonly LeadSubagentNode[]) {
     if (thread === group.lead || thread.settledOverride !== "settled") {
       activity = Math.max(activity, pmThreadActivity(thread));
-      if (thread !== group.lead && isPmThreadBusy(thread)) hasWorkingOrWaitingChild = true;
+      if (
+        thread !== group.lead &&
+        (isPmThreadBusy(thread) ||
+          (thread.unsettledSubagentOutcomes?.failed ?? 0) > 0 ||
+          hasUnseenRunFailure(thread))
+      )
+        hasWorkingOrWaitingChild = true;
       const memberUrgency = pmThreadUrgency(thread);
       if (memberUrgency < urgency) urgency = memberUrgency;
       if ((thread.unsettledSubagentOutcomes?.failed ?? 0) > 0 && urgency > PM_URGENCY.failed) {

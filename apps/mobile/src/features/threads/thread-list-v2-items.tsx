@@ -569,7 +569,13 @@ export function ThreadListV2InactivePmHeader(props: {
         type="monochrome"
         style={{ transform: [{ rotate: expanded ? "0deg" : "-90deg" }] }}
       />
-      <Text className={cn("min-w-0 flex-1 text-xs font-t3-medium", textTone)} numberOfLines={1}>
+      <Text
+        className={cn(
+          "min-w-0 flex-1 text-xs font-t3-semibold uppercase tracking-[0.06em]",
+          textTone,
+        )}
+        numberOfLines={1}
+      >
         {label}
       </Text>
       <Text className={cn("shrink-0 text-xs tabular-nums", textTone)}>{timeLabel}</Text>
@@ -2248,7 +2254,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       <RowPressable
         interactionClassName={rowAppearance.interactionClassName}
         interactionOpacity={rowAppearance.interactionOpacity}
-        className={cn(rowAppearance.className, props.pmInactive && "ms-2")}
+        className={cn(rowAppearance.className, props.pmInactive && "ms-3")}
         accessibilityLabel={rowAccessibilityLabel}
         accessibilityRole="button"
         accessibilityState={{ selected }}

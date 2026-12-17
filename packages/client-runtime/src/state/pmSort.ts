@@ -3,6 +3,7 @@ import { msg } from "gt-i18n";
 
 import type { EnvironmentThreadShell } from "./models.ts";
 import { resolveThreadActivityTimestamp, sortPinnedThreadsByOrderKey } from "./threadSort.ts";
+import { hasUnseenRunFailure } from "./threadSettled.ts";
 import { hasUnseenCompletion, resolveThreadListStatus } from "./threadStatus.ts";
 
 export type PmSortPreferences = Pick<
@@ -84,8 +85,18 @@ export function isInactivePm(
     !desk &&
     !hasWorkingOrWaitingChild &&
     !isPmThreadBusy(thread) &&
+    (thread.unsettledSubagentOutcomes?.failed ?? 0) === 0 &&
+    !hasUnseenRunFailure({ latestRun: thread.latestRun, lastVisitedAt }) &&
     !hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt })
   );
+}
+
+export function isVisibleInactivePm(
+  threadKey: string,
+  expanded: boolean,
+  selectedThreadKey?: string | null,
+): boolean {
+  return expanded || threadKey === selectedThreadKey;
 }
 
 export function pmThreadActivity(thread: EnvironmentThreadShell): number {
