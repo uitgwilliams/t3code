@@ -711,6 +711,8 @@ export const PullRequestDetail = Schema.Struct({
   workflowApprovalsRequired: Schema.optional(NonNegativeInt),
   /** Absent where the host has no merge queue or does not report one. */
   mergeQueueRemoval: Schema.optional(PullRequestMergeQueueRemoval),
+  /** When the pull request last left draft. Absent while draft or where the host does not say. */
+  readyForReviewAt: Schema.optional(IsoDateTime),
   maintainerCanModify: Schema.optional(Schema.Boolean),
   /** Absent where the host has no private pull requests or names no visibility. */
   visibility: Schema.optional(PullRequestVisibility),

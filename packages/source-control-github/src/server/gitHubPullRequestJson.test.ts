@@ -500,6 +500,7 @@ describe("pull request detail decoding", () => {
             headRef: null,
             author: null,
             autoMergeRequest: null,
+            readyForReviewEvents: { nodes: [] },
             isInMergeQueue: false,
             mergeQueueEntry: null,
             viewerCanUpdate: true,
@@ -687,6 +688,22 @@ describe("pull request detail decoding", () => {
     });
     expect(detailOf([], { mergeQueueRemovals: { nodes: [] } }).mergeQueueRemoval).toBeUndefined();
     expect(detailOf([]).mergeQueueRemoval).toBeUndefined();
+  });
+
+  it("reads when the pull request last left draft, and nothing while it is draft", () => {
+    const readyEvents = {
+      nodes: [
+        { __typename: "ReadyForReviewEvent", createdAt: "2026-07-04T00:00:00Z" },
+        { __typename: "ReadyForReviewEvent", createdAt: "2026-07-05T00:00:00Z" },
+      ],
+    };
+    expect(detailOf([], { readyForReviewEvents: readyEvents }).readyForReviewAt).toBe(
+      "2026-07-05T00:00:00Z",
+    );
+    expect(
+      detailOf([], { isDraft: true, readyForReviewEvents: readyEvents }).readyForReviewAt,
+    ).toBeUndefined();
+    expect(detailOf([]).readyForReviewAt).toBeUndefined();
   });
 
   it("shows a re-running check once, as the run that is happening now", () => {
@@ -1400,8 +1417,10 @@ describe("pull request watch fingerprints", () => {
       readonly reviews: number;
       readonly removals: number;
       readonly timelineItems: number;
+      readonly isDraft?: boolean;
     }) => ({
       state: "OPEN",
+      isDraft: input.isDraft ?? false,
       mergeable: "MERGEABLE",
       headRefOid: "abc123",
       comments: { totalCount: 1, nodes: [{ lastEditedAt: input.commentEditedAt }] },
@@ -1454,5 +1473,9 @@ describe("pull request watch fingerprints", () => {
     // GitHub's totalCount counts every timeline item, whatever itemTypes asks for.
     const queued = fingerprint({ ...base, timelineItems: 4 });
     expect(queued.status).toBe(before.status);
+    // Readers that ignore `isDraft` must see a draft flip as no change at all.
+    const drafted = fingerprint({ ...base, isDraft: true });
+    expect([drafted.status, drafted.remarks]).toEqual([before.status, before.remarks]);
+    expect([before.isDraft, drafted.isDraft]).toEqual([false, true]);
   });
 });

@@ -1189,6 +1189,7 @@ export function toPullRequestSummary(
 export interface GitHubPullRequestWatchFingerprint {
   readonly status: string;
   readonly remarks: string;
+  readonly isDraft: boolean;
 }
 
 type EditedConnection = WatchedPullRequest["comments"] | WatchedPullRequest["reviews"];
@@ -1228,11 +1229,13 @@ export function toPullRequestWatchFingerprint(
       newestEdit(pr.reviews),
       pr.reviewThreads.totalCount,
     ].join(" "),
+    isDraft: pr.isDraft,
   };
 }
 
 export interface GitHubPullRequestCore extends GitHubPullRequestDetail {
   readonly mergeQueueRemoval?: PullRequestMergeQueueRemoval;
+  readonly readyForReviewAt?: string;
   readonly maintainerCanModify: boolean;
   readonly canEditMaintainerEdits: boolean;
   readonly mergeCommitSha?: string | null;
@@ -1255,6 +1258,11 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
   if (repository == null || pr == null) return null;
   const contexts = nodesOf(pr.commits)[0]?.commit.statusCheckRollup?.contexts;
   const removal = nodesOf(pr.mergeQueueRemovals).at(-1);
+  const readyEvent = nodesOf(pr.readyForReviewEvents).at(-1);
+  const readyForReviewAt =
+    pr.isDraft || readyEvent === undefined || !("createdAt" in readyEvent)
+      ? null
+      : realTimestamp(readyEvent.createdAt);
   return {
     ...(removal === undefined || !("id" in removal)
       ? {}
@@ -1265,6 +1273,7 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
             reason: trimmed(removal.reason),
           },
         }),
+    ...(readyForReviewAt === null ? {} : { readyForReviewAt }),
     reviewRequestTeams: nodesOf(pr.reviewRequests).flatMap(
       ({ requestedReviewer }) => toRequestedTeam(requestedReviewer) ?? [],
     ),

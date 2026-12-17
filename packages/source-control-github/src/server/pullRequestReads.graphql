@@ -138,6 +138,13 @@ query PullRequestCore(
           }
         }
       }
+      readyForReviewEvents: timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) {
+        nodes {
+          ... on ReadyForReviewEvent {
+            createdAt
+          }
+        }
+      }
       isInMergeQueue
       mergeQueueEntry {
         state

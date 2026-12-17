@@ -644,6 +644,97 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
     }),
   );
 
+  it.effect("reads no detail when only the fingerprint's draft state changes", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = ThreadId.make("runtime-pull-request-watch-draft-flip");
+      const projectId = ProjectId.make("pr-watch-draft-flip-project");
+      yield* seedProject({
+        projectId,
+        title: "Watch draft flip",
+        workspaceRoot: "/workspace/watch-draft-flip",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("pr-watch-draft-flip-create"),
+        threadId,
+        projectId,
+        title: "Watch draft flip",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const watch = (on: boolean, id: string) =>
+        orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`pr-watch-draft-flip-${id}`),
+          threadId,
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 16,
+          watching: on,
+          link: { url: "https://github.com/pingdotgg/t3code/pull/16", source: "agent" },
+        });
+      yield* watch(true, "start");
+
+      let isDraft = true;
+      let detailReads = 0;
+      const host = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        layerWatchSource({
+          detail: () =>
+            Effect.sync(() => {
+              detailReads += 1;
+              return {
+                ...watchedPullRequestDetail({
+                  projectId,
+                  number: 16,
+                  at: "2026-10-02T12:00:00.000Z",
+                }),
+                isDraft,
+                checks: [
+                  {
+                    name: "lint",
+                    status: "success" as const,
+                    description: null,
+                    url: null,
+                    required: true,
+                  },
+                ],
+              };
+            }),
+          watchFingerprint: () =>
+            Effect.sync(() => ({ status: "unchanged", remarks: "", isDraft })),
+        }),
+      );
+      const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
+      yield* reactor.sweep;
+      yield* worker.drain();
+      const baselineReads = detailReads;
+      const baseline = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch;
+      assert.isTrue(baseline?.passed);
+      assert.isUndefined(baseline?.fastWake);
+
+      isDraft = false;
+      yield* TestClock.adjust("2 minutes");
+      yield* reactor.sweep;
+      yield* worker.drain();
+      assert.equal(detailReads, baselineReads);
+      assert.isUndefined(
+        (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch?.fastWake,
+      );
+      yield* watch(false, "end");
+    }),
+  );
+
   it.effect.each(["pending", "action-required"] as const)("recovers %s watches", (initialStatus) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

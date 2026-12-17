@@ -357,6 +357,7 @@ export function evaluatePullRequestWatch(
       checksPending,
       ...(watch.until !== undefined && { until: watch.until }),
       ...(watch.delegatedTaskId !== undefined && { delegatedTaskId: watch.delegatedTaskId }),
+      ...(watch.fastWake !== undefined && { fastWake: watch.fastWake }),
     },
     exhausted: commentsOnly && wakes >= PULL_REQUEST_WATCH_WAKE_LIMIT,
   };
