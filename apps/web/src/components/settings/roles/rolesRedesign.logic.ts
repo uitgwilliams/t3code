@@ -48,6 +48,80 @@ export function draftValidationSignature(input: RoleRoutingValidateDraftInput): 
   return JSON.stringify(input);
 }
 
+/**
+ * One draft check's state, with whether the review step is open. Kept in one
+ * value so a response that a newer draft has superseded cannot change either.
+ */
+export interface DraftValidationEntry {
+  readonly key: string;
+  readonly state: DraftValidationView;
+  readonly reviewOpen: boolean;
+}
+
+/**
+ * Settle a draft check. A response is ignored once `current` is no longer the
+ * entry the check started from. A valid result opens review when the role can be
+ * saved; any other result keeps the step the check started on, so a failed
+ * recheck stays on the review screen with its error.
+ */
+export function settleDraftValidation(
+  current: DraftValidationEntry,
+  pending: DraftValidationEntry,
+  next: DraftValidationView,
+  canSave: boolean,
+): DraftValidationEntry {
+  if (current !== pending) return current;
+  const valid = next.status === "done" && next.result.status === "valid";
+  return { key: pending.key, state: next, reviewOpen: pending.reviewOpen || (canSave && valid) };
+}
+
+/** Leave review; cancels an in-flight recheck so its discarded response cannot strand the draft. */
+export function leaveDraftReview(current: DraftValidationEntry): DraftValidationEntry {
+  if (current.state.status === "checking") {
+    return { key: current.key, state: { status: "idle" }, reviewOpen: false };
+  }
+  return { ...current, reviewOpen: false };
+}
+
+export type RoleCardAction = "edit" | "inspect" | null;
+
+/**
+ * The action on a role card. An inherited board has no rules of its own, so its
+ * cards offer none; the board's banner picker adds an override instead.
+ */
+export function roleCardAction(params: {
+  readonly isPhone: boolean;
+  readonly inherited: boolean;
+  readonly canWrite: boolean;
+  readonly canInspect: boolean;
+}): RoleCardAction {
+  if (params.isPhone || params.inherited) return null;
+  if (params.canWrite) return "edit";
+  if (params.canInspect) return "inspect";
+  return null;
+}
+
+/**
+ * Roles an inherited board can override: every core and OpenCode role, limited
+ * to the roles the router reports for this scope once it has reported any.
+ */
+export interface RoleChoice {
+  readonly id: RoleRoutingRole;
+  readonly label: string;
+}
+
+export function inheritedBoardRoleChoices(params: {
+  readonly coreRoles: readonly RoleChoice[];
+  readonly openCodeRoles: readonly RoleChoice[];
+  readonly options: RoleRoutingView["options"];
+  readonly scopeId: string;
+}): RoleChoice[] {
+  const all = [...params.coreRoles, ...params.openCodeRoles];
+  const options = params.options;
+  if (!options || options.scope !== params.scopeId) return all;
+  return all.filter((role) => options.roles[role.id] !== undefined);
+}
+
 export type ReviewedPlanStatus = "none" | "current" | "stale-revision" | "stale-draft";
 
 export function getReviewedPlanStatus(params: {

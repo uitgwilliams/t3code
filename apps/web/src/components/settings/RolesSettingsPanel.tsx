@@ -142,7 +142,7 @@ export function RolesSettingsContent(props: {
         description={description}
         headerAction={
           data && !isPhone ? (
-            <Button variant="outline" size="sm" onClick={props.onRefresh}>
+            <Button variant="outline" size="sm-touch-md" onClick={props.onRefresh}>
               <RefreshCwIcon />
               {gt`Refresh`}
             </Button>
@@ -169,7 +169,7 @@ export function RolesSettingsContent(props: {
                   aria-selected={!isHistoryTab}
                   onClick={() => handleSelectTab("")}
                   className={cn(
-                    "-mb-px min-h-10 border-b-2 px-0.5 py-2 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                    "-mb-px min-h-11 border-b-2 px-0.5 py-2 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring md:min-h-10",
                     !isHistoryTab
                       ? "border-primary text-foreground"
                       : "border-transparent text-muted-foreground hover:text-foreground",
@@ -184,7 +184,7 @@ export function RolesSettingsContent(props: {
                   aria-selected={isHistoryTab}
                   onClick={() => handleSelectTab("history")}
                   className={cn(
-                    "-mb-px min-h-10 border-b-2 px-0.5 py-2 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                    "-mb-px min-h-11 border-b-2 px-0.5 py-2 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring md:min-h-10",
                     isHistoryTab
                       ? "border-primary text-foreground"
                       : "border-transparent text-muted-foreground hover:text-foreground",

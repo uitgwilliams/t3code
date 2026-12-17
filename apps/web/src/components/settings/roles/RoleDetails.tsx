@@ -231,7 +231,7 @@ export function RoleCardDisclosure({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
-        className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+        className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 text-left text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring md:min-h-0"
       >
         <span>{gt`Conditional routes, eligible models and ladders`}</span>
         <span aria-hidden="true">{open ? "▴" : "▾"}</span>

@@ -8,8 +8,12 @@ import {
   formatLiveRuleSummary,
   formatModelDisplayName,
   getReviewedPlanStatus,
+  inheritedBoardRoleChoices,
   partitionSnapshotCoreRoles,
   resolveOptionsStatus,
+  roleCardAction,
+  settleDraftValidation,
+  type DraftValidationEntry,
 } from "./rolesRedesign.logic";
 import { roleStrategyLabel, strategyLabel } from "./types";
 
@@ -302,5 +306,133 @@ describe("formatModelDisplayName", () => {
       "DeepSeek V4.1 Flash",
     );
     expect(formatModelDisplayName("opencode", "opencode-go/kimi-k3.1-pro")).toBe("Kimi K3.1 Pro");
+  });
+});
+
+describe("settleDraftValidation", () => {
+  const valid = {
+    status: "done",
+    result: { status: "valid", errors: [] },
+    reviewedSignature: "sig",
+    reviewedRevision: 7,
+  } as const;
+
+  it("ignores a response that a newer draft has superseded", () => {
+    const pending: DraftValidationEntry = {
+      key: "project:worker",
+      state: { status: "checking" },
+      reviewOpen: false,
+    };
+    const newer: DraftValidationEntry = {
+      key: "project:worker",
+      state: { status: "idle" },
+      reviewOpen: false,
+    };
+    expect(settleDraftValidation(newer, pending, valid, true)).toBe(newer);
+  });
+
+  it("opens review when the current check succeeds and the role can be saved", () => {
+    const pending: DraftValidationEntry = {
+      key: "k",
+      state: { status: "checking" },
+      reviewOpen: false,
+    };
+    expect(settleDraftValidation(pending, pending, valid, true)).toEqual({
+      key: "k",
+      state: valid,
+      reviewOpen: true,
+    });
+    expect(settleDraftValidation(pending, pending, valid, false).reviewOpen).toBe(false);
+  });
+
+  it("keeps review open with the failure when a recheck from review fails", () => {
+    const pending: DraftValidationEntry = {
+      key: "k",
+      state: { status: "checking" },
+      reviewOpen: true,
+    };
+    expect(settleDraftValidation(pending, pending, { status: "failed" }, true)).toEqual({
+      key: "k",
+      state: { status: "failed" },
+      reviewOpen: true,
+    });
+  });
+
+  it("stays on the draft step when the first check is invalid", () => {
+    const pending: DraftValidationEntry = {
+      key: "k",
+      state: { status: "checking" },
+      reviewOpen: false,
+    };
+    const invalid = {
+      status: "done",
+      result: { status: "invalid", errors: [{ code: "x", detail: "y" }] },
+      reviewedSignature: "sig",
+      reviewedRevision: 7,
+    } as never;
+    expect(settleDraftValidation(pending, pending, invalid, true).reviewOpen).toBe(false);
+  });
+});
+
+describe("roleCardAction", () => {
+  it("hides Edit and Inspect on an inherited board", () => {
+    expect(
+      roleCardAction({ isPhone: false, inherited: true, canWrite: true, canInspect: true }),
+    ).toBeNull();
+  });
+
+  it("offers Edit, then Inspect, on a board with rules of its own", () => {
+    expect(
+      roleCardAction({ isPhone: false, inherited: false, canWrite: true, canInspect: true }),
+    ).toBe("edit");
+    expect(
+      roleCardAction({ isPhone: false, inherited: false, canWrite: false, canInspect: true }),
+    ).toBe("inspect");
+  });
+
+  it("offers nothing on a phone", () => {
+    expect(
+      roleCardAction({ isPhone: true, inherited: false, canWrite: true, canInspect: true }),
+    ).toBeNull();
+  });
+});
+
+describe("inheritedBoardRoleChoices", () => {
+  const core = [
+    { id: "orchestrator", label: "Orchestrator" },
+    { id: "worker", label: "Worker" },
+    { id: "reviewer", label: "Reviewer" },
+  ] as const;
+  const openCode = [
+    { id: "opencode_mechanical", label: "OpenCode mechanical" },
+    { id: "opencode_hard", label: "OpenCode hard" },
+  ] as const;
+
+  it("offers every core and OpenCode role when the scope reports no options yet", () => {
+    expect(
+      inheritedBoardRoleChoices({
+        coreRoles: core,
+        openCodeRoles: openCode,
+        options: null,
+        scopeId: "g3",
+      }).map((choice) => choice.id),
+    ).toEqual(["orchestrator", "worker", "reviewer", "opencode_mechanical", "opencode_hard"]);
+  });
+
+  it("offers only the roles the router reports as eligible for this scope", () => {
+    expect(
+      inheritedBoardRoleChoices({
+        coreRoles: core,
+        openCodeRoles: openCode,
+        options: {
+          scope: "g3",
+          roles: {
+            worker: { strategies: [], targets: [] },
+            opencode_hard: { strategies: [], targets: [] },
+          },
+        },
+        scopeId: "g3",
+      }).map((choice) => choice.id),
+    ).toEqual(["worker", "opencode_hard"]);
   });
 });
