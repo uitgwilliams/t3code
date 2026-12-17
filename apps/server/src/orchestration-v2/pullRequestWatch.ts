@@ -27,7 +27,9 @@ export type PullRequestWatchChange =
   | { readonly kind: "no-checks"; readonly minutes: number }
   | { readonly kind: "conflicting" }
   | { readonly kind: "needs-rebase" }
-  | { readonly kind: "merge-queue-removed"; readonly reason: string | null };
+  | { readonly kind: "merge-queue-removed"; readonly reason: string | null }
+  | { readonly kind: "ready-for-review" }
+  | { readonly kind: "checks-stale" };
 
 export interface PullRequestWatchReport {
   readonly changes: ReadonlyArray<PullRequestWatchChange>;
@@ -363,6 +365,111 @@ export function evaluatePullRequestWatch(
   };
 }
 
+export type FastWakeDetail = Parameters<typeof evaluatePullRequestWatch>[1] &
+  Pick<PullRequestDetail, "isDraft" | "readyForReviewAt">;
+
+const CHECK_WAKES = new Set<PullRequestWatchChange["kind"]>(["checks-passed", "checks-finished"]);
+const RAN_STATUSES = new Set<PullRequestCheck["status"]>(["success", "failure", "cancelled"]);
+// A rerun keeps its job's name but gets a new URL, so an older same-name result never matches.
+const runOf = (check: PullRequestCheck) => check.url ?? check.name;
+
+/**
+ * `pr_watch_fast_wake`: main's evaluator plus a ready-for-review wake. Check results from before
+ * the PR left draft are held back until a check run since then finishes.
+ */
+export function evaluatePullRequestWatchFastWake(
+  watch: ThreadPullRequestWatch,
+  detail: FastWakeDetail,
+  remarks: ReadonlyArray<PullRequestComment> | null,
+  now: number,
+): PullRequestWatchReport {
+  const saved = watch.fastWake;
+  const headMoved = watch.headSha !== null && (detail.headSha ?? watch.headSha) !== watch.headSha;
+  // A watch's first read only records; host times are compared only with each other.
+  const ready =
+    saved !== undefined &&
+    !detail.isDraft &&
+    (saved.isDraft ||
+      (detail.readyForReviewAt !== undefined &&
+        saved.readyForReviewAt !== undefined &&
+        Date.parse(detail.readyForReviewAt) > Date.parse(saved.readyForReviewAt)));
+  // A new head's CI is fresh by definition, so a push ends the epoch.
+  const epoch = headMoved || detail.isDraft ? undefined : ready ? { ran: [] } : saved?.readyEpoch;
+  const fastWake = {
+    isDraft: detail.isDraft,
+    ...(detail.readyForReviewAt === undefined ? {} : { readyForReviewAt: detail.readyForReviewAt }),
+  };
+  const readyChange: Array<PullRequestWatchChange> = ready ? [{ kind: "ready-for-review" }] : [];
+  if (epoch === undefined) {
+    return withLeading(
+      evaluatePullRequestWatch(watch, detail, remarks, now),
+      readyChange,
+      fastWake,
+    );
+  }
+
+  const checks = detail.checks.filter((check) => check.placeholder !== true);
+  const ran = [
+    ...new Set([...epoch.ran, ...checks.filter((check) => check.status === "pending").map(runOf)]),
+  ];
+  // Every read in the epoch starts from nothing told, as after a push.
+  const untold = {
+    failedChecks: [],
+    passed: false,
+    passedChecks: [],
+    owedChecks: [],
+    reportedCheckOutcomes: [],
+  } satisfies Partial<ThreadPullRequestWatch>;
+  const base = evaluatePullRequestWatch({ ...watch, ...untold }, detail, remarks, now);
+  if (!base.changes.some((change) => CHECK_WAKES.has(change.kind))) {
+    return withLeading(
+      base,
+      readyChange,
+      {
+        ...fastWake,
+        readyEpoch: { ...epoch, ran },
+      },
+      untold,
+    );
+  }
+  const readyAt =
+    detail.readyForReviewAt === undefined ? null : Date.parse(detail.readyForReviewAt);
+  // An untimed result counts only when this epoch saw it pending.
+  const fresh = checks.some(
+    (check) =>
+      RAN_STATUSES.has(check.status) &&
+      (ran.includes(runOf(check)) ||
+        (readyAt !== null &&
+          check.completedAt !== undefined &&
+          Date.parse(check.completedAt) > readyAt)),
+  );
+  if (fresh) return withLeading(base, readyChange, fastWake);
+  const stale: Array<PullRequestWatchChange> =
+    epoch.staleTold === true ? [] : [{ kind: "checks-stale" }];
+  return withLeading(
+    { ...base, changes: base.changes.filter((change) => !CHECK_WAKES.has(change.kind)) },
+    [...readyChange, ...stale],
+    { ...fastWake, readyEpoch: { ran, staleTold: true } },
+    untold,
+  );
+}
+
+function withLeading(
+  report: PullRequestWatchReport,
+  leading: ReadonlyArray<PullRequestWatchChange>,
+  fastWake: NonNullable<ThreadPullRequestWatch["fastWake"]>,
+  untold: Partial<ThreadPullRequestWatch> = {},
+): PullRequestWatchReport {
+  const next = { ...report.next, ...untold, fastWake };
+  if (leading.length === 0) return { ...report, next };
+  // Readiness is progress, like check news, so it resets the comment-only wake count.
+  return {
+    changes: [...leading, ...report.changes],
+    next: { ...next, wakes: 0 },
+    exhausted: false,
+  };
+}
+
 // GitHub renders these, so in a remark's prose they are presentation, not what the reviewer said.
 // Lowercase only: `Promise<T>` is a type argument.
 const TAG_NAMES =
@@ -503,6 +610,12 @@ function changeLines(
       return [
         `- It was removed from the merge queue without merging${change.reason === null ? "" : `: ${change.reason}`}.`,
       ];
+    case "ready-for-review":
+      return ["- It was marked ready for review."];
+    case "checks-stale":
+      return [
+        `- Its check results${context.commit} are from before it was marked ready for review, so they are not news. T3 Code wakes you when a check run since then finishes.`,
+      ];
   }
 }
 
@@ -516,6 +629,8 @@ const SUMMARY: Record<PullRequestWatchChange["kind"], string> = {
   conflicting: "merge conflict",
   "needs-rebase": "rebase required",
   "merge-queue-removed": "removed from merge queue",
+  "ready-for-review": "ready for review",
+  "checks-stale": "checks predate ready",
 };
 
 const WATCHING_CLOSING =
