@@ -1178,7 +1178,9 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
             ? []
             : [threadPullRequestKeyOf(link)],
         );
-        return readOnChanges(new Set(unread));
+        return fastWake
+          ? readOnChanges(new Set(unread))
+          : Effect.forEach(new Set(unread), readOnChange, { discard: true });
       }).pipe(Effect.catchCause(logFailure("pull request watch event stream failed", {}))),
     );
     const nextActiveCiPollAt = () => {

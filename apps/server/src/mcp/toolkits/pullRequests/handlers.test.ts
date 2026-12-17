@@ -51,7 +51,11 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import * as PullRequestsHandlers from "./handlers.ts";
-import { PullRequestsToolkit } from "./tools.ts";
+import {
+  CHECKS_ALREADY_PASSED_FAST_WAKE_WATCH_NEXT,
+  CHECKS_ALREADY_PASSED_WATCH_NEXT,
+  PullRequestsToolkit,
+} from "./tools.ts";
 
 const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
@@ -410,6 +414,7 @@ describe("pull request toolkit handlers", () => {
     (prWatchFastWake) =>
       Effect.gen(function* () {
         const { host, repository, number, url } = makeLink(123);
+        let checksState: "passing" | "pending" = "passing";
         const harness = yield* makeHarness({
           featureFlags: { prWatchFastWake },
           watches: {
@@ -421,18 +426,20 @@ describe("pull request toolkit handlers", () => {
                 url,
                 watching: true,
                 wasWatching: false,
-                checksState: "passing" as const,
+                checksState,
               }),
           },
         });
-        const result = yield* harness.call("watch_pull_request", { url });
-        if (prWatchFastWake) {
-          expect(result.next).toBeDefined();
-          expect(result.next).not.toContain("no wake will come");
-          expect(result.next).toContain("wake");
-        } else {
-          expect(result.next).toContain("no wake will come");
-        }
+        const passing = yield* harness.call("watch_pull_request", { url });
+        expect(passing.next).toBe(
+          prWatchFastWake
+            ? CHECKS_ALREADY_PASSED_FAST_WAKE_WATCH_NEXT
+            : CHECKS_ALREADY_PASSED_WATCH_NEXT,
+        );
+
+        checksState = "pending";
+        const pending = yield* harness.call("watch_pull_request", { url });
+        expect(pending.next).toBeUndefined();
       }),
   );
 

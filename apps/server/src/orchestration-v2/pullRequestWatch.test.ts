@@ -955,24 +955,21 @@ describe("evaluatePullRequestWatchFastWake", () => {
 
   it("does not treat a title edit after CI passes as a stale ready_for_review", () => {
     // Draft PR with pending CI at baseline.
-    const draft = evaluatePullRequestWatchFastWake(
-      watch(),
-      fastDetail({
+    const draftDetail = {
+      ...fastDetail({
         isDraft: true,
         checks: [check("ci", "pending")],
       }),
-      noRemarks,
-      0,
-      null,
-    );
+      updatedAt: "2026-10-02T12:00:00.000Z",
+    };
+    const draft = evaluatePullRequestWatchFastWake(watch(), draftDetail, noRemarks, 0, null);
     assert.deepEqual(draft.changes, []);
 
-    // Marked ready at 12:10, CI passes at 12:15, title edited later (updatedAt would be 12:20).
+    // Marked ready at 12:10, CI passes at 12:15, title edited later (updatedAt is 12:20).
     // Works both when host supplies real readyForReviewAt (12:10) and when it omits it.
     for (const readyForReviewAt of ["2026-10-02T12:10:00.000Z", undefined] as const) {
-      const afterTitleEdit = evaluatePullRequestWatchFastWake(
-        draft.next,
-        fastDetail({
+      const editedDetail = {
+        ...fastDetail({
           isDraft: false,
           ...(readyForReviewAt !== undefined ? { readyForReviewAt } : {}),
           checks: [
@@ -982,6 +979,11 @@ describe("evaluatePullRequestWatchFastWake", () => {
             },
           ],
         }),
+        updatedAt: "2026-10-02T12:20:00.000Z",
+      };
+      const afterTitleEdit = evaluatePullRequestWatchFastWake(
+        draft.next,
+        editedDetail,
         noRemarks,
         0,
         null,
@@ -1015,6 +1017,172 @@ describe("evaluatePullRequestWatchFastWake", () => {
       ["ready-for-review", "stale-ready"],
     );
     assert.isUndefined(staleAfterReady.nextStage);
+  });
+
+  it("delivers checks-passed again with review guidance when a draft PR becomes ready and a fresh check passes on the same head", () => {
+    // CI passes while the PR is still a draft.
+    const draftPassed = evaluatePullRequestWatchFastWake(
+      watch({ awaitingBaseline: "all" }),
+      fastDetail({
+        isDraft: true,
+        checks: [{ ...check("ci", "success"), completedAt: "2026-10-02T12:00:00.000Z" }],
+      }),
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      draftPassed.changes.map((c) => c.kind),
+      ["checks-passed"],
+    );
+
+    // Between reads, the PR becomes ready and a fresh check passes on the same head SHA.
+    const readyFreshDetail = fastDetail({
+      isDraft: false,
+      readyForReviewAt: "2026-10-02T12:10:00.000Z",
+      checks: [{ ...check("ci", "success"), completedAt: "2026-10-02T12:15:00.000Z" }],
+    });
+    const postReadyPassed = evaluatePullRequestWatchFastWake(
+      draftPassed.next,
+      readyFreshDetail,
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      postReadyPassed.changes.map((c) => c.kind),
+      ["ready-for-review", "checks-passed"],
+    );
+    assert.equal(postReadyPassed.nextStage, "start-review");
+
+    // Repeating the identical post-ready green state stays quiet.
+    assert.deepEqual(
+      evaluatePullRequestWatchFastWake(postReadyPassed.next, readyFreshDetail, noRemarks, 0, null)
+        .changes,
+      [],
+    );
+
+    // Converting a ready green PR back to draft on the same head does not re-emit checks-passed.
+    const backToDraft = evaluatePullRequestWatchFastWake(
+      postReadyPassed.next,
+      fastDetail({
+        isDraft: true,
+        checks: [{ ...check("ci", "success"), completedAt: "2026-10-02T12:15:00.000Z" }],
+      }),
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(backToDraft.changes, []);
+  });
+
+  it("keeps freshness stable across identical reads for untimed and legacy-status checks", () => {
+    // 1. Baseline read of an already-ready PR with readyForReviewAt and an untimed green check:
+    // must not wake as checks-passed for historical success, and identical second read stays quiet.
+    const untimedReady = fastDetail({
+      isDraft: false,
+      readyForReviewAt: "2026-10-02T12:10:00.000Z",
+      checks: [check("legacy/ci", "success")],
+    });
+    const baseline = evaluatePullRequestWatchFastWake(
+      watch({ awaitingBaseline: "all" }),
+      untimedReady,
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      baseline.changes.map((c) => c.kind),
+      ["stale-ready"],
+    );
+    assert.isUndefined(baseline.nextStage);
+    assert.deepEqual(
+      evaluatePullRequestWatchFastWake(baseline.next, untimedReady, noRemarks, 0, null).changes,
+      [],
+    );
+
+    // 2. Untimed check that transitions pending -> success after ready wakes once and stays quiet on reread.
+    const pendingReady = evaluatePullRequestWatchFastWake(
+      watch({ awaitingBaseline: "all" }),
+      fastDetail({
+        isDraft: false,
+        readyForReviewAt: "2026-10-02T12:10:00.000Z",
+        checks: [check("legacy/ci", "pending")],
+      }),
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(pendingReady.changes, []);
+    const freshlyPassed = evaluatePullRequestWatchFastWake(
+      pendingReady.next,
+      untimedReady,
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      freshlyPassed.changes.map((c) => c.kind),
+      ["checks-passed"],
+    );
+    assert.equal(freshlyPassed.nextStage, "start-review");
+    assert.deepEqual(
+      evaluatePullRequestWatchFastWake(freshlyPassed.next, untimedReady, noRemarks, 0, null)
+        .changes,
+      [],
+    );
+
+    // 3. Draft -> ready without readyForReviewAt and unchanged untimed check stays stale-ready on reread.
+    const draftGreen = evaluatePullRequestWatchFastWake(
+      watch({ awaitingBaseline: "all" }),
+      fastDetail({ isDraft: true, checks: [check("legacy/ci", "success")] }),
+      noRemarks,
+      0,
+      null,
+    );
+    const readyNoTimestamp = fastDetail({
+      isDraft: false,
+      checks: [check("legacy/ci", "success")],
+    });
+    const becameStaleReady = evaluatePullRequestWatchFastWake(
+      draftGreen.next,
+      readyNoTimestamp,
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      becameStaleReady.changes.map((c) => c.kind),
+      ["ready-for-review", "stale-ready"],
+    );
+    assert.deepEqual(
+      evaluatePullRequestWatchFastWake(becameStaleReady.next, readyNoTimestamp, noRemarks, 0, null)
+        .changes,
+      [],
+    );
+
+    // 4. Already-ready PR with a timestamped legacy status (post-ready vs pre-ready) is stable on reread.
+    const freshLegacy = fastDetail({
+      isDraft: false,
+      readyForReviewAt: "2026-10-02T12:10:00.000Z",
+      checks: [{ ...check("legacy/ci", "success"), completedAt: "2026-10-02T12:15:00.000Z" }],
+    });
+    const freshLegacyBaseline = evaluatePullRequestWatchFastWake(
+      watch({ awaitingBaseline: "all" }),
+      freshLegacy,
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      freshLegacyBaseline.changes.map((c) => c.kind),
+      ["checks-passed"],
+    );
+    assert.deepEqual(
+      evaluatePullRequestWatchFastWake(freshLegacyBaseline.next, freshLegacy, noRemarks, 0, null)
+        .changes,
+      [],
+    );
   });
 
   it("delivers green -> failed -> green on the same head and does not re-wake after >32 transitions", () => {

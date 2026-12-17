@@ -2392,4 +2392,145 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         });
       }),
   );
+
+  it.effect("flushes each unread baseline PR separately when pr_watch_fast_wake is off", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const realProjections = yield* ProjectionStore.ProjectionStoreV2;
+      const projectId = ProjectId.make("pr-watch-off-per-pr-flush-project");
+      const threadId = ThreadId.make("pr-watch-off-per-pr-flush-thread");
+      yield* seedProject({
+        projectId,
+        title: "Flag off per-PR flush",
+        workspaceRoot: "/workspace/flag-off-per-pr-flush",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("pr-watch-off-per-pr-flush-create"),
+        threadId,
+        projectId,
+        title: "Flag off per-PR flush",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+
+      const firstKey = { host: "github.com", repository: "pingdotgg/t3code", number: 260 };
+      const secondKey = { host: "github.com", repository: "pingdotgg/t3code", number: 261 };
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("pr-watch-off-per-pr-flush-watch-1"),
+        threadId,
+        ...firstKey,
+        watching: true,
+        checksPending: true,
+        link: { url: "https://github.com/pingdotgg/t3code/pull/260", source: "agent" },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("pr-watch-off-per-pr-flush-watch-2"),
+        threadId,
+        ...secondKey,
+        watching: true,
+        link: { url: "https://github.com/pingdotgg/t3code/pull/261", source: "agent" },
+      });
+
+      const initialSweepDone = yield* Deferred.make<void>();
+      const secondReadStarted = yield* Deferred.make<void>();
+      const releaseSecondRead = yield* Deferred.make<void>();
+      let sweepCalls = 0;
+
+      const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            FeatureFlags.layerTest({ prWatchFastWake: false }),
+            Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+              ...realProjections,
+              getThreadsWithPullRequests: (targetThreadId?: ThreadId) => {
+                sweepCalls += 1;
+                if (sweepCalls === 1 && targetThreadId === undefined) {
+                  return Deferred.succeed(initialSweepDone, undefined).pipe(Effect.as([]));
+                }
+                return realProjections.getThreadsWithPullRequests(targetThreadId);
+              },
+            }),
+            layerWatchSource({
+              detail: (ref) => {
+                if (ref.number === 261) {
+                  return Deferred.succeed(secondReadStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseSecondRead)),
+                    Effect.as({
+                      ...watchedPullRequestDetail({
+                        projectId: ref.projectId,
+                        number: ref.number,
+                        at: "2026-10-02T12:00:00.000Z",
+                      }),
+                      headSha: "slow261head",
+                      checks: [
+                        { name: "ci", status: "pending" as const, description: null, url: null },
+                      ],
+                    }),
+                  );
+                }
+                return Effect.succeed({
+                  ...watchedPullRequestDetail({
+                    projectId: ref.projectId,
+                    number: ref.number,
+                    at: "2026-10-02T12:00:00.000Z",
+                  }),
+                  headSha: "fast260head",
+                  checks: [
+                    { name: "ci", status: "success" as const, description: null, url: null },
+                  ],
+                });
+              },
+            }),
+          ),
+        ),
+      );
+
+      yield* reactor.start();
+      yield* Deferred.await(initialSweepDone);
+
+      // Emit a single thread.pull-request-synced event carrying both unread watches.
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.link",
+        commandId: CommandId.make("pr-watch-off-per-pr-flush-sync-event"),
+        threadId,
+        host: "github.com",
+        repository: "pingdotgg/t3code",
+        number: 262,
+        url: "https://github.com/pingdotgg/t3code/pull/262",
+        source: "agent",
+      });
+
+      // Wait until the slow second read is in flight; the first watch must already have flushed its wake.
+      yield* Deferred.await(secondReadStarted);
+      const wakesWhileSecondBlocked = (yield* orchestrator.getThreadRecords(threadId, [
+        "messages",
+      ])).messages.filter((message) => message.notification != null);
+      assert.lengthOf(wakesWhileSecondBlocked, 1);
+      assert.equal(wakesWhileSecondBlocked[0]!.notification?.summary, "#260: checks passed");
+
+      yield* Deferred.succeed(releaseSecondRead, undefined);
+      yield* reactor.sweep;
+      for (const key of [firstKey, secondKey]) {
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`pr-watch-off-per-pr-flush-unwatch-${key.number}`),
+          threadId,
+          ...key,
+          watching: false,
+        });
+      }
+    }),
+  );
 });

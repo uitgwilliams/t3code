@@ -708,6 +708,30 @@ describe("pull request detail decoding", () => {
     ).toBeUndefined();
   });
 
+  it("maps legacy commit status createdAt into check timing fields", () => {
+    const detail = detailOf([
+      check({
+        __typename: "StatusContext",
+        context: "legacy/ci",
+        state: "SUCCESS",
+        createdAt: "2026-07-05T12:05:00Z",
+      }),
+      check({
+        __typename: "StatusContext",
+        context: "legacy/pending",
+        state: "PENDING",
+        createdAt: "2026-07-05T12:06:00Z",
+      }),
+    ]);
+
+    const passed = detail.checks.find((entry) => entry.name === "legacy/ci");
+    const pending = detail.checks.find((entry) => entry.name === "legacy/pending");
+    expect(passed?.completedAt).toBe("2026-07-05T12:05:00Z");
+    expect(passed?.startedAt).toBeUndefined();
+    expect(pending?.startedAt).toBe("2026-07-05T12:06:00Z");
+    expect(pending?.completedAt).toBeUndefined();
+  });
+
   it("shows a re-running check once, as the run that is happening now", () => {
     const detail = detailOf([
       inWorkflow({

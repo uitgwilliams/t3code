@@ -429,21 +429,50 @@ function applyFastWakeEvaluation(
   const awaitingApproval = baseReport.next.awaitingApproval ?? [];
   const hasSuccess = successful.length > 0;
   const readyMs = readyForReviewAt !== null ? Date.parse(readyForReviewAt) : Number.NaN;
-  const hasFreshSuccessAfterReady =
-    readyForReviewAt !== null && !Number.isNaN(readyMs)
-      ? successful.some((check) => {
-          if (check.completedAt !== undefined) {
-            const completedMs = Date.parse(check.completedAt);
-            if (!Number.isNaN(completedMs)) return completedMs > readyMs;
-          }
-          return !becameReady && (headMoved || !watch.passedChecks.includes(check.name));
-        })
-      : becameReady &&
-          !headMoved &&
-          hasSuccess &&
-          successful.every((check) => watch.passedChecks.includes(check.name))
-        ? false
-        : hasSuccess;
+  const isBaselineRead =
+    (watch.awaitingBaseline !== undefined || watch.headSha === null) && !headMoved;
+  const passedState =
+    isDraft === true
+      ? "passed:draft"
+      : isDraft === false
+        ? readyForReviewAt !== null
+          ? `passed:ready:${readyForReviewAt}`
+          : "passed:ready"
+        : "passed";
+  const prevSameHead =
+    !headMoved && prevFastWake?.deliveredCheckHeadSha === headSha && headSha !== null;
+  const alreadyDeliveredPostReadyPass =
+    prevSameHead && !becameReady && prevFastWake?.deliveredCheckState === passedState;
+  const prevWasStaleReady = prevSameHead && prevFastWake?.deliveredCheckState === "stale-ready";
+  const hasFreshSuccessAfterReady = (() => {
+    if (!hasSuccess) return false;
+    if (readyForReviewAt !== null && !Number.isNaN(readyMs)) {
+      const hasTimedFresh = successful.some((check) => {
+        if (check.completedAt === undefined) return false;
+        const completedMs = Date.parse(check.completedAt);
+        return !Number.isNaN(completedMs) && completedMs > readyMs;
+      });
+      if (hasTimedFresh) return true;
+      const untimedSuccess = successful.filter(
+        (check) => check.completedAt === undefined || Number.isNaN(Date.parse(check.completedAt)),
+      );
+      if (untimedSuccess.length === 0) return false;
+      if (isBaselineRead || becameReady) return false;
+      return (
+        alreadyDeliveredPostReadyPass ||
+        headMoved ||
+        watch.checksPending === true ||
+        untimedSuccess.some((check) => !watch.passedChecks.includes(check.name))
+      );
+    }
+    if ((becameReady || prevWasStaleReady) && !headMoved) {
+      return (
+        (!becameReady && watch.checksPending === true) ||
+        successful.some((check) => !watch.passedChecks.includes(check.name))
+      );
+    }
+    return true;
+  })();
 
   const checkKinds = new Set([
     "checks-failed",
@@ -473,7 +502,8 @@ function applyFastWakeEvaluation(
     !hasPending &&
     failed.length === 0 &&
     awaitingApproval.length === 0 &&
-    (((readyForReviewAt !== null || becameReady) && !hasFreshSuccessAfterReady) ||
+    (((readyForReviewAt !== null || becameReady || prevWasStaleReady) &&
+      !hasFreshSuccessAfterReady) ||
       (checks.length > 0 && !hasSuccess));
 
   let deliveredCheckHeadSha = headMoved ? undefined : prevFastWake?.deliveredCheckHeadSha;
@@ -483,7 +513,7 @@ function applyFastWakeEvaluation(
     complete && failed.length > 0
       ? `failed:${[...new Set(failed.map((check) => check.name))].toSorted().join(",")}`
       : complete && hasSuccess && (isDraft === true || hasFreshSuccessAfterReady)
-        ? "passed"
+        ? passedState
         : staleReady
           ? "stale-ready"
           : null;
@@ -492,16 +522,22 @@ function applyFastWakeEvaluation(
     currentCheckState !== null &&
     (deliveredCheckHeadSha !== headSha || deliveredCheckState !== currentCheckState)
   ) {
-    if (currentCheckState.startsWith("failed:")) {
-      changes.push({
-        kind: "checks-finished",
-        passed: successful.length,
-        failing: failed,
-      });
-    } else if (currentCheckState === "passed") {
-      changes.push({ kind: "checks-passed", count: checks.length, required: false });
-    } else {
-      changes.push({ kind: "stale-ready", readyForReviewAt });
+    const downgradedToDraftPass =
+      deliveredCheckHeadSha === headSha &&
+      currentCheckState === "passed:draft" &&
+      deliveredCheckState?.startsWith("passed:ready") === true;
+    if (!downgradedToDraftPass) {
+      if (currentCheckState.startsWith("failed:")) {
+        changes.push({
+          kind: "checks-finished",
+          passed: successful.length,
+          failing: failed,
+        });
+      } else if (currentCheckState === "passed" || currentCheckState.startsWith("passed:")) {
+        changes.push({ kind: "checks-passed", count: checks.length, required: false });
+      } else {
+        changes.push({ kind: "stale-ready", readyForReviewAt });
+      }
     }
     deliveredCheckHeadSha = headSha;
     deliveredCheckState = currentCheckState;
