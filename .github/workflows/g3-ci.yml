@@ -394,11 +394,20 @@ jobs:
 
       - name: Check
         timeout-minutes: 8
-        # Split vp check into bounded-thread fmt, Astro typecheck, and single-thread lint+typecheck:
-        # ChatView.tsx's React Compiler lint pass alone peaks at ~6.7 GiB, so multi-thread oxlint OOMs the 10 GiB guest.
-        run: >-
-          bash scripts/ci/run-step.sh lint "Check" bash -ceu
-          'vp fmt --check --threads 4 && vp run --filter @t3tools/marketing typecheck && vp exec effect-tsgo vp lint --threads 1'
+        # Keep Check under the 10 GiB guest limit: uncapped tsrs spikes >9 GiB across 16 vCPUs, and
+        # ChatView.tsx's ~6.6 GiB React Compiler pass would overlap tsrs unless isolated into its own pass.
+        env:
+          RAYON_NUM_THREADS: "4"
+          TSRS_MAX_MEMORY: "2G"
+          MIMALLOC_PURGE_DELAY: "0"
+        run: |
+          cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')
+          bash scripts/ci/run-step.sh lint "Check" bash -ceu '
+            vp fmt --check --threads 2 &&
+            vp run --filter @t3tools/marketing typecheck &&
+            taskset -c "$1" vp exec effect-tsgo vp lint --threads 1 --ignore-pattern apps/web/src/components/ChatView.tsx &&
+            taskset -c "$1" vp exec effect-tsgo vp lint --threads 1 apps/web/src/components/ChatView.tsx
+          ' _ "$cpus"
 
       # The desktop build includes the server package, which builds and bundles the web client.
       - name: Build desktop pipeline
