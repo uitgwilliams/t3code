@@ -1,5 +1,7 @@
 import {
   PM_URGENCY,
+  applySidebarOrder,
+  type SidebarOrderRow,
   isPmThreadBusy,
   pmThreadActivity,
   pmThreadUrgency,
@@ -325,16 +327,55 @@ export function buildSubagentNodes(
   return nodes;
 }
 
+type LeadHubOrder = (parentKey: string) => readonly SidebarOrderRow[] | undefined;
+
+function sortLeadHubRows(group: Pick<LeadGroupPlan, "subagents" | "projectThreads">): LeadHubRow[] {
+  const rows: LeadHubRow[] = [
+    ...group.subagents.map((node) => ({ ...node, type: "subagent" as const })),
+    ...group.projectThreads.map((item) => ({ ...item, type: "project_thread" as const })),
+  ];
+  return rows
+    .map((row) => ({ row, rank: leadHubRowSortRank(row), activity: leadHubActivity(row.thread) }))
+    .sort((a, b) => a.rank - b.rank || b.activity - a.activity)
+    .map(({ row }) => row);
+}
+
+export function addLeadHubOrderGroups(
+  group: LeadGroupPlan,
+  orders: Map<string, readonly SidebarOrderRow[]>,
+) {
+  function add(parent: LeadThread, rows: readonly (LeadHubRow | LeadSubagentNode)[]) {
+    if (rows.length === 0) return;
+    orders.set(
+      projectLeadThreadKey(parent),
+      rows.map(({ thread }) => ({
+        key: projectLeadThreadKey(thread),
+        urgent: pmThreadUrgency(thread) === PM_URGENCY.needsInput,
+      })),
+    );
+    for (const row of rows) {
+      add(row.thread, "children" in row ? row.children : row.subagents);
+    }
+  }
+  add(group.lead, sortLeadHubRows(group));
+}
+
 function filterSubagentTree(
   nodes: readonly LeadSubagentNode[],
   currentThreadKey: string | null,
   nowMs: number,
   retentionMs: number,
+  order?: LeadHubOrder,
 ): LeadSubagentNode[] {
   const result: LeadSubagentNode[] = [];
   for (const node of nodes) {
     const key = projectLeadThreadKey(node.thread);
-    const children = filterSubagentTree(node.children, currentThreadKey, nowMs, retentionMs);
+    const ordered = applySidebarOrder(
+      node.children,
+      (child) => projectLeadThreadKey(child.thread),
+      order?.(key),
+    );
+    const children = filterSubagentTree(ordered, currentThreadKey, nowMs, retentionMs, order);
     if (
       shouldRetainSubagent(node.thread, nowMs, retentionMs) ||
       key === currentThreadKey ||
@@ -566,6 +607,8 @@ export function visibleLeadHub(
     readonly showAll: boolean;
     readonly now: string;
     readonly retentionMs?: number;
+    readonly order?: LeadHubOrder;
+    readonly leadKey?: string;
     readonly previewCount?: number;
     readonly localLastVisitedAtById?: Readonly<Record<string, string | undefined>>;
   },
@@ -579,10 +622,21 @@ export function visibleLeadHub(
     input.currentThreadKey,
     nowMs,
     retentionMs,
+    input.order,
   );
   const retainedProjectThreads = group.projectThreads.map((item) => ({
     ...item,
-    subagents: filterSubagentTree(item.subagents, input.currentThreadKey, nowMs, retentionMs),
+    subagents: filterSubagentTree(
+      applySidebarOrder(
+        item.subagents,
+        (child) => projectLeadThreadKey(child.thread),
+        input.order?.(projectLeadThreadKey(item.thread)),
+      ),
+      input.currentThreadKey,
+      nowMs,
+      retentionMs,
+      input.order,
+    ),
   }));
   const { counts, memberStates, inputSignatures, viewedChildSignatures } = summarizeLeadHubStates(
     group.subagents,
@@ -598,7 +652,7 @@ export function visibleLeadHub(
     projectLeadThreadKey(item.thread) === input.currentThreadKey ||
     subagentTreeContainsKey(item.subagents, input.currentThreadKey);
 
-  let visibleRows: LeadHubRow[];
+  let visibleRows: readonly LeadHubRow[];
   let hiddenCount = 0;
   let hiddenLiveCounts: LeadHubHiddenLiveCounts = {
     needsInput: 0,
@@ -610,14 +664,11 @@ export function visibleLeadHub(
   let canShowLess = false;
 
   if (input.expanded) {
-    const rows: LeadHubRow[] = [
-      ...retainedSubagents.map((node) => ({ ...node, type: "subagent" as const })),
-      ...retainedProjectThreads.map((item) => ({ ...item, type: "project_thread" as const })),
-    ];
-    const sorted = rows
-      .map((row) => ({ row, rank: leadHubRowSortRank(row), activity: leadHubActivity(row.thread) }))
-      .sort((a, b) => a.rank - b.rank || b.activity - a.activity)
-      .map(({ row }) => row);
+    const sorted = applySidebarOrder(
+      sortLeadHubRows({ subagents: retainedSubagents, projectThreads: retainedProjectThreads }),
+      (row) => projectLeadThreadKey(row.thread),
+      input.leadKey === undefined ? undefined : input.order?.(input.leadKey),
+    );
 
     if (sorted.length <= previewCount) {
       visibleRows = sorted;
@@ -629,8 +680,8 @@ export function visibleLeadHub(
           input.currentThreadKey,
         ),
       );
-      let cappedVisible: LeadHubRow[];
-      let omitted: LeadHubRow[];
+      let cappedVisible: readonly LeadHubRow[];
+      let omitted: readonly LeadHubRow[];
       if (routeIndex >= previewCount) {
         if (previewCount > 0) {
           cappedVisible = [...sorted.slice(0, previewCount - 1), sorted[routeIndex]!];

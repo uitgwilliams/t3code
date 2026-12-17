@@ -1158,6 +1158,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly variant: ThreadListV2Variant;
   readonly leadKind?: ThreadListV2LeadKind | undefined;
   readonly pmInactive?: boolean | undefined;
+  readonly pmFolded?: boolean | undefined;
   readonly hasQueuedMessages?: boolean;
   readonly snoozed?: boolean;
   readonly pinned?: boolean;
@@ -2254,7 +2255,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       <RowPressable
         interactionClassName={rowAppearance.interactionClassName}
         interactionOpacity={rowAppearance.interactionOpacity}
-        className={cn(rowAppearance.className, props.pmInactive && "ms-3")}
+        className={cn(rowAppearance.className, (props.pmFolded ?? props.pmInactive) && "ms-3")}
         accessibilityLabel={rowAccessibilityLabel}
         accessibilityRole="button"
         accessibilityState={{ selected }}

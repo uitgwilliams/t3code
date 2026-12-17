@@ -184,3 +184,10 @@ export function pmSortPreferencesAfterDrop(
       (firstInactive === -1 || order.slice(firstInactive + 1).every((id) => inactiveKeys?.has(id))),
   };
 }
+
+export {
+  applySidebarOrder,
+  settleSidebarOrder,
+  type SidebarOrderRow,
+  type SidebarOrderState,
+} from "./sidebarOrder.ts";

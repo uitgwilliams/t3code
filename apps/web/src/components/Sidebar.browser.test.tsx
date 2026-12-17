@@ -1693,7 +1693,7 @@ it.each([
 );
 
 describe("PM sidebar redesign", () => {
-  it("folds an idle PM until it has work and keeps the normal PM sort order", async () => {
+  it("holds a working PM in the inactive fold while hovered and promotes an input request", async () => {
     await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
     const style = document.createElement("style");
@@ -1752,13 +1752,38 @@ describe("PM sidebar redesign", () => {
     expect(window.localStorage.getItem(INACTIVE_PM_FOLD_KEY)).toBe("true");
     await expect.element(fold).toHaveAttribute("aria-expanded", "true");
     await expect.element(screen.getByText("Alpha", { exact: true })).toBeVisible();
-    vi.mocked(useQuietThreadShells).mockReturnValue([
-      desk,
-      first,
-      { ...second, hasPendingUserInput: true },
-    ]);
-    await screen.rerender(content());
-    await expect.element(fold).not.toBeInTheDocument();
+    const running = {
+      ...second,
+      runtime: {
+        status: "running" as const,
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: second.updatedAt,
+      },
+    };
+    {
+      using _timers = fakeTimers();
+      await act(() => {
+        fold
+          .element()
+          .dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+      });
+      vi.mocked(useQuietThreadShells).mockReturnValue([desk, first, running]);
+      await screen.rerender(content());
+      expect(fold.query()).not.toBeNull();
+      await act(() => vi.advanceTimersByTime(10_000));
+      expect(fold.query()).not.toBeNull();
+
+      vi.mocked(useQuietThreadShells).mockReturnValue([
+        desk,
+        first,
+        { ...running, hasPendingUserInput: true },
+      ]);
+      await screen.rerender(content());
+      expect(fold.query()).toBeNull();
+    }
     const dot = (el: Element) => el.querySelector("span.rounded-full.bg-primary");
     expect(dot(newest.element())).toBeNull();
     await newest.click();

@@ -56,6 +56,7 @@ export function SidebarPmSortable(props: {
   const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
   const { setNodeRef, isDragging, transform, transition, listeners } = useSortable({
     id: pmSortableId(props.id),
+    animateLayoutChanges: ({ isSorting, wasDragging }) => isSorting && wasDragging,
     disabled: {
       draggable: props.sortableDisabled || !canOperate,
       droppable: props.locked,

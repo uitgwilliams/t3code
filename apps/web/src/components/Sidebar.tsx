@@ -1,3 +1,4 @@
+import { useSidebarOrder } from "./sidebar/useSidebarOrder";
 import { useNowAfter } from "../hooks/useDeadline";
 import { SidebarThreadSubagentGroup } from "./sidebar/SidebarThreadSubagentGroup";
 import type { SidebarSubagentRowDetails } from "./sidebar/SidebarSubagentControls";
@@ -19,6 +20,7 @@ import {
 } from "./sidebar/SidebarLeadGroup";
 import {
   LEAD_HUB_PREVIEW_COUNT,
+  addLeadHubOrderGroups,
   visibleLeadHub,
   resolveProjectLead,
   leadWorkersWithOwnSection,
@@ -185,8 +187,10 @@ import {
 } from "../lib/generalNewThread";
 import { getClientSettings, updateClientSettings, useClientSettings } from "../hooks/useSettings";
 import {
+  applySidebarOrder,
   isInactivePm,
   isVisibleInactivePm,
+  type SidebarOrderRow,
   PM_URGENCY,
   sortPmEntries,
   type PmSortPreferences,
@@ -595,6 +599,7 @@ function sidebarFolderSection(group: SidebarProjectSnapshot) {
 function useSidebarThreads(input: {
   readonly projectScopeKey: string | null;
   readonly pmSort: PmSortPreferences;
+  readonly sidebarHovered: boolean;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
@@ -750,9 +755,10 @@ function useSidebarThreads(input: {
     }),
   );
   const {
-    pmThreads,
-    inactivePmKeys,
-    inactivePmActivity,
+    pmThreads: targetPmThreads,
+    inactivePmKeys: targetInactivePmKeys,
+    activityByPmKey,
+    urgentPmKeys,
     idlePmSortKeys,
     manualPmOrder,
     pmWritableKeys,
@@ -768,6 +774,48 @@ function useSidebarThreads(input: {
     connectedEnvironmentIds,
   });
 
+  const pmGroupKey = "pms";
+  const orderGroups = new Map<string, readonly SidebarOrderRow[]>([
+    [
+      pmGroupKey,
+      targetPmThreads.map((thread) => {
+        const key = threadShellKey(thread);
+        return {
+          key,
+          inactive: targetInactivePmKeys.has(key),
+          urgent: urgentPmKeys.has(key),
+          fixed: deskKeys.has(key),
+        };
+      }),
+    ],
+  ]);
+  for (const [key, group] of leadGroups.byLead) {
+    if (!deskKeys.has(key) && projectExpandedById[`lead:${key}`]) {
+      addLeadHubOrderGroups(group, orderGroups);
+    }
+  }
+  const sidebarOrder = useSidebarOrder(
+    orderGroups,
+    input.sidebarHovered,
+    JSON.stringify([
+      projectScopeKey,
+      input.pmSort.sidebarPmSortOrder,
+      input.pmSort.sidebarPmKeepInactiveAtBottom,
+      optimisticDrop?.section === "pms" ? optimisticDrop.order : null,
+    ]),
+  );
+  const displayedPmOrder = sidebarOrder.get(pmGroupKey)?.displayed;
+  const pmThreads = applySidebarOrder(targetPmThreads, threadShellKey, displayedPmOrder);
+  const inactivePmKeys = new Set(
+    displayedPmOrder?.filter((row) => row.inactive).map(({ key }) => key),
+  );
+  const newestInactiveActivity = Array.from(inactivePmKeys).reduce(
+    (newest, key) => Math.max(newest, activityByPmKey.get(key) ?? Number.NEGATIVE_INFINITY),
+    Number.NEGATIVE_INFINITY,
+  );
+  const inactivePmActivity = Number.isFinite(newestInactiveActivity)
+    ? new Date(newestInactiveActivity).toISOString()
+    : null;
   const inactivePmThreads = pmThreads.filter((thread) =>
     inactivePmKeys.has(threadShellKey(thread)),
   );
@@ -935,6 +983,8 @@ function useSidebarThreads(input: {
           expanded,
           ...visibleLeadHub(desk ? { subagents: [], projectThreads: [] } : group, {
             currentThreadKey: routeThreadKey,
+            leadKey: key,
+            order: (parentKey) => sidebarOrder.get(parentKey)?.displayed,
             expanded,
             showAll: showAllLeadKeys.has(key),
             now: partition.snoozeNow,
@@ -998,7 +1048,7 @@ function useSidebarThreads(input: {
     inactivePmExpanded,
     toggleInactivePm: () => setInactivePmExpanded((value) => !value),
     visiblePmThreads,
-    inactivePmKeys,
+    targetInactivePmKeys,
     idlePmSortKeys,
     manualPmOrder,
     deskKeys,
@@ -1338,13 +1388,14 @@ function planSidebarPmSort({
     isInactivePm(thread, desk, hasWorkingOrWaitingChild, lastVisitedAt(thread)),
   );
   const inactivePmKeys = new Set(inactivePmEntries.map(({ thread }) => threadShellKey(thread)));
-  const newestInactiveActivity = inactivePmEntries.reduce(
-    (newest, { activity }) => Math.max(newest, activity),
-    Number.NEGATIVE_INFINITY,
+  const activityByPmKey = new Map(
+    pmEntries.map(({ thread, activity }) => [threadShellKey(thread), activity]),
   );
-  const inactivePmActivity = Number.isFinite(newestInactiveActivity)
-    ? new Date(newestInactiveActivity).toISOString()
-    : null;
+  const urgentPmKeys = new Set(
+    pmEntries
+      .filter(({ urgency }) => urgency === PM_URGENCY.needsInput)
+      .map(({ thread }) => threadShellKey(thread)),
+  );
   const idlePmSortKeys = new Set(
     pmEntries
       .filter(({ urgency }) => urgency === PM_URGENCY.idle)
@@ -1374,7 +1425,8 @@ function planSidebarPmSort({
   return {
     pmThreads,
     inactivePmKeys,
-    inactivePmActivity,
+    activityByPmKey,
+    urgentPmKeys,
     idlePmSortKeys,
     manualPmOrder,
     pmWritableKeys,
@@ -1849,6 +1901,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     (settings) => settings.sidebarPmKeepInactiveAtBottom,
   );
   const pmSort = { sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom };
+  const [sidebarHovered, setSidebarHovered] = useState(false);
   const newThreadContext = useHandleNewThread();
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const { handleNewThread } = newThreadContext;
@@ -2109,7 +2162,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     inactivePmExpanded,
     toggleInactivePm,
     visiblePmThreads,
-    inactivePmKeys,
+    targetInactivePmKeys,
     idlePmSortKeys,
     manualPmOrder,
     deskKeys,
@@ -2157,6 +2210,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   } = useSidebarThreads({
     projectScopeKey,
     pmSort,
+    sidebarHovered,
     scopedProjectKeys,
     serverConfigs,
     connectedEnvironmentIds,
@@ -4513,7 +4567,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : undefined);
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
   return (
-    <SidebarFolderDrop>
+    <SidebarFolderDrop onHoverChange={setSidebarHovered}>
       <SidebarChromeHeader isElectron={isElectron} />
       {configuredProjects.map((project) => (
         <LoadOmittedProjectLead
@@ -5005,7 +5059,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 folderRow,
                                 undefined,
                                 undefined,
-                                { ...details, pmInactive: inactivePmKeys.has(key) },
+                                { ...details, pmInactive: targetInactivePmKeys.has(key) },
                                 true,
                                 undefined,
                                 false,
