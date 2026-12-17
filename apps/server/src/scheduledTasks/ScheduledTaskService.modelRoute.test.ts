@@ -5497,3 +5497,71 @@ it.effect(
       }).pipe(Effect.provide(harness.layer));
     }),
 );
+
+it.effect(
+  "keeps legacy fixed-time timer handling for non-strict tasks even when scheduledTaskStrictCoordinatorRouting is on",
+  () =>
+    Effect.gen(function* () {
+      vi.stubEnv("TZ", "America/New_York");
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+      const sql = yield* SqlClient.SqlClient;
+      const tick = yield* Ref.make(Effect.void);
+      const harness = makeHarness({
+        sql,
+        settings: { scheduledTaskStrictCoordinatorRouting: true },
+        scheduler: Layer.mock(Scheduler.Scheduler)({
+          register: (name, work) =>
+            name !== "scheduled-tasks"
+              ? Effect.void
+              : Effect.context<Effect.Services<typeof work>>().pipe(
+                  Effect.flatMap((context) =>
+                    Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                  ),
+                ),
+        }),
+      });
+      // 2026-01-15 is standard time: 09:00 America/New_York = 14:00Z.
+      const dueAt = "2026-01-15T14:00:00.000Z";
+      const dueMillis = Date.parse(dueAt);
+      yield* TestClock.setTime(dueMillis - 120_000);
+      const { plainId, nonStrictId } = yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task: plain } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Plain daily 09:00 task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00" },
+          }),
+        );
+        const { task: nonStrict } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Non-strict routed daily 09:00 task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00" },
+            modelRoute: { role: "worker" },
+          }),
+        );
+        expect(plain.nextRunAt).toBe(dueAt);
+        expect(nonStrict.nextRunAt).toBe(dueAt);
+        return { plainId: plain.id, nonStrictId: nonStrict.id };
+      }).pipe(Effect.provide(harness.layer));
+
+      // Host zone shifts to America/Chicago (09:00 CST = 15:00Z); restart at 14:05Z (inside 10m grace of 14:00Z).
+      vi.stubEnv("TZ", "America/Chicago");
+      expect(DateTime.zoneToString(DateTime.zoneMakeLocal())).toBe("America/Chicago");
+      yield* TestClock.setTime(dueMillis + 5 * 60_000);
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* yield* Ref.get(tick);
+        const plainAfter = yield* service.findSettled(plainId);
+        const nonStrictAfter = yield* service.findSettled(nonStrictId);
+        expect(plainAfter?.lastRunStatus).toBe("succeeded");
+        expect(plainAfter?.runCount).toBe(1);
+        expect(nonStrictAfter?.lastRunStatus).toBe("succeeded");
+        expect(nonStrictAfter?.runCount).toBe(1);
+        expect(harness.sends).toHaveLength(2);
+      }).pipe(Effect.provide(Layer.fresh(harness.layer)));
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
