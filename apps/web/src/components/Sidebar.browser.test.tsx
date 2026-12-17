@@ -2587,18 +2587,19 @@ describe("PM sidebar hub", () => {
 
     const moreButton = screen.getByRole("button", { name: "Show 6 more", exact: true });
     await expect.element(moreButton).toBeVisible();
-    await expect.element(moreButton).toHaveAccessibleDescription("1 working");
+    await expect.element(moreButton).toHaveAccessibleDescription("1 working, 1 done");
     expect(
       (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
     ).toHaveLength(1);
     await userEvent.hover(moreButton);
-    await expect.element(moreButton).toHaveAccessibleDescription("1 working");
+    await expect.element(moreButton).toHaveAccessibleDescription("1 working, 1 done");
     expect(
       (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
     ).toHaveLength(1);
     const moreRings = screen.getByTestId("sidebar-lead-more-rings");
     await expect.element(moreRings).toBeVisible();
     expect(moreRings.element().querySelector('[data-show-more-ring="working"]')).not.toBeNull();
+    expect(moreRings.element().querySelector("[data-show-more-done]")).not.toBeNull();
     await moreButton.click();
     await expect.element(screen.getByText("Project chat 5", { exact: true })).toBeVisible();
     await expect.element(screen.getByText("Project chat 6", { exact: true })).toBeVisible();

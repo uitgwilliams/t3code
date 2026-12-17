@@ -427,32 +427,102 @@ describe("computeShowMoreSplitRing", () => {
 });
 
 describe("summarizeShowMoreStatus", () => {
-  it("maps live counts to split working/waiting ring geometry, separate needsInput, and tooltip items", () => {
+  it("maps hidden counts to needsInput, split working/waiting ring, failed, done, and tooltip items in aggregate order", () => {
     expect(summarizeShowMoreStatus({})).toMatchObject({
       hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: [],
+      slots: [],
       ring: { mode: "none", working: 0, waiting: 0, total: 0 },
       tooltipItems: [],
     });
 
-    // Failed and done alone produce no icon on Show more rows.
+    // Only done.
+    expect(summarizeShowMoreStatus({ done: 2 })).toMatchObject({
+      hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: true,
+      ringSegments: [],
+      slots: ["done"],
+      ring: { mode: "none", working: 0, waiting: 0, total: 0 },
+      tooltipItems: [{ kind: "done", count: 2 }],
+    });
+
+    // Only failed.
+    expect(summarizeShowMoreStatus({ failed: 2 })).toMatchObject({
+      hasNeedsInput: false,
+      hasFailed: true,
+      hasDone: false,
+      ringSegments: [],
+      slots: ["failed"],
+      ring: { mode: "none", working: 0, waiting: 0, total: 0 },
+      tooltipItems: [{ kind: "failed", count: 2 }],
+    });
+
+    // Failed and done follow aggregate order (failed before done).
     expect(summarizeShowMoreStatus({ failed: 2, done: 3 })).toMatchObject({
       hasNeedsInput: false,
+      hasFailed: true,
+      hasDone: true,
       ringSegments: [],
+      slots: ["failed", "done"],
       ring: { mode: "none", working: 0, waiting: 0, total: 0 },
-      tooltipItems: [],
+      tooltipItems: [
+        { kind: "failed", count: 2 },
+        { kind: "done", count: 3 },
+      ],
     });
 
-    // Single state: one solid-color dashed ring.
+    // Mixed working + done: ring first, then done check.
+    expect(summarizeShowMoreStatus({ working: 1, done: 2 })).toMatchObject({
+      hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: true,
+      ringSegments: ["working"],
+      slots: ["ring", "done"],
+      ring: { mode: "working", working: 1, waiting: 0, total: 1 },
+      tooltipItems: [
+        { kind: "working", count: 1 },
+        { kind: "done", count: 2 },
+      ],
+    });
+
+    // Full mix follows AGGREGATE_RING_ORDER: needsInput, working/waiting ring, failed, done.
+    expect(
+      summarizeShowMoreStatus({ needsInput: 1, working: 1, waiting: 1, failed: 1, done: 2 }),
+    ).toMatchObject({
+      hasNeedsInput: true,
+      hasFailed: true,
+      hasDone: true,
+      ringSegments: ["working", "waiting"],
+      slots: ["needsInput", "ring", "failed", "done"],
+      ring: { mode: "split", working: 1, waiting: 1, total: 2 },
+      tooltipItems: [
+        { kind: "working", count: 1 },
+        { kind: "waiting", count: 1 },
+        { kind: "needsInput", count: 1 },
+        { kind: "failed", count: 1 },
+        { kind: "done", count: 2 },
+      ],
+    });
+
+    // No done/failed cases stay unchanged.
     expect(summarizeShowMoreStatus({ working: 2 })).toMatchObject({
       hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: ["working"],
+      slots: ["ring"],
       ring: { mode: "working", working: 2, waiting: 0, total: 2 },
       tooltipItems: [{ kind: "working", count: 2 }],
     });
     expect(summarizeShowMoreStatus({ waiting: 2 })).toMatchObject({
       hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: ["waiting"],
+      slots: ["ring"],
       ring: { mode: "waiting", working: 0, waiting: 2, total: 2 },
       tooltipItems: [{ kind: "waiting", count: 2 }],
     });
@@ -460,7 +530,10 @@ describe("summarizeShowMoreStatus", () => {
     // Both working and waiting merge into one proportional split ring.
     expect(summarizeShowMoreStatus({ working: 3, waiting: 2 })).toMatchObject({
       hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: ["working", "waiting"],
+      slots: ["ring"],
       ring: { mode: "split", working: 3, waiting: 2, total: 5 },
       tooltipItems: [
         { kind: "working", count: 3 },
@@ -471,7 +544,10 @@ describe("summarizeShowMoreStatus", () => {
     // Needs-input stays a separate amber icon; all counts appear in tooltip items.
     expect(summarizeShowMoreStatus({ working: 2, waiting: 1, needsInput: 1 })).toMatchObject({
       hasNeedsInput: true,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: ["working", "waiting"],
+      slots: ["needsInput", "ring"],
       ring: { mode: "split", working: 2, waiting: 1, total: 3 },
       tooltipItems: [
         { kind: "working", count: 2 },
@@ -483,7 +559,10 @@ describe("summarizeShowMoreStatus", () => {
     // Needs-input only produces no dashed ring.
     expect(summarizeShowMoreStatus({ needsInput: 1 })).toMatchObject({
       hasNeedsInput: true,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: [],
+      slots: ["needsInput"],
       ring: { mode: "none", working: 0, waiting: 0, total: 0 },
       tooltipItems: [{ kind: "needsInput", count: 1 }],
     });

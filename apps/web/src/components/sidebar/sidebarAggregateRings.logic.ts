@@ -443,12 +443,17 @@ export interface ShowMoreSplitRingGeometry {
   readonly waitingArc: ShowMoreSplitRingArc | null;
 }
 
+type ShowMoreStatusSlot = "needsInput" | "ring" | "failed" | "done";
+
 export interface ShowMoreStatusSummary {
   readonly hasNeedsInput: boolean;
+  readonly hasFailed: boolean;
+  readonly hasDone: boolean;
   readonly ringSegments: readonly ShowMoreRingSegment[];
   readonly ring: ShowMoreSplitRingGeometry;
+  readonly slots: readonly ShowMoreStatusSlot[];
   readonly tooltipItems: readonly {
-    readonly kind: "needsInput" | "working" | "waiting";
+    readonly kind: AggregateRingStatusKind;
     readonly count: number;
   }[];
 }
@@ -585,8 +590,18 @@ export function summarizeShowMoreStatus(counts: AggregateRingCounts): ShowMoreSt
   if (normalized.working > 0) ringSegments.push("working");
   if (normalized.waiting > 0) ringSegments.push("waiting");
 
+  const slots: ShowMoreStatusSlot[] = [];
+  for (const kind of AGGREGATE_RING_ORDER) {
+    if (normalized[kind] <= 0) continue;
+    if (kind === "working" || kind === "waiting") {
+      if (!slots.includes("ring")) slots.push("ring");
+    } else {
+      slots.push(kind);
+    }
+  }
+
   const tooltipItems: Array<{
-    readonly kind: "needsInput" | "working" | "waiting";
+    readonly kind: AggregateRingStatusKind;
     readonly count: number;
   }> = [];
   if (normalized.working > 0) tooltipItems.push({ kind: "working", count: normalized.working });
@@ -594,11 +609,16 @@ export function summarizeShowMoreStatus(counts: AggregateRingCounts): ShowMoreSt
   if (normalized.needsInput > 0) {
     tooltipItems.push({ kind: "needsInput", count: normalized.needsInput });
   }
+  if (normalized.failed > 0) tooltipItems.push({ kind: "failed", count: normalized.failed });
+  if (normalized.done > 0) tooltipItems.push({ kind: "done", count: normalized.done });
 
   return {
     hasNeedsInput: normalized.needsInput > 0,
+    hasFailed: normalized.failed > 0,
+    hasDone: normalized.done > 0,
     ringSegments,
     ring,
+    slots,
     tooltipItems,
   };
 }

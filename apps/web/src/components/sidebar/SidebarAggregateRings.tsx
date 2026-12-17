@@ -308,7 +308,7 @@ export function SidebarShowMoreButton(props: {
   const gt = useGT();
   const descriptionId = useId();
   const summary = props.showMore && props.counts ? summarizeShowMoreStatus(props.counts) : null;
-  const hasStatus = summary !== null && (summary.hasNeedsInput || summary.ring.mode !== "none");
+  const hasStatus = summary !== null && summary.slots.length > 0;
   const statusLabel = hasStatus
     ? summary.tooltipItems
         .map((item) => formatAggregateRingLabel(gt, item.kind, item.count))
@@ -358,16 +358,28 @@ export function SidebarShowMoreButton(props: {
             data-testid={props.ringsTestId ?? "sidebar-show-more-status-icons"}
             className="inline-flex shrink-0 items-center gap-1.5"
           >
-            {summary.hasNeedsInput ? (
-              <MessageCircleQuestionIcon
-                aria-hidden
-                data-show-more-needs-input
-                className={cn("size-3.5 shrink-0", RING_TONE_CLASS_NAME.needsInput)}
-              />
-            ) : null}
-            {summary.ring.mode !== "none" ? (
-              <ShowMoreCombinedRing ring={summary.ring} label={ringLabel ?? undefined} />
-            ) : null}
+            {summary.slots.map((slot) => {
+              if (slot === "ring") {
+                return (
+                  <ShowMoreCombinedRing
+                    key="ring"
+                    ring={summary.ring}
+                    label={ringLabel ?? undefined}
+                  />
+                );
+              }
+              const Icon = RING_ICONS[slot];
+              return (
+                <Icon
+                  key={slot}
+                  aria-hidden
+                  data-show-more-needs-input={slot === "needsInput" ? true : undefined}
+                  data-show-more-failed={slot === "failed" ? true : undefined}
+                  data-show-more-done={slot === "done" ? true : undefined}
+                  className={cn("size-3.5 shrink-0", RING_TONE_CLASS_NAME[slot])}
+                />
+              );
+            })}
           </span>
         ) : null}
       </span>

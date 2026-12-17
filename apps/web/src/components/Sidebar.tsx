@@ -601,6 +601,7 @@ function useSidebarThreads(input: {
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
   // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
   readonly keepEmptyFolders: boolean;
+  readonly localLastVisitedAtById: Readonly<Record<string, string | undefined>>;
 }) {
   const {
     projectScopeKey,
@@ -841,6 +842,7 @@ function useSidebarThreads(input: {
             expanded,
             showAll: showAllLeadKeys.has(key),
             now: partition.snoozeNow,
+            localLastVisitedAtById: input.localLastVisitedAtById,
           }),
         },
       ] as const;
@@ -1750,6 +1752,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const environmentMachineById = useEnvironmentMachines();
   const projectGroupsRef = useRef(projectGroups);
   const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
+  const localLastVisitedAtById = useUiStateStore((store) => store.threadLastVisitedAtById);
   // Hold dropped rows until server placement is confirmed; block another pickup from replacing the hold.
   const [optimisticDrop, setOptimisticDrop] = useState<SidebarOptimisticDrop | null>(null);
   const threadSearchInputRef = useRef<HTMLInputElement>(null);
@@ -2043,6 +2046,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         : scopedProjectGroups
       : null,
     keepEmptyFolders: scopedProjectGroups.length > 0,
+    localLastVisitedAtById,
   });
   const canStartGeneralThread = useCanStartGeneralNewThread(boringSidebarEnabled);
   const canStartGeneralNewThreadOnEnvironment =
@@ -5065,7 +5069,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                         showHostMore
                                           ? summarizeThreadStatusesForAggregate(
                                               host.hiddenThreads,
-                                              { liveOnly: true },
+                                              { localLastVisitedAtById },
                                             ).counts
                                           : undefined
                                       }
@@ -5112,7 +5116,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   counts={
                                     showMore
                                       ? summarizeThreadStatusesForAggregate(folder.hiddenThreads, {
-                                          liveOnly: true,
+                                          localLastVisitedAtById,
                                         }).counts
                                       : undefined
                                   }
