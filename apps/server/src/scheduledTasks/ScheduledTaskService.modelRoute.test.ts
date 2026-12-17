@@ -5567,6 +5567,112 @@ it.effect(
 );
 
 it.effect(
+  "keeps legacy fixed-time TZ-grace parity for explicit strict tasks when scheduledTaskStrictCoordinatorRouting is off",
+  () =>
+    Effect.gen(function* () {
+      vi.stubEnv("TZ", "America/New_York");
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+      const sql = yield* SqlClient.SqlClient;
+      const tick = yield* Ref.make(Effect.void);
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (command._tag !== "StandardCommand") {
+            return Effect.die("Expected StandardCommand");
+          }
+          const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+          const taskArg = args[args.indexOf("--scheduled-task") + 1];
+          const runArg = args[args.indexOf("--run") + 1];
+          const roleArg = args[args.indexOf("--role") + 1];
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(107),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(
+                new TextEncoder().encode(
+                  JSON.stringify({
+                    action: "run",
+                    allow: true,
+                    ok: true,
+                    scheduled_task: taskArg,
+                    run: runArg,
+                    role: roleArg,
+                    target: {
+                      providerInstanceId: exactSelection.instanceId,
+                      model: exactSelection.model,
+                      options: exactSelection.options,
+                    },
+                  }),
+                ),
+              ),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        }),
+      );
+      const harness = makeHarness({
+        sql,
+        settings: {
+          scheduledTaskStrictCoordinatorRouting: false,
+          scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+        },
+        providers: providersWithExactModel,
+        spawner,
+        scheduler: Layer.mock(Scheduler.Scheduler)({
+          register: (name, work) =>
+            name !== "scheduled-tasks"
+              ? Effect.void
+              : Effect.context<Effect.Services<typeof work>>().pipe(
+                  Effect.flatMap((context) =>
+                    Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                  ),
+                ),
+        }),
+      });
+      // 2026-01-15 is standard time: 09:00 America/New_York = 14:00Z.
+      const dueAt = "2026-01-15T14:00:00.000Z";
+      const dueMillis = Date.parse(dueAt);
+      yield* TestClock.setTime(dueMillis - 120_000);
+      const strictId = yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task: strictTask } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Explicit strict daily 09:00 task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00" },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        expect(strictTask.nextRunAt).toBe(dueAt);
+        return strictTask.id;
+      }).pipe(Effect.provide(harness.layer));
+
+      // Host zone shifts to America/Chicago (09:00 CST = 15:00Z); restart at 14:05Z (inside 10m grace of 14:00Z).
+      vi.stubEnv("TZ", "America/Chicago");
+      expect(DateTime.zoneToString(DateTime.zoneMakeLocal())).toBe("America/Chicago");
+      yield* TestClock.setTime(dueMillis + 5 * 60_000);
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* yield* Ref.get(tick);
+        const strictAfter = yield* service.findSettled(strictId);
+        expect(strictAfter?.lastRunStatus).toBe("succeeded");
+        expect(strictAfter?.lastRunError).toBeNull();
+        expect(strictAfter?.runCount).toBe(1);
+        expect(harness.sends).toHaveLength(1);
+      }).pipe(Effect.provide(Layer.fresh(harness.layer)));
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
   "preserves held status and _hold state when a title-only edit races a held retry's resolver call",
   () =>
     Effect.gen(function* () {

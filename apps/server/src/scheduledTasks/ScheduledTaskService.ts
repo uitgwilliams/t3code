@@ -3245,9 +3245,12 @@ export const layer = Layer.effect(
         const tasks = yield* listDueTasks(now).pipe(
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
         );
-        const heldTaskIds = tasks
-          .filter((task) => task.lastRunStatus === "held")
-          .map((task) => task.id);
+        const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+        const strictCoordinatorRouting =
+          Option.isSome(settings) && settings.value.scheduledTaskStrictCoordinatorRouting;
+        const heldTaskIds = strictCoordinatorRouting
+          ? tasks.filter((task) => task.lastRunStatus === "held").map((task) => task.id)
+          : [];
         const heldRoutesById = new Map<string, string>();
         if (heldTaskIds.length > 0) {
           const heldRows = yield* sql<{
@@ -3314,7 +3317,8 @@ export const layer = Layer.effect(
                     );
               const hasActiveHold = hold !== null && hold.cancelled !== true;
               const useHoldTimer =
-                hasActiveHold || (yield* resolveEffectiveModelRoute(task))?.strict === true;
+                strictCoordinatorRouting &&
+                (hasActiveHold || (yield* resolveEffectiveModelRoute(task))?.strict === true);
               let slot: DateTime.DateTime | null;
               if (useHoldTimer) {
                 const resolved = resolveScheduledTimerSlot({
