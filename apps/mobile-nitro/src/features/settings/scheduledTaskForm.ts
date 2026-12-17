@@ -368,3 +368,34 @@ export function modelRouteErrorLabel(error: string, resolve: MessageResolver): s
   if (!Object.hasOwn(MODEL_ROUTE_HOLD_REASON_LABELS, error)) return error;
   return resolve(MODEL_ROUTE_HOLD_REASON_LABELS[error as ScheduledTaskModelRouteHoldReason]);
 }
+
+export interface ScheduledTaskRunNotice {
+  readonly tone: "warning" | "danger";
+  readonly text: string;
+}
+
+export function scheduledTaskRunNotices(
+  task: Pick<ScheduledTask, "lastRunStatus" | "lastRunError" | "modelRouteError">,
+  resolve: MessageResolver,
+): ReadonlyArray<ScheduledTaskRunNotice> {
+  const notices: ScheduledTaskRunNotice[] = [];
+  if (task.lastRunStatus === "held") {
+    const heldLabel = resolve(msg({ context: "scheduled task run status" })`Held`);
+    const reason = task.modelRouteError
+      ? modelRouteErrorLabel(task.modelRouteError, resolve)
+      : null;
+    notices.push({
+      tone: "warning",
+      text: reason ? resolve(msg`${{ label: heldLabel }}: ${{ value: reason }}`) : heldLabel,
+    });
+  }
+  if (task.lastRunError) {
+    notices.push({
+      tone: "danger",
+      text: resolve(
+        msg`Last run failed: ${{ error: modelRouteErrorLabel(task.lastRunError, resolve) }}`,
+      ),
+    });
+  }
+  return notices;
+}
