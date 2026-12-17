@@ -1327,6 +1327,7 @@ export const layer = Layer.effect(
         trigger: ScheduledTaskRunTrigger,
         message: string,
         pendingDeliveryId?: string,
+        preserveNextRunAt = false,
       ) {
         const now = yield* localNow;
         const nowIso = iso(now);
@@ -1349,7 +1350,13 @@ export const layer = Layer.effect(
               UPDATE scheduled_tasks
               SET last_run_status = 'failed',
                   last_run_error = ${message},
-                  next_run_at = ${nextRunAfterRun({ ...source, lastRunAt: startedAtIso }, now)},
+                  next_run_at = ${
+                    preserveNextRunAt
+                      ? source.enabled
+                        ? source.nextRunAt
+                        : null
+                      : nextRunAfterRun({ ...source, lastRunAt: startedAtIso }, now)
+                  },
                   updated_at = ${nowIso},
                   run_count = run_count + ${hasPendingWebhook ? 0 : 1}
               WHERE task_id = ${task.id} AND last_run_status = 'running'
@@ -1376,7 +1383,7 @@ export const layer = Layer.effect(
         );
         yield* notifyChanged;
       },
-      (effect, task, _startedAtIso, _trigger, _message, _pendingDeliveryId) =>
+      (effect, task, _startedAtIso, _trigger, _message, _pendingDeliveryId, _preserveNextRunAt) =>
         effect.pipe(
           Effect.catch((cause) =>
             Effect.logWarning("Could not release stuck schedule task run", {
@@ -2607,9 +2614,11 @@ export const layer = Layer.effect(
             occurrence,
             startedAtIso,
             outcome,
-            timerRetry === undefined
-              ? undefined
-              : (task, now) => nextRunAfterTimerRecovery(task, now, timerRetry.attempt.dueAt),
+            timerRetry !== undefined
+              ? (task, now) => nextRunAfterTimerRecovery(task, now, timerRetry.attempt.dueAt)
+              : manualHoldRetryAt !== undefined
+                ? (task) => (task.enabled ? task.nextRunAt : null)
+                : undefined,
           );
           if (written && threadId !== null) {
             yield* watchRunOutcome(active.id, startedAtIso, threadId, messageId, runRowId);
@@ -2910,6 +2919,7 @@ export const layer = Layer.effect(
                   trigger,
                   errorMessage(cause),
                   webhook?.deliveryId,
+                  manualHoldRetryAt !== undefined,
                 ),
         ),
       );
