@@ -5752,3 +5752,168 @@ it.effect(
       }).pipe(Effect.provide(harness.layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect(
+  "reconciles an accepted manual strict dispatch on poll when finishOccurrence fails transiently",
+  () =>
+    Effect.gen(function* () {
+      const startMillis = Date.parse("2026-07-02T12:00:00.000Z");
+      const sql = yield* SqlClient.SqlClient;
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const tick = yield* Ref.make(Effect.void);
+      const sends: Array<
+        Parameters<ThreadManagementService.ThreadManagementService["Service"]["sendToThread"]>[0]
+      > = [];
+
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (command._tag !== "StandardCommand") {
+            return Effect.die("Expected StandardCommand");
+          }
+          const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+          const taskArg = args[args.indexOf("--scheduled-task") + 1];
+          const runArg = args[args.indexOf("--run") + 1];
+          const roleArg = args[args.indexOf("--role") + 1];
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(106),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(
+                new TextEncoder().encode(
+                  JSON.stringify({
+                    action: "run",
+                    allow: true,
+                    ok: true,
+                    scheduled_task: taskArg,
+                    run: runArg,
+                    role: roleArg,
+                    target: {
+                      providerInstanceId: exactSelection.instanceId,
+                      model: exactSelection.model,
+                      options: exactSelection.options,
+                    },
+                  }),
+                ),
+              ),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        }),
+      );
+
+      const serviceLayer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeCrypto.layer,
+            ManagedPolicy.layerTest(),
+            ServerSettings.layerTest({
+              scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providersWithExactModel),
+            }),
+            spawner,
+            Layer.mock(Scheduler.Scheduler)({
+              register: (name, work) =>
+                name !== "scheduled-tasks"
+                  ? Effect.void
+                  : Effect.context<Effect.Services<typeof work>>().pipe(
+                      Effect.flatMap((context) =>
+                        Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                      ),
+                    ),
+            }),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              isNonGitProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (threadId) =>
+                Effect.succeed({
+                  id: threadId,
+                  projectId,
+                  archivedAt: null,
+                  deletedAt: null,
+                } as never),
+              getThreadRecords: () => Effect.succeed({ runs: [], providerThreads: [] } as never),
+              getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+              sendToThread: (input) =>
+                Effect.gen(function* () {
+                  sends.push(input);
+                  yield* receipts
+                    .insertIfAbsent({
+                      commandId: input.commandId,
+                      threadId: input.threadId,
+                      commandType: "message.dispatch",
+                      status: "accepted",
+                      error: null,
+                      acceptedAt: yield* DateTime.now,
+                      resultSequence: 1,
+                    })
+                    .pipe(Effect.orDie);
+                  return {} as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+          ),
+        ),
+        Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+      );
+
+      yield* TestClock.setTime(startMillis);
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Manual strict reconcile task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+
+        // Fail finishOccurrence transiently after sendToThread accepts the dispatch.
+        yield* sql`
+          CREATE TEMP TRIGGER fail_manual_finish_once
+          BEFORE INSERT ON scheduled_task_runs
+          BEGIN
+            SELECT RAISE(ABORT, 'synthetic completion failure');
+          END
+        `;
+        const err = yield* service.runNow({ id: task.id }).pipe(Effect.flip);
+        expect(err.message).toBe("Could not record schedule task run.");
+        expect(sends).toHaveLength(1);
+        expect((yield* service.find(task.id))?.lastRunStatus).toBe("running");
+
+        // Clear the transient SQL error and run a scheduler poll (no restart).
+        yield* sql`DROP TRIGGER temp.fail_manual_finish_once`;
+        yield* yield* Ref.get(tick);
+
+        const recovered = yield* service.find(task.id);
+        expect(recovered?.lastRunStatus).toBe("succeeded");
+        expect(recovered?.runCount).toBe(1);
+        expect(sends).toHaveLength(1);
+        const { runs } = yield* service.listRuns({ id: task.id });
+        expect(runs).toHaveLength(1);
+        expect(runs[0]?.trigger).toBe("manual");
+        expect(runs[0]?.status).toBe("succeeded");
+      }).pipe(Effect.provide(serviceLayer));
+    }).pipe(
+      Effect.provide(
+        CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+      ),
+    ),
+);
