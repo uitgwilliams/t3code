@@ -4,10 +4,13 @@ import {
   ThreadPullRequestWatch,
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
 
 import {
+  type FastWakeDetail,
   PULL_REQUEST_WATCH_WAKE_LIMIT,
   evaluatePullRequestWatch as evaluate,
+  evaluatePullRequestWatchFastWake,
   pullRequestWatchMessage,
 } from "./pullRequestWatch.ts";
 
@@ -925,5 +928,317 @@ describe("evaluatePullRequestWatch", () => {
       anHourLater(watch({ awaitingBaseline: "all" }), detail({ checks: [] })).flat(),
       [],
     );
+  });
+});
+
+const encodeWatch = Schema.encodeSync(ThreadPullRequestWatch);
+const decodeWatch = Schema.decodeUnknownSync(ThreadPullRequestWatch);
+
+describe("evaluatePullRequestWatchFastWake", () => {
+  const R = "2026-10-02T13:00:00.000Z";
+  const job = (
+    name: string,
+    status: PullRequestCheck["status"],
+    url: string | null,
+    completedAt?: string,
+  ): PullRequestCheck => ({
+    name,
+    status,
+    description: null,
+    url,
+    ...(completedAt === undefined ? {} : { completedAt }),
+  });
+  const told = (overrides: Partial<ThreadPullRequestWatch> = {}) =>
+    watch({
+      headSha: "aaaaaaaaaa",
+      passed: true,
+      passedChecks: ["A"],
+      reportedCheckOutcomes: ["passed"],
+      checksPending: false,
+      checksAwaitedSince: null,
+      ...overrides,
+    });
+  const read = (
+    checks: ReadonlyArray<PullRequestCheck>,
+    ready: { readonly isDraft?: boolean; readonly readyForReviewAt?: string } = {},
+  ): FastWakeDetail => ({
+    ...detail({ checks: [...checks] }),
+    isDraft: ready.isDraft ?? false,
+    ...(ready.readyForReviewAt === undefined ? {} : { readyForReviewAt: ready.readyForReviewAt }),
+  });
+  const A = job("A", "success", "https://github.com/o/r/actions/runs/1/job/1");
+  // The watch is saved and reloaded between reads, as across a server restart.
+  const reload = (next: ThreadPullRequestWatch) =>
+    decodeWatch(JSON.parse(JSON.stringify(encodeWatch(next))));
+
+  type Row = readonly [
+    name: string,
+    start: ThreadPullRequestWatch,
+    // A step marked "flag off" is read by main's evaluator, as after the flag is turned off.
+    steps: ReadonlyArray<
+      readonly [FastWakeDetail, ReadonlyArray<string>] | readonly [FastWakeDetail, [], "flag off"]
+    >,
+    flagOffMatches?: true,
+  ];
+  const rows: ReadonlyArray<Row> = [
+    [
+      "1 / #185 F1 / F3-1: an untimed draft green and a skipped job never pass, and a fresh run still wakes",
+      told({ fastWake: { isDraft: true } }),
+      [
+        [
+          read([A, job("B", "pending", "https://github.com/o/r/actions/runs/2/job/2")]),
+          ["ready-for-review"],
+        ],
+        [
+          read([A, job("B", "skipped", "https://github.com/o/r/actions/runs/2/job/2")]),
+          ["checks-stale"],
+        ],
+        [read([A, job("B", "skipped", "https://github.com/o/r/actions/runs/2/job/2")]), []],
+        [
+          read([
+            A,
+            job("B", "skipped", "https://github.com/o/r/actions/runs/2/job/2"),
+            job("C", "pending", "https://github.com/o/r/actions/runs/3/job/3"),
+          ]),
+          [],
+        ],
+        [
+          read([
+            A,
+            job("B", "skipped", "https://github.com/o/r/actions/runs/2/job/2"),
+            job("C", "success", "https://github.com/o/r/actions/runs/3/job/3"),
+          ]),
+          ["checks-passed"],
+        ],
+        [
+          read([
+            A,
+            job("B", "skipped", "https://github.com/o/r/actions/runs/2/job/2"),
+            job("C", "success", "https://github.com/o/r/actions/runs/3/job/3"),
+          ]),
+          [],
+        ],
+      ],
+    ],
+    [
+      "2 / #185 F2: failure, pending, failure on one head wakes as main does",
+      told({
+        passed: false,
+        passedChecks: [],
+        reportedCheckOutcomes: [],
+        fastWake: { isDraft: false },
+      }),
+      [
+        [read([job("lint", "failure", null)]), ["checks-finished"]],
+        [read([job("lint", "pending", null)]), []],
+        [read([job("lint", "failure", null)]), ["checks-finished"]],
+      ],
+      true,
+    ],
+    [
+      "a PR opened ready wakes once for its first draft-to-ready cycle between reads",
+      watch({ awaitingBaseline: "all" }),
+      [
+        [read([A]), []],
+        [read([A]), []],
+        [read([A], { readyForReviewAt: R }), ["ready-for-review", "checks-stale"]],
+        [read([A]), []],
+        [read([A], { readyForReviewAt: R }), []],
+      ],
+    ],
+    [
+      "3 / #185 F3: a newer ready time wakes once and tells of results from before it once",
+      told({ fastWake: { isDraft: false, readyForReviewAt: "2026-10-02T12:30:00.000Z" } }),
+      [
+        [
+          read([job("A", "success", null, "2026-10-02T12:45:00.000Z")], { readyForReviewAt: R }),
+          ["ready-for-review", "checks-stale"],
+        ],
+        [
+          read([job("A", "success", null, "2026-10-02T12:45:00.000Z")], { readyForReviewAt: R }),
+          [],
+        ],
+      ],
+    ],
+    [
+      "M: a flip and CI that finished after it while unwatched wake once with both",
+      told({
+        passed: false,
+        passedChecks: [],
+        reportedCheckOutcomes: [],
+        fastWake: { isDraft: true },
+      }),
+      [
+        [
+          read([job("A", "success", null, "2026-10-02T13:05:00.000Z")], { readyForReviewAt: R }),
+          ["ready-for-review", "checks-passed"],
+        ],
+        [
+          read([job("A", "success", null, "2026-10-02T13:05:00.000Z")], { readyForReviewAt: R }),
+          [],
+        ],
+      ],
+    ],
+    [
+      "B: a baseline read records readiness and wakes for nothing already there",
+      watch({ awaitingBaseline: "all" }),
+      [
+        [read([A], { readyForReviewAt: R }), []],
+        [read([A], { readyForReviewAt: R }), []],
+      ],
+      true,
+    ],
+    [
+      "B: CI pending at the start still wakes when it finishes",
+      watch({ awaitingBaseline: "all" }),
+      [
+        [read([job("A", "pending", null)], { readyForReviewAt: R }), []],
+        [read([job("A", "success", null)], { readyForReviewAt: R }), ["checks-passed"]],
+      ],
+      true,
+    ],
+    [
+      "#185 R2-2: an old timed required success and an untimed optional one stay quiet across reloads",
+      watch({ awaitingBaseline: "all" }),
+      [
+        [
+          read(
+            [
+              { ...job("req", "success", null, "2026-10-02T12:00:00.000Z"), required: true },
+              job("opt", "success", null),
+            ],
+            { readyForReviewAt: R },
+          ),
+          [],
+        ],
+        [
+          read(
+            [
+              { ...job("req", "success", null, "2026-10-02T12:00:00.000Z"), required: true },
+              job("opt", "success", null),
+            ],
+            { readyForReviewAt: R },
+          ),
+          [],
+        ],
+      ],
+      true,
+    ],
+    [
+      "carry-forward: an old success sharing a queued run's name is not fresh when that run only skips",
+      told({ passedChecks: ["build"], fastWake: { isDraft: true } }),
+      [
+        [
+          read([job("build", "pending", "https://github.com/o/r/actions/runs/9/job/9")]),
+          ["ready-for-review"],
+        ],
+        [
+          read([
+            job("build", "success", "https://github.com/o/r/actions/runs/1/job/1"),
+            job("deploy", "skipped", "https://github.com/o/r/actions/runs/9/job/10"),
+          ]),
+          ["checks-stale"],
+        ],
+      ],
+    ],
+    [
+      "carry-forward: without check URLs, a pending name and an older same-name success prove nothing",
+      told({ passedChecks: ["build"], fastWake: { isDraft: true } }),
+      [
+        [read([job("build", "pending", null)]), ["ready-for-review"]],
+        [read([job("build", "success", null), job("deploy", "skipped", null)]), ["checks-stale"]],
+      ],
+    ],
+    [
+      "a told green seen stale after ready stays told when the pull request goes back to draft",
+      told({ fastWake: { isDraft: true } }),
+      [
+        [read([A]), ["ready-for-review", "checks-stale"]],
+        [read([A], { isDraft: true }), []],
+        [read([A], { isDraft: true }), []],
+      ],
+    ],
+    [
+      "a told green seen stale after ready stays told when the flag is turned off",
+      told({ fastWake: { isDraft: true } }),
+      [
+        [read([A]), ["ready-for-review", "checks-stale"]],
+        [read([A]), [], "flag off"],
+      ],
+    ],
+    [
+      "an undetectable ready, draft, ready flip while unwatched behaves as main",
+      told({ fastWake: { isDraft: false, readyForReviewAt: R } }),
+      [[read([A], { readyForReviewAt: R }), []]],
+      true,
+    ],
+    [
+      "a push ends the ready epoch, so its own CI wakes as main",
+      told({ fastWake: { isDraft: true } }),
+      [
+        [read([job("A", "pending", null)]), ["ready-for-review"]],
+        [{ ...read([job("A", "success", null)]), headSha: "bbbbbbbbbb" }, ["checks-passed"]],
+      ],
+    ],
+  ];
+
+  it.each(rows.map((row) => ({ name: row[0], row })))("$name", ({ row }) => {
+    const [, start, steps, flagOffMatches] = row;
+    let fast = start;
+    let main = start;
+    for (const [at, expected, flag] of steps) {
+      const report =
+        flag === "flag off"
+          ? evaluatePullRequestWatch(fast, at, noRemarks)
+          : evaluatePullRequestWatchFastWake(fast, at, noRemarks, 0);
+      assert.deepEqual(
+        report.changes.map((change) => change.kind),
+        [...expected],
+      );
+      fast = reload(report.next);
+      if (flagOffMatches === true) {
+        const off = evaluatePullRequestWatch(main, at, noRemarks);
+        assert.deepEqual(
+          off.changes.map((change) => change.kind),
+          [...expected],
+        );
+        main = reload(off.next);
+      }
+    }
+  });
+
+  it("counts comment-only wakes while it holds a stale check result back", () => {
+    const comments = [remark("reviewer", "2026-10-02T12:10:00Z")];
+    const tired = told({
+      wakes: PULL_REQUEST_WATCH_WAKE_LIMIT - 1,
+      fastWake: { isDraft: false, readyEpoch: { ran: [], staleTold: true } },
+    });
+    const report = evaluatePullRequestWatchFastWake(tired, read([A]), comments, 0);
+    assert.deepEqual(
+      report.changes.map((change) => change.kind),
+      ["remarks"],
+    );
+    assert.equal(report.next.wakes, PULL_REQUEST_WATCH_WAKE_LIMIT);
+    assert.isTrue(report.exhausted);
+  });
+
+  it("names readiness and stale results in the wake", () => {
+    const report = evaluatePullRequestWatchFastWake(
+      told({ fastWake: { isDraft: true } }),
+      read([A]),
+      noRemarks,
+      0,
+    );
+    const { text, notification } = pullRequestWatchMessage({
+      number: 3,
+      url: "https://github.com/o/r/pull/3",
+      baseBranch: "main",
+      headSha: "aaaaaaaaaa",
+      report,
+    });
+    assert.include(text, "- It was marked ready for review.");
+    assert.include(text, "cannot tell whether its check results");
+    assert.equal(notification.summary, "#3: ready for review, checks not proven new");
+    assert.equal(notification.outcome, "updated");
   });
 });

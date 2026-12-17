@@ -82,6 +82,8 @@ export interface ProviderChangeRequestWatchFingerprint {
   readonly coversDetail?: boolean;
   /** Kept out of `status` so a draft flip prompts a read only where the reader asks. */
   readonly isDraft?: boolean;
+  /** Grows each time the pull request is marked ready for review, so a draft flip between reads shows. */
+  readonly readyForReviewCount?: number;
 }
 
 export interface PullRequestProviderFailure {

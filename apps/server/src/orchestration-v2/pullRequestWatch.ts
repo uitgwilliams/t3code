@@ -27,7 +27,9 @@ export type PullRequestWatchChange =
   | { readonly kind: "no-checks"; readonly minutes: number }
   | { readonly kind: "conflicting" }
   | { readonly kind: "needs-rebase" }
-  | { readonly kind: "merge-queue-removed"; readonly reason: string | null };
+  | { readonly kind: "merge-queue-removed"; readonly reason: string | null }
+  | { readonly kind: "ready-for-review" }
+  | { readonly kind: "checks-stale" };
 
 export interface PullRequestWatchReport {
   readonly changes: ReadonlyArray<PullRequestWatchChange>;
@@ -363,6 +365,123 @@ export function evaluatePullRequestWatch(
   };
 }
 
+export type FastWakeDetail = Parameters<typeof evaluatePullRequestWatch>[1] &
+  Pick<PullRequestDetail, "isDraft" | "readyForReviewAt">;
+
+const CHECK_WAKES = new Set<PullRequestWatchChange["kind"]>(["checks-passed", "checks-finished"]);
+const RAN_STATUSES = new Set<PullRequestCheck["status"]>(["success", "failure", "cancelled"]);
+// A rerun keeps its job's name but gets a new URL, so only a URL tells one run from another.
+const runOf = (check: PullRequestCheck) => check.url;
+
+/**
+ * `pr_watch_fast_wake`: main's evaluator plus a ready-for-review wake. Check results from before
+ * the PR left draft are held back until a check run since then finishes.
+ */
+export function evaluatePullRequestWatchFastWake(
+  watch: ThreadPullRequestWatch,
+  detail: FastWakeDetail,
+  remarks: ReadonlyArray<PullRequestComment> | null,
+  now: number,
+): PullRequestWatchReport {
+  const saved = watch.fastWake;
+  const headMoved = watch.headSha !== null && (detail.headSha ?? watch.headSha) !== watch.headSha;
+  // A watch's first read only records; host times are compared only with each other.
+  const ready =
+    saved !== undefined &&
+    !detail.isDraft &&
+    (saved.isDraft ||
+      (detail.readyForReviewAt !== undefined &&
+        (saved.readyForReviewAt === undefined ||
+          Date.parse(detail.readyForReviewAt) > Date.parse(saved.readyForReviewAt))));
+  // A new head's CI is fresh by definition, so a push ends the epoch.
+  const epoch = headMoved || detail.isDraft ? undefined : ready ? { ran: [] } : saved?.readyEpoch;
+  // A missing timeline entry on a later read must not make a delivered event new again.
+  const readyForReviewAt =
+    ready || detail.isDraft
+      ? detail.readyForReviewAt
+      : (saved?.readyForReviewAt ?? detail.readyForReviewAt);
+  const fastWake = {
+    isDraft: detail.isDraft,
+    ...(readyForReviewAt === undefined ? {} : { readyForReviewAt }),
+  };
+  const readyChange: Array<PullRequestWatchChange> = ready ? [{ kind: "ready-for-review" }] : [];
+  // Main's own record of what it told, kept through the epoch so that leaving it, or turning the
+  // flag off, never takes a result seen in it for news.
+  const main = evaluatePullRequestWatch(watch, detail, remarks, now);
+  if (epoch === undefined) return withLeading(watch, main, readyChange, fastWake, headMoved);
+
+  const checks = detail.checks.filter((check) => check.placeholder !== true);
+  const ran = [
+    ...new Set([
+      ...epoch.ran,
+      ...checks.flatMap((check) => {
+        const run = check.status === "pending" ? runOf(check) : null;
+        return run === null ? [] : [run];
+      }),
+    ]),
+  ];
+  // Inside the epoch, check news is judged from nothing told, as after a push.
+  const base = evaluatePullRequestWatch(
+    {
+      ...watch,
+      failedChecks: [],
+      passed: false,
+      passedChecks: [],
+      owedChecks: [],
+      reportedCheckOutcomes: [],
+    },
+    detail,
+    remarks,
+    now,
+  );
+  const others = main.changes.filter((change) => !CHECK_WAKES.has(change.kind));
+  if (!base.changes.some((change) => CHECK_WAKES.has(change.kind))) {
+    return withLeading(watch, { ...main, changes: others }, readyChange, {
+      ...fastWake,
+      readyEpoch: { ...epoch, ran },
+    });
+  }
+  const readyAt =
+    detail.readyForReviewAt === undefined ? null : Date.parse(detail.readyForReviewAt);
+  // Without a run URL or a host time, a result is fresh only if this epoch saw its run pending.
+  const fresh = checks.some((check) => {
+    if (!RAN_STATUSES.has(check.status)) return false;
+    const run = runOf(check);
+    return (
+      (run !== null && ran.includes(run)) ||
+      (readyAt !== null &&
+        check.completedAt !== undefined &&
+        Date.parse(check.completedAt) > readyAt)
+    );
+  });
+  if (fresh) return withLeading(watch, base, readyChange, fastWake, headMoved);
+  const stale: Array<PullRequestWatchChange> =
+    epoch.staleTold === true ? [] : [{ kind: "checks-stale" }];
+  return withLeading(watch, { ...main, changes: others }, [...readyChange, ...stale], {
+    ...fastWake,
+    readyEpoch: { ran, staleTold: true },
+  });
+}
+
+/** Puts `leading` first and counts comment-only wakes as main does, over the changes delivered. */
+function withLeading(
+  watch: ThreadPullRequestWatch,
+  report: PullRequestWatchReport,
+  leading: ReadonlyArray<PullRequestWatchChange>,
+  fastWake: NonNullable<ThreadPullRequestWatch["fastWake"]>,
+  headMoved = false,
+): PullRequestWatchReport {
+  const changes = [...leading, ...report.changes];
+  const commentsOnly = changes.length > 0 && changes.every((change) => change.kind === "remarks");
+  const progress = headMoved || (changes.length > 0 && !commentsOnly);
+  const wakes = (progress ? 0 : watch.wakes) + (commentsOnly ? 1 : 0);
+  return {
+    changes,
+    next: { ...report.next, wakes, fastWake },
+    exhausted: commentsOnly && wakes >= PULL_REQUEST_WATCH_WAKE_LIMIT,
+  };
+}
+
 // GitHub renders these, so in a remark's prose they are presentation, not what the reviewer said.
 // Lowercase only: `Promise<T>` is a type argument.
 const TAG_NAMES =
@@ -503,6 +622,12 @@ function changeLines(
       return [
         `- It was removed from the merge queue without merging${change.reason === null ? "" : `: ${change.reason}`}.`,
       ];
+    case "ready-for-review":
+      return ["- It was marked ready for review."];
+    case "checks-stale":
+      return [
+        `- T3 Code cannot tell whether its check results${context.commit} come from a run since it was marked ready for review, so it does not report them as news. It wakes you when a check run it sees start since then finishes.`,
+      ];
   }
 }
 
@@ -516,6 +641,8 @@ const SUMMARY: Record<PullRequestWatchChange["kind"], string> = {
   conflicting: "merge conflict",
   "needs-rebase": "rebase required",
   "merge-queue-removed": "removed from merge queue",
+  "ready-for-review": "ready for review",
+  "checks-stale": "checks not proven new",
 };
 
 const WATCHING_CLOSING =

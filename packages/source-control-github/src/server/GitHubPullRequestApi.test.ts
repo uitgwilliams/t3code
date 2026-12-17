@@ -17,6 +17,7 @@ import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubQuota from "./GitHubQuota.ts";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as GitHubPullRequestApi from "./GitHubPullRequestApi.ts";
@@ -191,8 +192,9 @@ const mockHttp = Layer.succeed(
   ),
 );
 
-const layer = it.layer(
+const apiLayer = (prWatchFastWake: boolean) =>
   GitHubPullRequestApi.layer.pipe(
+    Layer.provide(FeatureFlags.layerTest({ prWatchFastWake })),
     Layer.provideMerge(GitHubAppAccess.layer),
     Layer.provideMerge(mockApi),
     Layer.provideMerge(GitHubRequestPolicy.layer),
@@ -222,8 +224,9 @@ const layer = it.layer(
     Layer.provide(NodeCrypto.layer),
     Layer.provide(TestSourceControlHost.layer()),
     Layer.provide(NodeServices.layer),
-  ),
-);
+  );
+
+const layer = it.layer(apiLayer(false));
 
 function output(
   body: string,
@@ -721,6 +724,7 @@ it.effect(
             Layer.provideMerge(GitHubQuota.layer),
             Layer.provideMerge(SourceControlRateLimit.layer),
             Layer.merge(TestSourceControlHost.layer()),
+            Layer.merge(FeatureFlags.layerTest()),
             Layer.provideMerge(NodeServices.layer),
           ),
         ),
@@ -759,6 +763,45 @@ it.effect(
         viewer: "same-account",
       });
     }),
+);
+
+it.effect.each([false, true])(
+  "requests ready events in watch fingerprints only with fast wake: %s",
+  (fastWake) =>
+    Effect.gen(function* () {
+      const pullRequest = {
+        ...rowDefaults,
+        headRefOid: "abc",
+        comments: { totalCount: 0, nodes: [] },
+        reviews: { totalCount: 0, nodes: [] },
+        reviewThreads: { totalCount: 0 },
+        mergeQueueRemovals: { filteredCount: 0 },
+        ...(fastWake && { readyForReviewEvents: { filteredCount: 1 } }),
+      };
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(output(encodeJson({ data: { _0_repository: { pullRequest } } }))),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const read = yield* cli
+        .getPullRequestWatchFingerprint({
+          cwd: "/w",
+          repository: "acme/web",
+          host: "github.com",
+          number: 7,
+        })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 millis");
+      const fingerprint = yield* Fiber.join(read);
+      expect(queryAt(0).includes("READY_FOR_REVIEW_EVENT")).toBe(fastWake);
+      expect(varsAt(0)).toEqual({
+        _0_owner: "acme",
+        _0_name: "web",
+        _0_number: 7,
+        _0_mergeQueue: true,
+      });
+      expect(fingerprint?.isDraft).toBe(false);
+      expect(fingerprint?.readyForReviewCount).toBe(fastWake ? 1 : undefined);
+    }).pipe(Effect.provide(apiLayer(fastWake))),
 );
 
 layer("GitHubPullRequestApi.layer", (it) => {
