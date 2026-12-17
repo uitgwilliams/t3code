@@ -185,6 +185,8 @@ import {
 } from "../lib/generalNewThread";
 import { getClientSettings, updateClientSettings, useClientSettings } from "../hooks/useSettings";
 import {
+  isInactivePm,
+  isVisibleInactivePm,
   PM_URGENCY,
   sortPmEntries,
   type PmSortPreferences,
@@ -266,6 +268,7 @@ import {
   resolveSidebarDropTarget,
   resolveSidebarDropVerb,
   resolveSidebarReorderableThreadKeys,
+  resolveThreadLastVisitedAt,
   shouldCreateNewThreadInCurrentProject,
   leaderlessMemberProjects,
   resolveLeaderlessFolderNewThreadTarget,
@@ -332,6 +335,7 @@ import {
 } from "../composerDraftStore";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
 import {
+  RelativeTimeLabel,
   SidebarSearchResultRow,
   SortableThreadRow,
   type SidebarNestedHubOptions,
@@ -474,6 +478,7 @@ const EMPTY_LOCAL_VISITS: Readonly<Record<string, string | undefined>> = {};
 const FOLDER_PREVIEW_COUNT = 10;
 const REVEAL_ROW_CLASS_NAME =
   "flex h-9 max-md:h-11 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default";
+const INACTIVE_PM_EXPANDED_KEY = "t3code:sidebar:inactive-pms-expanded";
 const SETTLED_SHELF_EXPANDED_KEY = "t3code:sidebar:settled-expanded";
 const SNOOZED_SHELF_EXPANDED_KEY = "t3code:sidebar:snoozed-expanded";
 const WORKING_SHELF_EXPANDED_KEY = "t3code:sidebar:working-expanded";
@@ -638,6 +643,11 @@ function useSidebarThreads(input: {
   const nowMinute = useNowMinute();
   // Minute-quantized clocks would delay second-precise snooze wakes by up to a minute.
   const snoozeWakeClock = useSnoozeWakeClock(threads);
+  const [inactivePmExpanded, setInactivePmExpanded] = useLocalStorage(
+    INACTIVE_PM_EXPANDED_KEY,
+    false,
+    Schema.Boolean,
+  );
   const [settledShelfExpanded, setSettledShelfExpanded] = useLocalStorage(
     SETTLED_SHELF_EXPANDED_KEY,
     false,
@@ -727,15 +737,49 @@ function useSidebarThreads(input: {
     workingShelfExpanded,
   });
 
-  const { pmThreads, inactivePmKeys, manualPmOrder, pmWritableKeys } = planSidebarPmSort({
+  const pmLocalVisits = useUiStateStore(
+    useShallow((store) => {
+      const visits: Record<string, string | undefined> = {};
+      for (const thread of resolvedLeads) {
+        if (thread.lastVisitedAt === undefined) {
+          const key = threadShellKey(thread);
+          visits[key] = store.threadLastVisitedAtById[key];
+        }
+      }
+      return visits;
+    }),
+  );
+  const {
+    pmThreads,
+    inactivePmKeys,
+    inactivePmActivity,
+    idlePmSortKeys,
+    manualPmOrder,
+    pmWritableKeys,
+  } = planSidebarPmSort({
     resolvedLeads,
     leadGroups,
     deskKeys,
+    lastVisitedAt: (thread) =>
+      resolveThreadLastVisitedAt(thread.lastVisitedAt, pmLocalVisits[threadShellKey(thread)]),
     pmSort: input.pmSort,
     optimisticDrop,
     serverConfigs,
     connectedEnvironmentIds,
   });
+
+  const inactivePmThreads = pmThreads.filter((thread) =>
+    inactivePmKeys.has(threadShellKey(thread)),
+  );
+  const activePmThreads = pmThreads.filter((thread) => !inactivePmKeys.has(threadShellKey(thread)));
+  const visiblePmThreads = inactivePmExpanded
+    ? [...activePmThreads, ...inactivePmThreads]
+    : [
+        ...activePmThreads,
+        ...inactivePmThreads.filter((thread) =>
+          isVisibleInactivePm(threadShellKey(thread), false, routeThreadKey),
+        ),
+      ];
 
   const [showAllSubagentKeys, setShowAllSubagentKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -907,7 +951,7 @@ function useSidebarThreads(input: {
       return display ? [thread, ...display.visibleThreads] : [thread];
     });
   const topThreads = [
-    ...visibleRows(pmThreads),
+    ...visibleRows(visiblePmThreads),
     ...visibleRows(pinnedThreads),
     ...visibleRows(folderThreads("pinned")),
   ];
@@ -948,7 +992,14 @@ function useSidebarThreads(input: {
     configuredProjects,
     resolvedLeadProjectKeys,
     pmThreads,
+    activePmThreads,
+    inactivePmThreads,
+    inactivePmActivity,
+    inactivePmExpanded,
+    toggleInactivePm: () => setInactivePmExpanded((value) => !value),
+    visiblePmThreads,
     inactivePmKeys,
+    idlePmSortKeys,
     manualPmOrder,
     deskKeys,
     pmWritableKeys,
@@ -1265,6 +1316,7 @@ function planSidebarPmSort({
   resolvedLeads,
   leadGroups,
   deskKeys,
+  lastVisitedAt,
   pmSort,
   optimisticDrop,
   serverConfigs,
@@ -1275,13 +1327,25 @@ function planSidebarPmSort({
     "optimisticDrop" | "serverConfigs" | "connectedEnvironmentIds"
   > & {
     readonly pmSort: PmSortPreferences;
+    readonly lastVisitedAt: (thread: EnvironmentThreadShell) => string | undefined;
   }) {
   const pmEntries = resolvedLeads.map((thread) => ({
     thread,
     desk: deskKeys.has(threadShellKey(thread)),
     ...sidebarPmActivity(leadGroups.byLead.get(threadShellKey(thread))!),
   }));
-  const inactivePmKeys = new Set(
+  const inactivePmEntries = pmEntries.filter(({ thread, desk, hasWorkingOrWaitingChild }) =>
+    isInactivePm(thread, desk, hasWorkingOrWaitingChild, lastVisitedAt(thread)),
+  );
+  const inactivePmKeys = new Set(inactivePmEntries.map(({ thread }) => threadShellKey(thread)));
+  const newestInactiveActivity = inactivePmEntries.reduce(
+    (newest, { activity }) => Math.max(newest, activity),
+    Number.NEGATIVE_INFINITY,
+  );
+  const inactivePmActivity = Number.isFinite(newestInactiveActivity)
+    ? new Date(newestInactiveActivity).toISOString()
+    : null;
+  const idlePmSortKeys = new Set(
     pmEntries
       .filter(({ urgency }) => urgency === PM_URGENCY.idle)
       .map(({ thread }) => threadShellKey(thread)),
@@ -1307,7 +1371,14 @@ function planSidebarPmSort({
     serverConfigs,
     connectedEnvironmentIds,
   });
-  return { pmThreads, inactivePmKeys, manualPmOrder, pmWritableKeys };
+  return {
+    pmThreads,
+    inactivePmKeys,
+    inactivePmActivity,
+    idlePmSortKeys,
+    manualPmOrder,
+    pmWritableKeys,
+  };
 }
 
 const confirmedMissingLeadProjectsAtom = Atom.family((key: string) =>
@@ -2032,7 +2103,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     configuredProjects,
     resolvedLeadProjectKeys,
     pmThreads,
+    activePmThreads,
+    inactivePmThreads,
+    inactivePmActivity,
+    inactivePmExpanded,
+    toggleInactivePm,
+    visiblePmThreads,
     inactivePmKeys,
+    idlePmSortKeys,
     manualPmOrder,
     deskKeys,
     pmWritableKeys,
@@ -2360,7 +2438,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       ? orderedRowKeys
       : [
           ...new Set([
-            ...pmThreads.map(threadShellKey),
+            ...visiblePmThreads.map(threadShellKey),
             ...pinnedThreads.map(threadShellKey),
             ...orderedRowKeys,
           ]),
@@ -3245,6 +3323,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Cache on both fields so layout-key changes trigger the effect even when animate is unchanged.
   const listMotionPass = { layoutKey: listMotionLayoutKey, animate: listMotionAnimate };
   const shelfLayoutKey = [
+    inactivePmExpanded,
+    inactivePmThreads.map(threadShellKey).join(","),
     workingShelfExpanded,
     snoozedShelfExpanded,
     settledShelfExpanded,
@@ -3313,15 +3393,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
   const handlePmReorder = async (activeId: string, overId: string) => {
     if (optimisticDrop !== null) return;
+    const pmByKey = new Map(pmThreads.map((thread) => [threadShellKey(thread), thread]));
     const keysAtDrop = new Map(
-      threads.map((thread) => [threadShellKey(thread), thread.pinOrderKey ?? null]),
+      [...pmByKey].map(([key, thread]) => [key, thread.pinOrderKey ?? null]),
     );
     const plan = planSidebarPmDrop({
       pms: pmThreads.map((thread) => ({ id: threadShellKey(thread), pinnedAt: thread.pinnedAt })),
       deskKeys,
       writableKeys: pmWritableKeys,
       keysById: keysAtDrop,
-      inactiveKeys: inactivePmKeys,
+      inactiveKeys: idlePmSortKeys,
       preferences: pmSort,
       manualOrder: manualPmOrder,
       activeId,
@@ -3329,7 +3410,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     });
     if (plan === null) return;
     const writes = plan.assignments.flatMap((assignment) => {
-      const thread = threadByKey.get(assignment.id);
+      const thread = pmByKey.get(assignment.id);
       return thread === undefined ? [] : [{ ...assignment, thread }];
     });
     if (
@@ -5321,24 +5402,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         }
                         switch (item.marker) {
                           case "pinned-header": {
-                            if (pmThreads.length > 0) {
+                            const leadSection = (lead: EnvironmentThreadShell) => {
+                              const key = threadShellKey(lead);
+                              return lead.pinnedAt != null
+                                ? "pinned"
+                                : snoozedThreadKeys.has(key)
+                                  ? "snoozed"
+                                  : settledThreadKeys.has(key)
+                                    ? "settled"
+                                    : "active";
+                            };
+                            if (activePmThreads.length > 0) {
                               items.push(
                                 <SidebarPmList
                                   key="pm-list"
-                                  order={pmThreads.map(threadShellKey)}
+                                  order={activePmThreads.map(threadShellKey)}
                                   distance={SIDEBAR_DRAG_DISTANCE}
                                   onReorder={handlePmReorder}
                                 >
-                                  {pmThreads.map((lead) => {
+                                  {activePmThreads.map((lead) => {
                                     const key = threadShellKey(lead);
-                                    const section =
-                                      lead.pinnedAt != null
-                                        ? "pinned"
-                                        : snoozedThreadKeys.has(key)
-                                          ? "snoozed"
-                                          : settledThreadKeys.has(key)
-                                            ? "settled"
-                                            : "active";
                                     const locked = deskKeys.has(key);
                                     return (
                                       <SidebarPmSortable
@@ -5353,11 +5436,74 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                           optimisticDrop !== null
                                         }
                                       >
-                                        {renderLeadAwareRow(lead, section, undefined, false)}
+                                        {renderLeadAwareRow(
+                                          lead,
+                                          leadSection(lead),
+                                          undefined,
+                                          false,
+                                        )}
                                       </SidebarPmSortable>
                                     );
                                   })}
                                 </SidebarPmList>,
+                              );
+                            }
+                            if (inactivePmThreads.length > 0) {
+                              items.push(
+                                <li key="inactive-pms" role="presentation" className="list-none">
+                                  <button
+                                    type="button"
+                                    aria-expanded={inactivePmExpanded}
+                                    onClick={toggleInactivePm}
+                                    className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs font-semibold text-sidebar-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+                                  >
+                                    <ChevronDownIcon
+                                      aria-hidden
+                                      className={cn(
+                                        "size-3 shrink-0",
+                                        !inactivePmExpanded && "-rotate-90",
+                                      )}
+                                    />
+                                    <span
+                                      style={{ letterSpacing: "0.06em" }}
+                                      className="min-w-0 flex-1 truncate uppercase"
+                                    >
+                                      {gt`Inactive · ${{ count: inactivePmThreads.length }}`}
+                                    </span>
+                                    {!inactivePmExpanded && (
+                                      <span className="shrink-0 font-normal tabular-nums">
+                                        <RelativeTimeLabel timestamp={inactivePmActivity} />
+                                      </span>
+                                    )}
+                                  </button>
+                                  {(inactivePmExpanded ||
+                                    inactivePmThreads.some((thread) =>
+                                      isVisibleInactivePm(
+                                        threadShellKey(thread),
+                                        false,
+                                        routeThreadKey,
+                                      ),
+                                    )) && (
+                                    <ul role="presentation" className="flex flex-col gap-px ps-3">
+                                      {inactivePmThreads
+                                        .filter((thread) =>
+                                          isVisibleInactivePm(
+                                            threadShellKey(thread),
+                                            inactivePmExpanded,
+                                            routeThreadKey,
+                                          ),
+                                        )
+                                        .map((lead) =>
+                                          renderLeadAwareRow(
+                                            lead,
+                                            leadSection(lead),
+                                            undefined,
+                                            false,
+                                          ),
+                                        )}
+                                    </ul>
+                                  )}
+                                </li>,
                               );
                             }
                             const showTransitioningHeading =

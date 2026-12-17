@@ -112,6 +112,7 @@ import {
   resolveThreadListV2SwipeActions,
   layoutThreadListV2RowMenuActions,
   threadListV2RowAccessibilityLabel,
+  type ThreadListV2ListItem,
   type ThreadListV2Status,
 } from "./threadListV2";
 import { QueuedMessageIcon } from "./queued-message-icon";
@@ -537,6 +538,47 @@ function ThreadListV2ShelfHeader(
         type="monochrome"
         style={{ transform: [{ rotate: props.expanded ? "0deg" : "-90deg" }] }}
       />
+    </Pressable>
+  );
+}
+
+export function ThreadListV2InactivePmHeader(props: {
+  readonly item: Extract<ThreadListV2ListItem, { type: "v2-inactive-pms" }>;
+  readonly pane: "screen" | "sidebar";
+  readonly onToggle: () => void;
+}) {
+  const gt = useGT();
+  const { count, disabled, expanded, timeLabel } = props.item;
+  const sidebarPane = props.pane === "sidebar";
+  const textTone = sidebarPane ? "text-drawer-foreground-muted" : "text-foreground-muted";
+  const label = gt`Inactive · ${{ count }}`;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ disabled, expanded }}
+      disabled={disabled}
+      onPress={props.onToggle}
+      className={cn("min-h-8 flex-row items-center gap-2", sidebarPane ? "px-3" : "px-5")}
+    >
+      <SymbolView
+        name="chevron.down"
+        size={12}
+        tintColorClassName={
+          sidebarPane ? "accent-drawer-foreground-muted" : "accent-foreground-muted"
+        }
+        type="monochrome"
+        style={{ transform: [{ rotate: expanded ? "0deg" : "-90deg" }] }}
+      />
+      <Text
+        className={cn(
+          "min-w-0 flex-1 text-xs font-t3-semibold uppercase tracking-[0.06em]",
+          textTone,
+        )}
+        numberOfLines={1}
+      >
+        {label}
+      </Text>
+      <Text className={cn("shrink-0 text-xs tabular-nums", textTone)}>{timeLabel}</Text>
     </Pressable>
   );
 }
@@ -2212,7 +2254,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       <RowPressable
         interactionClassName={rowAppearance.interactionClassName}
         interactionOpacity={rowAppearance.interactionOpacity}
-        className={rowAppearance.className}
+        className={cn(rowAppearance.className, props.pmInactive && "ms-3")}
         accessibilityLabel={rowAccessibilityLabel}
         accessibilityRole="button"
         accessibilityState={{ selected }}

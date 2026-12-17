@@ -377,6 +377,7 @@ export function isThreadListV2ListItem(value: {
 }): value is ThreadListV2ListItem {
   return (
     value.type === "v2-section" ||
+    value.type === "v2-inactive-pms" ||
     value.type === "v2-thread" ||
     value.type === "v2-pending" ||
     value.type === "v2-project-folder" ||

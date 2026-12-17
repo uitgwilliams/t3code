@@ -25493,5 +25493,6 @@
   "8d2d9d3586ced79d": "OpenCode рутинные",
   "c4e06e1429f2c803": "OpenCode стандартные",
   "dcbc255821c6a795": "OpenCode сложные",
-  "eeb1a34e0e305c3c": "OpenCode консультативные"
+  "eeb1a34e0e305c3c": "OpenCode консультативные",
+  "5e43c286eedb8399": ["Неактивные · ", ["count"]]
 }

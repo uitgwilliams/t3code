@@ -3,7 +3,8 @@ import { msg } from "gt-i18n";
 
 import type { EnvironmentThreadShell } from "./models.ts";
 import { resolveThreadActivityTimestamp, sortPinnedThreadsByOrderKey } from "./threadSort.ts";
-import { resolveThreadListStatus } from "./threadStatus.ts";
+import { hasUnseenRunFailure } from "./threadSettled.ts";
+import { hasUnseenCompletion, resolveThreadListStatus } from "./threadStatus.ts";
 
 export type PmSortPreferences = Pick<
   ClientSettings,
@@ -48,6 +49,54 @@ export function pmThreadUrgency(thread: EnvironmentThreadShell): PmUrgency {
     default:
       return PM_URGENCY.idle;
   }
+}
+
+export function isPmThreadBusy(thread: EnvironmentThreadShell): boolean {
+  if (
+    thread.remoteWorking ||
+    thread.activeSubagents.length > 0 ||
+    (thread.runningSubagentCount ?? 0) > 0
+  ) {
+    return true;
+  }
+  switch (resolveThreadListStatus(thread)) {
+    case "approval":
+    case "input":
+    case "request":
+    case "connecting":
+    case "reconnecting":
+    case "offline":
+    case "preparing":
+    case "working":
+    case "waiting":
+      return true;
+    default:
+      return thread.pullRequests.some((pr) => pr.watch != null);
+  }
+}
+
+export function isInactivePm(
+  thread: EnvironmentThreadShell,
+  desk: boolean,
+  hasWorkingOrWaitingChild: boolean,
+  lastVisitedAt = thread.lastVisitedAt,
+): boolean {
+  return (
+    !desk &&
+    !hasWorkingOrWaitingChild &&
+    !isPmThreadBusy(thread) &&
+    (thread.unsettledSubagentOutcomes?.failed ?? 0) === 0 &&
+    !hasUnseenRunFailure({ latestRun: thread.latestRun, lastVisitedAt }) &&
+    !hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt })
+  );
+}
+
+export function isVisibleInactivePm(
+  threadKey: string,
+  expanded: boolean,
+  selectedThreadKey?: string | null,
+): boolean {
+  return expanded || threadKey === selectedThreadKey;
 }
 
 export function pmThreadActivity(thread: EnvironmentThreadShell): number {

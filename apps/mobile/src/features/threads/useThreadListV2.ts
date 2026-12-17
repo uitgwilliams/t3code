@@ -185,6 +185,7 @@ export function useThreadListV2(input: {
   readonly now: string;
   readonly pendingOrder: LayoutInput["pendingOrder"];
   readonly shelfPreferencesLoaded: boolean;
+  readonly inactivePmExpanded?: boolean;
   readonly workingShelfEnabled: boolean;
   readonly sidebarPmSortOrder?: NonNullable<LayoutInput["pmSort"]>["sidebarPmSortOrder"];
   readonly sidebarPmKeepInactiveAtBottom?: boolean;
@@ -427,6 +428,8 @@ export function useThreadListV2(input: {
       pendingTasks,
       projectFolders: layout.projectFolders,
       showPinnedSections: input.searchQuery.trim().length === 0,
+      inactivePmExpanded: input.inactivePmExpanded === true,
+      selectedThreadKey: input.selectedThreadKey,
       workingCount: layout.workingCount,
       workingShelfExpanded: input.workingShelfExpanded,
       workingShelfHeaderIndex: layout.workingShelfHeaderIndex,
@@ -450,6 +453,8 @@ export function useThreadListV2(input: {
     layout,
     pendingTasks,
     input.searchQuery,
+    input.inactivePmExpanded,
+    input.selectedThreadKey,
     input.workingShelfExpanded,
     input.snoozedShelfExpanded,
     input.settledShelfExpanded,
