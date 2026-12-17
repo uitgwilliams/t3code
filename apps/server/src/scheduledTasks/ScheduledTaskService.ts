@@ -3168,12 +3168,9 @@ export const layer = Layer.effect(
         const tasks = yield* listDueTasks(now).pipe(
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
         );
-        const settings = yield* serverSettings.getSettings.pipe(Effect.option);
-        const useHoldTimer =
-          Option.isSome(settings) && settings.value.scheduledTaskStrictCoordinatorRouting;
-        const heldTaskIds = useHoldTimer
-          ? tasks.filter((task) => task.lastRunStatus === "held").map((task) => task.id)
-          : [];
+        const heldTaskIds = tasks
+          .filter((task) => task.lastRunStatus === "held")
+          .map((task) => task.id);
         const heldRoutesById = new Map<string, string>();
         if (heldTaskIds.length > 0) {
           const heldRows = yield* sql<{
@@ -3230,23 +3227,26 @@ export const layer = Layer.effect(
         yield* Effect.forEach(
           due,
           ({ task, dueAt }) =>
-            Effect.suspend(() => {
+            Effect.gen(function* () {
+              const heldJson = heldRoutesById.get(task.id);
+              const hold =
+                heldJson === undefined
+                  ? null
+                  : Option.getOrNull(
+                      decodeHeldRoute(heldJson).pipe(Option.map((route) => route._hold)),
+                    );
+              const hasActiveHold = hold !== null && hold.cancelled !== true;
+              const useHoldTimer =
+                hasActiveHold || (yield* resolveEffectiveModelRoute(task))?.strict === true;
               let slot: DateTime.DateTime | null;
               if (useHoldTimer) {
-                const heldJson = heldRoutesById.get(task.id);
-                const hold =
-                  heldJson === undefined
-                    ? null
-                    : Option.getOrNull(
-                        decodeHeldRoute(heldJson).pipe(Option.map((route) => route._hold)),
-                      );
                 const resolved = resolveScheduledTimerSlot({
                   schedule: task.schedule,
                   dueAt: DateTime.setZone(dueAt, now.zone),
                   now,
                   hold,
                 });
-                if (resolved.kind === "not_due") return Effect.void;
+                if (resolved.kind === "not_due") return;
                 slot = resolved.kind === "run" ? resolved.slot : null;
               } else {
                 // A missed slot does not skip a later one the server is back in time for.
@@ -3254,7 +3254,7 @@ export const layer = Layer.effect(
                   ? currentFixedTimeSlot(task.schedule, now)
                   : dueAt;
               }
-              return slot === null
+              return yield* slot === null
                 ? rescheduleMissedRun(
                     task,
                     now,
