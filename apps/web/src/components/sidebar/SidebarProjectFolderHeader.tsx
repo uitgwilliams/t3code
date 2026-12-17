@@ -32,6 +32,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   group: SidebarProjectSnapshot;
   collapsed: boolean;
   isFirst?: boolean;
+  showRule?: boolean;
   leadMissing?: boolean;
   newThreadDisabled?: boolean;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
@@ -49,6 +50,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   const localEnvironmentId = useLocalEnvironmentId();
   const currentLocalEnvironmentId = primaryEnvironmentId ?? localEnvironmentId;
   const { group, collapsed, allThreads } = props;
+  const showRule = props.showRule ?? true;
   const rowId = sidebarFolderRowId(group.projectKey);
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const collapsedAggregate = collapsed
@@ -119,9 +121,10 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           <span
             aria-hidden
             data-aggregate-filler
-            data-testid="sidebar-project-folder-rule"
+            data-testid={showRule ? "sidebar-project-folder-rule" : undefined}
             className={cn(
-              "ms-1 h-px flex-1 bg-sidebar-border",
+              "ms-1 h-px flex-1",
+              showRule && "bg-sidebar-border",
               !hasTrailingAccessories &&
                 "group-hover/project-folder:me-7 group-focus-within/project-folder:me-7 pointer-coarse:me-7",
             )}
