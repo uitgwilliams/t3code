@@ -116,6 +116,7 @@ query PullRequestWatchFingerprint(
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       state
+      isDraft
       mergeable
       headRefOid
       comments(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {

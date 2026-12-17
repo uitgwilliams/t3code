@@ -236,6 +236,22 @@ function planRead(
 const checksPendingBeforeOf = ({ watch }: WatchTarget) =>
   watch.checksPending === undefined ? {} : { checksPendingBefore: watch.checksPending };
 
+function fastWakeEqual(
+  left: ThreadPullRequestWatch["fastWake"],
+  right: ThreadPullRequestWatch["fastWake"],
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  const [leftEpoch, rightEpoch] = [left.readyEpoch, right.readyEpoch];
+  return (
+    left.isDraft === right.isDraft &&
+    left.readyForReviewAt === right.readyForReviewAt &&
+    (leftEpoch === undefined || rightEpoch === undefined
+      ? leftEpoch === rightEpoch
+      : leftEpoch.ran.join("\n") === rightEpoch.ran.join("\n") &&
+        leftEpoch.staleTold === rightEpoch.staleTold)
+  );
+}
+
 function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatch): boolean {
   return (
     left.startedAt === right.startedAt &&
@@ -259,7 +275,8 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
     left.checksPending === right.checksPending &&
     left.until === right.until &&
     left.delegatedTaskId === right.delegatedTaskId &&
-    left.stopped === right.stopped
+    left.stopped === right.stopped &&
+    fastWakeEqual(left.fastWake, right.fastWake)
   );
 }
 

@@ -85,6 +85,21 @@ export const ThreadPullRequestKey = Schema.Struct({
 });
 export type ThreadPullRequestKey = typeof ThreadPullRequestKey.Type;
 
+/** State `pr_watch_fast_wake` keeps on a watch; absent while the flag is off. */
+const ThreadPullRequestWatchFastWake = Schema.Struct({
+  isDraft: Schema.Boolean,
+  /** The host's last `readyForReviewAt`, compared only with later host values. */
+  readyForReviewAt: Schema.optional(IsoDateTime),
+  /** Open from a ready wake until a check run since then finishes and wakes the watch. */
+  readyEpoch: Schema.optional(
+    Schema.Struct({
+      /** Checks seen pending since the epoch opened. */
+      ran: Schema.Array(TrimmedNonEmptyString),
+      staleTold: Schema.optional(Schema.Literal(true)),
+    }),
+  ),
+});
+
 export const ThreadPullRequestWatch = Schema.Struct({
   startedAt: IsoDateTime,
   headSha: Schema.NullOr(TrimmedNonEmptyString),
@@ -133,6 +148,7 @@ export const ThreadPullRequestWatch = Schema.Struct({
   delegatedTaskId: Schema.optional(NodeId),
   /** Set on an ended watch when Stop cleared a watch that was still holding its task. */
   stopped: Schema.optional(Schema.Literal(true)),
+  fastWake: Schema.optional(ThreadPullRequestWatchFastWake),
 });
 export type ThreadPullRequestWatch = typeof ThreadPullRequestWatch.Type;
 

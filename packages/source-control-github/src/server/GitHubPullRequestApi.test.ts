@@ -82,6 +82,7 @@ const coreResponse = (pullRequest: Readonly<Record<string, unknown>> = {}) => ({
         headRef: null,
         author: null,
         autoMergeRequest: null,
+        readyForReviewEvents: { nodes: [] },
         isInMergeQueue: false,
         mergeQueueEntry: null,
         headRefName: "feature",

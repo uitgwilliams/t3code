@@ -80,6 +80,8 @@ export interface ProviderChangeRequestWatchFingerprint {
   readonly remarks: string;
   /** True when `status` changes with every check and mergeability change, so pending work needs no detail read. */
   readonly coversDetail?: boolean;
+  /** Kept out of `status` so a draft flip prompts a read only where the reader asks. */
+  readonly isDraft?: boolean;
 }
 
 export interface PullRequestProviderFailure {
@@ -288,6 +290,7 @@ export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
   readonly mergeQueue?: PullRequestMergeQueueEntry;
   readonly workflowApprovalsRequired?: number;
   readonly mergeQueueRemoval?: PullRequestMergeQueueRemoval;
+  readonly readyForReviewAt?: string;
 }
 
 export interface ProviderChangeRequestActivity {
