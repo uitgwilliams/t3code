@@ -4119,26 +4119,9 @@ export const layer = Layer.effect(
     const runNow: ScheduledTaskService["Service"]["runNow"] = Effect.fn(
       "ScheduledTaskService.runNow",
     )(function* (input: ScheduledTaskRunNowInput) {
-      const entry = yield* findTaskWithRow(input.id);
-      if (entry === null) {
-        return yield* taskError("Schedule task not found.", { taskId: input.id });
-      }
-      const { task, row } = entry;
-      const pendingRecovery = (yield* Ref.get(interruptedTimers)).get(task.id);
-      if (pendingRecovery !== undefined) {
-        if (
-          pendingRecovery.trigger === "manual" &&
-          decodeManualRecoveryRoute(row, pendingRecovery) === null
-        ) {
-          yield* Ref.update(interruptedTimers, (entries) => {
-            if (entries.get(task.id) !== pendingRecovery) return entries;
-            const next = new Map(entries);
-            next.delete(task.id);
-            return next;
-          });
-        } else {
-          return yield* taskError("Schedule task is already running.", { taskId: task.id });
-        }
+      const task = yield* loadTask(input.id);
+      if ((yield* Ref.get(interruptedTimers)).has(task.id)) {
+        return yield* taskError("Schedule task is already running.", { taskId: task.id });
       }
       if (task.schedule.type === "webhook") {
         return yield* taskError("Webhook tasks run when their URL receives a request.", {
