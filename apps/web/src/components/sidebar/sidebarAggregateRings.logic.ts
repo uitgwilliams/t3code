@@ -371,6 +371,27 @@ export function aggregateMemberState(
   }
 }
 
+/**
+ * Sidebar aggregate done check: unlike the shared unread helper (which treats missing
+ * `lastVisitedAt` as read so legacy rows don't all highlight), a never-visited completed
+ * thread counts as unseen done here until opened.
+ */
+export function hasUnseenAggregateCompletion(
+  thread: Pick<EnvironmentThreadShell, "latestRun" | "lastVisitedAt">,
+  localLastVisitedAt?: string | undefined,
+): boolean {
+  const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
+  if (lastVisitedAt) {
+    return hasUnseenCompletion({ ...thread, lastVisitedAt });
+  }
+  const completedAt = thread.latestRun?.completedAt;
+  if (!completedAt) return false;
+  if (thread.latestRun?.status === "interrupted" || thread.latestRun?.status === "cancelled") {
+    return false;
+  }
+  return !Number.isNaN(Date.parse(completedAt));
+}
+
 export function summarizeThreadStatusesForAggregate(
   threads: readonly EnvironmentThreadShell[],
   options?: {
@@ -381,6 +402,7 @@ export function summarizeThreadStatusesForAggregate(
   const counts = { needsInput: 0, working: 0, waiting: 0, failed: 0, done: 0 };
   const memberStates: Record<string, AggregateRingMemberState> = {};
   for (const thread of threads) {
+    if (thread.settledOverride === "settled") continue;
     const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
     const state = aggregateMemberState(thread);
     memberStates[key] = state;
@@ -393,19 +415,24 @@ export function summarizeThreadStatusesForAggregate(
       case "failed":
       case "completed": {
         if (options?.liveOnly) break;
-        const visited = {
-          ...thread,
-          lastVisitedAt: resolveThreadLastVisitedAt(
-            thread.lastVisitedAt,
-            options?.localLastVisitedAtById?.[key],
-          ),
-        };
-        if (state === "completed" && hasUnseenCompletion(visited)) counts.done += 1;
         if (
-          state === "failed" &&
-          (thread.latestRun?.status !== "failed" || hasUnseenRunFailure(visited))
-        )
-          counts.failed += 1;
+          state === "completed" &&
+          hasUnseenAggregateCompletion(thread, options?.localLastVisitedAtById?.[key])
+        ) {
+          counts.done += 1;
+        }
+        if (state === "failed") {
+          const visited = {
+            ...thread,
+            lastVisitedAt: resolveThreadLastVisitedAt(
+              thread.lastVisitedAt,
+              options?.localLastVisitedAtById?.[key],
+            ),
+          };
+          if (thread.latestRun?.status !== "failed" || hasUnseenRunFailure(visited)) {
+            counts.failed += 1;
+          }
+        }
         break;
       }
     }

@@ -18,12 +18,14 @@ import {
   type SidebarLeadRowDetails,
 } from "./sidebar/SidebarLeadGroup";
 import {
+  LEAD_HUB_PREVIEW_COUNT,
   visibleLeadHub,
   resolveProjectLead,
   leadWorkersWithOwnSection,
   projectLeadThreadKey,
   planSidebarLeadGroups,
   sidebarPmActivity,
+  type LeadSubagentNode,
 } from "./sidebar/projectLead.logic";
 import { projectLeadAction, useUpdateProjectLead } from "./sidebar/projectLeadActions";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -361,7 +363,10 @@ import {
   SidebarMeasuredWidthProvider,
   SidebarShowMoreButton,
 } from "./sidebar/SidebarAggregateRings";
-import { summarizeThreadStatusesForAggregate } from "./sidebar/sidebarAggregateRings.logic";
+import {
+  aggregateMemberState,
+  summarizeThreadStatusesForAggregate,
+} from "./sidebar/sidebarAggregateRings.logic";
 import {
   SidebarDragBoundary,
   SidebarSectionHeader,
@@ -463,6 +468,7 @@ function SidebarSortableContext({
 const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map();
 const EMPTY_THREADS: readonly EnvironmentThreadShell[] = [];
 const EMPTY_DRAFT_IDS: readonly DraftId[] = [];
+const EMPTY_LOCAL_VISITS: Readonly<Record<string, string | undefined>> = {};
 
 const FOLDER_PREVIEW_COUNT = 10;
 const REVEAL_ROW_CLASS_NAME =
@@ -601,7 +607,6 @@ function useSidebarThreads(input: {
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
   // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
   readonly keepEmptyFolders: boolean;
-  readonly localLastVisitedAtById: Readonly<Record<string, string | undefined>>;
 }) {
   const {
     projectScopeKey,
@@ -829,6 +834,52 @@ function useSidebarThreads(input: {
     projectFolders?.flatMap((folder) =>
       sidebarFolderSection(folder.group) === section ? folder.threads : [],
     ) ?? [];
+  const legacyHiddenVisitKeys: string[] = [];
+  const collectLegacyHiddenKey = (thread: EnvironmentThreadShell) => {
+    if (thread.lastVisitedAt !== undefined || thread.settledOverride === "settled") return;
+    const state = aggregateMemberState(thread);
+    if (state !== "completed" && state !== "failed") return;
+    const key = threadShellKey(thread);
+    if (key !== routeThreadKey) legacyHiddenVisitKeys.push(key);
+  };
+  if (projectFolders !== null) {
+    for (const folder of projectFolders) {
+      if (folder.collapsed) continue;
+      if (folder.generalHosts !== null) {
+        for (const host of folder.generalHosts) {
+          if (!host.collapsed) host.hiddenThreads.forEach(collectLegacyHiddenKey);
+        }
+      } else {
+        folder.hiddenThreads.forEach(collectLegacyHiddenKey);
+      }
+    }
+  }
+  const collectLeadSubagents = (nodes: readonly LeadSubagentNode[]) => {
+    for (const node of nodes) {
+      if (node.kind === "worker") collectLegacyHiddenKey(node.thread);
+      collectLeadSubagents(node.children);
+    }
+  };
+  for (const [key, group] of leadGroups.byLead) {
+    if (deskKeys.has(key)) continue;
+    if (!(projectExpandedById[`lead:${key}`] ?? false) || showAllLeadKeys.has(key)) continue;
+    if (group.subagents.length + group.projectThreads.length <= LEAD_HUB_PREVIEW_COUNT) continue;
+    collectLeadSubagents(group.subagents);
+    for (const item of group.projectThreads) {
+      collectLegacyHiddenKey(item.thread);
+      collectLeadSubagents(item.subagents);
+    }
+  }
+  const hiddenLocalLastVisitedAtById = useUiStateStore(
+    useShallow((store) => {
+      if (legacyHiddenVisitKeys.length === 0) return EMPTY_LOCAL_VISITS;
+      const picked: Record<string, string | undefined> = {};
+      for (const key of legacyHiddenVisitKeys) {
+        picked[key] = store.threadLastVisitedAtById[key];
+      }
+      return picked;
+    }),
+  );
   const leadDisplay = new Map(
     [...leadGroups.byLead].map(([key, group]) => {
       const desk = deskKeys.has(key);
@@ -842,7 +893,7 @@ function useSidebarThreads(input: {
             expanded,
             showAll: showAllLeadKeys.has(key),
             now: partition.snoozeNow,
-            localLastVisitedAtById: input.localLastVisitedAtById,
+            localLastVisitedAtById: hiddenLocalLastVisitedAtById,
           }),
         },
       ] as const;
@@ -904,6 +955,7 @@ function useSidebarThreads(input: {
     unfolderedActiveThreads,
     leadGroups,
     leadDisplay,
+    hiddenLocalLastVisitedAtById,
     subagentGroups,
     toggleSubagentGroup: (key: string) => {
       const expansionKey = subagentExpansionKey(key);
@@ -1752,7 +1804,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const environmentMachineById = useEnvironmentMachines();
   const projectGroupsRef = useRef(projectGroups);
   const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
-  const localLastVisitedAtById = useUiStateStore((store) => store.threadLastVisitedAtById);
   // Hold dropped rows until server placement is confirmed; block another pickup from replacing the hold.
   const [optimisticDrop, setOptimisticDrop] = useState<SidebarOptimisticDrop | null>(null);
   const threadSearchInputRef = useRef<HTMLInputElement>(null);
@@ -1988,6 +2039,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     unfolderedActiveThreads,
     leadGroups,
     leadDisplay,
+    hiddenLocalLastVisitedAtById,
     subagentGroups,
     toggleSubagentGroup,
     toggleSubagentShowAll,
@@ -2046,7 +2098,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         : scopedProjectGroups
       : null,
     keepEmptyFolders: scopedProjectGroups.length > 0,
-    localLastVisitedAtById,
   });
   const canStartGeneralThread = useCanStartGeneralNewThread(boringSidebarEnabled);
   const canStartGeneralNewThreadOnEnvironment =
@@ -5069,7 +5120,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                         showHostMore
                                           ? summarizeThreadStatusesForAggregate(
                                               host.hiddenThreads,
-                                              { localLastVisitedAtById },
+                                              {
+                                                localLastVisitedAtById:
+                                                  hiddenLocalLastVisitedAtById,
+                                              },
                                             ).counts
                                           : undefined
                                       }
@@ -5116,7 +5170,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   counts={
                                     showMore
                                       ? summarizeThreadStatusesForAggregate(folder.hiddenThreads, {
-                                          localLastVisitedAtById,
+                                          localLastVisitedAtById: hiddenLocalLastVisitedAtById,
                                         }).counts
                                       : undefined
                                   }

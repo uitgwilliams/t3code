@@ -26,13 +26,10 @@ import {
   workerDelegationParentRef,
 } from "@t3tools/client-runtime/state/threads";
 import { sidebarInputSignatures } from "./sidebarInputFlash.logic";
-import {
-  hasUnseenCompletion,
-  resolveSidebarThreadStatus,
-  resolveThreadLastVisitedAt,
-} from "../Sidebar.logic";
+import { resolveSidebarThreadStatus, resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import {
   aggregateMemberState,
+  hasUnseenAggregateCompletion,
   type AggregateRingMemberState,
   type AggregateRingMemberStates,
 } from "./sidebarAggregateRings.logic";
@@ -510,16 +507,12 @@ function summarizeHiddenLiveRows(
         break;
       case "completed":
         if (!options.countTerminal) break;
-        if (options.projectThread) {
-          const visited = {
-            ...thread,
-            lastVisitedAt: resolveThreadLastVisitedAt(
-              thread.lastVisitedAt,
-              localLastVisitedAtById?.[projectLeadThreadKey(thread)],
-            ),
-          };
-          if (hasUnseenCompletion(visited)) done += 1;
-        } else {
+        if (
+          hasUnseenAggregateCompletion(
+            thread,
+            localLastVisitedAtById?.[projectLeadThreadKey(thread)],
+          )
+        ) {
           done += 1;
         }
         break;

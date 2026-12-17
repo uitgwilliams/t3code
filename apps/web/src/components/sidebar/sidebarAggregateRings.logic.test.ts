@@ -339,6 +339,59 @@ describe("summarizeThreadStatusesForAggregate", () => {
       "working",
     ]);
   });
+
+  it("counts never-visited completed threads (lastVisitedAt: null) as done and excludes settled threads", () => {
+    const completedRun = {
+      runId: "run-never-visited" as never,
+      status: "completed" as const,
+      requestedAt: "2026-12-06T11:30:00.000Z",
+      startedAt: "2026-12-06T11:30:00.000Z",
+      completedAt: "2026-12-06T11:45:00.000Z",
+      assistantMessageId: null,
+    };
+    const neverVisitedDone = makeThreadFixture({
+      id: ThreadId.make("agg-never-visited-done"),
+      runtime: null,
+      lastVisitedAt: null,
+      latestRun: completedRun,
+    });
+    const visitedDone = makeThreadFixture({
+      id: ThreadId.make("agg-visited-done"),
+      runtime: null,
+      lastVisitedAt: "2026-12-06T12:00:00.000Z",
+      latestRun: completedRun,
+    });
+    const settledDone = makeThreadFixture({
+      id: ThreadId.make("agg-settled-done"),
+      runtime: null,
+      lastVisitedAt: "2026-12-06T11:00:00.000Z",
+      latestRun: completedRun,
+      settledOverride: "settled",
+      settledAt: "2026-12-06T11:50:00.000Z",
+    });
+
+    const neverVisitedSummary = summarizeThreadStatusesForAggregate([
+      neverVisitedDone,
+      visitedDone,
+    ]);
+    expect(neverVisitedSummary.counts).toEqual({
+      needsInput: 0,
+      working: 0,
+      waiting: 0,
+      failed: 0,
+      done: 1,
+    });
+
+    const settledSummary = summarizeThreadStatusesForAggregate([settledDone]);
+    expect(settledSummary.counts).toEqual({
+      needsInput: 0,
+      working: 0,
+      waiting: 0,
+      failed: 0,
+      done: 0,
+    });
+    expect(settledSummary.memberStates).toEqual({});
+  });
 });
 
 function sumDashArray(dashArray: string): number {

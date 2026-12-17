@@ -643,6 +643,13 @@ describe("project lead hub groups", () => {
       latestRun: completed.latestRun,
       updatedAt: "2026-11-30T17:37:00.000Z",
     });
+    const neverVisitedDoneProject = makeThreadFixture({
+      id: ThreadId.make("hidden-never-visited-done-project"),
+      runtime: null,
+      lastVisitedAt: null,
+      latestRun: completed.latestRun,
+      updatedAt: "2026-11-30T17:36:30.000Z",
+    });
     const locallyVisitedDoneProject = makeThreadFixture({
       id: ThreadId.make("hidden-local-visited-done-project"),
       runtime: null,
@@ -694,6 +701,7 @@ describe("project lead hub groups", () => {
         settledDoneWorker,
         inProcessSubagent,
         unseenDoneProject,
+        neverVisitedDoneProject,
         locallyVisitedDoneProject,
         locallyUnseenDoneProject,
         visitedDoneProject,
@@ -720,8 +728,86 @@ describe("project lead hub groups", () => {
       working: 0,
       waiting: 0,
       failed: 2,
-      done: 3,
+      done: 4,
     });
+  });
+
+  it("honors worker visit watermarks in hiddenLiveCounts without clearing awaitingSettle", () => {
+    const runningRuntime = {
+      status: "running" as const,
+      activeRunId: null,
+      providerInstanceId: worker.modelSelection.instanceId,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: now,
+    };
+    const visibleWorkers = Array.from({ length: 3 }, (_, index) => ({
+      ...worker,
+      id: ThreadId.make(`visit-worker-live-${index}`),
+      updatedAt: `2026-11-30T17:5${9 - index}:00.000Z`,
+      runtime: runningRuntime,
+    }));
+    const visitedDoneWorker = {
+      ...worker,
+      id: ThreadId.make("hidden-visited-done-worker"),
+      latestRun: completed.latestRun,
+      lastVisitedAt: "2026-11-30T18:00:00.000Z",
+      runtime: null,
+      updatedAt: "2026-11-30T17:40:00.000Z",
+    };
+    const locallyVisitedDoneWorker = {
+      ...worker,
+      id: ThreadId.make("hidden-local-visited-done-worker"),
+      latestRun: completed.latestRun,
+      runtime: null,
+      updatedAt: "2026-11-30T17:39:00.000Z",
+    };
+    const neverVisitedDoneWorker = {
+      ...worker,
+      id: ThreadId.make("hidden-never-visited-done-worker"),
+      latestRun: completed.latestRun,
+      lastVisitedAt: null,
+      runtime: null,
+      updatedAt: "2026-11-30T17:38:00.000Z",
+    };
+    const group = planSidebarLeadGroups({
+      configuredProjects: [makeProject()],
+      threads: [
+        lead,
+        ...visibleWorkers,
+        visitedDoneWorker,
+        locallyVisitedDoneWorker,
+        neverVisitedDoneWorker,
+      ],
+      renderedThreads: [lead],
+      now,
+      folderMode: true,
+    }).byLead.get(projectLeadThreadKey(lead))!;
+
+    const visible = visibleLeadHub(group, {
+      currentThreadKey: null,
+      expanded: true,
+      showAll: false,
+      now,
+      localLastVisitedAtById: {
+        [projectLeadThreadKey(locallyVisitedDoneWorker)]: "2026-11-30T18:00:00.000Z",
+      },
+    });
+    expect(visible.hiddenLiveCounts).toEqual({
+      needsInput: 0,
+      working: 0,
+      waiting: 0,
+      failed: 0,
+      done: 1,
+    });
+    // Visiting a worker clears the Show-more done dot but preserves its awaiting-settle state.
+    expect(visible.counts.finished).toBe(3);
+    const visitedNode = group.subagents.find((node) => node.thread.id === visitedDoneWorker.id);
+    const localVisitedNode = group.subagents.find(
+      (node) => node.thread.id === locallyVisitedDoneWorker.id,
+    );
+    expect(visitedNode?.awaitingSettle).toBe(true);
+    expect(localVisitedNode?.awaitingSettle).toBe(true);
   });
 
   it("tracks hidden requests by identity and drops settled children from PM attention", () => {
