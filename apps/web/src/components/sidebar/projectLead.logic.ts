@@ -26,10 +26,13 @@ import {
   workerDelegationParentRef,
 } from "@t3tools/client-runtime/state/threads";
 import { sidebarInputSignatures } from "./sidebarInputFlash.logic";
-import { resolveSidebarThreadStatus, resolveThreadLastVisitedAt } from "../Sidebar.logic";
+import {
+  hasUnseenCompletion,
+  resolveSidebarThreadStatus,
+  resolveThreadLastVisitedAt,
+} from "../Sidebar.logic";
 import {
   aggregateMemberState,
-  hasUnseenAggregateCompletion,
   type AggregateRingMemberState,
   type AggregateRingMemberStates,
 } from "./sidebarAggregateRings.logic";
@@ -505,17 +508,22 @@ function summarizeHiddenLiveRows(
           failed += 1;
         }
         break;
-      case "completed":
+      case "completed": {
         if (!options.countTerminal) break;
-        if (
-          hasUnseenAggregateCompletion(
-            thread,
-            localLastVisitedAtById?.[projectLeadThreadKey(thread)],
-          )
+        const lastVisitedAt = resolveThreadLastVisitedAt(
+          thread.lastVisitedAt,
+          localLastVisitedAtById?.[projectLeadThreadKey(thread)],
+        );
+        if (options.projectThread) {
+          if (hasUnseenCompletion({ ...thread, lastVisitedAt })) done += 1;
+        } else if (
+          lastVisitedAt === undefined ||
+          hasUnseenCompletion({ ...thread, lastVisitedAt })
         ) {
           done += 1;
         }
         break;
+      }
     }
   };
   const visitChildren = (nodes: readonly LeadSubagentNode[]) => {

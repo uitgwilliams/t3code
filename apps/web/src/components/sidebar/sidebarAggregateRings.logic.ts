@@ -371,27 +371,6 @@ export function aggregateMemberState(
   }
 }
 
-/**
- * Sidebar aggregate done check: unlike the shared unread helper (which treats missing
- * `lastVisitedAt` as read so legacy rows don't all highlight), a never-visited completed
- * thread counts as unseen done here until opened.
- */
-export function hasUnseenAggregateCompletion(
-  thread: Pick<EnvironmentThreadShell, "latestRun" | "lastVisitedAt">,
-  localLastVisitedAt?: string | undefined,
-): boolean {
-  const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
-  if (lastVisitedAt) {
-    return hasUnseenCompletion({ ...thread, lastVisitedAt });
-  }
-  const completedAt = thread.latestRun?.completedAt;
-  if (!completedAt) return false;
-  if (thread.latestRun?.status === "interrupted" || thread.latestRun?.status === "cancelled") {
-    return false;
-  }
-  return !Number.isNaN(Date.parse(completedAt));
-}
-
 export function summarizeThreadStatusesForAggregate(
   threads: readonly EnvironmentThreadShell[],
   options?: {
@@ -415,23 +394,19 @@ export function summarizeThreadStatusesForAggregate(
       case "failed":
       case "completed": {
         if (options?.liveOnly) break;
+        const visited = {
+          ...thread,
+          lastVisitedAt: resolveThreadLastVisitedAt(
+            thread.lastVisitedAt,
+            options?.localLastVisitedAtById?.[key],
+          ),
+        };
+        if (state === "completed" && hasUnseenCompletion(visited)) counts.done += 1;
         if (
-          state === "completed" &&
-          hasUnseenAggregateCompletion(thread, options?.localLastVisitedAtById?.[key])
+          state === "failed" &&
+          (thread.latestRun?.status !== "failed" || hasUnseenRunFailure(visited))
         ) {
-          counts.done += 1;
-        }
-        if (state === "failed") {
-          const visited = {
-            ...thread,
-            lastVisitedAt: resolveThreadLastVisitedAt(
-              thread.lastVisitedAt,
-              options?.localLastVisitedAtById?.[key],
-            ),
-          };
-          if (thread.latestRun?.status !== "failed" || hasUnseenRunFailure(visited)) {
-            counts.failed += 1;
-          }
+          counts.failed += 1;
         }
         break;
       }

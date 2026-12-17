@@ -647,8 +647,20 @@ describe("project lead hub groups", () => {
       id: ThreadId.make("hidden-never-visited-done-project"),
       runtime: null,
       lastVisitedAt: null,
-      latestRun: completed.latestRun,
+      latestRun: {
+        ...completed.latestRun,
+        runId: RunId.make("hidden-historical-run"),
+        requestedAt: "2025-01-01T10:00:00.000Z",
+        startedAt: "2025-01-01T10:00:00.000Z",
+        completedAt: "2025-01-01T10:15:00.000Z",
+      },
       updatedAt: "2026-11-30T17:36:30.000Z",
+    });
+    const legacyUntrackedDoneProject = makeThreadFixture({
+      id: ThreadId.make("hidden-legacy-untracked-done-project"),
+      runtime: null,
+      latestRun: completed.latestRun,
+      updatedAt: "2026-11-30T17:36:15.000Z",
     });
     const locallyVisitedDoneProject = makeThreadFixture({
       id: ThreadId.make("hidden-local-visited-done-project"),
@@ -702,6 +714,7 @@ describe("project lead hub groups", () => {
         inProcessSubagent,
         unseenDoneProject,
         neverVisitedDoneProject,
+        legacyUntrackedDoneProject,
         locallyVisitedDoneProject,
         locallyUnseenDoneProject,
         visitedDoneProject,
@@ -728,7 +741,7 @@ describe("project lead hub groups", () => {
       working: 0,
       waiting: 0,
       failed: 2,
-      done: 4,
+      done: 3,
     });
   });
 
