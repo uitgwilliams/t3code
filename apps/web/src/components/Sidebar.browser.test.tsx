@@ -296,6 +296,19 @@ function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShel
   });
 }
 
+const INACTIVE_PM_FOLD_KEY = "t3code:sidebar:inactive-pms-expanded";
+
+function withExpandedInactivePms() {
+  const previous = window.localStorage.getItem(INACTIVE_PM_FOLD_KEY);
+  window.localStorage.setItem(INACTIVE_PM_FOLD_KEY, "true");
+  return {
+    [Symbol.dispose]: () => {
+      if (previous === null) window.localStorage.removeItem(INACTIVE_PM_FOLD_KEY);
+      else window.localStorage.setItem(INACTIVE_PM_FOLD_KEY, previous);
+    },
+  };
+}
+
 describe("sidebar render isolation", () => {
   // regression: #33100 Cmd+J re-rendered every sidebar row, which took hundreds of ms with many threads
   it("does not re-render thread rows when a quick Mod shortcut opens and focuses the terminal", async () => {
@@ -1360,6 +1373,7 @@ it.each(["folder", "settled"] as const)(
         ],
       ]),
     );
+    using _inactivePms = withExpandedInactivePms();
     await using screen = await render(
       <SidebarProvider>
         <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
@@ -1441,6 +1455,7 @@ it.each([false, true])("loads omitted leads with folders=%s", async (folders) =>
   );
   using _familyRead = vi.spyOn(threadFamilies, "familyAtom").mockReturnValue(family);
   using mount = vi.spyOn(threadFamilies, "mount").mockReturnValue(() => {});
+  using _inactivePms = withExpandedInactivePms();
   await using screen = await render(
     <AppAtomRegistryProvider>
       <SidebarProvider>
@@ -1627,6 +1642,7 @@ it.each([
       routeDraftId: null,
       routeThreadRef: threadRef,
     });
+    using _inactivePms = withExpandedInactivePms();
     await using screen = await render(
       <SidebarProvider>
         <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
@@ -1677,8 +1693,19 @@ it.each([
 );
 
 describe("PM sidebar redesign", () => {
-  it("shows the PM sort menu for two sortable PMs and persists its mode and toggle", async () => {
+  it("folds an idle PM until it has work and keeps the normal PM sort order", async () => {
+    await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const previousFold = window.localStorage.getItem(INACTIVE_PM_FOLD_KEY);
+    window.localStorage.removeItem(INACTIVE_PM_FOLD_KEY);
+    stack.defer(() => {
+      if (previousFold === null) window.localStorage.removeItem(INACTIVE_PM_FOLD_KEY);
+      else window.localStorage.setItem(INACTIVE_PM_FOLD_KEY, previousFold);
+    });
     const previous = getClientSettings();
     __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
     stack.defer(() => {
@@ -1711,10 +1738,27 @@ describe("PM sidebar redesign", () => {
     await using screen = await render(content());
     const newest = screen.getByRole("button", { name: "Sort PMs · Newest" });
     expect(newest.query()).toBeNull();
+    const fold = screen.getByRole("button", { name: /^Inactive · 1/ });
+    expect(fold.query()).toBeNull();
 
     vi.mocked(useProjects).mockReturnValue(projects);
     vi.mocked(useQuietThreadShells).mockReturnValue([desk, first, second]);
     await screen.rerender(content());
+    await expect.element(fold).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByText("Alpha", { exact: true })).not.toBeInTheDocument();
+    // The sidebar guards pointer presses when a shell update just inserted a row.
+    fold.element().focus();
+    await userEvent.keyboard("{Enter}");
+    expect(window.localStorage.getItem(INACTIVE_PM_FOLD_KEY)).toBe("true");
+    await expect.element(fold).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByText("Alpha", { exact: true })).toBeVisible();
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      desk,
+      first,
+      { ...second, hasPendingUserInput: true },
+    ]);
+    await screen.rerender(content());
+    await expect.element(fold).not.toBeInTheDocument();
     const dot = (el: Element) => el.querySelector("span.rounded-full.bg-primary");
     expect(dot(newest.element())).toBeNull();
     await newest.click();
@@ -1847,6 +1891,7 @@ describe("PM sidebar redesign", () => {
     vi.mocked(useProjects).mockReturnValue([{ ...active, leadThreadId: pm.id }]);
     vi.mocked(useQuietThreadShells).mockReturnValue([pm, worker]);
 
+    using _inactivePms = withExpandedInactivePms();
     await using screen = await render(
       <SidebarProvider>
         <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
@@ -2292,6 +2337,7 @@ describe("sidebar folder ordering", () => {
       ]);
       vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: routeRef });
 
+      using _inactivePms = withExpandedInactivePms();
       await using screen = await render(
         <SidebarProvider>
           <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
@@ -4015,6 +4061,7 @@ describe("PM sidebar hub", () => {
     ]);
     vi.mocked(useQuietThreadShells).mockReturnValue([settledLead, otherSettled]);
 
+    using _inactivePms = withExpandedInactivePms();
     await using screen = await render(
       <SidebarProvider>
         <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
@@ -4131,6 +4178,7 @@ describe("PM sidebar hub", () => {
 
     const registry = AtomRegistry.make();
     stack.defer(() => registry.dispose());
+    using _inactivePms = withExpandedInactivePms();
     await using screen = await render(
       <RegistryContext.Provider value={registry}>
         <SidebarProvider>
@@ -4241,6 +4289,15 @@ describe("PM sidebar hub", () => {
       ...threadShell(secondProject.id, 472),
       pinnedAt,
       pinOrderKey: "d",
+      lastVisitedAt: "2026-11-30T17:00:00.000Z",
+      latestRun: {
+        runId: RunId.make("reorder-unread"),
+        status: "completed" as const,
+        requestedAt: pinnedAt,
+        startedAt: pinnedAt,
+        completedAt: pinnedAt,
+        assistantMessageId: null,
+      },
       snoozedAt: pinnedAt,
       snoozedUntil: "2099-01-01T00:00:00.000Z",
     };
@@ -4779,6 +4836,7 @@ describe("PM sidebar hub", () => {
         ),
     );
 
+    using _inactivePms = withExpandedInactivePms();
     await using screen = await render(
       <AppAtomRegistryProvider>
         <SidebarProvider>
@@ -4960,6 +5018,7 @@ describe("PM sidebar hub", () => {
         ),
     );
 
+    using _inactivePms = withExpandedInactivePms();
     await using screen = await render(
       <AppAtomRegistryProvider>
         <SidebarProvider>
@@ -5102,6 +5161,7 @@ describe("PM sidebar hub", () => {
         ),
     );
 
+    using _inactivePms = withExpandedInactivePms();
     await using screen = await render(
       <AppAtomRegistryProvider>
         <SidebarProvider>
@@ -5265,6 +5325,7 @@ describe("PM sidebar hub", () => {
     vi.mocked(useProjects).mockReturnValue(projectsWithLeads.map((entry) => entry.proj));
     vi.mocked(useQuietThreadShells).mockReturnValue(projectsWithLeads.map((entry) => entry.lead));
 
+    using _inactivePms = withExpandedInactivePms();
     await using screen = await render(
       <RegistryContext.Provider value={registry}>
         <SidebarProvider>
@@ -5396,6 +5457,7 @@ describe("PM sidebar hub", () => {
       ]);
       vi.mocked(useQuietThreadShells).mockReturnValue([longFolderThread, pmThread, pinnedThread]);
 
+      using _inactivePms = withExpandedInactivePms();
       await using screen = await render(
         <RegistryContext.Provider value={registry}>
           <SidebarProvider>
@@ -5804,7 +5866,7 @@ describe("sidebar folder and General host nesting", () => {
     const pmProject = { ...project("pm-indent-repo"), title: "t3code" };
     const folderProject = { ...project("bitlocker-repo"), title: "UIT-Ninja-Bitlocker" };
     const clientsProject = { ...project("clients-repo"), title: "Clients" };
-    const pm = { ...threadShell(pmProject.id, 601), title: "G3 PM" };
+    const pm = { ...threadShell(pmProject.id, 601), title: "G3 PM", remoteWorking: true };
     const pmWorker = {
       ...threadShell(pmProject.id, 602),
       title: "Nested worker",
@@ -6670,7 +6732,7 @@ describe("ordinary thread subagents in the sidebar", () => {
         title: "Remote thread",
       };
       const pmProject = project("pm-parity");
-      const pm = { ...threadShell(pmProject.id, 911), title: "Sidebar PM" };
+      const pm = { ...threadShell(pmProject.id, 911), title: "Sidebar PM", remoteWorking: true };
       const pmWorker = workerFor(pm, 912, "PM worker");
       const keyOf = (thread: EnvironmentThreadShell) =>
         scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));

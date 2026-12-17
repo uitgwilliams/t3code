@@ -90,6 +90,7 @@ import {
   ThreadListV2SettledShelfHeader,
   ThreadListV2ShowMoreRow,
   ThreadListV2SnoozedShelfHeader,
+  ThreadListV2InactivePmHeader,
   ThreadListV2WorkingShelfHeader,
 } from "./thread-list-v2-items";
 import { useThreadRowProviderInstanceResolver } from "./thread-provider-instance";
@@ -320,6 +321,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     setSettledVisibleCount((count) => count + THREAD_LIST_V2_SETTLED_PAGE_COUNT);
   const {
     loaded: shelfPreferencesLoaded,
+    inactivePmExpanded,
+    toggleInactivePm,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,
@@ -390,6 +393,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     pendingOrder,
     shelfPreferencesLoaded,
     workingShelfEnabled,
+    inactivePmExpanded,
     workingShelfExpanded,
     projectFolders,
     snoozedShelfExpanded,
@@ -544,6 +548,10 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     switch (item.type) {
       case "v2-shelf-spacer":
         return <ThreadListV2ShelfSpacer store={shelfAnchor.store} />;
+      case "v2-inactive-pms":
+        return (
+          <ThreadListV2InactivePmHeader item={item} pane="sidebar" onToggle={toggleInactivePm} />
+        );
       case "v2-section":
         return <ThreadListV2SectionHeading pane="sidebar" afterLead={item.afterLead} />;
       case "v2-pending": {

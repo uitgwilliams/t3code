@@ -10,6 +10,8 @@ export function useThreadListV2ShelfPreferences() {
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const loaded = AsyncResult.isSuccess(preferencesResult);
+  const inactivePmExpanded =
+    loaded && preferencesResult.value.threadListInactivePmExpanded === true;
   const snoozedShelfExpanded =
     loaded && preferencesResult.value.threadListSnoozedShelfExpanded === true;
   const settledShelfExpanded =
@@ -27,6 +29,14 @@ export function useThreadListV2ShelfPreferences() {
   );
 
   // Transforms read optimistic state so same-frame presses toggle twice.
+  const toggleInactivePm = () => {
+    if (!loaded) return;
+    void savePreferences({
+      transform: (current) => ({
+        threadListInactivePmExpanded: current.threadListInactivePmExpanded !== true,
+      }),
+    });
+  };
   const toggleSnoozedShelf = () => {
     if (!loaded) return;
     void savePreferences({
@@ -69,6 +79,8 @@ export function useThreadListV2ShelfPreferences() {
       DEFAULT_SIDEBAR_PM_SORT_ORDER,
     sidebarPmKeepInactiveAtBottom:
       (loaded ? preferencesResult.value.sidebarPmKeepInactiveAtBottom : undefined) ?? true,
+    inactivePmExpanded,
+    toggleInactivePm,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,

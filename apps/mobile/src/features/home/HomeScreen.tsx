@@ -86,6 +86,7 @@ import {
   ThreadListV2SettledShelfHeader,
   ThreadListV2ShowMoreRow,
   ThreadListV2SnoozedShelfHeader,
+  ThreadListV2InactivePmHeader,
   ThreadListV2WorkingShelfHeader,
 } from "../threads/thread-list-v2-items";
 import { useThreadRowProviderInstanceResolver } from "../threads/thread-provider-instance";
@@ -472,6 +473,8 @@ export function HomeScreen(props: HomeScreenProps) {
     loaded: shelfPreferencesLoaded,
     sidebarPmSortOrder,
     sidebarPmKeepInactiveAtBottom,
+    inactivePmExpanded,
+    toggleInactivePm,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,
@@ -545,6 +548,7 @@ export function HomeScreen(props: HomeScreenProps) {
     sidebarPmSortOrder,
     sidebarPmKeepInactiveAtBottom,
     workingShelfEnabled,
+    inactivePmExpanded,
     workingShelfExpanded,
     projectFolders,
     snoozedShelfExpanded,
@@ -664,6 +668,15 @@ export function HomeScreen(props: HomeScreenProps) {
   const renderV2Item = ({ item }: { readonly item: HomeListItem }) => {
     if (item.type === "v2-shelf-spacer") {
       return <ThreadListV2ShelfSpacer store={shelfAnchor.store} />;
+    }
+    if (item.type === "v2-inactive-pms") {
+      return (
+        <ThreadListV2InactivePmHeader
+          item={item}
+          pane={sidebarSurface ? "sidebar" : "screen"}
+          onToggle={toggleInactivePm}
+        />
+      );
     }
     if (item.type === "v2-section") {
       return <ThreadListV2SectionHeading afterLead={item.afterLead} />;

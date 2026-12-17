@@ -23,6 +23,8 @@ import {
 import { isDeskProject, workerDelegationParentRef } from "./projectLead.ts";
 import {
   PM_URGENCY,
+  isInactivePm,
+  isPmThreadBusy,
   pmThreadActivity,
   pmThreadUrgency,
   sortPmEntries,
@@ -495,6 +497,7 @@ export function buildProjectFolderSections(input: {
 export interface ThreadListV2Item {
   readonly leadKind?: ThreadListV2LeadKind;
   readonly pmInactive?: boolean;
+  readonly pmActivity?: number;
   readonly outline?: ThreadGroupRow | undefined;
   readonly thread: EnvironmentThreadShell;
   readonly variant: ThreadListV2Variant;
@@ -557,6 +560,7 @@ export function buildThreadListV2LeadItems(input: {
     const desk = owner?.leadThreadId === thread.id && isDeskProject(owner);
     let urgency = pmThreadUrgency(thread);
     let activity = pmThreadActivity(thread);
+    let hasWorkingOrWaitingChild = false;
     const visited = new Set<string>();
     function visit(member: EnvironmentThreadShell) {
       const key = `${member.environmentId}:${member.id}`;
@@ -564,6 +568,7 @@ export function buildThreadListV2LeadItems(input: {
       visited.add(key);
       if (member === thread || member.settledOverride !== "settled") {
         activity = Math.max(activity, pmThreadActivity(member));
+        if (member !== thread && isPmThreadBusy(member)) hasWorkingOrWaitingChild = true;
         const memberUrgency = pmThreadUrgency(member);
         if (memberUrgency < urgency) urgency = memberUrgency;
         if ((member.unsettledSubagentOutcomes?.failed ?? 0) > 0 && urgency > PM_URGENCY.failed) {
@@ -582,21 +587,24 @@ export function buildThreadListV2LeadItems(input: {
         }
       }
     }
-    return [{ thread, desk, urgency, activity }];
+    return [{ thread, desk, urgency, activity, hasWorkingOrWaitingChild }];
   });
-  return sortPmEntries(entries, input.pmSort).map(({ thread, desk, urgency }) => {
-    const snoozed = input.snoozed.has(thread);
-    return {
-      thread,
-      variant: snoozed || input.settled.has(thread) ? "slim" : "card",
-      leadKind: desk ? "desk" : "pm",
-      pmInactive: urgency === PM_URGENCY.idle,
-      snoozed,
-      pinned: thread.pinnedAt != null,
-      wokeAt: resolveThreadListV2WokeAt(thread, { now: input.now }),
-      isLast: false,
-    };
-  });
+  return sortPmEntries(entries, input.pmSort).map(
+    ({ thread, desk, activity, hasWorkingOrWaitingChild }) => {
+      const snoozed = input.snoozed.has(thread);
+      return {
+        thread,
+        variant: snoozed || input.settled.has(thread) ? "slim" : "card",
+        leadKind: desk ? "desk" : "pm",
+        pmInactive: isInactivePm(thread, desk, hasWorkingOrWaitingChild),
+        pmActivity: activity,
+        snoozed,
+        pinned: thread.pinnedAt != null,
+        wokeAt: resolveThreadListV2WokeAt(thread, { now: input.now }),
+        isLast: false,
+      };
+    },
+  );
 }
 
 export function splitThreadListV2LeadThreads(input: {
@@ -716,6 +724,14 @@ export interface ThreadListV2ProjectFolderMoreListItem {
 
 export type ThreadListV2ListItem<P extends ThreadListPendingTask = ThreadListPendingTask> =
   | { readonly type: "v2-section"; readonly key: "v2-pinned"; readonly afterLead: boolean }
+  | {
+      readonly type: "v2-inactive-pms";
+      readonly key: "v2-inactive-pms";
+      readonly count: number;
+      readonly expanded: boolean;
+      readonly disabled: boolean;
+      readonly timeLabel: string;
+    }
   | ThreadListV2ThreadListItem
   | ThreadListV2PendingListItem<P>
   | ThreadListV2ProjectFolderListItem
@@ -819,6 +835,14 @@ export function threadListV2ListItemsAreEqual<P extends ThreadListPendingTask>(
     case "v2-project-folder":
     case "v2-project-folder-more":
       return projectFolderListItemsAreEqual(previous, item);
+    case "v2-inactive-pms":
+      return (
+        previous.type === "v2-inactive-pms" &&
+        previous.count === item.count &&
+        previous.expanded === item.expanded &&
+        previous.disabled === item.disabled &&
+        previous.timeLabel === item.timeLabel
+      );
     case "v2-working-shelf":
       return (
         previous.type === "v2-working-shelf" &&
@@ -871,6 +895,8 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
   readonly items: ReadonlyArray<ThreadListV2Item>;
   readonly pendingTasks: ReadonlyArray<P>;
   readonly showPinnedSections?: boolean;
+  /** Omit on clients that do not render the inactive PM header. */
+  readonly inactivePmExpanded?: boolean;
   readonly projectFolders?: ThreadListV2Layout["projectFolders"];
   readonly workingCount?: number;
   readonly workingShelfExpanded?: boolean;
@@ -960,7 +986,34 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
     const pinnedCount = threadItems
       .slice(0, activeEnd)
       .filter(({ item }) => item.leadKind === undefined && item.pinned).length;
-    result.push(...top.slice(0, leadCount));
+    const leadRows = threadItems.slice(0, leadCount);
+    const inactiveRows =
+      input.inactivePmExpanded === undefined ? [] : leadRows.filter(({ item }) => item.pmInactive);
+    result.push(
+      ...(inactiveRows.length === 0 ? leadRows : leadRows.filter(({ item }) => !item.pmInactive)),
+    );
+    if (inactiveRows.length > 0) {
+      const newest = inactiveRows.reduce(
+        (activity, { item }) => Math.max(activity, item.pmActivity ?? Number.NEGATIVE_INFINITY),
+        Number.NEGATIVE_INFINITY,
+      );
+      const expanded = input.inactivePmExpanded === true;
+      result.push({
+        type: "v2-inactive-pms",
+        key: "v2-inactive-pms",
+        count: inactiveRows.length,
+        disabled: shelfDisabled,
+        expanded,
+        timeLabel: Number.isFinite(newest)
+          ? relativeTime(
+              new Date(newest).toISOString(),
+              input.snoozeLabelNow === undefined ? undefined : Date.parse(input.snoozeLabelNow),
+              resolve,
+            )
+          : "",
+      });
+      if (expanded) result.push(...inactiveRows);
+    }
     if (pinnedCount > 0) {
       result.push(
         { type: "v2-section", key: "v2-pinned", afterLead: leadCount > 0 },

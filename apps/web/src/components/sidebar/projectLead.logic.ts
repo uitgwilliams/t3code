@@ -1,5 +1,6 @@
 import {
   PM_URGENCY,
+  isPmThreadBusy,
   pmThreadActivity,
   pmThreadUrgency,
 } from "@t3tools/client-runtime/state/pm-sort";
@@ -247,9 +248,11 @@ function leadHubActivity(thread: LeadThread): number {
 export function sidebarPmActivity(group: LeadGroupPlan) {
   let urgency = pmThreadUrgency(group.lead);
   let activity = pmThreadActivity(group.lead);
+  let hasWorkingOrWaitingChild = false;
   function visit(thread: LeadThread, children: readonly LeadSubagentNode[]) {
     if (thread === group.lead || thread.settledOverride !== "settled") {
       activity = Math.max(activity, pmThreadActivity(thread));
+      if (thread !== group.lead && isPmThreadBusy(thread)) hasWorkingOrWaitingChild = true;
       const memberUrgency = pmThreadUrgency(thread);
       if (memberUrgency < urgency) urgency = memberUrgency;
       if ((thread.unsettledSubagentOutcomes?.failed ?? 0) > 0 && urgency > PM_URGENCY.failed) {
@@ -260,7 +263,7 @@ export function sidebarPmActivity(group: LeadGroupPlan) {
   }
   visit(group.lead, group.subagents);
   for (const item of group.projectThreads) visit(item.thread, item.subagents);
-  return { urgency, activity };
+  return { urgency, activity, hasWorkingOrWaitingChild };
 }
 
 export function displayProjectLeadTitle(
