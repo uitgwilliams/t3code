@@ -1968,11 +1968,23 @@ export const layer = Layer.effect(
             row.last_run_status === "running" &&
             row.last_run_at === startedAtIso
           ) {
+            const priorHoldPreserved =
+              prior !== undefined &&
+              prior.last_run_status === "held" &&
+              stillStrictSameRoute &&
+              row.schedule_json === prior.schedule_json &&
+              row.enabled === prior.enabled &&
+              row.project_id === prior.project_id &&
+              row.thread_id === prior.thread_id &&
+              row.thread_mode === prior.thread_mode &&
+              row.next_run_at === prior.next_run_at &&
+              row.model_route_json === prior.model_route_json;
             const canRestorePrior =
               prior !== undefined &&
               (prior.last_run_status === "never" ||
                 prior.last_run_status === "succeeded" ||
-                prior.last_run_status === "failed");
+                prior.last_run_status === "failed" ||
+                priorHoldPreserved);
             const [latestRun] = canRestorePrior
               ? []
               : yield* sql<ScheduledTaskRunRow>`
