@@ -4,7 +4,11 @@ import { msg } from "gt-i18n";
 import type { EnvironmentThreadShell } from "./models.ts";
 import { resolveThreadActivityTimestamp, sortPinnedThreadsByOrderKey } from "./threadSort.ts";
 import { hasUnseenRunFailure } from "./threadSettled.ts";
-import { hasUnseenCompletion, resolveThreadListStatus } from "./threadStatus.ts";
+import {
+  hasUnseenCompletion,
+  resolveThreadListRowStatus,
+  resolveThreadListStatus,
+} from "./threadStatus.ts";
 
 export type PmSortPreferences = Pick<
   ClientSettings,
@@ -27,6 +31,10 @@ export const PM_URGENCY = {
 } as const;
 
 export type PmUrgency = (typeof PM_URGENCY)[keyof typeof PM_URGENCY];
+
+export function isSidebarOrderUrgent(urgency: PmUrgency | undefined): boolean {
+  return urgency === PM_URGENCY.needsInput || urgency === PM_URGENCY.failed;
+}
 
 export function pmThreadUrgency(thread: EnvironmentThreadShell): PmUrgency {
   switch (resolveThreadListStatus(thread)) {
@@ -81,10 +89,13 @@ export function isInactivePm(
   hasWorkingOrWaitingChild: boolean,
   lastVisitedAt = thread.lastVisitedAt,
 ): boolean {
+  const status = resolveThreadListRowStatus({ ...thread, lastVisitedAt });
   return (
     !desk &&
     !hasWorkingOrWaitingChild &&
     !isPmThreadBusy(thread) &&
+    status !== "failed" &&
+    status !== "limited" &&
     (thread.unsettledSubagentOutcomes?.failed ?? 0) === 0 &&
     !hasUnseenRunFailure({ latestRun: thread.latestRun, lastVisitedAt }) &&
     !hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt })
@@ -184,3 +195,10 @@ export function pmSortPreferencesAfterDrop(
       (firstInactive === -1 || order.slice(firstInactive + 1).every((id) => inactiveKeys?.has(id))),
   };
 }
+
+export {
+  applySidebarOrder,
+  settleSidebarOrder,
+  type SidebarOrderRow,
+  type SidebarOrderState,
+} from "./sidebarOrder.ts";

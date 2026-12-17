@@ -1,3 +1,6 @@
+import { applyPmOrder, pmOrderRows } from "./settledPmRows.logic";
+import { deadlineAfter } from "@t3tools/client-runtime/clock";
+import { settleSidebarOrder, type SidebarOrderState } from "@t3tools/client-runtime/state/pm-sort";
 import { splitThreadListV2LeadThreads } from "@t3tools/client-runtime/state/thread-list";
 import {
   buildBoringProjectFolderScopes,
@@ -18,6 +21,7 @@ import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { useLocale, useMessages } from "gt-react-native";
 import { useMemo, useState, useSyncExternalStore } from "react";
 
+import { useDeadlinePassed } from "../../lib/clock";
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
@@ -60,6 +64,24 @@ export function useThreadListV2SnoozePresets(
 
 function threadListMinute(now: string) {
   return `${now.slice(0, 16)}:00.000Z`;
+}
+
+function useSettledPmRows(items: readonly ThreadListV2Item[], resetKey: string) {
+  const [previous, setPrevious] = useState<SidebarOrderState | null>(null);
+  const deadline = previous?.deadline ?? null;
+  const elapsedDeadline = useDeadlinePassed(deadline) ? deadline : null;
+  const next = useMemo(() => {
+    const target = pmOrderRows(items);
+    return settleSidebarOrder(previous, {
+      groups: new Map([["pms", target]]),
+      now: Math.max(deadlineAfter(0), elapsedDeadline ?? 0),
+      hovering: false,
+      resetKey,
+    });
+  }, [items, previous, elapsedDeadline, resetKey]);
+  if (next !== previous) setPrevious(next);
+  const displayed = next.groups.get("pms")?.displayed;
+  return useMemo(() => applyPmOrder(items, displayed), [items, displayed]);
 }
 
 type LayoutInput = Parameters<typeof buildThreadListV2Items>[0];
@@ -418,13 +440,17 @@ export function useThreadListV2(input: {
     input.activeReorderEnvironmentIds,
     activeReorderDisabled,
   );
+  const placedItems = useSettledPmRows(
+    layout.items,
+    JSON.stringify([sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom]),
+  );
   const items = useMemo(() => {
     const visibleReorderEnvironmentIds = visibleReorderEnvironmentIdsForMask(
       layout.items,
       visibleReorderMask,
     );
     return buildThreadListV2ListItems({
-      items: layout.items,
+      items: placedItems,
       pendingTasks,
       projectFolders: layout.projectFolders,
       showPinnedSections: input.searchQuery.trim().length === 0,
@@ -451,6 +477,7 @@ export function useThreadListV2(input: {
     });
   }, [
     layout,
+    placedItems,
     pendingTasks,
     input.searchQuery,
     input.inactivePmExpanded,

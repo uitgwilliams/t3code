@@ -116,7 +116,9 @@ import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { planSidebarLeadGroups } from "./sidebar/projectLead.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
 import { SharedTooltipProvider } from "./ui/shared-tooltip";
-import { Sidebar as SidebarFrame, SidebarProvider } from "./ui/sidebar";
+import { Sidebar as SidebarFrame, SidebarProvider, useSidebar } from "./ui/sidebar";
+import { createSidebarListHover, SidebarListHoverGroup } from "./sidebar/SidebarListHover";
+import { useSidebarOrder } from "./sidebar/useSidebarOrder";
 
 vi.mock(import("../state/olderSettledShelf"), async (original) => {
   const actual = await original();
@@ -1693,7 +1695,7 @@ it.each([
 );
 
 describe("PM sidebar redesign", () => {
-  it("folds an idle PM until it has work and keeps the normal PM sort order", async () => {
+  it("holds a working PM in the inactive fold while hovered and promotes an input request", async () => {
     await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
     const style = document.createElement("style");
@@ -1739,7 +1741,7 @@ describe("PM sidebar redesign", () => {
     const newest = screen.getByRole("button", { name: "Sort PMs · Newest" });
     expect(newest.query()).toBeNull();
     const fold = screen.getByRole("button", { name: /^Inactive · 1/ });
-    expect(fold.query()).toBeNull();
+    await expect.element(fold).not.toBeInTheDocument();
 
     vi.mocked(useProjects).mockReturnValue(projects);
     vi.mocked(useQuietThreadShells).mockReturnValue([desk, first, second]);
@@ -1752,13 +1754,38 @@ describe("PM sidebar redesign", () => {
     expect(window.localStorage.getItem(INACTIVE_PM_FOLD_KEY)).toBe("true");
     await expect.element(fold).toHaveAttribute("aria-expanded", "true");
     await expect.element(screen.getByText("Alpha", { exact: true })).toBeVisible();
-    vi.mocked(useQuietThreadShells).mockReturnValue([
-      desk,
-      first,
-      { ...second, hasPendingUserInput: true },
-    ]);
-    await screen.rerender(content());
-    await expect.element(fold).not.toBeInTheDocument();
+    const running = {
+      ...second,
+      runtime: {
+        status: "running" as const,
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: second.updatedAt,
+      },
+    };
+    {
+      using _timers = fakeTimers();
+      await act(() => {
+        fold
+          .element()
+          .dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+      });
+      vi.mocked(useQuietThreadShells).mockReturnValue([desk, first, running]);
+      await screen.rerender(content());
+      await expect.element(fold).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTime(10_000));
+      await expect.element(fold).toBeInTheDocument();
+
+      vi.mocked(useQuietThreadShells).mockReturnValue([
+        desk,
+        first,
+        { ...running, hasPendingUserInput: true },
+      ]);
+      await screen.rerender(content());
+      await expect.element(fold).not.toBeInTheDocument();
+    }
     const dot = (el: Element) => el.querySelector("span.rounded-full.bg-primary");
     expect(dot(newest.element())).toBeNull();
     await newest.click();
@@ -7007,5 +7034,107 @@ describe("sidebar thread group collapse", () => {
     await userEvent.click(heading("snoozed"));
     await expect.element(heading("snoozed")).toHaveAttribute("aria-expanded", "true");
     expect(heading("active").getAttribute("aria-expanded")).toBe("true");
+  });
+});
+
+describe("sidebar list hover", () => {
+  it("settles after leaving without rendering for pointer changes", async () => {
+    const hover = createSidebarListHover();
+    let renders = 0;
+    function Content({ reversed }: { reversed: boolean }) {
+      renders++;
+      const groups = new Map([
+        ["pms", (reversed ? ["b", "a"] : ["a", "b"]).map((key) => ({ key }))],
+      ]);
+      const order = useSidebarOrder(groups, hover, "attention");
+      return (
+        <div data-testid="order">
+          {order
+            .get("pms")
+            ?.displayed.map(({ key }) => key)
+            .join("")}
+        </div>
+      );
+    }
+    await using screen = await render(<Content reversed={false} />);
+    using _timers = fakeTimers();
+    await act(() => {
+      hover.set(true);
+    });
+    await screen.rerender(<Content reversed />);
+    await expect.element(screen.getByTestId("order")).toHaveTextContent("ab");
+    const before = renders;
+    await act(() => {
+      hover.set(false);
+    });
+    expect(renders).toBe(before);
+    await act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    await expect.element(screen.getByTestId("order")).toHaveTextContent("ba");
+  });
+
+  it("tracks only the list, avoids parent renders, and clears on hide or unmount", async () => {
+    const hover = createSidebarListHover();
+    let renders = 0;
+    function Content({ show }: { show: boolean }) {
+      renders++;
+      const { setOpen, setOpenMobile } = useSidebar();
+      return (
+        <>
+          <button
+            onClick={() => {
+              setOpen(true);
+              setOpenMobile(true);
+            }}
+          >
+            Open sidebar
+          </button>
+          <button
+            onClick={() => {
+              setOpen(false);
+              setOpenMobile(false);
+            }}
+          >
+            Close sidebar
+          </button>
+          <div data-testid="header">Header</div>
+          {show && (
+            <SidebarListHoverGroup hover={hover} data-testid="list">
+              List
+            </SidebarListHoverGroup>
+          )}
+        </>
+      );
+    }
+    const content = (show: boolean) => (
+      <SidebarProvider>
+        <Content show={show} />
+      </SidebarProvider>
+    );
+    await using screen = await render(content(true));
+    await screen.getByRole("button", { name: "Open sidebar" }).click();
+    const enter = (element: Element) =>
+      element.dispatchEvent(
+        new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }),
+      );
+    await act(() => {
+      enter(screen.getByTestId("header").element());
+    });
+    expect(hover.hovering).toBe(false);
+    const before = renders;
+    await act(() => {
+      enter(screen.getByTestId("list").element());
+    });
+    expect(hover.hovering).toBe(true);
+    expect(renders).toBe(before);
+    await screen.getByRole("button", { name: "Close sidebar" }).click();
+    expect(hover.hovering).toBe(false);
+    await act(() => {
+      enter(screen.getByTestId("list").element());
+    });
+    expect(hover.hovering).toBe(true);
+    await screen.rerender(content(false));
+    expect(hover.hovering).toBe(false);
   });
 });

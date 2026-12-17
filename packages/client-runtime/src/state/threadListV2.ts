@@ -30,6 +30,7 @@ import {
   pmThreadUrgency,
   sortPmEntries,
   type PmSortPreferences,
+  type PmUrgency,
 } from "./pmSort.ts";
 import { createInboxReturnTracker } from "./threadInbox.ts";
 import {
@@ -499,7 +500,9 @@ export interface ThreadListV2Item {
   readonly leadKind?: ThreadListV2LeadKind;
   readonly pmInactive?: boolean;
   readonly pmSortIdle?: boolean;
+  readonly pmFolded?: boolean;
   readonly pmActivity?: number;
+  readonly pmUrgency?: PmUrgency;
   readonly outline?: ThreadGroupRow | undefined;
   readonly thread: EnvironmentThreadShell;
   readonly variant: ThreadListV2Variant;
@@ -607,6 +610,7 @@ export function buildThreadListV2LeadItems(input: {
         pmInactive: isInactivePm(thread, desk, hasWorkingOrWaitingChild),
         pmSortIdle: urgency === PM_URGENCY.idle,
         pmActivity: activity,
+        pmUrgency: urgency,
         snoozed,
         pinned: thread.pinnedAt != null,
         wokeAt: resolveThreadListV2WokeAt(thread, { now: input.now }),
@@ -824,6 +828,7 @@ export function threadListV2ListItemsAreEqual<P extends ThreadListPendingTask>(
         previous.item.variant === item.item.variant &&
         previous.item.leadKind === item.item.leadKind &&
         previous.item.pmInactive === item.item.pmInactive &&
+        previous.item.pmFolded === item.item.pmFolded &&
         previous.item.snoozed === item.item.snoozed &&
         previous.item.pinned === item.item.pinned &&
         previous.item.wokeAt === item.item.wokeAt &&
@@ -1000,10 +1005,10 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
       .slice(0, activeEnd)
       .filter(({ item }) => item.leadKind === undefined && item.pinned).length;
     const leadRows = threadItems.slice(0, leadCount);
-    const inactiveRows =
-      input.inactivePmExpanded === undefined ? [] : leadRows.filter(({ item }) => item.pmInactive);
+    const isFolded = ({ item }: ThreadListV2ThreadListItem) => item.pmFolded ?? item.pmInactive;
+    const inactiveRows = input.inactivePmExpanded === undefined ? [] : leadRows.filter(isFolded);
     result.push(
-      ...(inactiveRows.length === 0 ? leadRows : leadRows.filter(({ item }) => !item.pmInactive)),
+      ...(inactiveRows.length === 0 ? leadRows : leadRows.filter((row) => !isFolded(row))),
     );
     if (inactiveRows.length > 0) {
       const newest = inactiveRows.reduce(
