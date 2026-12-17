@@ -339,6 +339,93 @@ describe("summarizeThreadStatusesForAggregate", () => {
       "working",
     ]);
   });
+
+  it("ignores never-visited or legacy-untracked completions and excludes settled threads", () => {
+    const completedRun = {
+      runId: "run-completed" as never,
+      status: "completed" as const,
+      requestedAt: "2026-12-06T11:30:00.000Z",
+      startedAt: "2026-12-06T11:30:00.000Z",
+      completedAt: "2026-12-06T11:45:00.000Z",
+      assistantMessageId: null,
+    };
+    const historicalRun = {
+      runId: "run-historical" as never,
+      status: "completed" as const,
+      requestedAt: "2025-01-01T10:00:00.000Z",
+      startedAt: "2025-01-01T10:00:00.000Z",
+      completedAt: "2025-01-01T10:15:00.000Z",
+      assistantMessageId: null,
+    };
+    const historicalNeverVisited = makeThreadFixture({
+      id: ThreadId.make("agg-historical-never-visited"),
+      runtime: null,
+      lastVisitedAt: null,
+      latestRun: historicalRun,
+    });
+    const legacyUntrackedDone = makeThreadFixture({
+      id: ThreadId.make("agg-legacy-untracked-done"),
+      runtime: null,
+      latestRun: completedRun,
+    });
+    const visitedDone = makeThreadFixture({
+      id: ThreadId.make("agg-visited-done"),
+      runtime: null,
+      lastVisitedAt: "2026-12-06T12:00:00.000Z",
+      latestRun: completedRun,
+    });
+    const unseenAfterVisit = makeThreadFixture({
+      id: ThreadId.make("agg-unseen-after-visit"),
+      runtime: null,
+      lastVisitedAt: "2026-12-06T11:00:00.000Z",
+      latestRun: completedRun,
+    });
+    const settledDone = makeThreadFixture({
+      id: ThreadId.make("agg-settled-done"),
+      runtime: null,
+      lastVisitedAt: "2026-12-06T11:00:00.000Z",
+      latestRun: completedRun,
+      settledOverride: "settled",
+      settledAt: "2026-12-06T11:50:00.000Z",
+    });
+
+    const untrackedSummary = summarizeThreadStatusesForAggregate([
+      historicalNeverVisited,
+      legacyUntrackedDone,
+      visitedDone,
+    ]);
+    expect(untrackedSummary.counts).toEqual({
+      needsInput: 0,
+      working: 0,
+      waiting: 0,
+      failed: 0,
+      done: 0,
+    });
+    expect(summarizeShowMoreStatus(untrackedSummary.counts).hasDone).toBe(false);
+
+    const unseenSummary = summarizeThreadStatusesForAggregate([
+      historicalNeverVisited,
+      legacyUntrackedDone,
+      unseenAfterVisit,
+    ]);
+    expect(unseenSummary.counts).toEqual({
+      needsInput: 0,
+      working: 0,
+      waiting: 0,
+      failed: 0,
+      done: 1,
+    });
+
+    const settledSummary = summarizeThreadStatusesForAggregate([settledDone]);
+    expect(settledSummary.counts).toEqual({
+      needsInput: 0,
+      working: 0,
+      waiting: 0,
+      failed: 0,
+      done: 0,
+    });
+    expect(settledSummary.memberStates).toEqual({});
+  });
 });
 
 function sumDashArray(dashArray: string): number {
@@ -427,32 +514,102 @@ describe("computeShowMoreSplitRing", () => {
 });
 
 describe("summarizeShowMoreStatus", () => {
-  it("maps live counts to split working/waiting ring geometry, separate needsInput, and tooltip items", () => {
+  it("maps hidden counts to needsInput, split working/waiting ring, failed, done, and tooltip items in aggregate order", () => {
     expect(summarizeShowMoreStatus({})).toMatchObject({
       hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: [],
+      slots: [],
       ring: { mode: "none", working: 0, waiting: 0, total: 0 },
       tooltipItems: [],
     });
 
-    // Failed and done alone produce no icon on Show more rows.
+    // Only done.
+    expect(summarizeShowMoreStatus({ done: 2 })).toMatchObject({
+      hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: true,
+      ringSegments: [],
+      slots: ["done"],
+      ring: { mode: "none", working: 0, waiting: 0, total: 0 },
+      tooltipItems: [{ kind: "done", count: 2 }],
+    });
+
+    // Only failed.
+    expect(summarizeShowMoreStatus({ failed: 2 })).toMatchObject({
+      hasNeedsInput: false,
+      hasFailed: true,
+      hasDone: false,
+      ringSegments: [],
+      slots: ["failed"],
+      ring: { mode: "none", working: 0, waiting: 0, total: 0 },
+      tooltipItems: [{ kind: "failed", count: 2 }],
+    });
+
+    // Failed and done follow aggregate order (failed before done).
     expect(summarizeShowMoreStatus({ failed: 2, done: 3 })).toMatchObject({
       hasNeedsInput: false,
+      hasFailed: true,
+      hasDone: true,
       ringSegments: [],
+      slots: ["failed", "done"],
       ring: { mode: "none", working: 0, waiting: 0, total: 0 },
-      tooltipItems: [],
+      tooltipItems: [
+        { kind: "failed", count: 2 },
+        { kind: "done", count: 3 },
+      ],
     });
 
-    // Single state: one solid-color dashed ring.
+    // Mixed working + done: ring first, then done check.
+    expect(summarizeShowMoreStatus({ working: 1, done: 2 })).toMatchObject({
+      hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: true,
+      ringSegments: ["working"],
+      slots: ["ring", "done"],
+      ring: { mode: "working", working: 1, waiting: 0, total: 1 },
+      tooltipItems: [
+        { kind: "working", count: 1 },
+        { kind: "done", count: 2 },
+      ],
+    });
+
+    // Full mix follows AGGREGATE_RING_ORDER: needsInput, working/waiting ring, failed, done.
+    expect(
+      summarizeShowMoreStatus({ needsInput: 1, working: 1, waiting: 1, failed: 1, done: 2 }),
+    ).toMatchObject({
+      hasNeedsInput: true,
+      hasFailed: true,
+      hasDone: true,
+      ringSegments: ["working", "waiting"],
+      slots: ["needsInput", "ring", "failed", "done"],
+      ring: { mode: "split", working: 1, waiting: 1, total: 2 },
+      tooltipItems: [
+        { kind: "working", count: 1 },
+        { kind: "waiting", count: 1 },
+        { kind: "needsInput", count: 1 },
+        { kind: "failed", count: 1 },
+        { kind: "done", count: 2 },
+      ],
+    });
+
+    // No done/failed cases stay unchanged.
     expect(summarizeShowMoreStatus({ working: 2 })).toMatchObject({
       hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: ["working"],
+      slots: ["ring"],
       ring: { mode: "working", working: 2, waiting: 0, total: 2 },
       tooltipItems: [{ kind: "working", count: 2 }],
     });
     expect(summarizeShowMoreStatus({ waiting: 2 })).toMatchObject({
       hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: ["waiting"],
+      slots: ["ring"],
       ring: { mode: "waiting", working: 0, waiting: 2, total: 2 },
       tooltipItems: [{ kind: "waiting", count: 2 }],
     });
@@ -460,7 +617,10 @@ describe("summarizeShowMoreStatus", () => {
     // Both working and waiting merge into one proportional split ring.
     expect(summarizeShowMoreStatus({ working: 3, waiting: 2 })).toMatchObject({
       hasNeedsInput: false,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: ["working", "waiting"],
+      slots: ["ring"],
       ring: { mode: "split", working: 3, waiting: 2, total: 5 },
       tooltipItems: [
         { kind: "working", count: 3 },
@@ -471,7 +631,10 @@ describe("summarizeShowMoreStatus", () => {
     // Needs-input stays a separate amber icon; all counts appear in tooltip items.
     expect(summarizeShowMoreStatus({ working: 2, waiting: 1, needsInput: 1 })).toMatchObject({
       hasNeedsInput: true,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: ["working", "waiting"],
+      slots: ["needsInput", "ring"],
       ring: { mode: "split", working: 2, waiting: 1, total: 3 },
       tooltipItems: [
         { kind: "working", count: 2 },
@@ -483,7 +646,10 @@ describe("summarizeShowMoreStatus", () => {
     // Needs-input only produces no dashed ring.
     expect(summarizeShowMoreStatus({ needsInput: 1 })).toMatchObject({
       hasNeedsInput: true,
+      hasFailed: false,
+      hasDone: false,
       ringSegments: [],
+      slots: ["needsInput"],
       ring: { mode: "none", working: 0, waiting: 0, total: 0 },
       tooltipItems: [{ kind: "needsInput", count: 1 }],
     });

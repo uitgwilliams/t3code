@@ -192,12 +192,12 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   await expect.element(screen.getByText("Project thread 0")).not.toBeInTheDocument();
   await expect.element(screen.getByText("Finished worker")).not.toBeInTheDocument();
 
-  // "Show 5 more" row displays one combined live ring (1 working, 1 waiting), not hidden done/idle rows.
+  // "Show 5 more" row displays the combined live ring (1 working, 1 waiting) plus the hidden done check.
   // The button exposes counts via one persistent aria-describedby target both while closed and open.
   const moreButton = screen.getByRole("button", { name: "Show 5 more", exact: true });
   await expect.element(moreButton).toBeVisible();
   expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
-  await expect.element(moreButton).toHaveAccessibleDescription("1 working, 1 waiting");
+  await expect.element(moreButton).toHaveAccessibleDescription("1 working, 1 waiting, 1 done");
   expect(
     (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
   ).toHaveLength(1);
@@ -213,7 +213,12 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   expect(waitingArc?.getAttribute("class")).toContain("text-muted-foreground");
   expect(workingArc?.getAttribute("stroke-dasharray")).toBeTruthy();
   expect(waitingArc?.getAttribute("stroke-dasharray")).toBeTruthy();
+  const doneIcon = moreRings.element().querySelector("[data-show-more-done]");
+  expect(doneIcon).not.toBeNull();
+  expect(doneIcon?.getAttribute("class")).toContain("text-success-foreground");
+  expect([...moreRings.element().children]).toEqual([splitRing, doneIcon]);
   expect(moreRings.element().querySelector("[data-show-more-needs-input]")).toBeNull();
+  expect(moreRings.element().querySelector("[data-show-more-failed]")).toBeNull();
 
   // Tabbing to the "Show 5 more" button opens the count tooltip without adding a second description.
   (toggle.element() as HTMLElement).focus();
@@ -221,8 +226,8 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   expect(document.activeElement).toBe(moreButton.element());
   await expect
     .poll(() => document.querySelector('[data-slot="tooltip-popup"]')?.textContent)
-    .toBe("1 working, 1 waiting");
-  await expect.element(moreButton).toHaveAccessibleDescription("1 working, 1 waiting");
+    .toBe("1 working, 1 waiting, 1 done");
+  await expect.element(moreButton).toHaveAccessibleDescription("1 working, 1 waiting, 1 done");
   expect(
     (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
   ).toHaveLength(1);

@@ -8,7 +8,10 @@ import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
-import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
+import {
+  effectiveSnoozed,
+  hasUnseenRunFailure,
+} from "@t3tools/client-runtime/state/thread-settled";
 import {
   resolveSettledThreadTimestamp,
   resolveThreadActivityTimestamp,
@@ -23,7 +26,11 @@ import {
   workerDelegationParentRef,
 } from "@t3tools/client-runtime/state/threads";
 import { sidebarInputSignatures } from "./sidebarInputFlash.logic";
-import { resolveSidebarThreadStatus } from "../Sidebar.logic";
+import {
+  hasUnseenCompletion,
+  resolveSidebarThreadStatus,
+  resolveThreadLastVisitedAt,
+} from "../Sidebar.logic";
 import {
   aggregateMemberState,
   type AggregateRingMemberState,
@@ -73,6 +80,8 @@ export interface LeadHubHiddenLiveCounts {
   readonly needsInput: number;
   readonly working: number;
   readonly waiting: number;
+  readonly failed: number;
+  readonly done: number;
 }
 
 type LeadHubRow =
@@ -456,29 +465,83 @@ function summarizeLeadHubStates(
   return { counts, memberStates, inputSignatures, viewedChildSignatures };
 }
 
-function summarizeHiddenLiveRows(rows: readonly LeadHubRow[]): LeadHubHiddenLiveCounts {
+function summarizeHiddenLiveRows(
+  rows: readonly LeadHubRow[],
+  localLastVisitedAtById?: Readonly<Record<string, string | undefined>>,
+): LeadHubHiddenLiveCounts {
   let needsInput = 0;
   let working = 0;
   let waiting = 0;
+  let failed = 0;
+  let done = 0;
 
-  const recordThread = (thread: LeadThread) => {
+  const recordThread = (
+    thread: LeadThread,
+    options: { readonly countTerminal: boolean; readonly projectThread: boolean },
+  ) => {
     if (thread.settledOverride === "settled") return;
     const state = aggregateMemberState(thread);
-    if (state === "needsInput") needsInput += 1;
-    else if (state === "working") working += 1;
-    else if (state === "waiting") waiting += 1;
+    switch (state) {
+      case "needsInput":
+        needsInput += 1;
+        break;
+      case "working":
+        working += 1;
+        break;
+      case "waiting":
+        waiting += 1;
+        break;
+      case "failed":
+        if (!options.countTerminal) break;
+        if (options.projectThread) {
+          const visited = {
+            ...thread,
+            lastVisitedAt: resolveThreadLastVisitedAt(
+              thread.lastVisitedAt,
+              localLastVisitedAtById?.[projectLeadThreadKey(thread)],
+            ),
+          };
+          if (thread.latestRun?.status !== "failed" || hasUnseenRunFailure(visited)) {
+            failed += 1;
+          }
+        } else {
+          failed += 1;
+        }
+        break;
+      case "completed": {
+        if (!options.countTerminal) break;
+        const lastVisitedAt = resolveThreadLastVisitedAt(
+          thread.lastVisitedAt,
+          localLastVisitedAtById?.[projectLeadThreadKey(thread)],
+        );
+        if (options.projectThread) {
+          if (hasUnseenCompletion({ ...thread, lastVisitedAt })) done += 1;
+        } else if (
+          lastVisitedAt === undefined ||
+          hasUnseenCompletion({ ...thread, lastVisitedAt })
+        ) {
+          done += 1;
+        }
+        break;
+      }
+    }
   };
   const visitChildren = (nodes: readonly LeadSubagentNode[]) => {
     for (const node of nodes) {
-      recordThread(node.thread);
+      recordThread(node.thread, { countTerminal: node.kind === "worker", projectThread: false });
       visitChildren(node.children);
     }
   };
   for (const row of rows) {
-    recordThread(row.thread);
-    visitChildren(row.type === "subagent" ? row.children : row.subagents);
+    if (row.type === "subagent") {
+      recordThread(row.thread, { countTerminal: row.kind === "worker", projectThread: false });
+      visitChildren(row.children);
+    } else {
+      recordThread(row.thread, { countTerminal: true, projectThread: true });
+      visitChildren(row.subagents);
+    }
   }
-  return { needsInput, working, waiting };
+  return { needsInput, working, waiting, failed, done };
 }
 
 export function visibleLeadHub(
@@ -495,6 +558,7 @@ export function visibleLeadHub(
     readonly now: string;
     readonly retentionMs?: number;
     readonly previewCount?: number;
+    readonly localLastVisitedAtById?: Readonly<Record<string, string | undefined>>;
   },
 ): VisibleLeadHub {
   const nowMs = Date.parse(input.now);
@@ -527,7 +591,13 @@ export function visibleLeadHub(
 
   let visibleRows: LeadHubRow[];
   let hiddenCount = 0;
-  let hiddenLiveCounts: LeadHubHiddenLiveCounts = { needsInput: 0, working: 0, waiting: 0 };
+  let hiddenLiveCounts: LeadHubHiddenLiveCounts = {
+    needsInput: 0,
+    working: 0,
+    waiting: 0,
+    failed: 0,
+    done: 0,
+  };
   let canShowLess = false;
 
   if (input.expanded) {
@@ -571,7 +641,7 @@ export function visibleLeadHub(
       visibleRows = input.showAll || omittedCount === 0 ? sorted : cappedVisible;
       hiddenCount = input.showAll ? 0 : omittedCount;
       if (!input.showAll && omittedCount > 0) {
-        hiddenLiveCounts = summarizeHiddenLiveRows(omitted);
+        hiddenLiveCounts = summarizeHiddenLiveRows(omitted, input.localLastVisitedAtById);
       }
       canShowLess = input.showAll && omittedCount > 0;
     }
