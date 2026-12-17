@@ -5455,8 +5455,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     type="button"
                                     aria-expanded={inactivePmExpanded}
                                     onClick={toggleInactivePm}
-                                    style={{ letterSpacing: "0.06em" }}
-                                    className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs font-semibold uppercase text-sidebar-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+                                    className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs font-semibold text-sidebar-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
                                   >
                                     <ChevronDownIcon
                                       aria-hidden
@@ -5465,7 +5464,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                         !inactivePmExpanded && "-rotate-90",
                                       )}
                                     />
-                                    <span className="min-w-0 flex-1 truncate">
+                                    <span
+                                      style={{ letterSpacing: "0.06em" }}
+                                      className="min-w-0 flex-1 truncate uppercase"
+                                    >
                                       {gt`Inactive · ${{ count: inactivePmThreads.length }}`}
                                     </span>
                                     {!inactivePmExpanded && (
