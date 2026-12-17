@@ -1,6 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { DEFAULT_SCHEDULE, scheduleDraftForTask, scheduleFromDraft } from "./scheduledTaskForm.ts";
+import "../../platform/intlPolyfills.ts";
+import { applyLanguage, m } from "../../i18n/messages.ts";
+import {
+  DEFAULT_SCHEDULE,
+  modelRouteErrorLabel,
+  scheduleDraftForTask,
+  scheduleFromDraft,
+} from "./scheduledTaskForm.ts";
 
 describe("scheduleDraftForTask", () => {
   it("opens legacy sub-minute schedules at the writable minimum", () => {
@@ -105,4 +112,28 @@ it("rejects dedupe keys without valid request placeholders", () => {
   expect(
     scheduleFromDraft({ ...DEFAULT_SCHEDULE, mode: "webhook", coalesceKey: "{{body.bad" }),
   ).toBeNull();
+});
+
+describe("modelRouteErrorLabel", () => {
+  it("maps strict model-route hold reason codes to translated labels and keeps other errors", async () => {
+    try {
+      await applyLanguage("en", []);
+      expect(modelRouteErrorLabel("coordinator_hold", m)).toBe("Waiting for coordinator");
+      expect(modelRouteErrorLabel("resolver_unconfigured", m)).toBe("Model router not configured");
+      expect(modelRouteErrorLabel("resolver_failed", m)).toBe("Model router failed");
+      expect(modelRouteErrorLabel("resolver_timeout", m)).toBe("Model router timed out");
+      expect(modelRouteErrorLabel("resolver_invalid_output", m)).toBe(
+        "Invalid model router output",
+      );
+      expect(modelRouteErrorLabel("target_unverifiable", m)).toBe("Target model unavailable");
+      expect(modelRouteErrorLabel("Thread was deleted.", m)).toBe("Thread was deleted.");
+
+      await applyLanguage("de", []);
+      expect(modelRouteErrorLabel("resolver_timeout", m)).toBe(
+        "Zeitüberschreitung beim Modell-Router",
+      );
+    } finally {
+      await applyLanguage("en", []);
+    }
+  });
 });

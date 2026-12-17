@@ -9,6 +9,7 @@ import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-ti
 import {
   isWebhookDedupeTemplate,
   type ScheduledTask,
+  type ScheduledTaskModelRouteHoldReason,
   type ScheduledTaskUpsertSchedule,
   type ScheduledTaskWebhookSignature,
 } from "@t3tools/contracts";
@@ -352,4 +353,18 @@ export function formatNextScheduledTaskRun(
     ...(next.getFullYear() !== current.getFullYear() ? { year: "numeric" as const } : {}),
   });
   return resolve(msg`Next run ${{ date }} at ${{ time }}`);
+}
+
+const MODEL_ROUTE_HOLD_REASON_LABELS: Record<ScheduledTaskModelRouteHoldReason, string> = {
+  coordinator_hold: msg("Waiting for coordinator"),
+  resolver_unconfigured: msg("Model router not configured"),
+  resolver_failed: msg("Model router failed"),
+  resolver_timeout: msg("Model router timed out"),
+  resolver_invalid_output: msg("Invalid model router output"),
+  target_unverifiable: msg("Target model unavailable"),
+};
+
+export function modelRouteErrorLabel(error: string, resolve: MessageResolver): string {
+  if (!Object.hasOwn(MODEL_ROUTE_HOLD_REASON_LABELS, error)) return error;
+  return resolve(MODEL_ROUTE_HOLD_REASON_LABELS[error as ScheduledTaskModelRouteHoldReason]);
 }

@@ -81,6 +81,7 @@ import {
   formatNextScheduledTaskRun,
   formatRunAtDate,
   formatRunAtTime,
+  modelRouteErrorLabel,
   parseIntervalMinutes,
   scheduleFromDraft,
   type ScheduleDraft,
@@ -233,7 +234,7 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
             ) : null}
             {task.lastRunError ? (
               <Text fontSize={14} color={theme.danger} numberOfLines={2}>
-                {m(msg`Last run failed: ${{ error: task.lastRunError }}`)}
+                {m(msg`Last run failed: ${{ error: modelRouteErrorLabel(task.lastRunError, m) }}`)}
               </Text>
             ) : null}
           </Pressable>
