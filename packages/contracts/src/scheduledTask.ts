@@ -37,10 +37,10 @@ const ScheduledTaskFixedTimeSchedule = Schema.Struct({
   weekdays: Schema.optional(
     Schema.Array(
       Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 6 })).annotate({
-        description: "Weekday: 0=Sun..6=Sat.",
+        description: "0=Sun..6=Sat.",
       }),
     ).annotate({
-      description: "Default: every day.",
+      description: "Default: daily.",
     }),
   ),
 });
@@ -79,7 +79,7 @@ const ScheduledTaskWebhookSignatureFields = {
   }),
   encoding: Schema.Literals(["hex", "base64"]),
   prefix: Schema.String.annotate({
-    description: "Digest prefix, e.g. 'sha256='; '' for none.",
+    description: "Prefix, e.g. 'sha256='; '' none.",
   }),
 };
 
@@ -126,7 +126,7 @@ const ScheduledTaskWebhookDedupe = Schema.Struct({
     Schema.Int.check(Schema.isBetween({ minimum: 10, maximum: 3600 })),
   ),
 }).annotate({
-  description: "Templates e.g. {{body.id}}. Window s, default 120.",
+  description: "Templates e.g. {{body.id}}. Window 120s.",
 });
 
 export const MAX_WEBHOOK_FILTERS = 16;
@@ -165,7 +165,7 @@ export type ScheduledTaskWebhookFilterOp = ScheduledTaskWebhookFilter["op"];
 const ScheduledTaskWebhookFilters = Schema.Array(ScheduledTaskWebhookFilter)
   .check(Schema.isMaxLength(MAX_WEBHOOK_FILTERS))
   .annotate({
-    description: "All match, max 16. Omit: keep; []: clear.",
+    description: "All match. Omit: keep; []: clear.",
   });
 
 const ScheduledTaskWebhookSchedule = Schema.Struct({
@@ -185,7 +185,7 @@ const ScheduledTaskUpsertWebhookSchedule = Schema.Struct({
       Schema.Struct({
         ...ScheduledTaskWebhookSignatureFields,
         secret: Schema.optional(TrimmedNonEmptyString).annotate({
-          description: "Default: stored secret.",
+          description: "Default: saved.",
         }),
         secretRef: Schema.optional(SecretRef).annotate({
           description: "From request_secret (instead of secret); spent on save.",
@@ -261,7 +261,8 @@ export const ScheduledTaskModelRoute = Schema.Struct({
   role: TrimmedNonEmptyString,
   class: Schema.optional(TrimmedNonEmptyString),
   strict: Schema.optional(Schema.Boolean).annotate({
-    description: "Hold if route fails. Default: false.",
+    description:
+      "Require exact target (no fallback); resolver errors fail, holds defer. Default: false.",
   }),
 });
 export type ScheduledTaskModelRoute = typeof ScheduledTaskModelRoute.Type;
@@ -402,6 +403,7 @@ export const ScheduledTaskWebhookDeliverySummary = Schema.Struct({
   outcome: Schema.Union([ScheduledTaskWebhookDeliveryOutcome, Schema.String]),
   signatureVerified: Schema.Boolean,
   pendingWindow: Schema.optional(Schema.Boolean),
+  held: Schema.optional(Schema.Boolean),
   missingFields: Schema.Array(Schema.String),
   error: Schema.NullOr(Schema.String),
 });
