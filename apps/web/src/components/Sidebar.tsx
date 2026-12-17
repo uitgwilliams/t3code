@@ -356,6 +356,7 @@ import {
   SidebarProjectFolderHeader,
   sidebarFolderRowId,
 } from "./sidebar/SidebarProjectFolderHeader";
+import { shouldShowFolderHeaderRule } from "./sidebar/sidebarFolderHeader.logic";
 import {
   createSidebarWidthStore,
   SidebarMeasuredWidthProvider,
@@ -4913,6 +4914,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           />
                         );
                       };
+                      const showFolderHeaderRule =
+                        projectFolders !== null &&
+                        shouldShowFolderHeaderRule(projectFolders.map((folder) => folder.group));
                       const renderFolders = (
                         section: ReturnType<typeof sidebarFolderSection>,
                         options?: { firstGroup?: boolean },
@@ -4974,6 +4978,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               group={folder.group}
                               collapsed={folder.collapsed}
                               isFirst={isFirstFolder}
+                              showRule={showFolderHeaderRule}
                               allThreads={folder.allThreads}
                               hosts={hosts}
                               leadMissing={folder.group.memberProjects.some((project) =>
