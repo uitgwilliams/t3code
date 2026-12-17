@@ -749,30 +749,13 @@ export const layer = Layer.effect(
     const webhookFilteredLogWindows = yield* Ref.make<
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
-    type PendingRunRecovery =
-      | { readonly trigger: "scheduled"; readonly startedAt: string }
-      | {
-          readonly trigger: "manual";
-          readonly startedAt: string;
-          readonly preserveNextRunAt: boolean;
-        };
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
-    const interruptedTimers = yield* Ref.make<ReadonlyMap<ScheduledTaskId, PendingRunRecovery>>(
-      new Map(),
-    );
+    const interruptedTimers = yield* Ref.make<
+      ReadonlyMap<ScheduledTaskId, { readonly startedAt: string }>
+    >(new Map());
     const recoveringTimers = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const resumeTimerOnPoll = (id: ScheduledTaskId, startedAt: string) =>
-      Ref.update(interruptedTimers, (entries) =>
-        new Map(entries).set(id, { trigger: "scheduled", startedAt }),
-      );
-    const resumeManualOnPoll = (
-      id: ScheduledTaskId,
-      startedAt: string,
-      preserveNextRunAt: boolean,
-    ) =>
-      Ref.update(interruptedTimers, (entries) =>
-        new Map(entries).set(id, { trigger: "manual", startedAt, preserveNextRunAt }),
-      );
+      Ref.update(interruptedTimers, (entries) => new Map(entries).set(id, { startedAt }));
     const clearPendingRecovery = (id: ScheduledTaskId) =>
       Ref.update(interruptedTimers, (entries) => {
         if (!entries.has(id)) return entries;
@@ -1225,7 +1208,7 @@ export const layer = Layer.effect(
           readonly messageId: MessageId;
         } | null;
         readonly webhookDeliveryId: string | null;
-        readonly strictTimerMode?: "require" | "forbid";
+        readonly strictTimerMode?: "require";
       }) {
         const modelRouteJson =
           input.routeResolution.modelRoute === null
@@ -1258,11 +1241,7 @@ export const layer = Layer.effect(
               input.strictTimerMode === "require"
                 ? sql`AND json_valid(last_run_model_route_json)
             AND json_extract(last_run_model_route_json, '$._strictTimer.version') = 1`
-                : input.strictTimerMode === "forbid"
-                  ? sql`AND (last_run_model_route_json IS NULL
-              OR NOT json_valid(last_run_model_route_json)
-              OR json_extract(last_run_model_route_json, '$._strictTimer.version') IS NULL)`
-                  : sql``
+                : sql``
             }
           RETURNING task_id
         `;
@@ -1710,7 +1689,7 @@ export const layer = Layer.effect(
         readonly moved?: boolean;
       },
       nextOccurrence: (task: ScheduledTask, now: DateTime.Zoned) => string | null = nextRunAfterRun,
-      strictTimerMode?: "require" | "forbid",
+      strictTimerMode?: "require",
     ) {
       const { fireKey, trigger, messageId, deliveryId } = occurrence;
       const { threadId, routeResolution } = outcome;
@@ -3010,9 +2989,7 @@ export const layer = Layer.effect(
           stampedTimer
             ? resumeTimerOnPoll(task.id, startedAtIso)
             : reconcileOnError
-              ? trigger === "manual"
-                ? resumeManualOnPoll(task.id, startedAtIso, preserveManualHoldNextRunAt)
-                : Effect.void
+              ? Effect.void
               : releaseStuckRun(
                   task,
                   startedAtIso,
@@ -3056,69 +3033,19 @@ export const layer = Layer.effect(
     });
 
     const recoverInterruptedTimer = Effect.fn("ScheduledTaskService.recoverInterruptedTimer")(
-      function* (id: ScheduledTaskId, pending: PendingRunRecovery) {
+      function* (id: ScheduledTaskId, startedAtIso: string) {
         const [row] = yield* getRows(id);
         if (
           row === undefined ||
           row.last_run_status !== "running" ||
           row.last_run_at === null ||
           row.last_run_model_route_json === null ||
-          row.last_run_at !== pending.startedAt
+          row.last_run_at !== startedAtIso
         )
           return true;
         const stored = decodeTimerRoute(row.last_run_model_route_json);
         const startedAt = DateTime.make(row.last_run_at);
-        if (Option.isNone(startedAt)) return true;
-        if (pending.trigger === "manual") {
-          if (Option.isSome(stored) || row.last_run_webhook_delivery_id !== null) return true;
-          const route = yield* decodeModelRouteJson(row.last_run_model_route_json).pipe(
-            Effect.option,
-          );
-          if (Option.isNone(route) || route.value.strict !== true) return true;
-          const task = yield* decodeRow(row);
-          const occurrence = occurrenceIdentity(id, startedAt.value, "manual");
-          const nextOccurrence = pending.preserveNextRunAt
-            ? (source: ScheduledTask) => (source.enabled ? source.nextRunAt : null)
-            : nextRunAfterRun;
-          const accepted = yield* findAcceptedOccurrence(occurrence, route.value);
-          if (accepted !== null) {
-            if (task.threadId === null && scheduledTaskThreadMode(task) !== "new_thread") {
-              yield* bindThread(task, accepted.threadId);
-            }
-            const { written, runRowId } = yield* finishOccurrence(
-              task,
-              occurrence,
-              row.last_run_at,
-              accepted,
-              nextOccurrence,
-              "forbid",
-            );
-            if (written) {
-              yield* watchRunOutcome(
-                id,
-                row.last_run_at,
-                accepted.threadId,
-                occurrence.messageId,
-                runRowId,
-              );
-            }
-            return true;
-          }
-          yield* finishOccurrence(
-            task,
-            occurrence,
-            row.last_run_at,
-            {
-              threadId: null,
-              lastRunError: TIMER_RECOVERY_UNVERIFIED,
-              routeResolution: { ...NO_MODEL_ROUTE_RESOLUTION, modelRoute: route.value },
-            },
-            nextOccurrence,
-            "forbid",
-          );
-          return true;
-        }
-        if (Option.isNone(stored)) return true;
+        if (Option.isNone(stored) || Option.isNone(startedAt)) return true;
         const { _strictTimer: attempt, ...route } = stored.value;
         const task = yield* decodeRow(row);
         const now = yield* localNow;
@@ -3251,7 +3178,7 @@ export const layer = Layer.effect(
               ),
               (reserved) =>
                 reserved
-                  ? recoverInterruptedTimer(id, pending).pipe(
+                  ? recoverInterruptedTimer(id, pending.startedAt).pipe(
                       Effect.catch((cause) =>
                         Effect.logWarning("Could not reconcile scheduled dispatch", {
                           taskId: id,

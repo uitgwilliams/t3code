@@ -6075,419 +6075,7 @@ it.effect(
 );
 
 it.effect(
-  "reconciles an accepted manual strict dispatch on poll when finishOccurrence fails transiently",
-  () =>
-    Effect.gen(function* () {
-      const startMillis = Date.parse("2026-07-02T12:00:00.000Z");
-      const sql = yield* SqlClient.SqlClient;
-      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
-      const tick = yield* Ref.make(Effect.void);
-      const sends: Array<
-        Parameters<ThreadManagementService.ThreadManagementService["Service"]["sendToThread"]>[0]
-      > = [];
-
-      const spawner = Layer.succeed(
-        ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make((command) => {
-          if (command._tag !== "StandardCommand") {
-            return Effect.die("Expected StandardCommand");
-          }
-          const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
-          const taskArg = args[args.indexOf("--scheduled-task") + 1];
-          const runArg = args[args.indexOf("--run") + 1];
-          const roleArg = args[args.indexOf("--role") + 1];
-          return Effect.succeed(
-            ChildProcessSpawner.makeHandle({
-              pid: ChildProcessSpawner.ProcessId(106),
-              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-              exitStatus: Effect.die("unused"),
-              isRunning: Effect.succeed(false),
-              kill: () => Effect.void,
-              unref: Effect.die("unused"),
-              stdin: null as never,
-              stdout: Stream.succeed(
-                new TextEncoder().encode(
-                  JSON.stringify({
-                    action: "run",
-                    allow: true,
-                    ok: true,
-                    scheduled_task: taskArg,
-                    run: runArg,
-                    role: roleArg,
-                    target: {
-                      providerInstanceId: exactSelection.instanceId,
-                      model: exactSelection.model,
-                      options: exactSelection.options,
-                    },
-                  }),
-                ),
-              ),
-              stderr: Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => null as never,
-              getOutputFd: () => Stream.empty,
-            }),
-          );
-        }),
-      );
-
-      const serviceLayer = ScheduledTaskService.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            NodeCrypto.layer,
-            ManagedPolicy.layerTest(),
-            ServerSettings.layerTest({
-              scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
-            }),
-            Layer.mock(ProviderRegistry.ProviderRegistry)({
-              getProviders: Effect.succeed(providersWithExactModel),
-            }),
-            spawner,
-            Layer.mock(Scheduler.Scheduler)({
-              register: (name, work) =>
-                name !== "scheduled-tasks"
-                  ? Effect.void
-                  : Effect.context<Effect.Services<typeof work>>().pipe(
-                      Effect.flatMap((context) =>
-                        Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
-                      ),
-                    ),
-            }),
-            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-              namedProjectsRoot: "/projects",
-              isScratchProject: () => Effect.succeed(false),
-            }),
-            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-              isNonGitProject: () => Effect.succeed(false),
-            }),
-            Layer.mock(ThreadManagementService.ThreadManagementService)({
-              getThreadShell: (threadId) =>
-                Effect.succeed({
-                  id: threadId,
-                  projectId,
-                  archivedAt: null,
-                  deletedAt: null,
-                } as never),
-              getThreadRecords: () => Effect.succeed({ runs: [], providerThreads: [] } as never),
-              getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
-              sendToThread: (input) =>
-                Effect.gen(function* () {
-                  sends.push(input);
-                  yield* receipts
-                    .insertIfAbsent({
-                      commandId: input.commandId,
-                      threadId: input.threadId,
-                      commandType: "message.dispatch",
-                      status: "accepted",
-                      error: null,
-                      acceptedAt: yield* DateTime.now,
-                      resultSequence: 1,
-                    })
-                    .pipe(Effect.orDie);
-                  return {} as never;
-                }),
-            }),
-            Layer.mock(SecretRequests.SecretRequests)({}),
-          ),
-        ),
-        Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
-      );
-
-      yield* TestClock.setTime(startMillis);
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const { task } = yield* service.upsert(
-          yield* makeBaseTaskInput({
-            title: "Manual strict reconcile task",
-            threadId: reportHolderId,
-            threadMode: "continue",
-            schedule: { type: "interval", everyMs: 60_000 },
-            modelRoute: { role: "orchestrator", strict: true },
-          }),
-        );
-
-        // Fail finishOccurrence transiently after sendToThread accepts the dispatch.
-        yield* sql`
-          CREATE TEMP TRIGGER fail_manual_finish_once
-          BEFORE INSERT ON scheduled_task_runs
-          BEGIN
-            SELECT RAISE(ABORT, 'synthetic completion failure');
-          END
-        `;
-        const err = yield* service.runNow({ id: task.id }).pipe(Effect.flip);
-        expect(err.message).toBe("Could not record schedule task run.");
-        expect(sends).toHaveLength(1);
-        expect((yield* service.find(task.id))?.lastRunStatus).toBe("running");
-
-        // Clear the transient SQL error and run a scheduler poll (no restart).
-        yield* sql`DROP TRIGGER temp.fail_manual_finish_once`;
-        yield* yield* Ref.get(tick);
-
-        const recovered = yield* service.findSettled(task.id);
-        expect(recovered?.lastRunStatus).toBe("succeeded");
-        expect(recovered?.runCount).toBe(1);
-        expect(sends).toHaveLength(1);
-        const { runs } = yield* service.listRuns({ id: task.id });
-        expect(runs).toHaveLength(1);
-        expect(runs[0]?.trigger).toBe("manual");
-        expect(runs[0]?.status).toBe("succeeded");
-      }).pipe(Effect.provide(serviceLayer));
-    }).pipe(
-      Effect.provide(
-        CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
-      ),
-    ),
-);
-
-it.effect(
-  "does not let pending manual recovery clobber a webhook delivery started before the poll",
-  () =>
-    Effect.gen(function* () {
-      const startMillis = Date.parse("2026-07-02T12:00:00.000Z");
-      const sql = yield* SqlClient.SqlClient;
-      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
-      const tick = yield* Ref.make(Effect.void);
-      const sends: Array<
-        Parameters<ThreadManagementService.ThreadManagementService["Service"]["sendToThread"]>[0]
-      > = [];
-      let gate: {
-        readonly started: Deferred.Deferred<void>;
-        readonly release: Deferred.Deferred<void>;
-      } | null = null;
-
-      const spawner = Layer.succeed(
-        ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make((command) =>
-          Effect.gen(function* () {
-            if (command._tag !== "StandardCommand") {
-              return yield* Effect.die("Expected StandardCommand");
-            }
-            const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
-            const taskArg = args[args.indexOf("--scheduled-task") + 1];
-            const runArg = args[args.indexOf("--run") + 1];
-            const roleArg = args[args.indexOf("--role") + 1];
-            if (gate !== null) {
-              const activeGate = gate;
-              gate = null;
-              yield* Deferred.succeed(activeGate.started, undefined);
-              yield* Deferred.await(activeGate.release);
-            }
-            return ChildProcessSpawner.makeHandle({
-              pid: ChildProcessSpawner.ProcessId(109),
-              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-              exitStatus: Effect.die("unused"),
-              isRunning: Effect.succeed(false),
-              kill: () => Effect.void,
-              unref: Effect.die("unused"),
-              stdin: null as never,
-              stdout: Stream.succeed(
-                new TextEncoder().encode(
-                  JSON.stringify({
-                    action: "run",
-                    allow: true,
-                    ok: true,
-                    scheduled_task: taskArg,
-                    run: runArg,
-                    role: roleArg,
-                    target: {
-                      providerInstanceId: exactSelection.instanceId,
-                      model: exactSelection.model,
-                      options: exactSelection.options,
-                    },
-                  }),
-                ),
-              ),
-              stderr: Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => null as never,
-              getOutputFd: () => Stream.empty,
-            });
-          }),
-        ),
-      );
-
-      const serviceLayer = ScheduledTaskService.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            NodeCrypto.layer,
-            ManagedPolicy.layerTest(),
-            ServerSettings.layerTest({
-              scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
-            }),
-            Layer.mock(ProviderRegistry.ProviderRegistry)({
-              getProviders: Effect.succeed(providersWithExactModel),
-            }),
-            spawner,
-            Layer.mock(Scheduler.Scheduler)({
-              register: (name, work) =>
-                name !== "scheduled-tasks"
-                  ? Effect.void
-                  : Effect.context<Effect.Services<typeof work>>().pipe(
-                      Effect.flatMap((context) =>
-                        Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
-                      ),
-                    ),
-            }),
-            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-              namedProjectsRoot: "/projects",
-              isScratchProject: () => Effect.succeed(false),
-            }),
-            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-              isNonGitProject: () => Effect.succeed(false),
-            }),
-            Layer.mock(ThreadManagementService.ThreadManagementService)({
-              getThreadShell: (threadId) =>
-                Effect.succeed({
-                  id: threadId,
-                  projectId,
-                  archivedAt: null,
-                  deletedAt: null,
-                } as never),
-              getThreadRecords: () => Effect.succeed({ runs: [], providerThreads: [] } as never),
-              getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
-              sendToThread: (input) =>
-                Effect.gen(function* () {
-                  sends.push(input);
-                  yield* receipts
-                    .insertIfAbsent({
-                      commandId: input.commandId,
-                      threadId: input.threadId,
-                      commandType: "message.dispatch",
-                      status: "accepted",
-                      error: null,
-                      acceptedAt: yield* DateTime.now,
-                      resultSequence: 1,
-                    })
-                    .pipe(Effect.orDie);
-                  return {} as never;
-                }),
-            }),
-            Layer.mock(SecretRequests.SecretRequests)({}),
-          ),
-        ),
-        Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
-      );
-
-      yield* TestClock.setTime(startMillis);
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const { task } = yield* service.upsert(
-          yield* makeBaseTaskInput({
-            title: "Manual then webhook strict task",
-            threadId: reportHolderId,
-            threadMode: "continue",
-            schedule: { type: "interval", everyMs: 60_000 },
-            modelRoute: { role: "orchestrator", strict: true },
-          }),
-        );
-
-        // Fail finishOccurrence transiently after sendToThread accepts the manual dispatch,
-        // queuing manual recovery on the next scheduler poll.
-        yield* sql`
-          CREATE TEMP TRIGGER fail_manual_finish_before_webhook
-          BEFORE INSERT ON scheduled_task_runs
-          BEGIN
-            SELECT RAISE(ABORT, 'synthetic completion failure');
-          END
-        `;
-        const err = yield* service.runNow({ id: task.id }).pipe(Effect.flip);
-        expect(err.message).toBe("Could not record schedule task run.");
-        expect(sends).toHaveLength(1);
-        yield* sql`DROP TRIGGER temp.fail_manual_finish_before_webhook`;
-
-        // Before the poll runs, switch the task to webhook and start a strict webhook delivery.
-        const { task: webhookTask } = yield* service.upsert(
-          yield* makeBaseTaskInput({
-            id: task.id,
-            title: "Manual then webhook strict task",
-            threadId: reportHolderId,
-            threadMode: "continue",
-            schedule: { type: "webhook", signature: null, maxDeliveryAgeMinutes: null },
-            modelRoute: { role: "orchestrator", strict: true },
-          }),
-        );
-        expect(webhookTask.webhook).toBeDefined();
-
-        const webhookGate = {
-          started: yield* Deferred.make<void>(),
-          release: yield* Deferred.make<void>(),
-        };
-        gate = webhookGate;
-        yield* TestClock.setTime(startMillis + 5_000);
-        const webhookDeliveryDone = yield* Deferred.make<void>();
-        const webhookDeliveryTracer = Tracer.make({
-          span: (options) => {
-            const span = new Tracer.NativeSpan(options);
-            const end = span.end.bind(span);
-            span.end = (...args) => {
-              end(...args);
-              if (span.name === "ScheduledTaskService.runWebhookDelivery") {
-                Deferred.doneUnsafe(webhookDeliveryDone, Effect.void);
-              }
-            };
-            return span;
-          },
-        });
-        const received = yield* service
-          .triggerWebhook({
-            hookId: webhookTask.id,
-            token: webhookTask.webhook!.path.split("/").at(-1)!,
-            method: "POST",
-            path: webhookTask.webhook!.path,
-            query: "",
-            headers: { "content-type": "application/json" },
-            body: new TextEncoder().encode("{}"),
-            bodyText: "{}",
-            relayDeliveryId: "webhook-before-poll",
-          })
-          .pipe(Effect.withTracer(webhookDeliveryTracer));
-        expect(received).toMatchObject({ outcome: "accepted" });
-        yield* Deferred.await(webhookGate.started);
-
-        // Run the scheduler poll while the webhook delivery is in flight and wait for
-        // recoverInterruptedTimer to finish before releasing the webhook delivery.
-        const recoveryDone = yield* Deferred.make<void>();
-        const recoveryTracer = Tracer.make({
-          span: (options) => {
-            const span = new Tracer.NativeSpan(options);
-            const end = span.end.bind(span);
-            span.end = (...args) => {
-              end(...args);
-              if (span.name === "ScheduledTaskService.recoverInterruptedTimer") {
-                Deferred.doneUnsafe(recoveryDone, Effect.void);
-              }
-            };
-            return span;
-          },
-        });
-        yield* (yield* Ref.get(tick)).pipe(Effect.withTracer(recoveryTracer));
-        yield* Deferred.await(recoveryDone);
-
-        // Manual recovery must not have finalized the in-flight webhook delivery as a failed manual run.
-        expect((yield* service.find(task.id))?.lastRunStatus).toBe("running");
-
-        // Release the webhook delivery and verify it completes cleanly as a webhook run.
-        yield* Deferred.succeed(webhookGate.release, undefined);
-        yield* Deferred.await(webhookDeliveryDone);
-
-        const afterWebhook = yield* service.findSettled(task.id);
-        expect(afterWebhook?.lastRunStatus).toBe("succeeded");
-        expect(afterWebhook?.lastRunError).toBeNull();
-        expect(sends).toHaveLength(2);
-        const { runs } = yield* service.listRuns({ id: task.id });
-        expect(runs).toHaveLength(1);
-        expect(runs[0]?.trigger).toBe("webhook");
-        expect(runs[0]?.status).toBe("succeeded");
-      }).pipe(Effect.provide(serviceLayer));
-    }).pipe(
-      Effect.provide(
-        CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
-      ),
-    ),
-);
-
-it.effect(
-  "rejects a manual recovery completion write when a webhook claims the task at the same timestamp between read and write",
+  "rejects a strict timer recovery completion write after the webhook delivery identity changes",
   () =>
     Effect.gen(function* () {
       const startIso = "2026-07-02T12:00:00.000Z";
@@ -6498,10 +6086,6 @@ it.effect(
       const sends: Array<
         Parameters<ThreadManagementService.ThreadManagementService["Service"]["sendToThread"]>[0]
       > = [];
-      let routerGate: {
-        readonly started: Deferred.Deferred<void>;
-        readonly release: Deferred.Deferred<void>;
-      } | null = null;
       let receiptLookupGate: {
         readonly started: Deferred.Deferred<void>;
         readonly release: Deferred.Deferred<void>;
@@ -6540,12 +6124,6 @@ it.effect(
             const taskArg = args[args.indexOf("--scheduled-task") + 1];
             const runArg = args[args.indexOf("--run") + 1];
             const roleArg = args[args.indexOf("--role") + 1];
-            if (routerGate !== null) {
-              const activeGate = routerGate;
-              routerGate = null;
-              yield* Deferred.succeed(activeGate.started, undefined);
-              yield* Deferred.await(activeGate.release);
-            }
             return ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(110),
               exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
@@ -6587,6 +6165,7 @@ it.effect(
             ManagedPolicy.layerTest(),
             ServerSettings.layerTest({
               scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+              scheduledTaskStrictCoordinatorRouting: true,
             }),
             Layer.mock(ProviderRegistry.ProviderRegistry)({
               getProviders: Effect.succeed(providersWithExactModel),
@@ -6643,12 +6222,12 @@ it.effect(
         Layer.fresh,
       );
 
-      yield* TestClock.setTime(startMillis);
+      yield* TestClock.setTime(startMillis - 60_000);
       yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
         const { task } = yield* service.upsert(
           yield* makeBaseTaskInput({
-            title: "Manual recovery same-timestamp webhook race",
+            title: "Strict timer recovery webhook identity race",
             threadId: reportHolderId,
             threadMode: "continue",
             schedule: { type: "interval", everyMs: 60_000 },
@@ -6656,35 +6235,18 @@ it.effect(
           }),
         );
 
-        // Fail finishOccurrence transiently after sendToThread accepts the manual dispatch,
-        // queuing manual recovery on the next scheduler poll with startedAt === startIso.
         yield* sql`
-          CREATE TEMP TRIGGER fail_manual_finish_same_timestamp_race
+          CREATE TEMP TRIGGER fail_timer_finish
           BEFORE INSERT ON scheduled_task_runs
           BEGIN
             SELECT RAISE(ABORT, 'synthetic completion failure');
           END
         `;
-        const err = yield* service.runNow({ id: task.id }).pipe(Effect.flip);
-        expect(err.message).toBe("Could not record schedule task run.");
+        yield* TestClock.setTime(startMillis);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
         expect(sends).toHaveLength(1);
-        yield* sql`DROP TRIGGER temp.fail_manual_finish_same_timestamp_race`;
+        yield* sql`DROP TRIGGER temp.fail_timer_finish`;
 
-        // Switch the task to webhook without advancing the clock so the superseding webhook
-        // delivery shares the exact same start timestamp as the interrupted manual run.
-        const { task: webhookTask } = yield* service.upsert(
-          yield* makeBaseTaskInput({
-            id: task.id,
-            title: "Manual recovery same-timestamp webhook race",
-            threadId: reportHolderId,
-            threadMode: "continue",
-            schedule: { type: "webhook", signature: null, maxDeliveryAgeMinutes: null },
-            modelRoute: { role: "orchestrator", strict: true },
-          }),
-        );
-        expect(webhookTask.webhook).toBeDefined();
-
-        // Start poll recovery and pause it after its initial row read, inside receipt lookup.
         const receiptGate = {
           started: yield* Deferred.make<void>(),
           release: yield* Deferred.make<void>(),
@@ -6707,68 +6269,15 @@ it.effect(
         yield* (yield* Ref.get(tick)).pipe(Effect.withTracer(recoveryTracer));
         yield* Deferred.await(receiptGate.started);
 
-        // While manual recovery is paused between read and write, claim the task with a webhook
-        // delivery at the exact same timestamp and pause the webhook in the router call.
-        const webhookGate = {
-          started: yield* Deferred.make<void>(),
-          release: yield* Deferred.make<void>(),
-        };
-        routerGate = webhookGate;
-        const webhookDeliveryDone = yield* Deferred.make<void>();
-        const webhookDeliveryTracer = Tracer.make({
-          span: (options) => {
-            const span = new Tracer.NativeSpan(options);
-            const end = span.end.bind(span);
-            span.end = (...args) => {
-              end(...args);
-              if (span.name === "ScheduledTaskService.runWebhookDelivery") {
-                Deferred.doneUnsafe(webhookDeliveryDone, Effect.void);
-              }
-            };
-            return span;
-          },
-        });
-        const received = yield* service
-          .triggerWebhook({
-            hookId: webhookTask.id,
-            token: webhookTask.webhook!.path.split("/").at(-1)!,
-            method: "POST",
-            path: webhookTask.webhook!.path,
-            query: "",
-            headers: { "content-type": "application/json" },
-            body: new TextEncoder().encode("{}"),
-            bodyText: "{}",
-            relayDeliveryId: "webhook-same-timestamp",
-          })
-          .pipe(Effect.withTracer(webhookDeliveryTracer));
-        expect(received).toMatchObject({ _tag: "accepted", outcome: "accepted" });
-        if (received._tag !== "accepted") {
-          return yield* Effect.die("Expected accepted webhook delivery");
-        }
-        yield* Deferred.await(webhookGate.started);
-
-        const [claimedRow] = yield* sql<{
-          last_run_status: string;
-          last_run_at: string | null;
-          last_run_webhook_delivery_id: string | null;
-          run_count: number;
-        }>`
-          SELECT last_run_status, last_run_at, last_run_webhook_delivery_id, run_count
-          FROM scheduled_tasks
+        // Change only delivery identity so the timer marker and timestamp predicates still match.
+        yield* sql`
+          UPDATE scheduled_tasks
+          SET last_run_webhook_delivery_id = 'superseding-webhook'
           WHERE task_id = ${task.id}
         `;
-        expect(claimedRow).toEqual({
-          last_run_status: "running",
-          last_run_at: startIso,
-          last_run_webhook_delivery_id: received.deliveryId,
-          run_count: 0,
-        });
-
-        // Release manual recovery so it attempts finishOccurrence while the webhook owns the row.
         yield* Deferred.succeed(receiptGate.release, undefined);
         yield* Deferred.await(recoveryDone);
 
-        // The completion UPDATE must have rejected the manual write, leaving the webhook row intact.
         const [afterRecoveryRow] = yield* sql<{
           last_run_status: string;
           last_run_at: string | null;
@@ -6782,24 +6291,10 @@ it.effect(
         expect(afterRecoveryRow).toEqual({
           last_run_status: "running",
           last_run_at: startIso,
-          last_run_webhook_delivery_id: received.deliveryId,
+          last_run_webhook_delivery_id: "superseding-webhook",
           run_count: 0,
         });
         expect((yield* service.listRuns({ id: task.id })).runs).toEqual([]);
-
-        // Release the webhook delivery and verify it completes normally.
-        yield* Deferred.succeed(webhookGate.release, undefined);
-        yield* Deferred.await(webhookDeliveryDone);
-
-        const afterWebhook = yield* service.findSettled(task.id);
-        expect(afterWebhook?.lastRunStatus).toBe("succeeded");
-        expect(afterWebhook?.lastRunError).toBeNull();
-        expect(afterWebhook?.runCount).toBe(1);
-        expect(sends).toHaveLength(2);
-        const { runs } = yield* service.listRuns({ id: task.id });
-        expect(runs).toHaveLength(1);
-        expect(runs[0]?.trigger).toBe("webhook");
-        expect(runs[0]?.status).toBe("succeeded");
       }).pipe(Effect.provide(serviceLayer));
     }).pipe(
       Effect.provide(
