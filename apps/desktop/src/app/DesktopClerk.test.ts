@@ -37,6 +37,13 @@ const {
 }));
 
 vi.mock("electron", () => ({
+  app: {
+    commandLine: {
+      appendSwitch: vi.fn(),
+      getSwitchValue: () => "",
+      hasSwitch: () => false,
+    },
+  },
   protocol: { registerSchemesAsPrivileged: registerSchemesMock },
 }));
 
