@@ -5317,3 +5317,183 @@ it.effect(
       yield* Fiber.interrupt(stuckTick);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect(
+  "manual hold retry spanning a scheduled deadline preserves the scheduled fixed-time and interval occurrences",
+  () =>
+    Effect.gen(function* () {
+      const fixedAtNineOhFive = DateTime.makeZonedUnsafe(
+        { year: 2026, month: 7, day: 6, hour: 9, minute: 5, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+      const fixedDueMillis = DateTime.toEpochMillis(fixedAtNineOhFive);
+      const fixedDueIso = DateTime.formatIso(DateTime.toUtc(fixedAtNineOhFive));
+      const tomorrowFixedIso = DateTime.formatIso(
+        DateTime.toUtc(DateTime.add(fixedAtNineOhFive, { days: 1 })),
+      );
+      const tick = yield* Ref.make(Effect.void);
+      let holdActive = true;
+      let advanceResolverMs = 0;
+
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (command._tag !== "StandardCommand") {
+              return yield* Effect.die("Expected StandardCommand");
+            }
+            const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+            const taskArg = args[args.indexOf("--scheduled-task") + 1];
+            const runArg = args[args.indexOf("--run") + 1];
+            const roleArg = args[args.indexOf("--role") + 1];
+            if (advanceResolverMs > 0) {
+              const delta = advanceResolverMs;
+              advanceResolverMs = 0;
+              yield* TestClock.adjust(`${delta} millis`);
+            }
+            const payload = holdActive
+              ? {
+                  action: "hold",
+                  allow: false,
+                  ok: false,
+                  reason: "quota_exhausted",
+                  scheduled_task: taskArg,
+                  run: runArg,
+                  role: roleArg,
+                }
+              : {
+                  action: "run",
+                  allow: true,
+                  ok: true,
+                  scheduled_task: taskArg,
+                  run: runArg,
+                  role: roleArg,
+                  target: {
+                    providerInstanceId: exactSelection.instanceId,
+                    model: exactSelection.model,
+                    options: exactSelection.options,
+                  },
+                };
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(104),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        ),
+      );
+
+      const scheduler = Layer.mock(Scheduler.Scheduler)({
+        register: (name, work) =>
+          name !== "scheduled-tasks"
+            ? Effect.void
+            : Effect.context<Effect.Services<typeof work>>().pipe(
+                Effect.flatMap((context) =>
+                  Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                ),
+              ),
+      });
+
+      // Setting is OFF; explicit strict: true tasks still use manual hold retry.
+      yield* TestClock.setTime(fixedDueMillis - 5 * 60_000 - 1_000); // 08:59:59
+      const harness = makeHarness({
+        settings: {
+          scheduledTaskStrictCoordinatorRouting: false,
+          scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+        },
+        providers: providersWithExactModel,
+        spawner,
+        scheduler,
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+        // Case 1: daily 09:05 task; Run now at 08:59:59 is held (retryAt 09:04:59).
+        const { task: fixedTask } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Daily 09:05 strict task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:05" },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        expect(fixedTask.nextRunAt).toBe(fixedDueIso);
+
+        const heldFixed = yield* service.runNow({ id: fixedTask.id });
+        expect(heldFixed.task.lastRunStatus).toBe("held");
+        expect(heldFixed.task.nextRunAt).toBe(fixedDueIso);
+
+        // At 09:04:59 the manual hold retry starts and finishes at 09:05:01 (spanning 09:05).
+        holdActive = false;
+        advanceResolverMs = 2_000;
+        yield* TestClock.setTime(fixedDueMillis - 1_000); // 09:04:59
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+
+        const fixedAfterManualRetry = yield* service.find(fixedTask.id);
+        expect(fixedAfterManualRetry?.lastRunStatus).toBe("succeeded");
+        expect(fixedAfterManualRetry?.runCount).toBe(1);
+        expect(fixedAfterManualRetry?.nextRunAt).toBe(fixedDueIso);
+
+        // Next tick at 09:05:01 must still fire the 09:05 scheduled slot.
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        const fixedAfterScheduled = yield* service.find(fixedTask.id);
+        expect(fixedAfterScheduled?.lastRunStatus).toBe("succeeded");
+        expect(fixedAfterScheduled?.runCount).toBe(2);
+        expect(fixedAfterScheduled?.nextRunAt).toBe(tomorrowFixedIso);
+        const fixedRuns = (yield* service.listRuns({ id: fixedTask.id })).runs;
+        expect(fixedRuns.map((run) => run.trigger)).toEqual(["scheduled", "manual"]);
+
+        // Case 2: 10m interval task due at 09:10; Run now at 09:04:59 is held (retryAt 09:09:59).
+        const intervalStartMillis = fixedDueMillis - 5 * 60_000; // 09:00
+        const intervalDueMillis = fixedDueMillis + 5 * 60_000; // 09:10
+        const intervalDueIso = DateTime.formatIso(DateTime.makeUnsafe(intervalDueMillis));
+        yield* TestClock.setTime(intervalStartMillis);
+        const { task: intervalTask } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Interval 09:10 strict task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 10 * 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        expect(intervalTask.nextRunAt).toBe(intervalDueIso);
+
+        holdActive = true;
+        yield* TestClock.setTime(intervalDueMillis - 5 * 60_000 - 1_000); // 09:04:59
+        const heldInterval = yield* service.runNow({ id: intervalTask.id });
+        expect(heldInterval.task.lastRunStatus).toBe("held");
+        expect(heldInterval.task.nextRunAt).toBe(intervalDueIso);
+
+        // At 09:09:59 the manual hold retry starts and finishes at 09:10:01 (spanning 09:10).
+        holdActive = false;
+        advanceResolverMs = 2_000;
+        yield* TestClock.setTime(intervalDueMillis - 1_000); // 09:09:59
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+
+        const intervalAfterManualRetry = yield* service.find(intervalTask.id);
+        expect(intervalAfterManualRetry?.lastRunStatus).toBe("succeeded");
+        expect(intervalAfterManualRetry?.runCount).toBe(1);
+        expect(intervalAfterManualRetry?.nextRunAt).toBe(intervalDueIso);
+
+        // Next tick at 09:10:01 must still fire the 09:10 scheduled interval occurrence.
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        const intervalAfterScheduled = yield* service.find(intervalTask.id);
+        expect(intervalAfterScheduled?.lastRunStatus).toBe("succeeded");
+        expect(intervalAfterScheduled?.runCount).toBe(2);
+        const intervalRuns = (yield* service.listRuns({ id: intervalTask.id })).runs;
+        expect(intervalRuns.map((run) => run.trigger)).toEqual(["scheduled", "manual"]);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
