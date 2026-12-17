@@ -221,6 +221,7 @@ describe("runMigrations", () => {
         [9, "DeskCardFoundation"],
         [10, "McpLogicalRequests"],
         [11, "SwitchFenceSelectionSequence"],
+        [12, "ScheduledTaskLastSucceededAt"],
       ]);
 
       assert.deepStrictEqual(
@@ -599,6 +600,7 @@ it.effect(
         [9, "DeskCardFoundation"],
         [10, "McpLogicalRequests"],
         [11, "SwitchFenceSelectionSequence"],
+        [12, "ScheduledTaskLastSucceededAt"],
       ]);
       assert.deepEqual(
         yield* sql`
@@ -723,6 +725,7 @@ it.effect(
       assert.deepStrictEqual(yield* runMigrations(), [
         [10, "McpLogicalRequests"],
         [11, "SwitchFenceSelectionSequence"],
+        [12, "ScheduledTaskLastSucceededAt"],
       ]);
       assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
       assert.deepEqual(
@@ -768,7 +771,7 @@ it.effect(
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
-it.effect("upgrades a database already at G3 slot 10 cleanly to slot 11", () =>
+it.effect("upgrades G3 slot 10 and leaves historical scheduled successes unknown", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const latestUpstreamId = migrationManifest.at(-1)![0];
@@ -784,7 +787,25 @@ it.effect("upgrades a database already at G3 slot 10 cleanly to slot 11", () =>
       ),
     });
     assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
-    assert.deepStrictEqual(yield* runMigrations(), [[11, "SwitchFenceSelectionSequence"]]);
+    yield* sql`
+      INSERT INTO scheduled_tasks (
+        task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,
+        model_selection_json, runtime_mode, interaction_mode, created_by, creation_source,
+        created_at, updated_at, last_run_at, last_run_status, run_count
+      ) VALUES (
+        'legacy-task', 'Task', 'Prompt', 1, '{}', 'project', '{}',
+        '{}', 'full-access', 'default', 'user', 'web',
+        '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:00.000Z',
+        '2026-12-16T00:00:00.000Z', 'succeeded', 1
+      )
+    `;
+    assert.deepStrictEqual(yield* runMigrations(), [
+      [11, "SwitchFenceSelectionSequence"],
+      [12, "ScheduledTaskLastSucceededAt"],
+    ]);
+    assert.deepEqual(yield* sql`SELECT last_succeeded_at FROM scheduled_tasks`, [
+      { last_succeeded_at: null },
+    ]);
     assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_thread_sequences`, []);
     assert.isFalse(yield* hasPendingMigrations());
     assert.deepStrictEqual(yield* runMigrations(), []);

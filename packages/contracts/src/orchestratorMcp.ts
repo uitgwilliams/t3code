@@ -1066,6 +1066,8 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   freshSession: Schema.Boolean,
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
+  lastRunAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  lastSucceededAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   lastRunStatus: ScheduledTaskRunStatus,
   modelRoute: Schema.optional(Schema.NullOr(ScheduledTaskModelRoute)),
   resolvedModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),

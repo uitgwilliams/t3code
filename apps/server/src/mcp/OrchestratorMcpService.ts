@@ -362,7 +362,10 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): OrchestratorMcpScheduledTask {
+function scheduledTaskSummary(
+  task: ScheduledTaskService.ScheduledTaskWithOutcome,
+  mayRun: boolean,
+): OrchestratorMcpScheduledTask {
   return {
     scheduledTaskId: task.id,
     title: task.title,
@@ -373,6 +376,8 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     freshSession: scheduledTaskThreadMode(task) === "fresh_session",
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
+    lastRunAt: task.lastRunAt,
+    lastSucceededAt: task.lastSucceededAt ?? null,
     lastRunStatus: task.lastRunStatus,
     ...(task.modelRoute === undefined ? {} : { modelRoute: task.modelRoute }),
     ...(task.resolvedModelSelection === undefined

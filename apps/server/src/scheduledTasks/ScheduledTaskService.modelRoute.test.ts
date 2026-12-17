@@ -27,6 +27,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -1160,6 +1161,8 @@ it.live.each([
     const acceptedTimer = reply === "accepted timer after restart";
     const destination = ProjectId.make("project:fixture-report-moved");
     const pendingWebhookWorker = yield* Deferred.make<Effect.Effect<void>>();
+    const recoveredCompletion = DateTime.add(yield* DateTime.now, { minutes: 1 });
+    let verifyRecoveredTimer = false;
     const timerPoll = yield* Ref.make(Effect.void);
     const spawned = yield* Deferred.make<void>();
     const resumeResolver = yield* Deferred.make<void>();
@@ -1238,6 +1241,31 @@ it.live.each([
           Layer.provide(
             Layer.succeed(ThreadManagementService.ThreadManagementService, {
               ...threads,
+              ...(verifyRecoveredTimer
+                ? {
+                    waitForThread: (input) =>
+                      threads
+                        .getProjectThreadRecords(
+                          input,
+                          ["runs"],
+                          input.runId === undefined ? undefined : { runIds: [input.runId] },
+                        )
+                        .pipe(
+                          Effect.map(({ runs: [run] }) => ({
+                            threadId: input.threadId,
+                            run:
+                              run === undefined
+                                ? null
+                                : {
+                                    ...run,
+                                    status: "completed" as const,
+                                    completedAt: recoveredCompletion,
+                                  },
+                            timedOut: false,
+                          })),
+                        ),
+                  }
+                : {}),
               sendToThread: (input) =>
                 Effect.gen(function* () {
                   boundSends.push(input);
@@ -1434,6 +1462,8 @@ it.live.each([
         yield* Deferred.await(accepted);
         yield* schedules.findSettled(reportTaskId);
         expect(originalTimer?.next_run_at).toBe(due);
+        expect((yield* schedules.find(task.id))?.lastSucceededAt).toBeNull();
+        verifyRecoveredTimer = true;
       } else {
         const firing = yield* Effect.forkChild(schedules.runNow({ id: task.id }));
         if (reply === "interrupted") {
@@ -1512,6 +1542,16 @@ it.live.each([
             modelRouteError: null,
             threadId,
           });
+          if (acceptedTimer) {
+            const completed = yield* restarted.subscribeList().pipe(
+              Stream.map(({ tasks }) => tasks.find(({ id }) => id === task.id)),
+              Stream.filter((task) => task?.lastSucceededAt != null),
+              Stream.runHead,
+            );
+            expect(Option.getOrUndefined(completed)?.lastSucceededAt).toBe(
+              DateTime.formatIso(recoveredCompletion),
+            );
+          }
           return (yield* restarted.list()).tasks;
         }).pipe(
           Effect.provide(
@@ -3549,6 +3589,7 @@ it.effect("defers a held timer without bumping runCount and caps nextRunAt backo
         yield* waitForTaskRunSpan(yield* Ref.get(tick));
         const held = yield* service.find(task.id);
         expect(held?.lastRunStatus).toBe("held");
+        expect(held?.lastSucceededAt).toBeNull();
         expect(held?.lastRunError).toBeNull();
         expect(held?.runCount).toBe(0);
         expect(held?.nextRunAt).toBe(
@@ -6718,6 +6759,10 @@ it.effect(
         yield* runTickAndAwaitRecovery(yield* Ref.get(harness.tick));
         const failedRecovered = yield* service.find(failedTask.id);
         expect(failedRecovered?.lastRunStatus).toBe("failed");
+        expect(failedRecovered?.lastRunError).toBe(
+          "The original scheduled dispatch could not be verified.",
+        );
+        expect(failedRecovered?.lastSucceededAt).toBeNull();
         expect(failedRecovered?.runCount).toBe(1);
         const failedRuns = (yield* service.listRuns({ id: failedTask.id })).runs;
         expect(failedRuns).toHaveLength(1);

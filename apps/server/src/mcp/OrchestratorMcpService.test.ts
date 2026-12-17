@@ -12,6 +12,7 @@ import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   OPENCODE_TRIAL_SANDBOX_OPTION,
   type OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpListScheduledTasksResult,
   type Project,
   OrchestratorMcpTarget,
   type OrchestrationV2ThreadShell,
@@ -4146,7 +4147,10 @@ describe("OrchestratorMcpService provider resolution", () => {
     it.effect("lists tasks without their prompts unless one task is named", () =>
       Effect.gen(function* () {
         const upserted = yield* Ref.make(0);
-        const named = task({});
+        const named = {
+          ...task({ lastRunAt: "2026-10-05T00:05:00.000Z" }),
+          lastSucceededAt: "2026-10-05T00:06:00.000Z",
+        };
         const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
           Effect.provide(service([named], null, upserted)),
         );
@@ -4160,6 +4164,12 @@ describe("OrchestratorMcpService provider resolution", () => {
           scheduledTaskId: named.id,
         });
         assert.equal(one.tasks[0]?.prompt, named.prompt);
+        const encode = Schema.encodeEffect(OrchestratorMcpListScheduledTasksResult);
+        for (const result of [listed, one]) {
+          const [summary] = (yield* encode(result)).tasks;
+          assert.equal(summary?.lastRunAt, named.lastRunAt);
+          assert.equal(summary?.lastSucceededAt, named.lastSucceededAt);
+        }
       }),
     );
 
