@@ -72,8 +72,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 const SENSITIVE_KEY_WORD =
   "(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|secret|password|passwd|passphrase|token|credential|authorization|cookie|jwt)";
 const SENSITIVE_KEY_PREFIX = `(?:["'][^"'\\r\\n]{0,40}${SENSITIVE_KEY_WORD}[^"'\\r\\n]{0,20}["']|\\b[A-Za-z0-9_.-]{0,30}${SENSITIVE_KEY_WORD}[A-Za-z0-9_.-]{0,20})\\s*[:=]\\s*`;
+const SENSITIVE_QUOTED_START = new RegExp(`(${SENSITIVE_KEY_PREFIX})(["'\`])`, "gi");
 
-const REDACTION_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+const REDACTION_PATTERNS_BEFORE_QUOTED: ReadonlyArray<readonly [RegExp, string]> = [
   [/-----BEGIN [A-Z0-9 -]+-----[\s\S]*?-----END [A-Z0-9 -]+-----/g, "[REDACTED]"],
   [/-----BEGIN\b[\s\S]*/g, "[REDACTED]"],
   [/(\b(?:proxy-)?authorization\s*:\s*|\b(?:set-)?cookie\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]"],
@@ -88,21 +89,77 @@ const REDACTION_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
     "[REDACTED]",
   ],
   [/(https?:\/\/[^:\s/@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2"],
-  [
-    new RegExp(`(${SENSITIVE_KEY_PREFIX}")(?:\\\\.|[^"\\\\\\r\\n])*(?:"|(?=\\r|\\n)|$)`, "gi"),
-    '$1[REDACTED]"',
-  ],
-  [
-    new RegExp(`(${SENSITIVE_KEY_PREFIX}')(?:\\\\.|[^'\\\\\\r\\n])*(?:'|(?=\\r|\\n)|$)`, "gi"),
-    "$1[REDACTED]'",
-  ],
-  [new RegExp(`(${SENSITIVE_KEY_PREFIX})[^\\s"',;}{]+`, "gi"), "$1[REDACTED]"],
-  [/\b(?=[A-Za-z0-9_+/-]{32,}\b)(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_+/-]{32,}\b/g, "[REDACTED]"],
 ];
+
+const REDACTION_PATTERNS_AFTER_QUOTED: ReadonlyArray<readonly [RegExp, string]> = [
+  [new RegExp(`(${SENSITIVE_KEY_PREFIX})[^\\s"',;}{]+`, "gi"), "$1[REDACTED]"],
+  [
+    /\b(?=[A-Za-z0-9_+/-]{32,}\b)(?=[A-Za-z0-9_+/-]*[A-Za-z])(?=[A-Za-z0-9_+/-]*\d)[A-Za-z0-9_+/-]{32,}\b/g,
+    "[REDACTED]",
+  ],
+];
+
+/**
+ * Redact quoted sensitive values across single and multiple lines. Fails closed:
+ * an unterminated quote or dangling escape at capture end redacts through EOF.
+ */
+function redactQuotedSensitiveValues(input: string): string {
+  SENSITIVE_QUOTED_START.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SENSITIVE_QUOTED_START.exec(input)) !== null) {
+    const matchStart = match.index;
+    const prefix = match[1]!;
+    const quote = match[2]!;
+    const quoteStart = matchStart + prefix.length;
+    const isTriple =
+      (quote === '"' || quote === "'") &&
+      input[quoteStart + 1] === quote &&
+      input[quoteStart + 2] === quote;
+    const delim = isTriple ? `${quote}${quote}${quote}` : quote;
+    let i = quoteStart + delim.length;
+    let closed = false;
+    while (i < input.length) {
+      const ch = input[i];
+      if (ch === "\\") {
+        if (i + 1 >= input.length) {
+          break;
+        }
+        i += 2;
+        continue;
+      }
+      if (isTriple) {
+        if (input.startsWith(delim, i)) {
+          i += delim.length;
+          closed = true;
+          break;
+        }
+      } else if (ch === quote) {
+        i += 1;
+        closed = true;
+        break;
+      }
+      i += 1;
+    }
+    out += input.slice(cursor, matchStart);
+    out += `${prefix}${delim}[REDACTED]${delim}`;
+    if (!closed) {
+      return out;
+    }
+    cursor = i;
+    SENSITIVE_QUOTED_START.lastIndex = i;
+  }
+  return cursor === 0 ? input : out + input.slice(cursor);
+}
 
 function redactResolverText(input: string): string {
   let text = input;
-  for (const [pattern, replacement] of REDACTION_PATTERNS) {
+  for (const [pattern, replacement] of REDACTION_PATTERNS_BEFORE_QUOTED) {
+    text = text.replace(pattern, replacement);
+  }
+  text = redactQuotedSensitiveValues(text);
+  for (const [pattern, replacement] of REDACTION_PATTERNS_AFTER_QUOTED) {
     text = text.replace(pattern, replacement);
   }
   return text;

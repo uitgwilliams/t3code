@@ -89,15 +89,12 @@ import {
   decodeTimerRoute,
   encodeHeldRoute,
   encodeTimerRoute,
+  resolveScheduledTimerSlot,
+  timerScheduleStillEligible,
   timerStillEligible,
   type TimerAttempt,
 } from "./strictTimerRecovery.ts";
-import {
-  currentFixedTimeSlot,
-  isMissedFixedTimeRun,
-  isSameSchedule,
-  nextScheduledRunAt,
-} from "./Schedule.ts";
+import { currentFixedTimeSlot, isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
 import {
   redactHeaders,
   redactQuery,
@@ -223,6 +220,7 @@ class WebhookDeliverySkipped extends Schema.TaggedError<WebhookDeliverySkipped>(
   "WebhookDeliverySkipped",
   { reason: Schema.String },
 ) {}
+const isWebhookDeliverySkipped = Schema.is(WebhookDeliverySkipped);
 
 interface RateWindow {
   readonly accepted: ReadonlyArray<{ readonly at: number }>;
@@ -370,6 +368,7 @@ interface WebhookDeliveryRow {
   readonly missing_fields_json: string;
   readonly rendered_prompt: string | null;
   readonly pending_window: number;
+  readonly pending_held: number;
   readonly error: string | null;
 }
 
@@ -846,7 +845,9 @@ export const layer = Layer.effect(
       WHERE task_id = ${id}
     `.pipe(NodeSqliteClient.readOnly);
 
-    const findTask = Effect.fn("ScheduledTaskService.findTask")(function* (id: ScheduledTaskId) {
+    const findTaskWithRow = Effect.fn("ScheduledTaskService.findTaskWithRow")(function* (
+      id: ScheduledTaskId,
+    ) {
       const rows = yield* getRows(id).pipe(
         Effect.mapError((cause) =>
           taskError("Could not load schedule task.", { taskId: id, cause }),
@@ -854,7 +855,15 @@ export const layer = Layer.effect(
       );
       const row = rows[0];
       if (row === undefined) return null;
-      return withPolicy(yield* decodeRow(row, yield* readWebhookOrigin));
+      return {
+        row,
+        task: withPolicy(yield* decodeRow(row, yield* readWebhookOrigin)),
+      };
+    });
+
+    const findTask = Effect.fn("ScheduledTaskService.findTask")(function* (id: ScheduledTaskId) {
+      const entry = yield* findTaskWithRow(id);
+      return entry?.task ?? null;
     });
 
     // A run's turn can finish before runTask records it, so wait for the completion write.
@@ -930,8 +939,40 @@ export const layer = Layer.effect(
         readonly secretChanged: boolean;
       },
       modelRouteChanged: boolean,
-    ) =>
-      sql<{ task_id: string }>`
+      /** Normal next_run_at for this schedule at save time; restored when a save cancels an active Hold. */
+      restoredNextRunAt: string | null,
+    ) => {
+      const nextThreadIdExpr = sql`CASE
+        WHEN excluded.thread_mode = 'new_thread' THEN NULL
+        WHEN excluded.project_id != scheduled_tasks.project_id THEN excluded.thread_id
+        ELSE COALESCE(excluded.thread_id, NULLIF(scheduled_tasks.thread_id, ${unboundThreadId}))
+      END`;
+      const cancelsHold = sql`(
+        ${keptSchedule === null ? 1 : 0} = 1
+        OR (${modelRouteChanged ? 1 : 0} = 1 AND (
+          (scheduled_tasks.model_route_json IS NULL) != (excluded.model_route_json IS NULL)
+          OR (
+            scheduled_tasks.model_route_json IS NOT NULL
+            AND (
+              trim(json_extract(scheduled_tasks.model_route_json, '$.role')) IS NOT trim(json_extract(excluded.model_route_json, '$.role'))
+              OR trim(json_extract(scheduled_tasks.model_route_json, '$.class')) IS NOT trim(json_extract(excluded.model_route_json, '$.class'))
+              OR json_extract(scheduled_tasks.model_route_json, '$.strict') IS NOT json_extract(excluded.model_route_json, '$.strict')
+            )
+          )
+        ))
+        OR excluded.project_id != scheduled_tasks.project_id
+        OR (${nextThreadIdExpr}) IS NOT scheduled_tasks.thread_id
+      )`;
+      const hasActiveScheduledHold = sql`(
+        scheduled_tasks.last_run_status = 'held'
+        AND json_valid(scheduled_tasks.last_run_model_route_json)
+        AND json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.version') = 1
+        AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.cancelled'), 0) != 1
+        AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.trigger'), 'scheduled') != 'manual'
+        AND scheduled_tasks.next_run_at IS NOT NULL
+        AND json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.retryAt') = scheduled_tasks.next_run_at
+      )`;
+      return sql<{ task_id: string }>`
         INSERT INTO scheduled_tasks (
           task_id,
           title,
@@ -996,11 +1037,7 @@ export const layer = Layer.effect(
           project_id = excluded.project_id,
           -- A first run may bind the thread while this save is in flight, so a save
           -- without a thread keeps any thread but the one it unbinds.
-          thread_id = CASE
-            WHEN excluded.thread_mode = 'new_thread' THEN NULL
-            WHEN excluded.project_id != scheduled_tasks.project_id THEN excluded.thread_id
-            ELSE COALESCE(excluded.thread_id, NULLIF(scheduled_tasks.thread_id, ${unboundThreadId}))
-          END,
+          thread_id = ${nextThreadIdExpr},
           thread_mode = excluded.thread_mode,
           workspace_strategy_json = excluded.workspace_strategy_json,
           model_selection_json = excluded.model_selection_json,
@@ -1009,17 +1046,17 @@ export const layer = Layer.effect(
             WHEN ${modelRouteChanged ? 1 : 0} = 1 THEN excluded.model_route_json
             ELSE scheduled_tasks.model_route_json
           END,
-          last_run_model_route_json = ${
-            keptSchedule === null || modelRouteChanged
-              ? invalidateTimerAndHold
-              : invalidateTimerRetry
-          },
+          last_run_model_route_json = CASE
+            WHEN ${cancelsHold} THEN ${invalidateTimerAndHold}
+            ELSE ${invalidateTimerRetry}
+          END,
           runtime_mode = excluded.runtime_mode,
           interaction_mode = excluded.interaction_mode,
           gate_script = excluded.gate_script,
           updated_at = excluded.updated_at,
           -- Keep a next_run_at that a finishing run moved during this save, unless
-          -- another edit changed the schedule or enabled state meanwhile.
+          -- another edit changed the schedule or enabled state meanwhile, or this save
+          -- cancelled an active scheduled Hold (in which case restore the normal schedule).
           next_run_at = CASE
             WHEN ${keptSchedule === null ? 0 : 1} = 1
               AND scheduled_tasks.schedule_json IN (
@@ -1027,7 +1064,11 @@ export const layer = Layer.effect(
                 ${keptSchedule === null ? null : JSON.stringify(keptSchedule)}
               )
               AND scheduled_tasks.enabled = excluded.enabled
-            THEN scheduled_tasks.next_run_at
+            THEN CASE
+              WHEN ${cancelsHold} AND ${hasActiveScheduledHold}
+              THEN ${restoredNextRunAt}
+              ELSE scheduled_tasks.next_run_at
+            END
             ELSE excluded.next_run_at
           END,
           -- Only rotate changes a live token, so a save racing a rotation
@@ -1051,6 +1092,7 @@ export const layer = Layer.effect(
             : taskError("Schedule task not found.", { taskId: task.id }),
         ),
       );
+    };
 
     const deleteRow = (id: ScheduledTaskId) =>
       sql
@@ -1834,10 +1876,33 @@ export const layer = Layer.effect(
           currentEffectiveRoute?.strict === true &&
           currentEffectiveRoute.role === route.role &&
           currentEffectiveRoute.class === route.class;
+        const scheduledHoldNextRunAt = (() => {
+          if (
+            trigger !== "scheduled" ||
+            current.schedule.type !== "fixed_time" ||
+            originSlotAt === undefined
+          ) {
+            return retryAtIso;
+          }
+          const slotMillis = Date.parse(originSlotAt);
+          if (!Number.isFinite(slotMillis)) return retryAtIso;
+          const slotZoned = DateTime.setZone(DateTime.makeUnsafe(slotMillis), completedAt.zone);
+          const nextSlot = nextScheduledRunAt(current.schedule, slotZoned);
+          if (nextSlot === null || DateTime.toEpochMillis(nextSlot) > retryAtMillis) {
+            return retryAtIso;
+          }
+          if (DateTime.toEpochMillis(nextSlot) > DateTime.toEpochMillis(completedAt)) {
+            return iso(nextSlot);
+          }
+          const currentSlot = currentFixedTimeSlot(current.schedule, completedAt);
+          return currentSlot !== null ? iso(currentSlot) : nextRunAt(current, completedAt);
+        })();
         const nextRunAtIso =
           webhook !== undefined || current.schedule.type === "webhook" || !current.enabled
             ? null
-            : retryAtIso;
+            : trigger === "manual"
+              ? current.nextRunAt
+              : scheduledHoldNextRunAt;
         const {
           resolvedModelSelection: _prevResolved,
           modelRouteFallback: _prevFallback,
@@ -2097,7 +2162,10 @@ export const layer = Layer.effect(
       });
       const run = Effect.gen(function* () {
         // Re-read stale poll snapshots so deleted, paused or postponed tasks cannot fire.
-        const active = yield* findTask(task.id);
+        // Keep the exact row snapshot decoded into `active` so validation and CAS share one baseline.
+        const activeEntry = yield* findTaskWithRow(task.id);
+        const active = activeEntry?.task ?? null;
+        const priorRow = activeEntry?.row;
         if (active === null) {
           if (webhook !== undefined) {
             return yield* new WebhookDeliverySkipped({
@@ -2249,17 +2317,28 @@ export const layer = Layer.effect(
           }
         }
         // A pause or edit while the checks above awaited wins; the next poll reads the saved task.
-        if (
-          (checksQueuedRun || checksGate) &&
-          (yield* findTask(active.id))?.updatedAt !== active.updatedAt
-        ) {
-          return {
-            task: active,
-            threadId: null,
-            dispatchFailed: false,
-            held: false,
-            deferredHold: false,
-          };
+        if (checksQueuedRun || checksGate) {
+          const [freshRow] = yield* getRows(active.id).pipe(
+            Effect.orElseSucceed(() => [] as ReadonlyArray<ScheduledTaskRow>),
+          );
+          if (
+            freshRow === undefined ||
+            priorRow === undefined ||
+            freshRow.updated_at !== priorRow.updated_at ||
+            freshRow.schedule_json !== priorRow.schedule_json ||
+            freshRow.enabled !== priorRow.enabled ||
+            freshRow.next_run_at !== priorRow.next_run_at ||
+            freshRow.model_route_json !== priorRow.model_route_json ||
+            freshRow.last_run_model_route_json !== priorRow.last_run_model_route_json
+          ) {
+            return {
+              task: active,
+              threadId: null,
+              dispatchFailed: false,
+              held: false,
+              deferredHold: false,
+            };
+          }
         }
         // Reject queued deliveries after pause, same-id recreation or trigger changes.
         if (webhook !== undefined) {
@@ -2276,9 +2355,6 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
-        const [priorRow] = yield* getRows(active.id).pipe(
-          Effect.orElseSucceed(() => [] as ReadonlyArray<ScheduledTaskRow>),
-        );
         const priorHold =
           priorRow?.last_run_status === "held" && priorRow.last_run_model_route_json !== null
             ? Option.match(decodeHeldRoute(priorRow.last_run_model_route_json), {
@@ -2286,25 +2362,63 @@ export const layer = Layer.effect(
                 onSome: (decoded) => decoded._hold,
               })
             : null;
-        const activeScheduledHold =
+        const candidateScheduledHold =
           trigger === "scheduled" &&
           timerRetry === undefined &&
           priorHold !== null &&
           priorHold.cancelled !== true &&
+          priorHold.trigger !== "manual" &&
           priorHold.retryAt === active.nextRunAt
             ? priorHold
+            : null;
+        const activeScheduledHold =
+          candidateScheduledHold !== null &&
+          active.nextRunAt !== null &&
+          timerScheduleStillEligible({
+            schedule: active.schedule,
+            dueAt: active.nextRunAt,
+            slotAt: candidateScheduledHold.slotAt ?? active.nextRunAt,
+            holdRetryAt: candidateScheduledHold.retryAt,
+            now,
+          })
+            ? candidateScheduledHold
             : null;
         const activeManualHold =
           trigger === "manual" &&
           priorHold !== null &&
           priorHold.cancelled !== true &&
           priorHold.trigger === "manual" &&
-          (manualHoldRetryAt === undefined ||
-            (priorHold.retryAt === manualHoldRetryAt &&
-              (!active.enabled || active.nextRunAt === manualHoldRetryAt)))
+          (manualHoldRetryAt === undefined || priorHold.retryAt === manualHoldRetryAt)
             ? priorHold
             : null;
-        if (manualHoldRetryAt !== undefined && activeManualHold === null) {
+        if (
+          manualHoldRetryAt !== undefined &&
+          (activeManualHold === null ||
+            (active.enabled &&
+              active.nextRunAt !== null &&
+              Date.parse(active.nextRunAt) <= DateTime.toEpochMillis(now)))
+        ) {
+          return {
+            task: active,
+            threadId: null,
+            dispatchFailed: false,
+            held: false,
+            deferredHold: false,
+          };
+        }
+        if (
+          trigger === "scheduled" &&
+          timerRetry === undefined &&
+          slot !== undefined &&
+          active.nextRunAt !== null &&
+          !timerScheduleStillEligible({
+            schedule: active.schedule,
+            dueAt: active.nextRunAt,
+            slotAt: activeScheduledHold?.slotAt ?? iso(slot),
+            holdRetryAt: activeScheduledHold === null ? undefined : active.nextRunAt,
+            now,
+          })
+        ) {
           return {
             task: active,
             threadId: null,
@@ -2433,6 +2547,26 @@ export const layer = Layer.effect(
           yield* sql
             .withTransaction(
               Effect.gen(function* () {
+                const [currentRow] = yield* getRows(active.id);
+                if (currentRow === undefined) {
+                  return yield* new WebhookDeliverySkipped({
+                    reason: "The task was deleted before this delivery ran.",
+                  });
+                }
+                const currentSchedule = yield* decodeScheduleJson(currentRow.schedule_json);
+                const skipReason =
+                  currentRow.created_at !== task.createdAt
+                    ? "The task was replaced before this delivery ran."
+                    : currentSchedule.type !== "webhook"
+                      ? "The task's trigger changed before this delivery ran."
+                      : webhookPolicyBlock !== undefined
+                        ? webhookPolicyBlock
+                        : currentRow.enabled !== 1
+                          ? "The task was paused before this delivery ran."
+                          : null;
+                if (skipReason !== null) {
+                  return yield* new WebhookDeliverySkipped({ reason: skipReason });
+                }
                 yield* markRunning(active.id, startedAtIso, strictRouteJson, webhook.deliveryId);
                 // Recovery must distinguish this delivery from other windows waiting on the same task.
                 yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ${webhook.deliveryId}`;
@@ -2440,7 +2574,9 @@ export const layer = Layer.effect(
             )
             .pipe(
               Effect.mapError((cause) =>
-                taskError("Could not start webhook run.", { taskId: task.id, cause }),
+                isWebhookDeliverySkipped(cause)
+                  ? cause
+                  : taskError("Could not start webhook run.", { taskId: task.id, cause }),
               ),
             );
 
@@ -2990,7 +3126,7 @@ export const layer = Layer.effect(
           UNION ALL
           SELECT json_extract(last_run_model_route_json, '$._hold.retryAt') AS due_at
           FROM scheduled_tasks
-          WHERE enabled = 0 AND last_run_status = 'held'
+          WHERE last_run_status = 'held'
             AND json_valid(last_run_model_route_json)
             AND json_extract(last_run_model_route_json, '$._hold.version') = 1
             AND json_extract(last_run_model_route_json, '$._hold.trigger') = 'manual'
@@ -3038,9 +3174,9 @@ export const layer = Layer.effect(
             }
           }
         }
-        const disabledManualHoldRows = yield* sql<ScheduledTaskRow>`
+        const manualHoldRows = yield* sql<ScheduledTaskRow>`
           SELECT * FROM scheduled_tasks
-          WHERE enabled = 0 AND last_run_status = 'held'
+          WHERE last_run_status = 'held'
             AND json_valid(last_run_model_route_json)
             AND json_extract(last_run_model_route_json, '$._hold.version') = 1
             AND json_extract(last_run_model_route_json, '$._hold.trigger') = 'manual'
@@ -3051,56 +3187,54 @@ export const layer = Layer.effect(
           NodeSqliteClient.readOnly,
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
         );
-        const disabledManualHolds: Array<{
+        const due = tasks.flatMap((task) =>
+          task.nextRunAt === null ? [] : [{ task, dueAt: DateTime.makeUnsafe(task.nextRunAt) }],
+        );
+        const dueTaskIds = new Set(due.map(({ task }) => task.id));
+        const manualHolds: Array<{
           readonly task: ScheduledTask;
           readonly retryAt: string;
         }> = [];
-        for (const row of disabledManualHoldRows) {
+        for (const row of manualHoldRows) {
+          if (dueTaskIds.has(ScheduledTaskId.make(row.task_id))) continue;
           if (row.last_run_model_route_json === null) continue;
           const decodedHold = decodeHeldRoute(row.last_run_model_route_json);
           if (Option.isNone(decodedHold) || decodedHold.value._hold.cancelled === true) continue;
           const decoded = yield* Effect.result(decodeRow(row));
           if (Result.isSuccess(decoded)) {
-            disabledManualHolds.push({
+            manualHolds.push({
               task: decoded.success,
               retryAt: decodedHold.value._hold.retryAt,
             });
           }
         }
-        const due = tasks.flatMap((task) =>
-          task.nextRunAt === null ? [] : [{ task, dueAt: DateTime.makeUnsafe(task.nextRunAt) }],
-        );
         yield* Effect.forEach(
           due,
           ({ task, dueAt }) =>
             Effect.suspend(() => {
               const heldJson = heldRoutesById.get(task.id);
-              const activeHold =
+              const candidateHold =
                 heldJson === undefined
                   ? null
                   : Option.match(decodeHeldRoute(heldJson), {
                       onNone: () => null,
-                      onSome: (decoded) =>
-                        decoded._hold.cancelled !== true && decoded._hold.retryAt === task.nextRunAt
-                          ? decoded._hold
-                          : null,
+                      onSome: (decoded) => decoded._hold,
                     });
-              if (activeHold?.trigger === "manual") {
-                return runTask(task, "manual", undefined, undefined, undefined, activeHold.retryAt);
-              }
-              // A missed slot does not skip a later one the server is back in time for.
-              const slot =
-                activeHold === null && isMissedFixedTimeRun(task.schedule, dueAt, now)
-                  ? currentFixedTimeSlot(task.schedule, now)
-                  : dueAt;
-              return slot === null
+              const resolved = resolveScheduledTimerSlot({
+                schedule: task.schedule,
+                dueAt: DateTime.setZone(dueAt, now.zone),
+                now,
+                hold: candidateHold,
+              });
+              if (resolved.kind === "not_due") return Effect.void;
+              return resolved.kind === "missed"
                 ? rescheduleMissedRun(
                     task,
                     now,
                     "missed",
                     "Missed a scheduled run because the server was not running at that time.",
                   )
-                : runTask(task, "scheduled", undefined, slot);
+                : runTask(task, "scheduled", undefined, resolved.slot);
             }).pipe(
               Effect.catch((cause) =>
                 Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
@@ -3112,7 +3246,7 @@ export const layer = Layer.effect(
           { discard: true },
         );
         yield* Effect.forEach(
-          disabledManualHolds,
+          manualHolds,
           ({ task, retryAt }) =>
             runTask(task, "manual", undefined, undefined, undefined, retryAt).pipe(
               Effect.catch((cause) =>
@@ -3546,6 +3680,7 @@ export const layer = Layer.effect(
         input.modelRoute === undefined ? (existingTask?.modelRoute ?? null) : input.modelRoute;
       const gateScript =
         input.gateScript === undefined ? existingTask?.gateScript : input.gateScript;
+      const restoredNextRunAt = nextRunAt({ enabled: input.enabled, schedule }, now);
       const task: ScheduledTask = {
         id,
         title: input.title,
@@ -3573,9 +3708,7 @@ export const layer = Layer.effect(
         creationSource: input.creationSource ?? "web",
         createdAt: existingTask?.createdAt ?? iso(now),
         updatedAt: iso(now),
-        nextRunAt: scheduleUnchanged
-          ? existingTask.nextRunAt
-          : nextRunAt({ enabled: input.enabled, schedule }, now),
+        nextRunAt: scheduleUnchanged ? existingTask.nextRunAt : restoredNextRunAt,
         lastRunAt: existingTask?.lastRunAt ?? null,
         lastRunStatus: existingTask?.lastRunStatus ?? "never",
         lastRunError: existingTask?.lastRunError ?? null,
@@ -3589,6 +3722,7 @@ export const layer = Layer.effect(
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,
         input.modelRoute !== undefined,
+        restoredNextRunAt,
       );
       yield* notifyChanged;
       return { task: (yield* findTask(id)) ?? task };
@@ -3719,16 +3853,48 @@ export const layer = Layer.effect(
       "ScheduledTaskService.moveThreadTasks",
     )(function* (input) {
       if (input.threadIds.length === 0) return;
-      const moved = yield* sql<{ task_id: ScheduledTaskId }>`
-        UPDATE scheduled_tasks SET project_id = ${input.projectId},
-          last_run_model_route_json = ${invalidateTimerAndHold}
-        WHERE project_id != ${input.projectId} AND thread_id IN ${sql.in(input.threadIds)}
-        RETURNING task_id
-      `.pipe(
-        Effect.mapError((cause) =>
-          taskError("Could not move the thread's schedule tasks.", { cause }),
-        ),
-      );
+      const now = yield* localNow;
+      const moved = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<ScheduledTaskRow>`
+              SELECT * FROM scheduled_tasks
+              WHERE project_id != ${input.projectId} AND thread_id IN ${sql.in(input.threadIds)}
+            `;
+            for (const row of rows) {
+              const held =
+                row.last_run_status === "held" && row.last_run_model_route_json !== null
+                  ? Option.getOrUndefined(decodeHeldRoute(row.last_run_model_route_json))
+                  : undefined;
+              const hadActiveScheduledHold =
+                held !== undefined &&
+                held._hold.cancelled !== true &&
+                held._hold.trigger !== "manual" &&
+                row.next_run_at !== null &&
+                held._hold.retryAt === row.next_run_at;
+              let restoredNextRunAt = row.next_run_at;
+              if (hadActiveScheduledHold) {
+                const decoded = yield* Effect.result(decodeRow(row));
+                if (Result.isSuccess(decoded)) {
+                  restoredNextRunAt = nextRunAt(decoded.success, now);
+                }
+              }
+              yield* sql`
+                UPDATE scheduled_tasks
+                SET project_id = ${input.projectId},
+                    last_run_model_route_json = ${invalidateTimerAndHold},
+                    next_run_at = ${restoredNextRunAt}
+                WHERE task_id = ${row.task_id}
+              `;
+            }
+            return rows;
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            taskError("Could not move the thread's schedule tasks.", { cause }),
+          ),
+        );
       if (moved.length > 0) yield* notifyChanged;
     });
 
@@ -3793,6 +3959,7 @@ export const layer = Layer.effect(
       outcome: row.outcome as ScheduledTaskWebhookDeliveryOutcome,
       signatureVerified: row.signature_verified === 1,
       pendingWindow: row.outcome === "accepted" && row.pending_window === 1,
+      held: row.outcome === "accepted" && row.pending_held === 1,
       missingFields: Option.getOrElse(decodeMissingFieldsJson(row.missing_fields_json), () => []),
       error: row.error,
     });
@@ -3801,8 +3968,11 @@ export const layer = Layer.effect(
       input,
     ) =>
       sql<WebhookDeliveryRow>`
-        SELECT d.*, EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p
-          WHERE p.delivery_id = d.delivery_id AND p.state IN ('pending', 'dispatching', 'held')) AS pending_window
+        SELECT d.*,
+          EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p
+            WHERE p.delivery_id = d.delivery_id AND p.state IN ('pending', 'dispatching', 'held')) AS pending_window,
+          EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p
+            WHERE p.delivery_id = d.delivery_id AND p.state = 'held') AS pending_held
         FROM scheduled_task_webhook_deliveries d WHERE task_id = ${input.id}
         ORDER BY received_at DESC, rowid DESC
       `.pipe(
@@ -3823,8 +3993,11 @@ export const layer = Layer.effect(
       "ScheduledTaskService.getWebhookDelivery",
     )(function* (input) {
       const rows = yield* sql<WebhookDeliveryRow>`
-          SELECT d.*, EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p
-            WHERE p.delivery_id = d.delivery_id AND p.state IN ('pending', 'dispatching', 'held')) AS pending_window
+          SELECT d.*,
+            EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p
+              WHERE p.delivery_id = d.delivery_id AND p.state IN ('pending', 'dispatching', 'held')) AS pending_window,
+            EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p
+              WHERE p.delivery_id = d.delivery_id AND p.state = 'held') AS pending_held
           FROM scheduled_task_webhook_deliveries d WHERE task_id = ${input.id} AND delivery_id = ${input.deliveryId}
         `.pipe(
         NodeSqliteClient.readOnly,

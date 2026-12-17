@@ -4843,26 +4843,26 @@ it.effect(
         );
         expect(weekly.nextRunAt).toBe(nextMondayIso);
 
-        // On-demand Run now held: gets 5m retry instead of sitting Held behind next Monday.
+        // On-demand Run now held: keeps weekly nextRunAt intact while getting its own 5m retry backoff.
         const ran = yield* service.runNow({ id: weekly.id });
         expect(ran.task.lastRunStatus).toBe("held");
         expect(ran.task.runCount).toBe(0);
-        expect(ran.task.nextRunAt).toBe(
-          DateTime.formatIso(DateTime.makeUnsafe(tuesdayMillis + 5 * 60_000)),
-        );
+        expect(ran.task.nextRunAt).toBe(nextMondayIso);
         expect(harness.sends).toHaveLength(0);
 
-        // Retry 1 at +5m still held -> backs off 10m to +15m.
+        // Retry 1 at +5m still held -> backs off 10m to +15m without altering weekly nextRunAt.
         yield* TestClock.setTime(tuesdayMillis + 5 * 60_000);
         yield* waitForTaskRunSpan(yield* Ref.get(tick));
         const afterRetry1 = yield* service.find(weekly.id);
         expect(afterRetry1?.lastRunStatus).toBe("held");
-        expect(afterRetry1?.nextRunAt).toBe(
-          DateTime.formatIso(DateTime.makeUnsafe(tuesdayMillis + 15 * 60_000)),
-        );
+        expect(afterRetry1?.nextRunAt).toBe(nextMondayIso);
 
-        // Hold clears -> retries at +15m as manual, succeeds, and restores weekly Monday nextRunAt.
+        // Hold clears -> does not fire before +15m, then retries at +15m as manual and keeps Monday nextRunAt.
         holdActive = false;
+        yield* TestClock.setTime(tuesdayMillis + 14 * 60_000);
+        yield* yield* Ref.get(tick);
+        expect(harness.sends).toHaveLength(0);
+
         yield* TestClock.setTime(tuesdayMillis + 15 * 60_000);
         yield* waitForTaskRunSpan(yield* Ref.get(tick));
         expect(harness.sends).toHaveLength(1);
@@ -5080,4 +5080,611 @@ it.effect(
         }
       }).pipe(Effect.provide(harness.layer));
     }),
+);
+
+it.effect("preserves a one-time task's upcoming nextRunAt when an earlier Run now is held", () =>
+  Effect.gen(function* () {
+    const startMillis = Date.parse("2026-07-02T13:00:00.000Z"); // 09:00 EDT
+    const runAtSoonMillis = startMillis + 4 * 60_000; // 09:04 EDT
+    const runAtSoonIso = DateTime.formatIso(DateTime.makeUnsafe(runAtSoonMillis));
+    const runAtLaterMillis = startMillis + 10 * 60_000; // 09:10 EDT
+    const runAtLaterIso = DateTime.formatIso(DateTime.makeUnsafe(runAtLaterMillis));
+    const tick = yield* Ref.make(Effect.void);
+    let holdActive = true;
+
+    const spawner = Layer.succeed(
+      ChildProcessSpawner.ChildProcessSpawner,
+      ChildProcessSpawner.make((command) => {
+        if (command._tag !== "StandardCommand") {
+          return Effect.die("Expected StandardCommand");
+        }
+        const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+        const taskArg = args[args.indexOf("--scheduled-task") + 1];
+        const runArg = args[args.indexOf("--run") + 1];
+        const roleArg = args[args.indexOf("--role") + 1];
+        const payload = holdActive
+          ? {
+              action: "hold",
+              allow: false,
+              ok: false,
+              reason: "quota_exhausted",
+              scheduled_task: taskArg,
+              run: runArg,
+              role: roleArg,
+            }
+          : {
+              action: "run",
+              allow: true,
+              ok: true,
+              scheduled_task: taskArg,
+              run: runArg,
+              role: roleArg,
+              target: {
+                providerInstanceId: exactSelection.instanceId,
+                model: exactSelection.model,
+                options: exactSelection.options,
+              },
+            };
+        return Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(100),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.die("unused"),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.die("unused"),
+            stdin: null as never,
+            stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => null as never,
+            getOutputFd: () => Stream.empty,
+          }),
+        );
+      }),
+    );
+
+    const scheduler = Layer.mock(Scheduler.Scheduler)({
+      register: (name, work) =>
+        name !== "scheduled-tasks"
+          ? Effect.void
+          : Effect.context<Effect.Services<typeof work>>().pipe(
+              Effect.flatMap((context) =>
+                Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+              ),
+            ),
+    });
+
+    yield* TestClock.setTime(startMillis);
+    const harness = makeHarness({
+      settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
+      providers: providersWithExactModel,
+      spawner,
+      scheduler,
+    });
+
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+      // Case A: one-time 09:04 task, Run now at 09:00 is Held -> must keep nextRunAt at 09:04, not 09:05.
+      const { task: soonOnce } = yield* service.upsert(
+        yield* makeBaseTaskInput({
+          title: "One-time 09:04",
+          threadId: reportHolderId,
+          threadMode: "continue",
+          schedule: { type: "once", runAt: runAtSoonIso },
+          modelRoute: { role: "orchestrator", strict: true },
+        }),
+      );
+      const soonHold = yield* service.runNow({ id: soonOnce.id });
+      expect(soonHold.task.lastRunStatus).toBe("held");
+      expect(soonHold.task.runCount).toBe(0);
+      expect(soonHold.task.nextRunAt).toBe(runAtSoonIso);
+
+      // Case B: one-time 09:10 task, Run now at 09:00 is Held -> keeps 09:10, manual retry at 09:05 succeeds without losing 09:10.
+      const { task: laterOnce } = yield* service.upsert(
+        yield* makeBaseTaskInput({
+          title: "One-time 09:10",
+          threadId: reportHolderId,
+          threadMode: "continue",
+          schedule: { type: "once", runAt: runAtLaterIso },
+          modelRoute: { role: "orchestrator", strict: true },
+        }),
+      );
+      const laterHold = yield* service.runNow({ id: laterOnce.id });
+      expect(laterHold.task.lastRunStatus).toBe("held");
+      expect(laterHold.task.nextRunAt).toBe(runAtLaterIso);
+
+      // Hold clears: at 09:04 the scheduled one-time occurrence fires cleanly.
+      holdActive = false;
+      yield* TestClock.setTime(runAtSoonMillis);
+      yield* waitForTaskRunSpan(yield* Ref.get(tick));
+      const soonAfterScheduled = yield* service.find(soonOnce.id);
+      expect(soonAfterScheduled?.lastRunStatus).toBe("succeeded");
+      expect(soonAfterScheduled?.runCount).toBe(1);
+      expect(soonAfterScheduled?.nextRunAt).toBeNull();
+      expect((yield* service.listRuns({ id: soonOnce.id })).runs[0]?.trigger).toBe("scheduled");
+
+      // At 09:05 the manual hold retry for the 09:10 task fires and leaves 09:10 scheduled.
+      yield* TestClock.setTime(startMillis + 5 * 60_000);
+      yield* waitForTaskRunSpan(yield* Ref.get(tick));
+      const laterAfterManualRetry = yield* service.find(laterOnce.id);
+      expect(laterAfterManualRetry?.lastRunStatus).toBe("succeeded");
+      expect(laterAfterManualRetry?.runCount).toBe(1);
+      expect(laterAfterManualRetry?.nextRunAt).toBe(runAtLaterIso);
+      expect((yield* service.listRuns({ id: laterOnce.id })).runs[0]?.trigger).toBe("manual");
+
+      // At 09:10 the scheduled occurrence for the 09:10 task still fires.
+      yield* TestClock.setTime(runAtLaterMillis);
+      yield* waitForTaskRunSpan(yield* Ref.get(tick));
+      const laterAfterScheduled = yield* service.find(laterOnce.id);
+      expect(laterAfterScheduled?.lastRunStatus).toBe("succeeded");
+      expect(laterAfterScheduled?.runCount).toBe(2);
+      expect(laterAfterScheduled?.nextRunAt).toBeNull();
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+it.effect(
+  "restores normal nextRunAt when cancelling a held weekly task's Hold via route change",
+  () =>
+    Effect.gen(function* () {
+      // Monday 09:00 local -> next Monday 09:00 is 7 days away.
+      const mondayAtNine = DateTime.makeZonedUnsafe(
+        { year: 2026, month: 7, day: 6, hour: 9, minute: 0, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+      const mondayMillis = DateTime.toEpochMillis(mondayAtNine);
+      const nextMondayIso = DateTime.formatIso(
+        DateTime.toUtc(DateTime.add(mondayAtNine, { days: 7 })),
+      );
+      const tick = yield* Ref.make(Effect.void);
+      let holdActive = true;
+
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (command._tag !== "StandardCommand") {
+            return Effect.die("Expected StandardCommand");
+          }
+          const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+          const taskArg = args[args.indexOf("--scheduled-task") + 1];
+          const runArg = args[args.indexOf("--run") + 1];
+          const roleArg = args[args.indexOf("--role") + 1];
+          const payload = holdActive
+            ? {
+                action: "hold",
+                allow: false,
+                ok: false,
+                reason: "quota_exhausted",
+                scheduled_task: taskArg,
+                run: runArg,
+                role: roleArg,
+              }
+            : {
+                action: "run",
+                allow: true,
+                ok: true,
+                scheduled_task: taskArg,
+                run: runArg,
+                role: roleArg,
+                target: {
+                  providerInstanceId: exactSelection.instanceId,
+                  model: exactSelection.model,
+                  options: exactSelection.options,
+                },
+              };
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(101),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        }),
+      );
+
+      const scheduler = Layer.mock(Scheduler.Scheduler)({
+        register: (name, work) =>
+          name !== "scheduled-tasks"
+            ? Effect.void
+            : Effect.context<Effect.Services<typeof work>>().pipe(
+                Effect.flatMap((context) =>
+                  Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                ),
+              ),
+      });
+
+      yield* TestClock.setTime(mondayMillis - 60_000);
+      const harness = makeHarness({
+        settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
+        providers: providersWithExactModel,
+        spawner,
+        scheduler,
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task: weekly } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Weekly Monday coordinator task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00", weekdays: [1] },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+
+        // Monday 09:00 scheduled occurrence gets Held -> 5m retry deadline at 09:05.
+        yield* TestClock.setTime(mondayMillis);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        const held = yield* service.find(weekly.id);
+        expect(held?.lastRunStatus).toBe("held");
+        expect(held?.nextRunAt).toBe(
+          DateTime.formatIso(DateTime.makeUnsafe(mondayMillis + 5 * 60_000)),
+        );
+
+        // At Monday 09:01, changing the route cancels the Hold and must restore next Monday 09:00.
+        yield* TestClock.setTime(mondayMillis + 60_000);
+        const { task: edited } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: weekly.id,
+            title: "Weekly Monday coordinator task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00", weekdays: [1] },
+            modelRoute: { role: "worker", strict: false },
+          }),
+        );
+        expect(edited.nextRunAt).toBe(nextMondayIso);
+
+        // At Monday 09:05 (the cancelled Hold retry deadline), the weekly task must NOT fire early.
+        holdActive = false;
+        yield* TestClock.setTime(mondayMillis + 5 * 60_000);
+        yield* yield* Ref.get(tick);
+        expect(harness.sends).toHaveLength(0);
+
+        // At next Monday 09:00, it runs normally.
+        yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.add(mondayAtNine, { days: 7 })));
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        expect(harness.sends).toHaveLength(1);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "fails closed when redacting trailing-backslash capture truncations and multiline quoted secrets",
+  () =>
+    Effect.gen(function* () {
+      const syntheticPrefix = "syntheticSecretPrefix987";
+      const leadIn = `error password="${syntheticPrefix}`;
+      const fillerLen = 4096 - Buffer.byteLength(`${leadIn}\\`, "utf8");
+      const trailingBackslashStderr = `${leadIn}${"b".repeat(fillerLen)}\\afterCapSecret654"`;
+      expect(Buffer.byteLength(`${leadIn}${"b".repeat(fillerLen)}\\`, "utf8")).toBe(4096);
+
+      const multilineClosedStderr = [
+        "before multiline",
+        'password="multiLineOneSecret',
+        "multiLineTwoSecret",
+        'multiLineThreeSecret"',
+        "after multiline benign",
+      ].join("\n");
+
+      const multilineUnterminatedStderr = [
+        "before unclosed",
+        "secret='unclosedLineOneSecret",
+        "unclosedLineTwoSecret",
+        "unclosedLineThreeTail",
+      ].join("\n");
+
+      const makeHoldSpawner = (stderrText: string) =>
+        Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) => {
+            if (command._tag !== "StandardCommand") {
+              return Effect.die("Expected StandardCommand");
+            }
+            const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+            const payload = {
+              action: "hold",
+              allow: false,
+              ok: false,
+              reason: "quota_exhausted",
+              detail: 'multiline detail password="detailLine1\ndetailLine2Secret\\',
+              scheduled_task: args[args.indexOf("--scheduled-task") + 1],
+              run: args[args.indexOf("--run") + 1],
+              role: args[args.indexOf("--role") + 1],
+            };
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(102),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                exitStatus: Effect.die("unused"),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.die("unused"),
+                stdin: null as never,
+                stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+                stderr: Stream.succeed(new TextEncoder().encode(stderrText)),
+                all: Stream.empty,
+                getInputFd: () => null as never,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }),
+        );
+
+      const resolveStderr = (stderrText: string) =>
+        resolveScheduledTaskModelRoute({
+          taskId: reportTaskId,
+          fireKey: "fire:redact-b4",
+          projectId,
+          threadId: reportHolderId,
+          modelRoute: { role: "orchestrator", strict: true },
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providersWithExactModel),
+              }),
+              makeHoldSpawner(stderrText),
+            ),
+          ),
+        );
+
+      // 1. 4096-byte capture ending on a trailing backslash inside a quoted password must fail closed.
+      const resBackslash = yield* resolveStderr(trailingBackslashStderr);
+      expect(resBackslash.stderr).toContain("error");
+      expect(resBackslash.stderr).toContain("[REDACTED]");
+      expect(resBackslash.stderr ?? "").not.toContain(syntheticPrefix);
+      expect(resBackslash.stderr ?? "").not.toContain("afterCapSecret654");
+      expect(resBackslash.holdDetail ?? "").not.toContain("detailLine1");
+      expect(resBackslash.holdDetail ?? "").not.toContain("detailLine2Secret");
+
+      // 2. Closed multiline quoted password redacts all continuation lines while keeping benign text.
+      const resMultiline = yield* resolveStderr(multilineClosedStderr);
+      expect(resMultiline.stderr).toContain("before multiline");
+      expect(resMultiline.stderr).toContain("after multiline benign");
+      for (const leaked of ["multiLineOneSecret", "multiLineTwoSecret", "multiLineThreeSecret"]) {
+        expect(resMultiline.stderr ?? "").not.toContain(leaked);
+      }
+
+      // 3. Unterminated multiline single-quoted secret redacts through the end of capture.
+      const resUnterminated = yield* resolveStderr(multilineUnterminatedStderr);
+      expect(resUnterminated.stderr).toContain("before unclosed");
+      for (const leaked of [
+        "unclosedLineOneSecret",
+        "unclosedLineTwoSecret",
+        "unclosedLineThreeTail",
+      ]) {
+        expect(resUnterminated.stderr ?? "").not.toContain(leaked);
+      }
+
+      // 4. Persisted _hold.stderr never receives the truncated backslash secret prefix.
+      const harness = makeHarness({
+        settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
+        providers: providersWithExactModel,
+        spawner: makeHoldSpawner(trailingBackslashStderr),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const sql = yield* SqlClient.SqlClient;
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            threadId: reportHolderId,
+            threadMode: "continue",
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        yield* service.runNow({ id: task.id });
+        const [row] = yield* sql<{ last_run_model_route_json: string | null }>`
+          SELECT last_run_model_route_json FROM scheduled_tasks WHERE task_id = ${task.id}
+        `;
+        expect(row?.last_run_model_route_json ?? "").not.toContain(syntheticPrefix);
+        expect(row?.last_run_model_route_json ?? "").not.toContain("detailLine2Secret");
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "agrees between live scheduler and restart recovery when a daily Hold crosses into the next daily slot",
+  () =>
+    Effect.gen(function* () {
+      const day1AtNine = DateTime.makeZonedUnsafe(
+        { year: 2026, month: 7, day: 2, hour: 9, minute: 0, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+      const day2AtNine = DateTime.add(day1AtNine, { days: 1 });
+      const day3AtNine = DateTime.add(day1AtNine, { days: 2 });
+      const day1Millis = DateTime.toEpochMillis(day1AtNine);
+      const day2Millis = DateTime.toEpochMillis(day2AtNine);
+      const day2Iso = DateTime.formatIso(DateTime.toUtc(day2AtNine));
+      const day3Iso = DateTime.formatIso(DateTime.toUtc(day3AtNine));
+      const tick = yield* Ref.make(Effect.void);
+      const retryBlocked = yield* Deferred.make<void>();
+      let holdActive = true;
+      let blockNext = false;
+      const sends: Array<
+        Parameters<ThreadManagementService.ThreadManagementService["Service"]["sendToThread"]>[0]
+      > = [];
+      const sql = yield* SqlClient.SqlClient;
+
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (command._tag !== "StandardCommand") {
+              return yield* Effect.die("Expected StandardCommand");
+            }
+            const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
+            const taskArg = args[args.indexOf("--scheduled-task") + 1];
+            const runArg = args[args.indexOf("--run") + 1];
+            const roleArg = args[args.indexOf("--role") + 1];
+            if (blockNext) {
+              yield* Deferred.succeed(retryBlocked, undefined);
+              return yield* Effect.never;
+            }
+            const payload = holdActive
+              ? {
+                  action: "hold",
+                  allow: false,
+                  ok: false,
+                  reason: "coordinator_busy",
+                  scheduled_task: taskArg,
+                  run: runArg,
+                  role: roleArg,
+                }
+              : {
+                  action: "run",
+                  allow: true,
+                  ok: true,
+                  scheduled_task: taskArg,
+                  run: runArg,
+                  role: roleArg,
+                  target: {
+                    providerInstanceId: exactSelection.instanceId,
+                    model: exactSelection.model,
+                    options: exactSelection.options,
+                  },
+                };
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(103),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        ),
+      );
+
+      const serviceLayer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeCrypto.layer,
+            ManagedPolicy.layerTest(),
+            ServerSettings.layerTest({
+              scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providersWithExactModel),
+            }),
+            spawner,
+            Layer.mock(Scheduler.Scheduler)({
+              register: (name, work) =>
+                name !== "scheduled-tasks"
+                  ? Effect.void
+                  : Effect.context<Effect.Services<typeof work>>().pipe(
+                      Effect.flatMap((context) =>
+                        Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                      ),
+                    ),
+            }),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              isNonGitProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (threadId) =>
+                Effect.succeed({
+                  id: threadId,
+                  projectId,
+                  archivedAt: null,
+                  deletedAt: null,
+                } as never),
+              getThreadRecords: () => Effect.succeed({ runs: [], providerThreads: [] } as never),
+              getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+              sendToThread: (input) => {
+                sends.push(input);
+                return Effect.succeed({} as never);
+              },
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+          ),
+        ),
+        Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+      );
+
+      yield* TestClock.setTime(day1Millis - 60_000);
+      let taskId!: ScheduledTaskId;
+      let stuckTick!: Fiber.Fiber<void, never>;
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Daily long-hold task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:00" },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        taskId = task.id;
+
+        // Day 1 09:00 -> Held (backoff 5m to 09:05).
+        yield* TestClock.setTime(day1Millis);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        expect((yield* service.find(taskId))?.lastRunStatus).toBe("held");
+
+        // Holding right before Day 2 09:00 caps nextRunAt at Day 2 09:00 instead of overshooting it.
+        yield* TestClock.setTime(day2Millis - 3 * 60_000);
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        expect((yield* service.find(taskId))?.nextRunAt).toBe(day2Iso);
+
+        // Server is offline across Day 2 09:00 and wakes at Day 2 09:05 (inside Day 2 09:00's 10m grace period).
+        // Live scheduler starts an attempt and suffers a hard stop before dispatch.
+        blockNext = true;
+        yield* TestClock.setTime(day2Millis + 5 * 60_000);
+        stuckTick = yield* Effect.forkChild(yield* Ref.get(tick));
+        yield* Deferred.await(retryBlocked);
+
+        // Live scheduler must have resolved the fresh Day 2 09:00 slot (not the expired Day 1 09:00 Hold).
+        const [stamped] = yield* sql<{ last_run_model_route_json: string }>`
+          SELECT last_run_model_route_json FROM scheduled_tasks WHERE task_id = ${taskId}
+        `;
+        expect(JSON.parse(stamped!.last_run_model_route_json)).toMatchObject({
+          _strictTimer: {
+            slotAt: day2Iso,
+          },
+        });
+      }).pipe(Effect.provide(serviceLayer));
+
+      // Restart 10s later with hold cleared: recovery must agree with live scheduler and dispatch Day 2 09:00.
+      blockNext = false;
+      holdActive = false;
+      yield* TestClock.setTime(day2Millis + 5 * 60_000 + 10_000);
+      yield* Effect.gen(function* () {
+        const restarted = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* yield* Ref.get(tick);
+        const settled = yield* restarted.findSettled(taskId);
+        expect(sends).toHaveLength(1);
+        expect(settled?.lastRunStatus).toBe("succeeded");
+        expect(settled?.runCount).toBe(1);
+        expect(settled?.nextRunAt).toBe(day3Iso);
+      }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
+      yield* Fiber.interrupt(stuckTick);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

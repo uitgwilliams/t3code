@@ -115,6 +115,7 @@ const withService = <A, E>(
     readonly gate?: Deferred.Deferred<void>;
     readonly gateForTask?: (input: LaunchInput) => Deferred.Deferred<void> | undefined;
     readonly relayHookBaseUrl?: string;
+    readonly onWebhookOriginRead?: Effect.Effect<void>;
     readonly sql?: SqlClient.SqlClient;
     readonly workers?: Map<string, Effect.Effect<void>>;
     readonly policy?: ManagedPolicyDocument;
@@ -197,7 +198,9 @@ const withService = <A, E>(
       }),
       Layer.succeed(
         ScheduledTaskService.ScheduledTaskWebhookOrigin,
-        Effect.succeed({ relayHookBaseUrl: options.relayHookBaseUrl ?? null }),
+        (options.onWebhookOriginRead ?? Effect.void).pipe(
+          Effect.as({ relayHookBaseUrl: options.relayHookBaseUrl ?? null }),
+        ),
       ),
       ManagedPolicy.layerTest(options.policy),
       ServerSettings.layerTest(options.settings),
@@ -1287,6 +1290,13 @@ it.effect.each(["immediate", "coalesced"] as const)(
             })).deliveries;
             assert.equal(deliveriesWhileHeld[0]?.outcome, "accepted");
             assert.equal(deliveriesWhileHeld[0]?.pendingWindow, true);
+            assert.equal(deliveriesWhileHeld[0]?.held, true);
+            const detailWhileHeld = (yield* service.getWebhookDelivery({
+              id: task.id,
+              deliveryId: deliveriesWhileHeld[0]!.id,
+              acceptAnyOutcome: true,
+            })).delivery;
+            assert.equal(detailWhileHeld.held, true);
 
             // Re-delivery with the same replay key while held is deduplicated, never re-queued.
             const dupWhileHeld = yield* service.triggerWebhook(
@@ -1323,6 +1333,11 @@ it.effect.each(["immediate", "coalesced"] as const)(
               yield* sql`SELECT * FROM scheduled_task_webhook_pending WHERE task_id = ${task.id}`,
               [],
             );
+            const deliveriesAfterClear = (yield* service.listWebhookDeliveries({
+              id: task.id,
+              acceptAnyOutcome: true,
+            })).deliveries;
+            assert.equal(deliveriesAfterClear[0]?.held, false);
 
             // Replay key remains claimed after dispatch, and extra worker ticks do not re-dispatch.
             const dupAfterClear = yield* service.triggerWebhook(
@@ -1531,6 +1546,158 @@ it.effect(
           }),
         {
           workers,
+          settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
+          providers: [codexProvider],
+          spawner,
+        },
+      );
+    }),
+);
+
+it.effect(
+  "does not let a stale webhook Hold clear nextRunAt when an edit converts the task to a timer between initial snapshot and CAS",
+  () =>
+    Effect.gen(function* () {
+      const startMillis = Date.parse("2026-07-03T15:00:00.000Z");
+      yield* TestClock.setTime(startMillis);
+      const workers = new Map<string, Effect.Effect<void>>();
+      const originReadStarted = yield* Deferred.make<void>();
+      const originReadRelease = yield* Deferred.make<void>();
+      let interceptOriginRead = false;
+      const codexProvider: ServerProvider = {
+        driver: ProviderDriverKind.make("codex"),
+        instanceId: ProviderInstanceId.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-12-01T00:00:00.000Z",
+        models: [
+          {
+            slug: "gpt-6.1-terra",
+            name: "GPT 6.1 Terra",
+            aliases: [],
+            isCustom: false,
+            capabilities: { optionDescriptors: [] },
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (command._tag !== "StandardCommand") {
+            return Effect.die("Expected StandardCommand");
+          }
+          const taskArg = command.args[command.args.indexOf("--scheduled-task") + 1];
+          const runArg = command.args[command.args.indexOf("--run") + 1];
+          const roleArg = command.args[command.args.indexOf("--role") + 1];
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(90),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.die("unused"),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.die("unused"),
+              stdin: null as never,
+              stdout: Stream.succeed(
+                new TextEncoder().encode(
+                  JSON.stringify({
+                    action: "hold",
+                    allow: false,
+                    ok: false,
+                    reason: "coordinator_busy",
+                    scheduled_task: taskArg,
+                    run: runArg,
+                    role: roleArg,
+                  }),
+                ),
+              ),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => null as never,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        }),
+      );
+
+      yield* withService(
+        ({ service, launches, sql }) =>
+          Effect.gen(function* () {
+            const { task } = yield* service.upsert(
+              yield* webhookTaskInput({
+                modelRoute: { role: "orchestrator", strict: true },
+                schedule: {
+                  type: "webhook",
+                  dedupe: { replayKey: "{{body.pull_request.url}}" },
+                },
+              }),
+            );
+
+            // Pause runTask inside its initial findTask snapshot read, before the CAS baseline read.
+            interceptOriginRead = true;
+            const deliveryDone = yield* Deferred.make<void>();
+            const tracer = Tracer.make({
+              span: (options) => {
+                const span = new Tracer.NativeSpan(options);
+                const end = span.end.bind(span);
+                span.end = (...args) => {
+                  end(...args);
+                  if (span.name === "ScheduledTaskService.runWebhookDelivery") {
+                    Deferred.doneUnsafe(deliveryDone, Effect.void);
+                  }
+                };
+                return span;
+              },
+            });
+            const accepted = yield* service
+              .triggerWebhook(requestFor(task, { relayDeliveryId: "b1-webhook-to-timer" }))
+              .pipe(Effect.withTracer(tracer));
+            assert.deepInclude(accepted, { _tag: "accepted", outcome: "accepted" });
+
+            yield* Deferred.await(originReadStarted);
+
+            // Convert the task from webhook to a 60s interval timer while runTask holds the initial webhook snapshot.
+            const edited = yield* service.upsert(
+              yield* webhookTaskInput({
+                id: task.id,
+                modelRoute: { role: "orchestrator", strict: true },
+                schedule: { type: "interval", everyMs: 60_000 },
+              }),
+            );
+            const expectedTimerNextRunAt = DateTime.formatIso(
+              DateTime.makeUnsafe(startMillis + 60_000),
+            );
+            assert.equal(edited.task.schedule.type, "interval");
+            assert.equal(edited.task.nextRunAt, expectedTimerNextRunAt);
+
+            yield* Deferred.succeed(originReadRelease, undefined);
+            yield* Deferred.await(deliveryDone);
+
+            const after = yield* service.find(task.id);
+            assert.equal(after?.schedule.type, "interval");
+            assert.equal(after?.nextRunAt, expectedTimerNextRunAt);
+            assert.notEqual(after?.lastRunStatus, "held");
+            assert.notEqual(after?.lastRunStatus, "running");
+            assert.equal(yield* Queue.size(launches), 0);
+            assert.deepEqual(
+              yield* sql`SELECT * FROM scheduled_task_webhook_pending WHERE task_id = ${task.id}`,
+              [],
+            );
+          }),
+        {
+          workers,
+          onWebhookOriginRead: Effect.suspend(() => {
+            if (!interceptOriginRead) return Effect.void;
+            interceptOriginRead = false;
+            return Deferred.succeed(originReadStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(originReadRelease)),
+            );
+          }),
           settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
           providers: [codexProvider],
           spawner,
