@@ -1726,6 +1726,17 @@ function EnvironmentTasks({
                   )}
                 </Text>
               ) : null}
+              {task.lastRunStatus === "held" ? (
+                <Text className="text-sm text-warning-foreground" numberOfLines={2}>
+                  {task.modelRouteError ? (
+                    <T context="scheduled task run status">
+                      Held: <Var>{task.modelRouteError}</Var>
+                    </T>
+                  ) : (
+                    <T context="scheduled task run status">Held</T>
+                  )}
+                </Text>
+              ) : null}
               {task.lastRunError ? (
                 <Text className="text-sm text-danger-foreground" numberOfLines={2}>
                   <T>

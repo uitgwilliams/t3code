@@ -238,10 +238,14 @@ export function webhookDeliveryLabel(
   delivery: {
     readonly outcome: string;
     readonly pendingWindow?: boolean | undefined;
+    readonly held?: boolean | undefined;
   },
   resolve: MessageResolver = m,
 ) {
   if (delivery.outcome === "accepted") {
+    if (delivery.held) {
+      return resolve(msg({ context: "webhook delivery outcome" })`Held`);
+    }
     return delivery.pendingWindow
       ? resolve(msg("Opened window"))
       : resolve(msg({ context: "webhook delivery outcome" })`Ran`);

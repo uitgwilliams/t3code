@@ -37,10 +37,10 @@ const ScheduledTaskFixedTimeSchedule = Schema.Struct({
   weekdays: Schema.optional(
     Schema.Array(
       Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 6 })).annotate({
-        description: "Weekday: 0=Sun..6=Sat.",
+        description: "0=Sun..6=Sat.",
       }),
     ).annotate({
-      description: "Default: every day.",
+      description: "Default: daily.",
     }),
   ),
 });
@@ -79,7 +79,7 @@ const ScheduledTaskWebhookSignatureFields = {
   }),
   encoding: Schema.Literals(["hex", "base64"]),
   prefix: Schema.String.annotate({
-    description: "Digest prefix, e.g. 'sha256='; '' for none.",
+    description: "Prefix, e.g. 'sha256='; '' none.",
   }),
 };
 
@@ -94,7 +94,7 @@ export const MAX_WEBHOOK_DELIVERY_AGE_MINUTES = 24 * 60;
 const WebhookMaxDeliveryAgeMinutes = Schema.Int.check(
   Schema.isBetween({ minimum: 1, maximum: MAX_WEBHOOK_DELIVERY_AGE_MINUTES }),
 ).annotate({
-  description: "Skip offline requests older than this (min). Omit: all.",
+  description: "Max offline age (min). Omit: all.",
 });
 
 export function isWebhookDedupeTemplate(template: string): boolean {
@@ -126,7 +126,7 @@ const ScheduledTaskWebhookDedupe = Schema.Struct({
     Schema.Int.check(Schema.isBetween({ minimum: 10, maximum: 3600 })),
   ),
 }).annotate({
-  description: "Key templates such as {{body.id}}. Window in seconds, default 120.",
+  description: "Templates e.g. {{body.id}}. Window 120s.",
 });
 
 export const MAX_WEBHOOK_FILTERS = 16;
@@ -157,7 +157,7 @@ export const ScheduledTaskWebhookFilter = Schema.Union([
   Schema.Struct({ path: WebhookFilterPath, op: Schema.Literal("exists") }),
 ]).annotate({
   description:
-    "Path e.g. headers.x-event/body.action ([] matches any item). String compare; objects only 'exists'; notEquals needs no match. value: string, string[] ('in'), omit ('exists').",
+    "Path e.g. headers.x-event/body.action ([] any). Strings; objects 'exists'; notEquals allows none. value: string, string[] ('in'), omit ('exists').",
 });
 export type ScheduledTaskWebhookFilter = typeof ScheduledTaskWebhookFilter.Type;
 export type ScheduledTaskWebhookFilterOp = ScheduledTaskWebhookFilter["op"];
@@ -165,7 +165,7 @@ export type ScheduledTaskWebhookFilterOp = ScheduledTaskWebhookFilter["op"];
 const ScheduledTaskWebhookFilters = Schema.Array(ScheduledTaskWebhookFilter)
   .check(Schema.isMaxLength(MAX_WEBHOOK_FILTERS))
   .annotate({
-    description: "All must match. Max 16. Omitted: keep stored. [] clears.",
+    description: "All match. Omit: keep; []: clear.",
   });
 
 const ScheduledTaskWebhookSchedule = Schema.Struct({
@@ -185,7 +185,7 @@ const ScheduledTaskUpsertWebhookSchedule = Schema.Struct({
       Schema.Struct({
         ...ScheduledTaskWebhookSignatureFields,
         secret: Schema.optional(TrimmedNonEmptyString).annotate({
-          description: "Default: stored secret.",
+          description: "Default: saved.",
         }),
         secretRef: Schema.optional(SecretRef).annotate({
           description: "From request_secret (instead of secret); spent on save.",
@@ -227,7 +227,13 @@ export const ScheduledTaskUpsertSchedule = Schema.Union([
 ]);
 export type ScheduledTaskUpsertSchedule = typeof ScheduledTaskUpsertSchedule.Type;
 
-export const ScheduledTaskRunStatus = Schema.Literals(["never", "running", "succeeded", "failed"]);
+export const ScheduledTaskRunStatus = Schema.Literals([
+  "never",
+  "running",
+  "succeeded",
+  "failed",
+  "held",
+]);
 export type ScheduledTaskRunStatus = typeof ScheduledTaskRunStatus.Type;
 
 export const ScheduledTaskWebhookEndpoint = Schema.Struct({
@@ -254,8 +260,23 @@ export function scheduledTaskThreadMode(
 export const ScheduledTaskModelRoute = Schema.Struct({
   role: TrimmedNonEmptyString,
   class: Schema.optional(TrimmedNonEmptyString),
+  strict: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Require exact target (no fallback); resolver errors fail, holds defer. Default: false.",
+  }),
 });
 export type ScheduledTaskModelRoute = typeof ScheduledTaskModelRoute.Type;
+
+/** Stored in modelRouteError for a strict hold. Legacy route errors are free-form. */
+export const ScheduledTaskModelRouteHoldReason = Schema.Literals([
+  "resolver_unconfigured",
+  "resolver_failed",
+  "resolver_timeout",
+  "resolver_invalid_output",
+  "target_unverifiable",
+  "coordinator_hold",
+]);
+export type ScheduledTaskModelRouteHoldReason = typeof ScheduledTaskModelRouteHoldReason.Type;
 
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
@@ -382,6 +403,7 @@ export const ScheduledTaskWebhookDeliverySummary = Schema.Struct({
   outcome: Schema.Union([ScheduledTaskWebhookDeliveryOutcome, Schema.String]),
   signatureVerified: Schema.Boolean,
   pendingWindow: Schema.optional(Schema.Boolean),
+  held: Schema.optional(Schema.Boolean),
   missingFields: Schema.Array(Schema.String),
   error: Schema.NullOr(Schema.String),
 });

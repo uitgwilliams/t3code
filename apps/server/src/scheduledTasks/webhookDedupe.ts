@@ -120,9 +120,10 @@ const PendingRequestJson = Schema.fromJsonString(
     query: Schema.String,
     headers: Schema.Record(Schema.String, Schema.String),
     bodyText: Schema.String,
+    holdAttempts: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   }),
 );
-const encodePendingRequest = Schema.encodeEffect(PendingRequestJson);
+export const encodePendingRequest = Schema.encodeEffect(PendingRequestJson);
 export const decodePendingRequest = Schema.decodeUnknownEffect(PendingRequestJson);
 export const dedupeError = (cause: unknown) =>
   new ScheduledTaskError({ message: "Could not persist webhook dedupe state.", cause });

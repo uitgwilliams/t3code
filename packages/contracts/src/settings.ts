@@ -1747,6 +1747,10 @@ export const ServerSettings = Schema.Struct({
   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /** Optional argv prefix (no shell) resolving per-schedule model routes at fire time. */
   scheduledTaskModelRouteCommand: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  /** Default strict model routing on for holder-bound coordinator tasks when `strict` is unset. */
+  scheduledTaskStrictCoordinatorRouting: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2411,6 +2415,7 @@ export const ServerSettingsPatch = Schema.Struct({
   scheduledTaskModelRouteCommand: Schema.optionalKey(
     Schema.NullOr(Schema.Array(TrimmedNonEmptyString)),
   ),
+  scheduledTaskStrictCoordinatorRouting: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
@@ -2448,8 +2453,9 @@ export function requiredScopesForServerSettingsPatch(
       key === "secretProviders" ||
       // A server is a command T3 runs for every agent, like a provider binary.
       key === "mcpServers" ||
-      // The model-route resolver is a host command T3 runs on scheduled-task fires.
-      key === "scheduledTaskModelRouteCommand"
+      // The model-route resolver and its strict coordinator default govern host routing policy.
+      key === "scheduledTaskModelRouteCommand" ||
+      key === "scheduledTaskStrictCoordinatorRouting"
     ) {
       changesProviders = true;
     } else {

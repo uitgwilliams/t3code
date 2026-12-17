@@ -145,7 +145,7 @@ it("flattens schedule_task webhook filter items even when branches share an enum
     },
     required: ["op", "path"],
     description:
-      "Path e.g. headers.x-event/body.action ([] matches any item). String compare; objects only 'exists'; notEquals needs no match. value: string, string[] ('in'), omit ('exists').",
+      "Path e.g. headers.x-event/body.action ([] any). Strings; objects 'exists'; notEquals allows none. value: string, string[] ('in'), omit ('exists').",
   });
   expect(filters?.items).not.toHaveProperty("anyOf");
 });
