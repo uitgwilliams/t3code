@@ -289,6 +289,14 @@ const decodeModelSelectionJson = Schema.decodeUnknownEffect(ModelSelectionJson);
 const encodeModelSelectionJson = Schema.encodeEffect(ModelSelectionJson);
 const decodeModelRouteJson = Schema.decodeUnknownEffect(ModelRouteJson);
 const encodeModelRouteJson = Schema.encodeEffect(ModelRouteJson);
+const ManualRunRouteJson = Schema.fromJsonString(
+  Schema.Struct({
+    ...ScheduledTaskModelRoute.fields,
+    _runToken: Schema.String,
+  }),
+);
+const decodeManualRunRoute = Schema.decodeUnknownOption(ManualRunRouteJson);
+const encodeManualRunRoute = Schema.encodeEffect(ManualRunRouteJson);
 const HeadersJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const MissingFieldsJson = Schema.fromJsonString(Schema.Array(Schema.String));
 const decodeHeadersJson = Schema.decodeUnknownOption(HeadersJson);
@@ -749,13 +757,46 @@ export const layer = Layer.effect(
     const webhookFilteredLogWindows = yield* Ref.make<
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
+    type PendingRunRecovery =
+      | { readonly trigger: "scheduled"; readonly startedAt: string }
+      | { readonly trigger: "manual"; readonly startedAt: string; readonly runToken: string };
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
-    const interruptedTimers = yield* Ref.make<
-      ReadonlyMap<ScheduledTaskId, { readonly startedAt: string }>
-    >(new Map());
+    const interruptedTimers = yield* Ref.make<ReadonlyMap<ScheduledTaskId, PendingRunRecovery>>(
+      new Map(),
+    );
     const recoveringTimers = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const resumeTimerOnPoll = (id: ScheduledTaskId, startedAt: string) =>
-      Ref.update(interruptedTimers, (entries) => new Map(entries).set(id, { startedAt }));
+      Ref.update(interruptedTimers, (entries) =>
+        new Map(entries).set(id, { trigger: "scheduled", startedAt }),
+      );
+    const resumeManualOnPoll = (id: ScheduledTaskId, startedAt: string, runToken: string) =>
+      Ref.update(interruptedTimers, (entries) =>
+        new Map(entries).set(id, { trigger: "manual", startedAt, runToken }),
+      );
+    const decodeManualRecoveryRoute = (
+      row: ScheduledTaskRow,
+      pending: { readonly startedAt: string; readonly runToken: string },
+    ): ScheduledTaskModelRoute | null => {
+      if (
+        row.last_run_status !== "running" ||
+        row.last_run_at !== pending.startedAt ||
+        row.last_run_webhook_delivery_id !== null ||
+        row.last_run_model_route_json === null ||
+        Option.isSome(decodeTimerRoute(row.last_run_model_route_json))
+      ) {
+        return null;
+      }
+      const route = decodeManualRunRoute(row.last_run_model_route_json);
+      if (
+        Option.isNone(route) ||
+        route.value.strict !== true ||
+        route.value._runToken !== pending.runToken
+      ) {
+        return null;
+      }
+      const { _runToken: _ignoredToken, ...modelRoute } = route.value;
+      return modelRoute;
+    };
     const clearPendingRecovery = (id: ScheduledTaskId) =>
       Ref.update(interruptedTimers, (entries) => {
         if (!entries.has(id)) return entries;
@@ -1209,6 +1250,7 @@ export const layer = Layer.effect(
         } | null;
         readonly webhookDeliveryId: string | null;
         readonly strictTimerMode?: "require";
+        readonly manualRunToken?: string;
       }) {
         const modelRouteJson =
           input.routeResolution.modelRoute === null
@@ -1241,7 +1283,12 @@ export const layer = Layer.effect(
               input.strictTimerMode === "require"
                 ? sql`AND json_valid(last_run_model_route_json)
             AND json_extract(last_run_model_route_json, '$._strictTimer.version') = 1`
-                : sql``
+                : input.manualRunToken !== undefined
+                  ? sql`AND json_valid(last_run_model_route_json)
+            AND json_extract(last_run_model_route_json, '$.strict') = 1
+            AND json_extract(last_run_model_route_json, '$._strictTimer.version') IS NULL
+            AND json_extract(last_run_model_route_json, '$._runToken') = ${input.manualRunToken}`
+                  : sql``
             }
           RETURNING task_id
         `;
@@ -1690,6 +1737,7 @@ export const layer = Layer.effect(
       },
       nextOccurrence: (task: ScheduledTask, now: DateTime.Zoned) => string | null = nextRunAfterRun,
       strictTimerMode?: "require",
+      manualRunToken?: string,
     ) {
       const { fireKey, trigger, messageId, deliveryId } = occurrence;
       const { threadId, routeResolution } = outcome;
@@ -1751,6 +1799,7 @@ export const layer = Layer.effect(
           pendingOutcome: threadId === null ? null : { threadId, messageId },
           webhookDeliveryId: deliveryId ?? null,
           ...(strictTimerMode === undefined ? {} : { strictTimerMode }),
+          ...(manualRunToken === undefined ? {} : { manualRunToken }),
         });
         let completionResult: { readonly written: boolean; readonly runRowId: number | null } = {
           written: false,
@@ -2231,6 +2280,7 @@ export const layer = Layer.effect(
       const startedAtIso = iso(startedAt);
       let reconcileOnError = false;
       let stampedTimer = timerRetry !== undefined;
+      let manualRunToken: string | null = null;
       let preserveManualHoldNextRunAt = manualHoldRetryAt !== undefined;
       const reconcile = Effect.fnUntraced(function* (
         active: ScheduledTask,
@@ -2598,12 +2648,16 @@ export const layer = Layer.effect(
                 schedule: active.schedule,
               } satisfies TimerAttempt)
             : null;
+        const runToken =
+          strictRoute !== null && trigger === "manual" ? yield* random.uuidV4() : null;
         const strictRouteJson =
           strictRoute === null
             ? null
-            : initialTimer === null
-              ? yield* encodeModelRouteJson(strictRoute)
-              : yield* encodeTimerRoute({ ...strictRoute, _strictTimer: initialTimer });
+            : initialTimer !== null
+              ? yield* encodeTimerRoute({ ...strictRoute, _strictTimer: initialTimer })
+              : runToken !== null
+                ? yield* encodeManualRunRoute({ ...strictRoute, _runToken: runToken })
+                : yield* encodeModelRouteJson(strictRoute);
         let usedTimerRoute: string | null = null;
         if (timerRetry !== undefined && strictRoute !== null) {
           usedTimerRoute = yield* encodeTimerRoute({
@@ -2632,9 +2686,10 @@ export const layer = Layer.effect(
               stampedTimer = true;
             }),
           );
-        } else if (webhook === undefined)
+        } else if (webhook === undefined) {
           yield* markRunning(active.id, startedAtIso, strictRouteJson);
-        else
+          manualRunToken = runToken;
+        } else
           yield* sql
             .withTransaction(
               Effect.gen(function* () {
@@ -2682,7 +2737,9 @@ export const layer = Layer.effect(
           readonly moved?: boolean;
         }) {
           const { threadId } = outcome;
-          if (strictRoute !== null && threadId !== null) reconcileOnError = true;
+          if (strictRoute !== null && (threadId !== null || trigger === "manual")) {
+            reconcileOnError = true;
+          }
           if (webhook !== undefined && threadId !== null) {
             yield* Ref.set(webhook.disposition, strictRoute === null ? "dispatched" : "reconcile");
           }
@@ -2989,7 +3046,9 @@ export const layer = Layer.effect(
           stampedTimer
             ? resumeTimerOnPoll(task.id, startedAtIso)
             : reconcileOnError
-              ? Effect.void
+              ? manualRunToken !== null
+                ? resumeManualOnPoll(task.id, startedAtIso, manualRunToken)
+                : Effect.void
               : releaseStuckRun(
                   task,
                   startedAtIso,
@@ -3033,19 +3092,65 @@ export const layer = Layer.effect(
     });
 
     const recoverInterruptedTimer = Effect.fn("ScheduledTaskService.recoverInterruptedTimer")(
-      function* (id: ScheduledTaskId, startedAtIso: string) {
+      function* (id: ScheduledTaskId, pending: PendingRunRecovery) {
         const [row] = yield* getRows(id);
         if (
           row === undefined ||
           row.last_run_status !== "running" ||
           row.last_run_at === null ||
           row.last_run_model_route_json === null ||
-          row.last_run_at !== startedAtIso
+          row.last_run_at !== pending.startedAt
         )
           return true;
-        const stored = decodeTimerRoute(row.last_run_model_route_json);
         const startedAt = DateTime.make(row.last_run_at);
-        if (Option.isNone(stored) || Option.isNone(startedAt)) return true;
+        if (Option.isNone(startedAt)) return true;
+        if (pending.trigger === "manual") {
+          const route = decodeManualRecoveryRoute(row, pending);
+          if (route === null) return true;
+          const task = yield* decodeRow(row);
+          const occurrence = occurrenceIdentity(id, startedAt.value, "manual");
+          // A manual run must never consume a due-but-unfired scheduled occurrence.
+          const nextOccurrence = (source: ScheduledTask) =>
+            source.enabled ? source.nextRunAt : null;
+          const accepted = yield* findAcceptedOccurrence(occurrence, route);
+          if (accepted !== null) {
+            const { written, runRowId } = yield* finishOccurrence(
+              task,
+              occurrence,
+              row.last_run_at,
+              accepted,
+              nextOccurrence,
+              undefined,
+              pending.runToken,
+            );
+            if (written) {
+              yield* watchRunOutcome(
+                id,
+                row.last_run_at,
+                accepted.threadId,
+                occurrence.messageId,
+                runRowId,
+              );
+            }
+            return true;
+          }
+          yield* finishOccurrence(
+            task,
+            occurrence,
+            row.last_run_at,
+            {
+              threadId: null,
+              lastRunError: TIMER_RECOVERY_UNVERIFIED,
+              routeResolution: { ...NO_MODEL_ROUTE_RESOLUTION, modelRoute: route },
+            },
+            nextOccurrence,
+            undefined,
+            pending.runToken,
+          );
+          return true;
+        }
+        const stored = decodeTimerRoute(row.last_run_model_route_json);
+        if (Option.isNone(stored)) return true;
         const { _strictTimer: attempt, ...route } = stored.value;
         const task = yield* decodeRow(row);
         const now = yield* localNow;
@@ -3178,7 +3283,7 @@ export const layer = Layer.effect(
               ),
               (reserved) =>
                 reserved
-                  ? recoverInterruptedTimer(id, pending.startedAt).pipe(
+                  ? recoverInterruptedTimer(id, pending).pipe(
                       Effect.catch((cause) =>
                         Effect.logWarning("Could not reconcile scheduled dispatch", {
                           taskId: id,
