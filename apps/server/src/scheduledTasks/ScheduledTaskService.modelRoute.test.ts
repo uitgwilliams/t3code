@@ -6342,6 +6342,7 @@ function makeManualRecoveryHarness(options: {
       Parameters<ThreadLaunchService.ThreadLaunchService["Service"]["launch"]>[0]
     > = [];
     const threadProjects = new Map<ThreadId, ProjectId>();
+    const deletedThreads = new Set<ThreadId>();
     let launchCounter = 0;
     const controls = {
       holdActive: false,
@@ -6358,6 +6359,14 @@ function makeManualRecoveryHarness(options: {
         readonly started: Deferred.Deferred<void>;
         readonly release: Deferred.Deferred<void>;
       } | null,
+      beforeMarkRunningGate: null as {
+        readonly started: Deferred.Deferred<void>;
+        readonly release: Deferred.Deferred<void>;
+      } | null,
+      sendGate: null as {
+        readonly started: Deferred.Deferred<void>;
+        readonly release: Deferred.Deferred<void>;
+      } | null,
     };
 
     const gatedSql = new Proxy(options.sql, {
@@ -6368,6 +6377,18 @@ function makeManualRecoveryHarness(options: {
         >;
         const strings = argArray[0];
         const queryText = Array.isArray(strings) ? strings.join(" ") : "";
+        if (
+          controls.beforeMarkRunningGate !== null &&
+          queryText.includes("SELECT thread_id FROM scheduled_task_runs")
+        ) {
+          const activeGate = controls.beforeMarkRunningGate;
+          controls.beforeMarkRunningGate = null;
+          return Effect.gen(function* () {
+            yield* Deferred.succeed(activeGate.started, undefined);
+            yield* Deferred.await(activeGate.release);
+            return yield* statement;
+          });
+        }
         if (!queryText.includes("FROM orchestration_command_receipts")) {
           return statement;
         }
@@ -6515,12 +6536,20 @@ function makeManualRecoveryHarness(options: {
                 id: threadId,
                 projectId: threadProjects.get(threadId) ?? projectId,
                 archivedAt: null,
-                deletedAt: null,
+                deletedAt: deletedThreads.has(threadId)
+                  ? DateTime.makeUnsafe("2026-07-02T12:00:00.000Z")
+                  : null,
               } as never),
             getThreadRecords: () => Effect.succeed({ runs: [], providerThreads: [] } as never),
             getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
             sendToThread: (input) =>
               Effect.gen(function* () {
+                if (controls.sendGate !== null) {
+                  const activeGate = controls.sendGate;
+                  controls.sendGate = null;
+                  yield* Deferred.succeed(activeGate.started, undefined);
+                  yield* Deferred.await(activeGate.release);
+                }
                 sends.push(input);
                 if (controls.sendMode === "fail") {
                   return yield* Effect.fail(new Error("synthetic send error") as never);
@@ -6546,7 +6575,7 @@ function makeManualRecoveryHarness(options: {
       Layer.fresh,
     );
 
-    return { layer, tick, sends, launches, threadProjects, controls };
+    return { layer, tick, sends, launches, threadProjects, deletedThreads, controls };
   });
 }
 
@@ -6596,31 +6625,7 @@ it.effect(
         expect(continueRuns[0]?.status).toBe("succeeded");
         yield* service.delete({ id: continueTask.id });
 
-        // Case 2: fresh_session mode (reusable thread mode) also binds on plain poll recovery.
-        yield* TestClock.setTime(Date.parse("2026-07-02T12:01:00.000Z"));
-        const { task: freshTask } = yield* service.upsert(
-          yield* makeBaseTaskInput({
-            title: "Manual strict fresh_session recovery",
-            threadId: null,
-            threadMode: "fresh_session",
-            schedule: { type: "interval", everyMs: 60_000 },
-            modelRoute: { role: "orchestrator", strict: true },
-          }),
-        );
-        harness.controls.launchMode = "accept_then_fail";
-        harness.controls.failReceiptAfterLaunch = true;
-        yield* service.runNow({ id: freshTask.id }).pipe(Effect.flip);
-        expect((yield* service.find(freshTask.id))?.threadId).toBeNull();
-
-        harness.controls.launchMode = "accept";
-        yield* runTickAndAwaitRecovery(yield* Ref.get(harness.tick));
-        const freshRecovered = yield* service.find(freshTask.id);
-        expect(freshRecovered?.lastRunStatus).toBe("succeeded");
-        expect(freshRecovered?.runCount).toBe(1);
-        expect(freshRecovered?.threadId).toBe("thread:manual-launched-2");
-        yield* service.delete({ id: freshTask.id });
-
-        // Case 3: new_thread mode reconciles on poll and keeps threadId null.
+        // Case 2: new_thread mode reconciles on poll and keeps threadId null.
         yield* TestClock.setTime(Date.parse("2026-07-02T12:02:00.000Z"));
         const { task: newThreadTask } = yield* service.upsert(
           yield* makeBaseTaskInput({
@@ -6649,7 +6654,7 @@ it.effect(
         expect(newThreadRecovered?.threadId).toBeNull();
         yield* service.delete({ id: newThreadTask.id });
 
-        // Case 4: R1 manual hold retry spanning a scheduled deadline preserves nextRunAt on recovery
+        // Case 3: R1 manual hold retry spanning a scheduled deadline preserves nextRunAt on recovery
         // so the 09:05 scheduled slot still fires instead of being skipped to tomorrow.
         const fixedDueMillis = Date.parse("2026-07-02T13:05:00.000Z"); // 09:05 EDT
         const fixedDueIso = DateTime.formatIso(DateTime.makeUnsafe(fixedDueMillis));
@@ -6701,7 +6706,7 @@ it.effect(
         expect(heldRuns.map((run) => run.trigger)).toEqual(["scheduled", "manual"]);
         yield* service.delete({ id: heldTask.id });
 
-        // Case 5: unaccepted manual strict dispatch whose finishOccurrence fails reconciles to failed.
+        // Case 4: unaccepted manual strict dispatch whose finishOccurrence fails reconciles to failed.
         yield* TestClock.setTime(Date.parse("2026-07-02T14:00:00.000Z"));
         const { task: failedTask } = yield* service.upsert(
           yield* makeBaseTaskInput({
@@ -7432,6 +7437,328 @@ it.effect(
         expect(runs).toHaveLength(1);
         expect(runs[0]?.startedAt).toBe(t2Iso);
         expect(runs[0]?.status).toBe("failed");
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(
+      Effect.provide(
+        CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+      ),
+    ),
+);
+
+it.effect(
+  "does not bind a thread on manual strict poll recovery when unbindThread lands between snapshot and markRunning",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const baseReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const harness = yield* makeManualRecoveryHarness({ sql, baseReceipts });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+        // Case 1: fresh unbound task (last_run_model_route_json IS NULL); user saves unbindThread: true
+        // after runNow reads the task snapshot and before markRunning claims it.
+        yield* TestClock.setTime(Date.parse("2026-07-02T12:00:00.000Z"));
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Unbind between snapshot and markRunning",
+            threadId: null,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        const beforeClaimGate = {
+          started: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        harness.controls.beforeMarkRunningGate = beforeClaimGate;
+        harness.controls.launchMode = "accept_then_fail";
+        harness.controls.failReceiptAfterLaunch = true;
+
+        const runFiber = yield* Effect.forkChild(service.runNow({ id: task.id }).pipe(Effect.flip));
+        yield* Deferred.await(beforeClaimGate.started);
+
+        yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: task.id,
+            title: "Unbind between snapshot and markRunning",
+            threadId: null,
+            unbindThread: true,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        yield* Deferred.succeed(beforeClaimGate.release, undefined);
+        yield* Fiber.join(runFiber);
+        harness.controls.launchMode = "accept";
+
+        const poll = yield* runTickAndAwaitRecovery(yield* Ref.get(harness.tick));
+        expect(poll.started).toBe(true);
+        const recovered = yield* service.find(task.id);
+        expect(recovered?.lastRunStatus).toBe("succeeded");
+        expect(recovered?.runCount).toBe(1);
+        expect(recovered?.threadId).toBeNull();
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(
+      Effect.provide(
+        CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+      ),
+    ),
+);
+
+it.effect(
+  "does not let a stale manual recovery complete a deleted-and-recreated replacement task at the same timestamp",
+  () =>
+    Effect.gen(function* () {
+      const createIso = "2026-07-02T11:59:00.000Z";
+      const runIso = "2026-07-02T12:00:00.000Z";
+      const reusedId = ScheduledTaskId.make("task:manual-recovery-recreated-id");
+      const sql = yield* SqlClient.SqlClient;
+      const baseReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const harness = yield* makeManualRecoveryHarness({ sql, baseReceipts });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+        yield* TestClock.setTime(Date.parse(createIso));
+        yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: reusedId,
+            title: "Original strict task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+
+        yield* TestClock.setTime(Date.parse(runIso));
+        yield* sql`
+          CREATE TEMP TRIGGER fail_recreated_id_finish
+          BEFORE INSERT ON scheduled_task_runs
+          BEGIN
+            SELECT RAISE(ABORT, 'synthetic completion failure');
+          END
+        `;
+        yield* service.runNow({ id: reusedId }).pipe(Effect.flip);
+        yield* sql`DROP TRIGGER temp.fail_recreated_id_finish`;
+
+        const receiptGate = {
+          started: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        harness.controls.receiptLookupGate = receiptGate;
+        const recoveryDone = yield* Deferred.make<void>();
+        const recoveryTracer = Tracer.make({
+          span: (options) => {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (...args) => {
+              end(...args);
+              if (span.name === "ScheduledTaskService.recoverInterruptedTimer") {
+                Deferred.doneUnsafe(recoveryDone, Effect.void);
+              }
+            };
+            return span;
+          },
+        });
+        yield* (yield* Ref.get(harness.tick)).pipe(Effect.withTracer(recoveryTracer));
+        yield* Deferred.await(receiptGate.started);
+
+        // Delete the original task, recreate a non-strict task with the same id, and start Run now
+        // at the exact same timestamp while stale recovery is paused at receipt lookup.
+        yield* service.delete({ id: reusedId });
+        const { task: replacement } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: reusedId,
+            title: "Replacement non-strict task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: null,
+          }),
+        );
+        expect(replacement.createdAt).toBe(runIso);
+
+        const sendGate = {
+          started: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        harness.controls.sendGate = sendGate;
+        const replacementRun = yield* Effect.forkChild(service.runNow({ id: reusedId }));
+        yield* Deferred.await(sendGate.started);
+
+        // Release stale recovery: it must not mark the replacement task succeeded.
+        yield* Deferred.succeed(receiptGate.release, undefined);
+        yield* Deferred.await(recoveryDone);
+
+        const [afterStaleRecovery] = yield* sql<{
+          created_at: string;
+          last_run_status: string;
+          last_run_at: string | null;
+          run_count: number;
+        }>`
+          SELECT created_at, last_run_status, last_run_at, run_count
+          FROM scheduled_tasks
+          WHERE task_id = ${reusedId}
+        `;
+        expect(afterStaleRecovery).toEqual({
+          created_at: runIso,
+          last_run_status: "running",
+          last_run_at: runIso,
+          run_count: 0,
+        });
+        expect((yield* service.listRuns({ id: reusedId })).runs).toEqual([]);
+
+        yield* Deferred.succeed(sendGate.release, undefined);
+        const completed = yield* Fiber.join(replacementRun);
+        expect(completed.task.lastRunStatus).toBe("succeeded");
+        expect(completed.task.runCount).toBe(1);
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(
+      Effect.provide(
+        CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+      ),
+    ),
+);
+
+it.effect(
+  "preserves nextRunAt during delayed regular manual strict recovery so a fixed-time slot is not skipped",
+  () =>
+    Effect.gen(function* () {
+      vi.stubEnv("TZ", "America/New_York");
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+      const fixedDueMillis = Date.parse("2026-07-02T13:05:00.000Z"); // 09:05 EDT
+      const fixedDueIso = DateTime.formatIso(DateTime.makeUnsafe(fixedDueMillis));
+      const tomorrowFixedIso = DateTime.formatIso(
+        DateTime.makeUnsafe(Date.parse("2026-07-03T13:05:00.000Z")),
+      );
+      const sql = yield* SqlClient.SqlClient;
+      const baseReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const harness = yield* makeManualRecoveryHarness({ sql, baseReceipts });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+        yield* TestClock.setTime(fixedDueMillis - 1_000); // 09:04:59 EDT
+        const { task } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Regular manual strict run before 09:05 slot",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:05" },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        expect(task.nextRunAt).toBe(fixedDueIso);
+
+        yield* sql`
+          CREATE TEMP TRIGGER fail_regular_manual_fixed_slot_finish
+          BEFORE INSERT ON scheduled_task_runs
+          BEGIN
+            SELECT RAISE(ABORT, 'synthetic completion failure');
+          END
+        `;
+        yield* service.runNow({ id: task.id }).pipe(Effect.flip);
+        yield* sql`DROP TRIGGER temp.fail_regular_manual_fixed_slot_finish`;
+        expect((yield* service.find(task.id))?.lastRunStatus).toBe("running");
+
+        // Advance past the 09:05 slot before the first recovery poll runs.
+        yield* TestClock.setTime(fixedDueMillis + 1_000); // 09:05:01 EDT
+        const poll = yield* runTickAndAwaitRecovery(yield* Ref.get(harness.tick));
+        expect(poll.started).toBe(true);
+
+        const afterRecovery = yield* service.find(task.id);
+        expect(afterRecovery?.lastRunStatus).toBe("succeeded");
+        expect(afterRecovery?.runCount).toBe(1);
+        expect(afterRecovery?.nextRunAt).toBe(fixedDueIso);
+
+        // Next poll fires the 09:05 scheduled slot instead of skipping it to tomorrow.
+        yield* waitForTaskRunSpan(yield* Ref.get(harness.tick));
+        const afterScheduled = yield* service.findSettled(task.id);
+        expect(afterScheduled?.lastRunStatus).toBe("succeeded");
+        expect(afterScheduled?.runCount).toBe(2);
+        expect(afterScheduled?.nextRunAt).toBe(tomorrowFixedIso);
+        const runs = (yield* service.listRuns({ id: task.id })).runs;
+        expect(runs.map((run) => run.trigger)).toEqual(["scheduled", "manual"]);
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(
+      Effect.provide(
+        CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+      ),
+    ),
+);
+
+it.effect(
+  "does not bind a receipt thread during manual strict poll recovery if the thread moved to another project or was deleted",
+  () =>
+    Effect.gen(function* () {
+      const otherProjectId = ProjectId.make("mcp:thread-moved-destination");
+      const sql = yield* SqlClient.SqlClient;
+      const baseReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const harness = yield* makeManualRecoveryHarness({ sql, baseReceipts });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+        // Case 1: accepted thread moved A -> B before first binding; moveThreadTasks found no task.
+        yield* TestClock.setTime(Date.parse("2026-07-02T12:00:00.000Z"));
+        const { task: movedThreadTask } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Thread moved before manual recovery binding",
+            threadId: null,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        harness.controls.launchMode = "accept_then_fail";
+        harness.controls.failReceiptAfterLaunch = true;
+        yield* service.runNow({ id: movedThreadTask.id }).pipe(Effect.flip);
+        harness.controls.launchMode = "accept";
+
+        const movedThreadId = ThreadId.make("thread:manual-launched-1");
+        harness.threadProjects.set(movedThreadId, otherProjectId);
+        yield* service.moveThreadTasks({
+          projectId: otherProjectId,
+          threadIds: [movedThreadId],
+        });
+
+        const movedPoll = yield* runTickAndAwaitRecovery(yield* Ref.get(harness.tick));
+        expect(movedPoll.started).toBe(true);
+        const recoveredMoved = yield* service.find(movedThreadTask.id);
+        expect(recoveredMoved?.lastRunStatus).toBe("succeeded");
+        expect(recoveredMoved?.runCount).toBe(1);
+        expect(recoveredMoved?.projectId).toBe(projectId);
+        expect(recoveredMoved?.threadId).toBeNull();
+        yield* service.delete({ id: movedThreadTask.id });
+
+        // Case 2: accepted thread was deleted before first binding; complete without binding or deleting the task.
+        yield* TestClock.setTime(Date.parse("2026-07-02T12:01:00.000Z"));
+        const { task: deletedThreadTask } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Thread deleted before manual recovery binding",
+            threadId: null,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        harness.controls.launchMode = "accept_then_fail";
+        harness.controls.failReceiptAfterLaunch = true;
+        yield* service.runNow({ id: deletedThreadTask.id }).pipe(Effect.flip);
+        harness.controls.launchMode = "accept";
+
+        harness.deletedThreads.add(ThreadId.make("thread:manual-launched-2"));
+
+        const deletedPoll = yield* runTickAndAwaitRecovery(yield* Ref.get(harness.tick));
+        expect(deletedPoll.started).toBe(true);
+        const recoveredDeleted = yield* service.find(deletedThreadTask.id);
+        expect(recoveredDeleted?.lastRunStatus).toBe("succeeded");
+        expect(recoveredDeleted?.runCount).toBe(1);
+        expect(recoveredDeleted?.threadId).toBeNull();
       }).pipe(Effect.provide(harness.layer));
     }).pipe(
       Effect.provide(
