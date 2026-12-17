@@ -113,6 +113,7 @@ import {
   webhookDeliveryLabel,
   defaultScheduledTaskProjectId,
   matchesScheduledTaskScope,
+  modelRouteErrorLabel,
   scheduleFromDraft,
   scheduleLabel,
   scheduledTaskDefaultModel,
@@ -1025,9 +1026,15 @@ function ScheduledTaskRow({
           {task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread" ? (
             <ScheduledTaskThreadLink environmentId={environmentId} threadId={task.threadId} />
           ) : null}
-          {task.lastRunError ? <span className="text-destructive">{task.lastRunError}</span> : null}
+          {task.lastRunError ? (
+            <span className="text-destructive">
+              {modelRouteErrorLabel(task.lastRunError, messages)}
+            </span>
+          ) : null}
           {(task.modelRouteFallback || task.lastRunStatus === "held") && task.modelRouteError ? (
-            <span className="text-muted-foreground">{task.modelRouteError}</span>
+            <span className="text-muted-foreground">
+              {modelRouteErrorLabel(task.modelRouteError, messages)}
+            </span>
           ) : null}
         </div>
       }
