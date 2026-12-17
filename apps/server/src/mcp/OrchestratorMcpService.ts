@@ -129,6 +129,12 @@ import {
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import { makeDelegatedTaskWatchStopped } from "../orchestration-v2/delegatedTaskWatch.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  EMPTY_PENDING_REQUEST_SUMMARY,
+  pendingRequestsFromRecords,
+  readPendingRequestSummariesByThreadId,
+  type ThreadPendingRequestSummary,
+} from "../orchestration-v2/PendingRequestsQuery.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as LogicalMcpRequests from "./LogicalMcpRequests.ts";
@@ -1178,6 +1184,7 @@ function listItemFromShell(
   scope: McpInvocationScope,
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
+  pendingSummary: ThreadPendingRequestSummary = EMPTY_PENDING_REQUEST_SUMMARY,
 ): OrchestratorMcpThreadListItem {
   return {
     threadId: shell.id,
@@ -1200,6 +1207,8 @@ function listItemFromShell(
     ...(scope.threadGroups === true && shell.group ? { group: shell.group } : {}),
     ...threadBackgroundWork(shell),
     waitingForInput: shell.pendingRuntimeRequest !== null,
+    pendingRequestCount: pendingSummary.count,
+    oldestPendingRequestAt: pendingSummary.oldestCreatedAt,
     parentThreadId: shell.lineage.parentThreadId,
     relationshipToParent: shell.lineage.relationshipToParent,
     ...orchestratorMcpThreadReadOnly(shell),
@@ -1241,13 +1250,14 @@ function threadDetail(
   projection: Pick<
     OrchestrationV2ThreadProjection,
     "thread" | "runs" | "runtimeRequests" | "providerTurns"
-  >,
+  > & { readonly turnItems?: OrchestrationV2ThreadProjection["turnItems"] },
   runCount: number,
   itemCount: number,
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
   firstPage: boolean,
 ): OrchestratorMcpThreadDetail {
+  const pendingRequests = pendingRequestsFromRecords(projection);
   const pendingQuestionRequestIds = liveQuestionRequestIds(projection);
   const backgroundWork = threadBackgroundWork(shell);
   const pendingBackgroundTasks = backgroundWork.pendingBackgroundTasks ?? [];
@@ -1294,9 +1304,8 @@ function threadDetail(
       : { delegatedFrom: projection.thread.delegatedFrom }),
     runCount,
     itemCount,
-    pendingRequestCount: projection.runtimeRequests.filter(
-      (request) => request.status === "pending",
-    ).length,
+    pendingRequestCount: pendingRequests.length,
+    pendingRequests,
     ...(pendingQuestionRequestIds.length === 0 ? {} : { pendingQuestionRequestIds }),
     archived: projection.thread.archivedAt !== null,
     ...threadSettlement(projection.thread),
@@ -1588,6 +1597,7 @@ function timelineItemsWithinBudget(
 
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
+  const sql = yield* SqlClient.SqlClient;
   const logicalRequests = yield* LogicalMcpRequests.LogicalMcpRequests;
   const events = yield* EventStore.EventStoreV2;
   const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
@@ -1853,21 +1863,22 @@ const make = Effect.gen(function* () {
       shell.lineage.relationshipToParent === "subagent"
     ) {
       const target = yield* threadManagement
-        .getProjectThreadRecords(input, [
-          "runs",
-          "providerTurns",
-          "runtimeRequests",
-          "contextTransfers",
-        ])
+        .getProjectThreadRecords(
+          input,
+          ["runs", "providerTurns", "runtimeRequests", "turnItems", "contextTransfers"],
+          { turnItemTypes: ["secret_request"], turnItemStatuses: ["waiting"] },
+        )
         .pipe(Effect.mapError(threadManagementFailure));
       return { parent, target, shell, runCount: target.runs.length } as const;
     }
     // Long threads hold thousands of runs; the read shows only the recent and active ones.
     const [records, runCount] = yield* Effect.all([
-      threadManagement.getProjectThreadRecords(input, ["runs", "runtimeRequests"], {
+      threadManagement.getProjectThreadRecords(input, ["runs", "runtimeRequests", "turnItems"], {
         latestRunLimit: runLimit,
         runStatuses: ThreadManagementService.ACTIVE_RUN_STATUSES,
         runtimeRequestStatuses: ["pending"],
+        turnItemTypes: ["secret_request"],
+        turnItemStatuses: ["waiting"],
       }),
       threadManagement.getRunCount(shell.id),
     ]).pipe(Effect.mapError(threadManagementFailure));
@@ -4146,10 +4157,21 @@ const make = Effect.gen(function* () {
         page = filtered.slice(cursor, cursor + limit);
       }
       const nextCursor = cursor + limit < total ? cursor + limit : null;
+      const pendingByThreadId = yield* readPendingRequestSummariesByThreadId(
+        sql,
+        page.map((shell) => shell.id),
+      ).pipe(Effect.mapError(listFailure));
       return {
         projectId,
         currentThreadId: parent?.thread.id ?? null,
-        threads: page.map((shell) => listItemFromShell(scope, shell, nowMs)),
+        threads: page.map((shell) =>
+          listItemFromShell(
+            scope,
+            shell,
+            nowMs,
+            pendingByThreadId.get(shell.id) ?? EMPTY_PENDING_REQUEST_SUMMARY,
+          ),
+        ),
         nextCursor,
         total,
       } satisfies OrchestratorMcpThreadListResult;

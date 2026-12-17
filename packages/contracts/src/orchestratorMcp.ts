@@ -507,6 +507,20 @@ export const OrchestratorMcpThreadBackgroundTask = Schema.Struct({
 });
 export type OrchestratorMcpThreadBackgroundTask = typeof OrchestratorMcpThreadBackgroundTask.Type;
 
+export const OrchestratorMcpPendingRequestKind = Schema.Literals([
+  "approval",
+  "user-input",
+  "secret",
+]);
+export type OrchestratorMcpPendingRequestKind = typeof OrchestratorMcpPendingRequestKind.Type;
+
+export const OrchestratorMcpPendingRequest = Schema.Struct({
+  requestId: TrimmedNonEmptyString,
+  kind: OrchestratorMcpPendingRequestKind,
+  createdAt: IsoDateTime,
+});
+export type OrchestratorMcpPendingRequest = typeof OrchestratorMcpPendingRequest.Type;
+
 export const OrchestratorMcpThreadListItem = Schema.Struct({
   threadId: ThreadId,
   projectId: ProjectId,
@@ -538,6 +552,10 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   pendingBackgroundTasks: Schema.optional(Schema.Array(OrchestratorMcpThreadBackgroundTask)),
   /** A question or approval waits on an answer. Absent from linked environments that predate it. */
   waitingForInput: Schema.optional(Schema.Boolean),
+  /** Pending approval, user-input and secret requests on this thread. Absent from linked environments that predate it. */
+  pendingRequestCount: Schema.optional(NonNegativeInt),
+  /** Oldest pending request timestamp on this thread, or null when none. Absent from linked environments that predate it. */
+  oldestPendingRequestAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   parentThreadId: Schema.NullOr(ThreadId),
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
   readOnly: OrchestratorMcpThreadReadOnly,
@@ -572,6 +590,8 @@ export const ORCHESTRATOR_MCP_THREAD_LIST_SUMMARY_KEYS = [
   "pinned",
   "group",
   "blockedOnThreadWait",
+  "pendingRequestCount",
+  "oldestPendingRequestAt",
   "parentThreadId",
   "relationshipToParent",
   "delegatedFrom",
@@ -652,6 +672,8 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   runCount: NonNegativeInt,
   itemCount: NonNegativeInt,
   pendingRequestCount: NonNegativeInt,
+  /** Pending approval, user-input and secret requests on this thread, sorted by createdAt then requestId. Absent from linked environments that predate it. */
+  pendingRequests: Schema.optional(Schema.Array(OrchestratorMcpPendingRequest)),
   /** Live questions the active turn waits on; answer them with `t3_pending_request`. Absent when none. */
   pendingQuestionRequestIds: Schema.optional(Schema.Array(RuntimeRequestId)),
   archived: Schema.Boolean,
