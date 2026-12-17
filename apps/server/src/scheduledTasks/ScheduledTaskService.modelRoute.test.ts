@@ -5494,6 +5494,41 @@ it.effect(
         expect(intervalAfterScheduled?.runCount).toBe(2);
         const intervalRuns = (yield* service.listRuns({ id: intervalTask.id })).runs;
         expect(intervalRuns.map((run) => run.trigger)).toEqual(["scheduled", "manual"]);
+
+        // Case 3: daily 09:05 task held by Run now; pressing Run now again at 09:04:59 spans 09:05.
+        yield* TestClock.setTime(fixedDueMillis - 5 * 60_000 - 1_000); // 08:59:59
+        const { task: runNowRetryTask } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            title: "Daily 09:05 strict Run now retry task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "fixed_time", timeOfDay: "09:05" },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        expect(runNowRetryTask.nextRunAt).toBe(fixedDueIso);
+
+        holdActive = true;
+        const heldForRunNow = yield* service.runNow({ id: runNowRetryTask.id });
+        expect(heldForRunNow.task.lastRunStatus).toBe("held");
+        expect(heldForRunNow.task.nextRunAt).toBe(fixedDueIso);
+
+        holdActive = false;
+        advanceResolverMs = 2_000;
+        yield* TestClock.setTime(fixedDueMillis - 1_000); // 09:04:59
+        const retriedViaRunNow = yield* service.runNow({ id: runNowRetryTask.id });
+        expect(retriedViaRunNow.task.lastRunStatus).toBe("succeeded");
+        expect(retriedViaRunNow.task.runCount).toBe(1);
+        expect(retriedViaRunNow.task.nextRunAt).toBe(fixedDueIso);
+
+        // Next tick at 09:05:01 must still fire the 09:05 scheduled slot.
+        yield* waitForTaskRunSpan(yield* Ref.get(tick));
+        const runNowRetryAfterScheduled = yield* service.find(runNowRetryTask.id);
+        expect(runNowRetryAfterScheduled?.lastRunStatus).toBe("succeeded");
+        expect(runNowRetryAfterScheduled?.runCount).toBe(2);
+        expect(runNowRetryAfterScheduled?.nextRunAt).toBe(tomorrowFixedIso);
+        const runNowRetryRuns = (yield* service.listRuns({ id: runNowRetryTask.id })).runs;
+        expect(runNowRetryRuns.map((run) => run.trigger)).toEqual(["scheduled", "manual"]);
       }).pipe(Effect.provide(harness.layer));
     }),
 );

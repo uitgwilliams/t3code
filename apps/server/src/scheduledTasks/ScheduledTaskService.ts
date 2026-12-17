@@ -2236,6 +2236,7 @@ export const layer = Layer.effect(
       const startedAtIso = iso(startedAt);
       let reconcileOnError = false;
       let stampedTimer = timerRetry !== undefined;
+      let preserveManualHoldNextRunAt = manualHoldRetryAt !== undefined;
       const reconcile = Effect.fnUntraced(function* (
         active: ScheduledTask,
         occurrence: ReturnType<typeof occurrenceIdentity>,
@@ -2484,6 +2485,7 @@ export const layer = Layer.effect(
           (manualHoldRetryAt === undefined || priorHold.retryAt === manualHoldRetryAt)
             ? priorHold
             : null;
+        if (activeManualHold !== null) preserveManualHoldNextRunAt = true;
         if (
           manualHoldRetryAt !== undefined &&
           (activeManualHold === null ||
@@ -2696,7 +2698,7 @@ export const layer = Layer.effect(
             outcome,
             timerRetry !== undefined
               ? (task, now) => nextRunAfterTimerRecovery(task, now, timerRetry.attempt.dueAt)
-              : manualHoldRetryAt !== undefined
+              : preserveManualHoldNextRunAt
                 ? (task) => (task.enabled ? task.nextRunAt : null)
                 : undefined,
           );
@@ -2993,7 +2995,7 @@ export const layer = Layer.effect(
             ? resumeTimerOnPoll(task.id, startedAtIso)
             : reconcileOnError
               ? trigger === "manual"
-                ? resumeManualOnPoll(task.id, startedAtIso, manualHoldRetryAt !== undefined)
+                ? resumeManualOnPoll(task.id, startedAtIso, preserveManualHoldNextRunAt)
                 : Effect.void
               : releaseStuckRun(
                   task,
@@ -3001,7 +3003,7 @@ export const layer = Layer.effect(
                   trigger,
                   errorMessage(cause),
                   webhook?.deliveryId,
-                  manualHoldRetryAt !== undefined,
+                  preserveManualHoldNextRunAt,
                 ),
         ),
       );
