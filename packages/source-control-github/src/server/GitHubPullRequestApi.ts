@@ -1,3 +1,4 @@
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import { isCommitSha, normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import {
   diffFileSection,
@@ -61,6 +62,7 @@ import {
   PullRequestStackMembership,
   PullRequestStats,
   PullRequestWatchFingerprint,
+  PullRequestWatchFingerprintWithReadyEvents,
 } from "./pullRequestBatches.graphql.ts";
 import {
   PullRequestMutationsGraphQLGroup,
@@ -1081,6 +1083,7 @@ const PullRequestGraphQLGroup = GraphQLGroup.merge(
     PullRequestStats,
     PullRequestStackMembership,
     PullRequestWatchFingerprint,
+    PullRequestWatchFingerprintWithReadyEvents,
   ),
   GraphQLGroup.make(
     LenientPullRequestSearch,
@@ -1103,6 +1106,7 @@ interface RestReadInput<A> {
 /** @public */
 export const make = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
+  const { prWatchFastWake } = yield* FeatureFlags.FeatureFlags;
   const appAccess = yield* GitHubAppAccess.GitHubAppAccess;
   const policy = yield* GitHubRequestPolicy.GitHubRequestPolicy;
   const httpClient = yield* HttpClient.HttpClient;
@@ -2024,9 +2028,13 @@ export const make = Effect.gen(function* () {
   );
 
   // A missing fingerprint triggers a full watch read; a failed request fails the whole batch.
-  const watchFingerprintResolver = GraphQLResolver.aliased(client.PullRequestWatchFingerprint, {
-    batchKey: GitHubGraphQlClient.batchKey,
-  }).pipe(
+  const fingerprintQuery = prWatchFastWake
+    ? client.PullRequestWatchFingerprintWithReadyEvents
+    : client.PullRequestWatchFingerprint;
+  const watchFingerprintResolver = GraphQLResolver.aliased<typeof fingerprintQuery.operation>(
+    fingerprintQuery,
+    { batchKey: GitHubGraphQlClient.batchKey },
+  ).pipe(
     RequestResolver.setDelay(SUMMARY_BATCH_WINDOW),
     RequestResolver.batchN(STAT_ALIASES_PER_REQUEST),
   );

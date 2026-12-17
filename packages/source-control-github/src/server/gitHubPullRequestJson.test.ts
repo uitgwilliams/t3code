@@ -19,7 +19,7 @@ import {
   toReviewThreadPage,
   toViewerPermissions,
 } from "./gitHubPullRequestJson.ts";
-import { PullRequestWatchFingerprint } from "./pullRequestBatches.graphql.ts";
+import { PullRequestWatchFingerprintWithReadyEvents } from "./pullRequestBatches.graphql.ts";
 import {
   PullRequestActivity,
   PullRequestCore,
@@ -1371,7 +1371,9 @@ describe("host-native stack decoding", () => {
   });
 });
 
-const decodeWatchedResult = Schema.decodeUnknownSync(PullRequestWatchFingerprint.result);
+const decodeWatchedResult = Schema.decodeUnknownSync(
+  PullRequestWatchFingerprintWithReadyEvents.result,
+);
 const decodeWatched = (pullRequest: object) =>
   decodeWatchedResult({ repository: { pullRequest } }).repository!.pullRequest!;
 

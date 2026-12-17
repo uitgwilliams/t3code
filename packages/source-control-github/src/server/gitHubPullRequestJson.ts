@@ -53,6 +53,7 @@ import {
   PullRequestSummaryWithStacks,
   PullRequestSummaryWithStacksRepositoryPullRequestPullRequest,
   type PullRequestWatchFingerprintRepositoryPullRequestPullRequest as WatchedPullRequest,
+  type PullRequestWatchFingerprintWithReadyEventsRepositoryPullRequestPullRequest as WatchedPullRequestWithReadyEvents,
 } from "./pullRequestBatches.graphql.ts";
 import {
   CheckRunStateCount,
@@ -1190,7 +1191,7 @@ export interface GitHubPullRequestWatchFingerprint {
   readonly status: string;
   readonly remarks: string;
   readonly isDraft: boolean;
-  readonly readyForReviewCount: number;
+  readonly readyForReviewCount?: number;
 }
 
 type EditedConnection = WatchedPullRequest["comments"] | WatchedPullRequest["reviews"];
@@ -1211,7 +1212,7 @@ const stateCounts = (counts: StateCounts) =>
     .join(",");
 
 export function toPullRequestWatchFingerprint(
-  pr: WatchedPullRequest,
+  pr: WatchedPullRequest | WatchedPullRequestWithReadyEvents,
 ): GitHubPullRequestWatchFingerprint {
   const contexts = pr.commits.nodes?.[0]?.commit.statusCheckRollup?.contexts;
   return {
@@ -1231,7 +1232,9 @@ export function toPullRequestWatchFingerprint(
       pr.reviewThreads.totalCount,
     ].join(" "),
     isDraft: pr.isDraft,
-    readyForReviewCount: pr.readyForReviewEvents.filteredCount,
+    ...("readyForReviewEvents" in pr && {
+      readyForReviewCount: pr.readyForReviewEvents.filteredCount,
+    }),
   };
 }
 

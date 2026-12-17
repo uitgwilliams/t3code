@@ -1036,6 +1036,17 @@ describe("evaluatePullRequestWatchFastWake", () => {
       true,
     ],
     [
+      "a PR opened ready wakes once for its first draft-to-ready cycle between reads",
+      watch({ awaitingBaseline: "all" }),
+      [
+        [read([A]), []],
+        [read([A]), []],
+        [read([A], { readyForReviewAt: R }), ["ready-for-review", "checks-stale"]],
+        [read([A]), []],
+        [read([A], { readyForReviewAt: R }), []],
+      ],
+    ],
+    [
       "3 / #185 F3: a newer ready time wakes once and tells of results from before it once",
       told({ fastWake: { isDraft: false, readyForReviewAt: "2026-10-02T12:30:00.000Z" } }),
       [

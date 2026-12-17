@@ -391,13 +391,18 @@ export function evaluatePullRequestWatchFastWake(
     !detail.isDraft &&
     (saved.isDraft ||
       (detail.readyForReviewAt !== undefined &&
-        saved.readyForReviewAt !== undefined &&
-        Date.parse(detail.readyForReviewAt) > Date.parse(saved.readyForReviewAt)));
+        (saved.readyForReviewAt === undefined ||
+          Date.parse(detail.readyForReviewAt) > Date.parse(saved.readyForReviewAt))));
   // A new head's CI is fresh by definition, so a push ends the epoch.
   const epoch = headMoved || detail.isDraft ? undefined : ready ? { ran: [] } : saved?.readyEpoch;
+  // A missing timeline entry on a later read must not make a delivered event new again.
+  const readyForReviewAt =
+    ready || detail.isDraft
+      ? detail.readyForReviewAt
+      : (saved?.readyForReviewAt ?? detail.readyForReviewAt);
   const fastWake = {
     isDraft: detail.isDraft,
-    ...(detail.readyForReviewAt === undefined ? {} : { readyForReviewAt: detail.readyForReviewAt }),
+    ...(readyForReviewAt === undefined ? {} : { readyForReviewAt }),
   };
   const readyChange: Array<PullRequestWatchChange> = ready ? [{ kind: "ready-for-review" }] : [];
   // Main's own record of what it told, kept through the epoch so that leaving it, or turning the
