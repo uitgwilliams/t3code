@@ -5902,7 +5902,7 @@ it.effect(
         yield* sql`DROP TRIGGER temp.fail_manual_finish_once`;
         yield* yield* Ref.get(tick);
 
-        const recovered = yield* service.find(task.id);
+        const recovered = yield* service.findSettled(task.id);
         expect(recovered?.lastRunStatus).toBe("succeeded");
         expect(recovered?.runCount).toBe(1);
         expect(sends).toHaveLength(1);

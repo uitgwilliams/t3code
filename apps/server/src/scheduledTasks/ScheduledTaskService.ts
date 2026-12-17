@@ -751,9 +751,17 @@ export const layer = Layer.effect(
     >(new Map());
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const interruptedTimers = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
+    const manualHoldRetryRecoveries = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const recoveringTimers = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const resumeTimerOnPoll = (id: ScheduledTaskId) =>
       Ref.update(interruptedTimers, (ids) => new Set(ids).add(id));
+    const resumeManualOnPoll = (id: ScheduledTaskId, preserveNextRunAt: boolean) =>
+      Effect.all([
+        resumeTimerOnPoll(id),
+        preserveNextRunAt
+          ? Ref.update(manualHoldRetryRecoveries, (ids) => new Set(ids).add(id))
+          : Effect.void,
+      ]).pipe(Effect.asVoid);
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
@@ -2924,7 +2932,9 @@ export const layer = Layer.effect(
           stampedTimer
             ? resumeTimerOnPoll(task.id)
             : reconcileOnError
-              ? Effect.void
+              ? trigger === "manual"
+                ? resumeManualOnPoll(task.id, manualHoldRetryAt !== undefined)
+                : Effect.void
               : releaseStuckRun(
                   task,
                   startedAtIso,
@@ -2979,7 +2989,54 @@ export const layer = Layer.effect(
           return true;
         const stored = decodeTimerRoute(row.last_run_model_route_json);
         const startedAt = DateTime.make(row.last_run_at);
-        if (Option.isNone(stored) || Option.isNone(startedAt)) return true;
+        if (Option.isNone(startedAt)) return true;
+        if (Option.isNone(stored)) {
+          const route = yield* decodeModelRouteJson(row.last_run_model_route_json).pipe(
+            Effect.option,
+          );
+          if (Option.isNone(route) || route.value.strict !== true) return true;
+          const task = yield* decodeRow(row);
+          const occurrence = occurrenceIdentity(id, startedAt.value, "manual");
+          const preserveNextRunAt = (yield* Ref.get(manualHoldRetryRecoveries)).has(id);
+          const nextOccurrence = preserveNextRunAt
+            ? (source: ScheduledTask) => (source.enabled ? source.nextRunAt : null)
+            : nextRunAfterRun;
+          const accepted = yield* findAcceptedOccurrence(occurrence, route.value);
+          if (accepted !== null) {
+            if (task.threadId === null && scheduledTaskThreadMode(task) !== "new_thread") {
+              yield* bindThread(task, accepted.threadId);
+            }
+            const { written, runRowId } = yield* finishOccurrence(
+              task,
+              occurrence,
+              row.last_run_at,
+              accepted,
+              nextOccurrence,
+            );
+            if (written) {
+              yield* watchRunOutcome(
+                id,
+                row.last_run_at,
+                accepted.threadId,
+                occurrence.messageId,
+                runRowId,
+              );
+            }
+            return true;
+          }
+          yield* finishOccurrence(
+            task,
+            occurrence,
+            row.last_run_at,
+            {
+              threadId: null,
+              lastRunError: TIMER_RECOVERY_UNVERIFIED,
+              routeResolution: { ...NO_MODEL_ROUTE_RESOLUTION, modelRoute: route.value },
+            },
+            nextOccurrence,
+          );
+          return true;
+        }
         const { _strictTimer: attempt, ...route } = stored.value;
         const task = yield* decodeRow(row);
         const now = yield* localNow;
@@ -3119,11 +3176,19 @@ export const layer = Layer.effect(
                       ),
                       Effect.flatMap((finished) =>
                         finished
-                          ? Ref.update(interruptedTimers, (ids) => {
-                              const next = new Set(ids);
-                              next.delete(id);
-                              return next;
-                            })
+                          ? Effect.all([
+                              Ref.update(interruptedTimers, (ids) => {
+                                const next = new Set(ids);
+                                next.delete(id);
+                                return next;
+                              }),
+                              Ref.update(manualHoldRetryRecoveries, (ids) => {
+                                if (!ids.has(id)) return ids;
+                                const next = new Set(ids);
+                                next.delete(id);
+                                return next;
+                              }),
+                            ]).pipe(Effect.asVoid)
                           : Effect.void,
                       ),
                     )
