@@ -94,7 +94,12 @@ import {
   timerStillEligible,
   type TimerAttempt,
 } from "./strictTimerRecovery.ts";
-import { currentFixedTimeSlot, isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
+import {
+  currentFixedTimeSlot,
+  isMissedFixedTimeRun,
+  isSameSchedule,
+  nextScheduledRunAt,
+} from "./Schedule.ts";
 import {
   redactHeaders,
   redactQuery,
@@ -1839,9 +1844,7 @@ export const layer = Layer.effect(
                 retryAt: retryAtIso,
                 ...(originSlotAt === undefined ? {} : { slotAt: originSlotAt }),
                 trigger,
-                code: routeResolution.holdCode ?? null,
-                detail: routeResolution.holdDetail ?? null,
-                stderr: routeResolution.stderr ?? null,
+                reason: "coordinator_hold",
               },
             }).pipe(
               Effect.mapError((cause) =>
@@ -2134,10 +2137,12 @@ export const layer = Layer.effect(
         readonly request?: WebhookRequest | undefined;
         readonly disposition: Ref.Ref<"pending" | "dispatched" | "reconcile" | "deferred">;
       },
-      slot?: DateTime.DateTime,
+      scheduledSlot?: { readonly at: DateTime.DateTime; readonly useHoldTimer: boolean },
       timerRetry?: StrictTimerRetry,
       manualHoldRetryAt?: string,
     ) {
+      const slot = scheduledSlot?.at;
+      const useHoldTimer = scheduledSlot?.useHoldTimer === true;
       // Read before reserving: nothing between the reservation and its release may fail.
       const now = yield* localNow;
       const startedAt = timerRetry?.startedAt ?? now;
@@ -2374,13 +2379,14 @@ export const layer = Layer.effect(
         const activeScheduledHold =
           candidateScheduledHold !== null &&
           active.nextRunAt !== null &&
-          timerScheduleStillEligible({
-            schedule: active.schedule,
-            dueAt: active.nextRunAt,
-            slotAt: candidateScheduledHold.slotAt ?? active.nextRunAt,
-            holdRetryAt: candidateScheduledHold.retryAt,
-            now,
-          })
+          (!useHoldTimer ||
+            timerScheduleStillEligible({
+              schedule: active.schedule,
+              dueAt: active.nextRunAt,
+              slotAt: candidateScheduledHold.slotAt ?? active.nextRunAt,
+              holdRetryAt: candidateScheduledHold.retryAt,
+              now,
+            }))
             ? candidateScheduledHold
             : null;
         const activeManualHold =
@@ -2407,6 +2413,7 @@ export const layer = Layer.effect(
           };
         }
         if (
+          useHoldTimer &&
           trigger === "scheduled" &&
           timerRetry === undefined &&
           slot !== undefined &&
@@ -2709,7 +2716,6 @@ export const layer = Layer.effect(
                 role: effectiveModelRoute?.role,
                 class: effectiveModelRoute?.class,
                 holdReason: routeResolution.holdReason,
-                holdCode: routeResolution.holdCode ?? null,
                 attempts,
                 retryAt: retryAtIso,
               });
@@ -3152,9 +3158,12 @@ export const layer = Layer.effect(
         const tasks = yield* listDueTasks(now).pipe(
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
         );
-        const heldTaskIds = tasks
-          .filter((task) => task.lastRunStatus === "held")
-          .map((task) => task.id);
+        const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+        const useHoldTimer =
+          Option.isSome(settings) && settings.value.scheduledTaskStrictCoordinatorRouting;
+        const heldTaskIds = useHoldTimer
+          ? tasks.filter((task) => task.lastRunStatus === "held").map((task) => task.id)
+          : [];
         const heldRoutesById = new Map<string, string>();
         if (heldTaskIds.length > 0) {
           const heldRows = yield* sql<{
@@ -3212,29 +3221,37 @@ export const layer = Layer.effect(
           due,
           ({ task, dueAt }) =>
             Effect.suspend(() => {
-              const heldJson = heldRoutesById.get(task.id);
-              const candidateHold =
-                heldJson === undefined
-                  ? null
-                  : Option.match(decodeHeldRoute(heldJson), {
-                      onNone: () => null,
-                      onSome: (decoded) => decoded._hold,
-                    });
-              const resolved = resolveScheduledTimerSlot({
-                schedule: task.schedule,
-                dueAt: DateTime.setZone(dueAt, now.zone),
-                now,
-                hold: candidateHold,
-              });
-              if (resolved.kind === "not_due") return Effect.void;
-              return resolved.kind === "missed"
+              let slot: DateTime.DateTime | null;
+              if (useHoldTimer) {
+                const heldJson = heldRoutesById.get(task.id);
+                const hold =
+                  heldJson === undefined
+                    ? null
+                    : Option.getOrNull(
+                        decodeHeldRoute(heldJson).pipe(Option.map((route) => route._hold)),
+                      );
+                const resolved = resolveScheduledTimerSlot({
+                  schedule: task.schedule,
+                  dueAt: DateTime.setZone(dueAt, now.zone),
+                  now,
+                  hold,
+                });
+                if (resolved.kind === "not_due") return Effect.void;
+                slot = resolved.kind === "run" ? resolved.slot : null;
+              } else {
+                // A missed slot does not skip a later one the server is back in time for.
+                slot = isMissedFixedTimeRun(task.schedule, dueAt, now)
+                  ? currentFixedTimeSlot(task.schedule, now)
+                  : dueAt;
+              }
+              return slot === null
                 ? rescheduleMissedRun(
                     task,
                     now,
                     "missed",
                     "Missed a scheduled run because the server was not running at that time.",
                   )
-                : runTask(task, "scheduled", undefined, resolved.slot);
+                : runTask(task, "scheduled", undefined, { at: slot, useHoldTimer });
             }).pipe(
               Effect.catch((cause) =>
                 Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),

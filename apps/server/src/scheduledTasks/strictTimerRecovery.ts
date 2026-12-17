@@ -3,6 +3,7 @@ import {
   ProjectId,
   ScheduledTask,
   ScheduledTaskModelRoute,
+  ScheduledTaskModelRouteHoldReason,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -28,9 +29,7 @@ const HeldRouteDiagnostics = Schema.Struct({
   slotAt: Schema.optional(IsoDateTime),
   trigger: Schema.optional(Schema.Literals(["scheduled", "manual", "webhook"])),
   cancelled: Schema.optional(Schema.Boolean),
-  code: Schema.NullOr(Schema.String),
-  detail: Schema.NullOr(Schema.String),
-  stderr: Schema.NullOr(Schema.String),
+  reason: Schema.optional(ScheduledTaskModelRouteHoldReason),
 });
 export type HeldRouteDiagnostics = typeof HeldRouteDiagnostics.Type;
 

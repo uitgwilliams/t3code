@@ -36,6 +36,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { vi } from "vite-plus/test";
 
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -58,7 +59,6 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { resolveScheduledTaskModelRoute } from "./modelRouteResolver.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 
 const FIXTURE_PATH = NodeURL.fileURLToPath(
@@ -3113,7 +3113,7 @@ it.effect("records interrupted runs in scheduled_task_runs during restart recove
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-const waitForTaskRunSpan = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+const waitForTaskRunSpan = <A, E, R>(work: Effect.Effect<A, E, R>, orMissed = false) =>
   Effect.gen(function* () {
     const done = yield* Deferred.make<void>();
     const tracer = Tracer.make({
@@ -3122,7 +3122,10 @@ const waitForTaskRunSpan = <A, E, R>(work: Effect.Effect<A, E, R>) =>
         const end = span.end.bind(span);
         span.end = (...args) => {
           end(...args);
-          if (span.name === "ScheduledTaskService.runTask") {
+          if (
+            span.name === "ScheduledTaskService.runTask" ||
+            (orMissed && span.name === "ScheduledTaskService.rescheduleMissedRun")
+          ) {
             Deferred.doneUnsafe(done, Effect.void);
           }
         };
@@ -3134,20 +3137,82 @@ const waitForTaskRunSpan = <A, E, R>(work: Effect.Effect<A, E, R>) =>
     return result;
   });
 
+it.effect.each([
+  {
+    name: "a Central deadline after restart in Eastern time",
+    dueAt: "2026-07-02T14:00:00.000Z",
+    central: true,
+  },
+  {
+    name: "a just-past persisted deadline inside grace",
+    dueAt: "2026-07-02T13:00:01.000Z",
+    central: false,
+  },
+])("runs $name with strict coordinator routing off", ({ dueAt, central }) =>
+  Effect.gen(function* () {
+    vi.stubEnv("TZ", central ? "America/Chicago" : "America/New_York");
+    yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+    const sql = yield* SqlClient.SqlClient;
+    const tick = yield* Ref.make(Effect.void);
+    const harness = makeHarness({
+      sql,
+      settings: { scheduledTaskStrictCoordinatorRouting: false },
+      scheduler: Layer.mock(Scheduler.Scheduler)({
+        register: (name, work) =>
+          name !== "scheduled-tasks"
+            ? Effect.void
+            : Effect.context<Effect.Services<typeof work>>().pipe(
+                Effect.flatMap((context) =>
+                  Ref.set(tick, work.pipe(Effect.provideContext(context), Effect.orDie)),
+                ),
+              ),
+      }),
+    });
+    const dueMillis = Date.parse(dueAt);
+    yield* TestClock.setTime(dueMillis - 120_000);
+    const taskId = yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* makeBaseTaskInput({
+          threadId: reportHolderId,
+          threadMode: "continue",
+          schedule: { type: "fixed_time", timeOfDay: "09:00" },
+        }),
+      );
+      if (central) {
+        expect(task.nextRunAt).toBe(dueAt);
+      } else {
+        yield* sql`UPDATE scheduled_tasks SET next_run_at = ${dueAt} WHERE task_id = ${task.id}`;
+      }
+      return task.id;
+    }).pipe(Effect.provide(harness.layer));
+
+    vi.stubEnv("TZ", "America/New_York");
+    expect(DateTime.zoneToString(DateTime.zoneMakeLocal())).toBe("America/New_York");
+    yield* TestClock.setTime(dueMillis + 60_000);
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      yield* waitForTaskRunSpan(yield* Ref.get(tick), true);
+      expect(harness.sends).toHaveLength(1);
+      expect((yield* service.find(taskId))?.lastRunStatus).toBe("succeeded");
+    }).pipe(Effect.provide(Layer.fresh(harness.layer)));
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.live.each([
   {
     name: "action hold without target",
     args: ["--mode", "hold", "--reason", "quota_exhausted", "--detail", "5h window at 98%"],
     strict: true,
     expectedStatus: "held" as const,
-    expectedErrorIncludes: ["coordinator_hold", "quota_exhausted", "5h window at 98%"],
+    expectedError: "coordinator_hold",
   },
   {
     name: "action hold with ignored target on strict route",
     args: ["--mode", "hold", "--include-target", "--reason", "provider_cooldown"],
     strict: true,
     expectedStatus: "held" as const,
-    expectedErrorIncludes: ["coordinator_hold", "provider_cooldown"],
+    expectedError: "coordinator_hold",
   },
   {
     name: "allow false with action run",
@@ -3166,7 +3231,7 @@ it.live.each([
     ],
     strict: true,
     expectedStatus: "held" as const,
-    expectedErrorIncludes: ["coordinator_hold", "policy_hold"],
+    expectedError: "coordinator_hold",
   },
   {
     name: "ok false with action run",
@@ -3185,7 +3250,7 @@ it.live.each([
     ],
     strict: true,
     expectedStatus: "held" as const,
-    expectedErrorIncludes: ["coordinator_hold", "budget_exceeded"],
+    expectedError: "coordinator_hold",
   },
   {
     name: "unknown action counts as a hold",
@@ -3203,7 +3268,7 @@ it.live.each([
     ],
     strict: true,
     expectedStatus: "held" as const,
-    expectedErrorIncludes: ["coordinator_hold", "unknown_action"],
+    expectedError: "coordinator_hold",
   },
   {
     name: "hold with mismatched echo fields never dispatches and records target_unverifiable",
@@ -3218,164 +3283,42 @@ it.live.each([
     ],
     strict: true,
     expectedStatus: "failed" as const,
-    expectedErrorIncludes: ["target_unverifiable"],
+    expectedError: "target_unverifiable",
   },
-])(
-  "never dispatches on exit-0 hold ($name)",
-  ({ args, strict, expectedStatus, expectedErrorIncludes }) =>
-    Effect.gen(function* () {
-      const harness = makeHarness({
-        settings: {
-          scheduledTaskModelRouteCommand: [process.execPath, FIXTURE_PATH, ...args],
-        },
-        providers: providersWithExactModel,
-      });
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const { task } = yield* service.upsert(
-          yield* makeBaseTaskInput({
-            threadId: reportHolderId,
-            threadMode: "continue",
-            modelRoute: strict ? { role: "orchestrator", strict: true } : { role: "orchestrator" },
-          }),
-        );
-        const ran = yield* service.runNow({ id: task.id });
-        expect(harness.sends).toHaveLength(0);
-        expect(harness.launches).toHaveLength(0);
-        expect(ran.threadId).toBeNull();
-        expect(ran.task.lastRunStatus).toBe(expectedStatus);
-        expect(ran.task.modelRouteFallback).toBe(false);
-        expect(ran.task.resolvedModelSelection).toBeNull();
-        for (const fragment of expectedErrorIncludes) {
-          expect(ran.task.modelRouteError).toContain(fragment);
-        }
-        if (expectedStatus === "held") {
-          expect(ran.task.runCount).toBe(0);
-          expect(ran.task.lastRunError).toBeNull();
-          expect((yield* service.listRuns({ id: task.id })).runs).toHaveLength(0);
-        } else {
-          expect(ran.task.lastRunError).toBe("target_unverifiable");
-        }
-      }).pipe(Effect.provide(harness.layer));
-    }),
-);
-
-it.live(
-  "captures resolver stderr redacted and bounded to 2 KB without leaking secrets to logs or errors",
-  () =>
-    Effect.gen(function* () {
-      const bearerSecret = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secretSig987654321";
-      const anthropicSecret = "sk-ant-api03-verySecretAnthropicKey1234567890abcdef";
-      const githubSecret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
-      const kvSecret = "mySuperSecretTokenValue987654";
-      const rawStderr = [
-        "quota check failed",
-        `Authorization: Bearer ${bearerSecret}`,
-        `key=${anthropicSecret}`,
-        `gh=${githubSecret}`,
-        `api_key=${kvSecret}`,
-      ].join(" ");
-      const loggedEntries: Array<string> = [];
-      const captureLogger = Logger.layer(
-        [
-          Logger.make(({ message }) => {
-            loggedEntries.push(JSON.stringify(message));
-          }),
-        ],
-        { mergeWithExisting: false },
-      );
-
-      for (const modeArgs of [
-        [
-          "--mode",
-          "hold",
-          "--reason",
-          "quota_exhausted",
-          "--stderr-text",
-          rawStderr,
-          "--stderr-len",
-          "4096",
-        ],
-        ["--mode", "nonzero", "--stderr-text", rawStderr, "--stderr-len", "4096"],
-      ]) {
-        const settingsLayer = ServerSettings.layerTest({
-          scheduledTaskModelRouteCommand: [process.execPath, FIXTURE_PATH, ...modeArgs],
-        });
-        const resolved = yield* resolveScheduledTaskModelRoute({
-          taskId: reportTaskId,
-          fireKey: "fire:stderr-check",
-          projectId,
+])("never dispatches on exit-0 hold ($name)", ({ args, strict, expectedStatus, expectedError }) =>
+  Effect.gen(function* () {
+    const harness = makeHarness({
+      settings: {
+        scheduledTaskModelRouteCommand: [process.execPath, FIXTURE_PATH, ...args],
+      },
+      providers: providersWithExactModel,
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* makeBaseTaskInput({
           threadId: reportHolderId,
-          modelRoute: { role: "orchestrator", strict: true },
-        }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              settingsLayer,
-              Layer.mock(ProviderRegistry.ProviderRegistry)({
-                getProviders: Effect.succeed(providersWithExactModel),
-              }),
-              NodeServices.layer,
-              captureLogger,
-            ),
-          ),
-        );
-        expect(resolved.stderr).toBeTruthy();
-        expect(resolved.stderr).toContain("quota check failed");
-        expect(Buffer.byteLength(resolved.stderr ?? "", "utf8")).toBeLessThanOrEqual(2048);
-        for (const secret of [bearerSecret, anthropicSecret, githubSecret, kvSecret]) {
-          expect(resolved.stderr).not.toContain(secret);
-          expect(resolved.modelRouteError ?? "").not.toContain(secret);
-        }
-        if (modeArgs.includes("nonzero")) {
-          expect(resolved.holdReason).toBe("resolver_failed");
-        } else {
-          expect(resolved.holdReason).toBe("coordinator_hold");
-        }
+          threadMode: "continue",
+          modelRoute: strict ? { role: "orchestrator", strict: true } : { role: "orchestrator" },
+        }),
+      );
+      const ran = yield* service.runNow({ id: task.id });
+      expect(harness.sends).toHaveLength(0);
+      expect(harness.launches).toHaveLength(0);
+      expect(ran.threadId).toBeNull();
+      expect(ran.task.lastRunStatus).toBe(expectedStatus);
+      expect(ran.task.modelRouteFallback).toBe(false);
+      expect(ran.task.resolvedModelSelection).toBeNull();
+      expect(ran.task.modelRouteError).toBe(expectedError);
+      if (expectedStatus === "held") {
+        expect(ran.task.runCount).toBe(0);
+        expect(ran.task.lastRunError).toBeNull();
+        expect((yield* service.listRuns({ id: task.id })).runs).toHaveLength(0);
+      } else {
+        expect(ran.task.lastRunError).toBe("target_unverifiable");
       }
-
-      const harness = makeHarness({
-        settings: {
-          scheduledTaskModelRouteCommand: [
-            process.execPath,
-            FIXTURE_PATH,
-            "--mode",
-            "hold",
-            "--reason",
-            "quota_exhausted",
-            "--stderr-text",
-            rawStderr,
-            "--stderr-len",
-            "4096",
-          ],
-        },
-        providers: providersWithExactModel,
-      });
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const sql = yield* SqlClient.SqlClient;
-        const { task } = yield* service.upsert(
-          yield* makeBaseTaskInput({
-            threadId: reportHolderId,
-            threadMode: "continue",
-            modelRoute: { role: "orchestrator", strict: true },
-          }),
-        );
-        const ran = yield* service.runNow({ id: task.id });
-        expect(ran.task.lastRunStatus).toBe("held");
-        const [row] = yield* sql<{ last_run_model_route_json: string | null }>`
-          SELECT last_run_model_route_json FROM scheduled_tasks WHERE task_id = ${task.id}
-        `;
-        const persisted = row?.last_run_model_route_json ?? "";
-        expect(persisted).toContain("quota check failed");
-        for (const secret of [bearerSecret, anthropicSecret, githubSecret, kvSecret]) {
-          expect(persisted).not.toContain(secret);
-          expect(ran.task.modelRouteError ?? "").not.toContain(secret);
-          for (const entry of loggedEntries) {
-            expect(entry).not.toContain(secret);
-          }
-        }
-      }).pipe(Effect.provide(Layer.merge(harness.layer, captureLogger)));
-    }),
+    }).pipe(Effect.provide(harness.layer));
+  }),
 );
 
 it.effect("keeps a held once-task alive and runs it once after the hold clears", () =>
@@ -3478,8 +3421,7 @@ it.effect("keeps a held once-task alive and runs it once after the hold clears",
       expect(afterHold?.lastRunStatus).toBe("held");
       expect(afterHold?.lastRunError).toBeNull();
       expect(afterHold?.runCount).toBe(0);
-      expect(afterHold?.modelRouteError).toContain("coordinator_hold");
-      expect(afterHold?.modelRouteError).toContain("coordinator_cooldown");
+      expect(afterHold?.modelRouteError).toBe("coordinator_hold");
       expect(afterHold?.nextRunAt).toBe(
         DateTime.formatIso(DateTime.makeUnsafe(runAtMillis + 5 * 60_000)),
       );
@@ -4094,6 +4036,7 @@ it.effect(
             NodeCrypto.layer,
             ManagedPolicy.layerTest(),
             ServerSettings.layerTest({
+              scheduledTaskStrictCoordinatorRouting: true,
               scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
             }),
             Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -4904,184 +4847,6 @@ it.effect(
     }),
 );
 
-it.effect(
-  "redacts quoted JSON secret fields, quoted values with spaces, and truncated PEM blocks in resolver stderr and hold detail",
-  () =>
-    Effect.gen(function* () {
-      const jsonPass = "jsonPassSecret99";
-      const jsonClientSecret = "jsonClientSec88";
-      const jsonAccessToken = "jsonAccessTok77";
-      const jsonApiKey = "jsonApiKey66";
-      const spacedDouble = "correct horse battery staple";
-      const spacedSingle = "multi word single secret";
-      const escapedJson = 'spaced \\"escaped\\" secret';
-      const unclosedTail = "unclosed truncated tail value";
-      const pemChunk = "MIIEowIBAAKCAQEA";
-
-      const stderrWithJsonAndSpaces = [
-        "quota error",
-        `{"password": "${jsonPass}", "client_secret": "${jsonClientSecret}", "access_token": "${jsonAccessToken}", "api_key": "${jsonApiKey}"}`,
-        `password="${spacedDouble}"`,
-        `secret='${spacedSingle}'`,
-        `{"password": "${escapedJson}"}`,
-        `token="${unclosedTail}`,
-      ].join("\n");
-
-      const truncatedPemStderr = [
-        "before pem error",
-        "-----BEGIN RSA PRIVATE KEY-----",
-        pemChunk.repeat(320),
-        "-----END RSA PRIVATE KEY-----",
-        "after pem trailing",
-      ].join("\n");
-
-      const completePemStderr = [
-        "before complete",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "AAAAB3NzaC1yc2ESecretBody",
-        "-----END OPENSSH PRIVATE KEY-----",
-        "after complete ok",
-      ].join("\n");
-
-      const makeHoldSpawner = (stderrText: string, detailText: string) =>
-        Layer.succeed(
-          ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make((command) => {
-            if (command._tag !== "StandardCommand") {
-              return Effect.die("Expected StandardCommand");
-            }
-            const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
-            const payload = {
-              action: "hold",
-              allow: false,
-              ok: false,
-              reason: "quota_exhausted",
-              detail: detailText,
-              scheduled_task: args[args.indexOf("--scheduled-task") + 1],
-              run: args[args.indexOf("--run") + 1],
-              role: args[args.indexOf("--role") + 1],
-            };
-            return Effect.succeed(
-              ChildProcessSpawner.makeHandle({
-                pid: ChildProcessSpawner.ProcessId(99),
-                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-                exitStatus: Effect.die("unused"),
-                isRunning: Effect.succeed(false),
-                kill: () => Effect.void,
-                unref: Effect.die("unused"),
-                stdin: null as never,
-                stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
-                stderr: Stream.succeed(new TextEncoder().encode(stderrText)),
-                all: Stream.empty,
-                getInputFd: () => null as never,
-                getOutputFd: () => Stream.empty,
-              }),
-            );
-          }),
-        );
-
-      const resolveWith = (stderrText: string, detailText: string) =>
-        resolveScheduledTaskModelRoute({
-          taskId: reportTaskId,
-          fireKey: "fire:redact-gaps",
-          projectId,
-          threadId: reportHolderId,
-          modelRoute: { role: "orchestrator", strict: true },
-        }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              ServerSettings.layerTest({
-                scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
-              }),
-              Layer.mock(ProviderRegistry.ProviderRegistry)({
-                getProviders: Effect.succeed(providersWithExactModel),
-              }),
-              makeHoldSpawner(stderrText, detailText),
-            ),
-          ),
-        );
-
-      // 1. Quoted JSON fields + quoted values with spaces + unclosed quoted value.
-      const res1 = yield* resolveWith(
-        stderrWithJsonAndSpaces,
-        `auth failed {"password": "${jsonPass}"} password="${spacedDouble}"`,
-      );
-      expect(res1.holdReason).toBe("coordinator_hold");
-      expect(res1.stderr).toContain("quota error");
-      for (const leaked of [
-        jsonPass,
-        jsonClientSecret,
-        jsonAccessToken,
-        jsonApiKey,
-        "correct",
-        "horse",
-        "battery",
-        "staple",
-        "multi",
-        "single",
-        "escaped",
-        "unclosed",
-        "truncated tail",
-      ]) {
-        expect(res1.stderr ?? "").not.toContain(leaked);
-        expect(res1.holdDetail ?? "").not.toContain(leaked);
-        expect(res1.modelRouteError ?? "").not.toContain(leaked);
-      }
-
-      // 2. Truncated PEM block (>4096 bytes raw cap): everything from BEGIN onward is dropped.
-      const res2 = yield* resolveWith(truncatedPemStderr, "pem hold");
-      expect(res2.stderr).toContain("before pem error");
-      expect(res2.stderr).toContain("[REDACTED]");
-      expect(res2.stderr ?? "").not.toContain("BEGIN RSA");
-      expect(res2.stderr ?? "").not.toContain(pemChunk);
-      expect(res2.stderr ?? "").not.toContain("after pem trailing");
-
-      // 3. Complete PEM block preserves benign text before and after.
-      const res3 = yield* resolveWith(completePemStderr, "complete pem hold");
-      expect(res3.stderr).toContain("before complete");
-      expect(res3.stderr).toContain("after complete ok");
-      expect(res3.stderr ?? "").not.toContain("AAAAB3NzaC1yc2ESecretBody");
-
-      // 4. Persisted _hold.stderr in SQLite also contains none of the truncated PEM or JSON secrets.
-      const harness = makeHarness({
-        settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
-        providers: providersWithExactModel,
-        spawner: makeHoldSpawner(
-          `${stderrWithJsonAndSpaces}\n${truncatedPemStderr}`,
-          `{"token": "${jsonAccessToken}"}`,
-        ),
-      });
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const sql = yield* SqlClient.SqlClient;
-        const { task } = yield* service.upsert(
-          yield* makeBaseTaskInput({
-            threadId: reportHolderId,
-            threadMode: "continue",
-            modelRoute: { role: "orchestrator", strict: true },
-          }),
-        );
-        const ran = yield* service.runNow({ id: task.id });
-        expect(ran.task.lastRunStatus).toBe("held");
-        const [row] = yield* sql<{ last_run_model_route_json: string | null }>`
-          SELECT last_run_model_route_json FROM scheduled_tasks WHERE task_id = ${task.id}
-        `;
-        const persisted = row?.last_run_model_route_json ?? "";
-        for (const leaked of [
-          jsonPass,
-          jsonAccessToken,
-          "horse",
-          "battery",
-          "unclosed",
-          pemChunk,
-          "BEGIN RSA",
-        ]) {
-          expect(persisted).not.toContain(leaked);
-        }
-      }).pipe(Effect.provide(harness.layer));
-    }),
-);
-
 it.effect("preserves a one-time task's upcoming nextRunAt when an earlier Run now is held", () =>
   Effect.gen(function* () {
     const startMillis = Date.parse("2026-07-02T13:00:00.000Z"); // 09:00 EDT
@@ -5362,143 +5127,6 @@ it.effect(
 );
 
 it.effect(
-  "fails closed when redacting trailing-backslash capture truncations and multiline quoted secrets",
-  () =>
-    Effect.gen(function* () {
-      const syntheticPrefix = "syntheticSecretPrefix987";
-      const leadIn = `error password="${syntheticPrefix}`;
-      const fillerLen = 4096 - Buffer.byteLength(`${leadIn}\\`, "utf8");
-      const trailingBackslashStderr = `${leadIn}${"b".repeat(fillerLen)}\\afterCapSecret654"`;
-      expect(Buffer.byteLength(`${leadIn}${"b".repeat(fillerLen)}\\`, "utf8")).toBe(4096);
-
-      const multilineClosedStderr = [
-        "before multiline",
-        'password="multiLineOneSecret',
-        "multiLineTwoSecret",
-        'multiLineThreeSecret"',
-        "after multiline benign",
-      ].join("\n");
-
-      const multilineUnterminatedStderr = [
-        "before unclosed",
-        "secret='unclosedLineOneSecret",
-        "unclosedLineTwoSecret",
-        "unclosedLineThreeTail",
-      ].join("\n");
-
-      const makeHoldSpawner = (stderrText: string) =>
-        Layer.succeed(
-          ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make((command) => {
-            if (command._tag !== "StandardCommand") {
-              return Effect.die("Expected StandardCommand");
-            }
-            const args = command.args.map((arg) => (typeof arg === "string" ? arg : String(arg)));
-            const payload = {
-              action: "hold",
-              allow: false,
-              ok: false,
-              reason: "quota_exhausted",
-              detail: 'multiline detail password="detailLine1\ndetailLine2Secret\\',
-              scheduled_task: args[args.indexOf("--scheduled-task") + 1],
-              run: args[args.indexOf("--run") + 1],
-              role: args[args.indexOf("--role") + 1],
-            };
-            return Effect.succeed(
-              ChildProcessSpawner.makeHandle({
-                pid: ChildProcessSpawner.ProcessId(102),
-                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-                exitStatus: Effect.die("unused"),
-                isRunning: Effect.succeed(false),
-                kill: () => Effect.void,
-                unref: Effect.die("unused"),
-                stdin: null as never,
-                stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
-                stderr: Stream.succeed(new TextEncoder().encode(stderrText)),
-                all: Stream.empty,
-                getInputFd: () => null as never,
-                getOutputFd: () => Stream.empty,
-              }),
-            );
-          }),
-        );
-
-      const resolveStderr = (stderrText: string) =>
-        resolveScheduledTaskModelRoute({
-          taskId: reportTaskId,
-          fireKey: "fire:redact-b4",
-          projectId,
-          threadId: reportHolderId,
-          modelRoute: { role: "orchestrator", strict: true },
-        }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              ServerSettings.layerTest({
-                scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
-              }),
-              Layer.mock(ProviderRegistry.ProviderRegistry)({
-                getProviders: Effect.succeed(providersWithExactModel),
-              }),
-              makeHoldSpawner(stderrText),
-            ),
-          ),
-        );
-
-      // 1. 4096-byte capture ending on a trailing backslash inside a quoted password must fail closed.
-      const resBackslash = yield* resolveStderr(trailingBackslashStderr);
-      expect(resBackslash.stderr).toContain("error");
-      expect(resBackslash.stderr).toContain("[REDACTED]");
-      expect(resBackslash.stderr ?? "").not.toContain(syntheticPrefix);
-      expect(resBackslash.stderr ?? "").not.toContain("afterCapSecret654");
-      expect(resBackslash.holdDetail ?? "").not.toContain("detailLine1");
-      expect(resBackslash.holdDetail ?? "").not.toContain("detailLine2Secret");
-
-      // 2. Closed multiline quoted password redacts all continuation lines while keeping benign text.
-      const resMultiline = yield* resolveStderr(multilineClosedStderr);
-      expect(resMultiline.stderr).toContain("before multiline");
-      expect(resMultiline.stderr).toContain("after multiline benign");
-      for (const leaked of ["multiLineOneSecret", "multiLineTwoSecret", "multiLineThreeSecret"]) {
-        expect(resMultiline.stderr ?? "").not.toContain(leaked);
-      }
-
-      // 3. Unterminated multiline single-quoted secret redacts through the end of capture.
-      const resUnterminated = yield* resolveStderr(multilineUnterminatedStderr);
-      expect(resUnterminated.stderr).toContain("before unclosed");
-      for (const leaked of [
-        "unclosedLineOneSecret",
-        "unclosedLineTwoSecret",
-        "unclosedLineThreeTail",
-      ]) {
-        expect(resUnterminated.stderr ?? "").not.toContain(leaked);
-      }
-
-      // 4. Persisted _hold.stderr never receives the truncated backslash secret prefix.
-      const harness = makeHarness({
-        settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
-        providers: providersWithExactModel,
-        spawner: makeHoldSpawner(trailingBackslashStderr),
-      });
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const sql = yield* SqlClient.SqlClient;
-        const { task } = yield* service.upsert(
-          yield* makeBaseTaskInput({
-            threadId: reportHolderId,
-            threadMode: "continue",
-            modelRoute: { role: "orchestrator", strict: true },
-          }),
-        );
-        yield* service.runNow({ id: task.id });
-        const [row] = yield* sql<{ last_run_model_route_json: string | null }>`
-          SELECT last_run_model_route_json FROM scheduled_tasks WHERE task_id = ${task.id}
-        `;
-        expect(row?.last_run_model_route_json ?? "").not.toContain(syntheticPrefix);
-        expect(row?.last_run_model_route_json ?? "").not.toContain("detailLine2Secret");
-      }).pipe(Effect.provide(harness.layer));
-    }),
-);
-
-it.effect(
   "agrees between live scheduler and restart recovery when a daily Hold crosses into the next daily slot",
   () =>
     Effect.gen(function* () {
@@ -5583,6 +5211,7 @@ it.effect(
             NodeCrypto.layer,
             ManagedPolicy.layerTest(),
             ServerSettings.layerTest({
+              scheduledTaskStrictCoordinatorRouting: true,
               scheduledTaskModelRouteCommand: ["/usr/local/bin/router"],
             }),
             Layer.mock(ProviderRegistry.ProviderRegistry)({

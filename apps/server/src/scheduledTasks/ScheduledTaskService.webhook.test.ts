@@ -18,6 +18,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -36,6 +37,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
+import { decodeHeldRoute } from "./strictTimerRecovery.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 
@@ -1163,6 +1165,14 @@ it.effect.each(["immediate", "coalesced"] as const)(
       yield* TestClock.setTime(startMillis);
       const workers = new Map<string, Effect.Effect<void>>();
       let holdActive = true;
+      const stderr = [
+        "synthetic resolver diagnostic",
+        'Authorization: "synthetic-auth-first',
+        'synthetic-auth-continuation"',
+        'Cookie: "synthetic-cookie-first',
+        'synthetic-cookie-continuation"',
+        'password="synthetic-password"',
+      ].join("\n");
       const resolvedModel = "gpt-6.1-terra";
       const codexProvider: ServerProvider = {
         driver: ProviderDriverKind.make("codex"),
@@ -1226,7 +1236,7 @@ it.effect.each(["immediate", "coalesced"] as const)(
               unref: Effect.die("unused"),
               stdin: null as never,
               stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
-              stderr: Stream.empty,
+              stderr: Stream.succeed(new TextEncoder().encode(stderr)),
               all: Stream.empty,
               getInputFd: () => null as never,
               getOutputFd: () => Stream.empty,
@@ -1272,17 +1282,45 @@ it.effect.each(["immediate", "coalesced"] as const)(
             assert.equal(heldTask?.lastRunStatus, "held");
             assert.equal(heldTask?.runCount, 0);
             assert.equal(heldTask?.lastRunError, null);
-            assert.include(heldTask?.modelRouteError ?? "", "coordinator_hold");
-            assert.include(heldTask?.modelRouteError ?? "", "coordinator_busy");
+            assert.equal(heldTask?.modelRouteError, "coordinator_hold");
 
-            const pendingWhileHeld = yield* sql<{ state: string; due_at: number }>`
-              SELECT state, due_at FROM scheduled_task_webhook_pending WHERE task_id = ${task.id}
+            const pendingWhileHeld = yield* sql<{
+              state: string;
+              due_at: number;
+              request_json: string;
+            }>`
+              SELECT state, due_at, request_json FROM scheduled_task_webhook_pending WHERE task_id = ${task.id}
             `;
             assert.lengthOf(pendingWhileHeld, 1);
             assert.equal(pendingWhileHeld[0]?.state, "held");
             const heldDueAt = pendingWhileHeld[0]!.due_at;
             const holdBase = mode === "coalesced" ? startMillis + 10_000 : startMillis;
             assert.equal(heldDueAt, holdBase + 5 * 60_000);
+
+            const [taskRow] = yield* sql<{ last_run_model_route_json: string }>`
+              SELECT * FROM scheduled_tasks WHERE task_id = ${task.id}
+            `;
+            const persisted = JSON.stringify([taskRow, pendingWhileHeld[0]?.request_json]);
+            for (const text of [
+              "synthetic-auth-continuation",
+              "synthetic-cookie-continuation",
+              "synthetic-password",
+              "synthetic resolver diagnostic",
+            ]) {
+              assert.isFalse(persisted.includes(text), `Persisted resolver output: ${text}`);
+            }
+            const stored = JSON.parse(taskRow!.last_run_model_route_json);
+            assert.notProperty(stored._hold, "stderr");
+            assert.equal(stored._hold.reason, "coordinator_hold");
+
+            const { reason: _reason, ...legacyHold } = stored._hold;
+            const legacy = decodeHeldRoute(
+              JSON.stringify({
+                ...stored,
+                _hold: { ...legacyHold, code: "coordinator_busy", detail: null, stderr },
+              }),
+            );
+            assert.deepEqual(Option.getOrThrow(legacy)._hold, legacyHold);
 
             const deliveriesWhileHeld = (yield* service.listWebhookDeliveries({
               id: task.id,
