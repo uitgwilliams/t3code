@@ -341,6 +341,7 @@ interface ScheduledTaskRow {
   readonly updated_at: string;
   readonly next_run_at: string | null;
   readonly last_run_at: string | null;
+  readonly last_succeeded_at: string | null;
   readonly last_run_webhook_delivery_id?: string | null;
   readonly last_run_status: string;
   readonly last_run_error: string | null;
@@ -385,16 +386,24 @@ interface WebhookDeliveryRow {
   readonly error: string | null;
 }
 
+export type ScheduledTaskWithOutcome = ScheduledTask & { readonly lastSucceededAt?: string | null };
+
+type ScheduledTaskListWithOutcomes = Omit<ScheduledTaskListResult, "tasks"> & {
+  readonly tasks: ReadonlyArray<ScheduledTaskWithOutcome>;
+};
+
 export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
-    readonly list: () => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
-    readonly find: (id: ScheduledTaskId) => Effect.Effect<ScheduledTask | null, ScheduledTaskError>;
+    readonly list: () => Effect.Effect<ScheduledTaskListWithOutcomes, ScheduledTaskError>;
+    readonly find: (
+      id: ScheduledTaskId,
+    ) => Effect.Effect<ScheduledTaskWithOutcome | null, ScheduledTaskError>;
     /** Like `find`, but waits out a run in progress so `nextRunAt` reflects its completion. */
     readonly findSettled: (
       id: ScheduledTaskId,
-    ) => Effect.Effect<ScheduledTask | null, ScheduledTaskError>;
-    readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
+    ) => Effect.Effect<ScheduledTaskWithOutcome | null, ScheduledTaskError>;
+    readonly subscribeList: () => Stream.Stream<ScheduledTaskListWithOutcomes, ScheduledTaskError>;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
     ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
@@ -581,7 +590,7 @@ const decodeRow = Effect.fnUntraced(
       hasLastRunRoute && row.last_run_resolved_model_selection_json !== null
         ? yield* decodeModelSelectionJson(row.last_run_resolved_model_selection_json)
         : null;
-    return yield* decodeTask({
+    const task = yield* decodeTask({
       id: row.task_id,
       title: row.title,
       prompt: row.prompt,
@@ -614,6 +623,7 @@ const decodeRow = Effect.fnUntraced(
       ...(row.gate_script === null ? {} : { gateScript: row.gate_script }),
       ...(webhook === undefined ? {} : { webhook }),
     });
+    return { ...task, lastSucceededAt: row.last_succeeded_at };
   },
   (effect, row, _origin?) =>
     effect.pipe(
@@ -737,7 +747,7 @@ export const layer = Layer.effect(
       webhookPolicyOrganization === undefined
         ? undefined
         : managedPolicyDeniedMessage(webhookPolicyOrganization, "webhook tasks");
-    const withPolicy = (task: ScheduledTask): ScheduledTask =>
+    const withPolicy = (task: ScheduledTaskWithOutcome): ScheduledTaskWithOutcome =>
       webhookPolicyBlock !== undefined && task.schedule.type === "webhook"
         ? { ...task, blockedByPolicy: webhookPolicyBlock }
         : task;
@@ -840,6 +850,7 @@ export const layer = Layer.effect(
         updated_at,
         next_run_at,
         last_run_at,
+        last_succeeded_at,
         last_run_webhook_delivery_id,
         last_run_status,
         last_run_error,
@@ -889,6 +900,7 @@ export const layer = Layer.effect(
         updated_at,
         next_run_at,
         last_run_at,
+        last_succeeded_at,
         last_run_webhook_delivery_id,
         last_run_status,
         last_run_error,
@@ -1577,7 +1589,7 @@ export const layer = Layer.effect(
         scheduledRunMessageId: messageId,
       });
       if (dispatched === undefined) return yield* finished;
-      const { run } = yield* threadManagement.waitForThread({
+      const { run, timedOut } = yield* threadManagement.waitForThread({
         ...thread,
         runId: dispatched.id,
         timeoutMs: RUN_OUTCOME_WAIT_MS,
@@ -1593,6 +1605,33 @@ export const layer = Layer.effect(
           RETURNING task_id
         `;
       if (run.status === "completed") {
+        // A queued turn cancelled by a steer may resolve to another run in waitForThread.
+        const completedOccurrence =
+          run.id === dispatched.id ||
+          (run.restartContinuationOfRunId !== undefined &&
+            (yield* threadManagement.getProjectThreadRecords(thread, ["messages"], {
+              messageIds: [messageId],
+            })).messages[0]?.runId === dispatched.id);
+        const succeededAt =
+          !timedOut && completedOccurrence && run.completedAt != null ? iso(run.completedAt) : null;
+        const stamped =
+          succeededAt === null
+            ? []
+            : yield* sql`
+                UPDATE scheduled_tasks
+                SET last_succeeded_at = ${succeededAt}
+                WHERE task_id = ${taskId}
+                  AND (last_succeeded_at IS NULL OR last_succeeded_at < ${succeededAt})
+                  AND ${
+                    runRowId === null
+                      ? sql`pending_outcome_message_id = ${messageId}`
+                      : sql`EXISTS (
+                        SELECT 1 FROM scheduled_task_runs
+                        WHERE id = ${runRowId} AND task_id = ${taskId}
+                      )`
+                  }
+                RETURNING task_id
+              `;
         const cleared = yield* clearHeldWarning();
         const removed = yield* sql`
           DELETE FROM scheduled_tasks
@@ -1605,7 +1644,7 @@ export const layer = Layer.effect(
         if (removed.length > 0) {
           yield* sql`DELETE FROM scheduled_task_runs WHERE task_id = ${taskId}`;
         }
-        if (cleared.length > 0 || removed.length > 0) yield* notifyChanged;
+        if (stamped.length > 0 || cleared.length > 0 || removed.length > 0) yield* notifyChanged;
         return yield* finished;
       }
       // Only the run's failed errors feed latestRootProviderFailure; a long-lived task
