@@ -6359,10 +6359,6 @@ function makeManualRecoveryHarness(options: {
         readonly started: Deferred.Deferred<void>;
         readonly release: Deferred.Deferred<void>;
       } | null,
-      beforeMarkRunningGate: null as {
-        readonly started: Deferred.Deferred<void>;
-        readonly release: Deferred.Deferred<void>;
-      } | null,
       sendGate: null as {
         readonly started: Deferred.Deferred<void>;
         readonly release: Deferred.Deferred<void>;
@@ -6377,18 +6373,6 @@ function makeManualRecoveryHarness(options: {
         >;
         const strings = argArray[0];
         const queryText = Array.isArray(strings) ? strings.join(" ") : "";
-        if (
-          controls.beforeMarkRunningGate !== null &&
-          queryText.includes("SELECT thread_id FROM scheduled_task_runs")
-        ) {
-          const activeGate = controls.beforeMarkRunningGate;
-          controls.beforeMarkRunningGate = null;
-          return Effect.gen(function* () {
-            yield* Deferred.succeed(activeGate.started, undefined);
-            yield* Deferred.await(activeGate.release);
-            return yield* statement;
-          });
-        }
         if (!queryText.includes("FROM orchestration_command_receipts")) {
           return statement;
         }
@@ -6593,7 +6577,7 @@ it.effect(
         const service = yield* ScheduledTaskService.ScheduledTaskService;
 
         // Case 1: reusable continue mode, launch accepted receipt but reply lost and reconcile failed
-        // before binding; plain poll recovery reconciles AND binds the launched thread.
+        // before binding; plain poll recovery reconciles outcome without binding a thread.
         yield* TestClock.setTime(Date.parse("2026-07-02T12:00:00.000Z"));
         const { task: continueTask } = yield* service.upsert(
           yield* makeBaseTaskInput({
@@ -6618,11 +6602,12 @@ it.effect(
         const continueRecovered = yield* service.find(continueTask.id);
         expect(continueRecovered?.lastRunStatus).toBe("succeeded");
         expect(continueRecovered?.runCount).toBe(1);
-        expect(continueRecovered?.threadId).toBe("thread:manual-launched-1");
+        expect(continueRecovered?.threadId).toBeNull();
         const continueRuns = (yield* service.listRuns({ id: continueTask.id })).runs;
         expect(continueRuns).toHaveLength(1);
         expect(continueRuns[0]?.trigger).toBe("manual");
         expect(continueRuns[0]?.status).toBe("succeeded");
+        expect(continueRuns[0]?.threadId).toBe("thread:manual-launched-1");
         yield* service.delete({ id: continueTask.id });
 
         // Case 2: new_thread mode reconciles on poll and keeps threadId null.
@@ -7446,69 +7431,6 @@ it.effect(
 );
 
 it.effect(
-  "does not bind a thread on manual strict poll recovery when unbindThread lands between snapshot and markRunning",
-  () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const baseReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
-      const harness = yield* makeManualRecoveryHarness({ sql, baseReceipts });
-
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-
-        // Case 1: fresh unbound task (last_run_model_route_json IS NULL); user saves unbindThread: true
-        // after runNow reads the task snapshot and before markRunning claims it.
-        yield* TestClock.setTime(Date.parse("2026-07-02T12:00:00.000Z"));
-        const { task } = yield* service.upsert(
-          yield* makeBaseTaskInput({
-            title: "Unbind between snapshot and markRunning",
-            threadId: null,
-            threadMode: "continue",
-            schedule: { type: "interval", everyMs: 60_000 },
-            modelRoute: { role: "orchestrator", strict: true },
-          }),
-        );
-        const beforeClaimGate = {
-          started: yield* Deferred.make<void>(),
-          release: yield* Deferred.make<void>(),
-        };
-        harness.controls.beforeMarkRunningGate = beforeClaimGate;
-        harness.controls.launchMode = "accept_then_fail";
-        harness.controls.failReceiptAfterLaunch = true;
-
-        const runFiber = yield* Effect.forkChild(service.runNow({ id: task.id }).pipe(Effect.flip));
-        yield* Deferred.await(beforeClaimGate.started);
-
-        yield* service.upsert(
-          yield* makeBaseTaskInput({
-            id: task.id,
-            title: "Unbind between snapshot and markRunning",
-            threadId: null,
-            unbindThread: true,
-            threadMode: "continue",
-            schedule: { type: "interval", everyMs: 60_000 },
-            modelRoute: { role: "orchestrator", strict: true },
-          }),
-        );
-        yield* Deferred.succeed(beforeClaimGate.release, undefined);
-        yield* Fiber.join(runFiber);
-        harness.controls.launchMode = "accept";
-
-        const poll = yield* runTickAndAwaitRecovery(yield* Ref.get(harness.tick));
-        expect(poll.started).toBe(true);
-        const recovered = yield* service.find(task.id);
-        expect(recovered?.lastRunStatus).toBe("succeeded");
-        expect(recovered?.runCount).toBe(1);
-        expect(recovered?.threadId).toBeNull();
-      }).pipe(Effect.provide(harness.layer));
-    }).pipe(
-      Effect.provide(
-        CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
-      ),
-    ),
-);
-
-it.effect(
   "does not let a stale manual recovery complete a deleted-and-recreated replacement task at the same timestamp",
   () =>
     Effect.gen(function* () {
@@ -7759,6 +7681,130 @@ it.effect(
         expect(recoveredDeleted?.lastRunStatus).toBe("succeeded");
         expect(recoveredDeleted?.runCount).toBe(1);
         expect(recoveredDeleted?.threadId).toBeNull();
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(
+      Effect.provide(
+        CommandReceiptStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+      ),
+    ),
+);
+
+it.effect(
+  "does not let a stale manual recovery complete a recreated strict task with the same id, createdAt, and start timestamp",
+  () =>
+    Effect.gen(function* () {
+      const sameIso = "2026-07-02T12:00:00.000Z";
+      const reusedId = ScheduledTaskId.make("task:manual-recovery-f15-same-created-at");
+      const sql = yield* SqlClient.SqlClient;
+      const baseReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const harness = yield* makeManualRecoveryHarness({ sql, baseReceipts });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+        yield* TestClock.setTime(Date.parse(sameIso));
+        const { task: original } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: reusedId,
+            title: "Original strict task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        expect(original.createdAt).toBe(sameIso);
+
+        harness.controls.sendMode = "fail";
+        yield* sql`
+          CREATE TEMP TRIGGER fail_f15_finish
+          BEFORE INSERT ON scheduled_task_runs
+          BEGIN
+            SELECT RAISE(ABORT, 'synthetic completion failure');
+          END
+        `;
+        yield* service.runNow({ id: reusedId }).pipe(Effect.flip);
+        yield* sql`DROP TRIGGER temp.fail_f15_finish`;
+        harness.controls.sendMode = "accept";
+
+        const receiptGate = {
+          started: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        harness.controls.receiptLookupGate = receiptGate;
+        const recoveryDone = yield* Deferred.make<void>();
+        const recoveryTracer = Tracer.make({
+          span: (options) => {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (...args) => {
+              end(...args);
+              if (span.name === "ScheduledTaskService.recoverInterruptedTimer") {
+                Deferred.doneUnsafe(recoveryDone, Effect.void);
+              }
+            };
+            return span;
+          },
+        });
+        yield* (yield* Ref.get(harness.tick)).pipe(Effect.withTracer(recoveryTracer));
+        yield* Deferred.await(receiptGate.started);
+
+        // Delete and recreate a strict task with the same id and same createdAt, then start a
+        // manual run at the exact same timestamp while stale recovery is paused at receipt lookup.
+        yield* service.delete({ id: reusedId });
+        const { task: replacement } = yield* service.upsert(
+          yield* makeBaseTaskInput({
+            id: reusedId,
+            title: "Replacement strict task",
+            threadId: reportHolderId,
+            threadMode: "continue",
+            schedule: { type: "interval", everyMs: 60_000 },
+            modelRoute: { role: "orchestrator", strict: true },
+          }),
+        );
+        expect(replacement.createdAt).toBe(sameIso);
+
+        const sendGate = {
+          started: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        harness.controls.sendGate = sendGate;
+        const replacementRun = yield* Effect.forkChild(service.runNow({ id: reusedId }));
+        yield* Deferred.await(sendGate.started);
+
+        // Release stale recovery: its run token does not match the replacement run, so it must
+        // neither complete the replacement run nor leave a stale recovery entry behind.
+        yield* Deferred.succeed(receiptGate.release, undefined);
+        yield* Deferred.await(recoveryDone);
+
+        const [afterStaleRecovery] = yield* sql<{
+          created_at: string;
+          last_run_status: string;
+          last_run_at: string | null;
+          run_count: number;
+        }>`
+          SELECT created_at, last_run_status, last_run_at, run_count
+          FROM scheduled_tasks
+          WHERE task_id = ${reusedId}
+        `;
+        expect(afterStaleRecovery).toEqual({
+          created_at: sameIso,
+          last_run_status: "running",
+          last_run_at: sameIso,
+          run_count: 0,
+        });
+        expect((yield* service.listRuns({ id: reusedId })).runs).toEqual([]);
+
+        yield* Deferred.succeed(sendGate.release, undefined);
+        const completed = yield* Fiber.join(replacementRun);
+        expect(completed.task.lastRunStatus).toBe("succeeded");
+        expect(completed.task.runCount).toBe(1);
+        const { runs } = yield* service.listRuns({ id: reusedId });
+        expect(runs).toHaveLength(1);
+        expect(runs[0]?.status).toBe("succeeded");
+
+        const followUpPoll = yield* runTickAndAwaitRecovery(yield* Ref.get(harness.tick));
+        expect(followUpPoll.started).toBe(false);
       }).pipe(Effect.provide(harness.layer));
     }).pipe(
       Effect.provide(

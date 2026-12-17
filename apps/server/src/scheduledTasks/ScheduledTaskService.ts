@@ -277,24 +277,26 @@ const webhookFilters = (filters: ReadonlyArray<ScheduledTaskWebhookFilter> | und
 const decodeTask = Schema.decodeUnknownEffect(ScheduledTask);
 const decodeTaskRun = Schema.decodeUnknownEffect(ScheduledTaskRun);
 const decodeTaskId = Schema.decodeUnknownOption(ScheduledTaskId);
-const ScheduleJson = Schema.fromJsonString(ScheduledTask.fields.schedule);
-const WorkspaceStrategyJson = Schema.fromJsonString(ScheduledTask.fields.workspaceStrategy);
-const decodeScheduleJson = Schema.decodeUnknownEffect(ScheduleJson);
-const encodeScheduleJson = Schema.encodeEffect(ScheduleJson);
-const decodeWorkspaceStrategyJson = Schema.decodeUnknownEffect(WorkspaceStrategyJson);
-const encodeWorkspaceStrategyJson = Schema.encodeEffect(WorkspaceStrategyJson);
+const decodeScheduleJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(ScheduledTask.fields.schedule),
+);
+const decodeWorkspaceStrategyJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(ScheduledTask.fields.workspaceStrategy),
+);
 const ModelSelectionJson = Schema.fromJsonString(ScheduledTask.fields.modelSelection);
 const ModelRouteJson = Schema.fromJsonString(ScheduledTaskModelRoute);
 const decodeModelSelectionJson = Schema.decodeUnknownEffect(ModelSelectionJson);
 const encodeModelSelectionJson = Schema.encodeEffect(ModelSelectionJson);
-const DestinationChangedJson = Schema.fromJsonString(
-  Schema.Struct({ _destinationChanged: Schema.Literal(true) }),
-);
-const decodeDestinationChangedJson = Schema.decodeOption(DestinationChangedJson);
-const hasDestinationChangedFlag = (json: string | null): boolean =>
-  json !== null && Option.isSome(decodeDestinationChangedJson(json));
 const decodeModelRouteJson = Schema.decodeUnknownEffect(ModelRouteJson);
 const encodeModelRouteJson = Schema.encodeEffect(ModelRouteJson);
+const ManualRunRouteJson = Schema.fromJsonString(
+  Schema.Struct({
+    ...ScheduledTaskModelRoute.fields,
+    _runToken: Schema.String,
+  }),
+);
+const decodeManualRunRoute = Schema.decodeUnknownOption(ManualRunRouteJson);
+const encodeManualRunRoute = Schema.encodeEffect(ManualRunRouteJson);
 const HeadersJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const MissingFieldsJson = Schema.fromJsonString(Schema.Array(Schema.String));
 const decodeHeadersJson = Schema.decodeUnknownOption(HeadersJson);
@@ -755,63 +757,46 @@ export const layer = Layer.effect(
     const webhookFilteredLogWindows = yield* Ref.make<
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
-    let nextDestinationVersion = 0;
-    const destinationVersions = yield* Ref.make<ReadonlyMap<ScheduledTaskId, number>>(new Map());
-    const getDestinationVersion = (id: ScheduledTaskId) =>
-      Ref.get(destinationVersions).pipe(Effect.map((versions) => versions.get(id) ?? 0));
-    const bumpDestinationVersion = (id: ScheduledTaskId) =>
-      Ref.update(destinationVersions, (versions) =>
-        new Map(versions).set(id, ++nextDestinationVersion),
-      );
     type PendingRunRecovery =
-      | {
-          readonly trigger: "scheduled";
-          readonly createdAt: string;
-          readonly startedAt: string;
-          readonly destinationVersion?: number;
-        }
-      | {
-          readonly trigger: "manual";
-          readonly createdAt: string;
-          readonly startedAt: string;
-          readonly bindTarget: {
-            readonly createdAt: string;
-            readonly projectId: ProjectId;
-            readonly destinationVersion: number;
-          } | null;
-        };
+      | { readonly trigger: "scheduled"; readonly startedAt: string }
+      | { readonly trigger: "manual"; readonly startedAt: string; readonly runToken: string };
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const interruptedTimers = yield* Ref.make<ReadonlyMap<ScheduledTaskId, PendingRunRecovery>>(
       new Map(),
     );
     const recoveringTimers = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
-    const resumeTimerOnPoll = (
-      id: ScheduledTaskId,
-      createdAt: string,
-      startedAt: string,
-      destinationVersion?: number,
-    ) =>
+    const resumeTimerOnPoll = (id: ScheduledTaskId, startedAt: string) =>
       Ref.update(interruptedTimers, (entries) =>
-        new Map(entries).set(id, {
-          trigger: "scheduled",
-          createdAt,
-          startedAt,
-          ...(destinationVersion === undefined ? {} : { destinationVersion }),
-        }),
+        new Map(entries).set(id, { trigger: "scheduled", startedAt }),
       );
-    const resumeManualOnPoll = (
-      id: ScheduledTaskId,
-      createdAt: string,
-      startedAt: string,
-      bindTarget: {
-        readonly createdAt: string;
-        readonly projectId: ProjectId;
-        readonly destinationVersion: number;
-      } | null,
-    ) =>
+    const resumeManualOnPoll = (id: ScheduledTaskId, startedAt: string, runToken: string) =>
       Ref.update(interruptedTimers, (entries) =>
-        new Map(entries).set(id, { trigger: "manual", createdAt, startedAt, bindTarget }),
+        new Map(entries).set(id, { trigger: "manual", startedAt, runToken }),
       );
+    const decodeManualRecoveryRoute = (
+      row: ScheduledTaskRow,
+      pending: { readonly startedAt: string; readonly runToken: string },
+    ): ScheduledTaskModelRoute | null => {
+      if (
+        row.last_run_status !== "running" ||
+        row.last_run_at !== pending.startedAt ||
+        row.last_run_webhook_delivery_id !== null ||
+        row.last_run_model_route_json === null ||
+        Option.isSome(decodeTimerRoute(row.last_run_model_route_json))
+      ) {
+        return null;
+      }
+      const route = decodeManualRunRoute(row.last_run_model_route_json);
+      if (
+        Option.isNone(route) ||
+        route.value.strict !== true ||
+        route.value._runToken !== pending.runToken
+      ) {
+        return null;
+      }
+      const { _runToken: _ignoredToken, ...modelRoute } = route.value;
+      return modelRoute;
+    };
     const clearPendingRecovery = (id: ScheduledTaskId) =>
       Ref.update(interruptedTimers, (entries) => {
         if (!entries.has(id)) return entries;
@@ -1001,243 +986,184 @@ export const layer = Layer.effect(
 
     // Run transitions own run-state columns; settings saves must not overwrite them.
     // Check existence in the write so edits cannot undo concurrent deletion.
-    const saveTask = Effect.fn("ScheduledTaskService.saveTask")(
-      function* (
-        task: ScheduledTask,
-        requireExisting: boolean,
-        /** The schedule this save read, when it left the schedule unchanged. */
-        keptSchedule: ScheduledTask["schedule"] | null,
-        /** The thread this save unbinds; any other stored thread is kept. */
-        unboundThreadId: ThreadId | null,
-        explicitUnbind: boolean,
-        webhook: {
-          readonly token: string | null;
-          readonly secret: string | null;
-          readonly secretChanged: boolean;
-        },
-        modelRouteChanged: boolean,
-        /** Normal next_run_at for this schedule at save time; restored when a save cancels an active Hold. */
-        restoredNextRunAt: string | null,
-      ) {
-        const nextThreadIdExpr = sql`CASE
-          WHEN excluded.thread_mode = 'new_thread' THEN NULL
-          WHEN excluded.project_id != scheduled_tasks.project_id THEN excluded.thread_id
-          ELSE COALESCE(excluded.thread_id, NULLIF(scheduled_tasks.thread_id, ${unboundThreadId}))
-        END`;
-        const destinationChanged = sql`(
-          ${explicitUnbind ? 1 : 0} = 1
-          OR excluded.project_id != scheduled_tasks.project_id
-          OR excluded.thread_mode != scheduled_tasks.thread_mode
-          OR (${nextThreadIdExpr}) IS NOT scheduled_tasks.thread_id
-        )`;
-        const cancelsHold = sql`(
-          ${keptSchedule === null ? 1 : 0} = 1
-          OR (${modelRouteChanged ? 1 : 0} = 1 AND (
-            (scheduled_tasks.model_route_json IS NULL) != (excluded.model_route_json IS NULL)
-            OR (
-              scheduled_tasks.model_route_json IS NOT NULL
-              AND (
-                trim(json_extract(scheduled_tasks.model_route_json, '$.role')) IS NOT trim(json_extract(excluded.model_route_json, '$.role'))
-                OR trim(json_extract(scheduled_tasks.model_route_json, '$.class')) IS NOT trim(json_extract(excluded.model_route_json, '$.class'))
-                OR json_extract(scheduled_tasks.model_route_json, '$.strict') IS NOT json_extract(excluded.model_route_json, '$.strict')
-              )
-            )
-          ))
-          OR excluded.enabled != scheduled_tasks.enabled
-          OR excluded.project_id != scheduled_tasks.project_id
-          OR (${nextThreadIdExpr}) IS NOT scheduled_tasks.thread_id
-        )`;
-        const hasActiveScheduledHold = sql`(
-          json_valid(scheduled_tasks.last_run_model_route_json)
-          AND scheduled_tasks.next_run_at IS NOT NULL
-          AND (
-            (
-              scheduled_tasks.last_run_status = 'held'
-              AND json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.version') = 1
-              AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.cancelled'), 0) != 1
-              AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.trigger'), 'scheduled') != 'manual'
-              AND json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.retryAt') = scheduled_tasks.next_run_at
-            )
-            OR (
-              scheduled_tasks.last_run_status = 'running'
-              AND json_extract(scheduled_tasks.last_run_model_route_json, '$._strictTimer.version') = 1
-              AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._holdCancelled'), 0) != 1
-              AND json_extract(scheduled_tasks.last_run_model_route_json, '$._strictTimer.holdRetryAt') = scheduled_tasks.next_run_at
+    const saveTask = (
+      task: ScheduledTask,
+      requireExisting: boolean,
+      /** The schedule this save read, when it left the schedule unchanged. */
+      keptSchedule: ScheduledTask["schedule"] | null,
+      /** The thread this save unbinds; any other stored thread is kept. */
+      unboundThreadId: ThreadId | null,
+      webhook: {
+        readonly token: string | null;
+        readonly secret: string | null;
+        readonly secretChanged: boolean;
+      },
+      modelRouteChanged: boolean,
+      /** Normal next_run_at for this schedule at save time; restored when a save cancels an active Hold. */
+      restoredNextRunAt: string | null,
+    ) => {
+      const nextThreadIdExpr = sql`CASE
+        WHEN excluded.thread_mode = 'new_thread' THEN NULL
+        WHEN excluded.project_id != scheduled_tasks.project_id THEN excluded.thread_id
+        ELSE COALESCE(excluded.thread_id, NULLIF(scheduled_tasks.thread_id, ${unboundThreadId}))
+      END`;
+      const cancelsHold = sql`(
+        ${keptSchedule === null ? 1 : 0} = 1
+        OR (${modelRouteChanged ? 1 : 0} = 1 AND (
+          (scheduled_tasks.model_route_json IS NULL) != (excluded.model_route_json IS NULL)
+          OR (
+            scheduled_tasks.model_route_json IS NOT NULL
+            AND (
+              trim(json_extract(scheduled_tasks.model_route_json, '$.role')) IS NOT trim(json_extract(excluded.model_route_json, '$.role'))
+              OR trim(json_extract(scheduled_tasks.model_route_json, '$.class')) IS NOT trim(json_extract(excluded.model_route_json, '$.class'))
+              OR json_extract(scheduled_tasks.model_route_json, '$.strict') IS NOT json_extract(excluded.model_route_json, '$.strict')
             )
           )
-        )`;
-        const scheduleJson = yield* encodeScheduleJson(task.schedule);
-        const workspaceStrategyJson = yield* encodeWorkspaceStrategyJson(task.workspaceStrategy);
-        const modelSelectionJson = yield* encodeModelSelectionJson(task.modelSelection);
-        const modelRouteJson =
-          task.modelRoute == null ? null : yield* encodeModelRouteJson(task.modelRoute);
-        const keptScheduleJson =
-          keptSchedule === null ? null : yield* encodeScheduleJson(keptSchedule);
-        const rows = yield* sql.withTransaction(
-          Effect.gen(function* () {
-            const [before] = yield* sql<{
-              project_id: string;
-              thread_id: string | null;
-              thread_mode: string;
-            }>`
-              SELECT project_id, thread_id, thread_mode
-              FROM scheduled_tasks
-              WHERE task_id = ${task.id}
-            `;
-            const savedRows = yield* sql<{
-              task_id: string;
-              project_id: string;
-              thread_id: string | null;
-              thread_mode: string;
-            }>`
-              INSERT INTO scheduled_tasks (
-                task_id,
-                title,
-                prompt,
-                enabled,
-                schedule_json,
-                project_id,
-                thread_id,
-                thread_mode,
-                workspace_strategy_json,
-                model_selection_json,
-                model_route_json,
-                runtime_mode,
-                interaction_mode,
-                created_by,
-                creation_source,
-                created_at,
-                updated_at,
-                next_run_at,
-                last_run_at,
-                last_run_status,
-                last_run_error,
-                run_count,
-                gate_script,
-                webhook_token,
-                webhook_secret
+        ))
+        OR excluded.enabled != scheduled_tasks.enabled
+        OR excluded.project_id != scheduled_tasks.project_id
+        OR (${nextThreadIdExpr}) IS NOT scheduled_tasks.thread_id
+      )`;
+      const hasActiveScheduledHold = sql`(
+        json_valid(scheduled_tasks.last_run_model_route_json)
+        AND scheduled_tasks.next_run_at IS NOT NULL
+        AND (
+          (
+            scheduled_tasks.last_run_status = 'held'
+            AND json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.version') = 1
+            AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.cancelled'), 0) != 1
+            AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.trigger'), 'scheduled') != 'manual'
+            AND json_extract(scheduled_tasks.last_run_model_route_json, '$._hold.retryAt') = scheduled_tasks.next_run_at
+          )
+          OR (
+            scheduled_tasks.last_run_status = 'running'
+            AND json_extract(scheduled_tasks.last_run_model_route_json, '$._strictTimer.version') = 1
+            AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._holdCancelled'), 0) != 1
+            AND json_extract(scheduled_tasks.last_run_model_route_json, '$._strictTimer.holdRetryAt') = scheduled_tasks.next_run_at
+          )
+        )
+      )`;
+      return sql<{ task_id: string }>`
+        INSERT INTO scheduled_tasks (
+          task_id,
+          title,
+          prompt,
+          enabled,
+          schedule_json,
+          project_id,
+          thread_id,
+          thread_mode,
+          workspace_strategy_json,
+          model_selection_json,
+          model_route_json,
+          runtime_mode,
+          interaction_mode,
+          created_by,
+          creation_source,
+          created_at,
+          updated_at,
+          next_run_at,
+          last_run_at,
+          last_run_status,
+          last_run_error,
+          run_count,
+          gate_script,
+          webhook_token,
+          webhook_secret
+        )
+        SELECT
+          ${task.id},
+          ${task.title},
+          ${task.prompt},
+          ${task.enabled ? 1 : 0},
+          ${JSON.stringify(task.schedule)},
+          ${task.projectId},
+          ${task.threadId},
+          ${scheduledTaskThreadMode(task)},
+          ${JSON.stringify(task.workspaceStrategy)},
+          ${JSON.stringify(task.modelSelection)},
+          ${task.modelRoute == null ? null : JSON.stringify(task.modelRoute)},
+          ${task.runtimeMode},
+          ${task.interactionMode},
+          ${task.createdBy},
+          ${task.creationSource},
+          ${task.createdAt},
+          ${task.updatedAt},
+          ${task.nextRunAt},
+          ${task.lastRunAt},
+          ${task.lastRunStatus},
+          ${task.lastRunError},
+          ${task.runCount},
+          ${task.gateScript ?? null},
+          ${webhook.token},
+          ${webhook.secret}
+        WHERE ${requireExisting ? 0 : 1} = 1
+           OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${task.id})
+        ON CONFLICT (task_id)
+        DO UPDATE SET
+          title = excluded.title,
+          prompt = excluded.prompt,
+          enabled = excluded.enabled,
+          schedule_json = excluded.schedule_json,
+          project_id = excluded.project_id,
+          -- A first run may bind the thread while this save is in flight, so a save
+          -- without a thread keeps any thread but the one it unbinds.
+          thread_id = ${nextThreadIdExpr},
+          thread_mode = excluded.thread_mode,
+          workspace_strategy_json = excluded.workspace_strategy_json,
+          model_selection_json = excluded.model_selection_json,
+          -- Only an explicit route or null changes it; omitted keeps concurrent updates intact.
+          model_route_json = CASE
+            WHEN ${modelRouteChanged ? 1 : 0} = 1 THEN excluded.model_route_json
+            ELSE scheduled_tasks.model_route_json
+          END,
+          last_run_model_route_json = CASE
+            WHEN ${cancelsHold} THEN ${invalidateTimerAndHold}
+            ELSE ${invalidateTimerRetry}
+          END,
+          runtime_mode = excluded.runtime_mode,
+          interaction_mode = excluded.interaction_mode,
+          gate_script = excluded.gate_script,
+          updated_at = excluded.updated_at,
+          -- Keep a next_run_at that a finishing run moved during this save, unless
+          -- another edit changed the schedule or enabled state meanwhile, or this save
+          -- cancelled an active scheduled Hold (in which case restore the normal schedule).
+          next_run_at = CASE
+            WHEN ${keptSchedule === null ? 0 : 1} = 1
+              AND scheduled_tasks.schedule_json IN (
+                excluded.schedule_json,
+                ${keptSchedule === null ? null : JSON.stringify(keptSchedule)}
               )
-              SELECT
-                ${task.id},
-                ${task.title},
-                ${task.prompt},
-                ${task.enabled ? 1 : 0},
-                ${scheduleJson},
-                ${task.projectId},
-                ${task.threadId},
-                ${scheduledTaskThreadMode(task)},
-                ${workspaceStrategyJson},
-                ${modelSelectionJson},
-                ${modelRouteJson},
-                ${task.runtimeMode},
-                ${task.interactionMode},
-                ${task.createdBy},
-                ${task.creationSource},
-                ${task.createdAt},
-                ${task.updatedAt},
-                ${task.nextRunAt},
-                ${task.lastRunAt},
-                ${task.lastRunStatus},
-                ${task.lastRunError},
-                ${task.runCount},
-                ${task.gateScript ?? null},
-                ${webhook.token},
-                ${webhook.secret}
-              WHERE ${requireExisting ? 0 : 1} = 1
-                 OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${task.id})
-              ON CONFLICT (task_id)
-              DO UPDATE SET
-                title = excluded.title,
-                prompt = excluded.prompt,
-                enabled = excluded.enabled,
-                schedule_json = excluded.schedule_json,
-                project_id = excluded.project_id,
-                -- A first run may bind the thread while this save is in flight, so a save
-                -- without a thread keeps any thread but the one it unbinds.
-                thread_id = ${nextThreadIdExpr},
-                thread_mode = excluded.thread_mode,
-                workspace_strategy_json = excluded.workspace_strategy_json,
-                model_selection_json = excluded.model_selection_json,
-                -- Only an explicit route or null changes it; omitted keeps concurrent updates intact.
-                model_route_json = CASE
-                  WHEN ${modelRouteChanged ? 1 : 0} = 1 THEN excluded.model_route_json
-                  ELSE scheduled_tasks.model_route_json
-                END,
-                last_run_model_route_json = CASE
-                  WHEN ${destinationChanged}
-                    AND json_valid(scheduled_tasks.last_run_model_route_json)
-                    AND json_type(scheduled_tasks.last_run_model_route_json) = 'object'
-                  THEN json_set(
-                    CASE
-                      WHEN ${cancelsHold} THEN ${invalidateTimerAndHold}
-                      ELSE ${invalidateTimerRetry}
-                    END,
-                    '$._destinationChanged',
-                    json('true')
-                  )
-                  WHEN ${cancelsHold} THEN ${invalidateTimerAndHold}
-                  ELSE ${invalidateTimerRetry}
-                END,
-                runtime_mode = excluded.runtime_mode,
-                interaction_mode = excluded.interaction_mode,
-                gate_script = excluded.gate_script,
-                updated_at = excluded.updated_at,
-                -- Keep a next_run_at that a finishing run moved during this save, unless
-                -- another edit changed the schedule or enabled state meanwhile, or this save
-                -- cancelled an active scheduled Hold (in which case restore the normal schedule).
-                next_run_at = CASE
-                  WHEN ${keptSchedule === null ? 0 : 1} = 1
-                    AND scheduled_tasks.schedule_json IN (
-                      excluded.schedule_json,
-                      ${keptScheduleJson}
-                    )
-                    AND scheduled_tasks.enabled = excluded.enabled
-                  THEN CASE
-                    WHEN ${cancelsHold} AND ${hasActiveScheduledHold}
-                    THEN ${restoredNextRunAt}
-                    ELSE scheduled_tasks.next_run_at
-                  END
-                  ELSE excluded.next_run_at
-                END,
-                -- Only rotate changes a live token, so a save racing a rotation
-                -- cannot bring the old URL back.
-                webhook_token = CASE
-                  WHEN excluded.webhook_token IS NULL THEN NULL
-                  ELSE COALESCE(scheduled_tasks.webhook_token, excluded.webhook_token)
-                END,
-                webhook_secret = CASE
-                  WHEN ${webhook.secretChanged ? 1 : 0} = 1 THEN excluded.webhook_secret
-                  ELSE scheduled_tasks.webhook_secret
-                END
-              RETURNING task_id, project_id, thread_id, thread_mode
-            `;
-            const saved = savedRows[0];
-            if (
-              saved !== undefined &&
-              (before === undefined ||
-                explicitUnbind ||
-                saved.project_id !== before.project_id ||
-                saved.thread_mode !== before.thread_mode ||
-                saved.thread_id !== before.thread_id)
-            ) {
-              yield* bumpDestinationVersion(task.id);
-            }
-            return savedRows;
-          }),
-        );
-        if (rows.length === 0) {
-          return yield* taskError("Schedule task not found.", { taskId: task.id });
-        }
-      },
-      (effect, task) =>
-        effect.pipe(
-          Effect.mapError((cause) =>
-            isScheduledTaskError(cause)
-              ? cause
-              : taskError("Could not save schedule task.", { taskId: task.id, cause }),
-          ),
+              AND scheduled_tasks.enabled = excluded.enabled
+            THEN CASE
+              WHEN ${cancelsHold} AND ${hasActiveScheduledHold}
+              THEN ${restoredNextRunAt}
+              ELSE scheduled_tasks.next_run_at
+            END
+            ELSE excluded.next_run_at
+          END,
+          -- Only rotate changes a live token, so a save racing a rotation
+          -- cannot bring the old URL back.
+          webhook_token = CASE
+            WHEN excluded.webhook_token IS NULL THEN NULL
+            ELSE COALESCE(scheduled_tasks.webhook_token, excluded.webhook_token)
+          END,
+          webhook_secret = CASE
+            WHEN ${webhook.secretChanged ? 1 : 0} = 1 THEN excluded.webhook_secret
+            ELSE scheduled_tasks.webhook_secret
+          END
+        RETURNING task_id
+      `.pipe(
+        Effect.mapError((cause) =>
+          taskError("Could not save schedule task.", { taskId: task.id, cause }),
         ),
-    );
+        Effect.flatMap((rows) =>
+          rows.length > 0
+            ? Effect.void
+            : taskError("Schedule task not found.", { taskId: task.id }),
+        ),
+      );
+    };
 
     const deleteRow = (id: ScheduledTaskId) =>
       sql
@@ -1253,157 +1179,61 @@ export const layer = Layer.effect(
           ),
         );
 
-    const markRunningInTx = Effect.fn("ScheduledTaskService.markRunningInTx")(
-      function* (
-        id: ScheduledTaskId,
-        startedAtIso: string,
-        strictRouteJson: string | null,
-        snapshot: {
-          readonly row: ScheduledTaskRow;
-          readonly destinationVersion: number;
-        },
-        webhookDeliveryId?: string,
-        timerSource?: ScheduledTask,
-      ) {
-        const snapshotHadDestinationChanged = hasDestinationChangedFlag(
-          snapshot.row.last_run_model_route_json,
-        );
-        const rows = yield* sql<{
-          task_id: string;
-          project_id: string;
-          thread_id: string | null;
-          thread_mode: string;
-          last_run_model_route_json: string | null;
-        }>`
-          UPDATE scheduled_tasks
-          SET updated_at = ${startedAtIso},
-              last_run_at = ${startedAtIso},
-              last_run_webhook_delivery_id = ${webhookDeliveryId ?? null},
-              last_run_status = 'running',
-              last_run_error = NULL,
-              last_run_model_route_json = CASE
-                WHEN ${strictRouteJson} IS NOT NULL
-                  AND json_valid(${strictRouteJson})
-                  AND json_type(${strictRouteJson}) = 'object'
-                  AND (
-                    project_id != ${snapshot.row.project_id}
-                    OR thread_id IS NOT ${snapshot.row.thread_id}
-                    OR thread_mode != ${snapshot.row.thread_mode}
-                    OR (
-                      ${snapshotHadDestinationChanged ? 0 : 1} = 1
-                      AND json_valid(scheduled_tasks.last_run_model_route_json)
-                      AND COALESCE(json_extract(scheduled_tasks.last_run_model_route_json, '$._destinationChanged'), 0) = 1
-                    )
-                  )
-                THEN json_set(${strictRouteJson}, '$._destinationChanged', json('true'))
-                ELSE ${strictRouteJson}
-              END,
-              last_run_resolved_model_selection_json = NULL,
-              last_run_model_route_fallback = 0,
-              last_run_model_route_error = NULL,
-              pending_outcome_thread_id = NULL,
-              pending_outcome_message_id = NULL
-          WHERE task_id = ${id}
-            AND created_at = ${snapshot.row.created_at}
-            ${
-              timerSource === undefined
-                ? sql``
-                : sql`AND created_at = ${timerSource.createdAt} AND updated_at = ${timerSource.updatedAt}
-                AND project_id = ${timerSource.projectId} AND thread_id IS ${timerSource.threadId}
-                AND thread_mode = ${scheduledTaskThreadMode(timerSource)}
-                AND enabled = 1 AND next_run_at = ${timerSource.nextRunAt}
-                AND ${
-                  timerSource.modelRoute?.strict === true
-                    ? sql`json_extract(model_route_json, '$.strict') = 1`
-                    : sql`json_extract(model_route_json, '$.strict') IS NULL
-                  AND EXISTS (
-                    SELECT 1 FROM projection_projects
-                    WHERE project_id = scheduled_tasks.project_id
-                      AND schedule_holder_thread_id = scheduled_tasks.thread_id
-                      AND deleted_at IS NULL
-                  )`
-                }
-                AND trim(json_extract(model_route_json, '$.role')) = ${timerSource.modelRoute?.role ?? null}
-                AND trim(json_extract(model_route_json, '$.class')) IS ${timerSource.modelRoute?.class ?? null}`
-            }
-          RETURNING task_id, project_id, thread_id, thread_mode, last_run_model_route_json
-        `;
-        const updatedRow = rows[0];
-        if (updatedRow === undefined) {
-          return yield* taskError("Schedule task not found.", { taskId: id });
-        }
-        const destinationChangedInMemory =
-          (yield* getDestinationVersion(id)) !== snapshot.destinationVersion;
-        if (timerSource !== undefined && destinationChangedInMemory) {
-          return yield* taskError("Schedule task not found.", { taskId: id });
-        }
-        const destinationChangedInSql =
-          updatedRow.project_id !== snapshot.row.project_id ||
-          updatedRow.thread_id !== snapshot.row.thread_id ||
-          updatedRow.thread_mode !== snapshot.row.thread_mode ||
-          updatedRow.last_run_model_route_json !== strictRouteJson;
-        if (destinationChangedInMemory && !destinationChangedInSql && strictRouteJson !== null) {
-          yield* sql`
-            UPDATE scheduled_tasks
-            SET last_run_model_route_json = json_set(
-              last_run_model_route_json,
-              '$._destinationChanged',
-              json('true')
-            )
-            WHERE task_id = ${id}
-              AND created_at = ${snapshot.row.created_at}
-              AND last_run_status = 'running'
-              AND last_run_at = ${startedAtIso}
-              AND json_valid(last_run_model_route_json)
-              AND json_type(last_run_model_route_json) = 'object'
-          `;
-        }
-        return { destinationChanged: destinationChangedInSql || destinationChangedInMemory };
-      },
-      (effect, id) =>
-        effect.pipe(
-          Effect.mapError((cause) =>
-            isScheduledTaskError(cause)
-              ? cause
-              : taskError("Could not mark schedule task as running.", { taskId: id, cause }),
-          ),
-        ),
-    );
-
     const markRunning = (
       id: ScheduledTaskId,
       startedAtIso: string,
       strictRouteJson: string | null,
-      snapshot: {
-        readonly row: ScheduledTaskRow;
-        readonly destinationVersion: number;
-      },
       webhookDeliveryId?: string,
       timerSource?: ScheduledTask,
     ) =>
-      sql
-        .withTransaction(
-          markRunningInTx(
-            id,
-            startedAtIso,
-            strictRouteJson,
-            snapshot,
-            webhookDeliveryId,
-            timerSource,
-          ),
-        )
-        .pipe(
-          Effect.mapError((cause) =>
-            isScheduledTaskError(cause)
-              ? cause
-              : taskError("Could not mark schedule task as running.", { taskId: id, cause }),
-          ),
-        );
+      sql<{ task_id: string }>`
+        UPDATE scheduled_tasks
+        SET updated_at = ${startedAtIso},
+            last_run_at = ${startedAtIso},
+            last_run_webhook_delivery_id = ${webhookDeliveryId ?? null},
+            last_run_status = 'running',
+            last_run_error = NULL,
+            last_run_model_route_json = ${strictRouteJson},
+            last_run_resolved_model_selection_json = NULL,
+            last_run_model_route_fallback = 0,
+            last_run_model_route_error = NULL,
+            pending_outcome_thread_id = NULL,
+            pending_outcome_message_id = NULL
+        WHERE task_id = ${id}
+          ${
+            timerSource === undefined
+              ? sql``
+              : sql`AND created_at = ${timerSource.createdAt} AND updated_at = ${timerSource.updatedAt}
+              AND project_id = ${timerSource.projectId} AND thread_id IS ${timerSource.threadId}
+              AND thread_mode = ${scheduledTaskThreadMode(timerSource)}
+              AND enabled = 1 AND next_run_at = ${timerSource.nextRunAt}
+              AND ${
+                timerSource.modelRoute?.strict === true
+                  ? sql`json_extract(model_route_json, '$.strict') = 1`
+                  : sql`json_extract(model_route_json, '$.strict') IS NULL
+                AND EXISTS (
+                  SELECT 1 FROM projection_projects
+                  WHERE project_id = scheduled_tasks.project_id
+                    AND schedule_holder_thread_id = scheduled_tasks.thread_id
+                    AND deleted_at IS NULL
+                )`
+              }
+              AND trim(json_extract(model_route_json, '$.role')) = ${timerSource.modelRoute?.role ?? null}
+              AND trim(json_extract(model_route_json, '$.class')) IS ${timerSource.modelRoute?.class ?? null}`
+          }
+        RETURNING task_id
+      `.pipe(
+        Effect.mapError((cause) =>
+          taskError("Could not mark schedule task as running.", { taskId: id, cause }),
+        ),
+        Effect.flatMap((rows) =>
+          rows.length > 0 ? Effect.void : taskError("Schedule task not found.", { taskId: id }),
+        ),
+      );
 
     const markCompleted = Effect.fn("ScheduledTaskService.markCompleted")(
       function* (input: {
         readonly id: ScheduledTaskId;
-        readonly createdAt: string;
         readonly fireKey: string;
         readonly trigger: ScheduledTaskRunTrigger;
         readonly threadId: ThreadId | null;
@@ -1419,14 +1249,8 @@ export const layer = Layer.effect(
           readonly messageId: MessageId;
         } | null;
         readonly webhookDeliveryId: string | null;
-        readonly strictTimerMode?: "require" | "forbid";
-        readonly priorThreadId?: ThreadId | null;
-        readonly bindThread?: {
-          readonly threadId: ThreadId;
-          readonly createdAt: string;
-          readonly projectId: ProjectId;
-          readonly destinationVersion?: number;
-        };
+        readonly strictTimerMode?: "require";
+        readonly manualRunToken?: string;
       }) {
         const modelRouteJson =
           input.routeResolution.modelRoute === null
@@ -1437,27 +1261,10 @@ export const layer = Layer.effect(
             ? null
             : yield* encodeModelSelectionJson(input.routeResolution.resolvedModelSelection);
         const fallbackInt = input.routeResolution.modelRouteFallback ? 1 : 0;
-        const rows = yield* sql<{ task_id: string; thread_id: string | null }>`
+        const rows = yield* sql`
           UPDATE scheduled_tasks
           SET updated_at = ${input.completedAtIso},
               ${input.disable ? sql`enabled = 0,` : sql``}
-              ${
-                input.bindThread === undefined
-                  ? sql``
-                  : sql`thread_id = CASE
-                        WHEN created_at = ${input.bindThread.createdAt}
-                          AND project_id = ${input.bindThread.projectId}
-                          AND thread_id IS NULL
-                          AND thread_mode != 'new_thread'
-                          AND (
-                            last_run_model_route_json IS NULL
-                            OR NOT json_valid(last_run_model_route_json)
-                            OR COALESCE(json_extract(last_run_model_route_json, '$._destinationChanged'), 0) != 1
-                          )
-                        THEN ${input.bindThread.threadId}
-                        ELSE thread_id
-                      END,`
-              }
               next_run_at = ${input.nextRunAtIso},
               last_run_status = ${input.status},
               last_run_error = ${input.error},
@@ -1469,7 +1276,6 @@ export const layer = Layer.effect(
               pending_outcome_message_id = ${input.pendingOutcome?.messageId ?? null},
               run_count = run_count + 1
           WHERE task_id = ${input.id}
-            AND created_at = ${input.createdAt}
             AND last_run_status = 'running'
             AND last_run_at = ${input.startedAtIso}
             AND last_run_webhook_delivery_id IS ${input.webhookDeliveryId}
@@ -1477,40 +1283,16 @@ export const layer = Layer.effect(
               input.strictTimerMode === "require"
                 ? sql`AND json_valid(last_run_model_route_json)
             AND json_extract(last_run_model_route_json, '$._strictTimer.version') = 1`
-                : input.strictTimerMode === "forbid"
+                : input.manualRunToken !== undefined
                   ? sql`AND json_valid(last_run_model_route_json)
             AND json_extract(last_run_model_route_json, '$.strict') = 1
-            AND json_extract(last_run_model_route_json, '$._strictTimer.version') IS NULL`
+            AND json_extract(last_run_model_route_json, '$._strictTimer.version') IS NULL
+            AND json_extract(last_run_model_route_json, '$._runToken') = ${input.manualRunToken}`
                   : sql``
             }
-          RETURNING task_id, thread_id
+          RETURNING task_id
         `;
-        const updatedRow = rows[0];
-        if (updatedRow === undefined) {
-          return {
-            written: false,
-            runRowId: null as number | null,
-            threadId: null as ThreadId | null,
-          };
-        }
-        let persistedThreadId =
-          updatedRow.thread_id === null ? null : ThreadId.make(updatedRow.thread_id);
-        if (
-          input.bindThread !== undefined &&
-          input.bindThread.destinationVersion !== undefined &&
-          input.priorThreadId === null &&
-          persistedThreadId === input.bindThread.threadId &&
-          (yield* getDestinationVersion(input.id)) !== input.bindThread.destinationVersion
-        ) {
-          yield* sql`
-            UPDATE scheduled_tasks
-            SET thread_id = NULL
-            WHERE task_id = ${input.id}
-              AND created_at = ${input.createdAt}
-              AND thread_id = ${input.bindThread.threadId}
-          `;
-          persistedThreadId = null;
-        }
+        if (rows.length === 0) return { written: false, runRowId: null as number | null };
         const [inserted] = yield* sql<{ id: number }>`
           INSERT INTO scheduled_task_runs (
             task_id,
@@ -1552,11 +1334,7 @@ export const layer = Layer.effect(
               LIMIT ${RUN_HISTORY_RETENTION}
             )
         `;
-        return {
-          written: true,
-          runRowId: inserted?.id ?? null,
-          threadId: persistedThreadId,
-        };
+        return { written: true, runRowId: inserted?.id ?? null };
       },
       (effect, input) =>
         effect.pipe(
@@ -1662,10 +1440,7 @@ export const layer = Layer.effect(
                   },
                   updated_at = ${nowIso},
                   run_count = run_count + ${hasPendingWebhook ? 0 : 1}
-              WHERE task_id = ${task.id}
-                AND created_at = ${task.createdAt}
-                AND last_run_status = 'running'
-                AND last_run_at = ${startedAtIso}
+              WHERE task_id = ${task.id} AND last_run_status = 'running'
               RETURNING task_id
             `;
             if (rowsUpdated.length === 0 || hasPendingWebhook) return;
@@ -1758,88 +1533,19 @@ export const layer = Layer.effect(
             : null;
     });
 
-    const cleanupBoundThread = Effect.fn("ScheduledTaskService.cleanupBoundThread")(
-      function* (taskId: ScheduledTaskId, expectedProjectId: ProjectId, threadId: ThreadId) {
-        const shell = yield* threadManagement.getThreadShell(threadId);
-        if (shell === null || shell.deletedAt != null) {
-          yield* deleteForThread(threadId);
-          return false;
-        }
-        if (shell.archivedAt != null || shell.projectId !== expectedProjectId) {
-          const unbound = yield* sql<{ task_id: string }>`
-            UPDATE scheduled_tasks
-            SET thread_id = NULL
-            WHERE task_id = ${taskId}
-              AND thread_id = ${threadId}
-              AND project_id = ${expectedProjectId}
-            RETURNING task_id
-          `;
-          if (unbound.length > 0) yield* notifyChanged;
-          return false;
-        }
-        return true;
-      },
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Could not verify bound thread for scheduled task.", cause).pipe(
-          Effect.as(true),
-        ),
-      ),
-    );
-
     // The run already started the thread, so a failed write only costs the binding.
     // A thread deleted before the binding landed already ran its task cleanup, so apply that
     // cleanup here; a later deletion finds the binding. An unconfirmed lookup keeps the binding.
     const bindThread = Effect.fn("ScheduledTaskService.bindThread")(
-      function* (
-        task: ScheduledTask,
-        threadId: ThreadId,
-        expectedDestinationVersion?: number,
-        options?: { readonly forbidDeleted?: boolean },
-      ) {
-        const preCheck = yield* threadManagement.getThreadShell(threadId).pipe(Effect.exit);
-        if (Exit.isSuccess(preCheck)) {
-          const shell = preCheck.value;
-          if (shell === null || shell.deletedAt != null) {
-            if (options?.forbidDeleted === true) return;
-          } else if (shell.archivedAt != null || shell.projectId !== task.projectId) {
-            return;
-          }
-        } else if (options?.forbidDeleted === true) {
-          return;
-        }
-        const bound = yield* sql.withTransaction(
-          Effect.gen(function* () {
-            const rows = yield* sql<{ task_id: string }>`
-              UPDATE scheduled_tasks SET thread_id = ${threadId}
-              WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
-                AND project_id = ${task.projectId}
-                AND thread_id IS NULL AND thread_mode != 'new_thread'
-                AND (
-                  last_run_model_route_json IS NULL
-                  OR NOT json_valid(last_run_model_route_json)
-                  OR COALESCE(json_extract(last_run_model_route_json, '$._destinationChanged'), 0) != 1
-                )
-              RETURNING task_id
-            `;
-            if (rows.length === 0) return false;
-            if (
-              expectedDestinationVersion !== undefined &&
-              (yield* getDestinationVersion(task.id)) !== expectedDestinationVersion
-            ) {
-              yield* sql`
-                UPDATE scheduled_tasks SET thread_id = NULL
-                WHERE task_id = ${task.id}
-                  AND created_at = ${task.createdAt}
-                  AND thread_id = ${threadId}
-              `;
-              return false;
-            }
-            return true;
-          }),
-        );
-        if (bound) {
-          yield* cleanupBoundThread(task.id, task.projectId, threadId);
-        }
+      function* (task: ScheduledTask, threadId: ThreadId) {
+        yield* sql`
+          UPDATE scheduled_tasks SET thread_id = ${threadId}
+          WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
+            AND project_id = ${task.projectId}
+            AND thread_id IS NULL AND thread_mode != 'new_thread'
+        `;
+        const shell = yield* threadManagement.getThreadShell(threadId);
+        if (shell === null || shell.deletedAt != null) yield* deleteForThread(threadId);
       },
       Effect.catchCause((cause) =>
         Effect.logWarning("Could not bind a scheduled task to its first thread.", cause),
@@ -2030,13 +1736,8 @@ export const layer = Layer.effect(
         readonly moved?: boolean;
       },
       nextOccurrence: (task: ScheduledTask, now: DateTime.Zoned) => string | null = nextRunAfterRun,
-      strictTimerMode?: "require" | "forbid",
-      bindThreadOnComplete?: {
-        readonly threadId: ThreadId;
-        readonly createdAt: string;
-        readonly projectId: ProjectId;
-        readonly destinationVersion?: number;
-      },
+      strictTimerMode?: "require",
+      manualRunToken?: string,
     ) {
       const { fireKey, trigger, messageId, deliveryId } = occurrence;
       const { threadId, routeResolution } = outcome;
@@ -2044,28 +1745,6 @@ export const layer = Layer.effect(
       const lastRunStatus = threadId === null ? "failed" : "succeeded";
       const moved = outcome.moved === true;
       const completedAt = yield* localNow;
-      // Verify the destination thread before taking the transaction lock so recovery
-      // completes without binding if the thread moved projects, was archived, or was deleted.
-      const verifiedBindThread =
-        bindThreadOnComplete === undefined
-          ? undefined
-          : yield* threadManagement.getThreadShell(bindThreadOnComplete.threadId).pipe(
-              Effect.map((shell) =>
-                shell !== null &&
-                shell.deletedAt == null &&
-                shell.archivedAt == null &&
-                shell.projectId === bindThreadOnComplete.projectId
-                  ? bindThreadOnComplete
-                  : undefined,
-              ),
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Could not verify thread before binding scheduled task.", {
-                  taskId: task.id,
-                  threadId: bindThreadOnComplete.threadId,
-                  cause,
-                }).pipe(Effect.as(undefined)),
-              ),
-            );
       // One transaction, so an edit cannot land between reading the schedule and
       // writing the next run computed from it. The origin is read first: it reads
       // files, and the transaction holds SQLite's writer lock.
@@ -2101,26 +1780,12 @@ export const layer = Layer.effect(
           lastRunError,
           runCount: scheduleSource.runCount + 1,
         };
-        if (current === null || current.createdAt !== task.createdAt) {
-          return {
-            recorded: current ?? completed,
-            written: false,
-            runRowId: null,
-            boundThreadId: null as ThreadId | null,
-          };
-        }
-        const effectiveBindThread =
-          verifiedBindThread !== undefined &&
-          (verifiedBindThread.destinationVersion === undefined ||
-            (yield* getDestinationVersion(task.id)) === verifiedBindThread.destinationVersion)
-            ? verifiedBindThread
-            : undefined;
-        // startedAtIso and createdAt in the guard ensure this writes only to the row this
-        // run marked as running — a task deleted mid-run and recreated with the same id
-        // must not be stamped even at the same timestamp.
+        if (current === null) return { recorded: completed, written: false, runRowId: null };
+        // startedAtIso in the guard ensures this writes only to the row this
+        // run marked as running — a task deleted mid-run and recreated with
+        // the same id (idempotent commandId replay) must not be stamped.
         const completion = markCompleted({
           id: task.id,
-          createdAt: task.createdAt,
           fireKey,
           trigger,
           threadId,
@@ -2133,21 +1798,12 @@ export const layer = Layer.effect(
           routeResolution,
           pendingOutcome: threadId === null ? null : { threadId, messageId },
           webhookDeliveryId: deliveryId ?? null,
-          priorThreadId:
-            row?.thread_id === null || row?.thread_id === undefined
-              ? null
-              : ThreadId.make(row.thread_id),
           ...(strictTimerMode === undefined ? {} : { strictTimerMode }),
-          ...(effectiveBindThread === undefined ? {} : { bindThread: effectiveBindThread }),
+          ...(manualRunToken === undefined ? {} : { manualRunToken }),
         });
-        let completionResult: {
-          readonly written: boolean;
-          readonly runRowId: number | null;
-          readonly threadId: ThreadId | null;
-        } = {
+        let completionResult: { readonly written: boolean; readonly runRowId: number | null } = {
           written: false,
           runRowId: null,
-          threadId: null,
         };
         if (deliveryId === undefined) completionResult = yield* completion;
         else {
@@ -2161,24 +1817,14 @@ export const layer = Layer.effect(
             if (counted.length > 0) completionResult = yield* completion;
           }
         }
-        const boundThreadId =
-          completionResult.written &&
-          effectiveBindThread !== undefined &&
-          row?.thread_id === null &&
-          completionResult.threadId === effectiveBindThread.threadId
-            ? effectiveBindThread.threadId
-            : null;
         // A row recreated mid-run is not this run's, so report what is stored.
         return {
-          recorded: completionResult.written
-            ? { ...completed, threadId: completionResult.threadId }
-            : current,
+          recorded: completionResult.written ? completed : current,
           written: completionResult.written,
           runRowId: completionResult.runRowId,
-          boundThreadId,
         };
       });
-      const { recorded, written, runRowId, boundThreadId } = yield* sql
+      const { recorded, written, runRowId } = yield* sql
         .withTransaction(record)
         .pipe(
           Effect.mapError((cause) =>
@@ -2192,19 +1838,8 @@ export const layer = Layer.effect(
                 ),
           ),
         );
-      let finalRecorded = recorded;
-      if (boundThreadId !== null && verifiedBindThread !== undefined) {
-        const keptBinding = yield* cleanupBoundThread(
-          task.id,
-          verifiedBindThread.projectId,
-          boundThreadId,
-        );
-        if (!keptBinding) {
-          finalRecorded = { ...recorded, threadId: null };
-        }
-      }
       if (written) yield* notifyChanged;
-      return { recorded: finalRecorded, written, runRowId };
+      return { recorded, written, runRowId };
     });
 
     const findAcceptedOccurrence = Effect.fn("ScheduledTaskService.findAcceptedOccurrence")(
@@ -2234,7 +1869,6 @@ export const layer = Layer.effect(
         );
         return {
           threadId: receipt.value.threadId,
-          createdThread: receipt.value.commandType === "thread.create",
           lastRunError: null,
           routeResolution: {
             ...NO_MODEL_ROUTE_RESOLUTION,
@@ -2646,19 +2280,12 @@ export const layer = Layer.effect(
       const startedAtIso = iso(startedAt);
       let reconcileOnError = false;
       let stampedTimer = timerRetry !== undefined;
+      let manualRunToken: string | null = null;
       let preserveManualHoldNextRunAt = manualHoldRetryAt !== undefined;
-      let activeSnapshot: ScheduledTask = task;
-      let snapshotDestVersion = 0;
-      let manualBindTarget: {
-        readonly createdAt: string;
-        readonly projectId: ProjectId;
-        readonly destinationVersion: number;
-      } | null = null;
       const reconcile = Effect.fnUntraced(function* (
         active: ScheduledTask,
         occurrence: ReturnType<typeof occurrenceIdentity>,
         route: ScheduledTaskModelRoute,
-        canBind: boolean,
       ) {
         reconcileOnError = true;
         if (webhook !== undefined) yield* Ref.set(webhook.disposition, "reconcile");
@@ -2666,26 +2293,18 @@ export const layer = Layer.effect(
         if (accepted === null) {
           reconcileOnError = false;
           if (webhook !== undefined) yield* Ref.set(webhook.disposition, "pending");
-        } else if (
-          canBind &&
-          accepted.createdThread &&
-          active.threadId === null &&
-          scheduledTaskThreadMode(active) !== "new_thread"
-        ) {
-          yield* bindThread(active, accepted.threadId, snapshotDestVersion, {
-            forbidDeleted: true,
-          });
+        } else if (active.threadId === null && scheduledTaskThreadMode(active) !== "new_thread") {
+          yield* bindThread(active, accepted.threadId);
         }
         return accepted;
       });
       const run = Effect.gen(function* () {
-        // Record the destination version before reading the row snapshot so any destination edit
-        // that lands between snapshot and markRunning is detected atomically under the write lock.
-        snapshotDestVersion = yield* getDestinationVersion(task.id);
         // Re-read stale poll snapshots so deleted, paused or postponed tasks cannot fire.
         // Keep the exact row snapshot decoded into `active` so validation and CAS share one baseline.
         const activeEntry = yield* findTaskWithRow(task.id);
-        if (activeEntry === null) {
+        const active = activeEntry?.task ?? null;
+        const priorRow = activeEntry?.row;
+        if (active === null) {
           if (webhook !== undefined) {
             return yield* new WebhookDeliverySkipped({
               reason: "The task was deleted before this delivery ran.",
@@ -2696,18 +2315,6 @@ export const layer = Layer.effect(
           }
           return {
             task,
-            threadId: null,
-            dispatchFailed: false,
-            held: false,
-            deferredHold: false,
-          };
-        }
-        const active = activeEntry.task;
-        const priorRow = activeEntry.row;
-        activeSnapshot = active;
-        if (timerRetry !== undefined && active.createdAt !== task.createdAt) {
-          return {
-            task: active,
             threadId: null,
             dispatchFailed: false,
             held: false,
@@ -2797,7 +2404,7 @@ export const layer = Layer.effect(
                     "webhook",
                     webhook.deliveryId,
                   );
-                  const accepted = yield* reconcile(active, original, route, true);
+                  const accepted = yield* reconcile(active, original, route);
                   if (accepted === null) return null;
                   const { recorded, written, runRowId } = yield* finishOccurrence(
                     active,
@@ -3041,15 +2648,17 @@ export const layer = Layer.effect(
                 schedule: active.schedule,
               } satisfies TimerAttempt)
             : null;
+        const runToken =
+          strictRoute !== null && trigger === "manual" ? yield* random.uuidV4() : null;
         const strictRouteJson =
           strictRoute === null
             ? null
-            : initialTimer === null
-              ? yield* encodeModelRouteJson(strictRoute)
-              : yield* encodeTimerRoute({ ...strictRoute, _strictTimer: initialTimer });
+            : initialTimer !== null
+              ? yield* encodeTimerRoute({ ...strictRoute, _strictTimer: initialTimer })
+              : runToken !== null
+                ? yield* encodeManualRunRoute({ ...strictRoute, _runToken: runToken })
+                : yield* encodeModelRouteJson(strictRoute);
         let usedTimerRoute: string | null = null;
-        let destinationChangedBeforeClaim = false;
-        const claimSnapshot = { row: priorRow, destinationVersion: snapshotDestVersion };
         if (timerRetry !== undefined && strictRoute !== null) {
           usedTimerRoute = yield* encodeTimerRoute({
             ...strictRoute,
@@ -3058,11 +2667,8 @@ export const layer = Layer.effect(
           const claimed = yield* sql`
             UPDATE scheduled_tasks
             SET last_run_model_route_json = ${usedTimerRoute}, updated_at = ${iso(now)}
-            WHERE task_id = ${active.id}
-              AND created_at = ${task.createdAt}
-              AND last_run_status = 'running'
-              AND last_run_at = ${startedAtIso}
-              AND last_run_model_route_json = ${timerRetry.storedRoute}
+            WHERE task_id = ${active.id} AND last_run_status = 'running'
+              AND last_run_at = ${startedAtIso} AND last_run_model_route_json = ${timerRetry.storedRoute}
             RETURNING task_id
           `;
           if (claimed.length === 0)
@@ -3076,23 +2682,15 @@ export const layer = Layer.effect(
         } else if (initialTimer !== null) {
           yield* Effect.uninterruptible(
             Effect.gen(function* () {
-              const claim = yield* markRunning(
-                active.id,
-                startedAtIso,
-                strictRouteJson,
-                claimSnapshot,
-                undefined,
-                active,
-              );
-              destinationChangedBeforeClaim = claim.destinationChanged;
+              yield* markRunning(active.id, startedAtIso, strictRouteJson, undefined, active);
               stampedTimer = true;
             }),
           );
         } else if (webhook === undefined) {
-          const claim = yield* markRunning(active.id, startedAtIso, strictRouteJson, claimSnapshot);
-          destinationChangedBeforeClaim = claim.destinationChanged;
-        } else {
-          const claim = yield* sql
+          yield* markRunning(active.id, startedAtIso, strictRouteJson);
+          manualRunToken = runToken;
+        } else
+          yield* sql
             .withTransaction(
               Effect.gen(function* () {
                 const [currentRow] = yield* getRows(active.id);
@@ -3115,16 +2713,9 @@ export const layer = Layer.effect(
                 if (skipReason !== null) {
                   return yield* new WebhookDeliverySkipped({ reason: skipReason });
                 }
-                const result = yield* markRunningInTx(
-                  active.id,
-                  startedAtIso,
-                  strictRouteJson,
-                  claimSnapshot,
-                  webhook.deliveryId,
-                );
+                yield* markRunning(active.id, startedAtIso, strictRouteJson, webhook.deliveryId);
                 // Recovery must distinguish this delivery from other windows waiting on the same task.
                 yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ${webhook.deliveryId}`;
-                return result;
               }),
             )
             .pipe(
@@ -3134,22 +2725,11 @@ export const layer = Layer.effect(
                   : taskError("Could not start webhook run.", { taskId: task.id, cause }),
               ),
             );
-          destinationChangedBeforeClaim = claim.destinationChanged;
-        }
 
         yield* notifyChanged;
 
         const prompt = webhook?.prompt ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
-        const canBindLaunchedThread =
-          !destinationChangedBeforeClaim && active.threadId === null && threadMode !== "new_thread";
-        if (trigger === "manual" && canBindLaunchedThread) {
-          manualBindTarget = {
-            createdAt: active.createdAt,
-            projectId: active.projectId,
-            destinationVersion: snapshotDestVersion,
-          };
-        }
         const complete = Effect.fnUntraced(function* (outcome: {
           readonly threadId: ThreadId | null;
           readonly lastRunError: string | null;
@@ -3188,12 +2768,7 @@ export const layer = Layer.effect(
         if (strictRoute !== null && timerRetry === undefined) {
           const recovered = yield* Effect.uninterruptible(
             Effect.gen(function* () {
-              const accepted = yield* reconcile(
-                active,
-                occurrence,
-                strictRoute,
-                canBindLaunchedThread,
-              );
+              const accepted = yield* reconcile(active, occurrence, strictRoute);
               return accepted === null ? null : yield* complete(accepted);
             }),
           );
@@ -3397,9 +2972,7 @@ export const layer = Layer.effect(
               ),
               Effect.map((launched) => launched.threadId),
               Effect.tap((threadId) =>
-                !canBindLaunchedThread
-                  ? Effect.void
-                  : bindThread(active, threadId, snapshotDestVersion),
+                threadMode === "new_thread" ? Effect.void : bindThread(active, threadId),
               ),
             );
           }
@@ -3431,10 +3004,8 @@ export const layer = Layer.effect(
             if (stampedTimer) {
               const receipt = yield* inspectTimerReceipt(occurrence, strictRoute, active.threadId);
               if (receipt.status === "accepted") {
-                if (canBindLaunchedThread && receipt.outcome.createdThread) {
-                  yield* bindThread(active, receipt.outcome.threadId, snapshotDestVersion, {
-                    forbidDeleted: true,
-                  });
+                if (active.threadId === null && threadMode !== "new_thread") {
+                  yield* bindThread(active, receipt.outcome.threadId);
                 }
                 return yield* complete(receipt.outcome);
               }
@@ -3451,12 +3022,7 @@ export const layer = Layer.effect(
               if (Cause.hasInterruptsOnly(result.cause))
                 return yield* Effect.failCause(result.cause);
             } else {
-              const accepted = yield* reconcile(
-                active,
-                occurrence,
-                strictRoute,
-                canBindLaunchedThread,
-              );
+              const accepted = yield* reconcile(active, occurrence, strictRoute);
               if (accepted !== null) return yield* complete(accepted);
             }
             const error = Cause.findErrorOption(result.cause);
@@ -3478,23 +3044,13 @@ export const layer = Layer.effect(
       }).pipe(
         Effect.onError((cause) =>
           stampedTimer
-            ? resumeTimerOnPoll(
-                task.id,
-                activeSnapshot.createdAt,
-                startedAtIso,
-                snapshotDestVersion,
-              )
+            ? resumeTimerOnPoll(task.id, startedAtIso)
             : reconcileOnError
-              ? trigger === "manual"
-                ? resumeManualOnPoll(
-                    task.id,
-                    activeSnapshot.createdAt,
-                    startedAtIso,
-                    manualBindTarget,
-                  )
+              ? manualRunToken !== null
+                ? resumeManualOnPoll(task.id, startedAtIso, manualRunToken)
                 : Effect.void
               : releaseStuckRun(
-                  activeSnapshot,
+                  task,
                   startedAtIso,
                   trigger,
                   errorMessage(cause),
@@ -3540,46 +3096,32 @@ export const layer = Layer.effect(
         const [row] = yield* getRows(id);
         if (
           row === undefined ||
-          row.created_at !== pending.createdAt ||
           row.last_run_status !== "running" ||
           row.last_run_at === null ||
           row.last_run_model_route_json === null ||
           row.last_run_at !== pending.startedAt
         )
           return true;
-        const stored = decodeTimerRoute(row.last_run_model_route_json);
         const startedAt = DateTime.make(row.last_run_at);
         if (Option.isNone(startedAt)) return true;
         if (pending.trigger === "manual") {
-          if (Option.isSome(stored) || row.last_run_webhook_delivery_id !== null) return true;
-          const route = yield* decodeModelRouteJson(row.last_run_model_route_json).pipe(
-            Effect.option,
-          );
-          if (Option.isNone(route) || route.value.strict !== true) return true;
+          const route = decodeManualRecoveryRoute(row, pending);
+          if (route === null) return true;
           const task = yield* decodeRow(row);
           const occurrence = occurrenceIdentity(id, startedAt.value, "manual");
           // A manual run must never consume a due-but-unfired scheduled occurrence.
           const nextOccurrence = (source: ScheduledTask) =>
             source.enabled ? source.nextRunAt : null;
-          const accepted = yield* findAcceptedOccurrence(occurrence, route.value);
+          const accepted = yield* findAcceptedOccurrence(occurrence, route);
           if (accepted !== null) {
-            const bindThreadOnComplete =
-              pending.bindTarget !== null && accepted.createdThread
-                ? {
-                    threadId: accepted.threadId,
-                    createdAt: pending.bindTarget.createdAt,
-                    projectId: pending.bindTarget.projectId,
-                    destinationVersion: pending.bindTarget.destinationVersion,
-                  }
-                : undefined;
             const { written, runRowId } = yield* finishOccurrence(
               task,
               occurrence,
               row.last_run_at,
               accepted,
               nextOccurrence,
-              "forbid",
-              bindThreadOnComplete,
+              undefined,
+              pending.runToken,
             );
             if (written) {
               yield* watchRunOutcome(
@@ -3599,13 +3141,15 @@ export const layer = Layer.effect(
             {
               threadId: null,
               lastRunError: TIMER_RECOVERY_UNVERIFIED,
-              routeResolution: { ...NO_MODEL_ROUTE_RESOLUTION, modelRoute: route.value },
+              routeResolution: { ...NO_MODEL_ROUTE_RESOLUTION, modelRoute: route },
             },
             nextOccurrence,
-            "forbid",
+            undefined,
+            pending.runToken,
           );
           return true;
         }
+        const stored = decodeTimerRoute(row.last_run_model_route_json);
         if (Option.isNone(stored)) return true;
         const { _strictTimer: attempt, ...route } = stored.value;
         const task = yield* decodeRow(row);
@@ -3616,17 +3160,9 @@ export const layer = Layer.effect(
         const receipt = yield* inspectTimerReceipt(occurrence, route, attempt.threadId);
         if (receipt.status === "accepted") {
           const { threadId } = receipt.outcome;
-          const bindThreadOnComplete =
-            attempt.threadId === null && receipt.outcome.createdThread
-              ? {
-                  threadId,
-                  createdAt: pending.createdAt,
-                  projectId: attempt.projectId,
-                  ...(pending.destinationVersion === undefined
-                    ? {}
-                    : { destinationVersion: pending.destinationVersion }),
-                }
-              : undefined;
+          if (task.threadId === null && scheduledTaskThreadMode(task) !== "new_thread") {
+            yield* bindThread(task, threadId);
+          }
           const { written, runRowId } = yield* finishOccurrence(
             task,
             occurrence,
@@ -3634,7 +3170,6 @@ export const layer = Layer.effect(
             receipt.outcome,
             nextOccurrence,
             "require",
-            bindThreadOnComplete,
           );
           if (written)
             yield* watchRunOutcome(id, row.last_run_at, threadId, occurrence.messageId, runRowId);
@@ -3974,7 +3509,7 @@ export const layer = Layer.effect(
                 Option.isSome(startedAt) &&
                 Option.isSome(decodeTimerRoute(row.last_run_model_route_json))
               ) {
-                yield* resumeTimerOnPoll(task.id, task.createdAt, row.last_run_at);
+                yield* resumeTimerOnPoll(task.id, row.last_run_at);
                 return;
               }
               if (Option.isSome(route) && route.value.strict === true && Option.isSome(startedAt)) {
@@ -3990,23 +3525,15 @@ export const layer = Layer.effect(
                   );
                   const accepted = yield* findAcceptedOccurrence(occurrence, route.value);
                   if (accepted === null) continue;
-                  const bindThreadOnComplete = accepted.createdThread
-                    ? {
-                        threadId: accepted.threadId,
-                        createdAt: task.createdAt,
-                        projectId: task.projectId,
-                      }
-                    : undefined;
+                  if (task.threadId === null && scheduledTaskThreadMode(task) !== "new_thread") {
+                    yield* bindThread(task, accepted.threadId);
+                  }
                   yield* finishOccurrence(
                     task,
                     occurrence,
                     row.last_run_at,
                     accepted,
-                    trigger === "manual"
-                      ? (source: ScheduledTask) => (source.enabled ? source.nextRunAt : null)
-                      : nextRunAfterInterruptedRun,
-                    undefined,
-                    bindThreadOnComplete,
+                    nextRunAfterInterruptedRun,
                   );
                   return;
                 }
@@ -4092,9 +3619,7 @@ export const layer = Layer.effect(
                           next_run_at = ${recoveredSchedule.nextRunAt},
                           updated_at = ${nowIso},
                           run_count = run_count + ${retry || hasPendingWebhook ? 0 : 1}
-                      WHERE task_id IS ${row.task_id}
-                        AND created_at IS ${row.created_at}
-                        AND last_run_status = 'running'
+                      WHERE task_id IS ${row.task_id} AND last_run_status = 'running'
                       RETURNING task_id, last_run_webhook_delivery_id
                     `
                     : yield* sql<{
@@ -4106,9 +3631,7 @@ export const layer = Layer.effect(
                           last_run_error = ${interruptedError},
                           updated_at = ${nowIso},
                           run_count = run_count + ${hasPendingWebhook ? 0 : 1}
-                      WHERE task_id IS ${row.task_id}
-                        AND created_at IS ${row.created_at}
-                        AND last_run_status = 'running'
+                      WHERE task_id IS ${row.task_id} AND last_run_status = 'running'
                       RETURNING task_id, last_run_webhook_delivery_id
                     `;
                 const updatedRow = rowsUpdated[0];
@@ -4414,7 +3937,6 @@ export const layer = Layer.effect(
         input.requireExisting === true,
         scheduleUnchanged ? existingTask.schedule : null,
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
-        threadId === null && input.unbindThread === true,
         webhook,
         input.modelRoute !== undefined,
         restoredNextRunAt,
@@ -4502,7 +4024,6 @@ export const layer = Layer.effect(
             return next;
           }),
           clearPendingRecovery(id),
-          bumpDestinationVersion(id),
         ],
         { discard: true },
       );
@@ -4579,16 +4100,10 @@ export const layer = Layer.effect(
               yield* sql`
                 UPDATE scheduled_tasks
                 SET project_id = ${input.projectId},
-                    last_run_model_route_json = CASE
-                      WHEN json_valid(scheduled_tasks.last_run_model_route_json)
-                        AND json_type(scheduled_tasks.last_run_model_route_json) = 'object'
-                      THEN json_set(${invalidateTimerAndHold}, '$._destinationChanged', json('true'))
-                      ELSE ${invalidateTimerAndHold}
-                    END,
+                    last_run_model_route_json = ${invalidateTimerAndHold},
                     next_run_at = ${restoredNextRunAt}
                 WHERE task_id = ${row.task_id}
               `;
-              yield* bumpDestinationVersion(ScheduledTaskId.make(row.task_id));
             }
             return rows;
           }),
@@ -4604,13 +4119,26 @@ export const layer = Layer.effect(
     const runNow: ScheduledTaskService["Service"]["runNow"] = Effect.fn(
       "ScheduledTaskService.runNow",
     )(function* (input: ScheduledTaskRunNowInput) {
-      const task = yield* loadTask(input.id);
+      const entry = yield* findTaskWithRow(input.id);
+      if (entry === null) {
+        return yield* taskError("Schedule task not found.", { taskId: input.id });
+      }
+      const { task, row } = entry;
       const pendingRecovery = (yield* Ref.get(interruptedTimers)).get(task.id);
       if (pendingRecovery !== undefined) {
-        if (pendingRecovery.createdAt === task.createdAt) {
+        if (
+          pendingRecovery.trigger === "manual" &&
+          decodeManualRecoveryRoute(row, pendingRecovery) === null
+        ) {
+          yield* Ref.update(interruptedTimers, (entries) => {
+            if (entries.get(task.id) !== pendingRecovery) return entries;
+            const next = new Map(entries);
+            next.delete(task.id);
+            return next;
+          });
+        } else {
           return yield* taskError("Schedule task is already running.", { taskId: task.id });
         }
-        yield* clearPendingRecovery(task.id);
       }
       if (task.schedule.type === "webhook") {
         return yield* taskError("Webhook tasks run when their URL receives a request.", {
