@@ -1224,6 +1224,8 @@ export const layer = Layer.effect(
           readonly threadId: ThreadId;
           readonly messageId: MessageId;
         } | null;
+        readonly webhookDeliveryId: string | null;
+        readonly strictTimerMode?: "require" | "forbid";
       }) {
         const modelRouteJson =
           input.routeResolution.modelRoute === null
@@ -1251,6 +1253,17 @@ export const layer = Layer.effect(
           WHERE task_id = ${input.id}
             AND last_run_status = 'running'
             AND last_run_at = ${input.startedAtIso}
+            AND last_run_webhook_delivery_id IS ${input.webhookDeliveryId}
+            ${
+              input.strictTimerMode === "require"
+                ? sql`AND json_valid(last_run_model_route_json)
+            AND json_extract(last_run_model_route_json, '$._strictTimer.version') = 1`
+                : input.strictTimerMode === "forbid"
+                  ? sql`AND (last_run_model_route_json IS NULL
+              OR NOT json_valid(last_run_model_route_json)
+              OR json_extract(last_run_model_route_json, '$._strictTimer.version') IS NULL)`
+                  : sql``
+            }
           RETURNING task_id
         `;
         if (rows.length === 0) return { written: false, runRowId: null as number | null };
@@ -1697,6 +1710,7 @@ export const layer = Layer.effect(
         readonly moved?: boolean;
       },
       nextOccurrence: (task: ScheduledTask, now: DateTime.Zoned) => string | null = nextRunAfterRun,
+      strictTimerMode?: "require" | "forbid",
     ) {
       const { fireKey, trigger, messageId, deliveryId } = occurrence;
       const { threadId, routeResolution } = outcome;
@@ -1756,6 +1770,8 @@ export const layer = Layer.effect(
           disable: movedOff,
           routeResolution,
           pendingOutcome: threadId === null ? null : { threadId, messageId },
+          webhookDeliveryId: deliveryId ?? null,
+          ...(strictTimerMode === undefined ? {} : { strictTimerMode }),
         });
         let completionResult: { readonly written: boolean; readonly runRowId: number | null } = {
           written: false,
@@ -3075,6 +3091,7 @@ export const layer = Layer.effect(
               row.last_run_at,
               accepted,
               nextOccurrence,
+              "forbid",
             );
             if (written) {
               yield* watchRunOutcome(
@@ -3097,6 +3114,7 @@ export const layer = Layer.effect(
               routeResolution: { ...NO_MODEL_ROUTE_RESOLUTION, modelRoute: route.value },
             },
             nextOccurrence,
+            "forbid",
           );
           return true;
         }
@@ -3119,6 +3137,7 @@ export const layer = Layer.effect(
             row.last_run_at,
             receipt.outcome,
             nextOccurrence,
+            "require",
           );
           if (written)
             yield* watchRunOutcome(id, row.last_run_at, threadId, occurrence.messageId, runRowId);
@@ -3165,6 +3184,7 @@ export const layer = Layer.effect(
               routeResolution: { ...NO_MODEL_ROUTE_RESOLUTION, modelRoute: route },
             },
             nextOccurrence,
+            "require",
           );
           return true;
         }
