@@ -1,3 +1,8 @@
+import {
+  createSidebarListHover,
+  SidebarListHoverGroup,
+  type SidebarListHover,
+} from "./sidebar/SidebarListHover";
 import { useSidebarOrder } from "./sidebar/useSidebarOrder";
 import { useNowAfter } from "../hooks/useDeadline";
 import { SidebarThreadSubagentGroup } from "./sidebar/SidebarThreadSubagentGroup";
@@ -189,6 +194,7 @@ import { getClientSettings, updateClientSettings, useClientSettings } from "../h
 import {
   applySidebarOrder,
   isInactivePm,
+  isSidebarOrderUrgent,
   isVisibleInactivePm,
   type SidebarOrderRow,
   PM_URGENCY,
@@ -599,7 +605,7 @@ function sidebarFolderSection(group: SidebarProjectSnapshot) {
 function useSidebarThreads(input: {
   readonly projectScopeKey: string | null;
   readonly pmSort: PmSortPreferences;
-  readonly sidebarHovered: boolean;
+  readonly sidebarHover: SidebarListHover;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
@@ -783,7 +789,7 @@ function useSidebarThreads(input: {
         return {
           key,
           inactive: targetInactivePmKeys.has(key),
-          urgent: urgentPmKeys.has(key),
+          urgent: urgentPmKeys.has(key) && !targetInactivePmKeys.has(key),
           fixed: deskKeys.has(key),
         };
       }),
@@ -796,7 +802,7 @@ function useSidebarThreads(input: {
   }
   const sidebarOrder = useSidebarOrder(
     orderGroups,
-    input.sidebarHovered,
+    input.sidebarHover,
     JSON.stringify([
       projectScopeKey,
       input.pmSort.sidebarPmSortOrder,
@@ -1393,7 +1399,7 @@ function planSidebarPmSort({
   );
   const urgentPmKeys = new Set(
     pmEntries
-      .filter(({ urgency }) => urgency === PM_URGENCY.needsInput)
+      .filter(({ urgency }) => isSidebarOrderUrgent(urgency))
       .map(({ thread }) => threadShellKey(thread)),
   );
   const idlePmSortKeys = new Set(
@@ -1901,7 +1907,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     (settings) => settings.sidebarPmKeepInactiveAtBottom,
   );
   const pmSort = { sidebarPmSortOrder, sidebarPmKeepInactiveAtBottom };
-  const [sidebarHovered, setSidebarHovered] = useState(false);
+  const [sidebarHover] = useState(createSidebarListHover);
   const newThreadContext = useHandleNewThread();
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const { handleNewThread } = newThreadContext;
@@ -2210,7 +2216,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   } = useSidebarThreads({
     projectScopeKey,
     pmSort,
-    sidebarHovered,
+    sidebarHover,
     scopedProjectKeys,
     serverConfigs,
     connectedEnvironmentIds,
@@ -4567,7 +4573,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : undefined);
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
   return (
-    <SidebarFolderDrop onHoverChange={setSidebarHovered}>
+    <SidebarFolderDrop>
       <SidebarChromeHeader isElectron={isElectron} />
       {configuredProjects.map((project) => (
         <LoadOmittedProjectLead
@@ -4627,7 +4633,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           </SidebarGroup>
         }
       >
-        <SidebarGroup className="flex-1" role="presentation">
+        <SidebarListHoverGroup hover={sidebarHover} className="flex-1" role="presentation">
           {isSearchingThreads ? (
             threadSearchResults.length > 0 ? (
               <DndContext
@@ -5758,7 +5764,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               </SidebarSortableContext>
             </DndContext>
           ) : null}
-        </SidebarGroup>
+        </SidebarListHoverGroup>
       </SidebarContent>
       <SidebarChromeFooter />
     </SidebarFolderDrop>

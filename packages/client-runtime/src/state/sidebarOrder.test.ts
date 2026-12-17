@@ -6,6 +6,7 @@ import {
   type SidebarOrderRow,
   type SidebarOrderState,
 } from "./sidebarOrder.ts";
+import { isSidebarOrderUrgent, PM_URGENCY } from "./pmSort.ts";
 
 const row = (key: string, placement: Omit<SidebarOrderRow, "key"> = {}) => ({ key, ...placement });
 const a = row("a");
@@ -25,6 +26,27 @@ function update(
 const keys = (state: SidebarOrderState) => state.groups.get("pm")?.displayed.map(({ key }) => key);
 
 describe("settleSidebarOrder", () => {
+  it("immediately unfolds a failed PM while a working PM waits through hover and settling", () => {
+    const inactive = row("b", { inactive: true });
+    const initial = update(null, [a, inactive], 0);
+    const working = [a, row("b", { urgent: isSidebarOrderUrgent(PM_URGENCY.working) })];
+    const pending = update(initial, working, 100, true);
+    expect(pending.groups.get("pm")?.displayed[1]?.inactive).toBe(true);
+    expect(update(pending, working, 20_000, true).groups.get("pm")?.displayed[1]?.inactive).toBe(
+      true,
+    );
+    expect(update(pending, working, 10_100).groups.get("pm")?.displayed[1]?.inactive).toBeFalsy();
+    const failed = [a, row("b", { urgent: isSidebarOrderUrgent(PM_URGENCY.failed) })];
+    expect(update(initial, failed, 100, true).groups.get("pm")?.displayed[1]?.inactive).toBeFalsy();
+  });
+  it("keeps a newly urgent row at its target position in name order", () => {
+    const initial = update(null, [a, b, c], 0, false, "name");
+    expect(keys(update(initial, [a, b, row("c", { urgent: true })], 100, false, "name"))).toEqual([
+      "a",
+      "b",
+      "c",
+    ]);
+  });
   it("holds existing rows for ten seconds", () => {
     const pending = update(update(null, [a, b], 0), [b, a], 100);
     expect(pending.deadline).toBe(10_100);
@@ -53,10 +75,10 @@ describe("settleSidebarOrder", () => {
     const desk = row("desk", { fixed: true });
     const urgent = row("c", { urgent: true });
     const initial = update(null, [desk, a, b, row("c", { inactive: true })], 0);
-    const promoted = update(initial, [desk, b, a, urgent], 100, true);
+    const promoted = update(initial, [desk, urgent, b, a], 100, true);
     expect(keys(promoted)).toEqual(["desk", "c", "a", "b"]);
     expect(promoted.groups.get("pm")?.displayed[1]?.inactive).toBeFalsy();
-    expect(keys(update(promoted, [desk, b, a, urgent], 200, true))).toEqual([
+    expect(keys(update(promoted, [desk, urgent, b, a], 200, true))).toEqual([
       "desk",
       "c",
       "a",

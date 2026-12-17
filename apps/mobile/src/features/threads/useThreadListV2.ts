@@ -1,10 +1,6 @@
+import { applyPmOrder, pmOrderRows } from "./settledPmRows.logic";
 import { deadlineAfter } from "@t3tools/client-runtime/clock";
-import {
-  applySidebarOrder,
-  PM_URGENCY,
-  settleSidebarOrder,
-  type SidebarOrderState,
-} from "@t3tools/client-runtime/state/pm-sort";
+import { settleSidebarOrder, type SidebarOrderState } from "@t3tools/client-runtime/state/pm-sort";
 import { splitThreadListV2LeadThreads } from "@t3tools/client-runtime/state/thread-list";
 import {
   buildBoringProjectFolderScopes,
@@ -70,23 +66,12 @@ function threadListMinute(now: string) {
   return `${now.slice(0, 16)}:00.000Z`;
 }
 
-const leadItemKey = ({ thread }: ThreadListV2Item) =>
-  scopedThreadKey(thread.environmentId, thread.id);
-
 function useSettledPmRows(items: readonly ThreadListV2Item[], resetKey: string) {
   const [previous, setPrevious] = useState<SidebarOrderState | null>(null);
   const deadline = previous?.deadline ?? null;
   const elapsedDeadline = useDeadlinePassed(deadline) ? deadline : null;
   const next = useMemo(() => {
-    const target = items
-      .filter((item) => item.leadKind !== undefined)
-      .map((item) => ({
-        key: leadItemKey(item),
-        inactive: item.pmInactive === true,
-        urgent: item.pmUrgency === PM_URGENCY.needsInput,
-        fixed: item.leadKind === "desk",
-        pinOrderKey: item.thread.pinOrderKey ?? null,
-      }));
+    const target = pmOrderRows(items);
     return settleSidebarOrder(previous, {
       groups: new Map([["pms", target]]),
       now: Math.max(deadlineAfter(0), elapsedDeadline ?? 0),
@@ -96,17 +81,7 @@ function useSettledPmRows(items: readonly ThreadListV2Item[], resetKey: string) 
   }, [items, previous, elapsedDeadline, resetKey]);
   if (next !== previous) setPrevious(next);
   const displayed = next.groups.get("pms")?.displayed;
-  return useMemo(() => {
-    if (displayed === undefined || displayed.length === 0) return items;
-    const leading = items.slice(0, displayed.length);
-    return [
-      ...applySidebarOrder(leading, leadItemKey, displayed).map((item, index) => {
-        const pmFolded = displayed[index]?.inactive === true;
-        return item.pmInactive === pmFolded ? item : { ...item, pmFolded };
-      }),
-      ...items.slice(displayed.length),
-    ];
-  }, [items, displayed]);
+  return useMemo(() => applyPmOrder(items, displayed), [items, displayed]);
 }
 
 type LayoutInput = Parameters<typeof buildThreadListV2Items>[0];

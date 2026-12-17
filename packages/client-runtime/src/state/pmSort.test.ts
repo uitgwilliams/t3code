@@ -137,6 +137,11 @@ describe("inactive PM fold", () => {
 
   it.each([
     { reason: "a running turn", pm: running, inactive: false },
+    {
+      reason: "a runtime failure without a failed run",
+      pm: { ...lead, latestRun: null, runtime: { ...running.runtime!, status: "failed" as const } },
+      inactive: false,
+    },
     { reason: "a working child", member: { ...child, runtime: running.runtime }, inactive: false },
     {
       reason: "an unseen failed child run",

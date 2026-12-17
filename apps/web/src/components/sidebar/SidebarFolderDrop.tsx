@@ -31,10 +31,7 @@ function isFileDrag(event: DragEvent) {
  * this zone then stays hidden and only picks up folders from the drop.
  * Browsers expose no absolute paths, so only the desktop app can add them.
  */
-export function SidebarFolderDrop(props: {
-  children: ReactNode;
-  onHoverChange: (hovering: boolean) => void;
-}) {
+export function SidebarFolderDrop(props: { children: ReactNode }) {
   const gt = useGT();
   const [isActive, setIsActive] = useState(false);
   const openLocalWorkspace = useOpenLocalWorkspace();
@@ -101,14 +98,6 @@ export function SidebarFolderDrop(props: {
   return (
     <div
       className="relative flex min-h-0 flex-1 flex-col"
-      onPointerEnter={(event) => {
-        if (event.pointerType !== "touch" && event.currentTarget.contains(event.target as Node)) {
-          props.onHoverChange(true);
-        }
-      }}
-      onPointerLeave={(event) => {
-        if (event.pointerType !== "touch") props.onHoverChange(false);
-      }}
       onDragEnter={onDragOver}
       onDragOver={onDragOver}
       onDragLeave={(event) => {

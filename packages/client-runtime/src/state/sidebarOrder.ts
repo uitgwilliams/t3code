@@ -72,17 +72,28 @@ function settleGroup(
     return { displayed: target, target, stableSince };
   }
 
-  const promotedKeys = new Set(promoted.map((row) => row.key));
   const fixed = target.filter((row) => row.fixed);
-  const remaining = target.filter((row) => !row.fixed && !promotedKeys.has(row.key));
+  const remaining = target.filter((row) => !row.fixed);
   const remainingKeys = new Set(remaining.map((row) => row.key));
   const existing = previous.displayed.filter((row) => remainingKeys.has(row.key));
   let index = 0;
   const displayed = [
     ...fixed,
-    ...promoted.map((row) => ({ ...row, inactive: false })),
     ...remaining.map((row) => (previousTarget.has(row.key) ? existing[index++]! : row)),
   ];
+  const ranks = new Map(target.map((row, rank) => [row.key, rank]));
+  for (const row of promoted) {
+    const rank = ranks.get(row.key)!;
+    let position = displayed.findIndex((other) => other.key === row.key);
+    displayed[position] = { ...row, inactive: false };
+    while (position > 0 && (ranks.get(displayed[position - 1]!.key) ?? Infinity) > rank) {
+      [displayed[position - 1], displayed[position]] = [
+        displayed[position]!,
+        displayed[position - 1]!,
+      ];
+      position--;
+    }
+  }
 
   return { displayed, target, stableSince };
 }
