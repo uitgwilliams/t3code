@@ -425,12 +425,16 @@ function applyFastWakeEvaluation(
   const checks = detail.checks.filter((check) => check.placeholder !== true);
   const failed = checks.filter(isFailedCheck);
   const successful = checks.filter((check) => check.status === "success");
+  const required = checks.filter((check) => check.required === true);
   const hasPending = checks.some((check) => check.status === "pending");
   const awaitingApproval = baseReport.next.awaitingApproval ?? [];
   const hasSuccess = successful.length > 0;
+  const allRequiredPassing = required.every(
+    (check) =>
+      check.status !== "pending" && check.status !== "action-required" && !isFailedCheck(check),
+  );
   const readyMs = readyForReviewAt !== null ? Date.parse(readyForReviewAt) : Number.NaN;
-  const isBaselineRead =
-    (watch.awaitingBaseline !== undefined || watch.headSha === null) && !headMoved;
+  const hasValidReadyAt = readyForReviewAt !== null && !Number.isNaN(readyMs);
   const passedState =
     isDraft === true
       ? "passed:draft"
@@ -441,38 +445,21 @@ function applyFastWakeEvaluation(
         : "passed";
   const prevSameHead =
     !headMoved && prevFastWake?.deliveredCheckHeadSha === headSha && headSha !== null;
-  const alreadyDeliveredPostReadyPass =
-    prevSameHead && !becameReady && prevFastWake?.deliveredCheckState === passedState;
   const prevWasStaleReady = prevSameHead && prevFastWake?.deliveredCheckState === "stale-ready";
-  const hasFreshSuccessAfterReady = (() => {
-    if (!hasSuccess) return false;
-    if (readyForReviewAt !== null && !Number.isNaN(readyMs)) {
-      const hasTimedFresh = successful.some((check) => {
-        if (check.completedAt === undefined) return false;
-        const completedMs = Date.parse(check.completedAt);
-        return !Number.isNaN(completedMs) && completedMs > readyMs;
-      });
-      if (hasTimedFresh) return true;
-      const untimedSuccess = successful.filter(
-        (check) => check.completedAt === undefined || Number.isNaN(Date.parse(check.completedAt)),
-      );
-      if (untimedSuccess.length === 0) return false;
-      if (isBaselineRead || becameReady) return false;
-      return (
-        alreadyDeliveredPostReadyPass ||
-        headMoved ||
-        watch.checksPending === true ||
-        untimedSuccess.some((check) => !watch.passedChecks.includes(check.name))
-      );
-    }
-    if ((becameReady || prevWasStaleReady) && !headMoved) {
-      return (
-        (!becameReady && watch.checksPending === true) ||
-        successful.some((check) => !watch.passedChecks.includes(check.name))
-      );
-    }
-    return true;
-  })();
+  const completedTimeMs = (check: PullRequestCheck): number | null => {
+    if (check.completedAt === undefined) return null;
+    const ms = Date.parse(check.completedAt);
+    return Number.isNaN(ms) ? null : ms;
+  };
+  const hasTimedSuccess = successful.some((check) => completedTimeMs(check) !== null);
+  const hasFreshSuccessAfterReady = hasValidReadyAt
+    ? successful.some((check) => {
+        const completedMs = completedTimeMs(check);
+        return completedMs !== null && completedMs > readyMs;
+      })
+    : (becameReady || prevWasStaleReady) && !headMoved
+      ? false
+      : hasTimedSuccess;
 
   const checkKinds = new Set([
     "checks-failed",
@@ -481,6 +468,7 @@ function applyFastWakeEvaluation(
     "checks-awaiting-approval",
     "no-checks",
   ]);
+  const baseCheckPassed = baseReport.changes.some((change) => change.kind === "checks-passed");
   const changes: Array<PullRequestWatchChange> = baseReport.changes.filter(
     (change) => !checkKinds.has(change.kind),
   );
@@ -495,15 +483,26 @@ function applyFastWakeEvaluation(
     !unread &&
     !hasPending &&
     (failed.length > 0 || awaitingApproval.length === 0);
-  // Informational only: ready PR with no successful check after ready_for_review and nothing pending.
+  const fastWakePassed =
+    complete && failed.length === 0 && allRequiredPassing && hasFreshSuccessAfterReady;
+  const fallbackPassed =
+    !fastWakePassed &&
+    !hasValidReadyAt &&
+    complete &&
+    failed.length === 0 &&
+    allRequiredPassing &&
+    hasSuccess &&
+    baseCheckPassed;
+  // Informational only: ready PR with no timed check passing after ready_for_review and nothing pending.
   const staleReady =
     isDraft === false &&
     !unread &&
     !hasPending &&
     failed.length === 0 &&
     awaitingApproval.length === 0 &&
-    (((readyForReviewAt !== null || becameReady || prevWasStaleReady) &&
-      !hasFreshSuccessAfterReady) ||
+    !fastWakePassed &&
+    !fallbackPassed &&
+    (((hasValidReadyAt || becameReady || prevWasStaleReady) && !hasFreshSuccessAfterReady) ||
       (checks.length > 0 && !hasSuccess));
 
   let deliveredCheckHeadSha = headMoved ? undefined : prevFastWake?.deliveredCheckHeadSha;
@@ -512,7 +511,7 @@ function applyFastWakeEvaluation(
   const currentCheckState: string | null =
     complete && failed.length > 0
       ? `failed:${[...new Set(failed.map((check) => check.name))].toSorted().join(",")}`
-      : complete && hasSuccess && (isDraft === true || hasFreshSuccessAfterReady)
+      : fastWakePassed || fallbackPassed
         ? passedState
         : staleReady
           ? "stale-ready"

@@ -708,8 +708,8 @@ describe("pull request detail decoding", () => {
     ).toBeUndefined();
   });
 
-  it("maps legacy commit status createdAt into check timing fields", () => {
-    const detail = detailOf([
+  it("does not map legacy commit status createdAt into check timing or override an older failing required app check", () => {
+    const legacyChecks = detailOf([
       check({
         __typename: "StatusContext",
         context: "legacy/ci",
@@ -724,12 +724,38 @@ describe("pull request detail decoding", () => {
       }),
     ]);
 
-    const passed = detail.checks.find((entry) => entry.name === "legacy/ci");
-    const pending = detail.checks.find((entry) => entry.name === "legacy/pending");
-    expect(passed?.completedAt).toBe("2026-07-05T12:05:00Z");
+    const passed = legacyChecks.checks.find((entry) => entry.name === "legacy/ci");
+    const pending = legacyChecks.checks.find((entry) => entry.name === "legacy/pending");
+    expect(passed?.completedAt).toBeUndefined();
     expect(passed?.startedAt).toBeUndefined();
-    expect(pending?.startedAt).toBe("2026-07-05T12:06:00Z");
+    expect(pending?.startedAt).toBeUndefined();
     expect(pending?.completedAt).toBeUndefined();
+
+    const failingAppCheck = check({
+      name: "ci/required",
+      status: "COMPLETED",
+      conclusion: "FAILURE",
+      startedAt: "2026-07-05T11:55:00Z",
+      completedAt: "2026-07-05T12:00:00Z",
+      isRequired: true,
+    });
+    const newerSuccessStatus = check({
+      __typename: "StatusContext",
+      context: "ci/required",
+      state: "SUCCESS",
+      createdAt: "2026-07-05T12:05:00Z",
+      isRequired: true,
+    });
+    for (const contexts of [
+      [failingAppCheck, newerSuccessStatus],
+      [newerSuccessStatus, failingAppCheck],
+    ]) {
+      const detail = detailOf(contexts);
+      expect(detail.checksState).toBe("failing");
+      expect(detail.checks.map((entry) => [entry.name, entry.status])).toEqual([
+        ["ci/required", "failure"],
+      ]);
+    }
   });
 
   it("shows a re-running check once, as the run that is happening now", () => {

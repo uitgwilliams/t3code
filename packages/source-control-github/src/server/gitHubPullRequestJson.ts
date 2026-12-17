@@ -163,8 +163,6 @@ interface CheckFields {
   readonly workflowName?: string | null | undefined;
   /** Absent for commit statuses and app-owned runs. */
   readonly workflowRun?: WorkflowRunFields | null | undefined;
-  /** Commit status creation timestamp; absent for check runs. */
-  readonly createdAt?: string | null | undefined;
   readonly startedAt?: string | null | undefined;
   readonly completedAt?: string | null | undefined;
   /** Branch protection requires this check; asked for on github.com only. */
@@ -729,10 +727,8 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
       const replacedBy = check.isRequired === true ? `${lineageOf(run)} ${name}` : lineageOf(run);
       if (run.runNumber < (newestRunNumber.get(replacedBy) ?? run.runNumber)) return [];
     }
-    const createdAt = realTimestamp(check.createdAt);
-    const startedAt = realTimestamp(check.startedAt) ?? (status === "pending" ? createdAt : null);
-    const completedAt =
-      realTimestamp(check.completedAt) ?? (status === "pending" ? null : createdAt);
+    const startedAt = realTimestamp(check.startedAt);
+    const completedAt = realTimestamp(check.completedAt);
     return [
       {
         check: {

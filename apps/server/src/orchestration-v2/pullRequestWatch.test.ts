@@ -1101,7 +1101,8 @@ describe("evaluatePullRequestWatchFastWake", () => {
       [],
     );
 
-    // 2. Untimed check that transitions pending -> success after ready wakes once and stays quiet on reread.
+    // 2. Untimed check transitioning pending -> success after readyForReviewAt never proves
+    // freshness in fast-wake mode: reports stale-ready once and stays quiet on reread.
     const pendingReady = evaluatePullRequestWatchFastWake(
       watch({ awaitingBaseline: "all" }),
       fastDetail({
@@ -1114,7 +1115,7 @@ describe("evaluatePullRequestWatchFastWake", () => {
       null,
     );
     assert.deepEqual(pendingReady.changes, []);
-    const freshlyPassed = evaluatePullRequestWatchFastWake(
+    const untimedAfterPending = evaluatePullRequestWatchFastWake(
       pendingReady.next,
       untimedReady,
       noRemarks,
@@ -1122,12 +1123,32 @@ describe("evaluatePullRequestWatchFastWake", () => {
       null,
     );
     assert.deepEqual(
-      freshlyPassed.changes.map((c) => c.kind),
-      ["checks-passed"],
+      untimedAfterPending.changes.map((c) => c.kind),
+      ["stale-ready"],
     );
-    assert.equal(freshlyPassed.nextStage, "start-review");
+    assert.isUndefined(untimedAfterPending.nextStage);
     assert.deepEqual(
-      evaluatePullRequestWatchFastWake(freshlyPassed.next, untimedReady, noRemarks, 0, null)
+      evaluatePullRequestWatchFastWake(untimedAfterPending.next, untimedReady, noRemarks, 0, null)
+        .changes,
+      [],
+    );
+
+    // 2b. Without readyForReviewAt, an untimed check on baseline falls back to non-fast behavior
+    // (quiet baseline) and stays quiet on reread.
+    const untimedNoReady = fastDetail({
+      isDraft: false,
+      checks: [check("legacy/ci", "success")],
+    });
+    const untimedBaseline = evaluatePullRequestWatchFastWake(
+      watch({ awaitingBaseline: "all" }),
+      untimedNoReady,
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(untimedBaseline.changes, []);
+    assert.deepEqual(
+      evaluatePullRequestWatchFastWake(untimedBaseline.next, untimedNoReady, noRemarks, 0, null)
         .changes,
       [],
     );
@@ -1183,6 +1204,139 @@ describe("evaluatePullRequestWatchFastWake", () => {
         .changes,
       [],
     );
+  });
+
+  it("does not emit a false pass when a pending job is skipped alongside a draft-phase untimed green check, then wakes once on a fresh timed success", () => {
+    // Draft phase has an untimed green check.
+    const draft = evaluatePullRequestWatchFastWake(
+      watch({ awaitingBaseline: "all" }),
+      fastDetail({
+        isDraft: true,
+        checks: [check("legacy/green", "success")],
+      }),
+      noRemarks,
+      0,
+      null,
+    );
+
+    // PR becomes ready while a separate job is pending.
+    const readyPending = evaluatePullRequestWatchFastWake(
+      draft.next,
+      fastDetail({
+        isDraft: false,
+        readyForReviewAt: "2026-10-02T12:10:00.000Z",
+        checks: [check("legacy/green", "success"), check("optional-job", "pending")],
+      }),
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      readyPending.changes.map((c) => c.kind),
+      ["ready-for-review"],
+    );
+
+    // That pending job is skipped: must NOT emit a false checks-passed.
+    const jobSkipped = evaluatePullRequestWatchFastWake(
+      readyPending.next,
+      fastDetail({
+        isDraft: false,
+        readyForReviewAt: "2026-10-02T12:10:00.000Z",
+        checks: [check("legacy/green", "success"), check("optional-job", "skipped")],
+      }),
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      jobSkipped.changes.map((c) => c.kind),
+      ["stale-ready"],
+    );
+    assert.isUndefined(jobSkipped.nextStage);
+
+    // A genuinely fresh timed success arrives on the same head: emits checks-passed exactly once.
+    const freshDetail = fastDetail({
+      isDraft: false,
+      readyForReviewAt: "2026-10-02T12:10:00.000Z",
+      checks: [
+        check("legacy/green", "success"),
+        check("optional-job", "skipped"),
+        { ...check("fresh-ci", "success"), completedAt: "2026-10-02T12:15:00.000Z" },
+      ],
+    });
+    const freshPassed = evaluatePullRequestWatchFastWake(
+      jobSkipped.next,
+      freshDetail,
+      noRemarks,
+      0,
+      null,
+    );
+    assert.deepEqual(
+      freshPassed.changes.map((c) => c.kind),
+      ["checks-passed"],
+    );
+    assert.equal(freshPassed.nextStage, "start-review");
+    assert.deepEqual(
+      evaluatePullRequestWatchFastWake(freshPassed.next, freshDetail, noRemarks, 0, null).changes,
+      [],
+    );
+  });
+
+  it("stays idempotent across persisted watch reloads with an old timed required success and an untimed optional success", () => {
+    const hostDetail = fastDetail({
+      isDraft: false,
+      readyForReviewAt: "2026-10-02T12:10:00.000Z",
+      checks: [
+        {
+          ...check("required-ci", "success"),
+          required: true,
+          completedAt: "2026-10-02T12:00:00.000Z",
+        },
+        check("optional-status", "success"),
+      ],
+    });
+
+    const baselineA = evaluatePullRequestWatchFastWake(
+      watch({ awaitingBaseline: "all" }),
+      hostDetail,
+      noRemarks,
+      1_000,
+      null,
+    );
+    const baselineB = evaluatePullRequestWatchFastWake(
+      watch({ awaitingBaseline: "all" }),
+      hostDetail,
+      noRemarks,
+      999_000,
+      null,
+    );
+    assert.deepEqual(
+      baselineA.changes.map((c) => c.kind),
+      ["stale-ready"],
+    );
+    assert.isUndefined(baselineA.nextStage);
+    assert.deepEqual(baselineB, baselineA);
+
+    const beforeReload = evaluatePullRequestWatchFastWake(
+      baselineA.next,
+      hostDetail,
+      noRemarks,
+      2_000,
+      null,
+    );
+    const reloadedWatch = JSON.parse(JSON.stringify(baselineA.next)) as ThreadPullRequestWatch;
+    const afterReload = evaluatePullRequestWatchFastWake(
+      reloadedWatch,
+      hostDetail,
+      noRemarks,
+      999_999,
+      null,
+    );
+    assert.deepEqual(beforeReload.changes, []);
+    assert.deepEqual(afterReload.changes, []);
+    assert.isUndefined(beforeReload.nextStage);
+    assert.isUndefined(afterReload.nextStage);
+    assert.deepEqual(afterReload, beforeReload);
   });
 
   it("delivers green -> failed -> green on the same head and does not re-wake after >32 transitions", () => {

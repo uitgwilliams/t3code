@@ -1611,7 +1611,15 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
                       at: "2026-10-02T12:00:00.000Z",
                     }),
                     headSha: "owner111111",
-                    checks: [{ name: "ci", status: "success", description: null, url: null }],
+                    checks: [
+                      {
+                        name: "ci",
+                        status: "success",
+                        description: null,
+                        url: null,
+                        completedAt: "2026-10-02T12:00:00.000Z",
+                      },
+                    ],
                   }),
               }),
             ),
@@ -1884,7 +1892,15 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
                       at: "2026-10-02T12:00:00.000Z",
                     }),
                     headSha: "fast2201111",
-                    checks: [{ name: "ci", status: "success", description: null, url: null }],
+                    checks: [
+                      {
+                        name: "ci",
+                        status: "success",
+                        description: null,
+                        url: null,
+                        completedAt: "2026-10-02T12:00:00.000Z",
+                      },
+                    ],
                   });
                 },
               }),
@@ -1969,7 +1985,15 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
                 at: "2026-10-02T12:00:00.000Z",
               }),
               headSha: "toggle11111",
-              checks: [{ name: "ci", status: "success", description: null, url: null }],
+              checks: [
+                {
+                  name: "ci",
+                  status: "success",
+                  description: null,
+                  url: null,
+                  completedAt: "2026-10-02T12:00:00.000Z",
+                },
+              ],
             }),
         });
         const makeReactor = (prWatchFastWake: boolean) =>
@@ -2260,7 +2284,15 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
                     }),
                     isDraft: false,
                     headSha: "newhead9999",
-                    checks: [{ name: "ci", status: "success", description: null, url: null }],
+                    checks: [
+                      {
+                        name: "ci",
+                        status: "success",
+                        description: null,
+                        url: null,
+                        completedAt: "2026-10-02T12:00:00.000Z",
+                      },
+                    ],
                   }),
               }),
             ),
