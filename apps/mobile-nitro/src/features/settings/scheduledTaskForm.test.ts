@@ -1,6 +1,20 @@
 import { describe, expect, it } from "@effect/vitest";
+import {
+  ProjectId,
+  ProviderInstanceId,
+  ScheduledTaskId,
+  type ScheduledTask,
+} from "@t3tools/contracts";
 
-import { DEFAULT_SCHEDULE, scheduleDraftForTask, scheduleFromDraft } from "./scheduledTaskForm.ts";
+import "../../platform/intlPolyfills.ts";
+import { applyLanguage, m } from "../../i18n/messages.ts";
+import {
+  DEFAULT_SCHEDULE,
+  modelRouteErrorLabel,
+  scheduledTaskRunNotices,
+  scheduleDraftForTask,
+  scheduleFromDraft,
+} from "./scheduledTaskForm.ts";
 
 describe("scheduleDraftForTask", () => {
   it("opens legacy sub-minute schedules at the writable minimum", () => {
@@ -105,4 +119,109 @@ it("rejects dedupe keys without valid request placeholders", () => {
   expect(
     scheduleFromDraft({ ...DEFAULT_SCHEDULE, mode: "webhook", coalesceKey: "{{body.bad" }),
   ).toBeNull();
+});
+
+describe("modelRouteErrorLabel", () => {
+  it("maps strict model-route hold reason codes to translated labels and keeps other errors", async () => {
+    try {
+      await applyLanguage("en", []);
+      expect(modelRouteErrorLabel("coordinator_hold", m)).toBe("Waiting for coordinator");
+      expect(modelRouteErrorLabel("resolver_unconfigured", m)).toBe("Model router not configured");
+      expect(modelRouteErrorLabel("resolver_failed", m)).toBe("Model router failed");
+      expect(modelRouteErrorLabel("resolver_timeout", m)).toBe("Model router timed out");
+      expect(modelRouteErrorLabel("resolver_invalid_output", m)).toBe(
+        "Invalid model router output",
+      );
+      expect(modelRouteErrorLabel("target_unverifiable", m)).toBe("Target model unavailable");
+      expect(modelRouteErrorLabel("Thread was deleted.", m)).toBe("Thread was deleted.");
+
+      await applyLanguage("de", []);
+      expect(modelRouteErrorLabel("resolver_timeout", m)).toBe(
+        "Zeitüberschreitung beim Modell-Router",
+      );
+    } finally {
+      await applyLanguage("en", []);
+    }
+  });
+});
+
+function makeScheduledTask(overrides: Partial<ScheduledTask>): ScheduledTask {
+  return {
+    id: ScheduledTaskId.make("task-1"),
+    title: "Strict task",
+    prompt: "Check status",
+    enabled: true,
+    schedule: { type: "interval", everyMs: 60_000 },
+    projectId: ProjectId.make("project-1"),
+    threadId: null,
+    threadMode: "new_thread",
+    workspaceStrategy: { type: "root" },
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdBy: "user",
+    creationSource: "mobile",
+    createdAt: "2026-09-17T00:00:00.000Z",
+    updatedAt: "2026-09-17T00:00:00.000Z",
+    nextRunAt: "2026-09-17T00:01:00.000Z",
+    lastRunAt: "2026-09-17T00:00:00.000Z",
+    lastRunStatus: "never",
+    lastRunError: null,
+    runCount: 0,
+    ...overrides,
+  };
+}
+
+describe("scheduledTaskRunNotices", () => {
+  it("formats held tasks from lastRunStatus and modelRouteError even when lastRunError is null", async () => {
+    const heldWithReason = makeScheduledTask({
+      lastRunStatus: "held",
+      lastRunError: null,
+      modelRouteError: "coordinator_hold",
+    });
+    const heldTimedOut = makeScheduledTask({
+      lastRunStatus: "held",
+      lastRunError: null,
+      modelRouteError: "resolver_timeout",
+    });
+    const heldWithoutReason = makeScheduledTask({
+      lastRunStatus: "held",
+      lastRunError: null,
+      modelRouteError: null,
+    });
+    const failed = makeScheduledTask({
+      lastRunStatus: "failed",
+      lastRunError: "Thread was deleted.",
+      modelRouteError: null,
+    });
+    const succeeded = makeScheduledTask({
+      lastRunStatus: "succeeded",
+      lastRunError: null,
+      modelRouteError: null,
+    });
+
+    try {
+      await applyLanguage("en", []);
+      expect(scheduledTaskRunNotices(heldWithReason, m)).toEqual([
+        { tone: "warning", text: "Held: Waiting for coordinator" },
+      ]);
+      expect(scheduledTaskRunNotices(heldWithoutReason, m)).toEqual([
+        { tone: "warning", text: "Held" },
+      ]);
+      expect(scheduledTaskRunNotices(failed, m)).toEqual([
+        { tone: "danger", text: "Last run failed: Thread was deleted." },
+      ]);
+      expect(scheduledTaskRunNotices(succeeded, m)).toEqual([]);
+
+      await applyLanguage("de", []);
+      expect(scheduledTaskRunNotices(heldTimedOut, m)).toEqual([
+        { tone: "warning", text: "Zurückgestellt: Zeitüberschreitung beim Modell-Router" },
+      ]);
+      expect(scheduledTaskRunNotices(heldWithoutReason, m)).toEqual([
+        { tone: "warning", text: "Zurückgestellt" },
+      ]);
+    } finally {
+      await applyLanguage("en", []);
+    }
+  });
 });

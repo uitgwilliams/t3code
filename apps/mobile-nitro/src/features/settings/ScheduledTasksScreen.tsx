@@ -82,6 +82,7 @@ import {
   formatRunAtDate,
   formatRunAtTime,
   parseIntervalMinutes,
+  scheduledTaskRunNotices,
   scheduleFromDraft,
   type ScheduleDraft,
   toggleWeekday,
@@ -231,11 +232,16 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
                 {task.blockedByPolicy}
               </Text>
             ) : null}
-            {task.lastRunError ? (
-              <Text fontSize={14} color={theme.danger} numberOfLines={2}>
-                {m(msg`Last run failed: ${{ error: task.lastRunError }}`)}
+            {scheduledTaskRunNotices(task, m).map((notice) => (
+              <Text
+                key={notice.tone}
+                fontSize={14}
+                color={notice.tone === "warning" ? theme.warningForeground : theme.danger}
+                numberOfLines={2}
+              >
+                {notice.text}
               </Text>
-            ) : null}
+            ))}
           </Pressable>
           <EllipsisMenu
             accessibilityTitle={m(msg`Actions for ${{ title: task.title }}`)}

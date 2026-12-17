@@ -9,6 +9,7 @@ import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-ti
 import {
   isWebhookDedupeTemplate,
   type ScheduledTask,
+  type ScheduledTaskModelRouteHoldReason,
   type ScheduledTaskUpsertSchedule,
   type ScheduledTaskWebhookSignature,
 } from "@t3tools/contracts";
@@ -352,4 +353,49 @@ export function formatNextScheduledTaskRun(
     ...(next.getFullYear() !== current.getFullYear() ? { year: "numeric" as const } : {}),
   });
   return resolve(msg`Next run ${{ date }} at ${{ time }}`);
+}
+
+const MODEL_ROUTE_HOLD_REASON_LABELS: Record<ScheduledTaskModelRouteHoldReason, string> = {
+  coordinator_hold: msg("Waiting for coordinator"),
+  resolver_unconfigured: msg("Model router not configured"),
+  resolver_failed: msg("Model router failed"),
+  resolver_timeout: msg("Model router timed out"),
+  resolver_invalid_output: msg("Invalid model router output"),
+  target_unverifiable: msg("Target model unavailable"),
+};
+
+export function modelRouteErrorLabel(error: string, resolve: MessageResolver): string {
+  if (!Object.hasOwn(MODEL_ROUTE_HOLD_REASON_LABELS, error)) return error;
+  return resolve(MODEL_ROUTE_HOLD_REASON_LABELS[error as ScheduledTaskModelRouteHoldReason]);
+}
+
+export interface ScheduledTaskRunNotice {
+  readonly tone: "warning" | "danger";
+  readonly text: string;
+}
+
+export function scheduledTaskRunNotices(
+  task: Pick<ScheduledTask, "lastRunStatus" | "lastRunError" | "modelRouteError">,
+  resolve: MessageResolver,
+): ReadonlyArray<ScheduledTaskRunNotice> {
+  const notices: ScheduledTaskRunNotice[] = [];
+  if (task.lastRunStatus === "held") {
+    const heldLabel = resolve(msg({ context: "scheduled task run status" })`Held`);
+    const reason = task.modelRouteError
+      ? modelRouteErrorLabel(task.modelRouteError, resolve)
+      : null;
+    notices.push({
+      tone: "warning",
+      text: reason ? resolve(msg`${{ label: heldLabel }}: ${{ value: reason }}`) : heldLabel,
+    });
+  }
+  if (task.lastRunError) {
+    notices.push({
+      tone: "danger",
+      text: resolve(
+        msg`Last run failed: ${{ error: modelRouteErrorLabel(task.lastRunError, resolve) }}`,
+      ),
+    });
+  }
+  return notices;
 }

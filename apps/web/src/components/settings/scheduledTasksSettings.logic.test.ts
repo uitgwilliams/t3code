@@ -16,6 +16,7 @@ import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope"
 import {
   changeDraftProject,
   matchesScheduledTaskScope,
+  modelRouteErrorLabel,
   scheduleFromDraft,
   taskToDraft,
   webhookDeliveryLabel,
@@ -247,5 +248,16 @@ describe("webhook scheduled tasks", () => {
     expect(webhookDeliveryLabel({ outcome: "accepted", pendingWindow: false, held: false })).toBe(
       "Ran",
     );
+  });
+
+  it("maps known strict model-route hold reason codes to user-facing labels", () => {
+    expect(modelRouteErrorLabel("coordinator_hold")).toBe("Waiting for coordinator");
+    expect(modelRouteErrorLabel("resolver_unconfigured")).toBe("Model router not configured");
+    expect(modelRouteErrorLabel("resolver_failed")).toBe("Model router failed");
+    expect(modelRouteErrorLabel("resolver_timeout")).toBe("Model router timed out");
+    expect(modelRouteErrorLabel("resolver_invalid_output")).toBe("Invalid model router output");
+    expect(modelRouteErrorLabel("target_unverifiable")).toBe("Target model unavailable");
+    expect(modelRouteErrorLabel("custom legacy error")).toBe("custom legacy error");
+    expect(modelRouteErrorLabel("toString")).toBe("toString");
   });
 });
