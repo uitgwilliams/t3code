@@ -11,6 +11,7 @@ import {
   ProviderTurnId,
   RunId,
   RuntimeRequestId,
+  SwitchApplyInput,
   SwitchWriterId,
   ThreadId,
   TurnItemId,
@@ -25,6 +26,7 @@ import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -330,6 +332,243 @@ it.effect.each(commitRaceReasons)(
       assert.deepEqual(yield* projections.getThread(thread.id), current);
       assert.deepEqual(yield* outbox.listByCommandId(planned.commandId), []);
       assert.equal(yield* sink.latestSequence({ threadId: thread.id }), sequence);
+    }).pipe(Effect.provide(layer)),
+);
+
+const decodeSwitchApply = Schema.decodeUnknownEffect(SwitchApplyInput);
+
+it.effect(
+  "rejects an ABA selection sequence race atomically inside EventSink commitCommand and bumps sequence on apply",
+  () =>
+    Effect.gen(function* () {
+      const { sink, fence, now, thread } = yield* planSwitch();
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const sql = yield* SqlClient.SqlClient;
+      const readSelectionSequence = (threadId: ThreadId) =>
+        sql<{ readonly selection_sequence: number }>`
+          SELECT selection_sequence
+          FROM orchestration_switch_thread_sequences
+          WHERE thread_id = ${threadId}
+        `.pipe(Effect.map((rows) => rows[0]?.selection_sequence ?? 0));
+
+      const initialSeq = yield* fence.readSelectionSequence(thread.id);
+      assert.strictEqual(initialSeq, yield* readSelectionSequence(thread.id));
+      assert.isAbove(initialSeq, 0);
+
+      const initialWithEffort = {
+        ...thread.modelSelection,
+        options: [{ id: "reasoningEffort", value: "medium" as const }],
+      };
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("set-effort"),
+            type: "thread.model-selection-updated",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: { ...thread, modelSelection: initialWithEffort },
+          },
+        ],
+      });
+      const plannedSeq = yield* readSelectionSequence(thread.id);
+      assert.isAbove(plannedSeq, initialSeq);
+
+      // Intervening away-and-back switch after planning leaves modelSelection identical but bumps seq.
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("aba-away"),
+            type: "thread.provider-switched",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: { ...thread, modelSelection: { ...thread.modelSelection, model: "other" } },
+          },
+          {
+            id: EventId.make("aba-back"),
+            type: "thread.provider-switched",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: { ...thread, modelSelection: initialWithEffort },
+          },
+        ],
+      });
+      const afterAbaSeq = yield* readSelectionSequence(thread.id);
+      assert.isAbove(afterAbaSeq, plannedSeq);
+
+      const target = {
+        ...thread.modelSelection,
+        model: "new-model",
+        options: [{ id: "reasoningEffort", value: "high" as const }],
+      };
+      const staleRequest = yield* decodeSwitchApply({
+        requestId: "aba-commit-race",
+        threadId: thread.id,
+        expected: initialWithEffort,
+        expectedSelectionSequence: plannedSeq,
+        generation: 0,
+        target,
+      });
+      const staleCommandId = CommandId.make("switch:aba-commit-race");
+      const staleCommit = yield* sink.commitCommand({
+        commandId: staleCommandId,
+        threadId: thread.id,
+        commandType: "thread.switch.fenced",
+        acceptedAt: now,
+        switchFence: { request: staleRequest, probeBackgroundWork: () => Effect.succeed(false) },
+        events: [
+          {
+            id: EventId.make("aba-commit-race:switched"),
+            type: "thread.provider-switched",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: { ...thread, modelSelection: target },
+          },
+        ],
+        effects: [
+          {
+            id: "effect:switch:aba-commit-race:detach",
+            commandId: staleCommandId,
+            threadId: thread.id,
+            request: {
+              type: "provider-session.detach",
+              providerSessionId: ProviderSessionId.make("old-session"),
+            },
+          },
+        ],
+      });
+      assert.isFalse(staleCommit.committed);
+      assert.include(yield* fence.lookup(staleRequest), {
+        state: "rejected",
+        reason: "selection_sequence_mismatch",
+      });
+      assert.deepEqual((yield* projections.getThread(thread.id)).modelSelection, initialWithEffort);
+      assert.deepEqual(yield* outbox.listByCommandId(staleCommandId), []);
+      assert.strictEqual(yield* readSelectionSequence(thread.id), afterAbaSeq);
+
+      // Options-only request without expectedSelectionSequence cannot slip past ABA at commit time.
+      const optionsOnlyAbaRequest = {
+        requestId: "options-only-aba-commit",
+        threadId: thread.id,
+        expected: initialWithEffort,
+        generation: 0,
+        target,
+      };
+      const optionsOnlyAbaCommit = yield* sink.commitCommand({
+        commandId: CommandId.make("switch:options-only-aba-commit"),
+        threadId: thread.id,
+        commandType: "thread.switch.fenced",
+        acceptedAt: now,
+        switchFence: {
+          request: optionsOnlyAbaRequest,
+          probeBackgroundWork: () => Effect.succeed(false),
+        },
+        events: [
+          {
+            id: EventId.make("options-only-aba-commit:switched"),
+            type: "thread.provider-switched",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: { ...thread, modelSelection: target },
+          },
+        ],
+        effects: [],
+      });
+      assert.isFalse(optionsOnlyAbaCommit.committed);
+      assert.include(yield* fence.lookup(optionsOnlyAbaRequest), {
+        state: "rejected",
+        reason: "selection_sequence_mismatch",
+      });
+      assert.deepEqual((yield* projections.getThread(thread.id)).modelSelection, initialWithEffort);
+      assert.strictEqual(yield* readSelectionSequence(thread.id), afterAbaSeq);
+
+      // Post-plan options mismatch with current sequence rejects atomically as source_mismatch.
+      const optionsRaceTarget = { ...thread.modelSelection, model: "other-target" };
+      const optionsRaceRequest = yield* decodeSwitchApply({
+        requestId: "options-commit-race",
+        threadId: thread.id,
+        expected: {
+          ...thread.modelSelection,
+          options: [{ id: "reasoningEffort", value: "high" as const }],
+        },
+        expectedSelectionSequence: afterAbaSeq,
+        generation: 0,
+        target: optionsRaceTarget,
+      });
+      const optionsRaceCommit = yield* sink.commitCommand({
+        commandId: CommandId.make("switch:options-commit-race"),
+        threadId: thread.id,
+        commandType: "thread.switch.fenced",
+        acceptedAt: now,
+        switchFence: {
+          request: optionsRaceRequest,
+          probeBackgroundWork: () => Effect.succeed(false),
+        },
+        events: [
+          {
+            id: EventId.make("options-commit-race:switched"),
+            type: "thread.provider-switched",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: { ...thread, modelSelection: optionsRaceTarget },
+          },
+        ],
+        effects: [],
+      });
+      assert.isFalse(optionsRaceCommit.committed);
+      assert.include(yield* fence.lookup(optionsRaceRequest), {
+        state: "rejected",
+        reason: "source_mismatch",
+      });
+      assert.strictEqual(yield* readSelectionSequence(thread.id), afterAbaSeq);
+
+      // Fresh sequence succeeds and updates orchestration_switch_thread_sequences in the same transaction.
+      yield* sql`CREATE TABLE test_tx_observed_seq (seq INTEGER NOT NULL)`;
+      yield* sql`
+        CREATE TRIGGER observe_seq_on_switch_receipt
+        AFTER INSERT ON orchestration_switch_receipts
+        WHEN NEW.request_id = 'fresh-commit'
+        BEGIN
+          INSERT INTO test_tx_observed_seq (seq)
+          SELECT selection_sequence FROM orchestration_switch_thread_sequences
+          WHERE thread_id = NEW.thread_id;
+        END
+      `;
+      const freshRequest = yield* decodeSwitchApply({
+        requestId: "fresh-commit",
+        threadId: thread.id,
+        expected: initialWithEffort,
+        expectedSelectionSequence: afterAbaSeq,
+        generation: 0,
+        target,
+      });
+      const freshCommit = yield* sink.commitCommand({
+        commandId: CommandId.make("switch:fresh-commit"),
+        threadId: thread.id,
+        commandType: "thread.switch.fenced",
+        acceptedAt: now,
+        switchFence: { request: freshRequest, probeBackgroundWork: () => Effect.succeed(false) },
+        events: [
+          {
+            id: EventId.make("fresh-commit:switched"),
+            type: "thread.provider-switched",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: { ...thread, modelSelection: target },
+          },
+        ],
+        effects: [],
+      });
+      assert.isTrue(freshCommit.committed);
+      const receipt = yield* fence.lookup(freshRequest);
+      assert.strictEqual(receipt.state, "applied");
+      if (receipt.state === "applied") {
+        assert.isDefined(receipt.selectionSequence);
+        assert.isAbove(receipt.selectionSequence!, afterAbaSeq);
+        assert.deepEqual(yield* sql`SELECT seq FROM test_tx_observed_seq`, [
+          { seq: receipt.selectionSequence },
+        ]);
+      }
     }).pipe(Effect.provide(layer)),
 );
 

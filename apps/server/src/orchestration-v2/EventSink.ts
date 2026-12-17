@@ -57,7 +57,8 @@ type SwitchFenceCommit = { readonly request: SwitchApplyInput } & (
 const switchRejectionDetails = {
   generation_mismatch: "The switch fence generation changed.",
   writer_ack_missing: "The switch fence is waiting for writer acknowledgements.",
-  source_mismatch: "The thread's selected provider instance or model changed.",
+  source_mismatch: "The thread's selected provider instance, model, or options changed.",
+  selection_sequence_mismatch: "The thread's selection sequence changed.",
   thread_not_found: "The thread is missing or deleted.",
   thread_archived: "The thread is archived.",
   run_active: "The thread has an active run.",
@@ -1145,6 +1146,7 @@ const layerBase: Layer.Layer<
             if (selected?.type !== "thread.provider-switched") {
               return yield* Effect.die("A fenced switch must commit a provider selection.");
             }
+            const selectionSequence = yield* switchFence.readSelectionSequence(input.threadId);
             yield* switchFence.record(fenced.request, {
               state: "applied",
               requestId: fenced.request.requestId,
@@ -1153,6 +1155,7 @@ const layerBase: Layer.Layer<
               selection: selected.payload.modelSelection,
               generation: guard.generation,
               sequence,
+              selectionSequence,
               decidedAt: DateTime.formatIso(yield* DateTime.now),
             });
           }

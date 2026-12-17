@@ -220,6 +220,7 @@ describe("runMigrations", () => {
         [8, "SwitchFence"],
         [9, "DeskCardFoundation"],
         [10, "McpLogicalRequests"],
+        [11, "SwitchFenceSelectionSequence"],
       ]);
 
       assert.deepStrictEqual(
@@ -597,6 +598,7 @@ it.effect(
         [8, "SwitchFence"],
         [9, "DeskCardFoundation"],
         [10, "McpLogicalRequests"],
+        [11, "SwitchFenceSelectionSequence"],
       ]);
       assert.deepEqual(
         yield* sql`
@@ -645,6 +647,146 @@ it.effect(
       ]);
       assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_writer_acks`, []);
       assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_receipts`, []);
+      assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_thread_sequences`, []);
       assert.deepStrictEqual(yield* runMigrations(), []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "G3 migration 11 registers contiguously after 10, backfills selection sequence, and keeps fence dark",
+  () =>
+    Effect.gen(function* () {
+      assert.deepStrictEqual(
+        g3MigrationEntries.map(([id]) => id),
+        g3MigrationEntries.map((_, index) => index + 1),
+      );
+
+      const sql = yield* SqlClient.SqlClient;
+      const latestUpstreamId = migrationManifest.at(-1)![0];
+      yield* runMigrations({ toMigrationInclusive: latestUpstreamId });
+      yield* Migrator.make({})({
+        table: g3MigrationTable,
+        loader: Migrator.fromRecord(
+          Object.fromEntries(
+            g3MigrationEntries
+              .filter(([id]) => id <= 9)
+              .map(([id, name, migration]) => [`${id}_${name}`, migration]),
+          ),
+        ),
+      });
+
+      const insertThread = (threadId: string) => sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+          active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json
+        ) VALUES (
+          ${threadId}, 'project', 'Thread', 'codex', 'full-access', 'default',
+          NULL, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:00.000Z', NULL, NULL, '{}'
+        )
+      `;
+      const insertEvent = (
+        eventId: string,
+        threadId: string,
+        streamVersion: number,
+        eventType: string,
+        version: number,
+      ) => sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+          command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json,
+          application_event_version
+        ) VALUES (
+          ${eventId}, 'thread', ${threadId}, ${streamVersion}, ${eventType},
+          '2026-12-16T00:00:00.000Z', NULL, NULL, NULL, 'server', '{}', '{}', ${version}
+        )
+      `;
+
+      yield* insertThread("thread-switched");
+      yield* insertThread("thread-created-only");
+      yield* insertThread("thread-no-events");
+
+      yield* insertEvent("e1", "thread-switched", 0, "thread.created", 2);
+      yield* insertEvent("e2", "thread-switched", 1, "thread.provider-switched", 2);
+      yield* insertEvent("e3", "thread-switched", 2, "thread.model-selection-updated", 2);
+      yield* insertEvent("e4", "thread-switched", 3, "message.updated", 2);
+      yield* insertEvent("e5", "thread-switched", 4, "thread.provider-switched", 1);
+      yield* insertEvent("e6", "thread-created-only", 0, "thread.created", 2);
+      yield* insertEvent("e7", "thread-created-only", 1, "run.created", 2);
+
+      const expectedSwitched = (yield* sql<{ readonly sequence: number }>`
+        SELECT sequence FROM orchestration_events WHERE event_id = 'e3'
+      `)[0]!.sequence;
+      const expectedCreated = (yield* sql<{ readonly sequence: number }>`
+        SELECT sequence FROM orchestration_events WHERE event_id = 'e6'
+      `)[0]!.sequence;
+
+      assert.deepStrictEqual(yield* runMigrations(), [
+        [10, "McpLogicalRequests"],
+        [11, "SwitchFenceSelectionSequence"],
+      ]);
+      assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
+      assert.deepEqual(
+        yield* sql`
+          SELECT thread_id, selection_sequence
+          FROM orchestration_switch_thread_sequences
+          ORDER BY thread_id
+        `,
+        [
+          { thread_id: "thread-created-only", selection_sequence: expectedCreated },
+          { thread_id: "thread-no-events", selection_sequence: 0 },
+          { thread_id: "thread-switched", selection_sequence: expectedSwitched },
+        ],
+      );
+      const invalidNegative = yield* sql`
+        INSERT INTO orchestration_switch_thread_sequences (thread_id, selection_sequence)
+        VALUES ('bad', -1)
+      `.pipe(Effect.result);
+      assert.strictEqual(invalidNegative._tag, "Failure");
+      assert.deepEqual(yield* sql`SELECT id, generation FROM orchestration_switch_fence`, [
+        { id: 1, generation: 0 },
+      ]);
+      assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_writer_acks`, []);
+      assert.isFalse(yield* hasPendingMigrations());
+      assert.deepStrictEqual(yield* runMigrations(), []);
+
+      // Trigger maintains selection_sequence for raw v2 selection inserts (including pre-11 writers)
+      // while ignoring non-selection and v1 events.
+      yield* insertEvent("e8", "thread-switched", 5, "thread.provider-switched", 2);
+      const afterTriggerSwitch = (yield* sql<{ readonly sequence: number }>`
+        SELECT sequence FROM orchestration_events WHERE event_id = 'e8'
+      `)[0]!.sequence;
+      yield* insertEvent("e9", "thread-switched", 6, "message.updated", 2);
+      yield* insertEvent("e10", "thread-switched", 7, "thread.provider-switched", 1);
+      assert.deepEqual(
+        yield* sql`
+          SELECT selection_sequence
+          FROM orchestration_switch_thread_sequences
+          WHERE thread_id = 'thread-switched'
+        `,
+        [{ selection_sequence: afterTriggerSwitch }],
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("upgrades a database already at G3 slot 10 cleanly to slot 11", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const latestUpstreamId = migrationManifest.at(-1)![0];
+    yield* runMigrations({ toMigrationInclusive: latestUpstreamId });
+    yield* Migrator.make({})({
+      table: g3MigrationTable,
+      loader: Migrator.fromRecord(
+        Object.fromEntries(
+          g3MigrationEntries
+            .filter(([id]) => id <= 10)
+            .map(([id, name, migration]) => [`${id}_${name}`, migration]),
+        ),
+      ),
+    });
+    assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
+    assert.deepStrictEqual(yield* runMigrations(), [[11, "SwitchFenceSelectionSequence"]]);
+    assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_thread_sequences`, []);
+    assert.isFalse(yield* hasPendingMigrations());
+    assert.deepStrictEqual(yield* runMigrations(), []);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

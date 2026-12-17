@@ -1,4 +1,5 @@
 import {
+  canonicalSwitchSelectionsEqual,
   isOrchestrationV2WorkActive,
   type OrchestrationV2AppThread,
   type OrchestrationV2ThreadProjection,
@@ -12,6 +13,8 @@ import {
   SwitchRequestConflictError,
   type SwitchRejectionReason,
   SwitchWriterId,
+  type ThreadId,
+  usesFullSelectionFence,
 } from "@t3tools/contracts";
 import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
@@ -59,6 +62,9 @@ export class SwitchFence extends Context.Service<
     readonly lookup: (
       input: typeof SwitchReceiptLookupInput.Type,
     ) => Effect.Effect<SwitchReceipt, SwitchFenceStorageError>;
+    readonly readSelectionSequence: (
+      threadId: ThreadId,
+    ) => Effect.Effect<number, SwitchFenceStorageError>;
     readonly matchReceipt: (
       input: SwitchApplyInput,
     ) => Effect.Effect<
@@ -76,10 +82,29 @@ export class SwitchFence extends Context.Service<
   }
 >()("t3/orchestration-v2/SwitchFence") {}
 
-const encodePayload = Schema.encodeEffect(Schema.fromJsonString(SwitchApplyInput));
+const payloadJson = Schema.fromJsonString(Schema.Struct(SwitchApplyInput.fields));
+const encodePayload = Schema.encodeEffect(payloadJson);
+const decodePayload = Schema.decodeEffect(payloadJson);
 const receiptJson = Schema.fromJsonString(SwitchReceipt);
 const encodeReceipt = Schema.encodeEffect(receiptJson);
 const decodeReceipt = Schema.decodeEffect(receiptJson);
+
+function sameSwitchRequest(left: SwitchApplyInput, right: SwitchApplyInput): boolean {
+  if (
+    left.requestId !== right.requestId ||
+    left.threadId !== right.threadId ||
+    left.generation !== right.generation ||
+    left.expectedSelectionSequence !== right.expectedSelectionSequence ||
+    usesFullSelectionFence(left) !== usesFullSelectionFence(right)
+  ) {
+    return false;
+  }
+  const expectedMatches = usesFullSelectionFence(left)
+    ? canonicalSwitchSelectionsEqual(left.expected, right.expected)
+    : left.expected.instanceId === right.expected.instanceId &&
+      left.expected.model === right.expected.model;
+  return expectedMatches && canonicalSwitchSelectionsEqual(left.target, right.target);
+}
 
 const storageError = (cause: unknown) => new SwitchFenceStorageError({ cause });
 
@@ -165,6 +190,39 @@ const make = Effect.gen(function* () {
     return { receipt, payload: row.payload_json };
   });
 
+  const readSelectionSequence = Effect.fn("SwitchFence.readSelectionSequence")(function* (
+    threadId: ThreadId,
+  ) {
+    const [row] = yield* sql<{ readonly selection_sequence: number }>`
+      SELECT MAX(
+        COALESCE(
+          (
+            SELECT selection_sequence
+            FROM orchestration_switch_thread_sequences
+            WHERE thread_id = ${threadId}
+          ),
+          0
+        ),
+        COALESCE(
+          (
+            SELECT MAX(sequence)
+            FROM orchestration_events
+            WHERE application_event_version = 2
+              AND aggregate_kind = 'thread'
+              AND stream_id = ${threadId}
+              AND event_type IN (
+                'thread.created',
+                'thread.provider-switched',
+                'thread.model-selection-updated'
+              )
+          ),
+          0
+        )
+      ) AS selection_sequence
+    `;
+    return row?.selection_sequence ?? 0;
+  }, Effect.mapError(storageError));
+
   return SwitchFence.of({
     read,
     advance,
@@ -173,20 +231,23 @@ const make = Effect.gen(function* () {
       const existing = yield* readReceipt(requestId);
       return existing?.receipt ?? { state: "unknown", requestId };
     }),
+    readSelectionSequence,
     matchReceipt: Effect.fn("SwitchFence.matchReceipt")(function* (input) {
       const existing = yield* readReceipt(input.requestId);
       if (existing === null) return null;
-      const payload = yield* encodePayload(input).pipe(Effect.mapError(storageError));
-      if (existing.payload !== payload)
+      const stored = yield* decodePayload(existing.payload).pipe(Effect.mapError(storageError));
+      if (!sameSwitchRequest(stored, input))
         return yield* new SwitchRequestConflictError({ requestId: input.requestId });
       return existing.receipt;
     }),
     check: Effect.fn("SwitchFence.check")(function* (input, probeBackgroundWork) {
       const { generation, admitted } = yield* read();
-      if (
-        input.target.instanceId === input.expected.instanceId &&
-        input.target.model === input.expected.model
-      ) {
+      const fullSelection = usesFullSelectionFence(input);
+      const sameTarget = fullSelection
+        ? canonicalSwitchSelectionsEqual(input.expected, input.target)
+        : input.target.instanceId === input.expected.instanceId &&
+          input.target.model === input.expected.model;
+      if (sameTarget) {
         return {
           generation,
           reason: "target_unavailable",
@@ -223,12 +284,26 @@ const make = Effect.gen(function* () {
       }
       const { thread, runs, runtimeRequests, providerThreads, subagents, turnItems } = projection;
       if (thread.archivedAt !== null) return { generation, reason: "thread_archived" };
-      if (
-        thread.providerInstanceId !== input.expected.instanceId ||
-        thread.modelSelection.instanceId !== input.expected.instanceId ||
-        thread.modelSelection.model !== input.expected.model
-      )
-        return { generation, reason: "source_mismatch" };
+      if (fullSelection) {
+        if (input.expectedSelectionSequence === undefined) {
+          return {
+            generation,
+            reason: "selection_sequence_mismatch",
+            detail: "Full-selection switches require expectedSelectionSequence.",
+          };
+        }
+        const currentSelectionSequence = yield* readSelectionSequence(input.threadId);
+        if (currentSelectionSequence !== input.expectedSelectionSequence) {
+          return { generation, reason: "selection_sequence_mismatch" };
+        }
+      }
+      const sourceMatches = fullSelection
+        ? thread.providerInstanceId === input.expected.instanceId &&
+          canonicalSwitchSelectionsEqual(thread.modelSelection, input.expected)
+        : thread.providerInstanceId === input.expected.instanceId &&
+          thread.modelSelection.instanceId === input.expected.instanceId &&
+          thread.modelSelection.model === input.expected.model;
+      if (!sourceMatches) return { generation, reason: "source_mismatch" };
       if (runs.some(isActiveRun)) return { generation, reason: "run_active" };
       if (runs.some((run) => run.status === "queued")) return { generation, reason: "run_queued" };
       if (runtimeRequests.length > 0) return { generation, reason: "request_pending" };
