@@ -1523,6 +1523,10 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
               sessionMethods: ["browser-session-cookie"],
               sessionCookieName: "wire-bench-session",
             }),
+          resolveDirectOwnerTransport: (request) =>
+            Effect.succeed(EnvironmentAuth.directOwnerTransport(request)),
+          resolveAuthenticatedInputTransport: (request) =>
+            Effect.succeed(EnvironmentAuth.authenticatedInputTransport(request)),
           authenticateWebSocketUpgrade: () =>
             Effect.succeed({
               sessionId: AuthSessionId.make(`wire-bench-${mode}`),
