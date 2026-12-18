@@ -5,6 +5,7 @@ import * as Hex from "effect/encoding/Hex";
 import { assert, it } from "@effect/vitest";
 import {
   AuthSessionId,
+  ChatAttachmentId,
   EnvironmentId,
   CommandId,
   MessageId,
@@ -1031,7 +1032,7 @@ it.effect(
             ),
             Effect.provideService(
               Orchestrator.AuthenticatedInput,
-              mode === "live" || mode === "verified" ? context : undefined,
+              mode === "live" || mode === "verified" || mode === "message" ? context : undefined,
             ),
           );
         assert.equal(
@@ -1057,15 +1058,17 @@ it.effect(
           assert.deepEqual(evidence?.status === "verified" && evidence.selections, [
             { questionId: "clicked", source: "option", optionIds: ["Blue"], attachmentSha256: [] },
           ]);
-        } else if (mode !== "message") {
+        } else {
           assert.equal(evidence?.status, "unverified");
           assert.equal(
             evidence?.status === "unverified" && evidence.reason,
-            mode === "mcp"
-              ? "agent-origin"
-              : mode === "live"
-                ? "answer-source-unverified"
-                : "session-provenance-missing",
+            mode === "message"
+              ? "answer-not-completed"
+              : mode === "mcp"
+                ? "agent-origin"
+                : mode === "live"
+                  ? "answer-source-unverified"
+                  : "session-provenance-missing",
           );
         }
         assert.equal(response.node?.status, mode !== "message" ? "completed" : "cancelled");
@@ -2557,6 +2560,66 @@ it.effect("explicit settle clears snooze atomically and stays idempotent after r
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("does not attest a message when attachment bytes are unavailable", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:missing-attachment-evidence");
+    const messageId = MessageId.make("message:missing-attachment-evidence");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create:missing-attachment"),
+      threadId,
+      projectId: ProjectId.make("project:missing-attachment"),
+      title: "Attachment",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("dispatch:missing-attachment"),
+        threadId,
+        messageId,
+        text: "Look",
+        attachments: [
+          {
+            type: "image",
+            id: ChatAttachmentId.make("missing"),
+            name: "missing.png",
+            mimeType: "image/png",
+            sizeBytes: 1,
+          },
+        ],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(Orchestrator.AuthenticatedInput, {
+          status: "verified",
+          environmentId: EnvironmentId.make("env:missing"),
+          sessionId: AuthSessionId.make("session:missing"),
+          ownerLineage: "a".repeat(64),
+          authKind: "ownerUi",
+          transportClass: "direct_local",
+        }),
+      );
+    const message = (yield* projections.getThreadProjection(threadId)).messages.find(
+      ({ id }) => id === messageId,
+    );
+    assert.deepInclude(message?.authenticatedEvidence, {
+      status: "unverified",
+      reason: "attachment-bytes-unavailable",
+    });
+  }).pipe(Effect.provide(layerTest)),
+);
+
 const checkQueueAndStopReads = ({
   type,
   editedByAgent,
@@ -2906,6 +2969,15 @@ const checkQueueAndStopReads = ({
       status: "unverified",
       reason: "content-edited",
     });
+    if (editedByAgent) {
+      yield* projections.apply({
+        id: EventId.make("event:tampered-queued-message"),
+        type: "message.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...editedMessage!, authenticatedEvidence: queuedMessage.authenticatedEvidence! },
+      });
+    }
     yield* observed(
       orchestrator.dispatch({
         type: "queued-message.promote-to-steer",
@@ -2917,6 +2989,13 @@ const checkQueueAndStopReads = ({
     );
     walks.push(...(yield* historyWalks("queued-message.promote-to-steer")));
     const promoted = yield* projections.getThreadProjection(threadId);
+    const promotedMessage = promoted.messages.find((message) => message.id === queuedMessage.id);
+    if (editedByAgent) assert.isUndefined(promotedMessage?.authenticatedEvidence);
+    else
+      assert.deepInclude(promotedMessage?.authenticatedEvidence, {
+        status: "unverified",
+        reason: "content-edited",
+      });
     assert.notProperty(
       promoted.messages.find((message) => message.id === queuedMessage.id),
       "directOwnerProvenance",

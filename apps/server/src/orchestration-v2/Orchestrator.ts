@@ -14111,6 +14111,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
+    const evidence = queuedMessage.authenticatedEvidence;
+    const invalidEvidence =
+      evidence?.status === "verified" &&
+      (evidence.attachmentSha256.length !== queuedMessage.attachments.length ||
+        evidence.contentSha256 !==
+          inputDigest({ text: queuedMessage.text, attachmentSha256: evidence.attachmentSha256 }));
+    if (invalidEvidence) {
+      const { authenticatedEvidence: _evidence, ...message } = queuedMessage;
+      yield* emitEvent({
+        type: "message.updated",
+        threadId: command.threadId,
+        occurredAt: now,
+        payload: message,
+      });
+    }
     // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
     const modelSelection = queuedRunModelSelection(projection, queuedRun);
     const parsedGoalCommand = parseGoalCommand(queuedMessage);
@@ -14324,7 +14339,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       modelSelection,
       targetRunId: command.targetRunId,
       messageId: queuedMessage.id,
-      authenticatedEvidence: queuedMessage.authenticatedEvidence,
+      authenticatedEvidence: invalidEvidence ? undefined : evidence,
       ...(queuedMessage.directOwnerProvenance !== undefined &&
       queuedMessage.directOwnerProvenance.contentSha256 === ownerMessageDigest(queuedMessage)
         ? { directOwnerProvenance: queuedMessage.directOwnerProvenance }

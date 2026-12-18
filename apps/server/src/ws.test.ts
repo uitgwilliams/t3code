@@ -5559,9 +5559,9 @@ const layerWorkflowRpcTest = Layer.mergeAll(
   Layer.mock(ServerBrowser.ServerBrowser)({}),
 );
 
-it.effect(
-  "keeps WebSocket messages user-attributed when the session originated from an agent",
-  () =>
+it.effect.each(["agent", "inactive"] as const)(
+  "keeps WebSocket messages user-attributed for an $0 session",
+  (kind) =>
     Effect.gen(function* () {
       const dispatchTag = ORCHESTRATION_V2_WS_METHODS.dispatchCommand;
       const rpcs = WsRpcGroup.omit(
@@ -5583,7 +5583,10 @@ it.effect(
               subject: "ws-agent-session",
               method: "bearer-access-token",
               scopes,
-              provenance: { authKind: "agentToken", agentOriginated: true },
+              provenance:
+                kind === "agent"
+                  ? { authKind: "agentToken", agentOriginated: true }
+                  : ownerUiProvenance,
             },
             {},
             yield* ServerBrowser.ServerBrowser,
@@ -5604,21 +5607,28 @@ it.effect(
                   namedProjectsRoot: "/unused",
                 }),
                 Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
-                Layer.mock(ServerEnvironment.ServerEnvironment)({}),
-                Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+                Layer.mock(ServerEnvironment.ServerEnvironment)({
+                  getEnvironmentId: Effect.succeed(EnvironmentId.make("ws-test")),
+                }),
+                Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+                  canAttestInput: () => Effect.succeed(false),
+                }),
                 Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
                   enqueueCommand: (effect) => effect,
                 }),
                 Layer.mock(ThreadManagement.ThreadManagementService)({
                   dispatch: (command) =>
                     Effect.gen(function* () {
-                      assert.equal(command.type, "message.dispatch");
+                      assert.include(
+                        ["message.dispatch", "thread.user-input.dismiss"],
+                        command.type,
+                      );
                       if (command.type === "message.dispatch")
                         assert.equal(command.createdBy, "user");
                       assert.isUndefined(yield* Orchestrator.DirectOwnerMessageContext);
                       assert.deepEqual(yield* Orchestrator.AuthenticatedInput, {
                         status: "unverified",
-                        reason: "agent-origin",
+                        reason: kind === "agent" ? "agent-origin" : "session-inactive",
                         transportClass: "direct_local",
                       });
                       return { sequence: 1, storedEvents: [], replayed: true as const };
@@ -5640,6 +5650,12 @@ it.effect(
         dispatchMode: { type: "defer_start" },
         createdBy: "user",
         creationSource: "web",
+      });
+      yield* client[dispatchTag]({
+        type: "thread.user-input.dismiss",
+        commandId: CommandId.make("ws-agent-dismiss"),
+        threadId: ThreadId.make("ws-agent-thread"),
+        requestId: "request:ws-agent" as never,
       });
     }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );

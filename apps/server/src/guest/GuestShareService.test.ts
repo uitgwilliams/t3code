@@ -10,12 +10,14 @@ import {
   GUEST_SHARE_TTL_MS,
   type GuestStreamEvent,
   MessageId,
+  NodeId,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2TurnItem,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -272,6 +274,63 @@ it.effect("streams the owner's thread events after the share and a snapshot", ()
       turnItems.flatMap((item) => (item.type === "user_message" ? [item.text] : [])),
       ["Fix the login bug"],
     );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("hides authenticated evidence on live runtime requests", () =>
+  Effect.gen(function* () {
+    const { orchestrator, guestShares, credential } = yield* shareThread;
+    const sink = yield* EventSink.EventSinkV2;
+    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const now = yield* DateTime.now;
+    const commandId = CommandId.make("guest-evidence-command");
+    const makeEvent = (id: string) => {
+      const eventId = EventId.make(`event:${id}`);
+      return {
+        id: eventId,
+        type: "runtime-request.updated" as const,
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make(id),
+          nodeId: NodeId.make(`node:${id}`),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input" as const,
+          status: "resolved" as const,
+          responseCapability: { type: "message" as const },
+          createdAt: now,
+          resolvedAt: now,
+          authenticatedEvidence: {
+            version: 1 as const,
+            threadId,
+            commandId,
+            eventId,
+            status: "unverified" as const,
+            reason: "answer-not-completed" as const,
+            transportClass: "direct_local" as const,
+          },
+        },
+      };
+    };
+    const events = yield* guestShares.stream(session);
+    yield* sink.write({ events: [makeEvent("during")] });
+    yield* orchestrator.dispatch({
+      type: "thread.guest-share.close",
+      commandId: CommandId.make("close-runtime-evidence"),
+      threadId,
+    });
+    const received = Array.from(yield* Stream.runCollect(events));
+    const during = received.flatMap((event) =>
+      event.type === "thread" &&
+      event.item.kind === "event" &&
+      event.item.event.type === "runtime-request.updated" &&
+      event.item.event.payload.id === "during"
+        ? [event.item.event.payload]
+        : [],
+    );
+    assert.isNotEmpty(during);
+    for (const request of during) assert.notProperty(request, "authenticatedEvidence");
   }).pipe(Effect.provide(layerTest)),
 );
 

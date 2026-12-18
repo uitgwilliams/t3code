@@ -70,6 +70,21 @@ describe("orchestration V2 wire projection", () => {
       expect(projectDomainEventForWire(event).payload).not.toHaveProperty("authenticatedEvidence");
     }
   });
+
+  it("removes authenticated evidence from snapshots", () => {
+    const projection = {
+      messages: [{ authenticatedEvidence: { reason: "private" } }],
+      runtimeRequests: [{ authenticatedEvidence: { reason: "private" }, answerProvenance: {} }],
+      checkpoints: [],
+      contextHandoffs: [],
+      turnItems: [],
+      visibleTurnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const result = projectThreadProjectionForWire(projection);
+    expect(result.messages[0]).not.toHaveProperty("authenticatedEvidence");
+    expect(result.runtimeRequests[0]).not.toHaveProperty("authenticatedEvidence");
+    expect(result.runtimeRequests[0]).not.toHaveProperty("answerProvenance");
+  });
   it("keeps copied handoff transcripts out of activity items and live events", () => {
     const item = {
       ...base,

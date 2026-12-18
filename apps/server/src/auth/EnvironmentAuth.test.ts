@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AuthAdministrativeClientScopes, connectDeviceVerificationCode } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -149,6 +150,18 @@ it.each(directOwnerTransportCases)("classifies direct owner transport for $name"
     scenario.headers?.["x-forwarded-for"] === undefined ? scenario.expected : undefined,
   );
 });
+
+it.each(["via", "x-forwarded-proto", "x-forwarded-host"])(
+  "rejects %s without x-forwarded-for for input attestation",
+  (header) => {
+    const request = HttpServerRequest.fromWeb(
+      Object.assign(new Request("http://localhost", { headers: { [header]: "proxy" } }), {
+        remoteAddress: "127.0.0.1",
+      }),
+    );
+    expect(EnvironmentAuth.authenticatedInputTransport(request)).toBeUndefined();
+  },
+);
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
   "EnvironmentAuth.layer",
@@ -907,6 +920,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         expect(yield* serverAuth.canAttestInput(ownerPair.sessionId)).toBe(true);
         expect(yield* serverAuth.revokeSession(ownerPair.sessionId)).toBe(true);
         expect(yield* serverAuth.canAttestInput(ownerPair.sessionId)).toBe(false);
+        const readOnly = yield* sessions.issue({ scopes: ["orchestration:read"] });
+        expect(yield* serverAuth.canAttestInput(readOnly.sessionId)).toBe(false);
+        const expiring = yield* sessions.issue({ ttl: Duration.seconds(1) });
+        expect(yield* serverAuth.canAttestInput(expiring.sessionId)).toBe(true);
+        yield* TestClock.adjust("2 seconds");
+        expect(yield* serverAuth.canAttestInput(expiring.sessionId)).toBe(false);
       }).pipe(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),

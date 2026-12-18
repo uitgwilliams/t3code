@@ -2988,7 +2988,8 @@ export const layerWsRpc = (
                       }),
                     }),
                     command.type === "message.dispatch" ||
-                      command.type === "runtime-request.respond"
+                      command.type === "runtime-request.respond" ||
+                      command.type === "thread.user-input.dismiss"
                       ? provideInputEvidence
                       : (effect) => effect,
                     Effect.provide(intakeContext),
