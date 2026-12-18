@@ -940,7 +940,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       groups,
       (group) =>
         // The host just reported a change, so a cached fingerprint may predate it.
-        (changed === undefined
+        (changed === undefined || poll
           ? Effect.void
           : pullRequests.invalidate({ reference: referenceOf(group) })
         ).pipe(

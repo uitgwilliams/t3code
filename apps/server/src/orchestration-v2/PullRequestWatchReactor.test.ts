@@ -1558,6 +1558,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       ]);
       const fingerprints = yield* Queue.unbounded<number>();
       const details = yield* Queue.unbounded<number>();
+      const invalidations = yield* Queue.unbounded<number>();
       // A fingerprint answers only once both pull requests asked in the same round.
       let asked = new Set<number>();
       let round = yield* Deferred.make<void>();
@@ -1566,6 +1567,10 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         NodeCrypto.layer,
         layerFastWake,
         layerWatchSource({
+          invalidate: ({ reference }) =>
+            reference !== undefined && statuses.has(reference.number)
+              ? Queue.offer(invalidations, reference.number).pipe(Effect.asVoid)
+              : Effect.void,
           detail: (input) =>
             (statuses.has(input.number) ? Queue.offer(details, input.number) : Effect.void).pipe(
               Effect.as({
@@ -1602,6 +1607,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       yield* reactor.start();
       assert.deepEqual(yield* takeRound, [35, 36]);
       yield* Effect.all([Queue.take(details), Queue.take(details)]);
+      assert.deepEqual([...(yield* Queue.takeAll(invalidations))].toSorted(), [35, 36]);
 
       yield* TestClock.adjust("30 seconds");
       assert.deepEqual(yield* takeRound, [35, 36]);
@@ -1609,11 +1615,15 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       yield* TestClock.adjust("30 seconds");
       assert.deepEqual(yield* takeRound, [35, 36]);
       assert.equal(yield* Queue.size(details), 0);
+      assert.equal(yield* Queue.size(invalidations), 0);
 
       statuses.set(35, "moved");
       yield* TestClock.adjust("30 seconds");
       assert.deepEqual(yield* takeRound, [35, 36]);
       assert.equal(yield* Queue.take(details), 35);
+      const refreshed = [...(yield* Queue.takeAll(invalidations))];
+      assert.isNotEmpty(refreshed);
+      assert.isTrue(refreshed.every((number) => number === 35));
       yield* a.watch(a.threadIds[0]!, false);
       yield* b.watch(b.threadIds[0]!, false);
     }),

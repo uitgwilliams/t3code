@@ -13,13 +13,13 @@ import type { SidebarListHover } from "./SidebarListHover";
 function observeOrder(
   previous: SidebarOrderState | null,
   groups: ReadonlyMap<string, readonly SidebarOrderRow[]>,
-  hover: SidebarListHover,
+  hovering: boolean,
   resetKey: string,
   elapsedDeadline: number | null,
 ) {
   return settleSidebarOrder(previous, {
     groups,
-    hovering: hover.hovering,
+    hovering,
     resetKey,
     now: Math.max(deadlineAfter(0), elapsedDeadline ?? 0),
   });
@@ -64,10 +64,10 @@ export function useSidebarOrder(
       if (timer !== undefined) clearTimeout(timer);
     };
   };
-  useSyncExternalStore(subscribe, hover.getVersion, hover.getVersion);
+  const { hovering } = useSyncExternalStore(subscribe, hover.getSnapshot, hover.getSnapshot);
   const deadline = previous?.deadline ?? null;
   const elapsedDeadline = useDeadlinePassed(deadline) ? deadline : null;
-  const next = observeOrder(previous, groups, hover, resetKey, elapsedDeadline);
+  const next = observeOrder(previous, groups, hovering, resetKey, elapsedDeadline);
   if (next !== previous) setPrevious(next);
   return next.groups;
 }

@@ -86,6 +86,13 @@ describe("settleSidebarOrder", () => {
     ]);
   });
 
+  it("promotes past a stale predecessor even when its immediate neighbor ranks higher", () => {
+    const initial = update(null, [a, b, c], 0);
+    const held = update(initial, [b, c, a], 100, true);
+    const promoted = update(held, [b, row("c", { urgent: true }), a], 200, true);
+    expect(keys(promoted)).toEqual(["c", "a", "b"]);
+  });
+
   it("inserts new rows at their target index and removes missing rows immediately", () => {
     const initial = update(null, [a, b, c], 0);
     expect(keys(update(initial, [b, row("d"), a], 100, true))).toEqual(["a", "d", "b"]);

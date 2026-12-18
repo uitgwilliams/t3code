@@ -84,15 +84,12 @@ function settleGroup(
   const ranks = new Map(target.map((row, rank) => [row.key, rank]));
   for (const row of promoted) {
     const rank = ranks.get(row.key)!;
-    let position = displayed.findIndex((other) => other.key === row.key);
-    displayed[position] = { ...row, inactive: false };
-    while (position > 0 && (ranks.get(displayed[position - 1]!.key) ?? Infinity) > rank) {
-      [displayed[position - 1], displayed[position]] = [
-        displayed[position]!,
-        displayed[position - 1]!,
-      ];
-      position--;
-    }
+    const position = displayed.findIndex((other) => other.key === row.key);
+    const destination = displayed.findIndex(
+      (other, index) => index < position && ranks.get(other.key)! > rank,
+    );
+    displayed.splice(position, 1);
+    displayed.splice(destination === -1 ? position : destination, 0, { ...row, inactive: false });
   }
 
   return { displayed, target, stableSince };

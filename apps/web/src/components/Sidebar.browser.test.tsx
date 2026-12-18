@@ -845,15 +845,15 @@ describe("sidebar settled pagination", () => {
     const moreButton = screen.getByRole("button", { name: /^Show \d+ more$/ });
 
     await expect.element(moreButton).toBeInTheDocument();
-    expect(settledRows()).toBe(10);
+    await vi.waitFor(() => expect(settledRows()).toBe(10));
 
     failing = true;
     await act(() => (moreButton.element() as HTMLButtonElement).click());
     await expect.element(retryButton).toBeInTheDocument();
-    expect(settledRows()).toBe(10);
+    await vi.waitFor(() => expect(settledRows()).toBe(10));
     await act(() => (retryButton.element() as HTMLButtonElement).click());
     await expect.element(moreButton).toBeInTheDocument();
-    expect(settledRows()).toBe(35);
+    await vi.waitFor(() => expect(settledRows()).toBe(35));
   });
 });
 
@@ -7072,6 +7072,17 @@ describe("sidebar list hover", () => {
       vi.advanceTimersByTime(10_000);
     });
     await expect.element(screen.getByTestId("order")).toHaveTextContent("ba");
+
+    await screen.rerender(<Content reversed={false} />);
+    await act(() => {
+      hover.set(true);
+      vi.advanceTimersByTime(10_000);
+    });
+    await expect.element(screen.getByTestId("order")).toHaveTextContent("ba");
+    await act(() => {
+      hover.set(false);
+    });
+    await expect.element(screen.getByTestId("order")).toHaveTextContent("ab");
   });
 
   it("tracks only the list, avoids parent renders, and clears on hide or unmount", async () => {

@@ -2,14 +2,13 @@ import { useEffect, type ComponentProps } from "react";
 import { SidebarGroup, useSidebarVisibility } from "../ui/sidebar";
 
 export function createSidebarListHover() {
-  let hovering = false;
-  let version = 0;
+  let snapshot = { hovering: false };
   const listeners = new Set<() => void>();
   return {
     get hovering() {
-      return hovering;
+      return snapshot.hovering;
     },
-    getVersion: () => version,
+    getSnapshot: () => snapshot,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => {
@@ -17,10 +16,9 @@ export function createSidebarListHover() {
       };
     },
     set: (next: boolean) => {
-      if (hovering === next) return;
-      hovering = next;
+      if (snapshot.hovering === next) return;
+      snapshot = { hovering: next };
       if (!next) {
-        version++;
         listeners.forEach((listener) => listener());
       }
     },
