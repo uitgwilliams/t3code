@@ -7,6 +7,7 @@ export * from "./background.ts";
 export * from "./acpRegistry.ts";
 export * from "./auth.ts";
 export * from "./environment.ts";
+export * from "./operations/index.ts";
 export * from "./roleRouting.ts";
 export * from "./environmentHttp.ts";
 export * from "./relayClient.ts";

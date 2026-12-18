@@ -1,0 +1,54 @@
+import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
+import { expect, it } from "vite-plus/test";
+
+import {
+  ExecutionEnvironmentCapabilities,
+  ExecutionEnvironmentDescriptor,
+} from "../environment.ts";
+import { OperationsSourceId } from "./common.ts";
+
+const decodeLegacyDescriptor = Schema.decodeUnknownSync(
+  Schema.Struct({
+    ...ExecutionEnvironmentDescriptor.fields,
+    capabilities: Schema.Struct(
+      Struct.omit(ExecutionEnvironmentCapabilities.fields, ["operations"]),
+    ),
+  }),
+);
+const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
+
+it("keeps the source roster closed and environment advertisements additive", () => {
+  expect(OperationsSourceId.literals).toEqual([
+    "t3_projections",
+    "t3_linked_prs",
+    "uit_lead_boards",
+    "github_actions_ci",
+    "router_feed",
+    "merge_gate",
+    "release_receipts",
+    "t3_provider_quota",
+  ]);
+  const oldWireValue = {
+    environmentId: "fixture",
+    label: "Fixture",
+    platform: { os: "linux", arch: "x64" },
+    serverVersion: "0.1.0",
+    capabilities: { repositoryIdentity: false },
+  };
+  const newWireValue = {
+    ...oldWireValue,
+    capabilities: {
+      ...oldWireValue.capabilities,
+      operations: {
+        read: true,
+        views: ["overview", "future-view"],
+        hostSourcesConfigured: false,
+        hostSourcesAvailable: [],
+      },
+    },
+  };
+  expect(decodeLegacyDescriptor(newWireValue)).toEqual(oldWireValue);
+  expect(decodeDescriptor(oldWireValue)).toEqual(oldWireValue);
+  expect(decodeDescriptor(newWireValue).capabilities.operations?.views).toEqual(["overview"]);
+});
