@@ -14,6 +14,7 @@ import {
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadSendInput,
   OrchestratorMcpThreadSendResult,
+  OrchestratorMcpThreadReadInput,
   OrchestratorMcpThreadReadResult,
   ProjectId,
   ProviderDriverKind,
@@ -92,10 +93,16 @@ const legacySendToolkit = Toolkit.make(
   OrchestratorToolkit.tools.t3_thread_send.setParameters(
     OrchestratorMcpThreadSendInput.mapFields(({ logicalRequestId: _, ...fields }) => fields),
   ),
+  OrchestratorToolkit.tools.t3_thread_read.setParameters(
+    OrchestratorMcpThreadReadInput.mapFields(({ messageId: _, ...fields }) => fields),
+  ),
 );
 const layerLegacySend = McpHttpServer.toolkitRegistration(
   legacySendToolkit,
   McpToolAccess.toLayer(legacySendToolkit, {
+    t3_thread_read: McpToolAccess.readsHistory(() =>
+      Effect.die("A receipt lookup must never invoke the legacy history handler."),
+    ),
     t3_thread_send: McpToolAccess.writesThreads(
       (input) => [input.threadId],
       (input) =>
@@ -205,6 +212,24 @@ it.effect.each(["current", "legacy"] as const)(
           const dispatched = yield* Ref.get(sends);
           expect(dispatched).toHaveLength(version === "legacy" ? 3 : 2);
           if (version === "legacy") expect(dispatched[1]).toEqual(dispatched[0]);
+
+          const read = service.call(
+            logicalSendCaller("thread:logical-send-before"),
+            OrchestratorToolkit.tools.t3_thread_read,
+            logicalSendDestination.environmentId,
+            { threadId: logicalSendThreadId, messageId: first.messageId },
+          );
+          if (version === "legacy") {
+            const refusal = yield* Effect.flip(read);
+            expect(refusal.code).toBe("invalid_request");
+            expect(refusal.message).toContain('Unknown argument "messageId"');
+          } else {
+            expect(yield* read).toMatchObject({
+              threadId: logicalSendThreadId,
+              messageId: first.messageId,
+              receipt: null,
+            });
+          }
         }).pipe(Effect.provide(forwarding));
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -783,12 +808,15 @@ describe("orchestrator MCP toolkit", () => {
             ),
           );
 
-        const queuedFollowupCall = yield* invoke("t3_thread_send", {
+        const queuedFollowupInput = {
           threadId: localChild(delegated.childThreadId),
           message: queuedFollowupPrompt,
           mode: "queue",
-          clientRequestId: "delegated-child-replay-queued-1",
-        });
+          logicalRequestId: "delegated-child-replay-queued-1",
+        };
+        const queuedFollowupCall = yield* invoke("t3_thread_send", queuedFollowupInput);
+        const queuedFollowupRetry = yield* invoke("t3_thread_send", queuedFollowupInput);
+        expect(queuedFollowupRetry.structuredContent).toEqual(queuedFollowupCall.structuredContent);
         const queuedFollowup = yield* decodeThreadSendResult(
           queuedFollowupCall.structuredContent,
         ).pipe(Effect.orDie);
@@ -1071,6 +1099,41 @@ describe("orchestrator MCP toolkit", () => {
         );
         expect(pendingWorkReads).toHaveLength(2);
         expect(pendingWorkReads[1]).toBe(pendingWorkReads[0]);
+        const receiptInput = {
+          threadId: localChild(delegated.childThreadId),
+          messageId: queuedFollowup.messageId,
+        };
+        const receiptRead = yield* invoke("t3_thread_read", receiptInput);
+        expect(receiptRead.isError).not.toBe(true);
+        expect(receiptRead.structuredContent).toMatchObject({
+          threadId: receiptInput.threadId,
+          messageId: receiptInput.messageId,
+          receipt: {
+            state: "committed",
+            consumption: "unknown",
+            payloadDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+            senderThreadId: parentThreadId,
+          },
+        });
+        expect(receiptRead.structuredContent).not.toHaveProperty("items");
+        expect(JSON.stringify(receiptRead.structuredContent)).not.toContain(queuedFollowupPrompt);
+        const afterReceipt = yield* orchestrator.getThreadProjection(parentThreadId);
+        expect(
+          afterReceipt.subagents.find((task) => task.id === queuedFollowup.taskId)
+            ?.completionDelivery?.state,
+        ).toBe("claimed");
+        const missingInput = { ...receiptInput, messageId: "message:unknown" };
+        const missing = yield* invoke("t3_thread_read", missingInput);
+        expect(missing.structuredContent).toMatchObject({
+          ...missingInput,
+          receipt: null,
+          note: expect.stringContaining("send may have happened"),
+        });
+        const deniedScope = { ...invocation, capabilities: new Set<never>() };
+        const denied = yield* invoke("t3_thread_read", receiptInput, deniedScope);
+        const deniedMissing = yield* invoke("t3_thread_read", missingInput, deniedScope);
+        expect(denied.isError).toBe(true);
+        expect(denied.content).toEqual(deniedMissing.content);
         const parentlessRead = yield* invoke(
           "t3_thread_read",
           {

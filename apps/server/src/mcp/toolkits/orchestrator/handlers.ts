@@ -280,6 +280,12 @@ const handlers = {
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        if (input.messageId !== undefined) {
+          return yield* service.readThreadReceipt(scope, {
+            threadId: input.threadId,
+            messageId: input.messageId,
+          });
+        }
         return yield* service.readThread(
           scope,
           input.detail === "full"
@@ -288,10 +294,19 @@ const handlers = {
         );
       }),
     ),
-    (_input, _environmentId, read) =>
-      Effect.map(groupsHidden, (hidden) =>
-        hidden ? { ...read, thread: withoutGroup(read.thread) } : read,
-      ),
+    (input, _environmentId, read) => {
+      if (input.messageId !== undefined && !("receipt" in read)) {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "The linked environment did not return a send receipt result.",
+          }),
+        );
+      }
+      return Effect.map(groupsHidden, (hidden) =>
+        hidden && "thread" in read ? { ...read, thread: withoutGroup(read.thread) } : read,
+      );
+    },
   ),
   t3_thread_update: McpToolAccess.writesThreads(
     (input) => [input.threadId],

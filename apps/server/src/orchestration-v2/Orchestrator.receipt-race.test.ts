@@ -31,6 +31,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerConfig from "../config.ts";
 import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
@@ -788,4 +789,71 @@ it.effect.each(["verified", "unverified"] as const)(
         ),
       ),
     ),
+);
+
+it.effect(
+  "send receipts roll back with the message, deduplicate retries and disappear on thread deletion",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:send-receipt");
+      const messageId = MessageId.make("message:send-receipt");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("command:create-for-send-receipt"),
+        threadId,
+        projectId: ProjectId.make("project:receipt-race"),
+        title: "Receipt target",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const send = orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:send-with-receipt"),
+        threadId,
+        messageId,
+        text: "yes",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        recordSendReceipt: true,
+      });
+      const receipts = sql`SELECT * FROM g3_thread_send_receipts WHERE thread_id = ${threadId}`;
+      const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+      yield* sql`
+      CREATE TRIGGER abort_send_receipt AFTER INSERT ON g3_thread_send_receipts
+      BEGIN SELECT RAISE(ABORT, 'send receipt commit failed'); END
+    `;
+      yield* send.pipe(Effect.flip);
+      assert.deepEqual(yield* receipts, []);
+      assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+      assert.deepEqual((yield* orchestrator.getThreadProjection(threadId)).messages, []);
+      yield* sql`DROP TRIGGER abort_send_receipt`;
+
+      const committed = yield* send;
+      const messageEvent = committed.storedEvents.find(
+        ({ event }) => event.type === "message.updated",
+      );
+      assert.isDefined(messageEvent);
+      assert.isTrue((yield* send).replayed);
+      const rows = yield* receipts;
+      assert.lengthOf(rows, 1);
+      assert.include(rows[0], { message_id: messageId, event_sequence: messageEvent!.sequence });
+      assert.notInclude(JSON.stringify(rows), '"yes"');
+
+      yield* orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("command:delete-send-receipt-target"),
+        threadId,
+      });
+      assert.deepEqual(yield* receipts, []);
+    }).pipe(Effect.provide(layerTest)),
 );

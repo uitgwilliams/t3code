@@ -1,5 +1,6 @@
 import {
   CommandId,
+  type MessageId,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
@@ -39,6 +40,7 @@ import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventS
 import { projectStoredEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 
+import * as ThreadSendReceipts from "../persistence/ThreadSendReceipts.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
@@ -289,6 +291,7 @@ export interface EventSinkV2Shape {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly commandType: string;
+    readonly sendMessageId?: MessageId;
     readonly switchFence?: SwitchFenceCommit;
     readonly acceptedAt: DateTime.Utc;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -1121,6 +1124,29 @@ const layerBase: Layer.Layer<
             );
           }
           const outcomes = yield* applyStoredEvents(storedEvents);
+          if (input.sendMessageId !== undefined) {
+            const message = storedEvents.find(
+              ({ event }) =>
+                event.type === "message.updated" &&
+                event.threadId === input.threadId &&
+                event.payload.id === input.sendMessageId &&
+                event.payload.role === "user",
+            );
+            if (message?.event.type !== "message.updated") {
+              return yield* Effect.die("A thread send must commit its user message.");
+            }
+            yield* ThreadSendReceipts.record({
+              commandId: input.commandId,
+              eventSequence: message.sequence,
+              message: message.event.payload,
+              acceptedAt: input.acceptedAt,
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          }
+          for (const { event } of storedEvents) {
+            if (event.type === "thread.deleted") {
+              yield* sql`DELETE FROM g3_thread_send_receipts WHERE thread_id = ${event.threadId}`;
+            }
+          }
           const cancelledEffectIds =
             input.cancelUnsettledEffects === undefined
               ? []

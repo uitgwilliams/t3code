@@ -5,6 +5,7 @@ import * as Struct from "effect/Struct";
 
 import { AuthMcpClientAccess } from "./auth.ts";
 import {
+  CommandId,
   ContextTransferId,
   EnvironmentId,
   GitRefName,
@@ -636,6 +637,9 @@ export const OrchestratorMcpThreadReadInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   detail: OrchestratorMcpResponseDetail,
   threadId: ThreadId,
+  messageId: Schema.optional(MessageId).annotate({
+    description: "Exact messageId returned by t3_thread_send. Reads only its receipt.",
+  }),
   itemId: Schema.optional(TurnItemId),
   textOffset: Schema.optional(NonNegativeInt),
   view: Schema.optional(Schema.Literals(["messages", "activity"])),
@@ -749,6 +753,28 @@ export const OrchestratorMcpThreadReadResult = Schema.Struct({
   note: Schema.optional(Schema.String),
 });
 export type OrchestratorMcpThreadReadResult = typeof OrchestratorMcpThreadReadResult.Type;
+
+export const OrchestratorMcpThreadSendReceipt = Schema.Struct({
+  state: Schema.Literals(["committed", "delivered", "failed", "unknown"]),
+  consumption: Schema.Literal("unknown"),
+  commandId: CommandId,
+  eventSequence: NonNegativeInt,
+  senderThreadId: Schema.NullOr(ThreadId),
+  senderEnvironmentId: Schema.NullOr(EnvironmentId),
+  payloadDigest: Schema.String,
+  acceptedAt: IsoDateTime,
+  committedAt: IsoDateTime,
+});
+export type OrchestratorMcpThreadSendReceipt = typeof OrchestratorMcpThreadSendReceipt.Type;
+
+export const OrchestratorMcpThreadReceiptReadResult = Schema.Struct({
+  threadId: ThreadId,
+  messageId: MessageId,
+  receipt: Schema.NullOr(OrchestratorMcpThreadSendReceipt),
+  note: Schema.String,
+});
+export type OrchestratorMcpThreadReceiptReadResult =
+  typeof OrchestratorMcpThreadReceiptReadResult.Type;
 
 export const OrchestratorMcpThreadSendInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,

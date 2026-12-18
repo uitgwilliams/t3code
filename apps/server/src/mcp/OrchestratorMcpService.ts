@@ -52,6 +52,7 @@ import {
   type OrchestratorMcpThreadListResult,
   type OrchestratorMcpThreadReadInput,
   type OrchestratorMcpThreadReadResult,
+  type OrchestratorMcpThreadReceiptReadResult,
   type OrchestratorMcpThreadRun,
   type OrchestratorMcpThreadSendInput,
   OrchestratorMcpThreadSendResult,
@@ -101,6 +102,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as ThreadSendReceipts from "../persistence/ThreadSendReceipts.ts";
 
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -296,6 +298,10 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadReadInput,
   ) => Effect.Effect<OrchestratorMcpThreadReadResult, OrchestratorMcpFailure>;
+  readonly readThreadReceipt: (
+    scope: McpInvocationScope,
+    input: { readonly threadId: ThreadId; readonly messageId: MessageId },
+  ) => Effect.Effect<OrchestratorMcpThreadReceiptReadResult, OrchestratorMcpFailure>;
   readonly sendToThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadSendInput,
@@ -1831,30 +1837,37 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const loadReadableThreadShell = Effect.fn("OrchestratorMcpService.loadReadableThreadShell")(
+    function* (scope: McpInvocationScope, threadId: ThreadId) {
+      const { parent } = yield* loadCaller(scope, []);
+      const exactShell = yield* threadManagement
+        .getThreadShell(threadId)
+        .pipe(Effect.mapError(threadManagementFailure));
+      const candidate = exactShell === null ? readableDelegatedTaskId(threadId) : null;
+      const shell =
+        candidate === null
+          ? exactShell
+          : yield* threadManagement
+              .getThreadShell(candidate)
+              .pipe(Effect.mapError(threadManagementFailure));
+      if (shell === null || shell.deletedAt !== null) {
+        return yield* threadNotFound(
+          threadManagement,
+          scope,
+          threadId,
+          `Thread ${threadId} is no longer available.`,
+        );
+      }
+      return { parent, shell };
+    },
+  );
+
   const loadReadableThread = Effect.fn("OrchestratorMcpService.loadReadableThread")(function* (
     scope: McpInvocationScope,
     threadId: ThreadId,
     runLimit: number,
   ) {
-    const { parent } = yield* loadCaller(scope, []);
-    const exactShell = yield* threadManagement
-      .getThreadShell(threadId)
-      .pipe(Effect.mapError(threadManagementFailure));
-    const candidate = exactShell === null ? readableDelegatedTaskId(threadId) : null;
-    const shell =
-      candidate === null
-        ? exactShell
-        : yield* threadManagement
-            .getThreadShell(candidate)
-            .pipe(Effect.mapError(threadManagementFailure));
-    if (shell === null || shell.deletedAt !== null) {
-      return yield* threadNotFound(
-        threadManagement,
-        scope,
-        threadId,
-        `Thread ${threadId} is no longer available.`,
-      );
-    }
+    const { parent, shell } = yield* loadReadableThreadShell(scope, threadId);
     const input = { projectId: shell.projectId, threadId: shell.id };
     // Acknowledging a caller's child-task result matches it against every run and transfer.
     if (
@@ -4187,6 +4200,24 @@ const make = Effect.gen(function* () {
         total,
       } satisfies OrchestratorMcpThreadListResult;
     }),
+    readThreadReceipt: Effect.fn("OrchestratorMcpService.readThreadReceipt")(
+      function* (scope, input) {
+        const { shell } = yield* loadReadableThreadShell(scope, input.threadId);
+        const receipt = yield* ThreadSendReceipts.get(shell.id, input.messageId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError(() => failure("orchestration_error", "Unable to read the send receipt.")),
+        );
+        return {
+          threadId: shell.id,
+          messageId: input.messageId,
+          receipt,
+          note:
+            receipt === null
+              ? "No receipt is available. The send may have happened."
+              : "The send was committed. Delivery and consumption are unconfirmed.",
+        };
+      },
+    ),
     readThread: Effect.fn("OrchestratorMcpService.readThread")(function* (scope, input) {
       const requestedRunLimit =
         input.runLimit ??
@@ -4367,6 +4398,7 @@ const make = Effect.gen(function* () {
               ? { linkedSender: scope.client.senderThread }
               : {}),
             messageId,
+            recordSendReceipt: true,
             text: input.message,
             attachments: [],
             mode,
