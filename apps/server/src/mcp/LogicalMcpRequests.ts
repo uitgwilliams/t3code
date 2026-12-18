@@ -33,13 +33,13 @@ interface ReceiptPolicy<A> {
 export class LogicalMcpRequests extends Context.Service<
   LogicalMcpRequests,
   {
-    readonly run: <A, I>(
+    readonly run: <A, I, R>(
       scope: ReadonlyArray<string>,
       content: unknown,
       result: Schema.Codec<A, I>,
-      execute: (key: string, replay: boolean) => Effect.Effect<A, OrchestratorMcpFailure>,
+      execute: (key: string, replay: boolean) => Effect.Effect<A, OrchestratorMcpFailure, R>,
       policy?: ReceiptPolicy<A>,
-    ) => Effect.Effect<A, OrchestratorMcpFailure>;
+    ) => Effect.Effect<A, OrchestratorMcpFailure, R>;
   }
 >()("t3/mcp/LogicalMcpRequests") {}
 
@@ -55,11 +55,11 @@ const make = Effect.gen(function* () {
   const crypto = yield* Digest.Digest;
   const locks = yield* KeyedLock.make<string>();
 
-  const run = Effect.fn("LogicalMcpRequests.run")(function* <A, I>(
+  const run = Effect.fn("LogicalMcpRequests.run")(function* <A, I, R>(
     scope: ReadonlyArray<string>,
     content: unknown,
     result: Schema.Codec<A, I>,
-    execute: (key: string, replay: boolean) => Effect.Effect<A, OrchestratorMcpFailure>,
+    execute: (key: string, replay: boolean) => Effect.Effect<A, OrchestratorMcpFailure, R>,
     policy?: ReceiptPolicy<A>,
   ) {
     const requestScope = yield* encodeScope(scope).pipe(Effect.mapError(storageFailure));

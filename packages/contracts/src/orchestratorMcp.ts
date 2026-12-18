@@ -70,7 +70,7 @@ export const OrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Schema
   )
   .annotate({ description: "Reuse it to retry the same call. A new call gets a new key." });
 
-const OrchestratorMcpLogicalRequestId = Schema.optional(
+export const OrchestratorMcpLogicalRequestId = Schema.optional(
   TrimmedNonEmptyString.check(Schema.isMaxLength(256)).check(
     Schema.makeFilter((value) =>
       hasOnlyPairedSurrogates(value)

@@ -54,6 +54,7 @@ import {
   refuseAgentModePick,
   resolveRuntimeMode,
 } from "../../delegatedTaskModes.ts";
+import * as LogicalMcpRequests from "../../LogicalMcpRequests.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
@@ -66,6 +67,7 @@ import {
   newCommandId,
   readCaller,
   resolveProjectId,
+  type Caller,
   unavailable,
 } from "../../threadAccess.ts";
 import { ThreadToolkit } from "../thread/tools.ts";
@@ -339,20 +341,45 @@ const notifyWhenLaunchEnds = Effect.fn("mcp.notifyWhenLaunchEnds")(
   (effect) => effect.pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
 );
 
+const getLaunchProject = (projectId: ProjectId) =>
+  Project.ProjectService.pipe(
+    Effect.flatMap((projects) => projects.getById(projectId)),
+    Effect.mapError(unavailable),
+    Effect.flatMap(
+      Option.match({
+        onNone: () =>
+          Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "The project was not found.",
+            }),
+          ),
+        onSome: Effect.succeed,
+      }),
+    ),
+  );
+
+type LaunchInput = Tool.Parameters<typeof ProjectToolkit.tools.t3_thread_launch>;
+
+const requiresExistingLaunchProject = new OrchestratorMcpFailure({
+  code: "invalid_request",
+  message: "logicalRequestId requires an existing project destination.",
+});
+
 const launchesThread = McpToolAccess.startsThreads(
-  (input: Tool.Parameters<typeof ProjectToolkit.tools.t3_thread_launch>) => input,
-  (input, { runtimeMode, interactionMode, linkOrigin }) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const context = yield* readCaller();
-      const { caller } = context;
-      // A retry with the same key replays the first launch: the ids derive
-      // from the caller and the key, and the launch service replays a
-      // command it already accepted.
+  (input: LaunchInput) => input,
+  (input, { runtimeMode, interactionMode, linkOrigin }) => {
+    const launchThread = Effect.fn("mcp.launchThread")(function* (
+      context: Caller,
+      logical?: { readonly key: string; readonly project: ProjectRecord },
+    ) {
+      const { scope, caller } = context;
       const commandId =
-        input.clientRequestId === undefined
-          ? yield* newCommandId()
-          : yield* launchCommandId(scope.requestNamespace, input.clientRequestId);
+        logical !== undefined
+          ? yield* launchCommandId("logical-mcp", logical.key)
+          : input.clientRequestId === undefined
+            ? yield* newCommandId()
+            : yield* launchCommandId(scope.requestNamespace, input.clientRequestId);
       const threadId = ThreadId.make(commandId);
       const messageId = MessageId.make(commandId);
       const attachments = input.attachments ?? [];
@@ -388,23 +415,25 @@ const launchesThread = McpToolAccess.startsThreads(
             "scratch:true picks its own project and folder; omit projectId and workspaceStrategy.",
         });
       const projectId =
-        input.scratch === true
-          ? (yield* ManagedProjectFolders.ManagedProjectFolders.pipe(
-              Effect.flatMap((folders) => folders.ensureScratchProject),
-              Effect.mapError(
-                (error) =>
-                  new OrchestratorMcpFailure({
-                    code: "orchestration_error",
-                    message: error.message,
-                  }),
-              ),
-            )).projectId
-          : yield* resolveProjectId(context, input.projectId);
+        logical !== undefined
+          ? logical.project.id
+          : input.scratch === true
+            ? (yield* ManagedProjectFolders.ManagedProjectFolders.pipe(
+                Effect.flatMap((folders) => folders.ensureScratchProject),
+                Effect.mapError(
+                  (error) =>
+                    new OrchestratorMcpFailure({
+                      code: "orchestration_error",
+                      message: error.message,
+                    }),
+                ),
+              )).projectId
+            : yield* resolveProjectId(context, input.projectId);
       // A retry of an accepted launch replays it: it keeps the model it started
       // with and skips the checks only a new launch needs, which the project
       // may no longer pass, such as a base branch deleted since.
       const launched =
-        input.clientRequestId === undefined
+        logical === undefined && input.clientRequestId === undefined
           ? null
           : yield* context.threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
       const launchedModel =
@@ -418,22 +447,7 @@ const launchesThread = McpToolAccess.startsThreads(
       const project =
         replaying && input.workspaceStrategy?.type !== "existing_worktree"
           ? undefined
-          : yield* Project.ProjectService.pipe(
-              Effect.flatMap((projects) => projects.getById(projectId)),
-              Effect.mapError(unavailable),
-              Effect.flatMap(
-                Option.match({
-                  onNone: () =>
-                    Effect.fail(
-                      new OrchestratorMcpFailure({
-                        code: "invalid_request",
-                        message: "The project was not found.",
-                      }),
-                    ),
-                  onSome: Effect.succeed,
-                }),
-              ),
-            );
+          : (logical?.project ?? (yield* getLaunchProject(projectId)));
       const workspaceStrategy =
         project !== undefined && input.workspaceStrategy?.type === "existing_worktree"
           ? {
@@ -677,7 +691,47 @@ const launchesThread = McpToolAccess.startsThreads(
         runId: run?.id ?? null,
         status: run?.status ?? null,
       };
-    }),
+    });
+    return Effect.gen(function* () {
+      const context = yield* readCaller();
+      const {
+        logicalRequestId,
+        clientRequestId: _clientRequestId,
+        environmentId: _environmentId,
+        projectId: requestedProjectId,
+        scratch,
+        attachments,
+        ...content
+      } = input;
+      if (logicalRequestId === undefined) return yield* launchThread(context);
+      const projectId = requestedProjectId ?? context.caller?.projectId;
+      if (scratch === true || projectId === undefined) return yield* requiresExistingLaunchProject;
+      if (attachments !== undefined && attachments.length > 0)
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "logicalRequestId does not support launch attachments.",
+        });
+
+      const project = yield* getLaunchProject(projectId);
+      const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
+      if (yield* folders.isScratchProject(projectId)) return yield* requiresExistingLaunchProject;
+
+      const { scope } = context;
+      const logicalRequests = yield* LogicalMcpRequests.LogicalMcpRequests;
+      return yield* logicalRequests.run(
+        [
+          scope.environmentId,
+          projectId,
+          "thread-launch",
+          ...McpInvocationContext.logicalRequestOwner(scope),
+          logicalRequestId,
+        ],
+        content,
+        ProjectToolkit.tools.t3_thread_launch.successSchema,
+        (key) => launchThread(context, { key, project }),
+      );
+    });
+  },
   // The launched thread carries the caller's link, if it has one.
   "stamped",
 );

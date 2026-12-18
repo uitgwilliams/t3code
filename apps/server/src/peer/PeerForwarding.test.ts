@@ -252,7 +252,10 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
       Layer.provide(boxLaunches(seen)),
       Layer.provide(
-        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/projects" }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          namedProjectsRoot: "/projects",
+          isScratchProject: () => Effect.succeed(false),
+        }),
       ),
       Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
       Layer.provide(boxProjects(seen)),
@@ -314,7 +317,10 @@ const makeLaptop = Effect.gen(function* () {
     Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
     Layer.provide(Layer.mock(ThreadLaunch.ThreadLaunchService)({})),
     Layer.provide(
-      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/projects" }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: "/projects",
+        isScratchProject: () => Effect.succeed(false),
+      }),
     ),
     Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
     Layer.provide(Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({})),
@@ -404,13 +410,18 @@ const makeLaptop = Effect.gen(function* () {
         ),
         Effect.provideService(McpSchema.McpServerClient, mcpClient),
       );
-  const callAsClient = (name: string, args: Record<string, unknown>) =>
+  const callAsClient = (
+    name: string,
+    args: Record<string, unknown>,
+    sessionId = "session-1",
+    access: "read-only" | "full-access" = "read-only",
+  ) =>
     server.callTool({ name, arguments: args }).pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, {
         ...scopeOf("outside-client"),
-        requestNamespace: "client:session-1",
+        requestNamespace: `client:${sessionId}`,
         thread: undefined,
-        client: { sessionId: "session-1", label: "claude.ai", access: "read-only" },
+        client: { sessionId, label: "claude.ai", access },
       }),
       Effect.provideService(McpSchema.McpServerClient, mcpClient),
     );
@@ -677,6 +688,30 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
       expect(failureOf(withUpload)).toMatchObject({ code: "invalid_request" });
       expect(yield* Ref.get(b.bearers)).toEqual([]);
       expect((yield* Ref.get(seen)).launches).toHaveLength(2);
+
+      const logicalLaunch = (sessionId: string, clientRequestId: string) =>
+        a.callAsClient(
+          "t3_thread_launch",
+          {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+            title: "Run the suite there",
+            modelSelection: codex,
+            message: "Run the suite.",
+            logicalRequestId: "shared-key",
+            clientRequestId,
+          },
+          sessionId,
+          "full-access",
+        );
+      const logicalFirst = yield* logicalLaunch("session-1", "transport-1");
+      const logicalRetry = yield* logicalLaunch("session-1", "transport-2");
+      const logicalOther = yield* logicalLaunch("session-2", "transport-1");
+      expect(failureOf(logicalFirst)).toBeUndefined();
+      expect(logicalRetry.structuredContent).toEqual(logicalFirst.structuredContent);
+      expect(failureOf(logicalOther)).toBeUndefined();
+      expect(logicalOther.structuredContent).not.toEqual(logicalFirst.structuredContent);
+      expect((yield* Ref.get(seen)).launches).toHaveLength(4);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

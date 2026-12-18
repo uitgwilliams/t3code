@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   EnvironmentId,
   NonNegativeInt,
   Project as ProjectRecord,
@@ -25,6 +26,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
@@ -38,8 +41,10 @@ import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
+import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
+import * as LogicalMcpRequests from "../../LogicalMcpRequests.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ProjectHandlers from "./handlers.ts";
@@ -210,6 +215,9 @@ const clientLaunchHarness = (input: {
     }),
     DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer)),
   ).pipe(
+    Layer.provideMerge(
+      LogicalMcpRequests.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+    ),
     Layer.provideMerge(GitVcsDriver.layer),
     Layer.provideMerge(VcsProcess.layer),
     Layer.provideMerge(
@@ -221,6 +229,132 @@ const clientLaunchHarness = (input: {
   );
   return { projectId, modelSelection, projectDefaults, dependencies: layerDependencies };
 };
+
+it.effect("launches replay by logical owner, project and request content", () => {
+  const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+  const { projectId, dependencies } = clientLaunchHarness({
+    runtimeModeCeiling: "full-access",
+    launched,
+  });
+
+  return Effect.gen(function* () {
+    const scope = yield* McpInvocationContext.McpInvocationContext;
+    const toolkit = yield* ProjectToolkit;
+    const launch = Effect.fn("test.launch")(function* (
+      input: Parameters<typeof toolkit.handle<"t3_thread_launch">>[1],
+    ) {
+      const result = yield* toolkit
+        .handle("t3_thread_launch", input)
+        .pipe(Stream.unwrap, Stream.runCollect);
+      return result.at(-1)?.result;
+    });
+    const input = { title: "Fix", projectId, message: "Fix the bug", logicalRequestId: "launch" };
+    const [first, replay] = yield* Effect.all(
+      [
+        launch({ ...input, clientRequestId: "first-transport" }),
+        launch({ ...input, clientRequestId: "second-transport" }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...scope,
+            requestNamespace: "client:new-transport",
+          }),
+        ),
+      ],
+      { concurrency: 2 },
+    );
+    expect(first).toMatchObject({ threadId: launched[0]?.threadId });
+    expect(replay).toEqual(first);
+    expect(launched).toHaveLength(1);
+
+    expect(yield* launch({ ...input, message: "A different request" })).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("different request content"),
+    });
+    expect(launched).toHaveLength(1);
+
+    const other = yield* launch(input).pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, {
+        ...scope,
+        client: { access: "full-access", label: "Other client", sessionId: "session-2" },
+      }),
+    );
+    expect(other).toMatchObject({ threadId: launched[1]?.threadId });
+    expect(other).not.toEqual(first);
+    expect(launched).toHaveLength(2);
+
+    const legacy = { title: input.title, projectId, clientRequestId: "legacy" };
+    const legacyFirst = yield* launch(legacy);
+    expect(yield* launch({ ...legacy, message: "Changed legacy content" })).toEqual(legacyFirst);
+    expect(launched[3]?.commandId).toEqual(launched[2]?.commandId);
+
+    yield* TestClock.adjust("7 days");
+    const expired = yield* launch({ ...input, message: "After expiry" });
+    expect(expired).toMatchObject({ threadId: launched[4]?.threadId });
+    expect(expired).not.toEqual(first);
+
+    // The launch committed, but the process stopped before saving its MCP result.
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+    const recovered = yield* launch({ ...input, message: "After expiry" }).pipe(
+      Effect.provide(LogicalMcpRequests.layer),
+    );
+    expect(recovered).toEqual(expired);
+    expect(launched[5]?.commandId).toBe(launched[4]?.commandId);
+    expect(launched[5]?.initialMessage?.messageId).toBe(launched[4]?.initialMessage?.messageId);
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(dependencies),
+      ),
+    ),
+  );
+});
+
+it.effect("rejects logical launches without an existing destination or with attachments", () => {
+  const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+  const { projectId, dependencies } = clientLaunchHarness({
+    runtimeModeCeiling: "full-access",
+    launched,
+  });
+  return Effect.gen(function* () {
+    const toolkit = yield* ProjectToolkit;
+    const input = { title: "Fix", logicalRequestId: "launch" };
+    for (const [params, message] of [
+      [{ ...input, scratch: true }, /logicalRequestId.*existing project/],
+      [{ ...input }, /logicalRequestId.*existing project/],
+      [
+        {
+          ...input,
+          projectId,
+          attachments: [
+            {
+              type: "file" as const,
+              id: ChatAttachmentId.make("fixture"),
+              name: "notes.txt",
+              mimeType: "text/plain",
+              sizeBytes: 1,
+            },
+          ],
+        },
+        /logicalRequestId.*attachments/,
+      ],
+    ] as const) {
+      const result = yield* toolkit
+        .handle("t3_thread_launch", params)
+        .pipe(Stream.unwrap, Stream.runCollect);
+      expect.soft(result.at(-1)?.result).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringMatching(message),
+      });
+    }
+    expect(launched).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(dependencies),
+      ),
+    ),
+  );
+});
 
 it.effect(
   "a client launches with the project's default model and mode, capped at its ceiling",
