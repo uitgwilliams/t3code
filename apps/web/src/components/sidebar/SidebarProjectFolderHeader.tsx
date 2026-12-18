@@ -96,11 +96,11 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             contextMenuSourceOf(event),
           );
         }}
-        className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 text-left text-2xs font-semibold tracking-wider text-sidebar-muted-foreground uppercase outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-thread-move-over:bg-sidebar-row-hover data-thread-move-over:ring-1 data-thread-move-over:ring-inset data-thread-move-over:ring-primary/70 max-md:h-11 max-md:text-xs"
+        className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 text-left text-xs font-medium text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-thread-move-over:bg-sidebar-row-hover data-thread-move-over:ring-1 data-thread-move-over:ring-inset data-thread-move-over:ring-primary/70 max-md:h-11 max-md:text-sm"
       >
         <ChevronDownIcon
           aria-hidden
-          className={cn("size-2.75 shrink-0 text-secondary-label", collapsed && "-rotate-90")}
+          className={cn("size-3 shrink-0 text-secondary-label", collapsed && "-rotate-90")}
         />
         <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-1.5">
           {hostIcons}
@@ -113,7 +113,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
           </span>{" "}
           <span
             data-testid="sidebar-project-folder-count"
-            className="shrink-0 font-medium tracking-normal text-secondary-label tabular-nums"
+            className="shrink-0 font-normal text-secondary-label tabular-nums"
           >
             <span aria-hidden>{"·\u00a0"}</span>
             {allThreads.length}

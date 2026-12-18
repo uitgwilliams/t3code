@@ -115,9 +115,9 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     // No second-line subtitle copy ("2 threads · newest 12m").
     expect(button.textContent).not.toMatch(/threads?\s*·\s*newest/i);
     expect(button.textContent).not.toMatch(/\b2 threads\b/i);
-    // Section label height (28px on desktop) and uppercase styling.
+    // Section label height (28px on desktop) and sentence case styling.
     expect(button.getBoundingClientRect().height).toBeLessThanOrEqual(32);
-    expect(getComputedStyle(button).textTransform).toBe("uppercase");
+    expect(getComputedStyle(button).textTransform).toBe("none");
     // No folder icon on regular project folders.
     expect(button.querySelector(".lucide-folder")).toBeNull();
     // Local host icon is omitted.

@@ -137,7 +137,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
                 "min-w-0 truncate",
                 offline
                   ? "font-normal text-sidebar-muted-foreground"
-                  : "font-medium text-sidebar-foreground/72",
+                  : "font-normal text-sidebar-foreground/72",
               )}
             >
               {host.label}

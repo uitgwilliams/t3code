@@ -2004,7 +2004,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         ref={isRegeneratingTitle ? observeVisibleAnimation : undefined}
         data-aggregate-title
         className={cn(
-          "min-w-0 truncate text-start text-sm transition-opacity motion-reduce:transition-none",
+          "min-w-0 truncate text-start text-sm max-md:text-base transition-opacity motion-reduce:transition-none",
           isRegeneratingTitle
             ? "relative font-semibold text-muted-foreground"
             : isIdleLead

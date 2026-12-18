@@ -5439,8 +5439,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               <li
                                 key="threads-section-heading"
                                 className={cn(
-                                  "list-none px-2 pb-1 text-xs font-medium text-sidebar-muted-foreground",
-                                  pinnedThreads.length + pmThreads.length > 0 ? "pt-2.5" : "pt-1.5",
+                                  "list-none px-2 pb-0.5 max-md:pb-0 text-sm max-md:text-base font-semibold text-sidebar-muted-foreground",
+                                  pinnedThreads.length + pmThreads.length > 0
+                                    ? "pt-2 max-md:pt-1.5"
+                                    : "pt-1 max-md:pt-0.5",
                                 )}
                               >
                                 {gt({ context: "sidebar section" })`Threads`}
@@ -5515,7 +5517,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     type="button"
                                     aria-expanded={inactivePmExpanded}
                                     onClick={toggleInactivePm}
-                                    className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs font-semibold text-sidebar-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+                                    className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs max-md:text-sm font-medium text-sidebar-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
                                   >
                                     <ChevronDownIcon
                                       aria-hidden
@@ -5524,11 +5526,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                         !inactivePmExpanded && "-rotate-90",
                                       )}
                                     />
-                                    <span
-                                      style={{ letterSpacing: "0.06em" }}
-                                      className="min-w-0 flex-1 truncate uppercase"
-                                    >
-                                      {gt`Inactive · ${{ count: inactivePmThreads.length }}`}
+                                    <span className="flex min-w-0 flex-1 gap-1.5">
+                                      <span className="min-w-0 truncate">{gt({
+                                        context: "sidebar section",
+                                      })`Inactive`}</span>{" "}
+                                      <span className="shrink-0 font-normal text-secondary-label tabular-nums">
+                                        · {inactivePmThreads.length}
+                                      </span>
                                     </span>
                                     {!inactivePmExpanded && (
                                       <span className="shrink-0 font-normal tabular-nums">
@@ -5593,7 +5597,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               items.push(
                                 <li
                                   key="pinned-section-heading"
-                                  className="flex list-none items-center gap-1.5 px-2 pt-1.5 pb-1 text-xs font-medium text-sidebar-muted-foreground"
+                                  className="flex list-none items-center gap-1.5 px-2 pt-1 pb-0.5 max-md:pt-0.5 max-md:pb-0 text-sm max-md:text-base font-semibold text-sidebar-muted-foreground"
                                 >
                                   <ArrowLeftRightIcon aria-hidden className="size-3 shrink-0" />
                                   {transitioningLabel}
