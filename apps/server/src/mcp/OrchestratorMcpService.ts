@@ -2200,6 +2200,7 @@ const make = Effect.gen(function* () {
     acknowledgeTerminal = false,
     acknowledgementOperation = "task-status-acknowledge",
     reportReadState = false,
+    includeRunTimes = false,
   ): Effect.fn.Return<TaskStatusResult, OrchestratorMcpFailure> {
     yield* requireCapability(scope);
     const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
@@ -2370,6 +2371,15 @@ const make = Effect.gen(function* () {
       status,
       workState,
       hasPendingChildRuns: hasPendingChildRuns(childControls, childRun),
+      ...(includeRunTimes
+        ? {
+            runs: childControls.runs.map((run) => ({
+              runId: run.id,
+              startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
+              endedAt: run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
+            })),
+          }
+        : {}),
       providerInstanceId: modelSelection.instanceId,
       model: modelSelection.model,
       executedModel: executedModel ?? null,
@@ -3644,6 +3654,7 @@ const make = Effect.gen(function* () {
           true,
           "task-status-acknowledge",
           reportReadState,
+          true,
         );
       },
     ),

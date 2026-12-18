@@ -35,6 +35,7 @@ function compactTask(
     ...(result.next === undefined ? {} : { next: result.next }),
     ...(result.workState === "result_available" ? {} : { workState: result.workState }),
     ...(result.hasPendingChildRuns ? { hasPendingChildRuns: true } : {}),
+    ...(result.runs === undefined ? {} : { runs: result.runs }),
     ...(result.hasPendingQuestion ? { hasPendingQuestion: true } : {}),
     ...(result.pendingApproval === null ? {} : { pendingApproval: result.pendingApproval }),
     ...(result.waitTimedOut ? { waitTimedOut: true } : {}),

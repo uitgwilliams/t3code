@@ -314,7 +314,13 @@ describe("OrchestratorMcpService", () => {
             startedAt: DateTime.makeUnsafe("2026-10-03T10:00:00Z"),
             completedAt: DateTime.makeUnsafe("2026-10-03T10:05:00Z"),
           },
-          { id: RunId.make("run:mcp-restart-later"), ordinal: 2, status: "running" },
+          {
+            id: RunId.make("run:mcp-restart-later"),
+            ordinal: 2,
+            status: "running",
+            startedAt: DateTime.makeUnsafe("2026-10-03T10:05:30Z"),
+            completedAt: null,
+          },
         ],
         contextTransfers: [],
         messages: [],
@@ -385,6 +391,7 @@ describe("OrchestratorMcpService", () => {
           status: "running",
           delegatedTaskId: taskId,
           startedAt: DateTime.makeUnsafe("2026-10-03T10:06:00Z"),
+          completedAt: null,
           restartContinuationOfRunId: cutRunId,
         } as unknown as (typeof childRuns)[number];
         childRuns = [...childProjection.runs, continuationRun];
@@ -412,7 +419,12 @@ describe("OrchestratorMcpService", () => {
         // A continuation cancelled before it started leaves the cut run as the result.
         childRuns = [
           ...childProjection.runs,
-          { ...continuationRun, status: "cancelled", startedAt: null },
+          {
+            ...continuationRun,
+            status: "cancelled",
+            startedAt: null,
+            completedAt: DateTime.makeUnsafe("2026-10-03T10:10:00Z"),
+          },
         ];
         const unstarted = yield* service.taskStatus(scope, taskId);
         assert.equal(unstarted.latestTerminalRunId, cutRunId);
@@ -421,7 +433,12 @@ describe("OrchestratorMcpService", () => {
         // That unstarted continuation was itself continued, so the whole chain is still live.
         childRuns = [
           ...childProjection.runs,
-          { ...continuationRun, status: "cancelled", startedAt: null },
+          {
+            ...continuationRun,
+            status: "cancelled",
+            startedAt: null,
+            completedAt: DateTime.makeUnsafe("2026-10-03T10:10:00Z"),
+          },
           {
             ...continuationRun,
             id: RunId.make("run:mcp-restart-continuation-2"),
@@ -548,6 +565,8 @@ describe("OrchestratorMcpService", () => {
       const parentThreadId = ThreadId.make("thread:mcp-next-parent");
       const childThreadId = ThreadId.make("thread:mcp-next-child");
       const taskId = NodeId.make("node:mcp-next-task");
+      const startedAt = yield* DateTime.now;
+      let completedAt: DateTime.Utc | null = null;
       let finished = false;
       let firstRun = false;
       let pendingRequest: "live" | "message" | null = null;
@@ -574,6 +593,8 @@ describe("OrchestratorMcpService", () => {
         id: RunId.make("run:mcp-next-child"),
         ordinal: 1,
         status: finished && !firstRun ? ("completed" as const) : ("running" as const),
+        startedAt,
+        completedAt,
         // A task's first run is untagged; the child's fork node names the task.
         ...(firstRun ? {} : { delegatedTaskId: taskId }),
       });
@@ -673,8 +694,17 @@ describe("OrchestratorMcpService", () => {
         assert.isTrue(followUp.timedOut);
         assert.notProperty(followUp, "next");
         firstRun = false;
+        yield* TestClock.adjust(Duration.seconds(2));
+        completedAt = yield* DateTime.now;
 
         const completed = yield* service.taskStatus(scope, taskId);
+        assert.deepEqual(completed.runs, [
+          {
+            runId: childRun().id,
+            startedAt: DateTime.formatIso(startedAt),
+            endedAt: DateTime.formatIso(completedAt),
+          },
+        ]);
         assert.equal(completed.status, "completed");
         assert.notProperty(completed, "next");
         const waited = yield* service.waitForThread(scope, { threadId: childThreadId });

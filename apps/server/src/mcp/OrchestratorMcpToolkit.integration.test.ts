@@ -24,6 +24,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as FileSystem from "effect/FileSystem";
@@ -850,6 +851,20 @@ describe("orchestrator MCP toolkit", () => {
           latestTerminalResultContextTransferId: null,
         });
 
+        const compactStatus = yield* invoke("task_status", { taskId: delegated.taskId });
+        const runningRun = pendingProjection.runs.find((run) => run.id === runningFollowup.runId);
+        expect(runningRun?.startedAt).not.toBeNull();
+        expect(compactStatus.structuredContent).toMatchObject({
+          runs: expect.arrayContaining([
+            {
+              runId: runningFollowup.runId,
+              startedAt: DateTime.formatIso(runningRun!.startedAt!),
+              endedAt: null,
+            },
+            { runId: queuedFollowup.runId, startedAt: null, endedAt: null },
+          ]),
+        });
+
         const finalSequence = yield* orchestrator.getThreadEventSequence(
           localChild(delegated.childThreadId),
         );
@@ -960,6 +975,11 @@ describe("orchestrator MCP toolkit", () => {
           latestTerminalRunId: queuedFollowup.runId,
           latestTerminalStatus: "completed",
           latestTerminalSummary: latestSummary,
+          runs: finalProjection.runs.map((run) => ({
+            runId: run.id,
+            startedAt: DateTime.formatIso(run.startedAt!),
+            endedAt: DateTime.formatIso(run.completedAt!),
+          })),
         });
         const followupTransfer = finishedParent.contextTransfers.find(
           (transfer) =>
