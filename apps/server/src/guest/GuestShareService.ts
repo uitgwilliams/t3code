@@ -53,6 +53,7 @@ import { buildBoundedThreadProjection } from "../orchestration-v2/threadHistoryP
 import { coalesceThreadLiveStream } from "../orchestration-v2/ThreadLiveEventCoalescer.ts";
 import { boundedSnapshotResponseFields } from "../orchestration-v2/ThreadStream.ts";
 import {
+  projectDomainEventForWire,
   projectThreadProjectionForWire,
   projectTurnItemForDetail,
   threadStreamEventItem,
@@ -607,7 +608,7 @@ const make = Effect.gen(function* () {
         Stream.map((item): ReadonlyArray<GuestStreamEvent> => {
           if (item.kind !== "event") return [];
           if (endsShare(item.event)) return [ended];
-          let shown = item;
+          let shown = { ...item, event: projectDomainEventForWire(item.event) };
           if (item.event.type === "turn-item.updated") {
             rememberSent(share.id, [item.event.payload]);
             shown = {
@@ -620,7 +621,10 @@ const make = Effect.gen(function* () {
           ) {
             shown = {
               ...item,
-              event: { ...item.event, payload: withoutDirectOwnerProvenance(item.event.payload) },
+              event: projectDomainEventForWire({
+                ...item.event,
+                payload: withoutDirectOwnerProvenance(item.event.payload),
+              }),
             };
           }
           const updated = threadOf(item.event);

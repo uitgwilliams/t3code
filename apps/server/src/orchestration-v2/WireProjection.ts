@@ -665,9 +665,20 @@ export function projectContextHandoffForWire(
 function projectRuntimeRequestForWire(
   request: OrchestrationV2RuntimeRequest,
 ): OrchestrationV2RuntimeRequest {
-  if (request.answerProvenance === undefined) return request;
-  const { answerProvenance: _answerProvenance, ...projected } = request;
+  if (request.answerProvenance === undefined && request.authenticatedEvidence === undefined)
+    return request;
+  const {
+    answerProvenance: _answerProvenance,
+    authenticatedEvidence: _authenticatedEvidence,
+    ...projected
+  } = request;
   return projected;
+}
+
+function projectMessageForWire<T extends { authenticatedEvidence?: unknown }>(message: T): T {
+  if (message.authenticatedEvidence === undefined) return message;
+  const { authenticatedEvidence: _authenticatedEvidence, ...projected } = message;
+  return projected as T;
 }
 
 export function projectThreadProjectionForWire(
@@ -685,6 +696,7 @@ export function projectThreadProjectionForWire(
   };
   return {
     ...projection,
+    messages: projection.messages.map(projectMessageForWire),
     checkpoints: projection.checkpoints.map(projectRewindCheckpoint),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
     runtimeRequests: projection.runtimeRequests.map(projectRuntimeRequestForWire),
@@ -702,7 +714,10 @@ export function projectThreadProjectionForWire(
 export function projectDomainEventForWire(
   event: OrchestrationV2DomainEvent,
 ): OrchestrationV2DomainEvent {
-  if (event.type === "runtime-request.updated" && event.payload.answerProvenance !== undefined) {
+  if (event.type === "message.updated") {
+    return { ...event, payload: projectMessageForWire(event.payload) };
+  }
+  if (event.type === "runtime-request.updated") {
     return { ...event, payload: projectRuntimeRequestForWire(event.payload) };
   }
   return event.type === "turn-item.updated"

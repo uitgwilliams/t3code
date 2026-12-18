@@ -50,6 +50,7 @@ import {
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
+  type AuthenticatedInputContext,
   ProviderDriverKind,
   type ScheduledTaskListResult,
   WorkflowRequestError,
@@ -2161,6 +2162,36 @@ export function makeDirectOwnerMessageContext(
   } as const;
 }
 
+export function authenticatedInputContext(
+  session: Pick<EnvironmentAuth.AuthenticatedSession, "sessionId" | "provenance">,
+  transport: ReturnType<typeof EnvironmentAuth.authenticatedInputTransport>,
+  environmentId: EnvironmentId | undefined,
+): AuthenticatedInputContext {
+  const { provenance } = session;
+  const authKind = EnvironmentAuth.verifiedOwnerAuthKind(provenance);
+  const unverified = (
+    reason: Extract<AuthenticatedInputContext, { status: "unverified" }>["reason"],
+  ) => ({ status: "unverified", transportClass: transport ?? "unknown", reason }) as const;
+  if (provenance === undefined) return unverified("session-provenance-missing");
+  if (provenance.agentOriginated === true) return unverified("agent-origin");
+  if (provenance.authKind === "cliPairing") return unverified("cli-pairing");
+  if (authKind === undefined) return unverified("owner-ancestry-unverified");
+  if (transport === undefined) return unverified("transport-non-attesting");
+  if (environmentId === undefined) return unverified("environment-unavailable");
+  // Auth has one verified owner root per environment. Session and device IDs can rotate.
+  const ownerLineage = NodeCrypto.createHash("sha256")
+    .update(`t3:environment-owner:v1:${environmentId}`)
+    .digest("hex");
+  return {
+    status: "verified",
+    environmentId,
+    sessionId: session.sessionId,
+    authKind,
+    ownerLineage,
+    transportClass: transport,
+  };
+}
+
 export const layerWsRpc = (
   currentSession: EnvironmentAuth.AuthenticatedSession,
   clientAnalyticsProps: Readonly<Record<string, unknown>>,
@@ -2320,12 +2351,16 @@ export const layerWsRpc = (
         yield* LayoutCommandApprovalWrites.LayoutCommandApprovalWrites;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
-      // CLI pairing credentials can be minted by scripts as well as by people.
       const humanMessageEnvironmentId =
         currentSession.provenance?.agentOriginated === false
           ? yield* serverEnvironment.getEnvironmentId
           : undefined;
       const directOwner = makeDirectOwnerMessageContext(
+        currentSession,
+        directOwnerTransport,
+        humanMessageEnvironmentId,
+      );
+      const inputContext = authenticatedInputContext(
         currentSession,
         directOwnerTransport,
         humanMessageEnvironmentId,
@@ -2347,6 +2382,32 @@ export const layerWsRpc = (
         ),
       );
       const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+      const inputEvidenceContext =
+        inputContext.status === "unverified"
+          ? Effect.succeed(inputContext)
+          : serverAuth.canAttestInput(currentSessionId).pipe(
+              Effect.map((active): AuthenticatedInputContext =>
+                active
+                  ? inputContext
+                  : {
+                      status: "unverified",
+                      reason: "session-inactive",
+                      transportClass: inputContext.transportClass,
+                    },
+              ),
+            );
+      const provideInputEvidence = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        inputEvidenceContext.pipe(
+          Effect.flatMap((context) =>
+            effect.pipe(
+              Effect.provideService(Orchestrator.AuthenticatedInput, context),
+              Effect.provideService(
+                Orchestrator.DirectOwnerMessageContext,
+                context.status === "verified" ? directOwner : undefined,
+              ),
+            ),
+          ),
+        );
       const sourceControlDiscovery = yield* SourceControlDiscovery.SourceControlDiscovery;
       const secretCheck = yield* SecretCheck.SecretCheck;
       const otlpEndpointCheck = yield* OtlpEndpointCheck.OtlpEndpointCheck;
@@ -2918,7 +2979,6 @@ export const layerWsRpc = (
                       )
                   ).pipe(
                     Effect.provideService(HumanMessageEnvironment, humanMessageEnvironmentId),
-                    Effect.provideService(Orchestrator.DirectOwnerMessageContext, directOwner),
                     Effect.provideService(AnsweringClient, {
                       sessionId: currentSessionId,
                       sessionMethod: currentSession.method,
@@ -2927,6 +2987,11 @@ export const layerWsRpc = (
                         agentOriginated: null,
                       }),
                     }),
+                    command.type === "message.dispatch" ||
+                      command.type === "runtime-request.respond" ||
+                      command.type === "thread.user-input.dismiss"
+                      ? provideInputEvidence
+                      : (effect) => effect,
                     Effect.provide(intakeContext),
                   ),
                 )
@@ -3242,6 +3307,7 @@ export const layerWsRpc = (
                         creationSource: input.creationSource ?? "web",
                       }),
                     ),
+                    input.initialMessage === undefined ? (effect) => effect : provideInputEvidence,
                     Effect.provide(intakeContext),
                   ),
                 )
@@ -5072,7 +5138,7 @@ export const layer = Layer.unwrap(
                     ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
                   }
                 : undefined,
-              directOwnerTransport,
+              EnvironmentAuth.authenticatedInputTransport(request),
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.

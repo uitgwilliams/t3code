@@ -5,6 +5,7 @@ import * as Hex from "effect/encoding/Hex";
 import { assert, it } from "@effect/vitest";
 import {
   AuthSessionId,
+  ChatAttachmentId,
   EnvironmentId,
   CommandId,
   MessageId,
@@ -819,8 +820,16 @@ it.effect(
           lastError: null,
         },
       });
-      for (const [ordinal, mode] of ["legacy", "live", "cli-paired", "message"].entries()) {
+      for (const [ordinal, mode] of [
+        "legacy",
+        "live",
+        "cli-paired",
+        "verified",
+        "mcp",
+        "message",
+      ].entries()) {
         const recordsProvenance = mode === "live" || mode === "cli-paired";
+        const optionOnly = mode === "verified" || mode === "mcp";
         const requestId = RuntimeRequestId.make(`request:${mode}`);
         const commandId = CommandId.make(`respond:${mode}`);
         yield* projections.apply({
@@ -889,22 +898,23 @@ it.effect(
             updatedAt: now,
             type: "user_input_request",
             requestId,
-            questions: recordsProvenance
-              ? ["clicked", "typed", "mismatch", "invalid"].map((id) => ({
-                  id,
-                  header: "Color",
-                  question: "Which color?",
-                  options: [
-                    { label: "Blue", description: "Blue" },
-                    { label: "Red", description: "Red", value: "r" },
-                  ],
-                }))
-              : ["text", "list", "codex", "invalid"].map((id) => ({
-                  id,
-                  header: id,
-                  question: id,
-                  options: [],
-                })),
+            questions:
+              recordsProvenance || optionOnly
+                ? ["clicked", "typed", "mismatch", "invalid"].map((id) => ({
+                    id,
+                    header: "Color",
+                    question: "Which color?",
+                    options: [
+                      { label: "Blue", description: "Blue" },
+                      { label: "Red", description: "Red", value: "r" },
+                    ],
+                  }))
+                : ["text", "list", "codex", "invalid"].map((id) => ({
+                    id,
+                    header: id,
+                    question: id,
+                    options: [],
+                  })),
           },
         });
         const answers = { text: "Blue", list: ["Red"], codex: { answers: ["Green"] } };
@@ -954,16 +964,22 @@ it.effect(
                 sessionMethod: "bearer-access-token",
                 agentOriginated: null,
               } as const)
-            : ({
-                authKind: "pairedDevice",
-                sessionId: "ui-paired-session",
-                sessionMethod: "browser-session-cookie",
-                agentOriginated: false,
-                pairedBy: {
-                  sessionId: AuthSessionId.make("owner-ui-session"),
-                  authKind: "ownerUi",
-                },
-              } as const);
+            : mode === "mcp"
+              ? ({
+                  authKind: "mcpClient",
+                  sessionId: "mcp-session",
+                  agentOriginated: true,
+                } as const)
+              : ({
+                  authKind: "pairedDevice",
+                  sessionId: "ui-paired-session",
+                  sessionMethod: "browser-session-cookie",
+                  agentOriginated: false,
+                  pairedBy: {
+                    sessionId: AuthSessionId.make("owner-ui-session"),
+                    authKind: "ownerUi",
+                  },
+                } as const);
         const responseCommand = decodeCommand(
           mode !== "message"
             ? {
@@ -973,16 +989,22 @@ it.effect(
                 requestId,
                 ...(mode === "legacy"
                   ? { answers }
-                  : {
-                      answers: { clicked: "Blue", typed: "Blue", mismatch: "Blue", invalid: "x" },
-                      answerSources: {
-                        clicked: { source: "option", optionIds: ["Blue"] },
-                        typed: { source: "freeText" },
-                        mismatch: { source: "option", optionIds: ["r"] },
-                        invalid: { source: "option", optionIds: ["x"] },
-                      },
-                      answerProvenance: { responder: { authKind: "agentToken" } },
-                    }),
+                  : optionOnly
+                    ? {
+                        answers: { clicked: "Blue" },
+                        answerSources: { clicked: { source: "option", optionIds: ["Blue"] } },
+                      }
+                    : {
+                        answers: { clicked: "Blue", typed: "Blue", mismatch: "Blue", invalid: "x" },
+                        answerSources: {
+                          clicked: { source: "option", optionIds: ["Blue"] },
+                          typed: { source: "freeText" },
+                          mismatch: { source: "option", optionIds: ["r"] },
+                          invalid: { source: "option", optionIds: ["x"] },
+                        },
+                        answerProvenance: { responder: { authKind: "agentToken" } },
+                        authenticatedEvidence: { status: "verified" },
+                      }),
               }
             : {
                 type: "thread.user-input.dismiss",
@@ -992,14 +1014,63 @@ it.effect(
               },
         );
         assert.notProperty(responseCommand, "answerProvenance");
-        yield* orchestrator
+        assert.notProperty(responseCommand, "authenticatedEvidence");
+        const context = {
+          status: "verified",
+          sessionId: AuthSessionId.make(responder.sessionId),
+          environmentId: EnvironmentId.make("environment:answers"),
+          ownerLineage: "a".repeat(64),
+          authKind: "pairedDevice",
+          transportClass: "direct_local",
+        } as const;
+        const accepted = yield* orchestrator
           .dispatch(responseCommand)
-          .pipe(Effect.provideService(AnsweringClient, recordsProvenance ? responder : undefined));
+          .pipe(
+            Effect.provideService(
+              AnsweringClient,
+              recordsProvenance || optionOnly ? responder : undefined,
+            ),
+            Effect.provideService(
+              Orchestrator.AuthenticatedInput,
+              mode === "live" || mode === "verified" || mode === "message" ? context : undefined,
+            ),
+          );
         assert.equal(
           (yield* projections.getRuntimeRequest(threadId, requestId))?.status,
           "resolved",
         );
         const response = yield* projections.getRuntimeResponseContext(threadId, requestId);
+        const evidence = response.request?.authenticatedEvidence;
+        if (mode === "verified") {
+          const resolved = accepted.storedEvents.find(
+            ({ event }) => event.type === "runtime-request.updated",
+          );
+          assert.isDefined(resolved);
+          assert.deepInclude(evidence, {
+            version: 1,
+            status: "verified",
+            threadId,
+            requestId,
+            commandId,
+            ownerLineage: context.ownerLineage,
+            eventId: resolved!.event.id,
+          });
+          assert.deepEqual(evidence?.status === "verified" && evidence.selections, [
+            { questionId: "clicked", source: "option", optionIds: ["Blue"], attachmentSha256: [] },
+          ]);
+        } else {
+          assert.equal(evidence?.status, "unverified");
+          assert.equal(
+            evidence?.status === "unverified" && evidence.reason,
+            mode === "message"
+              ? "answer-not-completed"
+              : mode === "mcp"
+                ? "agent-origin"
+                : mode === "live"
+                  ? "answer-source-unverified"
+                  : "session-provenance-missing",
+          );
+        }
         assert.equal(response.node?.status, mode !== "message" ? "completed" : "cancelled");
         assert.equal(response.item?.status, mode !== "message" ? "completed" : "cancelled");
         if (mode === "legacy") {
@@ -2489,6 +2560,66 @@ it.effect("explicit settle clears snooze atomically and stays idempotent after r
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("does not attest a message when attachment bytes are unavailable", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:missing-attachment-evidence");
+    const messageId = MessageId.make("message:missing-attachment-evidence");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create:missing-attachment"),
+      threadId,
+      projectId: ProjectId.make("project:missing-attachment"),
+      title: "Attachment",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("dispatch:missing-attachment"),
+        threadId,
+        messageId,
+        text: "Look",
+        attachments: [
+          {
+            type: "image",
+            id: ChatAttachmentId.make("missing"),
+            name: "missing.png",
+            mimeType: "image/png",
+            sizeBytes: 1,
+          },
+        ],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(Orchestrator.AuthenticatedInput, {
+          status: "verified",
+          environmentId: EnvironmentId.make("env:missing"),
+          sessionId: AuthSessionId.make("session:missing"),
+          ownerLineage: "a".repeat(64),
+          authKind: "ownerUi",
+          transportClass: "direct_local",
+        }),
+      );
+    const message = (yield* projections.getThreadProjection(threadId)).messages.find(
+      ({ id }) => id === messageId,
+    );
+    assert.deepInclude(message?.authenticatedEvidence, {
+      status: "unverified",
+      reason: "attachment-bytes-unavailable",
+    });
+  }).pipe(Effect.provide(layerTest)),
+);
+
 const checkQueueAndStopReads = ({
   type,
   editedByAgent,
@@ -2779,6 +2910,14 @@ const checkQueueAndStopReads = ({
     yield* observed(
       dispatch("queued").pipe(
         Effect.provideService(Orchestrator.DirectOwnerMessageContext, directOwner),
+        Effect.provideService(Orchestrator.AuthenticatedInput, {
+          status: "verified",
+          environmentId: directOwner.environmentId,
+          sessionId: directOwner.sessionId,
+          authKind: directOwner.authKind,
+          transportClass: directOwner.transportClass,
+          ownerLineage: "a".repeat(64),
+        }),
       ),
     );
     const walks = yield* historyWalks("message.dispatch");
@@ -2802,6 +2941,13 @@ const checkQueueAndStopReads = ({
       ),
     });
     assert.equal(queuedRun.status, "queued");
+    assert.deepInclude(queuedMessage.authenticatedEvidence, {
+      status: "verified",
+      version: 1,
+      threadId,
+      messageId: queuedMessage.id,
+      attachmentSha256: [],
+    });
     yield* observed(
       orchestrator.dispatch({
         type: "queued-run.edit",
@@ -2819,6 +2965,19 @@ const checkQueueAndStopReads = ({
     assert.equal(editedMessage?.createdBy, editedByAgent ? "agent" : "user");
     assert.equal(editedMessage?.creationSource, editedByAgent ? "mcp" : "web");
     assert.notProperty(editedMessage, "directOwnerProvenance");
+    assert.deepInclude(editedMessage?.authenticatedEvidence, {
+      status: "unverified",
+      reason: "content-edited",
+    });
+    if (editedByAgent) {
+      yield* projections.apply({
+        id: EventId.make("event:tampered-queued-message"),
+        type: "message.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...editedMessage!, authenticatedEvidence: queuedMessage.authenticatedEvidence! },
+      });
+    }
     yield* observed(
       orchestrator.dispatch({
         type: "queued-message.promote-to-steer",
@@ -2830,6 +2989,13 @@ const checkQueueAndStopReads = ({
     );
     walks.push(...(yield* historyWalks("queued-message.promote-to-steer")));
     const promoted = yield* projections.getThreadProjection(threadId);
+    const promotedMessage = promoted.messages.find((message) => message.id === queuedMessage.id);
+    if (editedByAgent) assert.isUndefined(promotedMessage?.authenticatedEvidence);
+    else
+      assert.deepInclude(promotedMessage?.authenticatedEvidence, {
+        status: "unverified",
+        reason: "content-edited",
+      });
     assert.notProperty(
       promoted.messages.find((message) => message.id === queuedMessage.id),
       "directOwnerProvenance",

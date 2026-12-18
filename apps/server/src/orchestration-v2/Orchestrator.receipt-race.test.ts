@@ -1,7 +1,19 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Seed attachment bytes for intake.
+import * as NodeFS from "node:fs";
 import { vi } from "vite-plus/test";
 import { assert, it } from "@effect/vitest";
 import {
+  AuthSessionId,
+  ChatAttachmentId,
+  EnvironmentId,
+  EventId,
+  MessageId,
+  NodeId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   CommandId,
   ProjectId,
   ProviderDriverKind,
@@ -18,7 +30,9 @@ import * as Exit from "effect/Exit";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
+import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
@@ -29,6 +43,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as SwitchFence from "./SwitchFence.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -411,4 +426,366 @@ it.effect.each([
     assert.deepEqual((yield* projections.getThread(threadId)).modelSelection, request.expected);
     assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
   }).pipe(Effect.provide(layerTest)),
+);
+
+const provenanceInstanceId = ProviderInstanceId.make("codex");
+const provenanceModelSelection = { instanceId: provenanceInstanceId, model: "gpt-5.1-codex" };
+const provenanceAdapter = {
+  instanceId: provenanceInstanceId,
+  driver: ProviderDriverKind.make("codex"),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+  openSession: (input) =>
+    Effect.succeed({
+      instanceId: provenanceInstanceId,
+      driver: ProviderDriverKind.make("codex"),
+      providerSessionId: input.providerSessionId,
+      providerSession: {
+        id: input.providerSessionId,
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: provenanceInstanceId,
+        status: "ready",
+        cwd: input.runtimePolicy.cwd,
+        model: provenanceModelSelection.model,
+        capabilities: CodexProviderCapabilitiesV2,
+        createdAt: provenanceNow,
+        updatedAt: provenanceNow,
+        lastError: null,
+      },
+      events: Stream.never,
+    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+} as ProviderAdapter.ProviderAdapterV2["Service"];
+const provenanceLayerDatabase = SqlitePersistence.layerMemory;
+const provenanceLayerTest = Layer.mergeAll(
+  provenanceLayerDatabase,
+  ProjectionStore.layer.pipe(
+    Layer.provide(NodeCrypto.layerDigest),
+    Layer.provide(provenanceLayerDatabase),
+  ),
+  ProviderReplayHarness.layerWithRegistry(
+    { name: "secret-request-record" },
+    ProviderAdapterRegistry.layerFromAdapters([provenanceAdapter]),
+    { databaseLayer: provenanceLayerDatabase, runEffectWorker: false },
+  ),
+);
+
+const provenanceProjectId = ProjectId.make("project:provenance-test");
+const provenanceNow = DateTime.makeUnsafe("2026-11-11T20:00:00.000Z");
+const provenanceSeedRunningTurn = Effect.fn("provenanceSeedRunningTurn")(function* (scope: string) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const seededThreadId = ThreadId.make(`thread:${scope}`);
+  const seededSessionId = ProviderSessionId.make(`session:${scope}`);
+  const seededProviderThreadId = ProviderThreadId.make(`provider-thread:${scope}`);
+  const seededRunId = RunId.make(`run:${scope}`);
+  const seededAttemptId = RunAttemptId.make(`attempt:${scope}:1`);
+  const seededRoot = NodeId.make(`node:${scope}:original`);
+  const seededTurnId = ProviderTurnId.make(`provider-turn:${scope}:original`);
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(`create:${scope}`),
+    threadId: seededThreadId,
+    projectId: provenanceProjectId,
+    title: scope,
+    modelSelection: provenanceModelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  {
+    yield* providerSessions.open({
+      threadId: seededThreadId,
+      providerSessionId: seededSessionId,
+      modelSelection: provenanceModelSelection,
+      runtimePolicy: {
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      },
+    });
+  }
+  yield* projections.apply({
+    id: EventId.make(`${scope}:session`),
+    type: "provider-session.attached",
+    threadId: seededThreadId,
+    occurredAt: provenanceNow,
+    payload: {
+      id: seededSessionId,
+      driver: provenanceAdapter.driver,
+      providerInstanceId: provenanceInstanceId,
+      status: "ready",
+      cwd: "/repo",
+      model: provenanceModelSelection.model,
+      capabilities: CodexProviderCapabilitiesV2,
+      createdAt: provenanceNow,
+      updatedAt: provenanceNow,
+      lastError: null,
+    },
+  });
+  yield* projections.apply({
+    id: EventId.make(`${scope}:provider-thread`),
+    type: "provider-thread.updated",
+    threadId: seededThreadId,
+    occurredAt: provenanceNow,
+    payload: {
+      id: seededProviderThreadId,
+      driver: provenanceAdapter.driver,
+      providerInstanceId: provenanceInstanceId,
+      providerSessionId: seededSessionId,
+      appThreadId: seededThreadId,
+      ownerNodeId: null,
+      nativeThreadRef: {
+        driver: provenanceAdapter.driver,
+        nativeId: `native:${scope}`,
+        strength: "strong",
+      },
+      nativeConversationHeadRef: null,
+      status: "idle",
+      firstRunOrdinal: 1,
+      lastRunOrdinal: 1,
+      handoffIds: [],
+      forkedFrom: null,
+      createdAt: provenanceNow,
+      updatedAt: provenanceNow,
+    },
+  });
+  yield* projections.apply({
+    id: EventId.make(`${scope}:run`),
+    type: "run.created",
+    threadId: seededThreadId,
+    occurredAt: provenanceNow,
+    payload: {
+      id: seededRunId,
+      threadId: seededThreadId,
+      ordinal: 1,
+      providerInstanceId: provenanceInstanceId,
+      modelSelection: provenanceModelSelection,
+      providerThreadId: seededProviderThreadId,
+      userMessageId: MessageId.make(`message:${scope}`),
+      rootNodeId: seededRoot,
+      activeAttemptId: seededAttemptId,
+      status: "running",
+      requestedAt: provenanceNow,
+      startedAt: provenanceNow,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    },
+  });
+  yield* projections.apply({
+    id: EventId.make(`${scope}:node`),
+    type: "node.updated",
+    threadId: seededThreadId,
+    occurredAt: provenanceNow,
+    payload: {
+      id: seededRoot,
+      threadId: seededThreadId,
+      runId: seededRunId,
+      parentNodeId: null,
+      rootNodeId: seededRoot,
+      kind: "root_turn",
+      status: "running",
+      countsForRun: true,
+      providerThreadId: seededProviderThreadId,
+      providerTurnId: seededTurnId,
+      nativeItemRef: null,
+      runtimeRequestId: null,
+      checkpointScopeId: null,
+      startedAt: provenanceNow,
+      completedAt: null,
+    },
+  });
+  yield* projections.apply({
+    id: EventId.make(`${scope}:attempt-1`),
+    type: "run-attempt.created",
+    threadId: seededThreadId,
+    occurredAt: provenanceNow,
+    payload: {
+      id: seededAttemptId,
+      runId: seededRunId,
+      attemptOrdinal: 1,
+      rootNodeId: seededRoot,
+      providerInstanceId: provenanceInstanceId,
+      providerThreadId: seededProviderThreadId,
+      providerTurnId: seededTurnId,
+      reason: "initial",
+      status: "running",
+      startedAt: provenanceNow,
+      completedAt: null,
+    },
+  });
+  yield* projections.apply({
+    id: EventId.make(`${scope}:turn`),
+    type: "provider-turn.updated",
+    threadId: seededThreadId,
+    occurredAt: provenanceNow,
+    payload: {
+      id: seededTurnId,
+      providerThreadId: seededProviderThreadId,
+      nodeId: seededRoot,
+      runAttemptId: seededAttemptId,
+      nativeTurnRef: {
+        driver: provenanceAdapter.driver,
+        nativeId: `turn:${scope}`,
+        strength: "strong",
+      },
+      ordinal: 1,
+      status: "running",
+      startedAt: provenanceNow,
+      completedAt: null,
+    },
+  });
+
+  return { threadId: seededThreadId, runId: seededRunId };
+});
+
+it.effect("preserves verified evidence when a queued message becomes a steer", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { threadId, runId } = yield* provenanceSeedRunningTurn("provenance-promote");
+    const messageId = MessageId.make("message:verified-promote");
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("queue:verified-promote"),
+        threadId,
+        messageId,
+        text: "Please change direction",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(Orchestrator.AuthenticatedInput, {
+          status: "verified",
+          environmentId: EnvironmentId.make("env:provenance"),
+          sessionId: AuthSessionId.make("session:provenance"),
+          ownerLineage: "a".repeat(64),
+          authKind: "ownerUi",
+          transportClass: "direct_local",
+        }),
+      );
+    const before = yield* orchestrator.getThreadProjection(threadId);
+    const queued = before.runs.find((run) => run.userMessageId === messageId)!;
+    const evidence = before.messages.find(
+      (message) => message.id === messageId,
+    )?.authenticatedEvidence;
+    assert.equal(evidence?.status, "verified");
+    yield* orchestrator.dispatch({
+      type: "queued-message.promote-to-steer",
+      commandId: CommandId.make("promote:verified"),
+      threadId,
+      queuedRunId: queued.id,
+      targetRunId: runId,
+    });
+    const after = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(after.runs.find((run) => run.id === queued.id)?.status, "cancelled");
+    const promoted = after.messages.find((message) => message.id === messageId);
+    assert.equal(promoted?.runId, runId);
+    assert.deepEqual(promoted?.authenticatedEvidence, evidence);
+  }).pipe(Effect.provide(provenanceLayerTest)),
+);
+
+it.effect.each(["verified", "unverified"] as const)(
+  "records $0 launch initial-message evidence with attachment intake",
+  (status) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const config = yield* ServerConfig.ServerConfig;
+      const threadId = ThreadId.make(`thread:launch-${status}`);
+      const messageId = MessageId.make(`message:launch-${status}`);
+      const attachment = {
+        type: "image" as const,
+        id: ChatAttachmentId.make(createAttachmentId(threadId)!),
+        name: "image.png",
+        mimeType: "image/png",
+        sizeBytes: 3,
+      };
+      const path = resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment });
+      assert.isNotNull(path);
+      NodeFS.writeFileSync(path!, new Uint8Array([1, 2, 3]));
+      const launch = Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+        launch: (input) =>
+          orchestrator
+            .dispatch({
+              type: "thread.create",
+              commandId: input.commandId,
+              threadId,
+              projectId: input.projectId,
+              title: input.title,
+              modelSelection: input.modelSelection,
+              runtimeMode: input.runtimeMode,
+              interactionMode: input.interactionMode,
+              branch: null,
+              worktreePath: null,
+              createdBy: "user",
+              creationSource: "web",
+              initialMessage: { messageId, ...input.initialMessage! },
+            })
+            .pipe(
+              Effect.orDie,
+              Effect.map(() => ({ threadId, projection: {} }) as never),
+            ),
+      });
+      const context =
+        status === "verified"
+          ? {
+              status: "verified" as const,
+              environmentId: EnvironmentId.make("env:launch"),
+              sessionId: AuthSessionId.make("session:launch"),
+              ownerLineage: "a".repeat(64),
+              authKind: "ownerUi" as const,
+              transportClass: "direct_local" as const,
+            }
+          : {
+              status: "unverified" as const,
+              reason: "session-inactive" as const,
+              transportClass: "direct_local" as const,
+            };
+      yield* ThreadMessageIntake.launchThread({
+        commandId: CommandId.make(`launch:${status}`),
+        threadId,
+        projectId: ProjectId.make("project:launch"),
+        title: "Launch",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        createdBy: "user",
+        creationSource: "web",
+        initialMessage: { messageId, text: "Inspect", attachments: [attachment] },
+      }).pipe(
+        Effect.provide(launch),
+        Effect.provideService(Orchestrator.AuthenticatedInput, context),
+      );
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const message = projection.messages.find((candidate) => candidate.id === messageId);
+      assert.equal(message?.text, "Inspect");
+      if (status === "verified") {
+        assert.equal(message?.authenticatedEvidence?.status, "verified");
+        if (message?.authenticatedEvidence?.status === "verified")
+          assert.deepEqual(message.authenticatedEvidence.attachmentSha256, [
+            "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81",
+          ]);
+      } else
+        assert.deepInclude(message?.authenticatedEvidence, {
+          status: "unverified",
+          reason: "session-inactive",
+        });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-launch-evidence-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+          Layer.mock(DocumentText.DocumentText)({}),
+          layerTest,
+        ),
+      ),
+    ),
 );

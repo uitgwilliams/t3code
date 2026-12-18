@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Hash accepted files incrementally.
+import * as NodeCrypto from "node:crypto";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments.ts";
 import {
@@ -8,7 +10,12 @@ import {
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
-import { resolveAttachmentPath } from "../attachmentStore.ts";
+import * as Stream from "effect/Stream";
+import {
+  parseThreadSegmentFromAttachmentId,
+  resolveAttachmentPath,
+  toSafeThreadAttachmentSegment,
+} from "../attachmentStore.ts";
 import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -19,6 +26,42 @@ import { SWITCH_COMMAND_ID_PREFIX } from "./SwitchFence.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { UserInputBeforeAttachments } from "./UserInputProvenance.ts";
+
+const attachmentDigests = Effect.fn("ThreadMessageIntake.attachmentDigests")(function* (
+  threadId: string | undefined,
+  attachments: ReadonlyArray<ChatAttachment>,
+) {
+  const digests = new Map<string, string>();
+  const context = yield* Orchestrator.AuthenticatedInput;
+  if (context?.status !== "verified" || attachments.length === 0 || threadId === undefined)
+    return digests;
+  const segment = toSafeThreadAttachmentSegment(threadId);
+  if (segment === null) return digests;
+  const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
+  for (const attachment of attachments) {
+    if (parseThreadSegmentFromAttachmentId(attachment.id) !== segment) continue;
+    const key = Orchestrator.acceptedAttachmentKey(attachment);
+    const path = resolveAttachmentPath({ attachmentsDir, attachment });
+    if (path === null || digests.has(key)) continue;
+    const digest = yield* fileSystem.stream(path, { bytesToRead: attachment.sizeBytes + 1 }).pipe(
+      Stream.runFold(
+        () => ({ hash: NodeCrypto.createHash("sha256"), length: 0 }),
+        (state, chunk) => {
+          state.hash.update(chunk);
+          state.length += chunk.length;
+          return state;
+        },
+      ),
+      Effect.map(({ hash, length }) =>
+        length === attachment.sizeBytes ? hash.digest("hex") : undefined,
+      ),
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (digest !== undefined) digests.set(key, digest);
+  }
+  return digests;
+});
 
 // These failures precede commitCommand; generic dispatch errors can follow commits and remain ambiguous.
 function dispatchWasNotAccepted(
@@ -201,6 +244,10 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
           );
       return { answers, attachmentsByQuestionId };
     }).pipe(Effect.onError(() => AttachmentClaims.releaseClaimedAttachments(claimedPaths)));
+    const digests = yield* attachmentDigests(
+      command.threadId,
+      Object.values(prepared.attachmentsByQuestionId).flat(),
+    ).pipe(Effect.onInterrupt(() => AttachmentClaims.releaseClaimedAttachments(claimedPaths)));
     return yield* threads
       .dispatch({
         ...command,
@@ -209,6 +256,7 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
       })
       .pipe(
         Effect.provideService(UserInputBeforeAttachments, command.answers ?? {}),
+        Effect.provideService(Orchestrator.AcceptedAttachmentDigests, digests),
         Effect.tap((result) => {
           // Replayed receipts refer to the first answer; release this attempt's unused copies only with a resolved item.
           // Missing questionAnswer means no accepted attachments; missing resolution leaves delivery ambiguous.
@@ -264,6 +312,14 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
     threadId: command.threadId,
     attachments: command.attachments ?? [],
   });
+  const digests =
+    command.type === "message.dispatch"
+      ? yield* attachmentDigests(command.threadId, claimed.attachments).pipe(
+          Effect.onInterrupt(() =>
+            AttachmentClaims.releaseClaimedAttachments(claimed.claimedPaths),
+          ),
+        )
+      : undefined;
   return yield* threads
     .dispatch({
       ...command,
@@ -279,6 +335,7 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
         : {}),
     })
     .pipe(
+      Effect.provideService(Orchestrator.AcceptedAttachmentDigests, digests),
       Effect.tap((result) =>
         releaseUnusedClaims(
           claimed.claimedPaths,
@@ -316,7 +373,13 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   yield* AttachmentClaims.validateAttachmentLimits(input.initialMessage?.attachments ?? []);
   if (!input.initialMessage?.attachments.some(AttachmentClaims.attachmentIsPendingUpload)) {
-    return yield* launches.launch(input);
+    const digests = yield* attachmentDigests(
+      input.threadId,
+      input.initialMessage?.attachments ?? [],
+    );
+    return yield* launches
+      .launch(input)
+      .pipe(Effect.provideService(Orchestrator.AcceptedAttachmentDigests, digests));
   }
   if (input.threadId === undefined) {
     return yield* new AttachmentClaims.AttachmentClaimError({
@@ -327,6 +390,9 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
     threadId: input.threadId,
     attachments: input.initialMessage.attachments,
   });
+  const digests = yield* attachmentDigests(input.threadId, claimed.attachments).pipe(
+    Effect.onInterrupt(() => AttachmentClaims.releaseClaimedAttachments(claimed.claimedPaths)),
+  );
   return yield* launches
     .launch({
       ...input,
@@ -345,6 +411,7 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
       },
     })
     .pipe(
+      Effect.provideService(Orchestrator.AcceptedAttachmentDigests, digests),
       Effect.tap((result) =>
         releaseUnusedClaims(
           claimed.claimedPaths,

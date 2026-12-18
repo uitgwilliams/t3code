@@ -1547,6 +1547,81 @@ export const UserInputAnswerSources = Schema.Record(
 );
 export type UserInputAnswerSources = typeof UserInputAnswerSources.Type;
 
+const EvidenceSha256 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const DirectInputTransport = Schema.Literals(["direct_local", "direct_tailscale"]);
+const AuthenticatedInputIdentity = Schema.Struct({
+  environmentId: EnvironmentId,
+  sessionId: AuthSessionId,
+  ownerLineage: EvidenceSha256,
+  authKind: Schema.Literals(["ownerUi", "pairedDevice"]),
+  transportClass: DirectInputTransport,
+});
+const InputEvidenceFailure = Schema.Literals([
+  "session-provenance-missing",
+  "session-inactive",
+  "agent-origin",
+  "cli-pairing",
+  "owner-ancestry-unverified",
+  "transport-non-attesting",
+  "environment-unavailable",
+  "attachment-bytes-unavailable",
+  "answer-source-unverified",
+  "answer-not-completed",
+  "content-edited",
+]);
+export type AuthenticatedInputContext =
+  | ({ readonly status: "verified" } & typeof AuthenticatedInputIdentity.Type)
+  | {
+      readonly status: "unverified";
+      readonly reason: typeof InputEvidenceFailure.Type;
+      readonly transportClass: typeof DirectInputTransport.Type | "unknown";
+    };
+
+const InputEvidenceBinding = {
+  version: Schema.Literal(1),
+  threadId: ThreadId,
+  commandId: CommandId,
+  eventId: EventId,
+};
+const UnverifiedInputEvidence = Schema.Struct({
+  ...InputEvidenceBinding,
+  status: Schema.Literal("unverified"),
+  reason: InputEvidenceFailure,
+  transportClass: Schema.Union([DirectInputTransport, Schema.Literal("unknown")]),
+});
+const VerifiedInputEvidenceFields = {
+  ...InputEvidenceBinding,
+  ...AuthenticatedInputIdentity.fields,
+  status: Schema.Literal("verified"),
+  contentSha256: EvidenceSha256,
+};
+const MessageInputEvidence = Schema.Union([
+  UnverifiedInputEvidence,
+  Schema.Struct({
+    ...VerifiedInputEvidenceFields,
+    messageId: MessageId,
+    attachmentSha256: Schema.Array(EvidenceSha256),
+  }),
+]);
+const AnswerInputEvidence = Schema.Union([
+  UnverifiedInputEvidence,
+  Schema.Struct({
+    ...VerifiedInputEvidenceFields,
+    requestId: RuntimeRequestId,
+    cardItemId: TurnItemId,
+    cardVersion: EvidenceSha256,
+    answerSha256: EvidenceSha256,
+    selections: Schema.Array(
+      Schema.Struct({
+        questionId: Schema.String,
+        source: Schema.Literal("option"),
+        optionIds: Schema.Array(Schema.String),
+        attachmentSha256: Schema.Array(EvidenceSha256),
+      }),
+    ),
+  }),
+]);
+
 const UserInputResponder = Schema.Struct({
   ...AuthClientSessionProvenance.fields,
   authKind: Schema.Literals([...AuthClientSessionOrigin.literals, "agentThread", "delegatedChild"]),
@@ -1587,6 +1662,7 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   feedback: Schema.optional(Schema.String),
   answers: Schema.optional(ProviderUserInputAnswers),
   answerProvenance: Schema.optional(UserInputAnswerProvenance),
+  authenticatedEvidence: Schema.optionalKey(AnswerInputEvidence),
 });
 export type OrchestrationV2RuntimeRequest = typeof OrchestrationV2RuntimeRequest.Type;
 
@@ -1705,6 +1781,7 @@ const DirectOwnerProvenance = Schema.Struct({
 });
 
 export const OrchestrationV2ConversationMessage = Schema.Struct({
+  authenticatedEvidence: Schema.optionalKey(MessageInputEvidence),
   directOwnerProvenance: Schema.optionalKey(DirectOwnerProvenance),
   notification: Schema.optional(OrchestrationV2Notification),
   ...OrchestrationV2CreationFields,

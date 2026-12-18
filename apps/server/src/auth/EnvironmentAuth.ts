@@ -190,6 +190,18 @@ export function directOwnerTransport(
   return undefined;
 }
 
+export function authenticatedInputTransport(request: HttpServerRequest.HttpServerRequest) {
+  // Forwarding headers do not authenticate the ingress peer.
+  if (
+    Object.keys(request.headers).some(
+      (header) => header.startsWith("x-forwarded-") || header === "via",
+    )
+  ) {
+    return undefined;
+  }
+  return directOwnerTransport(request);
+}
+
 interface PairingTransport {
   readonly issuedOverDirectTransport: boolean;
 }
@@ -611,6 +623,7 @@ export class EnvironmentAuth extends Context.Service<
   EnvironmentAuth,
   {
     readonly getDescriptor: () => Effect.Effect<ServerAuthDescriptor>;
+    readonly canAttestInput: (sessionId: AuthSessionId) => Effect.Effect<boolean>;
     readonly getSessionState: (
       request: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<AuthSessionState, ServerAuthInternalError>;
@@ -1939,6 +1952,7 @@ export const make = Effect.gen(function* () {
   });
 
   return EnvironmentAuth.of({
+    canAttestInput: sessions.canAttestInput,
     getDescriptor: Effect.fn("EnvironmentAuth.getDescriptor")(function () {
       return Effect.succeed(descriptor);
     }),

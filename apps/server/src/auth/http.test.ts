@@ -96,6 +96,7 @@ const pairingRoutes: ReadonlyArray<{
   readonly verified: boolean;
 }> = [
   { name: "loopback", peer: "127.0.0.1", headers: {}, verified: true },
+  { name: "forwarded loopback", peer: "127.0.0.1", headers: { via: "proxy" }, verified: false },
   { name: "tailnet peer", peer: "100.64.0.1", headers: {}, verified: true },
   { name: "Cloudflare", peer: "127.0.0.1", headers: { "cf-ray": "test" }, verified: false },
   { name: "LAN", peer: "192.168.1.2", headers: {}, verified: false },
