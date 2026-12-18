@@ -88,6 +88,18 @@ const tailscaleServePortFlag = Flag.Int("tailscale-serve-port").pipe(
   Flag.withDescription("HTTPS port for Tailscale Serve when --tailscale-serve is enabled."),
   Flag.optional,
 );
+const ownerTailscaleIdentitiesFlag = Flag.String("owner-tailscale-identities").pipe(
+  Flag.withDescription(
+    "Path to a root-owned JSON allowlist of pinned Tailscale owner identities (equivalent to T3CODE_OWNER_TAILSCALE_IDENTITIES).",
+  ),
+  Flag.optional,
+);
+const tailscaleOwnerSocketFlag = Flag.String("tailscale-owner-socket").pipe(
+  Flag.withDescription(
+    "Unix domain socket path for Tailscale Serve ingress gated by kernel SO_PEERCRED uid 0 (equivalent to T3CODE_TAILSCALE_OWNER_SOCKET).",
+  ),
+  Flag.optional,
+);
 const lanFlag = Flag.Boolean("lan").pipe(
   Flag.withDescription(
     "Accept connections from your local network and tailnet, not only this machine (equivalent to T3CODE_LAN).",
@@ -174,6 +186,18 @@ const EnvServerConfig = Config.all({
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
+  ownerTailscaleIdentitiesPath: Config.String("T3CODE_OWNER_TAILSCALE_IDENTITIES").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  tailscaleOwnerSocketPath: Config.String("T3CODE_TAILSCALE_OWNER_SOCKET").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  tailscaleLocalApiSocketPath: Config.String("T3CODE_TAILSCALE_LOCALAPI_SOCKET").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
   lan: Config.Boolean("T3CODE_LAN").pipe(Config.option, Config.map(Option.getOrUndefined)),
 });
 
@@ -210,6 +234,8 @@ export interface CliServerFlags {
   readonly logWebSocketEvents: Option.Option<boolean>;
   readonly tailscaleServeEnabled: Option.Option<boolean>;
   readonly tailscaleServePort: Option.Option<number>;
+  readonly ownerTailscaleIdentitiesPath: Option.Option<string>;
+  readonly tailscaleOwnerSocketPath: Option.Option<string>;
   readonly lan: Option.Option<boolean>;
 }
 
@@ -245,6 +271,8 @@ export const sharedServerCommandFlags = {
   logWebSocketEvents: logWebSocketEventsFlag,
   tailscaleServeEnabled: tailscaleServeFlag,
   tailscaleServePort: tailscaleServePortFlag,
+  ownerTailscaleIdentitiesPath: ownerTailscaleIdentitiesFlag,
+  tailscaleOwnerSocketPath: tailscaleOwnerSocketFlag,
   lan: lanFlag,
 } as const;
 
@@ -305,6 +333,8 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     logWebSocketEvents: flags.logWebSocketEvents ?? Option.none(),
     tailscaleServeEnabled: flags.tailscaleServeEnabled ?? Option.none(),
     tailscaleServePort: flags.tailscaleServePort ?? Option.none(),
+    ownerTailscaleIdentitiesPath: flags.ownerTailscaleIdentitiesPath ?? Option.none(),
+    tailscaleOwnerSocketPath: flags.tailscaleOwnerSocketPath ?? Option.none(),
     lan: flags.lan ?? Option.none(),
   } satisfies CliServerFlags;
   const bootstrapFd = Option.getOrUndefined(normalizedFlags.bootstrapFd) ?? env.bootstrapFd;
@@ -431,6 +461,28 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     ),
     () => 443,
   );
+  const ownerTailscaleIdentitiesPath = Option.getOrUndefined(
+    resolveOptionPrecedence(
+      normalizedFlags.ownerTailscaleIdentitiesPath,
+      Option.fromUndefinedOr(env.ownerTailscaleIdentitiesPath),
+    ).pipe(
+      Option.map((value) => value.trim()),
+      Option.filter((value) => value.length > 0),
+    ),
+  );
+  const tailscaleOwnerSocketPath = Option.getOrUndefined(
+    resolveOptionPrecedence(
+      normalizedFlags.tailscaleOwnerSocketPath,
+      Option.fromUndefinedOr(env.tailscaleOwnerSocketPath),
+    ).pipe(
+      Option.map((value) => value.trim()),
+      Option.filter((value) => value.length > 0),
+    ),
+  );
+  const tailscaleLocalApiSocketPath =
+    env.tailscaleLocalApiSocketPath && env.tailscaleLocalApiSocketPath.trim().length > 0
+      ? env.tailscaleLocalApiSocketPath.trim()
+      : undefined;
   const staticDir = devUrl ? undefined : yield* ServerConfig.resolveStaticDir();
   const explicitHost = resolveOptionPrecedence(
     normalizedFlags.host,
@@ -561,6 +613,9 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     logWebSocketEvents,
     tailscaleServeEnabled,
     tailscaleServePort,
+    ...(ownerTailscaleIdentitiesPath === undefined ? {} : { ownerTailscaleIdentitiesPath }),
+    ...(tailscaleOwnerSocketPath === undefined ? {} : { tailscaleOwnerSocketPath }),
+    ...(tailscaleLocalApiSocketPath === undefined ? {} : { tailscaleLocalApiSocketPath }),
   };
 
   return config;
@@ -585,6 +640,8 @@ export const resolveCliAuthConfig = (
       logWebSocketEvents: Option.none(),
       tailscaleServeEnabled: Option.none(),
       tailscaleServePort: Option.none(),
+      ownerTailscaleIdentitiesPath: Option.none(),
+      tailscaleOwnerSocketPath: Option.none(),
       lan: Option.none(),
     },
     cliLogLevel,

@@ -219,6 +219,24 @@ export const AuthBrowserSessionRequest = Schema.Struct({
 });
 export type AuthBrowserSessionRequest = typeof AuthBrowserSessionRequest.Type;
 
+export const TailscaleOwnerIdentityEntry = Schema.Struct({
+  nodeId: TrimmedNonEmptyString,
+  userLogin: TrimmedNonEmptyString,
+  label: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type TailscaleOwnerIdentityEntry = typeof TailscaleOwnerIdentityEntry.Type;
+
+export const TailscaleOwnerIdentityAllowlist = Schema.Struct({
+  version: Schema.Literal(1),
+  owners: Schema.Array(TailscaleOwnerIdentityEntry),
+});
+export type TailscaleOwnerIdentityAllowlist = typeof TailscaleOwnerIdentityAllowlist.Type;
+
+export const AuthTailscaleOwnerSessionRequest = Schema.Struct({
+  label: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type AuthTailscaleOwnerSessionRequest = typeof AuthTailscaleOwnerSessionRequest.Type;
+
 export const AuthBrowserSessionResult = Schema.Struct({
   authenticated: Schema.Literal(true),
   ...authScopeResponseFields,

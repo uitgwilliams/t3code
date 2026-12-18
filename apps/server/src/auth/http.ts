@@ -349,6 +349,7 @@ export const layer = HttpApiBuilder.group(
                 EnvironmentAuth.isBrowserCookieCredential(previousCredential.source)
                 ? previousCredential.token
                 : undefined,
+              { request },
             );
             const cookieName = result.cookieName ?? sessions.cookieName;
             const selectedCookie = yield* Effect.fromResult(
@@ -369,6 +370,55 @@ export const layer = HttpApiBuilder.group(
 
             yield* HttpEffect.appendPreResponseHandler((_request, response) =>
               Effect.succeed(HttpServerResponse.mergeCookies(response, sessionCookies)),
+            );
+            yield* appendCredentialResponseHeaders;
+            return result.response;
+          },
+          Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
+            failEnvironmentAuthInvalid(
+              EnvironmentAuth.serverAuthCredentialReason(error),
+              EnvironmentAuth.serverAuthDpopFailureReason(error),
+              EnvironmentAuth.serverAuthCredentialFailureReason(error),
+            ),
+          ),
+          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+            failEnvironmentInternal("browser_session_issuance_failed", error),
+          ),
+        ),
+      )
+      .handle(
+        "tailscaleOwnerSession",
+        Effect.fn("environment.auth.tailscaleOwnerSession")(
+          function* (args) {
+            yield* annotateEnvironmentRequest(args.endpoint.identifier);
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            const previousCredential = EnvironmentAuth.selectRequestCredential(
+              request,
+              sessions.cookieName,
+              sessions.legacyCookieName,
+            );
+            const previousSessionToken =
+              previousCredential &&
+              EnvironmentAuth.isBrowserCookieCredential(previousCredential.source)
+                ? previousCredential.token
+                : undefined;
+            const result = yield* serverAuth.createTailscaleOwnerBrowserSession(
+              request,
+              deriveAuthClientMetadata({ request }),
+              {
+                ...(args.payload.label === undefined ? {} : { label: args.payload.label }),
+                ...(previousSessionToken === undefined ? {} : { previousSessionToken }),
+              },
+            );
+            const cookieName = result.cookieName ?? sessions.cookieName;
+            const selectedCookie = yield* Effect.fromResult(
+              Cookies.set(Cookies.empty, cookieName, result.sessionToken, {
+                ...sessionCookieOptions(request),
+                expires: DateTime.toDate(result.response.expiresAt),
+              }),
+            ).pipe(Effect.catch(() => failEnvironmentInternal("browser_session_cookie_failed")));
+            yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+              Effect.succeed(HttpServerResponse.mergeCookies(response, selectedCookie)),
             );
             yield* appendCredentialResponseHeaders;
             return result.response;
@@ -445,9 +495,12 @@ export const layer = HttpApiBuilder.group(
                   ...(args.payload.client_os ? { os: args.payload.client_os } : {}),
                 },
               }),
-              proof
-                ? { proofKeyThumbprint: proof.thumbprint, consumeProof: proof.consume }
-                : undefined,
+              {
+                ...(proof
+                  ? { proofKeyThumbprint: proof.thumbprint, consumeProof: proof.consume }
+                  : {}),
+                request,
+              },
             );
           },
           traceRelayRequest,
@@ -533,13 +586,14 @@ export const layer = HttpApiBuilder.group(
               return yield* failEnvironmentInvalidRequest("session_key_required");
             }
             const request = yield* HttpServerRequest.HttpServerRequest;
+            const issuedOverDirectTransport =
+              (yield* serverAuth.resolveAuthenticatedInputTransport(request)) !== undefined;
             return yield* serverAuth.issuePairingCredential(
               args.payload,
               session,
               bindToSessionKey ? session.proofKeyThumbprint : undefined,
               {
-                issuedOverDirectTransport:
-                  EnvironmentAuth.authenticatedInputTransport(request) !== undefined,
+                issuedOverDirectTransport,
               },
             );
           },

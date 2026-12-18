@@ -2144,7 +2144,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
 
 export function makeDirectOwnerMessageContext(
   session: Pick<EnvironmentAuth.AuthenticatedSession, "sessionId" | "provenance">,
-  transport: ReturnType<typeof EnvironmentAuth.directOwnerTransport>,
+  transport: EnvironmentAuth.AuthenticatedInputTransport | undefined,
   environmentId: EnvironmentId | undefined,
 ) {
   const authKind = EnvironmentAuth.verifiedOwnerAuthKind(session.provenance);
@@ -2200,7 +2200,7 @@ export const layerWsRpc = (
   settingsClient: ServerSettings.SettingsClient,
   /** Set for a socket from this machine or over Tailscale: its uploads may pass the usual cap. */
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
-  directOwnerTransport?: ReturnType<typeof EnvironmentAuth.directOwnerTransport>,
+  directOwnerTransport?: EnvironmentAuth.AuthenticatedInputTransport,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -2360,6 +2360,16 @@ export const layerWsRpc = (
         directOwnerTransport,
         humanMessageEnvironmentId,
       );
+      const roleRoutingWriter =
+        directOwner === undefined
+          ? undefined
+          : {
+              sessionId: directOwner.sessionId,
+              transportClass:
+                directOwner.transportClass === "tailscale_verified"
+                  ? ("direct_tailscale" as const)
+                  : directOwner.transportClass,
+            };
       const inputContext = authenticatedInputContext(
         currentSession,
         directOwnerTransport,
@@ -4013,19 +4023,19 @@ export const layerWsRpc = (
         [WS_METHODS.roleRoutingSetRole]: (input) =>
           roleRouting
             .setRole(input)
-            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+            .pipe(Effect.provideService(RoleRoutingWriterIdentity, roleRoutingWriter)),
         [WS_METHODS.roleRoutingSetPreset]: (input) =>
           roleRouting
             .setPreset(input)
-            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+            .pipe(Effect.provideService(RoleRoutingWriterIdentity, roleRoutingWriter)),
         [WS_METHODS.roleRoutingResetScope]: (input) =>
           roleRouting
             .resetScope(input)
-            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+            .pipe(Effect.provideService(RoleRoutingWriterIdentity, roleRoutingWriter)),
         [WS_METHODS.roleRoutingRollback]: (input) =>
           roleRouting
             .rollback(input)
-            .pipe(Effect.provideService(RoleRoutingWriterIdentity, directOwner)),
+            .pipe(Effect.provideService(RoleRoutingWriterIdentity, roleRoutingWriter)),
         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           processResourceMonitor.readHistory(input),
@@ -5053,7 +5063,6 @@ export const layer = Layer.unwrap(
       "/ws",
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
-        const directOwnerTransport = EnvironmentAuth.directOwnerTransport(request);
         const url = requestUrl(request);
         if (Option.isNone(url) || !hasCompatibleOrchestrationProtocol(url.value)) {
           return HttpServerResponse.jsonUnsafe(
@@ -5066,6 +5075,9 @@ export const layer = Layer.unwrap(
           );
         }
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const directOwnerTransport = yield* serverAuth.resolveDirectOwnerTransport(request);
+        const authenticatedInputTransport =
+          yield* serverAuth.resolveAuthenticatedInputTransport(request);
         const sessions = yield* SessionStore.SessionStore;
         const analytics = yield* AnalyticsService.AnalyticsService;
         const session = yield* serverAuth.authenticateWebSocketUpgrade(request, "rpc").pipe(
@@ -5132,13 +5144,16 @@ export const layer = Layer.unwrap(
               serverBrowser,
               reportProfiles,
               readSettingsClient(url.value),
-              isDirectRouteRequest(request)
+              isDirectRouteRequest(request) || authenticatedInputTransport === "tailscale_verified"
                 ? {
                     maxUploadBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
-                    ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
+                    ...(isTailscalePeerRequest(request) ||
+                    authenticatedInputTransport === "tailscale_verified"
+                      ? { tailscalePeer: true as const }
+                      : {}),
                   }
                 : undefined,
-              EnvironmentAuth.authenticatedInputTransport(request),
+              authenticatedInputTransport,
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.
