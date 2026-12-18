@@ -15,6 +15,7 @@ import SwitchFenceSelectionSequence from "./G3Migrations/011_SwitchFenceSelectio
 import ScheduledTaskLastSucceededAt from "./G3Migrations/012_ScheduledTaskLastSucceededAt.ts";
 
 import ThreadSendReceipts from "./G3Migrations/013_ThreadSendReceipts.ts";
+import ThreadSendAttempts from "./G3Migrations/014_ThreadSendAttempts.ts";
 
 type MigrationRow = { readonly id: number; readonly name: string };
 
@@ -35,6 +36,7 @@ export const g3MigrationEntries = [
   [11, "SwitchFenceSelectionSequence", SwitchFenceSelectionSequence],
   [12, "ScheduledTaskLastSucceededAt", ScheduledTaskLastSucceededAt],
   [13, "ThreadSendReceipts", ThreadSendReceipts],
+  [14, "ThreadSendAttempts", ThreadSendAttempts],
 ] as const;
 
 // G3 builds before g3_sql_migrations recorded ProjectLeadThread as upstream 121. That receipt stays

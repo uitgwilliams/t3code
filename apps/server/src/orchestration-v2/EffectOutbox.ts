@@ -32,6 +32,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ThreadSendAttempts from "../persistence/ThreadSendAttempts.ts";
 import { forkParked } from "../serverActivation.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
@@ -270,6 +271,10 @@ export interface EffectOutboxV2Shape {
     readonly excludeRestartContinuations?: boolean;
     readonly maxRunningTitleGenerations?: number;
   }) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
+  readonly updateSendAttempt: (
+    effect: OrchestrationEffectV2,
+    update: ThreadSendAttempts.AttemptUpdate,
+  ) => Effect.Effect<void>;
   readonly nextClaimableAt: (input?: {
     readonly maxRunningTitleGenerations?: number;
   }) => Effect.Effect<Option.Option<DateTime.Utc>, EffectOutboxError>;
@@ -586,7 +591,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               AND effect_type IN ${sql.in(effectTypes)}
             RETURNING effect_id
           `;
-          return rows.map(({ effect_id }) => effect_id);
+          const effectIds = rows.map(({ effect_id }) => effect_id);
+          yield* ThreadSendAttempts.settle(sql, effectIds);
+          return effectIds;
         },
         Effect.mapError((cause) => new EffectOutboxError({ operation: "cancel-unsettled", cause })),
       ),
@@ -618,6 +625,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         yield* signalSettled([effectId]);
       }),
       reconcileAfterProcessLoss: Effect.gen(function* () {
+        yield* ThreadSendAttempts.settle(sql);
         const now = DateTime.formatIso(yield* DateTime.now);
         const cancelledRows = yield* sql<{ readonly effect_id: string }>`
           UPDATE orchestration_v2_effect_outbox
@@ -650,6 +658,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           (cause) => new EffectOutboxError({ operation: "reconcile-process-loss", cause }),
         ),
       ),
+      updateSendAttempt: (effect, update) => ThreadSendAttempts.update(sql, effect, update),
       // The worker polls for the next effect even when there is no work to claim.
       claimNext: Effect.fnUntraced(
         function* ({ workerId, excludeRestartContinuations = false, maxRunningTitleGenerations }) {
@@ -679,10 +688,20 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             RETURNING *
           `;
           while (true) {
-            const rows = yield* claimStatement.pipe(Effect.withTracerEnabled(false));
-            const row = rows[0];
-            if (row === undefined) return Option.none();
-            const decoded = yield* Effect.result(rowToEffect(row));
+            const claim = yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const [row] = yield* claimStatement;
+                  if (row === undefined) return undefined;
+                  const decoded = yield* Effect.result(rowToEffect(row));
+                  if (Result.isSuccess(decoded))
+                    yield* ThreadSendAttempts.begin(sql, decoded.success);
+                  return { row, decoded };
+                }),
+              )
+              .pipe(Effect.withTracerEnabled(false));
+            if (claim === undefined) return Option.none();
+            const { row, decoded } = claim;
             if (Result.isSuccess(decoded)) {
               cancellationSignals.set(row.effect_id, Deferred.makeUnsafe<void>());
               return Option.some(decoded.success);
@@ -747,6 +766,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             RETURNING effect_id
           `;
           if (rows.length === 1) {
+            yield* ThreadSendAttempts.settle(sql, [effectId]);
             cancellationSignals.delete(effectId);
             yield* signalSettled([effectId]);
             yield* notifyAvailable();
@@ -781,6 +801,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             RETURNING effect_id
           `;
           if (rows.length === 1) {
+            yield* ThreadSendAttempts.settle(sql, [effectId]);
             cancellationSignals.delete(effectId);
             yield* notifyAvailable();
           }
@@ -810,6 +831,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             RETURNING effect_id
           `;
           if (rows.length === 1) {
+            yield* ThreadSendAttempts.settle(sql, [effectId]);
             cancellationSignals.delete(effectId);
             yield* signalSettled([effectId]);
             yield* notifyAvailable();
