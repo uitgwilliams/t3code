@@ -310,6 +310,15 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   }),
   workState: Schema.Literals(["working", "waiting_for_children", "result_available"]),
   hasPendingChildRuns: Schema.Boolean,
+  runs: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        runId: RunId,
+        startedAt: Schema.NullOr(IsoDateTime),
+        endedAt: Schema.NullOr(IsoDateTime),
+      }),
+    ),
+  ).annotate({ description: "Run timings for the local child thread in ordinal order." }),
   latestTerminalRunId: Schema.NullOr(RunId),
   latestTerminalStatus: Schema.NullOr(OrchestratorMcpTerminalDelegatedTaskStatus),
   latestTerminalSummary: Schema.NullOr(Schema.String),
