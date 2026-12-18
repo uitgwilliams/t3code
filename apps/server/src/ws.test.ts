@@ -237,6 +237,7 @@ import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 
 import * as EventStore from "./orchestration-v2/EventStore.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
@@ -2388,14 +2389,65 @@ it.effect.each([true, false])(
 );
 
 it.live.each([
-  { subject: "desktop-bootstrap", extensions: "", framed: false },
-  { subject: "one-time-token", extensions: "permessage-deflate", framed: false },
+  { subject: "desktop-bootstrap", extensions: "", framed: false, armed: false },
+  { subject: "one-time-token", extensions: "permessage-deflate", framed: false, armed: true },
 ])(
-  "negotiates compression for $subject sessions (framed=$framed)",
-  ({ subject, extensions, framed }) =>
+  "negotiates compression and dispatches raw requests for $subject (armed=$armed)",
+  ({ subject, extensions, framed, armed }) =>
     Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("synthetic-environment");
+      const projectId = ProjectId.make("synthetic-project");
+      const policy = () => null;
+      const desk = yield* Layer.build(
+        DeskRelay.layer({ environmentId, policy }).pipe(
+          Layer.provideMerge(
+            DeskReservationAuthority.layer({
+              environmentId,
+              serverInstanceId: "synthetic",
+              policy,
+            }),
+          ),
+          Layer.provideMerge(DeskFence.layer(environmentId)),
+          Layer.provideMerge(DeskProviderEvidence.layer(environmentId, "synthetic")),
+          Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: armed
+                  ? { T3CODE_DESK_INTAKE: "1", T3CODE_DESK_INTAKE_PROJECT_ID: projectId }
+                  : {},
+              }),
+            ),
+          ),
+        ),
+      );
+      const sql = Context.get(desk, SqlClient.SqlClient);
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, payload_json, created_at, updated_at)
+        VALUES ('synthetic-root', ${projectId}, 'synthetic', 'instance', 'full-access', 'default',
+          '{"lineage":{"parentThreadId":null}}', 'now', 'now')
+      `;
+      yield* sql`
+        UPDATE g3_desk_generation_fence SET environment_id = ${environmentId},
+          project_id = ${projectId}, active_thread_id = 'synthetic-root', desk_generation = 1,
+          last_idempotency_key = 'synthetic' WHERE id = 1
+      `;
+      const successful = { sequence: 1, storedEvents: [], replayed: true } as const;
+      const dispatch = (command: { readonly type: string }) => {
+        assert.equal(command.type, "thread.stop");
+        assert.notProperty(command, "syntheticUnknownKey");
+        return Effect.succeed(successful);
+      };
       const services = Layer.mergeAll(
         layerUnusedConfigRpcServices,
+        Layer.succeed(DeskRelay.DeskRelay, Context.get(desk, DeskRelay.DeskRelay)),
+        Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
+          awaitCommandReady: Effect.void,
+          enqueueCommand: (effect) => effect,
+        }),
+        Layer.mock(Orchestrator.OrchestratorV2)({ dispatch }),
+        Layer.mock(ThreadManagement.ThreadManagementService)({ dispatch }),
         Layer.mock(ServerBrowser.ServerBrowser)({
           profileReporter: Effect.succeed(() => Effect.void),
         }),
@@ -2409,7 +2461,8 @@ it.live.each([
               sessionId: AuthSessionId.make("compression-test"),
               subject,
               method: "bearer-access-token",
-              scopes: [],
+              scopes: [AuthOrchestrationOperateScope],
+              provenance: ownerUiProvenance,
             }),
         }),
         Layer.mock(SessionStore.SessionStore)({
@@ -2429,7 +2482,9 @@ it.live.each([
         Layer.mock(ExternalLauncher.ExternalLauncher)({}),
         Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
         Layer.mock(DirectEndpoints.DirectEndpoints)({}),
-        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(environmentId),
+        }),
         Layer.mock(VcsProcess.VcsProcess)({
           run: (input) =>
             Effect.fail(
@@ -2479,6 +2534,34 @@ it.live.each([
           }),
       );
       assert.equal(socket.extensions, extensions);
+      for (const extra of [false, true]) {
+        const response = yield* Effect.promise(
+          () =>
+            new Promise<string>((resolve, reject) => {
+              socket.once("message", (data) => resolve(data.toString()));
+              socket.once("error", reject);
+              socket.send(
+                JSON.stringify({
+                  _tag: "Request",
+                  id: extra ? "2" : "1",
+                  tag: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+                  headers: [],
+                  payload: {
+                    type: "thread.stop",
+                    threadId: "synthetic-root",
+                    commandId: extra ? "synthetic-extra" : "synthetic-clean",
+                    shownDeskGeneration: 1,
+                    ...(extra ? { syntheticUnknownKey: "syntheticUnknownValue" } : {}),
+                  },
+                }),
+              );
+            }),
+        );
+        assert.notInclude(response, "syntheticUnknownKey");
+        assert.notInclude(response, "syntheticUnknownValue");
+        if (armed && extra) assert.include(response, "desk_intake_refused");
+        else assert.include(response, '"sequence":1');
+      }
     }).pipe(Effect.scoped),
 );
 

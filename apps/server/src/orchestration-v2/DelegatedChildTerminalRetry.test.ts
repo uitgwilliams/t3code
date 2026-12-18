@@ -16,9 +16,13 @@ import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/sql/SqlClient";
+import { DeskDispatchCommitGuard } from "../desk/DeskFence.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -305,7 +309,7 @@ it.effect("a delegated child that fails to start reaches its parent after a fail
   }),
 );
 
-it.effect("stopping a delegated child with a queued message does not report the task ended", () =>
+it.effect("a guarded Desk stop preserves delegated work and ordinary Stop reaches the child", () =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace("delegated-stop-race");
     const turns: Array<{
@@ -423,11 +427,12 @@ it.effect("stopping a delegated child with a queued message does not report the 
           };
         }),
     };
+    const databaseLayer = SqlitePersistence.layerMemory;
     const layerTest = ProviderReplayHarness.layerWithRegistry(
       { name: "delegated-stop-race" },
       ProviderAdapterRegistry.layerSingle(adapter),
-      { runEffectWorker: false },
-    );
+      { databaseLayer, runEffectWorker: false },
+    ).pipe(Layer.provideMerge(databaseLayer));
 
     return yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -439,12 +444,6 @@ it.effect("stopping a delegated child with a queued message does not report the 
           Stream.runDrain,
           Effect.forkScoped,
         );
-      const settle = Effect.gen(function* () {
-        for (let attempt = 0; attempt < 5; attempt++) {
-          yield* worker.drain();
-          yield* TestClock.adjust("1 second");
-        }
-      });
       yield* orchestrator.dispatch({
         type: "thread.create",
         commandId: CommandId.make("create-parent"),
@@ -495,15 +494,29 @@ it.effect("stopping a delegated child with a queued message does not report the 
       const childThreadId = task.childThreadId!;
 
       // The parent's own turn ends, so a completion wake would start it again.
+      const parentCompleted = yield* watch(
+        (event) =>
+          event.threadId === stopRaceParentId &&
+          event.type === "run.updated" &&
+          event.payload.status === "completed",
+      );
+      const childRunning = yield* watch(
+        (event) =>
+          event.threadId === childThreadId &&
+          event.type === "provider-turn.updated" &&
+          event.payload.status === "running",
+      );
       yield* terminal(
         turns.find((entry) => entry.turn.threadId === stopRaceParentId)!,
         "completed",
       );
-      yield* settle;
+      yield* worker.drain();
+      yield* Fiber.join(parentCompleted);
+      yield* Fiber.join(childRunning);
       const childRun = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
       assert.equal(childRun.status, "running");
 
-      // The user types a message in the child pane, then presses Stop there.
+      // The user types a message in the child pane while delegated work is still active.
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make("child-follow-up"),
@@ -515,14 +528,35 @@ it.effect("stopping a delegated child with a queued message does not report the 
         createdBy: "user",
         creationSource: "web",
       });
-      yield* orchestrator.dispatch({
-        type: "run.interrupt",
-        commandId: CommandId.make("child-stop"),
-        threadId: childThreadId,
-        runId: childRun.id,
-        holdQueue: true,
-      });
-      yield* settle;
+      yield* worker.drain();
+      const sql = yield* SqlClient.SqlClient;
+      const childEffects = sql`
+        SELECT * FROM orchestration_v2_effect_outbox WHERE thread_id = ${childThreadId}
+        ORDER BY effect_id
+      `;
+      const beforeChild = yield* orchestrator.getThreadProjection(childThreadId);
+      const beforeEffects = yield* childEffects;
+      assert.deepEqual(
+        beforeChild.runs.map((run) => run.status),
+        ["running", "queued"],
+      );
+      const commandId = CommandId.make("guarded-parent-stop");
+      const stop = { type: "thread.stop", commandId, threadId: stopRaceParentId } as const;
+      yield* orchestrator
+        .dispatch(stop)
+        .pipe(Effect.provideService(DeskDispatchCommitGuard, { commandId, check: Effect.void }));
+      yield* worker.drain();
+      assert.deepEqual(yield* orchestrator.getThreadProjection(childThreadId), beforeChild);
+      assert.deepEqual(yield* childEffects, beforeEffects);
+      const childInterrupted = yield* watch(
+        (event) =>
+          event.threadId === childThreadId &&
+          event.type === "run.updated" &&
+          event.payload.status === "interrupted",
+      );
+      yield* orchestrator.dispatch({ ...stop, commandId: CommandId.make("ordinary-parent-stop") });
+      yield* worker.drain();
+      yield* Fiber.join(childInterrupted);
 
       const child = yield* orchestrator.getThreadProjection(childThreadId);
       assert.deepEqual(
@@ -547,13 +581,20 @@ it.effect("stopping a delegated child with a queued message does not report the 
       );
 
       // Discarding the held message leaves the stopped run as the task's result.
+      const delegationInterrupted = yield* watch(
+        (event) =>
+          event.type === "subagent.updated" &&
+          event.payload.id === task.id &&
+          event.payload.status === "interrupted",
+      );
       yield* orchestrator.dispatch({
         type: "queued-run.cancel",
         commandId: CommandId.make("child-discard"),
         threadId: childThreadId,
         runId: child.runs[1]!.id,
       });
-      yield* settle;
+      yield* worker.drain();
+      yield* Fiber.join(delegationInterrupted);
       const settled = yield* orchestrator.getThreadProjection(stopRaceParentId);
       assert.equal(settled.subagents.find((row) => row.id === task.id)?.status, "interrupted");
     }).pipe(Effect.provide(layerTest));
