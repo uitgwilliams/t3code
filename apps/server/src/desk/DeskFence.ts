@@ -83,6 +83,8 @@ export const layer = (environmentId: EnvironmentId) =>
         const refusal = new DeskError({ code: "desk_intake_refused" });
         if (Option.isNone(pinnedProject)) return yield* refusal;
         const fence = yield* read().pipe(Effect.mapError(() => refusal));
+        if (fence.environmentId !== null && fence.environmentId !== environmentId)
+          return yield* refusal;
         const ancestry = yield* sql<{
           readonly id: string;
           readonly projectId: string | null;
@@ -124,6 +126,7 @@ export const layer = (environmentId: EnvironmentId) =>
               row.projectId === pinnedProject.value ||
               (row.projectId !== null && row.projectId === fence.projectId) ||
               row.id === fence.activeThreadId ||
+              row.id === fence.previousThreadId ||
               row.isRetired === 1,
           )
         ) {
@@ -140,7 +143,6 @@ export const layer = (environmentId: EnvironmentId) =>
           return "unrelated" as const;
         }
         if (
-          (fence.environmentId !== null && fence.environmentId !== environmentId) ||
           ancestry.some((row) => row.projectId === null) ||
           !ancestry.some((row) => row.isRoot === 1)
         ) {

@@ -139,6 +139,11 @@ it.effect("checks the armed Desk fence in dispatch receipts, including replay", 
       DeskDispatchPolicy.admit(fence, { ...command, reason: "private" }, true),
       DeskDispatchPolicy.admit(fence, { ...command, shownDeskGeneration: undefined }, true),
       DeskDispatchPolicy.admit(fence, { ...command, deskIntakeUnexpectedFields: true }, true),
+      DeskDispatchPolicy.admit(
+        fence,
+        { ...command, commandId: CommandId.make("switch:reserved") },
+        true,
+      ),
     ]) {
       assert.propertyVal(yield* Effect.flip(refused), "code", "desk_intake_refused");
     }

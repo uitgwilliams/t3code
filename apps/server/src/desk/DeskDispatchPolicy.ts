@@ -1,6 +1,7 @@
 import type { OrchestrationV2Command, ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
+import { SWITCH_COMMAND_ID_PREFIX } from "../orchestration-v2/SwitchFence.ts";
 import { DeskError } from "./DeskError.ts";
 import type * as DeskFence from "./DeskFence.ts";
 
@@ -144,7 +145,8 @@ export const admit = Effect.fn("DeskDispatchPolicy.admit")(function* (
     ("deskIntakeUnexpectedFields" in command && command.deskIntakeUnexpectedFields === true) ||
     hasUnexpectedDeskControlFields(command, command.type) ||
     !protocolId.test(command.threadId) ||
-    !protocolId.test(command.commandId)
+    !protocolId.test(command.commandId) ||
+    command.commandId.startsWith(SWITCH_COMMAND_ID_PREFIX)
   )
     return yield* refusal();
 
