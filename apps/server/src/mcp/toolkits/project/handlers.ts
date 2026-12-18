@@ -22,9 +22,12 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
+import * as ServerConfig from "../../../config.ts";
+import * as CommandReceiptStore from "../../../orchestration-v2/CommandReceiptStore.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
 import { runOutcome } from "../../../orchestration-v2/RestartBackgroundNote.ts";
@@ -713,11 +716,18 @@ const launchesThread = McpToolAccess.startsThreads(
         });
 
       const project = yield* getLaunchProject(projectId);
-      const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
-      if (yield* folders.isScratchProject(projectId)) return yield* requiresExistingLaunchProject;
+      const config = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      if (
+        path.resolve(project.workspaceRoot) ===
+        ManagedProjectFolders.scratchFolderRoot(config.baseDir, path)
+      )
+        return yield* requiresExistingLaunchProject;
 
-      const { scope } = context;
+      const { scope, threads } = context;
       const logicalRequests = yield* LogicalMcpRequests.LogicalMcpRequests;
+      const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const digest = yield* Digest.Digest;
       return yield* logicalRequests.run(
         [
           scope.environmentId,
@@ -729,6 +739,18 @@ const launchesThread = McpToolAccess.startsThreads(
         content,
         ProjectToolkit.tools.t3_thread_launch.successSchema,
         (key) => launchThread(context, { key, project }),
+        {
+          canReleaseOnFailure: Effect.fn("mcp.launchThread.canReleaseOnFailure")(
+            function* (key: string) {
+              const commandId = yield* launchCommandId("logical-mcp", key);
+              const receipt = yield* commandReceipts.getByCommandId(commandId);
+              if (Option.isSome(receipt) && receipt.value.status !== "rejected") return false;
+              return (yield* threads.getThreadShell(ThreadId.make(commandId))) === null;
+            },
+            Effect.provideService(Digest.Digest, digest),
+            Effect.orElseSucceed(() => false),
+          ),
+        },
       );
     });
   },
@@ -742,39 +764,56 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
     (input, environmentId, launched) =>
       Effect.gen(function* () {
         const { scope, threads, caller } = yield* loadCaller();
-        const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
-        if (input.notifyOnCompletion === true && caller !== undefined && launched.runId !== null)
-          yield* notifyWhenLaunchEnds(
-            {
-              callerId: caller.id,
-              threadId: launched.threadId,
-              projectId: launched.projectId,
-              runId: launched.runId,
-              link: launched.link,
-            },
-            environmentId,
+        if (caller === undefined) return launched;
+        const followUp = Effect.gen(function* () {
+          if (input.notifyOnCompletion === true && launched.runId !== null)
+            yield* notifyWhenLaunchEnds(
+              {
+                callerId: caller.id,
+                threadId: launched.threadId,
+                projectId: launched.projectId,
+                runId: launched.runId,
+                link: launched.link,
+              },
+              environmentId,
+            );
+          const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+          // A task or a workflow step there belongs to its run here, not to a group.
+          if (
+            Option.isNone(forwarding) ||
+            input.delegatedFrom !== undefined ||
+            input.workflowRun !== undefined
+          )
+            return;
+          yield* SpawnGroup.groupSpawnedThread(
+            scope,
+            threads,
+            caller.id,
+            (group) =>
+              forwarding.value.call(scope, ThreadToolkit.tools.t3_thread_group, environmentId, {
+                threadId: launched.threadId,
+                action: "group",
+                group,
+              }),
+            `${environmentId}:${launched.threadId}`,
           );
-        // A task or a workflow step there belongs to its run here, not to a group.
-        if (
-          caller === undefined ||
-          Option.isNone(forwarding) ||
-          input.delegatedFrom !== undefined ||
-          input.workflowRun !== undefined
-        )
-          return launched;
-        // The machine there refuses while its Thread groups is off, and an older one has no such tool.
-        yield* SpawnGroup.groupSpawnedThread(
-          scope,
-          threads,
-          caller.id,
-          (group) =>
-            forwarding.value.call(scope, ThreadToolkit.tools.t3_thread_group, environmentId, {
-              threadId: launched.threadId,
-              action: "group",
-              group,
-            }),
-          `${environmentId}:${launched.threadId}`,
-        );
+        });
+        if (input.logicalRequestId === undefined) {
+          yield* followUp;
+        } else {
+          const logicalRequests = yield* LogicalMcpRequests.LogicalMcpRequests;
+          yield* logicalRequests.run(
+            [
+              environmentId,
+              "forwarded-thread-launch",
+              launched.threadId,
+              ...McpInvocationContext.logicalRequestOwner(scope),
+            ],
+            null,
+            Schema.Null,
+            () => followUp.pipe(Effect.as(null)),
+          );
+        }
         return launched;
       }).pipe(Effect.orElseSucceed(() => launched)),
   ),

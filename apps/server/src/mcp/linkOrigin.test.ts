@@ -28,7 +28,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
 import * as Option from "effect/Option";
-import { McpSchema, McpServer } from "effect/ai";
+import { McpSchema, McpServer, type Tool } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -68,6 +68,13 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const projectId = ProjectId.make("project:link-origin");
+const peerLaunch = {
+  threadId: ThreadId.make("thread:peer-launch"),
+  projectId,
+  modelSelection: { instanceId, model: "gpt-5" },
+  runId: null,
+  status: null,
+};
 const adapter = {
   instanceId,
   driver: ProviderDriverKind.make("codex"),
@@ -188,7 +195,17 @@ const layerTools = Layer.mergeAll(
   ),
   Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
   Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-  Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+  Layer.provide(
+    Layer.mock(PeerForwarding.PeerForwarding)({
+      call: (_scope, tool) => {
+        if (tool.name === "t3_thread_launch")
+          return Effect.succeed(peerLaunch as Tool.Success<typeof tool>);
+        if (tool.name === "t3_thread_group")
+          return Effect.succeed({ sequence: 1 } as Tool.Success<typeof tool>);
+        return Effect.die(`Unexpected peer tool: ${tool.name}`);
+      },
+    }),
+  ),
   Layer.provide(
     Layer.merge(
       Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
@@ -384,6 +401,41 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
     }),
   );
 
+  it.effect("scopes logical launch replays by linked thread and link session", () =>
+    Effect.gen(function* () {
+      const senderThread = {
+        environmentId: EnvironmentId.make("environment:laptop"),
+        threadId: ThreadId.make("thread:laptop-parent"),
+        title: "Laptop parent",
+      };
+      const caller = {
+        ...laptop,
+        client: { ...laptop.client!, senderThread },
+      };
+      const title = "Launch from the laptop";
+      const retry = { logicalRequestId: "launch" };
+      const first = yield* launch(caller, title, { ...retry, clientRequestId: "first" });
+      assert.equal(yield* launch(caller, title, { ...retry, clientRequestId: "second" }), first);
+
+      const changed = yield* call(caller, "t3_thread_launch", {
+        projectId,
+        title: "Different title",
+        modelSelection: { instanceId, model: "gpt-5" },
+        ...retry,
+      });
+      assert.equal(failureCode(changed), "invalid_request");
+      assert.include(JSON.stringify(changed.content), "different request content");
+
+      const renewedLink = {
+        ...clientScope("laptop-renewed", true, "auto"),
+        client: { ...caller.client, sessionId: "laptop-renewed" },
+      };
+      const other = yield* launch(renewedLink, title, retry);
+      assert.notEqual(other, first);
+      assert.equal(yield* launch(renewedLink, title, retry), other);
+    }),
+  );
+
   it.effect("changes only that link's threads below full access", () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -574,6 +626,19 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
       assert.notEqual(shared?.id, fresh?.id);
       assert.deepEqual(yield* Effect.forEach(raced, groupOf), [shared, shared]);
       assert.deepEqual(yield* groupOf(later), fresh);
+
+      // A logical replay leaves the original grouping decision in place.
+      yield* setGroup(parent, null);
+      const remote = {
+        environmentId: EnvironmentId.make("environment:laptop"),
+        logicalRequestId: "peer-worker",
+      };
+      assert.equal(yield* launch(agent(false), "Peer worker", remote), peerLaunch.threadId);
+      assert.equal(yield* launch(agent(true), "Peer worker", remote), peerLaunch.threadId);
+      assert.equal(yield* groupOf(parent), null);
+      const legacyRemote = { environmentId: remote.environmentId };
+      yield* launch(agent(true), "Legacy peer worker", legacyRemote);
+      assert.isNotNull(yield* groupOf(parent));
 
       // A linked launch runs its group step once per launched thread, so its retry changes nothing.
       const threads = yield* ThreadManagement.ThreadManagementService;
