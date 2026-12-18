@@ -5526,9 +5526,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                         !inactivePmExpanded && "-rotate-90",
                                       )}
                                     />
-                                    <span className="min-w-0 flex-1 truncate">
-                                      {gt({ context: "sidebar section" })`Inactive`}{" "}
-                                      <span className="font-normal text-secondary-label tabular-nums">
+                                    <span className="flex min-w-0 flex-1 gap-1.5">
+                                      <span className="min-w-0 truncate">{gt({
+                                        context: "sidebar section",
+                                      })`Inactive`}</span>{" "}
+                                      <span className="shrink-0 font-normal text-secondary-label tabular-nums">
                                         · {inactivePmThreads.length}
                                       </span>
                                     </span>
