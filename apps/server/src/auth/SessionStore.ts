@@ -3,6 +3,7 @@ import {
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
   AuthEnvironmentScopes,
+  AuthOrchestrationOperateScope,
   type AuthClientMetadata,
   type AuthClientSession,
   type AuthClientSessionProvenance,
@@ -437,6 +438,7 @@ export class SessionStore extends Context.Service<
       SessionCredentialError | ServerAuthInvalidCredentialError | ServerAuthInternalError
     >;
     readonly verify: (token: string) => Effect.Effect<VerifiedSession, SessionCredentialError>;
+    readonly canAttestInput: (sessionId: AuthSessionId) => Effect.Effect<boolean>;
     /**
      * Moves a live session's expiry to `expiresAt` unless it is already within `step` of it, and
      * returns the expiry it now has. None when it is revoked, expired or missing.
@@ -682,6 +684,20 @@ const make = Effect.gen(function* () {
       ),
       Effect.withSpan("SessionStore.markConnected"),
     );
+
+  const canAttestInput = Effect.fn("SessionStore.canAttestInput")(function* (
+    sessionId: AuthSessionId,
+  ) {
+    const row = yield* authSessions.getById({ sessionId }).pipe(Effect.option);
+    const now = yield* DateTime.now;
+    if (Option.isNone(row) || Option.isNone(row.value)) return false;
+    const session = row.value.value;
+    return (
+      session.revokedAt === null &&
+      session.expiresAt.epochMilliseconds > now.epochMilliseconds &&
+      session.scopes.includes(AuthOrchestrationOperateScope)
+    );
+  });
 
   const markDisconnected: SessionStore["Service"]["markDisconnected"] = (sessionId) =>
     Ref.update(connectedSessionsRef, (current) => {
@@ -1347,6 +1363,7 @@ const make = Effect.gen(function* () {
     renew,
     extend,
     verify,
+    canAttestInput,
     issueWebSocketToken,
     verifyWebSocketToken,
     listActive,

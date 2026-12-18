@@ -145,6 +145,9 @@ it.each(directOwnerTransportCases)("classifies direct owner transport for $name"
     }),
   );
   expect(EnvironmentAuth.directOwnerTransport(request)).toBe(scenario.expected);
+  expect(EnvironmentAuth.authenticatedInputTransport(request)).toBe(
+    scenario.headers?.["x-forwarded-for"] === undefined ? scenario.expected : undefined,
+  );
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
@@ -901,6 +904,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             expect(websocket.provenance).toEqual(session.provenance);
           }
         }
+        expect(yield* serverAuth.canAttestInput(ownerPair.sessionId)).toBe(true);
+        expect(yield* serverAuth.revokeSession(ownerPair.sessionId)).toBe(true);
+        expect(yield* serverAuth.canAttestInput(ownerPair.sessionId)).toBe(false);
       }).pipe(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),

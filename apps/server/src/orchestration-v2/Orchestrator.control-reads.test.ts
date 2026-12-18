@@ -819,8 +819,16 @@ it.effect(
           lastError: null,
         },
       });
-      for (const [ordinal, mode] of ["legacy", "live", "cli-paired", "message"].entries()) {
+      for (const [ordinal, mode] of [
+        "legacy",
+        "live",
+        "cli-paired",
+        "verified",
+        "mcp",
+        "message",
+      ].entries()) {
         const recordsProvenance = mode === "live" || mode === "cli-paired";
+        const optionOnly = mode === "verified" || mode === "mcp";
         const requestId = RuntimeRequestId.make(`request:${mode}`);
         const commandId = CommandId.make(`respond:${mode}`);
         yield* projections.apply({
@@ -889,22 +897,23 @@ it.effect(
             updatedAt: now,
             type: "user_input_request",
             requestId,
-            questions: recordsProvenance
-              ? ["clicked", "typed", "mismatch", "invalid"].map((id) => ({
-                  id,
-                  header: "Color",
-                  question: "Which color?",
-                  options: [
-                    { label: "Blue", description: "Blue" },
-                    { label: "Red", description: "Red", value: "r" },
-                  ],
-                }))
-              : ["text", "list", "codex", "invalid"].map((id) => ({
-                  id,
-                  header: id,
-                  question: id,
-                  options: [],
-                })),
+            questions:
+              recordsProvenance || optionOnly
+                ? ["clicked", "typed", "mismatch", "invalid"].map((id) => ({
+                    id,
+                    header: "Color",
+                    question: "Which color?",
+                    options: [
+                      { label: "Blue", description: "Blue" },
+                      { label: "Red", description: "Red", value: "r" },
+                    ],
+                  }))
+                : ["text", "list", "codex", "invalid"].map((id) => ({
+                    id,
+                    header: id,
+                    question: id,
+                    options: [],
+                  })),
           },
         });
         const answers = { text: "Blue", list: ["Red"], codex: { answers: ["Green"] } };
@@ -954,16 +963,22 @@ it.effect(
                 sessionMethod: "bearer-access-token",
                 agentOriginated: null,
               } as const)
-            : ({
-                authKind: "pairedDevice",
-                sessionId: "ui-paired-session",
-                sessionMethod: "browser-session-cookie",
-                agentOriginated: false,
-                pairedBy: {
-                  sessionId: AuthSessionId.make("owner-ui-session"),
-                  authKind: "ownerUi",
-                },
-              } as const);
+            : mode === "mcp"
+              ? ({
+                  authKind: "mcpClient",
+                  sessionId: "mcp-session",
+                  agentOriginated: true,
+                } as const)
+              : ({
+                  authKind: "pairedDevice",
+                  sessionId: "ui-paired-session",
+                  sessionMethod: "browser-session-cookie",
+                  agentOriginated: false,
+                  pairedBy: {
+                    sessionId: AuthSessionId.make("owner-ui-session"),
+                    authKind: "ownerUi",
+                  },
+                } as const);
         const responseCommand = decodeCommand(
           mode !== "message"
             ? {
@@ -973,16 +988,22 @@ it.effect(
                 requestId,
                 ...(mode === "legacy"
                   ? { answers }
-                  : {
-                      answers: { clicked: "Blue", typed: "Blue", mismatch: "Blue", invalid: "x" },
-                      answerSources: {
-                        clicked: { source: "option", optionIds: ["Blue"] },
-                        typed: { source: "freeText" },
-                        mismatch: { source: "option", optionIds: ["r"] },
-                        invalid: { source: "option", optionIds: ["x"] },
-                      },
-                      answerProvenance: { responder: { authKind: "agentToken" } },
-                    }),
+                  : optionOnly
+                    ? {
+                        answers: { clicked: "Blue" },
+                        answerSources: { clicked: { source: "option", optionIds: ["Blue"] } },
+                      }
+                    : {
+                        answers: { clicked: "Blue", typed: "Blue", mismatch: "Blue", invalid: "x" },
+                        answerSources: {
+                          clicked: { source: "option", optionIds: ["Blue"] },
+                          typed: { source: "freeText" },
+                          mismatch: { source: "option", optionIds: ["r"] },
+                          invalid: { source: "option", optionIds: ["x"] },
+                        },
+                        answerProvenance: { responder: { authKind: "agentToken" } },
+                        authenticatedEvidence: { status: "verified" },
+                      }),
               }
             : {
                 type: "thread.user-input.dismiss",
@@ -992,14 +1013,61 @@ it.effect(
               },
         );
         assert.notProperty(responseCommand, "answerProvenance");
-        yield* orchestrator
+        assert.notProperty(responseCommand, "authenticatedEvidence");
+        const context = {
+          status: "verified",
+          sessionId: AuthSessionId.make(responder.sessionId),
+          environmentId: EnvironmentId.make("environment:answers"),
+          ownerLineage: "a".repeat(64),
+          authKind: "pairedDevice",
+          transportClass: "direct_local",
+        } as const;
+        const accepted = yield* orchestrator
           .dispatch(responseCommand)
-          .pipe(Effect.provideService(AnsweringClient, recordsProvenance ? responder : undefined));
+          .pipe(
+            Effect.provideService(
+              AnsweringClient,
+              recordsProvenance || optionOnly ? responder : undefined,
+            ),
+            Effect.provideService(
+              Orchestrator.AuthenticatedInput,
+              mode === "live" || mode === "verified" ? context : undefined,
+            ),
+          );
         assert.equal(
           (yield* projections.getRuntimeRequest(threadId, requestId))?.status,
           "resolved",
         );
         const response = yield* projections.getRuntimeResponseContext(threadId, requestId);
+        const evidence = response.request?.authenticatedEvidence;
+        if (mode === "verified") {
+          const resolved = accepted.storedEvents.find(
+            ({ event }) => event.type === "runtime-request.updated",
+          );
+          assert.isDefined(resolved);
+          assert.deepInclude(evidence, {
+            version: 1,
+            status: "verified",
+            threadId,
+            requestId,
+            commandId,
+            ownerLineage: context.ownerLineage,
+            eventId: resolved!.event.id,
+          });
+          assert.deepEqual(evidence?.status === "verified" && evidence.selections, [
+            { questionId: "clicked", source: "option", optionIds: ["Blue"], attachmentSha256: [] },
+          ]);
+        } else if (mode !== "message") {
+          assert.equal(evidence?.status, "unverified");
+          assert.equal(
+            evidence?.status === "unverified" && evidence.reason,
+            mode === "mcp"
+              ? "agent-origin"
+              : mode === "live"
+                ? "answer-source-unverified"
+                : "session-provenance-missing",
+          );
+        }
         assert.equal(response.node?.status, mode !== "message" ? "completed" : "cancelled");
         assert.equal(response.item?.status, mode !== "message" ? "completed" : "cancelled");
         if (mode === "legacy") {
@@ -2779,6 +2847,14 @@ const checkQueueAndStopReads = ({
     yield* observed(
       dispatch("queued").pipe(
         Effect.provideService(Orchestrator.DirectOwnerMessageContext, directOwner),
+        Effect.provideService(Orchestrator.AuthenticatedInput, {
+          status: "verified",
+          environmentId: directOwner.environmentId,
+          sessionId: directOwner.sessionId,
+          authKind: directOwner.authKind,
+          transportClass: directOwner.transportClass,
+          ownerLineage: "a".repeat(64),
+        }),
       ),
     );
     const walks = yield* historyWalks("message.dispatch");
@@ -2802,6 +2878,13 @@ const checkQueueAndStopReads = ({
       ),
     });
     assert.equal(queuedRun.status, "queued");
+    assert.deepInclude(queuedMessage.authenticatedEvidence, {
+      status: "verified",
+      version: 1,
+      threadId,
+      messageId: queuedMessage.id,
+      attachmentSha256: [],
+    });
     yield* observed(
       orchestrator.dispatch({
         type: "queued-run.edit",
@@ -2819,6 +2902,10 @@ const checkQueueAndStopReads = ({
     assert.equal(editedMessage?.createdBy, editedByAgent ? "agent" : "user");
     assert.equal(editedMessage?.creationSource, editedByAgent ? "mcp" : "web");
     assert.notProperty(editedMessage, "directOwnerProvenance");
+    assert.deepInclude(editedMessage?.authenticatedEvidence, {
+      status: "unverified",
+      reason: "content-edited",
+    });
     yield* observed(
       orchestrator.dispatch({
         type: "queued-message.promote-to-steer",

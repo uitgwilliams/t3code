@@ -32,6 +32,7 @@ import {
 import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type ChatAttachment,
+  type AuthenticatedInputContext,
   CommandId,
   type GuestMessageId,
   isCompactionCommandMessage,
@@ -67,6 +68,7 @@ import {
   type OrchestrationV2ModelSwitch,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2StoredEvent,
@@ -83,6 +85,9 @@ import {
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInteractionMode,
+  type ProviderUserInputAnswers,
+  type UserInputAnswerSources,
+  type UserInputAttachments,
   isRuntimeModeAbove,
   resolveProviderInstanceEnabled,
   resolveProjectProviderInstanceEnabled,
@@ -104,6 +109,7 @@ import {
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { threadToolOverridesEqual } from "@t3tools/shared/agentTools";
 import { isSlashCommandPrompt, modelSelectionsEqual } from "@t3tools/shared/model";
+import { stableStringify } from "@t3tools/shared/relaySigning";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { modelSwitchSince } from "./modelSwitch.ts";
 import {
@@ -695,6 +701,131 @@ export const DirectOwnerMessageContext = Context.Reference<
   Omit<DirectOwnerProvenance, "contentSha256"> | undefined
 >("t3/orchestration-v2/DirectOwnerMessageContext", { defaultValue: () => undefined });
 
+export const AuthenticatedInput = Context.Reference<AuthenticatedInputContext | undefined>(
+  "t3/orchestration-v2/AuthenticatedInput",
+  { defaultValue: () => undefined },
+);
+
+export const AcceptedAttachmentDigests = Context.Reference<ReadonlyMap<string, string> | undefined>(
+  "t3/orchestration-v2/AcceptedAttachmentDigests",
+  { defaultValue: () => undefined },
+);
+
+export function acceptedAttachmentKey(attachment: ChatAttachment): string {
+  return stableStringify(attachment);
+}
+
+type UnverifiedInput = Extract<AuthenticatedInputContext, { status: "unverified" }>;
+
+const unverifiedInput = (
+  reason: UnverifiedInput["reason"],
+  transportClass: UnverifiedInput["transportClass"] = "unknown",
+): UnverifiedInput => ({ status: "unverified", reason, transportClass });
+
+// Evidence v1 hashes UTF-8 JSON with sorted object keys and preserves array order and string bytes.
+function inputDigest(value: unknown) {
+  return NodeCrypto.createHash("sha256").update(stableStringify(value)).digest("hex");
+}
+
+function attachmentEvidence(
+  attachments: ReadonlyArray<ChatAttachment>,
+  digests: ReadonlyMap<string, string> | undefined,
+) {
+  const hashes = attachments.map((attachment) => digests?.get(acceptedAttachmentKey(attachment)));
+  return hashes.every((hash) => hash !== undefined) ? hashes : undefined;
+}
+
+function messageEvidence(
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "text" | "attachments">,
+  context: AuthenticatedInputContext | undefined,
+  digests: ReadonlyMap<string, string> | undefined,
+) {
+  if (context?.status !== "verified")
+    return context ?? unverifiedInput("session-provenance-missing");
+  const attachmentSha256 = attachmentEvidence(message.attachments, digests);
+  if (attachmentSha256 === undefined)
+    return unverifiedInput("attachment-bytes-unavailable", context.transportClass);
+  return {
+    ...context,
+    messageId: message.id,
+    attachmentSha256,
+    contentSha256: inputDigest({ text: message.text, attachmentSha256 }),
+  };
+}
+
+type AnswerEvidence = NonNullable<OrchestrationV2RuntimeRequest["authenticatedEvidence"]>;
+type EvidenceBindingKeys = "version" | "threadId" | "commandId" | "eventId";
+type UnboundAnswerEvidence =
+  | UnverifiedInput
+  | Omit<Extract<AnswerEvidence, { status: "verified" }>, EvidenceBindingKeys>;
+
+function cardAnswerEvidence(input: {
+  readonly context: AuthenticatedInputContext | undefined;
+  readonly agentOriginated: boolean;
+  readonly request: OrchestrationV2RuntimeRequest;
+  readonly card: OrchestrationV2TurnItem | undefined;
+  readonly answers: ProviderUserInputAnswers | undefined;
+  readonly sources: UserInputAnswerSources | undefined;
+  readonly attachments: UserInputAttachments | undefined;
+  readonly digests: ReadonlyMap<string, string> | undefined;
+}): UnboundAnswerEvidence {
+  const { context, request, card, answers, sources, attachments, digests } = input;
+  if (input.agentOriginated) return unverifiedInput("agent-origin");
+  if (context?.status !== "verified")
+    return context ?? unverifiedInput("session-provenance-missing");
+  if (answers === undefined) return unverifiedInput("answer-not-completed", context.transportClass);
+  if (
+    card?.type !== "user_input_request" ||
+    card.requestId !== request.id ||
+    sources === undefined ||
+    Object.keys(answers).length === 0 ||
+    card.questions.some(({ id, required }) => required === true && !Object.hasOwn(answers, id)) ||
+    Object.keys(attachments ?? {}).some((questionId) => !Object.hasOwn(answers, questionId))
+  ) {
+    return unverifiedInput("answer-source-unverified", context.transportClass);
+  }
+  const selections = [];
+  for (const questionId of Object.keys(answers).sort()) {
+    const source = Object.hasOwn(sources, questionId) ? sources[questionId] : undefined;
+    const question = card.questions.filter(({ id }) => id === questionId);
+    if (
+      source?.source !== "option" ||
+      question.length !== 1 ||
+      source.optionIds.length < (question[0]!.minSelections ?? 1) ||
+      source.optionIds.some(
+        (id) =>
+          question[0]!.options.filter((option) => (option.value ?? option.label.trim()) === id)
+            .length !== 1,
+      )
+    ) {
+      return unverifiedInput("answer-source-unverified", context.transportClass);
+    }
+    const attachmentSha256 = attachmentEvidence(
+      attachments && Object.hasOwn(attachments, questionId) ? (attachments[questionId] ?? []) : [],
+      digests,
+    );
+    if (attachmentSha256 === undefined)
+      return unverifiedInput("attachment-bytes-unavailable", context.transportClass);
+    selections.push({ questionId, ...source, attachmentSha256 });
+  }
+  // Each card issuance has its own request ID. Bind its presented question and option map as well.
+  const cardVersion = inputDigest({
+    requestId: request.id,
+    itemId: card.id,
+    questions: card.questions,
+  });
+  const answerSha256 = inputDigest(answers);
+  return {
+    ...context,
+    requestId: request.id,
+    cardItemId: card.id,
+    cardVersion,
+    answerSha256,
+    selections,
+    contentSha256: inputDigest({ cardVersion, answerSha256, selections }),
+  };
+}
+
 function ownerMessageDigest(message: {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -718,15 +849,17 @@ function directOwnerMessageFields(
   command: MessageDispatch,
   directOwner: Omit<DirectOwnerProvenance, "contentSha256"> | undefined,
 ) {
-  if (
-    directOwner === undefined ||
-    !isHumanTurn(command) ||
-    ["async-answer:", "approval-feedback:", "secret-handoff:"].some((prefix) =>
+  if (directOwner === undefined || !isDirectInputCommand(command)) return {};
+  return { directOwnerProvenance: { ...directOwner, contentSha256: ownerMessageDigest(command) } };
+}
+
+function isDirectInputCommand(command: MessageDispatch) {
+  return (
+    isHumanTurn(command) &&
+    !["async-answer:", "approval-feedback:", "secret-handoff:"].some((prefix) =>
       command.messageId.startsWith(prefix),
     )
-  )
-    return {};
-  return { directOwnerProvenance: { ...directOwner, contentSha256: ownerMessageDigest(command) } };
+  );
 }
 
 export class OrchestratorV2 extends Context.Service<OrchestratorV2, OrchestratorV2Shape>()(
@@ -2128,6 +2261,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Effect.fnUntraced(function* <Event extends OrchestrationV2DomainEvent>(
       command: OrchestrationV2ServerCommand,
       event: Omit<Event, "id">,
+      answerEvidence?: UnboundAnswerEvidence,
     ) {
       const eventId = yield* mapDispatchError(command)(
         idAllocator.allocate.event({
@@ -2135,6 +2269,52 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandId: command.commandId,
         }),
       );
+      const binding = {
+        version: 1 as const,
+        threadId: event.threadId,
+        commandId: command.commandId,
+        eventId,
+      };
+      const domainEvent = event as OrchestrationV2DomainEvent;
+      if (domainEvent.type === "message.updated" && domainEvent.payload.role === "user") {
+        const message = domainEvent.payload;
+        if (
+          command.type === "message.dispatch" &&
+          message.id === command.messageId &&
+          isDirectInputCommand(command)
+        ) {
+          const evidence = messageEvidence(
+            message,
+            yield* AuthenticatedInput,
+            yield* AcceptedAttachmentDigests,
+          );
+          return {
+            ...event,
+            id: eventId,
+            payload: { ...message, authenticatedEvidence: { ...binding, ...evidence } },
+          } as Event;
+        }
+        if (command.type === "queued-run.edit" && message.authenticatedEvidence !== undefined) {
+          return {
+            ...event,
+            id: eventId,
+            payload: {
+              ...message,
+              authenticatedEvidence: { ...binding, ...unverifiedInput("content-edited") },
+            },
+          } as Event;
+        }
+      }
+      if (domainEvent.type === "runtime-request.updated" && answerEvidence !== undefined) {
+        return {
+          ...event,
+          id: eventId,
+          payload: {
+            ...domainEvent.payload,
+            authenticatedEvidence: { ...binding, ...answerEvidence },
+          },
+        } as Event;
+      }
       return {
         ...event,
         id: eventId,
@@ -2143,9 +2323,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const emit =
     (events: Ref.Ref<Array<OrchestrationV2DomainEvent>>, command: OrchestrationV2ServerCommand) =>
-    <Event extends OrchestrationV2DomainEvent>(event: Omit<Event, "id">) =>
+    <Event extends OrchestrationV2DomainEvent>(
+      event: Omit<Event, "id">,
+      answerEvidence?: UnboundAnswerEvidence,
+    ) =>
       Effect.gen(function* () {
-        const withId = yield* makeEvent(command, event);
+        const withId = yield* makeEvent(command, event, answerEvidence);
         yield* Ref.update(events, (existing) => [...existing, withId]);
         return withId;
       });
@@ -7447,6 +7630,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly targetRunId: OrchestrationV2Run["id"];
     readonly messageId: OrchestrationV2ConversationMessage["id"];
     readonly directOwnerProvenance?: DirectOwnerProvenance;
+    readonly authenticatedEvidence?: OrchestrationV2ConversationMessage["authenticatedEvidence"];
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
     readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
@@ -7599,6 +7783,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly ordinal?: number;
       }) {
         const message: OrchestrationV2ConversationMessage = {
+          ...(input.authenticatedEvidence === undefined
+            ? {}
+            : { authenticatedEvidence: input.authenticatedEvidence }),
           ...(input.directOwnerProvenance === undefined
             ? {}
             : { directOwnerProvenance: input.directOwnerProvenance }),
@@ -13386,6 +13573,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ...(responder === undefined ? {} : { responder }),
               ...(sources === undefined ? {} : { sources }),
             };
+      const answerEvidence =
+        runtimeRequest.kind === "user_input"
+          ? cardAnswerEvidence({
+              context: yield* AuthenticatedInput,
+              agentOriginated:
+                responder?.agentOriginated === true ||
+                responder?.authKind === "agentThread" ||
+                responder?.authKind === "delegatedChild" ||
+                responder?.authKind === "mcpClient" ||
+                responder?.authKind === "agentToken" ||
+                command.createdBy === "agent",
+              request: runtimeRequest,
+              card: approvalTurnItem,
+              answers: answeredUserInput ? submittedAnswers : undefined,
+              sources,
+              attachments: command.attachmentsByQuestionId,
+              digests: yield* AcceptedAttachmentDigests,
+            })
+          : undefined;
       const replies: string[] = [];
       if (
         runtimeRequest.responseCapability.type === "message" &&
@@ -13573,20 +13779,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         });
       }
-      yield* emitEvent({
-        type: "runtime-request.updated",
-        threadId: command.threadId,
-        ...(requestNode?.runId == null ? {} : { runId: requestNode.runId }),
-        nodeId: runtimeRequest.nodeId,
-        ...(providerSession === undefined
-          ? {}
-          : {
-              driver: providerSession.driver,
-              providerInstanceId: providerSession.providerInstanceId,
-            }),
-        occurredAt: now,
-        payload: resolvedRequest,
-      });
+      yield* emitEvent(
+        {
+          type: "runtime-request.updated",
+          threadId: command.threadId,
+          ...(requestNode?.runId == null ? {} : { runId: requestNode.runId }),
+          nodeId: runtimeRequest.nodeId,
+          ...(providerSession === undefined
+            ? {}
+            : {
+                driver: providerSession.driver,
+                providerInstanceId: providerSession.providerInstanceId,
+              }),
+          occurredAt: now,
+          payload: resolvedRequest,
+        },
+        answerEvidence,
+      );
       if (requestNode !== undefined) {
         yield* emitEvent({
           type: "node.updated",
@@ -14115,6 +14324,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       modelSelection,
       targetRunId: command.targetRunId,
       messageId: queuedMessage.id,
+      authenticatedEvidence: queuedMessage.authenticatedEvidence,
       ...(queuedMessage.directOwnerProvenance !== undefined &&
       queuedMessage.directOwnerProvenance.contentSha256 === ownerMessageDigest(queuedMessage)
         ? { directOwnerProvenance: queuedMessage.directOwnerProvenance }

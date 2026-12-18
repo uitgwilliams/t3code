@@ -5,8 +5,10 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  AuthSessionId,
   ChatAttachmentId,
   CommandId,
+  EnvironmentId,
   GuestMessageId,
   MessageId,
   RunId,
@@ -24,7 +26,12 @@ import {
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { OrchestratorDispatchError } from "./Orchestrator.ts";
+import {
+  acceptedAttachmentKey,
+  AcceptedAttachmentDigests,
+  AuthenticatedInput,
+  OrchestratorDispatchError,
+} from "./Orchestrator.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
@@ -73,6 +80,7 @@ it.effect("claims question uploads and passes readable paths through the V2 requ
       new Uint8Array([1, 2, 3]),
     );
     const captured: OrchestrationV2ServerCommand[] = [];
+    let digest: string | undefined;
     yield* dispatchCommand({
       type: "runtime-request.respond",
       commandId: CommandId.make("answer-1"),
@@ -82,7 +90,33 @@ it.effect("claims question uploads and passes readable paths through the V2 requ
       attachmentsByQuestionId: {
         q: [{ type: "image", id, name: "screen.png", mimeType: "image/png", sizeBytes: 3 }],
       },
-    }).pipe(Effect.provide(layerFailingDispatch(captured)), Effect.result);
+    }).pipe(
+      Effect.provide(
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          dispatch: (command) =>
+            Effect.flatMap(AcceptedAttachmentDigests, (digests) => {
+              if (command.type === "runtime-request.respond") {
+                const attachment = command.attachmentsByQuestionId?.q?.[0];
+                digest =
+                  attachment === undefined
+                    ? undefined
+                    : digests?.get(acceptedAttachmentKey(attachment));
+              }
+              return layerFailingDispatchHandler(captured)(command);
+            }),
+          getThreadRecords: noPendingRuntimeRequests,
+        }),
+      ),
+      Effect.provideService(AuthenticatedInput, {
+        status: "verified",
+        environmentId: EnvironmentId.make("test"),
+        sessionId: AuthSessionId.make("test-owner"),
+        ownerLineage: "a".repeat(64),
+        authKind: "ownerUi",
+        transportClass: "direct_local",
+      }),
+      Effect.result,
+    );
     expect(captured).toHaveLength(1);
     const command = captured[0]!;
     expect(command.type).toBe("runtime-request.respond");
@@ -95,6 +129,7 @@ it.effect("claims question uploads and passes readable paths through the V2 requ
     });
     expect(path).not.toBeNull();
     expect(NodeFS.readFileSync(path!)).toEqual(Buffer.from([1, 2, 3]));
+    expect(digest).toBe("039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81");
     expect(command.answers?.q).toEqual([
       "Selected option",
       `Attached image "screen.png": ${JSON.stringify(path)}`,

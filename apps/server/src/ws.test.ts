@@ -332,6 +332,33 @@ it.each(ownerContextCases)("builds direct owner message context for $name", (sce
   );
 });
 
+it("keeps the verified environment owner lineage across authorized session rotation", () => {
+  const environmentId = EnvironmentId.make("owner-environment");
+  const owner = Ws.authenticatedInputContext(
+    { sessionId: AuthSessionId.make("owner"), provenance: ownerUiProvenance },
+    "direct_local",
+    environmentId,
+  );
+  const renewed = Ws.authenticatedInputContext(
+    { sessionId: AuthSessionId.make("renewed-device"), provenance: pairedOwnerProvenance },
+    "direct_tailscale",
+    environmentId,
+  );
+  assert.equal(owner.status, "verified");
+  assert.equal(renewed.status, "verified");
+  if (owner.status !== "verified" || renewed.status !== "verified") return;
+  assert.notEqual(owner.sessionId, renewed.sessionId);
+  assert.equal(owner.ownerLineage, renewed.ownerLineage);
+  assert.deepInclude(
+    Ws.authenticatedInputContext(
+      { sessionId: owner.sessionId, provenance: ownerUiProvenance },
+      undefined,
+      environmentId,
+    ),
+    { status: "unverified", reason: "transport-non-attesting", transportClass: "unknown" },
+  );
+});
+
 it.effect("refreshes mirror metadata in live server config when the feed changes", () =>
   Effect.gen(function* () {
     const mirror = { organization: "Example Corp", newestVersion: "1.1.0" };
@@ -5589,6 +5616,11 @@ it.effect(
                       if (command.type === "message.dispatch")
                         assert.equal(command.createdBy, "user");
                       assert.isUndefined(yield* Orchestrator.DirectOwnerMessageContext);
+                      assert.deepEqual(yield* Orchestrator.AuthenticatedInput, {
+                        status: "unverified",
+                        reason: "agent-origin",
+                        transportClass: "direct_local",
+                      });
                       return { sequence: 1, storedEvents: [], replayed: true as const };
                     }),
                 }),
