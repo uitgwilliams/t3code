@@ -539,7 +539,7 @@ export const layer = HttpApiBuilder.group(
               bindToSessionKey ? session.proofKeyThumbprint : undefined,
               {
                 issuedOverDirectTransport:
-                  EnvironmentAuth.directOwnerTransport(request) !== undefined,
+                  EnvironmentAuth.authenticatedInputTransport(request) !== undefined,
               },
             );
           },

@@ -256,7 +256,10 @@ it.effect("streams the owner's thread events after the share and a snapshot", ()
         : [],
     );
     assert.isNotEmpty(messages);
-    for (const message of messages) assert.notProperty(message, "directOwnerProvenance");
+    for (const message of messages) {
+      assert.notProperty(message, "directOwnerProvenance");
+      assert.notProperty(message, "authenticatedEvidence");
+    }
     const turnItems = received.flatMap((event) =>
       event.type === "thread" &&
       event.item.kind === "event" &&
@@ -301,11 +304,13 @@ it.effect("starts a stream with the runs and items already in the thread", () =>
     const shown = snapshot.item.projection.messages.find(({ id }) => id === messageId);
     assert.isDefined(shown);
     assert.notProperty(shown, "directOwnerProvenance");
+    assert.notProperty(shown, "authenticatedEvidence");
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const stored = (yield* projections.getThreadProjection(threadId)).messages.find(
       ({ id }) => id === messageId,
     );
     assert.equal(stored?.directOwnerProvenance?.sessionId, directOwner.sessionId);
+    assert.isDefined(stored?.authenticatedEvidence);
     assert.include(
       snapshot.item.projection.visibleTurnItems.map((row) => row.item.type),
       "user_message",

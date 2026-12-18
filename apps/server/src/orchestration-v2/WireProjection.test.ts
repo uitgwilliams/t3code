@@ -61,6 +61,15 @@ const base = {
 };
 
 describe("orchestration V2 wire projection", () => {
+  it("removes authenticated evidence from message and runtime request events", () => {
+    for (const type of ["message.updated", "runtime-request.updated"] as const) {
+      const event = {
+        type,
+        payload: { authenticatedEvidence: { reason: "private" } },
+      } as unknown as OrchestrationV2DomainEvent;
+      expect(projectDomainEventForWire(event).payload).not.toHaveProperty("authenticatedEvidence");
+    }
+  });
   it("keeps copied handoff transcripts out of activity items and live events", () => {
     const item = {
       ...base,
