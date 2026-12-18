@@ -371,7 +371,7 @@ export type FastWakeDetail = Parameters<typeof evaluatePullRequestWatch>[1] &
 const CHECK_WAKES = new Set<PullRequestWatchChange["kind"]>(["checks-passed", "checks-finished"]);
 const RAN_STATUSES = new Set<PullRequestCheck["status"]>(["success", "failure", "cancelled"]);
 // A rerun keeps its job's name but gets a new URL, so only a URL tells one run from another.
-const runOf = (check: PullRequestCheck) => check.url;
+const runOf = (check: PullRequestCheck) => check.url?.trim() || null;
 
 /**
  * `pr_watch_fast_wake`: main's evaluator plus a ready-for-review wake. Check results from before
@@ -424,6 +424,7 @@ export function evaluatePullRequestWatchFastWake(
   const base = evaluatePullRequestWatch(
     {
       ...watch,
+      awaitingBaseline: undefined,
       failedChecks: [],
       passed: false,
       passedChecks: [],

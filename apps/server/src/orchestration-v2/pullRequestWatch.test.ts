@@ -1173,6 +1173,33 @@ describe("evaluatePullRequestWatchFastWake", () => {
       true,
     ],
     [
+      "matches a pending run to its completed result when the URL has surrounding whitespace",
+      told({ fastWake: { isDraft: true } }),
+      [
+        [
+          read([job("A", "pending", " https://github.com/o/r/actions/runs/2/job/2 ")]),
+          ["ready-for-review"],
+        ],
+        [
+          read([job("A", "success", " https://github.com/o/r/actions/runs/2/job/2 ")]),
+          ["checks-passed"],
+        ],
+      ],
+    ],
+    [
+      "reports fresh CI in an open ready epoch after an incomplete baseline",
+      told({
+        awaitingBaseline: "checks",
+        fastWake: { isDraft: false, readyForReviewAt: R, readyEpoch: { ran: [] } },
+      }),
+      [
+        [
+          read([job("A", "success", null, "2026-10-02T13:05:00.000Z")], { readyForReviewAt: R }),
+          ["checks-passed"],
+        ],
+      ],
+    ],
+    [
       "a push ends the ready epoch, so its own CI wakes as main",
       told({ fastWake: { isDraft: true } }),
       [
