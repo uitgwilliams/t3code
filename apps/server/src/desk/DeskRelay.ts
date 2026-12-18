@@ -849,6 +849,9 @@ export const layer = (options: {
         input: DeskRelayAnswerInput,
         caller: DeskRelayCaller,
       ) {
+        if (fenceService.intakeArmed) {
+          return yield* new DeskRelayError({ code: "desk_intake_refused" });
+        }
         // Human provenance must be verified before idempotency checks so non-humans cannot probe committed answers.
         if (!isVerifiedHumanCaller(caller)) {
           return yield* new DeskRelayError({ code: "human_caller_required" });

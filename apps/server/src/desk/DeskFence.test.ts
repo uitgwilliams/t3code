@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -33,11 +34,21 @@ const rotate = {
   reason: "request",
 } as const;
 
-const layer = DeskFence.layer(environmentId).pipe(Layer.provideMerge(Sqlite.layerMemory));
+const configuredLayer = (env: Record<string, string>) =>
+  DeskFence.layer(environmentId).pipe(
+    Layer.provideMerge(Sqlite.layerMemory),
+    Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+  );
+const layer = configuredLayer({});
+const armedLayer = configuredLayer({
+  T3CODE_DESK_INTAKE: "1",
+  T3CODE_DESK_INTAKE_PROJECT_ID: projectId,
+});
 
 it.effect("bootstraps explicitly and preserves the committed row on a rotation retry", () =>
   Effect.gen(function* () {
     const fence = yield* DeskFence.DeskFence;
+    assert.strictEqual(yield* fence.resolveThread(first), "dormant");
     assert.include(yield* fence.read(), { deskGeneration: 0, environmentId: null });
     assert.propertyVal(yield* Effect.flip(fence.advance(rotate)), "code", "desk_fence_unavailable");
     assert.propertyVal(
@@ -90,4 +101,160 @@ it.effect("bootstraps explicitly and preserves the committed row on a rotation r
     );
     assert.deepEqual(yield* fence.read(), next);
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect("resolves stored Desk ancestry and refuses an unresolvable or spoofed target", () =>
+  Effect.gen(function* () {
+    const fence = yield* DeskFence.DeskFence;
+    const sql = yield* SqlClient.SqlClient;
+    const otherProject = ProjectId.make("other");
+    const child = ThreadId.make("child");
+    const unrelated = ThreadId.make("unrelated");
+    const threads = [
+      { id: first, project: projectId, parent: null },
+      { id: second, project: otherProject, parent: null },
+      { id: child, project: otherProject, parent: second },
+      { id: unrelated, project: otherProject, parent: null },
+    ];
+    for (const { id, project, parent } of threads) {
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, payload_json, created_at, updated_at)
+        VALUES (${id}, ${project}, 'Desk', 'instance', 'full-access', 'default',
+          ${JSON.stringify({ lineage: { parentThreadId: parent } })}, 'now', 'now')
+      `;
+    }
+    yield* sql`
+      INSERT INTO g3_desk_retired_threads (environment_id, thread_id)
+      VALUES (${environmentId}, ${second})
+    `;
+
+    assert.strictEqual(yield* fence.resolveThread(first), "protected");
+    assert.strictEqual(yield* fence.resolveThread(second), "protected");
+    assert.strictEqual(yield* fence.resolveThread(child), "protected");
+    assert.strictEqual(yield* fence.resolveThread(unrelated), "unrelated");
+    for (const resolution of [
+      fence.resolveThread(first, otherProject),
+      fence.resolveThread(ThreadId.make("missing")),
+    ]) {
+      assert.propertyVal(yield* Effect.flip(resolution), "code", "desk_intake_refused");
+    }
+    yield* sql`DROP TABLE g3_desk_generation_fence`;
+    const failure = yield* Effect.flip(fence.resolveThread(unrelated));
+    assert.strictEqual(failure.code, "desk_intake_refused");
+    assert.isUndefined(failure.cause);
+  }).pipe(Effect.provide(armedLayer)),
+);
+
+it.effect("stays armed when deployment configuration loses the project pin", () =>
+  Effect.gen(function* () {
+    const fence = yield* DeskFence.DeskFence;
+    assert.propertyVal(
+      yield* Effect.flip(fence.resolveThread(first)),
+      "code",
+      "desk_intake_refused",
+    );
+    assert.propertyVal(
+      yield* Effect.flip(fence.bootstrap(bootstrap)),
+      "code",
+      "desk_intake_refused",
+    );
+  }).pipe(Effect.provide(configuredLayer({ T3CODE_DESK_INTAKE: "1" }))),
+);
+
+it.effect("requires the shown positive generation inside the commit transaction", () =>
+  Effect.gen(function* () {
+    const fence = yield* DeskFence.DeskFence;
+    const sql = yield* SqlClient.SqlClient;
+    const input = { threadId: first, projectId, generation: 1 };
+    for (const id of [first, second]) {
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, payload_json, created_at, updated_at)
+        VALUES (${id}, ${projectId}, 'Desk', 'instance', 'full-access', 'default', '{"lineage":{"parentThreadId":null}}', 'now', 'now')
+      `;
+    }
+    assert.propertyVal(
+      yield* Effect.flip(sql.withTransaction(fence.requireIntakeBinding(input))),
+      "code",
+      "desk_intake_refused",
+    );
+    yield* sql`
+      UPDATE g3_desk_generation_fence
+      SET environment_id = ${environmentId}, project_id = ${projectId}, active_thread_id = ${first},
+        desk_generation = 1, last_idempotency_key = 'bootstrap:environment:desk:first:0->1'
+      WHERE id = 1
+    `;
+    assert.propertyVal(
+      yield* Effect.flip(fence.requireIntakeBinding(input)),
+      "code",
+      "desk_intake_refused",
+    );
+    assert.propertyVal(
+      yield* Effect.flip(
+        sql.withTransaction(fence.requireIntakeBinding({ ...input, generation: undefined })),
+      ),
+      "code",
+      "desk_intake_refused",
+    );
+    yield* sql.withTransaction(fence.requireIntakeBinding(input));
+    yield* sql`
+      UPDATE g3_desk_generation_fence
+      SET previous_thread_id = ${first}, previous_generation = 1, active_thread_id = ${second},
+        desk_generation = 2, rotated_at = ${updatedAt}, last_idempotency_key = ${rotate.idempotencyKey}
+      WHERE id = 1
+    `;
+    assert.propertyVal(
+      yield* Effect.flip(sql.withTransaction(fence.requireIntakeBinding(input))),
+      "code",
+      "desk_intake_refused",
+    );
+    yield* sql.withTransaction(
+      fence.requireIntakeBinding({ ...input, threadId: second, generation: 2 }),
+    );
+  }).pipe(Effect.provide(armedLayer)),
+);
+
+it.effect("blocks new fence transitions when armed and replays committed bindings", () =>
+  Effect.gen(function* () {
+    const fence = yield* DeskFence.DeskFence;
+    const sql = yield* SqlClient.SqlClient;
+    const register = {
+      ...bootstrap,
+      action: "register",
+      previousThreadId: null,
+      expectedGeneration: null,
+      idempotencyKey: "register:environment:desk:first:0->1",
+      rotatedAt: null,
+      reason: null,
+    } as const;
+
+    for (const operation of [
+      fence.bootstrap(bootstrap),
+      fence.advance(register),
+      fence.advance(rotate),
+    ]) {
+      assert.propertyVal(yield* Effect.flip(operation), "code", "desk_intake_refused");
+    }
+    assert.propertyVal(yield* fence.read(), "deskGeneration", 0);
+
+    yield* sql`
+      UPDATE g3_desk_generation_fence
+      SET environment_id = ${environmentId}, project_id = ${projectId}, active_thread_id = ${first},
+        desk_generation = 1, last_idempotency_key = 'register:environment:desk:first:0->1'
+      WHERE id = 1
+    `;
+    const registered = yield* fence.read();
+    assert.deepEqual(yield* fence.advance(register), registered);
+    assert.deepEqual(yield* fence.bootstrap(bootstrap), registered);
+    assert.propertyVal(yield* Effect.flip(fence.advance(rotate)), "code", "desk_intake_refused");
+
+    yield* sql`
+      UPDATE g3_desk_generation_fence
+      SET previous_thread_id = ${first}, previous_generation = 1, active_thread_id = ${second},
+        desk_generation = 2, rotated_at = ${updatedAt}, last_idempotency_key = ${rotate.idempotencyKey}
+      WHERE id = 1
+    `;
+    assert.deepEqual(yield* fence.advance(rotate), yield* fence.read());
+  }).pipe(Effect.provide(armedLayer)),
 );
