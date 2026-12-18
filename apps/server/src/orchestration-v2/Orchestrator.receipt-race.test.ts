@@ -215,6 +215,7 @@ it.effect("checks the armed Desk fence in dispatch receipts, including replay", 
     const sink = yield* EventSink.EventSinkV2;
     const commit = sink.commitCommand;
     const eventConflictId = CommandId.make("event-conflict");
+    let eventConflictKind: "type" | "thread" | "status" | "match" = "type";
     using _commit = vi.spyOn(sink, "commitCommand").mockImplementation((input) =>
       input.commandId !== eventConflictId
         ? commit(input)
@@ -224,16 +225,16 @@ it.effect("checks the armed Desk fence in dispatch receipts, including replay", 
             cancelledEffectCount: 0,
             receipt: {
               commandId: eventConflictId,
-              threadId: root,
-              commandType: "thread.archive",
-              status: "accepted",
+              threadId: eventConflictKind === "thread" ? next : root,
+              commandType: eventConflictKind === "type" ? "thread.archive" : "thread.pin",
+              status: eventConflictKind === "status" ? "rejected" : "accepted",
               error: null,
               acceptedAt: input.acceptedAt,
               resultSequence: 1,
             },
           }),
     );
-    const eventConflict = yield* orchestrator
+    const eventConflict = orchestrator
       .dispatch({
         type: "thread.pin",
         commandId: eventConflictId,
@@ -244,9 +245,12 @@ it.effect("checks the armed Desk fence in dispatch receipts, including replay", 
           commandId: eventConflictId,
           check,
         }),
-        Effect.flip,
       );
-    assert.propertyVal(eventConflict, "code", "desk_intake_refused");
+    for (eventConflictKind of ["type", "thread", "status"] as const) {
+      assert.propertyVal(yield* Effect.flip(eventConflict), "code", "desk_intake_refused");
+    }
+    eventConflictKind = "match";
+    assert.isTrue((yield* eventConflict).replayed);
     _commit.mockRestore();
     const dispatch = orchestrator.dispatch(command).pipe(
       Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
