@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   EnvironmentId,
   NonNegativeInt,
   Project as ProjectRecord,
@@ -25,7 +26,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
+import * as CommandReceiptStore from "../../../orchestration-v2/CommandReceiptStore.ts";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
@@ -38,8 +42,10 @@ import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
+import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
+import * as LogicalMcpRequests from "../../LogicalMcpRequests.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ProjectHandlers from "./handlers.ts";
@@ -66,6 +72,9 @@ const clientLaunchHarness = (input: {
   readonly defaultAutoPull?: boolean;
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
   readonly workspaceRoot?: string;
+  readonly additionalProjectId?: ProjectId;
+  readonly projectIsScratch?: boolean;
+  readonly failAfterFirstLaunch?: boolean;
   readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
   readonly hostedAppUrl?: string;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
@@ -115,7 +124,8 @@ const clientLaunchHarness = (input: {
     }),
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId: EnvironmentId.make("environment"),
-      requestNamespace: "client:session-1",
+      requestNamespace:
+        input.callerThread === undefined ? "client:session-1" : "provider-session-caller",
       thread:
         input.callerThread === undefined
           ? undefined
@@ -175,6 +185,16 @@ const clientLaunchHarness = (input: {
             }),
           );
         }
+        if (input.failAfterFirstLaunch && input.launched.length === 1) {
+          return Effect.fail(
+            new ThreadLaunch.ThreadLaunchError({
+              operation: "create-thread",
+              commandId: launch.commandId,
+              projectId: launch.projectId,
+              cause: "Launch committed before the result could be loaded.",
+            }),
+          );
+        }
         return Effect.succeed({
           threadId: launch.threadId,
           projection: {
@@ -190,26 +210,42 @@ const clientLaunchHarness = (input: {
         } as unknown as ThreadLaunch.ThreadLaunchResult);
       },
     }),
-    Layer.mock(Project.ProjectService)({
-      getById: (id) =>
-        Effect.succeed(
-          id === projectId
-            ? Option.some({
+    Layer.unwrap(
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const path = yield* Path.Path;
+        return Layer.mock(Project.ProjectService)({
+          getById: (id) =>
+            Effect.sync(() => {
+              if (id !== projectId && id !== input.additionalProjectId) return Option.none();
+              const workspaceRoot =
+                id !== projectId
+                  ? "/projects/other-target"
+                  : input.projectIsScratch
+                    ? ManagedProjectFolders.scratchFolderRoot(config.baseDir, path)
+                    : (input.workspaceRoot ?? "/projects/client-target");
+              return Option.some({
                 id,
-                workspaceRoot: input.workspaceRoot ?? "/projects/client-target",
+                workspaceRoot,
                 defaultModelSelection: projectDefaults.model,
-              } as unknown as ProjectRecord)
-            : Option.none(),
-        ),
-      workspaceScanDirectory: Effect.succeed,
-    }),
+              } as unknown as ProjectRecord);
+            }),
+          workspaceScanDirectory: Effect.succeed,
+        });
+      }),
+    ),
     Layer.mock(PeerForwarding.PeerForwarding)({}),
     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
       namedProjectsRoot: "/projects",
       isScratchProject: () => Effect.succeed(false),
     }),
-    DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer)),
+    DocumentText.layer,
   ).pipe(
+    Layer.provideMerge(
+      Layer.merge(LogicalMcpRequests.layer, CommandReceiptStore.layer).pipe(
+        Layer.provideMerge(SqlitePersistence.layerMemory),
+      ),
+    ),
     Layer.provideMerge(GitVcsDriver.layer),
     Layer.provideMerge(VcsProcess.layer),
     Layer.provideMerge(
@@ -221,6 +257,209 @@ const clientLaunchHarness = (input: {
   );
   return { projectId, modelSelection, projectDefaults, dependencies: layerDependencies };
 };
+
+it.effect("launches replay by logical owner, project and request content", () => {
+  const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+  const { projectId, dependencies } = clientLaunchHarness({
+    runtimeModeCeiling: "full-access",
+    launched,
+  });
+
+  return Effect.gen(function* () {
+    const scope = yield* McpInvocationContext.McpInvocationContext;
+    const toolkit = yield* ProjectToolkit;
+    const launch = Effect.fn("test.launch")(function* (
+      input: Parameters<typeof toolkit.handle<"t3_thread_launch">>[1],
+    ) {
+      const result = yield* toolkit
+        .handle("t3_thread_launch", input)
+        .pipe(Stream.unwrap, Stream.runCollect);
+      return result.at(-1)?.result;
+    });
+    const input = { title: "Fix", projectId, message: "Fix the bug", logicalRequestId: "launch" };
+    const [first, replay] = yield* Effect.all(
+      [
+        launch({ ...input, clientRequestId: "first-transport" }),
+        launch({ ...input, clientRequestId: "second-transport" }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...scope,
+            requestNamespace: "client:new-transport",
+          }),
+        ),
+      ],
+      { concurrency: 2 },
+    );
+    expect(first).toMatchObject({ threadId: launched[0]?.threadId });
+    expect(replay).toEqual(first);
+    expect(launched).toHaveLength(1);
+
+    expect(yield* launch({ ...input, message: "A different request" })).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("different request content"),
+    });
+    expect(launched).toHaveLength(1);
+
+    const other = yield* launch(input).pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, {
+        ...scope,
+        client: { access: "full-access", label: "Other client", sessionId: "session-2" },
+      }),
+    );
+    expect(other).toMatchObject({ threadId: launched[1]?.threadId });
+    expect(other).not.toEqual(first);
+    expect(launched).toHaveLength(2);
+
+    const legacy = { title: input.title, projectId, clientRequestId: "legacy" };
+    const legacyFirst = yield* launch(legacy);
+    expect(yield* launch({ ...legacy, message: "Changed legacy content" })).toEqual(legacyFirst);
+    expect(launched[3]?.commandId).toEqual(launched[2]?.commandId);
+
+    yield* TestClock.adjust("7 days");
+    const expired = yield* launch({ ...input, message: "After expiry" });
+    expect(expired).toMatchObject({ threadId: launched[4]?.threadId });
+    expect(expired).not.toEqual(first);
+
+    // The launch committed, but the process stopped before saving its MCP result.
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+    const recovered = yield* launch({ ...input, message: "After expiry" }).pipe(
+      Effect.provide(LogicalMcpRequests.layer),
+    );
+    expect(recovered).toEqual(expired);
+    expect(launched[5]?.commandId).toBe(launched[4]?.commandId);
+    expect(launched[5]?.initialMessage?.messageId).toBe(launched[4]?.initialMessage?.messageId);
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(dependencies),
+      ),
+    ),
+  );
+});
+
+it.effect("allows a corrected logical launch after pre-commit rejection", () => {
+  const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+  const { projectId, dependencies } = clientLaunchHarness({
+    runtimeModeCeiling: "full-access",
+    launched,
+  });
+
+  return Effect.gen(function* () {
+    const toolkit = yield* ProjectToolkit;
+    const input = { title: "Fix", projectId, generateTitle: true, logicalRequestId: "launch" };
+    const rejected = yield* toolkit
+      .handle("t3_thread_launch", input)
+      .pipe(Stream.unwrap, Stream.runCollect);
+    expect(rejected.at(-1)?.result).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("Title generation requires a message"),
+    });
+    expect(launched).toHaveLength(0);
+
+    const corrected = yield* toolkit
+      .handle("t3_thread_launch", { ...input, message: "Fix the bug" })
+      .pipe(Stream.unwrap, Stream.runCollect);
+    expect(corrected.at(-1)?.result).toMatchObject({ threadId: expect.any(String) });
+    expect(launched).toHaveLength(1);
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(dependencies),
+      ),
+    ),
+  );
+});
+
+it.effect("retains the logical launch when the thread exists after a failure", () => {
+  const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+  const { projectId, dependencies } = clientLaunchHarness({
+    runtimeModeCeiling: "full-access",
+    launched,
+    failAfterFirstLaunch: true,
+  });
+
+  return Effect.gen(function* () {
+    const toolkit = yield* ProjectToolkit;
+    const input = { title: "Fix", projectId, logicalRequestId: "launch" };
+    const first = yield* toolkit
+      .handle("t3_thread_launch", input)
+      .pipe(Stream.unwrap, Stream.runCollect);
+    expect(first.at(-1)?.result).toMatchObject({ code: "orchestration_error" });
+
+    const changed = yield* toolkit
+      .handle("t3_thread_launch", { ...input, title: "Different title" })
+      .pipe(Stream.unwrap, Stream.runCollect);
+    expect(changed.at(-1)?.result).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("different request content"),
+    });
+    expect(launched).toHaveLength(1);
+
+    const retried = yield* toolkit
+      .handle("t3_thread_launch", input)
+      .pipe(Stream.unwrap, Stream.runCollect);
+    expect(retried.at(-1)?.result).toMatchObject({ threadId: launched[0]?.threadId });
+    expect(launched).toHaveLength(2);
+    expect(launched[1]?.commandId).toBe(launched[0]?.commandId);
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(dependencies),
+      ),
+    ),
+  );
+});
+
+it.effect("rejects logical launches without an existing destination or with attachments", () => {
+  const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+  const { projectId, dependencies } = clientLaunchHarness({
+    runtimeModeCeiling: "full-access",
+    launched,
+    projectIsScratch: true,
+  });
+  return Effect.gen(function* () {
+    const toolkit = yield* ProjectToolkit;
+    const input = { title: "Fix", logicalRequestId: "launch" };
+    for (const [params, message] of [
+      [{ ...input, scratch: true }, /logicalRequestId.*existing project/],
+      [{ ...input }, /logicalRequestId.*existing project/],
+      [{ ...input, projectId }, /logicalRequestId.*existing project/],
+      [
+        {
+          ...input,
+          projectId,
+          attachments: [
+            {
+              type: "file" as const,
+              id: ChatAttachmentId.make("fixture"),
+              name: "notes.txt",
+              mimeType: "text/plain",
+              sizeBytes: 1,
+            },
+          ],
+        },
+        /logicalRequestId.*attachments/,
+      ],
+    ] as const) {
+      const result = yield* toolkit
+        .handle("t3_thread_launch", params)
+        .pipe(Stream.unwrap, Stream.runCollect);
+      expect.soft(result.at(-1)?.result).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringMatching(message),
+      });
+    }
+    const sql = yield* SqlClient.SqlClient;
+    expect(yield* sql`SELECT request_scope FROM g3_mcp_logical_requests`).toEqual([]);
+    expect(launched).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(dependencies),
+      ),
+    ),
+  );
+});
 
 it.effect(
   "a client launches with the project's default model and mode, capped at its ceiling",
@@ -419,10 +658,12 @@ it.effect("a launch steps an inherited mode down to the provider's, and refuses 
 it.effect("a worker launched by a thread starts with that thread's tool overrides", () =>
   Effect.gen(function* () {
     const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const additionalProjectId = ProjectId.make("project:other-target");
     const toolOverrides = { mcpServers: { github: true }, skills: { "grill-me": false } };
     const { projectId, modelSelection, dependencies } = clientLaunchHarness({
       runtimeModeCeiling: "full-access",
       launched,
+      additionalProjectId,
       callerThread: {
         id: ThreadId.make("thread:bot"),
         projectId: ProjectId.make("project:client-target"),
@@ -439,16 +680,40 @@ it.effect("a worker launched by a thread starts with that thread's tool override
         deletedAt: null,
       } as unknown as OrchestrationV2ThreadShell,
     });
-    const toolkit = yield* ProjectToolkit.pipe(
+    yield* Effect.gen(function* () {
+      const toolkit = yield* ProjectToolkit;
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const thread = scope.thread!;
+      const input = { projectId, title: "Worker", modelSelection, logicalRequestId: "worker" };
+      const launch = (params: typeof input) =>
+        toolkit.handle("t3_thread_launch", params).pipe(Stream.unwrap, Stream.runCollect);
+      const first = yield* launch(input);
+      expect(first.at(-1)?.result).toMatchObject({ threadId: launched[0]?.threadId });
+      expect(launched[0]?.toolOverrides).toEqual(toolOverrides);
+
+      const retried = yield* launch(input).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, {
+          ...scope,
+          requestNamespace: "provider-session-restarted",
+          thread: { ...thread, providerSessionId: "provider-session-restarted" },
+        }),
+      );
+      expect(retried.at(-1)?.result).toEqual(first.at(-1)?.result);
+      expect(launched).toHaveLength(1);
+
+      const other = yield* launch({ ...input, projectId: additionalProjectId });
+      expect(other.at(-1)?.result).toMatchObject({
+        threadId: launched[1]?.threadId,
+        projectId: additionalProjectId,
+      });
+      expect(launched[1]?.threadId).not.toBe(launched[0]?.threadId);
+    }).pipe(
       Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+          Layer.provideMerge(dependencies),
+        ),
       ),
     );
-    yield* toolkit
-      .handle("t3_thread_launch", { projectId, title: "Worker", modelSelection })
-      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
-
-    expect(launched[0]?.toolOverrides).toEqual(toolOverrides);
   }),
 );
 

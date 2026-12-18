@@ -234,6 +234,17 @@ const make = Effect.gen(function* () {
         ),
       );
     }
+    if (toolName === "t3_thread_launch" && typeof args.logicalRequestId === "string") {
+      const logicalScope = [
+        "logical-launch",
+        scope.environmentId,
+        environmentId,
+        ...McpInvocationContext.logicalRequestOwner(scope),
+      ]
+        .map(encodeURIComponent)
+        .join(":");
+      args.logicalRequestId = yield* scopedRequestId(logicalScope, args.logicalRequestId);
+    }
     if (typeof args.clientRequestId === "string") {
       args.clientRequestId = yield* scopedRequestId(scope.requestNamespace, args.clientRequestId);
     }
