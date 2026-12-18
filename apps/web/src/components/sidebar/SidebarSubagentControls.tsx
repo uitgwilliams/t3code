@@ -86,7 +86,7 @@ export function SidebarSubagentMore(props: {
           data-sidebar-row={`${props.parentKey}:more`}
           data-sidebar-parent={props.parentKey}
           onClick={props.onToggleShowAll}
-          className="flex h-8 max-md:h-11 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="flex h-8 max-md:h-11 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-sm text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         />,
         (props.depth ?? 1) - (props.inFolder ? 1 : 0),
       )}

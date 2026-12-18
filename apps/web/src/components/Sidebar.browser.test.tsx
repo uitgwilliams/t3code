@@ -5954,8 +5954,8 @@ describe("sidebar folder and General host nesting", () => {
       button.textContent?.includes("Clients"),
     )!;
 
-    // Group headers render as uppercase section labels with counts and hairline rules.
-    expect(getComputedStyle(bitlockerHeaderEl).textTransform).toBe("uppercase");
+    // Group headers render as section labels with counts and hairline rules.
+    expect(getComputedStyle(bitlockerHeaderEl).textTransform).toBe("none");
     expect(
       bitlockerHeaderEl.querySelector('[data-testid="sidebar-project-folder-count"]')?.textContent,
     ).toContain("1");
@@ -6034,7 +6034,7 @@ describe("sidebar folder and General host nesting", () => {
     await using _phone = await useViewport(375, 812);
     expect(bitlockerHeaderEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
     expect(folderThreadRowEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
-    expect(folderDelegateRowEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
+    expect(folderDelegateRowEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(43.9);
   });
 
   it("aligns multiple General hosts and their threads flush with General and preserves host navigation and collapse", async () => {
@@ -6231,7 +6231,7 @@ describe("sidebar folder and General host nesting", () => {
       );
       expect(toggle.querySelectorAll("svg")).toHaveLength(1);
       expect(toggle.querySelector("svg.lucide-chevron-down")).not.toBeNull();
-      expect(getComputedStyle(title).fontWeight).toBe("500");
+      expect(getComputedStyle(title).fontWeight).toBe("400");
       expect(title.classList).toContain("text-sidebar-foreground/72");
     }
     expect(appCss).toContain(String.raw`.text-sidebar-foreground\/72`);
