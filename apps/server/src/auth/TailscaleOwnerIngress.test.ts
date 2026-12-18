@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Tests exercise real Node HTTP and Unix sockets.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
@@ -18,6 +19,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -198,6 +200,32 @@ const makeLoopbackTcpRequest = (headers: Readonly<Record<string, string>>) =>
   );
 
 const dummySocket = () => ({}) as unknown as NodeNet.Socket;
+
+const withStatOverrides = (
+  stat: NodeFS.Stats,
+  overrides: { readonly uid?: number; readonly perms?: number; readonly ino?: number },
+): NodeFS.Stats =>
+  Object.assign(Object.create(Object.getPrototypeOf(stat) as object) as NodeFS.Stats, stat, {
+    ...(overrides.uid === undefined ? {} : { uid: overrides.uid }),
+    ...(overrides.perms === undefined ? {} : { mode: (stat.mode & ~0o7777) | overrides.perms }),
+    ...(overrides.ino === undefined ? {} : { ino: overrides.ino }),
+  });
+
+const spyTrustedAncestorsUpTo = (trustedDir: string) => {
+  const realLstat = NodeFS.promises.lstat.bind(NodeFS.promises);
+  const normalizedDir = NodePath.normalize(trustedDir);
+  return vi.spyOn(NodeFS.promises, "lstat").mockImplementation((async (p: NodeFS.PathLike) => {
+    const st = await realLstat(p);
+    const pathStr = NodePath.normalize(String(p));
+    if (
+      pathStr === normalizedDir ||
+      normalizedDir.startsWith(pathStr === "/" ? "/" : `${pathStr}/`)
+    ) {
+      return withStatOverrides(st, { uid: 0, perms: 0o755 });
+    }
+    return st;
+  }) as typeof NodeFS.promises.lstat);
+};
 
 it.effect("verifies an allowlisted node+login over a uid-0 unix socket and mints ownerUi", () =>
   Effect.gen(function* () {
@@ -599,10 +627,15 @@ it.effect("reads real Linux SO_PEERCRED credentials on a Unix socket via koffi",
 it.effect("rejects symlinks in the real allowlist file reader", () =>
   Effect.scoped(
     Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      if (platform !== "linux") {
+        return;
+      }
       const reader = yield* TailscaleOwnerIngress.TailscaleOwnerAllowlistReader;
-      const dir = yield* Effect.promise(() =>
+      const rawDir = yield* Effect.promise(() =>
         NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-allowlist-")),
       );
+      const dir = yield* Effect.promise(() => NodeFSP.realpath(rawDir));
       yield* Effect.addFinalizer(() =>
         Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
       );
@@ -612,6 +645,8 @@ it.effect("rejects symlinks in the real allowlist file reader", () =>
         NodeFSP.writeFile(realFile, VALID_ALLOWLIST_JSON, { mode: 0o644 }),
       );
       yield* Effect.promise(() => NodeFSP.symlink(realFile, linkFile));
+
+      using _trustedPrefix = spyTrustedAncestorsUpTo(dir);
 
       const symlinkOutcome = yield* reader.readFile(linkFile);
       expect(symlinkOutcome).toEqual({ status: "rejected", reason: "symlink" });
@@ -1182,7 +1217,7 @@ it.effect("rejects a FIFO allowlist without stalling", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const platform = yield* HostProcess.Platform;
-      if (platform === "win32") {
+      if (platform !== "linux") {
         return;
       }
       const reader = yield* TailscaleOwnerIngress.TailscaleOwnerAllowlistReader;
@@ -1196,6 +1231,8 @@ it.effect("rejects a FIFO allowlist without stalling", () =>
       const fifoPath = NodePath.join(dir, "allowlist.fifo");
       NodeChildProcess.execFileSync("mkfifo", [fifoPath]);
 
+      using _trustedPrefix = spyTrustedAncestorsUpTo(dir);
+
       const fifoOutcome = yield* reader.readFile(fifoPath);
       expect(fifoOutcome).toEqual({ status: "rejected", reason: "not-a-file" });
     }),
@@ -1207,6 +1244,10 @@ it.effect(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        if (platform !== "linux") {
+          return;
+        }
         const reader = yield* TailscaleOwnerIngress.TailscaleOwnerAllowlistReader;
         const rawDir = yield* Effect.promise(() =>
           NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-allowlist-hard-")),
@@ -1225,6 +1266,9 @@ it.effect(
           NodeFSP.writeFile(nestedFile, VALID_ALLOWLIST_JSON, { mode: 0o644 }),
         );
         yield* Effect.promise(() => NodeFSP.symlink(realSubdir, linkSubdir));
+
+        using _trustedPrefix = spyTrustedAncestorsUpTo(dir);
+
         const ancestorSymlinkOutcome = yield* reader.readFile(
           NodePath.join(linkSubdir, "allowlist.json"),
         );
@@ -1240,9 +1284,19 @@ it.effect(
           expect(permDeniedOutcome).toEqual({ status: "rejected", reason: "permission-denied" });
         }
 
-        // 3. Regular non-root file must be rejected before reading when non-root.
+        // 3. Non-root ancestor directory and regular non-root file must be rejected when non-root.
         if (process.getuid?.() !== 0) {
-          const nonRootOutcome = yield* reader.readFile(nestedFile);
+          const nonRootAncestorOutcome = yield* reader.readFile(nestedFile);
+          expect(nonRootAncestorOutcome).toEqual({
+            status: "rejected",
+            reason: "ancestor-not-root-owned",
+          });
+
+          const nonRootFile = NodePath.join(dir, "non-root.json");
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(nonRootFile, VALID_ALLOWLIST_JSON, { mode: 0o644 }),
+          );
+          const nonRootOutcome = yield* reader.readFile(nonRootFile);
           expect(nonRootOutcome).toEqual({ status: "rejected", reason: "not-root-owned" });
         }
       }),
@@ -1592,6 +1646,299 @@ it.effect(
         // Replacement socket must still exist after the first instance's scope closed.
         const replacementStat = yield* Effect.promise(() => NodeFSP.lstat(replaceablePath));
         expect(replacementStat.isSocket()).toBe(true);
+      }),
+    ).pipe(Effect.provide(makeHarnessLayer({ peerCred: { supported: true, uid: 0 } }))),
+);
+
+it.effect(
+  "enforces trusted root-owned non-writable ancestors and required procfs verification for allowlist reads",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        if (platform !== "linux") {
+          return;
+        }
+        const reader = yield* TailscaleOwnerIngress.TailscaleOwnerAllowlistReader;
+
+        // 0. Real world-writable /tmp ancestor is rejected without any mocks.
+        const realTmpOutcome = yield* reader.readFile("/tmp/t3-untrusted-allowlist.json");
+        expect(realTmpOutcome).toEqual({
+          status: "rejected",
+          reason: "ancestor-writable-by-group-or-other",
+        });
+
+        const rawDir = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-allowlist-trust-")),
+        );
+        const dir = yield* Effect.promise(() => NodeFSP.realpath(rawDir));
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const allowlistFile = NodePath.join(dir, "owner.json");
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(allowlistFile, VALID_ALLOWLIST_JSON, { mode: 0o644 }),
+        );
+
+        const realLstat = NodeFS.promises.lstat.bind(NodeFS.promises);
+        const realOpen = NodeFS.promises.open.bind(NodeFS.promises);
+        const realReadlink = NodeFS.promises.readlink.bind(NodeFS.promises);
+
+        let dirUid = 0;
+        let dirPerms = 0o755;
+        let failProcfs = false;
+        let fdInoOffset = 0;
+
+        using _lstatSpy = vi.spyOn(NodeFS.promises, "lstat").mockImplementation((async (
+          p: NodeFS.PathLike,
+        ) => {
+          const st = await realLstat(p);
+          const pathStr = String(p);
+          if (pathStr === allowlistFile) {
+            return withStatOverrides(st, { uid: 0, perms: 0o644 });
+          }
+          if (pathStr === dir) {
+            return withStatOverrides(st, { uid: dirUid, perms: dirPerms });
+          }
+          if (allowlistFile.startsWith(pathStr === "/" ? "/" : `${pathStr}/`)) {
+            return withStatOverrides(st, { uid: 0, perms: 0o755 });
+          }
+          return st;
+        }) as typeof NodeFS.promises.lstat);
+
+        using _openSpy = vi.spyOn(NodeFS.promises, "open").mockImplementation((async (
+          p: NodeFS.PathLike,
+          flags?: string | number,
+        ) => {
+          const handle = await realOpen(p, flags);
+          if (String(p) !== allowlistFile) {
+            return handle;
+          }
+          const realStat = handle.stat.bind(handle);
+          handle.stat = (async () => {
+            const st = await realStat();
+            return withStatOverrides(st, {
+              uid: 0,
+              perms: 0o644,
+              ino: st.ino + fdInoOffset,
+            });
+          }) as typeof handle.stat;
+          return handle;
+        }) as typeof NodeFS.promises.open);
+
+        using _readlinkSpy = vi.spyOn(NodeFS.promises, "readlink").mockImplementation((async (
+          p: NodeFS.PathLike,
+        ) => {
+          if (failProcfs && String(p).startsWith("/proc/self/fd/")) {
+            throw Object.assign(new Error("ENOENT: no procfs"), { code: "ENOENT" });
+          }
+          return realReadlink(p);
+        }) as typeof NodeFS.promises.readlink);
+
+        // 1. Group-writable ancestor directory must be rejected.
+        dirUid = 0;
+        dirPerms = 0o775;
+        failProcfs = false;
+        fdInoOffset = 0;
+        const groupWritableAncestor = yield* reader.readFile(allowlistFile);
+        expect(groupWritableAncestor).toEqual({
+          status: "rejected",
+          reason: "ancestor-writable-by-group-or-other",
+        });
+
+        // 2. World-writable ancestor directory must be rejected.
+        dirPerms = 0o777;
+        const worldWritableAncestor = yield* reader.readFile(allowlistFile);
+        expect(worldWritableAncestor).toEqual({
+          status: "rejected",
+          reason: "ancestor-writable-by-group-or-other",
+        });
+
+        // 3. Non-root-owned ancestor directory must be rejected.
+        dirUid = 1000;
+        dirPerms = 0o755;
+        const nonRootAncestor = yield* reader.readFile(allowlistFile);
+        expect(nonRootAncestor).toEqual({
+          status: "rejected",
+          reason: "ancestor-not-root-owned",
+        });
+
+        // 4. Missing/unavailable procfs verification must fail closed (reject).
+        dirUid = 0;
+        dirPerms = 0o755;
+        failProcfs = true;
+        const noProcfs = yield* reader.readFile(allowlistFile);
+        expect(noProcfs).toEqual({
+          status: "rejected",
+          reason: "procfs-unavailable",
+        });
+
+        // 5. Opened fd dev/ino mismatch against final lstat must be rejected.
+        failProcfs = false;
+        fdInoOffset = 1;
+        const inoMismatch = yield* reader.readFile(allowlistFile);
+        expect(inoMismatch).toEqual({
+          status: "rejected",
+          reason: "path-changed",
+        });
+
+        // 6. Trusted root-owned non-writable ancestors + matching procfs + matching dev/ino succeeds.
+        fdInoOffset = 0;
+        const trusted = yield* reader.readFile(allowlistFile);
+        expect(trusted.status).toBe("found");
+      }),
+    ).pipe(Effect.provide(TailscaleOwnerIngress.layerTailscaleOwnerAllowlistReader)),
+);
+
+it.effect(
+  "refuses stale existing sockets untouched and refuses long socket paths without direct-bind fallback",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
+        const dir = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-stale-")),
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+
+        // 1. Create a genuine stale Unix socket inode (no live listener, ECONNREFUSED on connect).
+        const transientPath = NodePath.join(dir, "tmp.sock");
+        const stalePath = NodePath.join(dir, "stale.sock");
+        const tmpServer = NodeNet.createServer();
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              tmpServer.once("error", reject);
+              tmpServer.listen(transientPath, () => resolve());
+            }),
+        );
+        yield* Effect.promise(() => NodeFSP.link(transientPath, stalePath));
+        yield* Effect.promise(
+          () => new Promise<void>((resolve) => tmpServer.close(() => resolve())),
+        );
+        const staleBefore = yield* Effect.promise(() => NodeFSP.lstat(stalePath));
+        expect(staleBefore.isSocket()).toBe(true);
+
+        const targetServer = NodeHttp.createServer((_req, res) => res.end("ok"));
+        const staleResult = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
+          targetServer,
+          stalePath,
+          ingress,
+        );
+        expect(staleResult).toBeUndefined();
+
+        // The stale socket must remain untouched on disk (exact same dev/ino).
+        const staleAfter = yield* Effect.promise(() => NodeFSP.lstat(stalePath));
+        expect(staleAfter.isSocket()).toBe(true);
+        expect(staleAfter.dev).toBe(staleBefore.dev);
+        expect(staleAfter.ino).toBe(staleBefore.ino);
+
+        // 2. Long socket path whose private staging path would exceed sun_path must be refused
+        //    rather than falling back to a direct bind at the public path.
+        const padLength = Math.max(1, 91 - Buffer.byteLength(dir));
+        const longDir = NodePath.join(dir, "d".repeat(padLength));
+        yield* Effect.promise(() => NodeFSP.mkdir(longDir, { recursive: true }));
+        const longSocketPath = NodePath.join(longDir, "s.sock");
+        expect(Buffer.byteLength(longSocketPath)).toBeLessThanOrEqual(103);
+
+        const longResult = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
+          targetServer,
+          longSocketPath,
+          ingress,
+        );
+        expect(longResult).toBeUndefined();
+        const longExists = yield* Effect.promise(() =>
+          NodeFSP.lstat(longSocketPath)
+            .then(() => true)
+            .catch(() => false),
+        );
+        expect(longExists).toBe(false);
+      }),
+    ).pipe(Effect.provide(makeHarnessLayer({ peerCred: { supported: true, uid: 0 } }))),
+);
+
+it.effect(
+  "publishes the Unix socket only with verified mode 0600 and aborts without publishing on chmod failure",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
+        const dir = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-mode-")),
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const targetServer = NodeHttp.createServer((_req, res) => res.end("ok"));
+
+        // 1. chmod(0600) failure must abort cleanly without publishing the public socket name.
+        const failedSocketPath = NodePath.join(dir, "no-publish.sock");
+        const realChmod = NodeFS.promises.chmod.bind(NodeFS.promises);
+        {
+          using _chmodSpy = vi
+            .spyOn(NodeFS.promises, "chmod")
+            .mockImplementation(async (p, mode) => {
+              if (mode === 0o600) {
+                throw Object.assign(new Error("EPERM: chmod denied"), { code: "EPERM" });
+              }
+              return realChmod(p, mode);
+            });
+          const failedServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
+            targetServer,
+            failedSocketPath,
+            ingress,
+          );
+          expect(failedServer).toBeUndefined();
+        }
+        const failedExists = yield* Effect.promise(() =>
+          NodeFSP.lstat(failedSocketPath)
+            .then(() => true)
+            .catch(() => false),
+        );
+        expect(failedExists).toBe(false);
+
+        // 2. If chmod does not actually produce mode 0600, lstat verification aborts without publishing.
+        const unverifiedSocketPath = NodePath.join(dir, "unverified-mode.sock");
+        const realLstat = NodeFS.promises.lstat.bind(NodeFS.promises);
+        {
+          using _lstatSpy = vi.spyOn(NodeFS.promises, "lstat").mockImplementation((async (
+            p: NodeFS.PathLike,
+          ) => {
+            const st = await realLstat(p);
+            if (String(p).endsWith("/s") && st.isSocket()) {
+              return withStatOverrides(st, { perms: 0o660 });
+            }
+            return st;
+          }) as typeof NodeFS.promises.lstat);
+          const unverifiedServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
+            targetServer,
+            unverifiedSocketPath,
+            ingress,
+          );
+          expect(unverifiedServer).toBeUndefined();
+        }
+        const unverifiedExists = yield* Effect.promise(() =>
+          NodeFSP.lstat(unverifiedSocketPath)
+            .then(() => true)
+            .catch(() => false),
+        );
+        expect(unverifiedExists).toBe(false);
+
+        // 3. Successful publish produces a mode-0600 socket and leaves no staging directory behind.
+        const okSocketPath = NodePath.join(dir, "serve.sock");
+        const okServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
+          targetServer,
+          okSocketPath,
+          ingress,
+        );
+        expect(okServer).toBeDefined();
+        const publishedStat = yield* Effect.promise(() => NodeFSP.lstat(okSocketPath));
+        expect(publishedStat.isSocket()).toBe(true);
+        expect(publishedStat.mode & 0o777).toBe(0o600);
+        const entries = yield* Effect.promise(() => NodeFSP.readdir(dir));
+        expect(entries).toEqual(["serve.sock"]);
       }),
     ).pipe(Effect.provide(makeHarnessLayer({ peerCred: { supported: true, uid: 0 } }))),
 );

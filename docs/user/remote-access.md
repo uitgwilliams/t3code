@@ -84,7 +84,7 @@ On a headless Linux server with no local desktop app, you can pin specific Tails
      --tailscale-owner-socket /run/t3code/serve.sock
    ```
 
-   You can also set `T3CODE_OWNER_TAILSCALE_IDENTITIES` and `T3CODE_TAILSCALE_OWNER_SOCKET` in the service environment (and `T3CODE_TAILSCALE_LOCALAPI_SOCKET` if `tailscaled.sock` is not at `/run/tailscale/tailscaled.sock`).
+   You can also set `T3CODE_OWNER_TAILSCALE_IDENTITIES` and `T3CODE_TAILSCALE_OWNER_SOCKET` in the service environment (and `T3CODE_TAILSCALE_LOCALAPI_SOCKET` if `tailscaled.sock` is not at `/run/tailscale/tailscaled.sock`). If anything already exists at the socket path on startup, T3 Code leaves it untouched and disables the Unix listener until you remove the stale socket explicitly.
 
 4. Proxy Tailscale Serve to that Unix socket instead of loopback TCP:
 

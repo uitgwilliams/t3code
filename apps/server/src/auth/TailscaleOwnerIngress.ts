@@ -351,12 +351,38 @@ const errorCode = (error: unknown): string =>
     ? String((error as { readonly code?: unknown }).code)
     : "";
 
+const mapAllowlistFsError = (error: unknown): AllowlistReadOutcome => {
+  const code = errorCode(error);
+  if (code === "ENOENT") {
+    return { status: "missing" };
+  }
+  if (code === "ELOOP") {
+    return { status: "rejected", reason: "symlink" };
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return { status: "rejected", reason: "permission-denied" };
+  }
+  if (code === "ENOTDIR") {
+    return { status: "rejected", reason: "not-a-directory" };
+  }
+  if (code === "ENXIO") {
+    return { status: "rejected", reason: "not-a-file" };
+  }
+  return { status: "rejected", reason: "unreadable" };
+};
+
 const readAllowlistFileNoFollow = async (
   inputPath: string,
   platform: NodeJS.Platform,
 ): Promise<AllowlistReadOutcome> => {
+  if (platform !== "linux") {
+    return { status: "rejected", reason: "unsupported-platform" };
+  }
   if (inputPath.length === 0 || inputPath.includes("\0")) {
     return { status: "rejected", reason: "invalid-path" };
+  }
+  if (inputPath.endsWith("/") || inputPath.endsWith("\\")) {
+    return { status: "rejected", reason: "not-a-file" };
   }
   const rawSegments = inputPath.split(/[\\/]+/);
   if (rawSegments.includes("..")) {
@@ -377,31 +403,46 @@ const readAllowlistFileNoFollow = async (
     return { status: "rejected", reason: "not-a-file" };
   }
 
-  // Walk every path component with lstat so symlinked ancestor directories are rejected too.
+  // Enforce a trusted-directory policy: every ancestor directory from root through the parent
+  // must be a real directory owned by root and not group- or world-writable, so unprivileged
+  // users cannot substitute ancestors or race the pathname open.
+  const ancestorPaths: Array<string> = [parsedRoot];
   let currentPrefix = parsedRoot;
-  for (let index = 0; index < relativeParts.length; index += 1) {
+  for (let index = 0; index < relativeParts.length - 1; index += 1) {
     currentPrefix = NodePath.join(currentPrefix, relativeParts[index]!);
+    ancestorPaths.push(currentPrefix);
+  }
+  for (const ancestorPath of ancestorPaths) {
     try {
-      const st = await NodeFS.promises.lstat(currentPrefix);
+      const st = await NodeFS.promises.lstat(ancestorPath);
       if (st.isSymbolicLink()) {
         return { status: "rejected", reason: "symlink" };
       }
-      if (index < relativeParts.length - 1 && !st.isDirectory()) {
+      if (!st.isDirectory()) {
         return { status: "rejected", reason: "not-a-directory" };
+      }
+      if (st.uid !== 0) {
+        return { status: "rejected", reason: "ancestor-not-root-owned" };
+      }
+      if ((st.mode & 0o022) !== 0) {
+        return { status: "rejected", reason: "ancestor-writable-by-group-or-other" };
       }
     } catch (error) {
-      const code = errorCode(error);
-      if (code === "ENOENT") {
-        return { status: "missing" };
-      }
-      if (code === "EACCES" || code === "EPERM") {
-        return { status: "rejected", reason: "permission-denied" };
-      }
-      if (code === "ENOTDIR") {
-        return { status: "rejected", reason: "not-a-directory" };
-      }
-      return { status: "rejected", reason: "unreadable" };
+      return mapAllowlistFsError(error);
     }
+  }
+
+  let preOpenStat: NodeFS.Stats;
+  try {
+    preOpenStat = await NodeFS.promises.lstat(normalizedPath);
+    if (preOpenStat.isSymbolicLink()) {
+      return { status: "rejected", reason: "symlink" };
+    }
+    if (!preOpenStat.isFile()) {
+      return { status: "rejected", reason: "not-a-file" };
+    }
+  } catch (error) {
+    return mapAllowlistFsError(error);
   }
 
   const openFlags =
@@ -414,17 +455,15 @@ const readAllowlistFileNoFollow = async (
   try {
     handle = await NodeFS.promises.open(normalizedPath, openFlags);
 
-    // On Linux, confirm the kernel's resolved path for the opened fd matches the walked path
-    // so an ancestor symlink swap between lstat and open cannot slip through.
-    if (platform === "linux") {
-      try {
-        const fdPath = await NodeFS.promises.readlink(`/proc/self/fd/${handle.fd}`);
-        if (fdPath !== normalizedPath) {
-          return { status: "rejected", reason: "symlink" };
-        }
-      } catch {
-        // If /proc is unavailable, fall back to the lstat + O_NOFOLLOW checks above.
-      }
+    // Require Linux procfs canonical fd-path verification; fail closed if /proc is unavailable.
+    let fdPath: string;
+    try {
+      fdPath = await NodeFS.promises.readlink(`/proc/self/fd/${handle.fd}`);
+    } catch {
+      return { status: "rejected", reason: "procfs-unavailable" };
+    }
+    if (fdPath !== normalizedPath) {
+      return { status: "rejected", reason: "path-mismatch" };
     }
 
     // Validate file type, ownership, permissions, and size on the opened fd before reading bytes.
@@ -432,16 +471,32 @@ const readAllowlistFileNoFollow = async (
     if (!stat.isFile()) {
       return { status: "rejected", reason: "not-a-file" };
     }
-    if (platform !== "win32") {
-      if (stat.uid !== 0) {
-        return { status: "rejected", reason: "not-root-owned" };
-      }
-      if ((stat.mode & 0o022) !== 0) {
-        return { status: "rejected", reason: "writable-by-group-or-other" };
-      }
+    if (stat.uid !== 0) {
+      return { status: "rejected", reason: "not-root-owned" };
+    }
+    if ((stat.mode & 0o022) !== 0) {
+      return { status: "rejected", reason: "writable-by-group-or-other" };
     }
     if (stat.size > ALLOWLIST_MAX_BYTES) {
       return { status: "rejected", reason: "too-large" };
+    }
+
+    // Confirm the opened fd's dev/ino matches both the pre-open and final lstat of the path.
+    let finalLstat: NodeFS.Stats;
+    try {
+      finalLstat = await NodeFS.promises.lstat(normalizedPath);
+    } catch {
+      return { status: "rejected", reason: "path-changed" };
+    }
+    if (
+      finalLstat.isSymbolicLink() ||
+      !finalLstat.isFile() ||
+      stat.dev !== preOpenStat.dev ||
+      stat.ino !== preOpenStat.ino ||
+      stat.dev !== finalLstat.dev ||
+      stat.ino !== finalLstat.ino
+    ) {
+      return { status: "rejected", reason: "path-changed" };
     }
 
     const buffer = Buffer.allocUnsafe(ALLOWLIST_MAX_BYTES + 1);
@@ -467,20 +522,7 @@ const readAllowlistFileNoFollow = async (
       },
     };
   } catch (error) {
-    const code = errorCode(error);
-    if (code === "ENOENT") {
-      return { status: "missing" };
-    }
-    if (code === "ELOOP") {
-      return { status: "rejected", reason: "symlink" };
-    }
-    if (code === "EACCES" || code === "EPERM") {
-      return { status: "rejected", reason: "permission-denied" };
-    }
-    if (code === "ENXIO") {
-      return { status: "rejected", reason: "not-a-file" };
-    }
-    return { status: "rejected", reason: "unreadable" };
+    return mapAllowlistFsError(error);
   } finally {
     await handle?.close().catch(() => undefined);
   }
@@ -565,7 +607,7 @@ const make = Effect.gen(function* () {
       });
     } else if (outcome.status === "found") {
       const { file } = outcome;
-      if (platform === "win32") {
+      if (platform !== "linux") {
         yield* Effect.logWarning("Ignoring Tailscale owner allowlist; failing closed.", {
           path: allowlistPath,
           reason: "unsupported-platform",
@@ -725,70 +767,29 @@ interface BoundSocketIdentity {
   readonly ino: number;
 }
 
-const SOCKET_PROBE_TIMEOUT_MS = 250;
-let nextUnixSocketStagingId = 0;
+// Minimum sizeof(sockaddr_un.sun_path) - 1 across Unix platforms (Linux is 107, BSD/macOS 103).
+const MAX_UNIX_SOCKET_PATH_BYTES = 103;
+const UNIX_SOCKET_STAGING_PREFIX = ".t3-ts-";
+const UNIX_SOCKET_STAGING_NAME = "s";
 
-const probeUnixSocketState = (socketPath: string): Promise<"in-use" | "stale" | "missing"> =>
-  new Promise((resolve) => {
-    const timeoutSignal = AbortSignal.timeout(SOCKET_PROBE_TIMEOUT_MS);
-    let settled = false;
-    const onTimeout = () => finish("in-use");
-    const finish = (state: "in-use" | "stale" | "missing") => {
-      if (settled) return;
-      settled = true;
-      timeoutSignal.removeEventListener("abort", onTimeout);
-      probe.destroy();
-      resolve(state);
-    };
-
-    const probe = NodeNet.createConnection(socketPath);
-    timeoutSignal.addEventListener("abort", onTimeout, { once: true });
-
-    probe.once("connect", () => finish("in-use"));
-    probe.once("error", (error) => {
-      const code = errorCode(error);
-      if (code === "ECONNREFUSED") {
-        finish("stale");
-        return;
-      }
-      if (code === "ENOENT") {
-        finish("missing");
-        return;
-      }
-      // Fail safe on EACCES/EAGAIN/etc.: never unlink a socket we cannot prove is stale.
-      finish("in-use");
-    });
-  });
-
-const prepareUnixSocketPath = async (
+const checkUnixSocketPathAvailable = async (
   socketPath: string,
-): Promise<"ready" | "not-socket" | "in-use"> => {
+): Promise<"available" | "exists" | "unusable"> => {
+  if (socketPath.length === 0 || socketPath.includes("\0")) {
+    return "unusable";
+  }
   try {
-    const stat = await NodeFS.promises.lstat(socketPath);
-    if (!stat.isSocket()) {
-      return "not-socket";
-    }
-    const state = await probeUnixSocketState(socketPath);
-    if (state === "missing") {
-      return "ready";
-    }
-    if (state === "in-use") {
-      return "in-use";
-    }
-    await NodeFS.promises.unlink(socketPath);
-    return "ready";
+    await NodeFS.promises.lstat(socketPath);
+    return "exists";
   } catch (error) {
-    return errorCode(error) === "ENOENT" ? "ready" : "not-socket";
+    return errorCode(error) === "ENOENT" ? "available" : "unusable";
   }
 };
 
 const removeBoundSocketIfSameIdentity = async (
   socketPath: string,
-  expected: BoundSocketIdentity | undefined,
+  expected: BoundSocketIdentity,
 ): Promise<void> => {
-  if (expected === undefined) {
-    return;
-  }
   try {
     const stat = await NodeFS.promises.lstat(socketPath);
     if (stat.isSocket() && stat.dev === expected.dev && stat.ino === expected.ino) {
@@ -803,7 +804,7 @@ const removeBoundSocketIfSameIdentity = async (
  * Starts a dedicated Unix-domain HTTP listener whose accepted connections are gated by kernel
  * `SO_PEERCRED` (`uid === 0`) before forwarding `request`, `checkContinue`, and `upgrade` events
  * onto the main Node HTTP server. Fails closed on unsupported platforms, disallowing managed
- * policies, missing/unusable allowlists, or live existing listeners.
+ * policies, missing/unusable allowlists, existing socket paths, or permission setup failures.
  */
 export const attachTailscaleOwnerUnixServer = Effect.fn(
   "TailscaleOwnerIngress.attachTailscaleOwnerUnixServer",
@@ -836,12 +837,72 @@ export const attachTailscaleOwnerUnixServer = Effect.fn(
     return undefined;
   }
 
-  const prepared = yield* Effect.promise(() => prepareUnixSocketPath(socketPath));
-  if (prepared !== "ready") {
+  const availability = yield* Effect.promise(() => checkUnixSocketPathAvailable(socketPath));
+  if (availability !== "available") {
     yield* Effect.logWarning(
-      prepared === "in-use"
-        ? "Refusing to replace an active Tailscale owner Unix socket listener."
-        : "Refusing to bind Tailscale owner Unix socket over an existing non-socket path.",
+      availability === "exists"
+        ? "Refusing to bind Tailscale owner Unix socket: path already exists (remove stale sockets explicitly)."
+        : "Refusing to bind Tailscale owner Unix socket: path is unusable.",
+      { socketPath },
+    );
+    return undefined;
+  }
+
+  const dir = NodePath.dirname(socketPath);
+  // Private staging bind requires both the public name and <dir>/.t3-ts-XXXXXX/s to fit within
+  // sun_path; never fall back to binding the public name directly.
+  const estimatedStagingPath = NodePath.join(
+    dir,
+    `${UNIX_SOCKET_STAGING_PREFIX}XXXXXX`,
+    UNIX_SOCKET_STAGING_NAME,
+  );
+  if (
+    Buffer.byteLength(socketPath) > MAX_UNIX_SOCKET_PATH_BYTES ||
+    Buffer.byteLength(estimatedStagingPath) > MAX_UNIX_SOCKET_PATH_BYTES
+  ) {
+    yield* Effect.logWarning(
+      "Refusing to bind Tailscale owner Unix socket: path exceeds safe private-staging length limit.",
+      { socketPath },
+    );
+    return undefined;
+  }
+
+  // Create a fresh mode-0700 staging directory beside the target so the socket is never reachable
+  // by other users before chmod(0600) is applied and verified.
+  const stagingDir = yield* Effect.promise(async (): Promise<string | undefined> => {
+    let created: string | undefined;
+    try {
+      created = await NodeFS.promises.mkdtemp(NodePath.join(dir, UNIX_SOCKET_STAGING_PREFIX));
+      await NodeFS.promises.chmod(created, 0o700);
+      const dirStat = await NodeFS.promises.lstat(created);
+      if (!dirStat.isDirectory() || (dirStat.mode & 0o777) !== 0o700) {
+        await NodeFS.promises.rm(created, { recursive: true, force: true }).catch(() => undefined);
+        return undefined;
+      }
+      return created;
+    } catch {
+      if (created !== undefined) {
+        await NodeFS.promises.rm(created, { recursive: true, force: true }).catch(() => undefined);
+      }
+      return undefined;
+    }
+  });
+  if (stagingDir === undefined) {
+    yield* Effect.logWarning(
+      "Failed to create private staging directory for Tailscale owner Unix socket.",
+      { socketPath },
+    );
+    return undefined;
+  }
+
+  const cleanupStagingDir = () =>
+    NodeFS.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+
+  const stagingPath = NodePath.join(stagingDir, UNIX_SOCKET_STAGING_NAME);
+  if (Buffer.byteLength(stagingPath) > MAX_UNIX_SOCKET_PATH_BYTES) {
+    yield* Effect.promise(cleanupStagingDir);
+    yield* Effect.logWarning(
+      "Refusing to bind Tailscale owner Unix socket: staging path exceeds safe sun_path limit.",
       { socketPath },
     );
     return undefined;
@@ -876,17 +937,6 @@ export const attachTailscaleOwnerUnixServer = Effect.fn(
     targetServer.emit("upgrade", req, socket, head);
   });
 
-  const dir = NodePath.dirname(socketPath);
-  const base = NodePath.basename(socketPath);
-  nextUnixSocketStagingId += 1;
-  const stagingSuffix = `${process.pid.toString(36)}-${nextUnixSocketStagingId.toString(36)}`;
-  const stagingPath = NodePath.join(dir, `.${base}.${stagingSuffix}`);
-  // Bind via a temporary sibling path when within sun_path bounds so chmod 0600 happens before
-  // publishing, link() refuses racing listeners atomically, and libuv's uv_pipe_close() cannot
-  // unlink a replacement socket at socketPath.
-  const useStagedBind = Buffer.byteLength(stagingPath) < 100;
-  const bindPath = useStagedBind ? stagingPath : socketPath;
-
   const listening = yield* Effect.promise(
     () =>
       new Promise<boolean>((resolve) => {
@@ -900,58 +950,86 @@ export const attachTailscaleOwnerUnixServer = Effect.fn(
         };
         unixServer.once("error", onError);
         unixServer.once("listening", onListening);
-        unixServer.listen(bindPath);
+        unixServer.listen(stagingPath);
       }),
   );
 
   if (!listening) {
+    yield* Effect.promise(cleanupStagingDir);
     yield* Effect.logWarning("Failed to bind Tailscale owner Unix socket.", { socketPath });
     return undefined;
   }
 
-  // Restrict filesystem access to the server user (and root/tailscaled); SO_PEERCRED remains authoritative.
-  yield* Effect.promise(() => NodeFS.promises.chmod(bindPath, 0o600).catch(() => undefined));
-
-  const boundIdentity = yield* Effect.promise(() =>
-    NodeFS.promises
-      .lstat(bindPath)
-      .then((stat): BoundSocketIdentity | undefined =>
-        stat.isSocket() ? { dev: stat.dev, ino: stat.ino } : undefined,
-      )
-      .catch(() => undefined),
+  // Restrict filesystem access to mode 0600 and verify via lstat before publishing with link().
+  const boundIdentity = yield* Effect.promise(
+    async (): Promise<BoundSocketIdentity | undefined> => {
+      try {
+        await NodeFS.promises.chmod(stagingPath, 0o600);
+        const stat = await NodeFS.promises.lstat(stagingPath);
+        if (!stat.isSocket() || (stat.mode & 0o777) !== 0o600) {
+          return undefined;
+        }
+        return { dev: stat.dev, ino: stat.ino };
+      } catch {
+        return undefined;
+      }
+    },
   );
 
-  if (useStagedBind) {
-    const published = yield* Effect.promise(async () => {
-      try {
-        await NodeFS.promises.link(stagingPath, socketPath);
-        await NodeFS.promises.unlink(stagingPath).catch(() => undefined);
-        return true;
-      } catch {
-        await NodeFS.promises.unlink(stagingPath).catch(() => undefined);
-        return false;
-      }
-    });
-    if (!published) {
-      yield* Effect.promise(
-        () => new Promise<void>((resolve) => unixServer.close(() => resolve())),
-      );
-      yield* Effect.logWarning(
-        "Refusing to replace an active Tailscale owner Unix socket listener.",
-        { socketPath },
-      );
-      return undefined;
+  if (boundIdentity === undefined) {
+    yield* Effect.promise(
+      () =>
+        new Promise<void>((resolve) => {
+          unixServer.close(() => {
+            void cleanupStagingDir().finally(() => resolve());
+          });
+        }),
+    );
+    yield* Effect.logWarning(
+      "Failed to enforce mode 0600 on Tailscale owner Unix socket; aborting without publishing.",
+      { socketPath },
+    );
+    return undefined;
+  }
+
+  // Publish atomically via link(); EEXIST fails closed if anything appeared at socketPath.
+  const published = yield* Effect.promise(async () => {
+    try {
+      await NodeFS.promises.link(stagingPath, socketPath);
+      await NodeFS.promises.unlink(stagingPath).catch(() => undefined);
+      await NodeFS.promises.rmdir(stagingDir).catch(() => undefined);
+      return true;
+    } catch {
+      return false;
     }
+  });
+
+  if (!published) {
+    yield* Effect.promise(
+      () =>
+        new Promise<void>((resolve) => {
+          unixServer.close(() => {
+            void cleanupStagingDir().finally(() => resolve());
+          });
+        }),
+    );
+    yield* Effect.logWarning(
+      "Refusing to publish Tailscale owner Unix socket: target path already exists or could not be linked.",
+      { socketPath },
+    );
+    return undefined;
   }
 
   yield* Effect.addFinalizer(() =>
     Effect.promise(
       () =>
         new Promise<void>((resolve) => {
+          // unixServer was bound at stagingPath inside stagingDir (never socketPath), so libuv's
+          // uv_pipe_close() cannot unlink a replacement at socketPath.
           unixServer.close(() => {
-            void removeBoundSocketIfSameIdentity(socketPath, boundIdentity).finally(() =>
-              resolve(),
-            );
+            void removeBoundSocketIfSameIdentity(socketPath, boundIdentity)
+              .finally(() => cleanupStagingDir())
+              .finally(() => resolve());
           });
         }),
     ),
