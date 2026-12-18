@@ -1,5 +1,14 @@
 import { assert, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -7,6 +16,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as DeskFence from "./DeskFence.ts";
+import * as DeskDispatchPolicy from "./DeskDispatchPolicy.ts";
 
 const environmentId = EnvironmentId.make("environment");
 const projectId = ProjectId.make("desk");
@@ -133,6 +143,137 @@ it.effect("resolves stored Desk ancestry and refuses an unresolvable or spoofed 
     assert.strictEqual(yield* fence.resolveThread(second), "protected");
     assert.strictEqual(yield* fence.resolveThread(child), "protected");
     assert.strictEqual(yield* fence.resolveThread(unrelated), "unrelated");
+    yield* sql`
+      UPDATE g3_desk_generation_fence SET environment_id = ${environmentId},
+        project_id = ${projectId}, active_thread_id = ${first}, desk_generation = 2,
+        previous_thread_id = ${second}, previous_generation = 1, rotated_at = 'now',
+        last_idempotency_key = 'rotate'
+      WHERE id = 1
+    `;
+    yield* sql`DELETE FROM g3_desk_retired_threads WHERE thread_id = ${second}`;
+    assert.strictEqual(yield* fence.resolveThread(second), "protected");
+    const commandId = CommandId.make("control");
+    const runId = RunId.make("run");
+    const requestId = RuntimeRequestId.make("request");
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      VALUES (${runId}, ${first}, 1, 'instance', 'running', 'now', '{}')
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_provider_turns
+        (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
+      VALUES ('turn', ${first}, 'provider-thread', 'node', 1, 'running', '{}')
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runtime_requests
+        (runtime_request_id, thread_id, node_id, provider_turn_id, kind, status, created_at, payload_json)
+      VALUES (${requestId}, ${first}, 'node', 'turn', 'user_input', 'pending', 'now', '{}')
+    `;
+    const common = { commandId, threadId: first, shownDeskGeneration: 2 };
+    for (const control of [
+      { ...common, type: "thread.stop" as const },
+      { ...common, type: "run.interrupt" as const, runId },
+      { ...common, type: "queued-run.cancel" as const, runId },
+      { ...common, type: "thread.user-input.dismiss" as const, requestId },
+    ]) {
+      assert.isDefined(yield* DeskDispatchPolicy.admit(fence, control, true));
+      assert.propertyVal(
+        yield* Effect.flip(
+          DeskDispatchPolicy.admit(fence, { ...control, shownDeskGeneration: 1 }, true),
+        ),
+        "code",
+        "desk_intake_refused",
+      );
+      assert.propertyVal(
+        yield* Effect.flip(
+          DeskDispatchPolicy.admit(fence, { ...control, deskIntakeUnexpectedFields: true }, true),
+        ),
+        "code",
+        "desk_intake_refused",
+      );
+    }
+    for (const control of [
+      { ...common, type: "run.interrupt" as const, runId: RunId.make("wrong") },
+      { ...common, type: "queued-run.cancel" as const, runId: RunId.make("wrong") },
+      {
+        ...common,
+        type: "thread.user-input.dismiss" as const,
+        requestId: RuntimeRequestId.make("wrong"),
+      },
+    ]) {
+      assert.propertyVal(
+        yield* Effect.flip(DeskDispatchPolicy.admit(fence, control, true)),
+        "code",
+        "desk_intake_refused",
+      );
+    }
+    const forkPoint = { type: "latest_stable" } as const;
+    const provenance = { createdBy: "user", creationSource: "web" } as const;
+    for (const target of [
+      { type: "thread.delete" as const, threadId: second, commandId },
+      { type: "thread.archive" as const, threadId: child, commandId },
+      {
+        type: "thread.create" as const,
+        threadId: ThreadId.make("new"),
+        projectId,
+        commandId,
+        title: "test",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "model" },
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        branch: null,
+        worktreePath: null,
+        ...provenance,
+      },
+      {
+        type: "thread.fork" as const,
+        sourceThreadId: first,
+        targetThreadId: ThreadId.make("new-fork"),
+        sourcePoint: forkPoint,
+        ...provenance,
+        commandId,
+      },
+      {
+        type: "thread.merge_back" as const,
+        sourceThreadId: unrelated,
+        targetThreadId: first,
+        sourcePoint: forkPoint,
+        ...provenance,
+        commandId,
+      },
+      {
+        type: "message.dispatch" as const,
+        threadId: unrelated,
+        senderThreadId: first,
+        ...provenance,
+        commandId,
+        messageId: MessageId.make("message"),
+        text: "test",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" as const },
+      },
+    ]) {
+      assert.propertyVal(
+        yield* Effect.flip(DeskDispatchPolicy.admit(fence, target, true)),
+        "code",
+        "desk_intake_refused",
+      );
+    }
+    assert.isUndefined(
+      yield* DeskDispatchPolicy.admit(
+        fence,
+        { type: "thread.archive", threadId: unrelated, commandId },
+        true,
+      ),
+    );
+    yield* sql`UPDATE g3_desk_generation_fence SET environment_id = 'different' WHERE id = 1`;
+    assert.propertyVal(
+      yield* Effect.flip(fence.resolveThread(ThreadId.make("new"), undefined, true)),
+      "code",
+      "desk_intake_refused",
+    );
+    yield* sql`UPDATE g3_desk_generation_fence SET environment_id = ${environmentId} WHERE id = 1`;
     for (const resolution of [
       fence.resolveThread(first, otherProject),
       fence.resolveThread(ThreadId.make("missing")),

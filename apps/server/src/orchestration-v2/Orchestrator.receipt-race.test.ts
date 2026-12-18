@@ -38,6 +38,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DeskFence from "../desk/DeskFence.ts";
 import * as DeskDispatchPolicy from "../desk/DeskDispatchPolicy.ts";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ServerConfig from "../config.ts";
 import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
@@ -47,6 +48,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as EventSink from "./EventSink.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as ThreadSendAttempts from "../persistence/ThreadSendAttempts.ts";
@@ -148,6 +150,104 @@ it.effect("checks the armed Desk fence in dispatch receipts, including replay", 
       assert.propertyVal(yield* Effect.flip(refused), "code", "desk_intake_refused");
     }
     const check = guard!.check;
+    const admitted = yield* Deferred.make<void>();
+    const cancelledId = CommandId.make("cancel-before-commit");
+    const cancelled = yield* orchestrator.dispatch({ ...command, commandId: cancelledId }).pipe(
+      Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
+        commandId: cancelledId,
+        check: Deferred.succeed(admitted, undefined).pipe(Effect.andThen(Effect.never)),
+      }),
+      Effect.forkChild,
+    );
+    yield* Deferred.await(admitted);
+    yield* Fiber.interrupt(cancelled);
+    assert.deepEqual(yield* receipts.getByCommandId({ commandId: cancelledId }), Option.none());
+    const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const completed = yield* Ref.make(false);
+    const originalStop = tracker.stopWorkspaceRetries;
+    using _stop = vi
+      .spyOn(tracker, "stopWorkspaceRetries")
+      .mockImplementation((id) =>
+        id !== root
+          ? originalStop(id)
+          : Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(Ref.set(completed, true)),
+            ),
+      );
+    const stopId = CommandId.make("interrupt-after-commit");
+    const stopFiber = yield* orchestrator
+      .dispatch({ ...command, commandId: stopId })
+      .pipe(
+        Effect.provideService(DeskFence.DeskDispatchCommitGuard, { commandId: stopId, check }),
+        Effect.forkChild,
+      );
+    yield* Deferred.await(entered);
+    yield* Effect.sync(() => stopFiber.interruptUnsafe());
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.await(stopFiber);
+    assert.isTrue(yield* Ref.get(completed));
+    _stop.mockRestore();
+    const insert = receipts.insertIfAbsent;
+    using _conflict = vi.spyOn(receipts, "insertIfAbsent").mockImplementation((receipt) =>
+      !receipt.commandId.startsWith("conflict-stop:")
+        ? insert(receipt)
+        : insert({
+            ...receipt,
+            ...(receipt.commandId.endsWith("type") ? { commandType: "thread.archive" } : {}),
+            ...(receipt.commandId.endsWith("thread") ? { aggregateId: next } : {}),
+            ...(receipt.commandId.endsWith("status") ? { status: "rejected" as const } : {}),
+          }).pipe(Effect.as(false)),
+    );
+    for (const kind of ["type", "thread", "status"]) {
+      const conflictId = CommandId.make(`conflict-stop:${kind}`);
+      const conflict = yield* orchestrator.dispatch({ ...command, commandId: conflictId }).pipe(
+        Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
+          commandId: conflictId,
+          check,
+        }),
+        Effect.flip,
+      );
+      assert.propertyVal(conflict, "code", "desk_intake_refused");
+    }
+    const sink = yield* EventSink.EventSinkV2;
+    const commit = sink.commitCommand;
+    const eventConflictId = CommandId.make("event-conflict");
+    using _commit = vi.spyOn(sink, "commitCommand").mockImplementation((input) =>
+      input.commandId !== eventConflictId
+        ? commit(input)
+        : Effect.succeed({
+            committed: false,
+            storedEvents: [],
+            cancelledEffectCount: 0,
+            receipt: {
+              commandId: eventConflictId,
+              threadId: root,
+              commandType: "thread.archive",
+              status: "accepted",
+              error: null,
+              acceptedAt: input.acceptedAt,
+              resultSequence: 1,
+            },
+          }),
+    );
+    const eventConflict = yield* orchestrator
+      .dispatch({
+        type: "thread.pin",
+        commandId: eventConflictId,
+        threadId: root,
+      })
+      .pipe(
+        Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
+          commandId: eventConflictId,
+          check,
+        }),
+        Effect.flip,
+      );
+    assert.propertyVal(eventConflict, "code", "desk_intake_refused");
+    _commit.mockRestore();
     const dispatch = orchestrator.dispatch(command).pipe(
       Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
         commandId: command.commandId,

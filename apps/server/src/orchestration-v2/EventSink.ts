@@ -299,6 +299,9 @@ export interface EventSinkV2Shape {
     readonly threadId: ThreadId;
     readonly commandType: string;
     readonly sendMessageId?: MessageId;
+    readonly afterCommit?: (
+      events: ReadonlyArray<OrchestrationV2StoredEvent>,
+    ) => Effect.Effect<void>;
     readonly switchFence?: SwitchFenceCommit;
     readonly acceptedAt: DateTime.Utc;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -1203,6 +1206,8 @@ const layerBase: Layer.Layer<
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
             if (result.committed) yield* publishStoredEvents(result.storedEvents, result.outcomes);
+            if (result.committed && input.afterCommit !== undefined)
+              yield* input.afterCommit(result.storedEvents);
           }),
       );
       return {
