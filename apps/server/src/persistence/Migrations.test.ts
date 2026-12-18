@@ -224,6 +224,7 @@ describe("runMigrations", () => {
         [11, "SwitchFenceSelectionSequence"],
         [12, "ScheduledTaskLastSucceededAt"],
         [13, "ThreadSendReceipts"],
+        [14, "ThreadSendAttempts"],
       ]);
 
       assert.deepStrictEqual(
@@ -604,6 +605,7 @@ it.effect(
         [11, "SwitchFenceSelectionSequence"],
         [12, "ScheduledTaskLastSucceededAt"],
         [13, "ThreadSendReceipts"],
+        [14, "ThreadSendAttempts"],
       ]);
       assert.deepEqual(
         yield* sql`
@@ -730,6 +732,7 @@ it.effect(
         [11, "SwitchFenceSelectionSequence"],
         [12, "ScheduledTaskLastSucceededAt"],
         [13, "ThreadSendReceipts"],
+        [14, "ThreadSendAttempts"],
       ]);
       assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
       assert.deepEqual(
@@ -807,6 +810,7 @@ it.effect("upgrades G3 slot 10 and leaves historical scheduled successes unknown
       [11, "SwitchFenceSelectionSequence"],
       [12, "ScheduledTaskLastSucceededAt"],
       [13, "ThreadSendReceipts"],
+      [14, "ThreadSendAttempts"],
     ]);
     assert.deepEqual(yield* sql`SELECT last_succeeded_at FROM scheduled_tasks`, [
       { last_succeeded_at: null },
@@ -814,5 +818,14 @@ it.effect("upgrades G3 slot 10 and leaves historical scheduled successes unknown
     assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_thread_sequences`, []);
     assert.isFalse(yield* hasPendingMigrations());
     assert.deepStrictEqual(yield* runMigrations(), []);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("the pre-attempt G3 manifest starts against a database with send attempts", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const previous = makeMigrations(migrationEntries, g3MigrationEntries.slice(0, 13));
+    assert.isFalse(yield* previous.hasPendingMigrations());
+    assert.deepStrictEqual(yield* previous.runMigrations(), []);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

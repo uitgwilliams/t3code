@@ -27,6 +27,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -41,6 +42,9 @@ import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectWorker from "./EffectWorker.ts";
+import * as ThreadSendAttempts from "../persistence/ThreadSendAttempts.ts";
 import * as SwitchFence from "./SwitchFence.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -653,6 +657,7 @@ it.effect("preserves verified evidence when a queued message becomes a steer", (
       .dispatch({
         type: "message.dispatch",
         commandId: CommandId.make("queue:verified-promote"),
+        recordSendReceipt: true,
         threadId,
         messageId,
         text: "Please change direction",
@@ -689,7 +694,94 @@ it.effect("preserves verified evidence when a queued message becomes a steer", (
     const promoted = after.messages.find((message) => message.id === messageId);
     assert.equal(promoted?.runId, runId);
     assert.deepEqual(promoted?.authenticatedEvidence, evidence);
+    const sql = yield* SqlClient.SqlClient;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const claim = yield* outbox.claimNext({ workerId: "steer-test" });
+    if (claim._tag === "None") return yield* Effect.die("No steer effect to claim");
+    assert.equal(claim.value.request.type, "provider-turn.steer");
+    const attempts = sql`
+      SELECT effect_id, state, failure_reason, run_attempt_id
+      FROM g3_thread_send_attempts WHERE message_id = ${messageId} ORDER BY started_at, rowid
+    `;
+    assert.deepEqual(yield* attempts, [
+      {
+        effect_id: claim.value.id,
+        state: "pending",
+        failure_reason: null,
+        run_attempt_id: before.runs.find((run) => run.id === runId)?.activeAttemptId,
+      },
+    ]);
+    yield* outbox.updateSendAttempt(claim.value, "steer-declined");
+    yield* outbox.succeed({ effectId: claim.value.id, workerId: "steer-test" });
+    assert.include((yield* attempts)[0], { state: "failed", failure_reason: "steer-declined" });
   }).pipe(Effect.provide(provenanceLayerTest)),
+);
+
+it.effect.each(["queue_after_active", "restart_active"] as const)(
+  "binds the attempt for %s to the run carrying the receipted message",
+  (mode) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const sql = yield* SqlClient.SqlClient;
+      const { threadId, runId } = yield* provenanceSeedRunningTurn(mode);
+      const messageId = MessageId.make(`message:${mode}`);
+      const attempts = sql`SELECT run_attempt_id FROM g3_thread_send_attempts WHERE message_id = ${messageId}`;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`send:${mode}`),
+        threadId,
+        messageId,
+        text: "Next task",
+        attachments: [],
+        dispatchMode:
+          mode === "restart_active" ? { type: mode, targetRunId: runId } : { type: mode },
+        createdBy: "user",
+        creationSource: "mcp",
+        recordSendReceipt: true,
+      });
+      if (mode === "queue_after_active") {
+        const premature = yield* outbox.claimNext({ workerId: mode });
+        assert.equal(premature._tag, "None");
+        assert.deepEqual(yield* attempts, []);
+        const { runs } = yield* orchestrator.getThreadProjection(threadId);
+        const active = runs.find((run) => run.id === runId)!;
+        const now = DateTime.add(provenanceNow, { seconds: 1 });
+        yield* projections.apply({
+          id: EventId.make("queue-attempt:preceding-run-completed"),
+          type: "run.updated",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: { ...active, status: "completed", completedAt: now },
+        });
+        const stopped = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          stopped.runs.map(({ status }) => status),
+          ["completed", "queued"],
+        );
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("queue-attempt:start"),
+          threadId,
+        });
+      }
+      const claimed = yield* outbox.claimNext({ workerId: mode });
+      if (claimed._tag === "None") return yield* Effect.die("No delivery effect to claim");
+      assert.equal(
+        claimed.value.request.type,
+        mode === "restart_active" ? "provider-turn.restart" : "provider-turn.start",
+      );
+      const { request } = claimed.value;
+      if (request.type !== "provider-turn.start" && request.type !== "provider-turn.restart") {
+        return yield* Effect.die("Not a start or restart claim");
+      }
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      const run = runs.find((run) => run.id === request.runId);
+      assert.equal(run?.userMessageId, messageId);
+      assert.deepEqual(yield* attempts, [{ run_attempt_id: run?.activeAttemptId }]);
+    }).pipe(Effect.provide(provenanceLayerTest)),
 );
 
 it.effect.each(["verified", "unverified"] as const)(
@@ -848,6 +940,105 @@ it.effect(
       assert.lengthOf(rows, 1);
       assert.include(rows[0], { message_id: messageId, event_sequence: messageEvent!.sequence });
       assert.notInclude(JSON.stringify(rows), '"yes"');
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const attempts = sql<{
+        readonly effect_id: string;
+        readonly message_id: string;
+        readonly claim: number;
+        readonly settled_at: string | null;
+        readonly ordinal: number;
+        readonly state: string;
+      }>`SELECT * FROM g3_thread_send_attempts WHERE thread_id = ${threadId} ORDER BY rowid`;
+      const claim = yield* outbox.claimNext({ workerId: "receipt-test" });
+      assert.isTrue(claim._tag === "Some");
+      if (claim._tag === "None") return yield* Effect.die("No start effect to claim");
+      const effect = claim.value;
+      assert.include((yield* attempts)[0], {
+        message_id: messageId,
+        effect_id: effect.id,
+        claim: effect.attemptCount,
+        ordinal: 1,
+        settled_at: null,
+      });
+      yield* ThreadSendAttempts.begin(sql, effect);
+      assert.lengthOf(yield* attempts, 1);
+      yield* outbox.reconcileAfterProcessLoss;
+      assert.include((yield* attempts)[0], { state: "unknown" });
+
+      const enqueue = (id: string) =>
+        outbox.enqueue([
+          {
+            id,
+            commandId: effect.commandId,
+            threadId,
+            request: effect.request,
+          },
+        ]);
+      yield* enqueue("receipt-after-crash");
+      const resumed = yield* outbox.claimNext({ workerId: "receipt-test" });
+      if (resumed._tag === "None") return yield* Effect.die("No recovery effect to claim");
+      assert.equal(resumed.value.id, "receipt-after-crash");
+      yield* outbox.updateSendAttempt(resumed.value, "native-retry");
+      yield* outbox.updateSendAttempt(resumed.value, "native-retry");
+      const retried = yield* attempts;
+      assert.lengthOf(retried, 3);
+      assert.deepInclude(
+        retried.map(({ effect_id, ordinal, state }) => ({ effect_id, ordinal, state })),
+        {
+          effect_id: resumed.value.id,
+          ordinal: 2,
+          state: "pending",
+        },
+      );
+      yield* outbox.reconcileAfterProcessLoss;
+      assert.deepEqual(
+        (yield* attempts).map(({ state }) => state),
+        ["unknown", "unknown", "unknown"],
+      );
+
+      yield* sql`
+        CREATE TRIGGER abort_send_attempt BEFORE INSERT ON g3_thread_send_attempts
+        BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END
+      `;
+      yield* enqueue("receipt-write-fails");
+      const executed = yield* Ref.make<ReadonlyArray<string>>([]);
+      const beforeSettlement = yield* Deferred.make<void>();
+      const workerLayer = EffectWorker.layerWithOptions({ workerId: "receipt-test" }).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(EffectOutbox.EffectOutboxV2, {
+              ...outbox,
+              succeed: (claim) =>
+                claim.effectId === "receipt-call-cut"
+                  ? Deferred.succeed(beforeSettlement, undefined).pipe(Effect.andThen(Effect.never))
+                  : outbox.succeed(claim),
+            }),
+            Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
+              execute: (effect) => Ref.update(executed, (ids) => [...ids, effect.id]),
+            }),
+          ),
+        ),
+      );
+      const runOnce = EffectWorker.OrchestrationEffectWorkerV2.use((worker) =>
+        worker.runOnce(),
+      ).pipe(Effect.provide(workerLayer));
+      yield* runOnce;
+      assert.deepEqual(yield* Ref.get(executed), ["receipt-write-fails"]);
+      assert.lengthOf(yield* attempts, 3);
+
+      yield* sql`DROP TRIGGER abort_send_attempt`;
+      yield* enqueue("receipt-call-cut");
+      const workerFiber = yield* Effect.forkChild(runOnce);
+      yield* Deferred.await(beforeSettlement);
+      assert.deepEqual(yield* Ref.get(executed), ["receipt-write-fails", "receipt-call-cut"]);
+      assert.include((yield* attempts).at(-1), {
+        effect_id: "receipt-call-cut",
+        state: "pending",
+        settled_at: null,
+      });
+      yield* Fiber.interrupt(workerFiber);
+      yield* outbox.reconcileAfterProcessLoss;
+      assert.include((yield* attempts).at(-1), { effect_id: "receipt-call-cut", state: "unknown" });
 
       yield* orchestrator.dispatch({
         type: "thread.delete",
@@ -855,5 +1046,6 @@ it.effect(
         threadId,
       });
       assert.deepEqual(yield* receipts, []);
+      assert.deepEqual(yield* attempts, []);
     }).pipe(Effect.provide(layerTest)),
 );

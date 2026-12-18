@@ -478,6 +478,7 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly willRetry?: boolean;
+    readonly beforeNativeRetry?: Effect.Effect<void> | undefined;
   }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
@@ -986,6 +987,7 @@ export const layer: Layer.Layer<
         readonly threadId: ThreadId;
         readonly runId: RunId;
         readonly willRetry?: boolean;
+        readonly beforeNativeRetry?: Effect.Effect<void> | undefined;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
     ) {
@@ -3473,6 +3475,7 @@ export const layer: Layer.Layer<
             deliveredItemIds: freshContext.deliveredItemIds,
             retryHandoff: yield* prepareRetryHandoff(freshContext),
           };
+          yield* input.beforeNativeRetry ?? Effect.void;
           yield* startWithHandoffs({ ...turnInput, providerThread: recoveredThread });
           return recoveredThread;
         },

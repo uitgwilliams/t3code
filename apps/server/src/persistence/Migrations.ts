@@ -334,7 +334,6 @@ function skippedMigrations(
 }
 
 const v2Manifest = migrationManifest.filter(([id]) => id >= FIRST_V2_MIGRATION_ID);
-const g3Manifest = g3MigrationEntries.map(([id, name]) => [id, name] as const);
 
 export function skippedV2Migrations(recorded: ReadonlyArray<MigrationRow>, throughId?: number) {
   return skippedMigrations(v2Manifest, recorded, throughId);
@@ -363,7 +362,11 @@ export interface RunMigrationsOptions {
 }
 
 /** Tests pass another upstream manifest to stand in for a build rebased onto newer migrations. */
-export function makeMigrations(upstreamEntries: ReadonlyArray<MigrationEntry>) {
+export function makeMigrations(
+  upstreamEntries: ReadonlyArray<MigrationEntry>,
+  g3Entries: ReadonlyArray<(typeof g3MigrationEntries)[number]> = g3MigrationEntries,
+) {
+  const g3Manifest = g3Entries.map(([id, name]) => [id, name] as const);
   const upstreamManifest = upstreamEntries.map(([id, name]) => [id, name] as const);
   const upstreamV2Manifest = upstreamManifest.filter(([id]) => id >= FIRST_V2_MIGRATION_ID);
   const upstreamTakesLegacyG3Id = upstreamEntries.some(([id]) => id === legacyG3MigrationId);
@@ -378,7 +381,7 @@ export function makeMigrations(upstreamEntries: ReadonlyArray<MigrationEntry>) {
     const g3Recorded = yield* readMigrationHistory(g3MigrationTable);
     return (
       legacyG3MigrationUnmirrored(recorded, g3Recorded) ||
-      g3MigrationEntries.some(([id]) => id > latestId(g3Recorded))
+      g3Entries.some(([id]) => id > latestId(g3Recorded))
     );
   });
 
@@ -423,7 +426,7 @@ export function makeMigrations(upstreamEntries: ReadonlyArray<MigrationEntry>) {
         ? [
             {
               table: g3MigrationTable,
-              entries: g3MigrationEntries,
+              entries: g3Entries,
               recorded: g3Recorded,
               skipped: skippedMigrations(g3Manifest, g3Recorded),
               limit: includesG3 ? Infinity : 0,
