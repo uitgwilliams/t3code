@@ -68,6 +68,14 @@ it.effect("refuses Tailscale Serve when remote clients are not allowed", () =>
       tailscaleServeEnabled: true,
     }).pipe(Effect.flip);
     assert.include(error.message, "Tailscale Serve");
+
+    const ownerSocketError = yield* ManagedLimits.checkServerReachability(desktopAndLocal, {
+      authPolicy: "loopback-browser",
+      host: undefined,
+      tailscaleServeEnabled: false,
+      tailscaleOwnerSocketPath: "/run/t3code/serve.sock",
+    }).pipe(Effect.flip);
+    assert.include(ownerSocketError.message, "Tailscale owner Unix socket");
   }),
 );
 

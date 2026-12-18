@@ -74,6 +74,7 @@ export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstr
 /** Sessions and pairing links T3 Connect minted for a device signed in to the linked account. */
 export const CLOUD_CONNECT_SUBJECT = "cloud-connect";
 const TAILSCALE_OWNER_SUBJECT = "tailscale-owner";
+const DEFAULT_TAILSCALE_OWNER_LABEL = "Tailscale owner";
 
 export interface IssuedPairingLink {
   readonly id: string;
@@ -1111,6 +1112,7 @@ export const make = Effect.gen(function* () {
             request,
             expectedThumbprint: session.proofKeyThumbprint,
             expectedAccessToken: dpopToken,
+            trustForwardedHost: tailscaleOwnerIngress.isVerifiedUnixRequest(request),
           }).pipe(
             Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
             Effect.provideService(Digest.Digest, digest),
@@ -1244,28 +1246,43 @@ export const make = Effect.gen(function* () {
     const grant = yield* bootstrapCredentials
       .consume(credential)
       .pipe(Effect.mapError(toBootstrapExchangeError));
+    const isVerifiedTailscaleUnix =
+      options?.request !== undefined &&
+      tailscaleOwnerIngress.isVerifiedUnixRequest(options.request);
     const tailscaleOwner =
-      isEligibleForTailscaleOwnerUpgrade(grant) && options?.request !== undefined
+      ManagedLimits.allowsRemoteClients(managedPolicy) &&
+      isEligibleForTailscaleOwnerUpgrade(grant) &&
+      options?.request !== undefined
         ? yield* tailscaleOwnerIngress.verifyAllowlistedOwner(options.request)
         : undefined;
     const provenance =
       grant.method === "desktop-bootstrap" || tailscaleOwner !== undefined
         ? desktopProvenance
         : grant.provenance;
+    const sessionSubject =
+      tailscaleOwner !== undefined
+        ? TAILSCALE_OWNER_SUBJECT
+        : isVerifiedTailscaleUnix && grant.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT
+          ? PAIRING_LINK_SUBJECT
+          : grant.subject;
+    const { ipAddress: _tailscaleIp, ...clientMetadataWithoutIp } = requestMetadata;
+    const clientBase =
+      tailscaleOwner !== undefined || isVerifiedTailscaleUnix
+        ? clientMetadataWithoutIp
+        : requestMetadata;
     const session = yield* issueUnlessOthersRevokedSince(
       revocationsAtStart,
       sessions
         .issue({
           method: "browser-session-cookie",
-          subject: grant.subject,
+          subject: sessionSubject,
           ...(provenance ? { provenance } : {}),
           scopes: grant.scopes,
           ...(previousSession?.method === "browser-session-cookie"
             ? { replaceSessionId: previousSession.sessionId }
             : {}),
           client: {
-            ...requestMetadata,
-            ...(tailscaleOwner !== undefined ? { ipAddress: tailscaleOwner.ipAddress } : {}),
+            ...clientBase,
             ...(grant.label ? { label: grant.label } : {}),
           },
         })
@@ -1313,7 +1330,8 @@ export const make = Effect.gen(function* () {
                   (cause) => new ServerAuthSessionCredentialValidationError({ cause }),
                 ),
               );
-        const label = input?.label ?? verified.matchedLabel ?? verified.userLogin;
+        const label = input?.label ?? verified.matchedLabel ?? DEFAULT_TAILSCALE_OWNER_LABEL;
+        const { ipAddress: _verifiedIp, ...clientMetadataWithoutIp } = requestMetadata;
         const session = yield* issueUnlessOthersRevokedSince(
           revocationsAtStart,
           sessions
@@ -1326,8 +1344,7 @@ export const make = Effect.gen(function* () {
                 ? { replaceSessionId: previousSession.sessionId }
                 : {}),
               client: {
-                ...requestMetadata,
-                ipAddress: verified.ipAddress,
+                ...clientMetadataWithoutIp,
                 label,
               },
             })
@@ -1479,8 +1496,13 @@ export const make = Effect.gen(function* () {
               if (renewable && input?.consumeProof !== undefined) {
                 yield* input.consumeProof;
               }
+              const isVerifiedTailscaleUnix =
+                input?.request !== undefined &&
+                tailscaleOwnerIngress.isVerifiedUnixRequest(input.request);
               const tailscaleOwner =
-                isEligibleForTailscaleOwnerUpgrade(grant) && input?.request !== undefined
+                ManagedLimits.allowsRemoteClients(managedPolicy) &&
+                isEligibleForTailscaleOwnerUpgrade(grant) &&
+                input?.request !== undefined
                   ? yield* tailscaleOwnerIngress.verifyAllowlistedOwner(input.request)
                   : undefined;
               const provenance =
@@ -1496,10 +1518,22 @@ export const make = Effect.gen(function* () {
                         ownerAncestryVerified: false,
                       } as const)
                     : grant.provenance;
+              const sessionSubject =
+                tailscaleOwner !== undefined
+                  ? TAILSCALE_OWNER_SUBJECT
+                  : isVerifiedTailscaleUnix &&
+                      grant.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT
+                    ? PAIRING_LINK_SUBJECT
+                    : grant.subject;
+              const { ipAddress: _tailscaleIp, ...clientMetadataWithoutIp } = requestMetadata;
+              const clientBase =
+                tailscaleOwner !== undefined || isVerifiedTailscaleUnix
+                  ? clientMetadataWithoutIp
+                  : requestMetadata;
               const issue = sessions
                 .issue({
                   method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
-                  subject: grant.subject,
+                  subject: sessionSubject,
                   ...(provenance ? { provenance } : {}),
                   scopes: grantedScopes,
                   ...(input?.proofKeyThumbprint
@@ -1511,10 +1545,7 @@ export const make = Effect.gen(function* () {
                   ...(renewable ? { renewalWindow: RENEWABLE_SESSION_WINDOW } : {}),
                   replaceActiveForSubjectAndMethod: grant.method === "desktop-bootstrap",
                   client: {
-                    ...requestMetadata,
-                    ...(tailscaleOwner !== undefined
-                      ? { ipAddress: tailscaleOwner.ipAddress }
-                      : {}),
+                    ...clientBase,
                     ...(grant.label ? { label: grant.label } : {}),
                   },
                 })
@@ -1966,6 +1997,7 @@ export const make = Effect.gen(function* () {
               proof,
               expectedThumbprint: session.proofKeyThumbprint,
               expectedAccessToken: websocketTicket,
+              trustForwardedHost: tailscaleOwnerIngress.isVerifiedUnixRequest(request),
             }).pipe(
               Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
               Effect.provideService(Digest.Digest, digest),
@@ -2185,7 +2217,10 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
 ) {
   const remoteAllowed = ManagedLimits.allowsRemoteClients(policy);
   const disallowed = new Set<string>();
-  if (!remoteAllowed) disallowed.add(LINK_PAIRED_SUBJECTS.link);
+  if (!remoteAllowed) {
+    disallowed.add(LINK_PAIRED_SUBJECTS.link);
+    disallowed.add(TAILSCALE_OWNER_SUBJECT);
+  }
   if (!ManagedLimits.allowsConnect(policy)) disallowed.add(LINK_PAIRED_SUBJECTS.connect);
   if (disallowed.size === 0) return;
   const sessions = (yield* stores.sessions.listActive()).filter(

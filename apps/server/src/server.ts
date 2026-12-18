@@ -416,6 +416,7 @@ const makeLayerHttpServer = (nodeServerRef: Ref.Ref<NodeHttp.Server | undefined>
         authPolicy: EnvironmentAuthPolicy.resolveServerAuthPolicy(config),
         host: config.host,
         tailscaleServeEnabled: config.tailscaleServeEnabled,
+        tailscaleOwnerSocketPath: config.tailscaleOwnerSocketPath,
         privateNetworkOnly: config.privateNetworkOnly,
       });
       yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
