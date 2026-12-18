@@ -26,6 +26,7 @@ import {
   type DeskRelayUpdatedEvent,
   DeskReservation,
   type EnvironmentId,
+  type OrchestrationV2Command,
   type ProjectId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -48,6 +49,7 @@ import * as Stream from "effect/Stream";
 import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import type * as Native from "../orchestration-v2/NativeRequestReservation.ts";
 import { DeskError } from "./DeskError.ts";
+import * as DeskDispatchPolicy from "./DeskDispatchPolicy.ts";
 import * as DeskFence from "./DeskFence.ts";
 import { canonicalDeskJson, deskSha256, parseDeskJson } from "./DeskJson.ts";
 import * as Authority from "./DeskReservationAuthority.ts";
@@ -328,6 +330,11 @@ function mapDeskError(error: DeskError): DeskRelayError {
 export class DeskRelay extends Context.Service<
   DeskRelay,
   {
+    readonly intakeArmed?: true;
+    readonly admitDispatch: (
+      command: OrchestrationV2Command,
+      caller: DeskRelayCaller,
+    ) => Effect.Effect<Effect.Success<ReturnType<typeof DeskDispatchPolicy.admit>>, DeskError>;
     readonly advanceGeneration: (
       input: DeskAdvanceGeneration,
     ) => Effect.Effect<DeskFenceRow, DeskError | SqlError>;
@@ -1013,6 +1020,12 @@ export const layer = (options: {
         );
 
       return DeskRelay.of({
+        ...(fenceService.intakeArmed ? { intakeArmed: true as const } : {}),
+        admitDispatch: Effect.fn("DeskRelay.admitDispatch")((command, caller) =>
+          DeskDispatchPolicy.admit(fenceService, command, isVerifiedHumanCaller(caller)).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ),
+        ),
         advanceGeneration,
         create,
         attach,

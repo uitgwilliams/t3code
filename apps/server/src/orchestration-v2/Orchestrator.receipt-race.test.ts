@@ -10,6 +10,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  OrchestrationV2Command,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -30,9 +31,13 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as DeskFence from "../desk/DeskFence.ts";
+import * as DeskDispatchPolicy from "../desk/DeskDispatchPolicy.ts";
 import * as ServerConfig from "../config.ts";
 import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
@@ -81,6 +86,119 @@ const layerTest = Layer.mergeAll(
     { name: "receipt-race" },
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
     { databaseLayer: layerDatabase, runEffectWorker: false },
+  ),
+);
+
+it("covers every dispatch command in the armed policy", () => {
+  assert.sameMembers(
+    Object.keys(DeskDispatchPolicy.deskDispatchCommandPolicy),
+    OrchestrationV2Command.members.map((member) => member.fields.type.literal),
+  );
+});
+
+it.effect("checks the armed Desk fence in dispatch receipts, including replay", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sql = yield* SqlClient.SqlClient;
+    const receipts = yield* OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository;
+    const fence = yield* DeskFence.DeskFence;
+    const projectId = ProjectId.make("desk");
+    const root = ThreadId.make("desk-root");
+    const next = ThreadId.make("desk-next");
+    for (const threadId of [root, next]) {
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${threadId}`),
+        threadId,
+        projectId,
+        title: "Desk",
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+    }
+    yield* sql`
+      UPDATE g3_desk_generation_fence SET environment_id = 'desk-env', project_id = ${projectId},
+        active_thread_id = ${root}, desk_generation = 1, last_idempotency_key = 'bootstrap'
+      WHERE id = 1
+    `;
+    const command = {
+      type: "thread.stop",
+      commandId: CommandId.make("stop"),
+      threadId: root,
+      shownDeskGeneration: 1,
+    } as const;
+    const guard = yield* DeskDispatchPolicy.admit(fence, command, true);
+    assert.isDefined(guard);
+    for (const refused of [
+      DeskDispatchPolicy.admit(fence, command, false),
+      DeskDispatchPolicy.admit(fence, { ...command, reason: "private" }, true),
+      DeskDispatchPolicy.admit(fence, { ...command, shownDeskGeneration: undefined }, true),
+      DeskDispatchPolicy.admit(fence, { ...command, deskIntakeUnexpectedFields: true }, true),
+    ]) {
+      assert.propertyVal(yield* Effect.flip(refused), "code", "desk_intake_refused");
+    }
+    const check = guard!.check;
+    const dispatch = orchestrator.dispatch(command).pipe(
+      Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
+        commandId: command.commandId,
+        check,
+      }),
+    );
+    yield* dispatch;
+    assert.isTrue((yield* dispatch).replayed);
+    const rotate = sql`
+      UPDATE g3_desk_generation_fence SET active_thread_id = ${next}, desk_generation = 2,
+        previous_thread_id = ${root}, previous_generation = 1, rotated_at = 'now',
+        last_idempotency_key = 'rotation'
+      WHERE id = 1
+    `;
+    const before = yield* orchestrator.getThreadEventSequence(root);
+    const checks = yield* Ref.make(0);
+    const racingId = CommandId.make("stale-at-commit");
+    const stale = yield* orchestrator.dispatch({ ...command, commandId: racingId }).pipe(
+      Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
+        commandId: racingId,
+        check: Ref.updateAndGet(checks, (count) => count + 1).pipe(
+          Effect.flatMap((count) =>
+            count === 1 ? check : rotate.pipe(Effect.orDie, Effect.andThen(check)),
+          ),
+        ),
+      }),
+      Effect.flip,
+    );
+    assert.propertyVal(stale, "code", "desk_intake_refused");
+    assert.strictEqual(yield* Ref.get(checks), 2);
+    assert.deepEqual(yield* receipts.getByCommandId({ commandId: racingId }), Option.none());
+    assert.strictEqual(yield* orchestrator.getThreadEventSequence(root), before);
+    yield* rotate;
+    assert.propertyVal(yield* Effect.flip(dispatch), "code", "desk_intake_refused");
+    const commandId = CommandId.make("stale-stop");
+    const error = yield* orchestrator
+      .dispatch({ ...command, commandId })
+      .pipe(
+        Effect.provideService(DeskFence.DeskDispatchCommitGuard, { commandId, check }),
+        Effect.flip,
+      );
+    assert.propertyVal(error, "code", "desk_intake_refused");
+    assert.deepEqual(yield* receipts.getByCommandId({ commandId }), Option.none());
+  }).pipe(
+    Effect.provide(
+      DeskFence.layer(EnvironmentId.make("desk-env")).pipe(
+        Layer.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: { T3CODE_DESK_INTAKE: "1", T3CODE_DESK_INTAKE_PROJECT_ID: "desk" },
+            }),
+          ),
+        ),
+        Layer.provideMerge(layerTest),
+      ),
+    ),
   ),
 );
 

@@ -62,6 +62,7 @@ import {
   ClientWebDeployment,
   type DiscoveredLocalServerList,
   type EditorId,
+  DeskRelayRpcError,
   type EnvironmentId,
   type ExecutionEnvironmentCapabilities,
   type FileManagerRevealKind,
@@ -177,6 +178,8 @@ import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as OperationsService from "./operations/OperationsService.ts";
 import * as DeskRelay from "./desk/DeskRelay.ts";
+import * as DeskFence from "./desk/DeskFence.ts";
+import * as DeskDispatchPolicy from "./desk/DeskDispatchPolicy.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
 import {
@@ -2261,6 +2264,7 @@ export const layerWsRpc = (
       const operations = yield* OperationsService.OperationsService;
       const deskRelay = yield* DeskRelay.DeskRelay;
       const deskRelayCaller = DeskRelay.callerFromSession(currentSession);
+      const deskRefusal = () => new DeskRelayRpcError({ code: "desk_intake_refused" });
       const feedbackStore = yield* FeedbackStore.FeedbackStore;
       const guestShares = yield* GuestShareService.GuestShareService;
       const pullRequests = yield* PullRequestService.PullRequestService;
@@ -2955,23 +2959,27 @@ export const layerWsRpc = (
             .lookupSwitchReceipt(input)
             .pipe(Effect.catchTags(switchFenceRpcErrors)),
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
-          Effect.annotateCurrentSpan({
-            "orchestration_v2.command_id": command.commandId,
-            "orchestration_v2.command_type": command.type,
-            "orchestration_v2.thread_id":
-              command.type === "thread.fork" || command.type === "thread.merge_back"
-                ? command.targetThreadId
-                : command.type === "delegated_task.request" ||
-                    command.type === "delegated_task.wake-policy" ||
-                    command.type === "delegated_task.completion-delivery.acknowledge" ||
-                    command.type === "delegated_task.completion-delivery.dispose" ||
-                    command.type === "thread.created.record"
-                  ? command.parentThreadId
-                  : command.threadId,
-            ...(command.type === "thread.fork" || command.type === "thread.merge_back"
-              ? { "orchestration_v2.source_thread_id": command.sourceThreadId }
-              : {}),
-          }).pipe(
+          Effect.flatMap(DeskFence.DeskDispatchCommitGuard, (guard) =>
+            guard
+              ? Effect.void
+              : Effect.annotateCurrentSpan({
+                  "orchestration_v2.command_id": command.commandId,
+                  "orchestration_v2.command_type": command.type,
+                  "orchestration_v2.thread_id":
+                    command.type === "thread.fork" || command.type === "thread.merge_back"
+                      ? command.targetThreadId
+                      : command.type === "delegated_task.request" ||
+                          command.type === "delegated_task.wake-policy" ||
+                          command.type === "delegated_task.completion-delivery.acknowledge" ||
+                          command.type === "delegated_task.completion-delivery.dispose" ||
+                          command.type === "thread.created.record"
+                        ? command.parentThreadId
+                        : command.threadId,
+                  ...(command.type === "thread.fork" || command.type === "thread.merge_back"
+                    ? { "orchestration_v2.source_thread_id": command.sourceThreadId }
+                    : {}),
+                }),
+          ).pipe(
             Effect.andThen(
               startup
                 .enqueueCommand(
@@ -3008,12 +3016,23 @@ export const layerWsRpc = (
                   ),
                 )
                 .pipe(
+                  (ordinary) =>
+                    Effect.gen(function* () {
+                      const guard = yield* DeskFence.DeskDispatchCommitGuard;
+                      if (guard === undefined) return yield* ordinary;
+                      return yield* startup.awaitCommandReady.pipe(
+                        Effect.andThen(orchestrationEngine.dispatch(command)),
+                        Effect.mapError(deskRefusal),
+                      );
+                    }),
                   Effect.tap((result) =>
                     result.replayed ? Effect.void : recordClientCommandAnalytics(command),
                   ),
                   Effect.map((result) => ({ sequence: result.sequence })),
                   Effect.mapError((cause) => {
                     if (cause._tag === "EnvironmentAuthorizationError") return cause;
+                    if (cause._tag === "DeskRelayRpcError") return cause;
+                    if (cause._tag === "DeskError") return deskRefusal();
                     const detail = userFacingDispatchErrorMessage(cause);
                     return new OrchestrationV2DispatchCommandError({
                       commandId: command.commandId,
@@ -3024,6 +3043,14 @@ export const layerWsRpc = (
                     });
                   }),
                 ),
+            ),
+            Effect.provideServiceEffect(
+              DeskFence.DeskDispatchCommitGuard,
+              deskRelay.intakeArmed === true
+                ? deskRelay
+                    .admitDispatch(command, deskRelayCaller)
+                    .pipe(Effect.mapError(deskRefusal))
+                : Effect.undefined,
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) => threadManagement.stopWorkflow(input),
@@ -5111,8 +5138,39 @@ export const layer = Layer.unwrap(
         );
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
+          const desk = yield* DeskRelay.DeskRelay;
+          const inputProtocol: RpcServer.Protocol["Service"] =
+            desk.intakeArmed === true
+              ? {
+                  ...protocol,
+                  run: (write) =>
+                    protocol.run((client, message) => {
+                      if (
+                        message._tag === "Request" &&
+                        message.tag === ORCHESTRATION_V2_WS_METHODS.dispatchCommand &&
+                        typeof message.payload === "object" &&
+                        message.payload !== null &&
+                        "type" in message.payload &&
+                        typeof message.payload.type === "string" &&
+                        DeskDispatchPolicy.hasUnexpectedDeskControlFields(
+                          message.payload,
+                          message.payload.type,
+                        )
+                      ) {
+                        return write(client, {
+                          ...message,
+                          payload: { ...message.payload, deskIntakeUnexpectedFields: true },
+                        });
+                      }
+                      return write(client, message);
+                    }),
+                }
+              : protocol;
           yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
-            Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol, { ackWindow })),
+            Effect.provideService(
+              RpcServer.Protocol,
+              withOutputWindow(inputProtocol, { ackWindow }),
+            ),
             Effect.provide(
               Layer.merge(
                 RpcAuthorization.layer(

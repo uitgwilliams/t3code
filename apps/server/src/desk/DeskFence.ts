@@ -1,4 +1,5 @@
 import {
+  type CommandId,
   type DeskAdvanceGeneration,
   type DeskBootstrapFence,
   type DeskFenceRow,
@@ -22,6 +23,10 @@ type Fence = DeskFenceRow & { readonly lastKey: string | null };
 
 const projectIdFromConfig = Schema.is(ProjectId);
 
+export const DeskDispatchCommitGuard = Context.Reference<
+  { readonly commandId: CommandId; readonly check: Effect.Effect<void, DeskError> } | undefined
+>("t3/desk/DeskDispatchCommitGuard", { defaultValue: () => undefined });
+
 export class DeskFence extends Context.Service<
   DeskFence,
   {
@@ -30,6 +35,7 @@ export class DeskFence extends Context.Service<
     readonly resolveThread: (
       threadId: ThreadId,
       projectHint?: ProjectId,
+      newThread?: boolean,
     ) => Effect.Effect<"dormant" | "unrelated" | "protected", DeskError>;
     readonly requireIntakeBinding: (input: {
       readonly threadId: ThreadId;
@@ -71,6 +77,7 @@ export const layer = (environmentId: EnvironmentId) =>
       const resolveThread = Effect.fn("DeskFence.resolveThread")(function* (
         threadId: ThreadId,
         projectHint?: ProjectId,
+        newThread = false,
       ) {
         if (!armed) return "dormant" as const;
         const refusal = new DeskError({ code: "desk_intake_refused" });
@@ -103,11 +110,15 @@ export const layer = (environmentId: EnvironmentId) =>
         const thread = ancestry.find((row) => row.id === threadId);
         if (
           thread === undefined ||
-          (projectHint !== undefined && projectHint !== thread.projectId)
+          (projectHint !== undefined &&
+            projectHint !== thread.projectId &&
+            !(newThread && thread.projectId === null))
         ) {
           return yield* refusal;
         }
         if (
+          projectHint === pinnedProject.value ||
+          (projectHint !== undefined && projectHint === fence.projectId) ||
           ancestry.some(
             (row) =>
               row.projectId === pinnedProject.value ||
@@ -117,6 +128,16 @@ export const layer = (environmentId: EnvironmentId) =>
           )
         ) {
           return "protected" as const;
+        }
+        if (newThread && thread.projectId === null) {
+          if (projectHint !== undefined) {
+            const [project] = yield* sql`
+              SELECT 1 FROM projection_projects
+              WHERE project_id = ${projectHint} AND deleted_at IS NULL
+            `.pipe(Effect.mapError(() => refusal));
+            if (project === undefined) return yield* refusal;
+          }
+          return "unrelated" as const;
         }
         if (
           (fence.environmentId !== null && fence.environmentId !== environmentId) ||

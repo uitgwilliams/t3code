@@ -48,6 +48,8 @@ import * as NativeRequestReservation from "./NativeRequestReservation.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as SwitchFence from "./SwitchFence.ts";
+import { DeskError } from "../desk/DeskError.ts";
+import { DeskDispatchCommitGuard } from "../desk/DeskFence.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import type { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 
@@ -108,7 +110,10 @@ export class EventSinkReservedCommandIdError extends Schema.TaggedError<EventSin
   }
 }
 
+const isDeskError = Schema.is(DeskError);
+
 export const EventSinkV2Error = Schema.Union([
+  DeskError,
   EventSinkWriteError,
   EventSinkStreamError,
   EventSinkReservedCommandIdError,
@@ -128,7 +133,9 @@ function commitWithReservedIdCheck<A, E>(
     return Effect.fail(new EventSinkReservedCommandIdError({ commandId, commandType }));
   }
   return commit.pipe(
-    Effect.mapError((cause) => new EventSinkWriteError({ commandId, eventCount, cause })),
+    Effect.mapError((cause) =>
+      isDeskError(cause) ? cause : new EventSinkWriteError({ commandId, eventCount, cause }),
+    ),
   );
 }
 
@@ -964,6 +971,8 @@ const layerBase: Layer.Layer<
       const result = yield* commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
+          const deskGuard = yield* DeskDispatchCommitGuard;
+          if (deskGuard?.commandId === input.commandId) yield* deskGuard.check;
           const fenced = input.switchFence;
           if ((input.commandType === "thread.switch.fenced") !== (fenced !== undefined)) {
             return yield* Effect.die(
