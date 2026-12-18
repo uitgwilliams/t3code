@@ -1126,6 +1126,37 @@ type EnvironmentRpcCommandExecutor<TTag extends EnvironmentUnaryRpcTag, Input, R
   EnvironmentSupervisor.EnvironmentSupervisor | EnvironmentRegistry.EnvironmentRegistry | R
 >;
 
+const environmentRpcPermissionGuard = <R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+  registry: AtomRegistry.AtomRegistry,
+) =>
+  RpcPermissionGuard.of({
+    authorize: Effect.fn("RpcPermissionGuard.authorize")((id, method, input) =>
+      createCommandPermissions(runtime, method).authorize(registry, id, input),
+    ),
+  });
+
+/** Installs the shared destination permission check for session-bound reads. */
+export const provideEnvironmentRpcPermissions =
+  <R, E>(
+    runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+    registry: AtomRegistry.AtomRegistry,
+  ) =>
+  <A, F, Services>(effect: Effect.Effect<A, F, Services>) =>
+    effect.pipe(
+      Effect.provideService(RpcPermissionGuard, environmentRpcPermissionGuard(runtime, registry)),
+    );
+
+export const provideEnvironmentStreamPermissions =
+  <R, E>(
+    runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+    registry: AtomRegistry.AtomRegistry,
+  ) =>
+  <A, F, Services>(stream: Stream.Stream<A, F, Services>) =>
+    stream.pipe(
+      Stream.provideService(RpcPermissionGuard, environmentRpcPermissionGuard(runtime, registry)),
+    );
+
 export function createEnvironmentRpcCommand<
   R,
   ER,
@@ -1193,10 +1224,7 @@ export function createEnvironmentRpcCommand<
             requestGuarded(options.tag, input as EnvironmentRpcInput<TTag>)
           );
         }),
-        Effect.provideService(RpcPermissionGuard, {
-          authorize: (id, method, payload) =>
-            createCommandPermissions(runtime, method).authorize(registry, id, payload),
-        }),
+        provideEnvironmentRpcPermissions(runtime, registry),
         Effect.tap(
           (result) => options.onSuccess?.(target, registry, result, started) ?? Effect.void,
         ),
