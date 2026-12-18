@@ -488,8 +488,11 @@ type RunInterruptCommand = Extract<OrchestrationV2Command, { readonly type: "run
   readonly allowAlreadySettled?: true;
 };
 type DispatchCommand =
-  | Exclude<OrchestrationV2ServerCommand, { readonly type: "run.interrupt" }>
-  | RunInterruptCommand;
+  | Exclude<OrchestrationV2ServerCommand, { readonly type: "run.interrupt" | "message.dispatch" }>
+  | RunInterruptCommand
+  | (Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }> & {
+      readonly recordSendReceipt?: true;
+    });
 
 export interface OrchestratorV2DispatchResult {
   readonly sequence: number;
@@ -19956,6 +19959,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 }).pipe(mapDispatchError(command)),
               ],
         effects: plan.effects,
+        ...(command.type === "message.dispatch" && command.recordSendReceipt === true
+          ? { sendMessageId: command.messageId }
+          : {}),
         ...(plan.cancelUnsettledEffects === undefined
           ? {}
           : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),

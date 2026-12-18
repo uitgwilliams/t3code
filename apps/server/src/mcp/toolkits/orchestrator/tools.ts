@@ -34,6 +34,7 @@ import {
   OrchestratorMcpThreadListResponse,
   OrchestratorMcpThreadReadInput,
   OrchestratorMcpThreadReadResult,
+  OrchestratorMcpThreadReceiptReadResult,
   OrchestratorMcpThreadSendInput,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitInput,
@@ -260,9 +261,9 @@ const ThreadListTool = Tool.make("t3_thread_list", {
 
 const ThreadReadTool = Tool.make("t3_thread_read", {
   description:
-    "Read a thread by id. Defaults to 5 items and 1 run (10 each with `detail:'full'`). View `messages` or `activity` (all items). Older: `beforePosition=earlierPosition`. From the start: `afterPosition=-1`, then `nextPosition`. Cut-off text: `itemId`, `textOffset=nextTextOffset`. Reading a child's final result marks it delivered. Use its `link` verbatim.",
+    "Read a thread by id. Pass the send's `messageId` for just its receipt. `committed` means saved, with delivery unconfirmed. A missing receipt leaves the send outcome unknown. Receipt reads do not mark child results delivered. History defaults to 5 items and 1 run (10 each with `detail:'full'`). View `messages` or `activity` (all items). Older: `beforePosition=earlierPosition`. From the start: `afterPosition=-1`, then `nextPosition`. Cut-off text: `itemId`, `textOffset=nextTextOffset`. Reading a child's final result marks it delivered. Use its `link` verbatim.",
   parameters: OrchestratorMcpThreadReadInput,
-  success: OrchestratorMcpThreadReadResult,
+  success: Schema.Union([OrchestratorMcpThreadReadResult, OrchestratorMcpThreadReceiptReadResult]),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,

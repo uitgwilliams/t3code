@@ -141,6 +141,7 @@ describe("runMigrations", () => {
           recordedMigrations(filename)?.slice(120),
           upstreamAfter120.map(([id, name]) => ({ id, name })),
         );
+        assert.deepStrictEqual(yield* sql`SELECT message_id FROM g3_thread_send_receipts`, []);
         assert.isFalse(yield* hasPendingMigrations());
 
         const rebasedHistory = yield* history;
@@ -222,6 +223,7 @@ describe("runMigrations", () => {
         [10, "McpLogicalRequests"],
         [11, "SwitchFenceSelectionSequence"],
         [12, "ScheduledTaskLastSucceededAt"],
+        [13, "ThreadSendReceipts"],
       ]);
 
       assert.deepStrictEqual(
@@ -601,6 +603,7 @@ it.effect(
         [10, "McpLogicalRequests"],
         [11, "SwitchFenceSelectionSequence"],
         [12, "ScheduledTaskLastSucceededAt"],
+        [13, "ThreadSendReceipts"],
       ]);
       assert.deepEqual(
         yield* sql`
@@ -726,6 +729,7 @@ it.effect(
         [10, "McpLogicalRequests"],
         [11, "SwitchFenceSelectionSequence"],
         [12, "ScheduledTaskLastSucceededAt"],
+        [13, "ThreadSendReceipts"],
       ]);
       assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
       assert.deepEqual(
@@ -802,6 +806,7 @@ it.effect("upgrades G3 slot 10 and leaves historical scheduled successes unknown
     assert.deepStrictEqual(yield* runMigrations(), [
       [11, "SwitchFenceSelectionSequence"],
       [12, "ScheduledTaskLastSucceededAt"],
+      [13, "ThreadSendReceipts"],
     ]);
     assert.deepEqual(yield* sql`SELECT last_succeeded_at FROM scheduled_tasks`, [
       { last_succeeded_at: null },
