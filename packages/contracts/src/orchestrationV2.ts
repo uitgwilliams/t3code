@@ -1548,7 +1548,11 @@ export const UserInputAnswerSources = Schema.Record(
 export type UserInputAnswerSources = typeof UserInputAnswerSources.Type;
 
 const EvidenceSha256 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
-const DirectInputTransport = Schema.Literals(["direct_local", "direct_tailscale"]);
+const DirectInputTransport = Schema.Literals([
+  "direct_local",
+  "direct_tailscale",
+  "tailscale_verified",
+]);
 const AuthenticatedInputIdentity = Schema.Struct({
   environmentId: EnvironmentId,
   sessionId: AuthSessionId,
@@ -1776,7 +1780,7 @@ const DirectOwnerProvenance = Schema.Struct({
   authKind: Schema.Literals(["ownerUi", "pairedDevice"]),
   rootAuthKind: Schema.Literal("ownerUi"),
   ownerAncestryVerified: Schema.Literal(true),
-  transportClass: Schema.Literals(["direct_local", "direct_tailscale"]),
+  transportClass: DirectInputTransport,
   contentSha256: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
 });
 

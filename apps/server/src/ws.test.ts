@@ -273,11 +273,17 @@ const pairedOwnerProvenance = {
 const ownerContextCases: ReadonlyArray<{
   readonly name: string;
   readonly provenance: AuthClientSessionProvenance | undefined;
-  readonly transport?: ReturnType<typeof EnvironmentAuth.directOwnerTransport>;
+  readonly transport?: EnvironmentAuth.AuthenticatedInputTransport | undefined;
   readonly missingEnvironment?: true;
   readonly expected?: "ownerUi" | "pairedDevice";
 }> = [
   { name: "an owner UI session", provenance: ownerUiProvenance, expected: "ownerUi" },
+  {
+    name: "an owner UI session over verified Tailscale ingress",
+    provenance: ownerUiProvenance,
+    transport: "tailscale_verified",
+    expected: "ownerUi",
+  },
   { name: "a verified paired device", provenance: pairedOwnerProvenance, expected: "pairedDevice" },
   { name: "a Connect device", provenance: { ...ownerUiProvenance, authKind: "connectDevice" } },
   { name: "a CLI pairing", provenance: EnvironmentAuth.cliPairingProvenance },
@@ -344,11 +350,25 @@ it("keeps the verified environment owner lineage across authorized session rotat
     "direct_tailscale",
     environmentId,
   );
+  const tailscaleVerified = Ws.authenticatedInputContext(
+    { sessionId: AuthSessionId.make("tailscale-device"), provenance: pairedOwnerProvenance },
+    "tailscale_verified",
+    environmentId,
+  );
   assert.equal(owner.status, "verified");
   assert.equal(renewed.status, "verified");
-  if (owner.status !== "verified" || renewed.status !== "verified") return;
+  assert.equal(tailscaleVerified.status, "verified");
+  if (
+    owner.status !== "verified" ||
+    renewed.status !== "verified" ||
+    tailscaleVerified.status !== "verified"
+  ) {
+    return;
+  }
   assert.notEqual(owner.sessionId, renewed.sessionId);
   assert.equal(owner.ownerLineage, renewed.ownerLineage);
+  assert.equal(owner.ownerLineage, tailscaleVerified.ownerLineage);
+  assert.equal(tailscaleVerified.transportClass, "tailscale_verified");
   assert.deepInclude(
     Ws.authenticatedInputContext(
       { sessionId: owner.sessionId, provenance: ownerUiProvenance },
@@ -2380,6 +2400,10 @@ it.live.each([
           profileReporter: Effect.succeed(() => Effect.void),
         }),
         Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          resolveDirectOwnerTransport: (request) =>
+            Effect.succeed(EnvironmentAuth.directOwnerTransport(request)),
+          resolveAuthenticatedInputTransport: (request) =>
+            Effect.succeed(EnvironmentAuth.authenticatedInputTransport(request)),
           authenticateWebSocketUpgrade: () =>
             Effect.succeed({
               sessionId: AuthSessionId.make("compression-test"),

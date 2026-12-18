@@ -250,6 +250,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         logWebSocketEvents: Option.none<boolean>(),
         tailscaleServeEnabled: Option.none<boolean>(),
         tailscaleServePort: Option.none<number>(),
+        ownerTailscaleIdentitiesPath: Option.none<string>(),
         lan: Option.none<boolean>(),
       };
       const layerConfig = ConfigProvider.layer(
@@ -310,6 +311,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           logWebSocketEvents: Option.none(),
           tailscaleServeEnabled: Option.none(),
           tailscaleServePort: Option.none(),
+          ownerTailscaleIdentitiesPath: Option.none(),
           lan: Option.none(),
         },
         Option.some("Debug"),
@@ -375,6 +377,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           logWebSocketEvents: Option.none(),
           tailscaleServeEnabled: Option.none(),
           tailscaleServePort: Option.none(),
+          ownerTailscaleIdentitiesPath: Option.none(),
           lan: Option.none(),
         },
         Option.none(),
@@ -432,6 +435,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     logWebSocketEvents: Option.none<boolean>(),
     tailscaleServeEnabled: Option.none<boolean>(),
     tailscaleServePort: Option.none<number>(),
+    ownerTailscaleIdentitiesPath: Option.none<string>(),
     lan: Option.none<boolean>(),
   });
 
@@ -629,6 +633,58 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         host: undefined,
         privateNetworkOnly: undefined,
       });
+    }),
+  );
+
+  it.effect("resolves Tailscale owner identity allowlist and LocalAPI socket options", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-ts-owner-" });
+
+      const fromEnv = yield* resolveServerConfig(minimalWebFlags(baseDir), Option.none(), {
+        prepareDirectories: false,
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: {
+                  T3CODE_OWNER_TAILSCALE_IDENTITIES: "/etc/t3code/owner-tailscale-identities.json",
+                  T3CODE_TAILSCALE_LOCALAPI_SOCKET: "/run/tailscale/tailscaled.sock",
+                },
+              }),
+            ),
+            NetService.layer,
+          ),
+        ),
+      );
+      expect(fromEnv.ownerTailscaleIdentitiesPath).toBe(
+        "/etc/t3code/owner-tailscale-identities.json",
+      );
+      expect(fromEnv.tailscaleLocalApiSocketPath).toBe("/run/tailscale/tailscaled.sock");
+
+      const fromFlags = yield* resolveServerConfig(
+        {
+          ...minimalWebFlags(baseDir),
+          ownerTailscaleIdentitiesPath: Option.some("/etc/t3code/flag-owners.json"),
+        },
+        Option.none(),
+        { prepareDirectories: false },
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: {
+                  T3CODE_OWNER_TAILSCALE_IDENTITIES: "/etc/t3code/env-owners.json",
+                },
+              }),
+            ),
+            NetService.layer,
+          ),
+        ),
+      );
+      expect(fromFlags.ownerTailscaleIdentitiesPath).toBe("/etc/t3code/flag-owners.json");
     }),
   );
 });
