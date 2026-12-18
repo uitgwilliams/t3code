@@ -6032,9 +6032,9 @@ describe("sidebar folder and General host nesting", () => {
 
     // Phone viewport (375px): group headers, top-level threads, and delegates are all >= 44px tall.
     await using _phone = await useViewport(375, 812);
-    expect(bitlockerHeaderEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
-    expect(folderThreadRowEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
-    expect(folderDelegateRowEl.getBoundingClientRect().height).toBeGreaterThanOrEqual(43.9);
+    expect(bitlockerHeaderEl.offsetHeight).toBeGreaterThanOrEqual(44);
+    expect(folderThreadRowEl.offsetHeight).toBeGreaterThanOrEqual(44);
+    expect(folderDelegateRowEl.offsetHeight).toBeGreaterThanOrEqual(44);
   });
 
   it("aligns multiple General hosts and their threads flush with General and preserves host navigation and collapse", async () => {

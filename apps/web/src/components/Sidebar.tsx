@@ -5527,7 +5527,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                       )}
                                     />
                                     <span className="min-w-0 flex-1 truncate">
-                                      {gt`Inactive · ${{ count: inactivePmThreads.length }}`}
+                                      {gt({ context: "sidebar section" })`Inactive`}{" "}
+                                      <span className="font-normal text-secondary-label tabular-nums">
+                                        · {inactivePmThreads.length}
+                                      </span>
                                     </span>
                                     {!inactivePmExpanded && (
                                       <span className="shrink-0 font-normal tabular-nums">
@@ -5592,7 +5595,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               items.push(
                                 <li
                                   key="pinned-section-heading"
-                                  className="flex list-none items-center gap-1.5 px-2 pt-1 pb-0.5 max-md:pb-0 text-sm max-md:text-base font-semibold text-sidebar-muted-foreground"
+                                  className="flex list-none items-center gap-1.5 px-2 pt-1 pb-0.5 max-md:pt-0.5 max-md:pb-0 text-sm max-md:text-base font-semibold text-sidebar-muted-foreground"
                                 >
                                   <ArrowLeftRightIcon aria-hidden className="size-3 shrink-0" />
                                   {transitioningLabel}
