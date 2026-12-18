@@ -213,7 +213,6 @@ import {
 } from "./cloud/config.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as EnvironmentAuthPolicy from "./auth/EnvironmentAuthPolicy.ts";
-import * as TailscaleOwnerIngress from "./auth/TailscaleOwnerIngress.ts";
 import * as CloudHttp from "./cloud/http.ts";
 import * as GuestHttp from "./guest/http.ts";
 import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
@@ -405,53 +404,50 @@ const layerRelayClient = Layer.unwrap(
 const layerSpawner = SpawnWorker.layerServer.pipe(Layer.provide(NodeServices.layer));
 const layerFileSystem = AsarSafeFileSystem.layer.pipe(Layer.provide(NodeServices.layer));
 
-const makeLayerHttpServer = (nodeServerRef: Ref.Ref<NodeHttp.Server | undefined>) =>
-  Layer.unwrap(
-    Effect.gen(function* () {
-      const config = yield* ServerConfig.ServerConfig;
-      const migrationProgress = yield* DatabaseMigrationProgress.DatabaseMigrationProgress;
-      // Before binding: a host the policy does not allow must never listen, not even briefly.
-      const policy = yield* ManagedPolicy.ManagedPolicy;
-      const bindHost = yield* ManagedLimits.checkServerReachability(policy, {
-        authPolicy: EnvironmentAuthPolicy.resolveServerAuthPolicy(config),
-        host: config.host,
-        tailscaleServeEnabled: config.tailscaleServeEnabled,
-        tailscaleOwnerSocketPath: config.tailscaleOwnerSocketPath,
-        privateNetworkOnly: config.privateNetworkOnly,
-      });
-      yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
-      const runSync = Effect.runSyncWith(yield* Effect.context<never>());
-      return NodeHttpServer.layer(
-        () => {
-          const server = rejectRequestsUntilServing(
-            exemptLongUploadsFromRequestTimeout(
-              keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
-            ),
-            () => Ref.getUnsafe(migrationProgress.current),
-          );
-          if (config.privateNetworkOnly) {
-            runSync(closeNonPrivateNetworkConnections(server));
-          }
-          runSync(Ref.set(nodeServerRef, server));
-          return server;
-        },
-        {
-          host: bindHost,
-          port: config.port,
-          gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
-          // Context takeover stays enabled (ws default) so the compression
-          // window is shared across frames — that also makes small frames cheap
-          // to compress, so no size threshold is set (ws only honors
-          // `threshold` when context takeover is disabled).
-          websocket: { perMessageDeflate: true },
-        },
-      ).pipe(Layer.merge(layerSpawner), Layer.merge(layerFileSystem));
-    }),
-  ).pipe(
-    Layer.provide(ManagedPolicy.layer),
-    // NodeHttpServer.layer also outputs NodeServices, whose spawner would shadow the wrapped one.
-    (layer) => ProcessLauncher.layerServer.pipe(Layer.provideMerge(layer)),
-  );
+const layerHttpServer = Layer.unwrap(
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const migrationProgress = yield* DatabaseMigrationProgress.DatabaseMigrationProgress;
+    // Before binding: a host the policy does not allow must never listen, not even briefly.
+    const policy = yield* ManagedPolicy.ManagedPolicy;
+    const bindHost = yield* ManagedLimits.checkServerReachability(policy, {
+      authPolicy: EnvironmentAuthPolicy.resolveServerAuthPolicy(config),
+      host: config.host,
+      tailscaleServeEnabled: config.tailscaleServeEnabled,
+      privateNetworkOnly: config.privateNetworkOnly,
+    });
+    yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
+    const runSync = Effect.runSyncWith(yield* Effect.context<never>());
+    return NodeHttpServer.layer(
+      () => {
+        const server = rejectRequestsUntilServing(
+          exemptLongUploadsFromRequestTimeout(
+            keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
+          ),
+          () => Ref.getUnsafe(migrationProgress.current),
+        );
+        if (config.privateNetworkOnly) {
+          runSync(closeNonPrivateNetworkConnections(server));
+        }
+        return server;
+      },
+      {
+        host: bindHost,
+        port: config.port,
+        gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
+        // Context takeover stays enabled (ws default) so the compression
+        // window is shared across frames — that also makes small frames cheap
+        // to compress, so no size threshold is set (ws only honors
+        // `threshold` when context takeover is disabled).
+        websocket: { perMessageDeflate: true },
+      },
+    ).pipe(Layer.merge(layerSpawner), Layer.merge(layerFileSystem));
+  }),
+).pipe(
+  Layer.provide(ManagedPolicy.layer),
+  // NodeHttpServer.layer also outputs NodeServices, whose spawner would shadow the wrapped one.
+  (layer) => ProcessLauncher.layerServer.pipe(Layer.provideMerge(layer)),
+);
 
 const layerPlatformServices = DocumentText.layer.pipe(
   Layer.provideMerge(ProcessLauncher.layerServer),
@@ -1079,7 +1075,6 @@ const layerMakeRoutes = Layer.mergeAll(
 const layerMakeServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    const nodeHttpServerRef = yield* Ref.make<NodeHttp.Server | undefined>(undefined);
     // Before anything opens the database: one server per T3 home.
     const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
     const activation = yield* Deferred.make<void>();
@@ -1408,30 +1403,11 @@ const layerMakeServer = Layer.unwrap(
       withRootRequestSpans,
       Layer.tap(() => Deferred.succeed(routesReady, undefined).pipe(Effect.orDie)),
     );
-    const layerTailscaleOwnerSocket =
-      config.tailscaleOwnerSocketPath !== undefined
-        ? Layer.effectDiscard(
-            Effect.gen(function* () {
-              yield* HttpServer.HttpServer;
-              const nodeServer = yield* Ref.get(nodeHttpServerRef);
-              if (nodeServer === undefined) {
-                return;
-              }
-              const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
-              yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-                nodeServer,
-                config.tailscaleOwnerSocketPath!,
-                ingress,
-              );
-            }),
-          )
-        : Layer.empty;
     const layerServerApplication = Layer.mergeAll(
       // Discard unused forks before runtime shutdown closes the provider connections.
       layerBackgroundCompactionWorker,
       layerRoutes,
       layerHttpListening,
-      layerTailscaleOwnerSocket,
       layerDesktopReadySignal,
       layerRuntimeState.pipe(Layer.provide(layerLauncher)),
       layerTailscaleServe,
@@ -1456,7 +1432,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(
         RelayTracing.layerServerRelayBroker.pipe(Layer.provide(ManagedPolicy.layer)),
       ),
-      Layer.provideMerge(makeLayerHttpServer(nodeHttpServerRef)),
+      Layer.provideMerge(layerHttpServer),
       Layer.provide(DatabaseMigrationProgress.layer),
       Layer.provide(layerApplicationObservability),
       Layer.provideMerge(FetchHttpClient.layer),

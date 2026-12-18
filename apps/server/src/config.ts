@@ -113,7 +113,6 @@ export class ServerConfig extends Context.Service<
     readonly tailscaleServeEnabled: boolean;
     readonly tailscaleServePort: number;
     readonly ownerTailscaleIdentitiesPath?: string | undefined;
-    readonly tailscaleOwnerSocketPath?: string | undefined;
     readonly tailscaleLocalApiSocketPath?: string | undefined;
   }
 >()("t3/config/ServerConfig") {

@@ -465,124 +465,6 @@ it.effect("rejects tagged nodes, header/WhoIs mismatches, and CF/relay/via heade
   }).pipe(Effect.provide(makeHarnessLayer())),
 );
 
-it.effect("rejects a same-UID (non-root) peer on the real Unix socket listener", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
-      const dir = yield* Effect.promise(() =>
-        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-sock-")),
-      );
-      yield* Effect.addFinalizer(() =>
-        Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
-      );
-      const socketPath = NodePath.join(dir, "serve.sock");
-
-      let receivedRequests = 0;
-      const targetServer = NodeHttp.createServer((_req, res) => {
-        receivedRequests += 1;
-        res.writeHead(200);
-        res.end("ok");
-      });
-
-      const unixServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-        targetServer,
-        socketPath,
-        ingress,
-      );
-      expect(unixServer).toBeDefined();
-
-      // Non-root peer (uid 1000) must be destroyed immediately before HTTP parsing.
-      const responseResult = yield* Effect.promise(
-        () =>
-          new Promise<"rejected" | "answered">((resolve) => {
-            const req = NodeHttp.request(
-              {
-                socketPath,
-                path: "/health",
-                headers: {
-                  "x-forwarded-for": OWNER_TAILNET_IP,
-                  "tailscale-user-login": OWNER_LOGIN,
-                },
-              },
-              () => resolve("answered"),
-            );
-            req.on("error", () => resolve("rejected"));
-            req.end();
-          }),
-      );
-
-      expect(responseResult).toBe("rejected");
-      expect(receivedRequests).toBe(0);
-    }),
-  ).pipe(Effect.provide(makeHarnessLayer({ peerCred: { supported: true, uid: 1000 } }))),
-);
-
-it.effect(
-  "accepts a uid-0 peer on the real Unix socket listener and marks its socket verified",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
-        const dir = yield* Effect.promise(() =>
-          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-sock-ok-")),
-        );
-        yield* Effect.addFinalizer(() =>
-          Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
-        );
-        const socketPath = NodePath.join(dir, "serve.sock");
-
-        let socketWasVerified = false;
-        const targetServer = NodeHttp.createServer((req, res) => {
-          socketWasVerified = ingress.isVerifiedUnixSocket(req.socket);
-          res.writeHead(200);
-          res.end("ok");
-        });
-
-        const unixServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-          targetServer,
-          socketPath,
-          ingress,
-        );
-        expect(unixServer).toBeDefined();
-
-        const status = yield* Effect.promise(
-          () =>
-            new Promise<number>((resolve, reject) => {
-              const req = NodeHttp.request({ socketPath, path: "/health" }, (res) => {
-                res.resume();
-                res.on("end", () => resolve(res.statusCode ?? 0));
-              });
-              req.on("error", reject);
-              req.end();
-            }),
-        );
-
-        expect(status).toBe(200);
-        expect(socketWasVerified).toBe(true);
-      }),
-    ).pipe(Effect.provide(makeHarnessLayer({ peerCred: { supported: true, uid: 0 } }))),
-);
-
-it.effect("fails closed and refuses to bind the Unix socket on non-Linux platforms", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
-      expect(ingress.peerCredentialsSupported).toBe(false);
-      const targetServer = NodeHttp.createServer((_req, res) => res.end("ok"));
-      const unixServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-        targetServer,
-        "/tmp/should-never-bind.sock",
-        ingress,
-      );
-      expect(unixServer).toBeUndefined();
-    }),
-  ).pipe(
-    Effect.provide(
-      makeHarnessLayer({ platform: "darwin", peerCred: { supported: false, uid: undefined } }),
-    ),
-  ),
-);
-
 it.effect("reads real Linux SO_PEERCRED credentials on a Unix socket via koffi", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -678,28 +560,30 @@ it.effect(
         });
 
       const socket = dummySocket();
-      expect(ingress.acceptUnixSocket(socket)).toBe(true);
+      const makeBootstrapRequest = () =>
+        HttpServerRequest.fromWeb(
+          Object.assign(
+            new Request("https://uit-gwserver.tail123b6.ts.net/api/auth/tailscale-owner-session", {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-forwarded-for": OWNER_TAILNET_IP,
+                "x-forwarded-proto": "https",
+                "x-forwarded-host": "uit-gwserver.tail123b6.ts.net",
+                origin: "https://uit-gwserver.tail123b6.ts.net",
+                "tailscale-user-login": OWNER_LOGIN,
+                "user-agent": "Mozilla/5.0 Chrome/130.0.0.0",
+              },
+              body: JSON.stringify({}),
+            }),
+            { socket },
+          ),
+        );
+      expect((yield* invokeRoute(makeBootstrapRequest())).status).toBe(401);
 
       // 1. Direct Tailscale owner bootstrap sets a browser cookie session with ownerUi provenance.
-      const bootstrapReq = HttpServerRequest.fromWeb(
-        Object.assign(
-          new Request("https://uit-gwserver.tail123b6.ts.net/api/auth/tailscale-owner-session", {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-forwarded-for": OWNER_TAILNET_IP,
-              "x-forwarded-proto": "https",
-              "x-forwarded-host": "uit-gwserver.tail123b6.ts.net",
-              origin: "https://uit-gwserver.tail123b6.ts.net",
-              "tailscale-user-login": OWNER_LOGIN,
-              "user-agent": "Mozilla/5.0 Chrome/130.0.0.0",
-            },
-            body: JSON.stringify({}),
-          }),
-          { socket },
-        ),
-      );
-      const bootstrapRes = yield* invokeRoute(bootstrapReq);
+      expect(ingress.acceptUnixSocket(socket)).toBe(true);
+      const bootstrapRes = yield* invokeRoute(makeBootstrapRequest());
       expect(bootstrapRes.status).toBe(200);
       const sessionCookie = bootstrapRes.cookies.cookies.find(
         (cookie) => cookie.name === sessions.cookieName,
@@ -1025,89 +909,45 @@ const LOCAL_ONLY_POLICY: ManagedPolicyDocument = {
   limits: { clients: ["desktop", "local-browser"] },
 };
 
-it.effect(
-  "refuses to bind unix listener or promote pairing sessions under a local-only managed policy",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
-        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-        const sessions = yield* SessionStore.SessionStore;
-
-        const dir = yield* Effect.promise(() =>
-          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-policy-")),
-        );
-        yield* Effect.addFinalizer(() =>
-          Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
-        );
-        const socketPath = NodePath.join(dir, "serve.sock");
-        const targetServer = NodeHttp.createServer((_req, res) => res.end("ok"));
-
-        // Must refuse to bind the unix listener under a local-only policy.
-        const unixServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-          targetServer,
-          socketPath,
-          ingress,
-        );
-        expect(unixServer).toBeUndefined();
-
-        // Ordinary browser & token pairing upgrades must not promote to ownerUi under local-only policy.
-        const socket = dummySocket();
-        expect(ingress.acceptUnixSocket(socket)).toBe(false);
-        const request = makeMockUnixRequest({
-          socket,
-          headers: {
-            "x-forwarded-for": OWNER_TAILNET_IP,
-            "x-forwarded-proto": "https",
-            "tailscale-user-login": OWNER_LOGIN,
-            "user-agent": "Mozilla/5.0 Chrome/130.0.0.0",
-          },
-        });
-        const startupBrowser = yield* serverAuth.issueStartupPairingCredential();
-        const browserRes = yield* serverAuth.createBrowserSession(
-          startupBrowser.credential,
-          { deviceType: "desktop" },
-          undefined,
-          { request },
-        );
-        const browserSession = yield* sessions.verify(browserRes.sessionToken);
-        expect(browserSession.provenance?.ownerAncestryVerified).toBe(false);
-
-        const startupToken = yield* serverAuth.issueStartupPairingCredential();
-        const tokenRes = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
-          startupToken.credential,
-          undefined,
-          { deviceType: "desktop" },
-          { request },
-        );
-        const tokenSession = yield* sessions.verify(tokenRes.access_token);
-        expect(tokenSession.provenance?.ownerAncestryVerified).toBe(false);
-      }),
-    ).pipe(Effect.provide(makeHarnessLayer({ managedPolicy: LOCAL_ONLY_POLICY }))),
-);
-
-it.effect("refuses to bind unix listener when allowlist is missing or unusable", () =>
+it.effect("refuses to promote pairing sessions under a local-only managed policy", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
-      const dir = yield* Effect.promise(() =>
-        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-noallow-")),
-      );
-      yield* Effect.addFinalizer(() =>
-        Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
-      );
-      const socketPath = NodePath.join(dir, "serve.sock");
-      const targetServer = NodeHttp.createServer((_req, res) => res.end("ok"));
+      const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+      const sessions = yield* SessionStore.SessionStore;
 
-      expect(ingress.hasAllowlist).toBe(false);
-      const unixServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-        targetServer,
-        socketPath,
-        ingress,
+      const socket = dummySocket();
+      expect(ingress.acceptUnixSocket(socket)).toBe(false);
+      const request = makeMockUnixRequest({
+        socket,
+        headers: {
+          "x-forwarded-for": OWNER_TAILNET_IP,
+          "x-forwarded-proto": "https",
+          "tailscale-user-login": OWNER_LOGIN,
+          "user-agent": "Mozilla/5.0 Chrome/130.0.0.0",
+        },
+      });
+      const startupBrowser = yield* serverAuth.issueStartupPairingCredential();
+      const browserRes = yield* serverAuth.createBrowserSession(
+        startupBrowser.credential,
+        { deviceType: "desktop" },
+        undefined,
+        { request },
       );
-      expect(unixServer).toBeUndefined();
+      const browserSession = yield* sessions.verify(browserRes.sessionToken);
+      expect(browserSession.provenance?.ownerAncestryVerified).toBe(false);
+
+      const startupToken = yield* serverAuth.issueStartupPairingCredential();
+      const tokenRes = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+        startupToken.credential,
+        undefined,
+        { deviceType: "desktop" },
+        { request },
+      );
+      const tokenSession = yield* sessions.verify(tokenRes.access_token);
+      expect(tokenSession.provenance?.ownerAncestryVerified).toBe(false);
     }),
-  ).pipe(Effect.provide(makeHarnessLayer({ allowlist: { status: "missing" } }))),
+  ).pipe(Effect.provide(makeHarnessLayer({ managedPolicy: LOCAL_ONLY_POLICY }))),
 );
 
 it.effect(
@@ -1559,98 +1399,6 @@ it.effect(
 );
 
 it.effect(
-  "refuses to replace an active Unix listener and only unlinks the socket identity it bound",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
-        const dir = yield* Effect.promise(() =>
-          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-live-sock-")),
-        );
-        yield* Effect.addFinalizer(() =>
-          Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
-        );
-        const liveSocketPath = NodePath.join(dir, "live.sock");
-
-        // 1. Start a live listener and ensure attachTailscaleOwnerUnixServer refuses to clobber it.
-        const existingServer = NodeHttp.createServer((_req, res) => {
-          res.writeHead(200);
-          res.end("existing");
-        });
-        yield* Effect.promise(
-          () =>
-            new Promise<void>((resolve, reject) => {
-              existingServer.once("error", reject);
-              existingServer.listen(liveSocketPath, () => resolve());
-            }),
-        );
-        yield* Effect.addFinalizer(() =>
-          Effect.promise(
-            () => new Promise<void>((resolve) => existingServer.close(() => resolve())),
-          ),
-        );
-
-        const secondTarget = NodeHttp.createServer((_req, res) => res.end("second"));
-        const refused = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-          secondTarget,
-          liveSocketPath,
-          ingress,
-        );
-        expect(refused).toBeUndefined();
-
-        // The original listener must still be alive and answering requests.
-        const body = yield* Effect.promise(
-          () =>
-            new Promise<string>((resolve, reject) => {
-              const req = NodeHttp.request({ socketPath: liveSocketPath, path: "/" }, (res) => {
-                const chunks: Array<Buffer> = [];
-                res.on("data", (chunk: Buffer) => chunks.push(chunk));
-                res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-              });
-              req.on("error", reject);
-              req.end();
-            }),
-        );
-        expect(body).toBe("existing");
-
-        // 2. Shutdown cleanup must not unlink a replacement socket with a different inode.
-        const replaceablePath = NodePath.join(dir, "replaceable.sock");
-        const replacementServer = NodeHttp.createServer((_req, res) => res.end("replacement"));
-        yield* Effect.addFinalizer(() =>
-          Effect.promise(
-            () => new Promise<void>((resolve) => replacementServer.close(() => resolve())),
-          ),
-        );
-
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const first = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-              secondTarget,
-              replaceablePath,
-              ingress,
-            );
-            expect(first).toBeDefined();
-
-            // Replace the socket path with a new listener (new inode) before first's finalizer runs.
-            yield* Effect.promise(() => NodeFSP.unlink(replaceablePath));
-            yield* Effect.promise(
-              () =>
-                new Promise<void>((resolve, reject) => {
-                  replacementServer.once("error", reject);
-                  replacementServer.listen(replaceablePath, () => resolve());
-                }),
-            );
-          }),
-        );
-
-        // Replacement socket must still exist after the first instance's scope closed.
-        const replacementStat = yield* Effect.promise(() => NodeFSP.lstat(replaceablePath));
-        expect(replacementStat.isSocket()).toBe(true);
-      }),
-    ).pipe(Effect.provide(makeHarnessLayer({ peerCred: { supported: true, uid: 0 } }))),
-);
-
-it.effect(
   "enforces trusted root-owned non-writable ancestors and required procfs verification for allowlist reads",
   () =>
     Effect.scoped(
@@ -1788,157 +1536,4 @@ it.effect(
         expect(trusted.status).toBe("found");
       }),
     ).pipe(Effect.provide(TailscaleOwnerIngress.layerTailscaleOwnerAllowlistReader)),
-);
-
-it.effect(
-  "refuses stale existing sockets untouched and refuses long socket paths without direct-bind fallback",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
-        const dir = yield* Effect.promise(() =>
-          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-stale-")),
-        );
-        yield* Effect.addFinalizer(() =>
-          Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
-        );
-
-        // 1. Create a genuine stale Unix socket inode (no live listener, ECONNREFUSED on connect).
-        const transientPath = NodePath.join(dir, "tmp.sock");
-        const stalePath = NodePath.join(dir, "stale.sock");
-        const tmpServer = NodeNet.createServer();
-        yield* Effect.promise(
-          () =>
-            new Promise<void>((resolve, reject) => {
-              tmpServer.once("error", reject);
-              tmpServer.listen(transientPath, () => resolve());
-            }),
-        );
-        yield* Effect.promise(() => NodeFSP.link(transientPath, stalePath));
-        yield* Effect.promise(
-          () => new Promise<void>((resolve) => tmpServer.close(() => resolve())),
-        );
-        const staleBefore = yield* Effect.promise(() => NodeFSP.lstat(stalePath));
-        expect(staleBefore.isSocket()).toBe(true);
-
-        const targetServer = NodeHttp.createServer((_req, res) => res.end("ok"));
-        const staleResult = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-          targetServer,
-          stalePath,
-          ingress,
-        );
-        expect(staleResult).toBeUndefined();
-
-        // The stale socket must remain untouched on disk (exact same dev/ino).
-        const staleAfter = yield* Effect.promise(() => NodeFSP.lstat(stalePath));
-        expect(staleAfter.isSocket()).toBe(true);
-        expect(staleAfter.dev).toBe(staleBefore.dev);
-        expect(staleAfter.ino).toBe(staleBefore.ino);
-
-        // 2. Long socket path whose private staging path would exceed sun_path must be refused
-        //    rather than falling back to a direct bind at the public path.
-        const padLength = Math.max(1, 91 - Buffer.byteLength(dir));
-        const longDir = NodePath.join(dir, "d".repeat(padLength));
-        yield* Effect.promise(() => NodeFSP.mkdir(longDir, { recursive: true }));
-        const longSocketPath = NodePath.join(longDir, "s.sock");
-        expect(Buffer.byteLength(longSocketPath)).toBeLessThanOrEqual(103);
-
-        const longResult = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-          targetServer,
-          longSocketPath,
-          ingress,
-        );
-        expect(longResult).toBeUndefined();
-        const longExists = yield* Effect.promise(() =>
-          NodeFSP.lstat(longSocketPath)
-            .then(() => true)
-            .catch(() => false),
-        );
-        expect(longExists).toBe(false);
-      }),
-    ).pipe(Effect.provide(makeHarnessLayer({ peerCred: { supported: true, uid: 0 } }))),
-);
-
-it.effect(
-  "publishes the Unix socket only with verified mode 0600 and aborts without publishing on chmod failure",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const ingress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
-        const dir = yield* Effect.promise(() =>
-          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ts-mode-")),
-        );
-        yield* Effect.addFinalizer(() =>
-          Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
-        );
-        const targetServer = NodeHttp.createServer((_req, res) => res.end("ok"));
-
-        // 1. chmod(0600) failure must abort cleanly without publishing the public socket name.
-        const failedSocketPath = NodePath.join(dir, "no-publish.sock");
-        const realChmod = NodeFS.promises.chmod.bind(NodeFS.promises);
-        {
-          using _chmodSpy = vi
-            .spyOn(NodeFS.promises, "chmod")
-            .mockImplementation(async (p, mode) => {
-              if (mode === 0o600) {
-                throw Object.assign(new Error("EPERM: chmod denied"), { code: "EPERM" });
-              }
-              return realChmod(p, mode);
-            });
-          const failedServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-            targetServer,
-            failedSocketPath,
-            ingress,
-          );
-          expect(failedServer).toBeUndefined();
-        }
-        const failedExists = yield* Effect.promise(() =>
-          NodeFSP.lstat(failedSocketPath)
-            .then(() => true)
-            .catch(() => false),
-        );
-        expect(failedExists).toBe(false);
-
-        // 2. If chmod does not actually produce mode 0600, lstat verification aborts without publishing.
-        const unverifiedSocketPath = NodePath.join(dir, "unverified-mode.sock");
-        const realLstat = NodeFS.promises.lstat.bind(NodeFS.promises);
-        {
-          using _lstatSpy = vi.spyOn(NodeFS.promises, "lstat").mockImplementation((async (
-            p: NodeFS.PathLike,
-          ) => {
-            const st = await realLstat(p);
-            if (String(p).endsWith("/s") && st.isSocket()) {
-              return withStatOverrides(st, { perms: 0o660 });
-            }
-            return st;
-          }) as typeof NodeFS.promises.lstat);
-          const unverifiedServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-            targetServer,
-            unverifiedSocketPath,
-            ingress,
-          );
-          expect(unverifiedServer).toBeUndefined();
-        }
-        const unverifiedExists = yield* Effect.promise(() =>
-          NodeFSP.lstat(unverifiedSocketPath)
-            .then(() => true)
-            .catch(() => false),
-        );
-        expect(unverifiedExists).toBe(false);
-
-        // 3. Successful publish produces a mode-0600 socket and leaves no staging directory behind.
-        const okSocketPath = NodePath.join(dir, "serve.sock");
-        const okServer = yield* TailscaleOwnerIngress.attachTailscaleOwnerUnixServer(
-          targetServer,
-          okSocketPath,
-          ingress,
-        );
-        expect(okServer).toBeDefined();
-        const publishedStat = yield* Effect.promise(() => NodeFSP.lstat(okSocketPath));
-        expect(publishedStat.isSocket()).toBe(true);
-        expect(publishedStat.mode & 0o777).toBe(0o600);
-        const entries = yield* Effect.promise(() => NodeFSP.readdir(dir));
-        expect(entries).toEqual(["serve.sock"]);
-      }),
-    ).pipe(Effect.provide(makeHarnessLayer({ peerCred: { supported: true, uid: 0 } }))),
 );

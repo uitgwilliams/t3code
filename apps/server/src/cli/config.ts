@@ -94,12 +94,6 @@ const ownerTailscaleIdentitiesFlag = Flag.String("owner-tailscale-identities").p
   ),
   Flag.optional,
 );
-const tailscaleOwnerSocketFlag = Flag.String("tailscale-owner-socket").pipe(
-  Flag.withDescription(
-    "Unix domain socket path for Tailscale Serve ingress gated by kernel SO_PEERCRED uid 0 (equivalent to T3CODE_TAILSCALE_OWNER_SOCKET).",
-  ),
-  Flag.optional,
-);
 const lanFlag = Flag.Boolean("lan").pipe(
   Flag.withDescription(
     "Accept connections from your local network and tailnet, not only this machine (equivalent to T3CODE_LAN).",
@@ -190,10 +184,6 @@ const EnvServerConfig = Config.all({
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  tailscaleOwnerSocketPath: Config.String("T3CODE_TAILSCALE_OWNER_SOCKET").pipe(
-    Config.option,
-    Config.map(Option.getOrUndefined),
-  ),
   tailscaleLocalApiSocketPath: Config.String("T3CODE_TAILSCALE_LOCALAPI_SOCKET").pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
@@ -235,7 +225,6 @@ export interface CliServerFlags {
   readonly tailscaleServeEnabled: Option.Option<boolean>;
   readonly tailscaleServePort: Option.Option<number>;
   readonly ownerTailscaleIdentitiesPath: Option.Option<string>;
-  readonly tailscaleOwnerSocketPath: Option.Option<string>;
   readonly lan: Option.Option<boolean>;
 }
 
@@ -272,7 +261,6 @@ export const sharedServerCommandFlags = {
   tailscaleServeEnabled: tailscaleServeFlag,
   tailscaleServePort: tailscaleServePortFlag,
   ownerTailscaleIdentitiesPath: ownerTailscaleIdentitiesFlag,
-  tailscaleOwnerSocketPath: tailscaleOwnerSocketFlag,
   lan: lanFlag,
 } as const;
 
@@ -334,7 +322,6 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     tailscaleServeEnabled: flags.tailscaleServeEnabled ?? Option.none(),
     tailscaleServePort: flags.tailscaleServePort ?? Option.none(),
     ownerTailscaleIdentitiesPath: flags.ownerTailscaleIdentitiesPath ?? Option.none(),
-    tailscaleOwnerSocketPath: flags.tailscaleOwnerSocketPath ?? Option.none(),
     lan: flags.lan ?? Option.none(),
   } satisfies CliServerFlags;
   const bootstrapFd = Option.getOrUndefined(normalizedFlags.bootstrapFd) ?? env.bootstrapFd;
@@ -465,15 +452,6 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     resolveOptionPrecedence(
       normalizedFlags.ownerTailscaleIdentitiesPath,
       Option.fromUndefinedOr(env.ownerTailscaleIdentitiesPath),
-    ).pipe(
-      Option.map((value) => value.trim()),
-      Option.filter((value) => value.length > 0),
-    ),
-  );
-  const tailscaleOwnerSocketPath = Option.getOrUndefined(
-    resolveOptionPrecedence(
-      normalizedFlags.tailscaleOwnerSocketPath,
-      Option.fromUndefinedOr(env.tailscaleOwnerSocketPath),
     ).pipe(
       Option.map((value) => value.trim()),
       Option.filter((value) => value.length > 0),
@@ -614,7 +592,6 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     tailscaleServeEnabled,
     tailscaleServePort,
     ...(ownerTailscaleIdentitiesPath === undefined ? {} : { ownerTailscaleIdentitiesPath }),
-    ...(tailscaleOwnerSocketPath === undefined ? {} : { tailscaleOwnerSocketPath }),
     ...(tailscaleLocalApiSocketPath === undefined ? {} : { tailscaleLocalApiSocketPath }),
   };
 
@@ -641,7 +618,6 @@ export const resolveCliAuthConfig = (
       tailscaleServeEnabled: Option.none(),
       tailscaleServePort: Option.none(),
       ownerTailscaleIdentitiesPath: Option.none(),
-      tailscaleOwnerSocketPath: Option.none(),
       lan: Option.none(),
     },
     cliLogLevel,

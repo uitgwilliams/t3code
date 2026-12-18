@@ -54,45 +54,7 @@ Join both devices to a tailnet with [MagicDNS and HTTPS certificates](https://ta
 - **Desktop**: Enable **Settings → Sharing & access → Tailscale HTTPS**. In WSL-only mode, sign in to Tailscale on Windows and keep WSL localhost forwarding enabled.
 - **CLI**: Run `t3 serve --tailscale-serve` or `t3 pair --tailscale` (use `--tailscale-serve-port` if 443 is taken; remove with `tailscale serve --https=443 --set-path=/ off`).
 
-#### Owner identity on a headless Linux server
-
-On a headless Linux server with no local desktop app, you can pin specific Tailscale devices as trusted owner roots so sessions from those devices (and other devices they pair) carry verified owner provenance over Tailscale Serve.
-
-1. Find each owner device's Tailscale **Node ID** (`StableID`) and **User Login** with `tailscale status --json`.
-2. Create a root-owned, non-group/world-writable allowlist file (for example `/etc/t3code/owner-tailscale-identities.json`, `chown root:root`, `chmod 0644`). T3 Code ignores the file if it is not owned by `root`, is a symlink, or is group- or world-writable:
-
-   ```json
-   {
-     "version": 1,
-     "owners": [
-       {
-         "nodeId": "nAbCdEfGh123456",
-         "userLogin": "you@example.com",
-         "label": "My Laptop"
-       }
-     ]
-   }
-   ```
-
-   Both `nodeId` and `userLogin` must match the peer returned by `tailscaled` WhoIs; tagged nodes and forwarded headers over loopback TCP are never trusted.
-
-3. Point T3 Code at the allowlist and a dedicated Unix domain socket (where T3 Code enforces kernel peer credential `uid 0` from `tailscaled`):
-
-   ```sh
-   t3 serve \
-     --owner-tailscale-identities /etc/t3code/owner-tailscale-identities.json \
-     --tailscale-owner-socket /run/t3code/serve.sock
-   ```
-
-   You can also set `T3CODE_OWNER_TAILSCALE_IDENTITIES` and `T3CODE_TAILSCALE_OWNER_SOCKET` in the service environment (and `T3CODE_TAILSCALE_LOCALAPI_SOCKET` if `tailscaled.sock` is not at `/run/tailscale/tailscaled.sock`). If anything already exists at the socket path on startup, T3 Code leaves it untouched and disables the Unix listener until you remove the stale socket explicitly.
-
-4. Proxy Tailscale Serve to that Unix socket instead of loopback TCP:
-
-   ```sh
-   tailscale serve --bg unix:/run/t3code/serve.sock
-   ```
-
-When absent, T3 Code leaves authentication behavior unchanged. Session expiry and revocation still apply to sessions bootstrapped from an allowlisted Tailscale device.
+The Tailscale owner ingress listener is not yet available.
 
 ### Balance new threads across machines
 
