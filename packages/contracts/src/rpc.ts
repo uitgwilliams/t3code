@@ -524,6 +524,14 @@ import {
   DeskRelaySubscribeInput,
   DeskRelayUpdatedEvent,
 } from "./desk.ts";
+import {
+  OperationsStreamEvent,
+  OperationsSubscribeInput,
+  OperationsSummary,
+  OperationsSummaryInput,
+  OperationsViewInput,
+  OperationsViewResult,
+} from "./operations/index.ts";
 import { AgentFeedbackAnswerInput, AgentFeedbackRequestError } from "./agentFeedback.ts";
 import {
   ProjectCloneActionInput,
@@ -742,6 +750,9 @@ export const WS_METHODS = {
   scheduledTasksRunNow: "scheduledTasks.runNow",
   scheduledTasksRotateWebhookToken: "scheduledTasks.rotateWebhookToken",
   secretsAnswerRequest: "secrets.answerRequest",
+  operationsGetSummary: "operations.getSummary",
+  operationsGetView: "operations.getView",
+  operationsSubscribe: "operations.subscribe",
   deskRelayList: "deskRelay.list",
   deskRelayAckDisplayed: "deskRelay.ackDisplayed",
   deskRelayAnswer: "deskRelay.answer",
@@ -2785,6 +2796,25 @@ const WsSecretsAnswerRequestRpc = Rpc.make(WS_METHODS.secretsAnswerRequest, {
   error: Schema.Union([SecretRequestError, EnvironmentAuthorizationError]),
 });
 
+const WsOperationsGetSummaryRpc = Rpc.make(WS_METHODS.operationsGetSummary, {
+  payload: OperationsSummaryInput,
+  success: OperationsSummary,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsOperationsGetViewRpc = Rpc.make(WS_METHODS.operationsGetView, {
+  payload: OperationsViewInput,
+  success: OperationsViewResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsOperationsSubscribeRpc = Rpc.make(WS_METHODS.operationsSubscribe, {
+  payload: OperationsSubscribeInput,
+  success: OperationsStreamEvent,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
 const WsDeskRelayListRpc = Rpc.make(WS_METHODS.deskRelayList, {
   payload: DeskRelayListInput,
   success: DeskRelayListResult,
@@ -2964,6 +2994,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsScheduledTasksRunNowRpc,
   WsScheduledTasksRotateWebhookTokenRpc,
   WsSecretsAnswerRequestRpc,
+  WsOperationsGetSummaryRpc,
+  WsOperationsGetViewRpc,
+  WsOperationsSubscribeRpc,
   WsDeskRelayListRpc,
   WsDeskRelayAckDisplayedRpc,
   WsDeskRelayAnswerRpc,

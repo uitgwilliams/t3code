@@ -175,6 +175,7 @@ import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
+import * as OperationsService from "./operations/OperationsService.ts";
 import * as DeskRelay from "./desk/DeskRelay.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -2257,6 +2258,7 @@ export const layerWsRpc = (
       const toWorkflowRequestError = (error: Workflows.WorkflowError) =>
         new WorkflowRequestError({ message: error.message });
       const secretRequests = yield* SecretRequests.SecretRequests;
+      const operations = yield* OperationsService.OperationsService;
       const deskRelay = yield* DeskRelay.DeskRelay;
       const deskRelayCaller = DeskRelay.callerFromSession(currentSession);
       const feedbackStore = yield* FeedbackStore.FeedbackStore;
@@ -3504,6 +3506,9 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(secretRequests.answer(input)),
           ),
+        [WS_METHODS.operationsGetSummary]: operations.getSummary,
+        [WS_METHODS.operationsGetView]: operations.getView,
+        [WS_METHODS.operationsSubscribe]: operations.subscribe,
         [WS_METHODS.deskRelayList]: (input) =>
           deskRelay.list(input).pipe(Effect.mapError(DeskRelay.toRpcError)),
         [WS_METHODS.deskRelayAckDisplayed]: (input) =>
@@ -5033,7 +5038,7 @@ export const layerWsRpc = (
         yield* OtherWsRpcGroup.toHandlers(otherHandlers),
       );
     }),
-  );
+  ).pipe(Layer.provide(OperationsService.layer));
 
 // Default socket-level Defect frames end every pending client request.
 export const WS_RPC_SERVER_OPTIONS = {

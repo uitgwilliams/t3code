@@ -40,6 +40,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as RoleRouting from "../roleRouting/RoleRoutingService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
+import { capabilities as operationsCapabilities } from "../operations/capabilities.ts";
 import { isWsl, resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
 
@@ -313,6 +314,7 @@ export const make = Effect.gen(function* () {
       threadProjectFromScratch: true,
       threadTitleRegeneration: true,
       commandOutputStreaming: true,
+      operations: operationsCapabilities,
       threadVisitedTracking: true,
       threadPullRequests: true,
       threadPullRequestWatch: true,

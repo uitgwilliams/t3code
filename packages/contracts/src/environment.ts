@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { OperationsCapabilities } from "./operations/common.ts";
 import { RoleRoutingCapabilities } from "./roleRouting.ts";
 
 import {
@@ -93,6 +94,7 @@ export const ServerSelfUpdateCapability = Schema.Literals([
 export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 
 export const ExecutionEnvironmentCapabilities = Schema.Struct({
+  operations: Schema.optionalKey(OperationsCapabilities),
   roleRouting: Schema.optionalKey(RoleRoutingCapabilities),
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   connectionProbe: Schema.optionalKey(Schema.Boolean),

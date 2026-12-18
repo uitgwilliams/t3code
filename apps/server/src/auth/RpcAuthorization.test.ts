@@ -1085,3 +1085,42 @@ it.effect("I13: only providers managers can mutate the switch fence", () =>
     expect(handled).toEqual(tested.slice(2));
   }).pipe(Effect.scoped),
 );
+
+it.effect("refuses every Operations RPC before its handler without orchestration read", () =>
+  Effect.gen(function* () {
+    const methods = [
+      WS_METHODS.operationsGetSummary,
+      WS_METHODS.operationsGetView,
+      WS_METHODS.operationsSubscribe,
+    ] as const;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
+          !(methods as ReadonlyArray<string>).includes(tag),
+      ),
+    );
+    const handled: string[] = [];
+    const unexpected = (tag: string) =>
+      Effect.sync(() => handled.push(tag)).pipe(Effect.andThen(Effect.never));
+    const client = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          group.toLayerHandler(methods[0], () => unexpected(methods[0])),
+          group.toLayerHandler(methods[1], () => unexpected(methods[1])),
+          group.toLayerHandler(methods[2], () => Stream.fromEffect(unexpected(methods[2]))),
+          RpcAuthorization.layer([AuthDiagnosticsReadScope]),
+        ),
+      ),
+    );
+    const denial = {
+      _tag: "EnvironmentAuthorizationError",
+      requiredPermission: AuthOrchestrationReadScope,
+    };
+    expect(yield* client[methods[0]]({}).pipe(Effect.flip)).toMatchObject(denial);
+    expect(yield* client[methods[1]]({ view: "overview" }).pipe(Effect.flip)).toMatchObject(denial);
+    expect(yield* client[methods[2]]({}).pipe(Stream.runCollect, Effect.flip)).toMatchObject(
+      denial,
+    );
+    expect(handled).toEqual([]);
+  }),
+);
