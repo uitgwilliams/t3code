@@ -456,6 +456,8 @@ export const ProviderEvents = {
       readonly id: string;
       readonly command: string;
       readonly status?: "running" | "completed" | "failed" | "interrupted";
+      /** Reports the command's own `tool_call` node first, as the Claude and Codex adapters do. */
+      readonly ownNode?: NodeId;
     },
   ) =>
     builder(
@@ -467,6 +469,31 @@ export const ProviderEvents = {
         const status = input.status ?? "running";
         return {
           events: [
+            ...(input.ownNode === undefined
+              ? []
+              : [
+                  {
+                    type: "node.updated" as const,
+                    driver: turn.driver,
+                    node: {
+                      id: input.ownNode,
+                      threadId: turn.threadId,
+                      runId: turn.runId,
+                      parentNodeId: turn.rootNodeId,
+                      rootNodeId: turn.rootNodeId,
+                      kind: "tool_call" as const,
+                      status,
+                      countsForRun: true,
+                      providerThreadId: turn.providerThreadId,
+                      providerTurnId: turn.providerTurnId,
+                      nativeItemRef: null,
+                      runtimeRequestId: null,
+                      checkpointScopeId: null,
+                      startedAt: now,
+                      completedAt: status === "running" ? null : now,
+                    },
+                  },
+                ]),
             {
               type: "turn_item.updated",
               driver: turn.driver,
@@ -474,7 +501,7 @@ export const ProviderEvents = {
                 id: itemId,
                 threadId: turn.threadId,
                 runId: turn.runId,
-                nodeId: turn.rootNodeId,
+                nodeId: input.ownNode ?? turn.rootNodeId,
                 providerThreadId: turn.providerThreadId,
                 providerTurnId: turn.providerTurnId,
                 nativeItemRef: null,
