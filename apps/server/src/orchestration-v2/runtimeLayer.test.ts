@@ -3980,6 +3980,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     | "web"
     | "mobile"
     | "an agent's tool"
+    | "a delegated child's tool"
+    | "an MCP client's tool"
     | "an agent's session"
     | "an unknown session"
     | "a CLI-paired session"
@@ -4026,7 +4028,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           from = "web",
         }: { readonly color?: string; readonly from?: AnswerSender } = {},
       ) => {
-        const agentTool = from === "an agent's tool";
+        const toolAuthKind =
+          from === "an agent's tool"
+            ? "agentThread"
+            : from === "a delegated child's tool"
+              ? "delegatedChild"
+              : from === "an MCP client's tool"
+                ? "mcpClient"
+                : undefined;
+        const agentTool = toolAuthKind !== undefined;
         const dispatched = orchestrator.dispatch(
           ThreadManagementService.withCreationProvenance(
             {
@@ -4046,8 +4056,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         return dispatched.pipe(
           Effect.provideService(AnsweringClient, {
             sessionId: `${threadId}:client`,
-            ...(agentTool
-              ? { authKind: "agentThread", threadId, agentOriginated: true }
+            ...(toolAuthKind !== undefined
+              ? { authKind: toolAuthKind, threadId, agentOriginated: true }
               : from === "an agent's session"
                 ? { authKind: "agentToken", agentOriginated: true }
                 : from === "an unknown session"
@@ -4139,7 +4149,20 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  const agentOrNobody = ["an agent's tool", "an agent's session", "nobody known"] as const;
+  const agentOrNobody = [
+    "an agent's tool",
+    "a delegated child's tool",
+    "an MCP client's tool",
+    "an agent's session",
+    "nobody known",
+  ] as const;
+  const storedResponder: Record<(typeof agentOrNobody)[number], ReadonlyArray<unknown>> = {
+    "an agent's tool": ["agentThread", true],
+    "a delegated child's tool": ["delegatedChild", true],
+    "an MCP client's tool": ["mcpClient", true],
+    "an agent's session": ["agentToken", true],
+    "nobody known": [undefined, undefined],
+  };
   it.effect.each(agentOrNobody)("holds an answer from %s behind held messages", (from) =>
     Effect.gen(function* () {
       const card = yield* restartWithOpenCard(senderThread("restart-card-behind", from), [
@@ -4160,6 +4183,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.deepEqual(yield* card.answerState, ["starting", false]);
       yield* card.restart;
       assert.deepEqual(yield* card.answerState, ["queued", true]);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { runtimeRequests } = yield* orchestrator.getThreadProjection(
+        senderThread("restart-card-second", from),
+      );
+      const responder = runtimeRequests.find((request) => request.id === card.requestId)
+        ?.answerProvenance?.responder;
+      assert.deepEqual([responder?.authKind, responder?.agentOriginated], storedResponder[from]);
     }),
   );
 
