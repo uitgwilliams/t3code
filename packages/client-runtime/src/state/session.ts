@@ -21,6 +21,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import type { PreparedConnection } from "../connection/model.ts";
+import { connectionRouteId } from "../connection/routes.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
@@ -201,7 +202,7 @@ function makeEnvironmentSessionAtoms<R, E>(
     ),
   );
 
-  const sessionStateAtom = Atom.family((environmentId: EnvironmentId) => {
+  const sessionSnapshotAtom = Atom.family((environmentId: EnvironmentId) => {
     let consecutiveFailures = 0;
     let backoffConnection: RpcSession | null = null;
     return runtime
@@ -226,11 +227,16 @@ function makeEnvironmentSessionAtoms<R, E>(
           );
           const client = yield* Effect.serviceOption(HttpClient.HttpClient);
           if (Option.isNone(client)) return yield* new SessionHttpClientUnavailable();
-          return yield* fetchEnvironmentSessionState({
+          const session = yield* fetchEnvironmentSessionState({
             prepared,
             signer,
             remoteAuthorization,
           }).pipe(Effect.provideService(HttpClient.HttpClient, client.value));
+          return {
+            session,
+            transport: connection.value,
+            route: connectionRouteId(prepared.target),
+          };
         }).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
@@ -257,6 +263,10 @@ function makeEnvironmentSessionAtoms<R, E>(
       );
   });
 
+  const sessionStateAtom = Atom.family((environmentId: EnvironmentId) =>
+    sessionSnapshotAtom(environmentId).pipe(Atom.mapResult(({ session }) => session)),
+  );
+
   const sessionStateValueAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make(
       (get): AuthSessionState | null =>
@@ -269,6 +279,7 @@ function makeEnvironmentSessionAtoms<R, E>(
     initialConfigValueAtom,
     preparedConnectionAtom,
     preparedConnectionValueAtom,
+    sessionSnapshotAtom,
     sessionStateAtom,
     sessionStateValueAtom,
     transportSessionAtom,
