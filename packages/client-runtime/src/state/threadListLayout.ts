@@ -533,7 +533,7 @@ export interface ThreadListProjectFolder {
   readonly canShowLess: boolean;
 }
 
-export function resolveProjectFolderDot(
+function resolveProjectFolderDot(
   threads: ReadonlyArray<ThreadListRowStatusInput>,
 ): ProjectFolderDot | null {
   let hasFailed = false;
@@ -1063,7 +1063,7 @@ function projectFolderListItemsAreEqual(
  * Interleaves group headings with the thread rows of one or more adjacent sections, the rows
  * at `start` up to `end` of `rows`. Headings of other sections are left out.
  */
-export function withThreadGroupHeadings<Row>(
+function withThreadGroupHeadings<Row>(
   rows: ReadonlyArray<Row>,
   start: number,
   end: number,

@@ -1175,8 +1175,6 @@ export function resolveWindowTitleThreadStatus(
  * specific first, for `resolveProjectExpanded`. Boring folders read and write
  * the same keys, so a legacy user's closed folders stay closed after regrouping.
  */
-export { resolveProjectFolderDot as resolveSidebarFolderDot } from "@t3tools/client-runtime/state/thread-list";
-
 export function sidebarFolderExpansionKeys(group: {
   readonly projectKey: string;
   readonly memberProjects: ReadonlyArray<{
