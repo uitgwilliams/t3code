@@ -1876,7 +1876,7 @@ const decodeRunPayload = Schema.decodeUnknownEffect(
 const decodeRunAttemptPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2RunAttemptJsonSchema),
 );
-const decodeNodePayload = Schema.decodeUnknownEffect(
+export const decodeNodePayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ExecutionNodeJsonSchema),
 );
 const decodeSubagentPayload = Schema.decodeUnknownEffect(

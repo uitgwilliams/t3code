@@ -57,6 +57,8 @@ export class OrchestrationEventStore extends Context.Service<
       event: OrchestrationV2DomainEvent,
       ordinal?: Statement.Fragment,
       skipUnchangedNode?: boolean,
+      /** Stores nothing when this holds. */
+      unless?: Statement.Fragment,
     ) => Effect.Effect<
       {
         readonly statement: Statement.Statement<{
@@ -494,6 +496,7 @@ const makeEventStore = Effect.gen(function* () {
     prompts: Set<string> | undefined,
     ordinal?: Statement.Fragment,
     skipUnchangedNode = false,
+    unless?: Statement.Fragment,
   ) {
     const subagent =
       event.type === "subagent.updated"
@@ -575,6 +578,7 @@ const makeEventStore = Effect.gen(function* () {
           WHERE node_id = ${compareNode} AND payload_json = incoming.payload)
       `
       }
+      ${unless === undefined ? sql`` : compareNode === undefined ? sql`WHERE NOT ${unless}` : sql`AND NOT ${unless}`}
       RETURNING sequence${ordinal ? sql`, json_extract(payload_json, '$.ordinal') AS ordinal` : sql``}${
         hint === undefined
           ? sql``
@@ -855,8 +859,15 @@ const makeEventStore = Effect.gen(function* () {
   return {
     appendProjectEvent,
     prepareProgressInsert: Effect.fnUntraced(
-      function* (event, ordinal, skipUnchangedNode) {
-        return (yield* prepareInsert(event, undefined, undefined, ordinal, skipUnchangedNode))!;
+      function* (event, ordinal, skipUnchangedNode, unless) {
+        return (yield* prepareInsert(
+          event,
+          undefined,
+          undefined,
+          ordinal,
+          skipUnchangedNode,
+          unless,
+        ))!;
       },
       Effect.mapError(toPersistenceDecodeError("OrchestrationEventStore.prepareProgressInsert")),
     ),

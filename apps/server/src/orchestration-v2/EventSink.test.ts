@@ -28,7 +28,9 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
   type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -2520,3 +2522,376 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
       }).pipe(Effect.provide(layerDatabase)),
   );
 });
+
+type RunEndEntry =
+  | { readonly type: "run.updated"; readonly payload: OrchestrationV2Run }
+  | { readonly type: "node.updated"; readonly payload: OrchestrationV2ExecutionNode }
+  | { readonly type: "turn-item.updated"; readonly payload: OrchestrationV2TurnItem }
+  | { readonly type: "subagent.updated"; readonly payload: OrchestrationV2Subagent }
+  | { readonly type: "runtime-request.updated"; readonly payload: OrchestrationV2RuntimeRequest };
+
+/** One thread with a running run and its running root node, plus builders for that run's work. */
+const runEndFixture = Effect.fn("EventSink.test.runEndFixture")(function* (name: string) {
+  const sink = yield* EventSink.EventSinkV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const startedAt = yield* DateTime.now;
+  const threadId = ThreadId.make(name);
+  const thread = makeThread(threadId, startedAt);
+  const runId = RunId.make(`run:${name}`);
+  const rootNodeId = NodeId.make(`node:${name}:root`);
+  let eventSeq = 0;
+  const events = (
+    entries: ReadonlyArray<RunEndEntry>,
+    occurredAt: DateTime.Utc,
+  ): Array<OrchestrationV2DomainEvent> =>
+    entries.map((entry) => ({
+      ...entry,
+      id: EventId.make(`${name}:${++eventSeq}`),
+      threadId,
+      occurredAt,
+    }));
+  const run = (
+    status: OrchestrationV2Run["status"],
+    overrides: Partial<OrchestrationV2Run> = {},
+  ): RunEndEntry => ({
+    type: "run.updated",
+    payload: {
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId: thread.providerInstanceId,
+      modelSelection: thread.modelSelection,
+      providerThreadId: null,
+      userMessageId: MessageId.make(`message:${name}`),
+      rootNodeId,
+      activeAttemptId: null,
+      status,
+      requestedAt: startedAt,
+      startedAt,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+      ...overrides,
+    },
+  });
+  const node = (
+    id: string,
+    status: OrchestrationV2ExecutionNode["status"],
+    overrides: Partial<OrchestrationV2ExecutionNode> = {},
+  ): RunEndEntry => ({
+    type: "node.updated",
+    payload: {
+      id: NodeId.make(`node:${name}:${id}`),
+      threadId,
+      runId,
+      parentNodeId: rootNodeId,
+      rootNodeId,
+      kind: "tool_call",
+      status,
+      countsForRun: false,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      runtimeRequestId: null,
+      checkpointScopeId: null,
+      startedAt,
+      completedAt: null,
+      ...overrides,
+    },
+  });
+  const command = (
+    id: string,
+    status: OrchestrationV2TurnItem["status"],
+    completedAt: DateTime.Utc | null = null,
+  ): RunEndEntry => ({
+    type: "turn-item.updated",
+    payload: {
+      id: TurnItemId.make(`item:${name}:${id}`),
+      threadId,
+      runId,
+      nodeId: NodeId.make(`node:${name}:${id}`),
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status,
+      title: null,
+      startedAt,
+      completedAt,
+      updatedAt: startedAt,
+      type: "command_execution",
+      input: "sleep 600",
+    },
+  });
+  const subagent = (
+    id: string,
+    origin: OrchestrationV2Subagent["origin"],
+    status: OrchestrationV2Subagent["status"],
+  ): RunEndEntry => ({
+    type: "subagent.updated",
+    payload: {
+      id: NodeId.make(`node:${name}:${id}`),
+      threadId,
+      runId,
+      parentNodeId: rootNodeId,
+      origin,
+      createdBy: "agent",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: thread.providerInstanceId,
+      providerThreadId: null,
+      childThreadId: null,
+      nativeTaskRef: null,
+      prompt: "help",
+      title: null,
+      model: null,
+      status,
+      result: null,
+      startedAt,
+      completedAt: null,
+      updatedAt: startedAt,
+    },
+  });
+  const write = (...entries: ReadonlyArray<RunEndEntry>) =>
+    Effect.flatMap(DateTime.now, (now) => sink.write({ events: events(entries, now) }));
+  const nodes = projections
+    .getThreadProjection(threadId)
+    .pipe(
+      Effect.map(
+        (projection) =>
+          new Map(projection.nodes.map((row) => [row.id.slice(`node:${name}:`.length), row])),
+      ),
+    );
+  const statuses = Effect.map(nodes, (rows) =>
+    Object.fromEntries([...rows].map(([id, row]) => [id, row.status])),
+  );
+  yield* sink.write({
+    events: [
+      {
+        id: EventId.make(`${name}:thread`),
+        type: "thread.created",
+        threadId,
+        occurredAt: startedAt,
+        payload: thread,
+      },
+    ],
+  });
+  yield* write(run("running"), node("root", "running", { kind: "root_turn", parentNodeId: null }));
+  return { threadId, runId, sink, events, run, node, command, subagent, write, nodes, statuses };
+});
+
+it.effect.each([
+  { runStatus: "failed", stopped: "interrupted" },
+  { runStatus: "completed", stopped: "interrupted" },
+  { runStatus: "interrupted", stopped: "interrupted" },
+  { runStatus: "cancelled", stopped: "cancelled" },
+  { runStatus: "rolled_back", stopped: "rolled_back" },
+] as const)(
+  "C-2 a run ending as $runStatus ends its live nodes honestly",
+  ({ runStatus, stopped }) =>
+    Effect.gen(function* () {
+      const { run, node, command, write, nodes, statuses } = yield* runEndFixture("ends-nodes");
+      const commandEndedAt = yield* DateTime.now;
+      yield* write(
+        node("pending", "pending"),
+        node("running", "running"),
+        node("waiting", "waiting"),
+        // Its command reported an end, so the node takes that result instead of a guess.
+        node("finished", "running"),
+        command("finished", "completed", commandEndedAt),
+      );
+      yield* TestClock.adjust("1 minute");
+      const endedAt = yield* DateTime.now;
+      const stored = yield* write(run(runStatus, { completedAt: endedAt }));
+      assert.deepEqual(yield* statuses, {
+        root: runStatus,
+        pending: stopped,
+        running: stopped,
+        waiting: stopped,
+        finished: "completed",
+      });
+      const ended = yield* nodes;
+      assert.deepEqual(ended.get("running")?.completedAt, endedAt);
+      assert.deepEqual(ended.get("finished")?.completedAt, commandEndedAt);
+      assert.lengthOf(
+        stored.filter(({ event }) => event.type === "node.updated"),
+        5,
+      );
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("C-3 a run's end leaves nodes of other runs, live runs and other threads alone", () =>
+  Effect.gen(function* () {
+    const ending = yield* runEndFixture("ending");
+    const other = yield* runEndFixture("other-thread");
+    const liveRunId = RunId.make("run:ending:live");
+    const recoveredRunId = RunId.make("run:ending:earlier");
+    yield* ending.write(
+      ending.node("mine", "running"),
+      ending.run("running", { id: liveRunId, ordinal: 2, rootNodeId: null }),
+      ending.node("live-run", "running", { runId: liveRunId, parentNodeId: null }),
+      ending.node("runless", "running", { runId: null, parentNodeId: null }),
+      // Left by an earlier run whose row this thread does not hold.
+      ending.node("other-run", "running", { runId: recoveredRunId, parentNodeId: null }),
+    );
+    // Another thread's node can name this run, as a native child's does.
+    yield* other.write(other.node("foreign", "running", { runId: ending.runId }));
+    const untouched = yield* other.nodes;
+    yield* ending.write(ending.run("failed"));
+    assert.deepEqual(yield* ending.statuses, {
+      root: "failed",
+      mine: "interrupted",
+      "live-run": "running",
+      runless: "running",
+      "other-run": "running",
+    });
+    assert.deepEqual(yield* other.nodes, untouched);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("C-4 background and child work that outlives the run stays live until it ends", () =>
+  Effect.gen(function* () {
+    const { run, node, command, subagent, write, nodes, statuses } =
+      yield* runEndFixture("outlives");
+    const request = (status: OrchestrationV2RuntimeRequest["status"]): RunEndEntry => ({
+      type: "runtime-request.updated",
+      payload: {
+        id: RuntimeRequestId.make("request:outlives"),
+        nodeId: NodeId.make("node:outlives:question"),
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status,
+        responseCapability: { type: "message" },
+        createdAt: DateTime.makeUnsafe(0),
+        resolvedAt: null,
+      },
+    });
+    const inNative = { parentNodeId: NodeId.make("node:outlives:native") };
+    yield* write(
+      node("background", "running"),
+      command("background", "running"),
+      node("native", "running", { kind: "subagent" }),
+      subagent("native", "provider_native", "running"),
+      node("native-tool", "running", inNative),
+      node("delegated", "waiting", { kind: "subagent" }),
+      subagent("delegated", "app_owned", "waiting"),
+      node("question", "waiting", { kind: "user_input_request" }),
+      request("pending"),
+      node("stale", "running"),
+    );
+    yield* write(run("completed"));
+    const outliving = {
+      root: "completed",
+      background: "running",
+      native: "running",
+      "native-tool": "running",
+      delegated: "waiting",
+      question: "waiting",
+      stale: "interrupted",
+    } as const;
+    assert.deepEqual(yield* statuses, outliving);
+
+    // Work whose own end arrives without a node update still ends its node, and only its node.
+    yield* TestClock.adjust("1 minute");
+    const commandEndedAt = yield* DateTime.now;
+    yield* write(command("background", "failed", commandEndedAt));
+    assert.deepEqual(yield* statuses, { ...outliving, background: "failed" });
+    assert.deepEqual((yield* nodes).get("background")?.completedAt, commandEndedAt);
+    yield* write(subagent("native", "provider_native", "completed"));
+    yield* write(request("cancelled"));
+    assert.deepEqual(yield* statuses, {
+      ...outliving,
+      background: "failed",
+      native: "completed",
+      "native-tool": "interrupted",
+      question: "interrupted",
+    });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("C-5 ended nodes keep their status and time when a run's end is written again", () =>
+  Effect.gen(function* () {
+    const { run, node, write, nodes } = yield* runEndFixture("already-ended");
+    const toolEndedAt = yield* DateTime.now;
+    yield* write(
+      node("done", "completed", { completedAt: toolEndedAt }),
+      node("broke", "failed", { completedAt: toolEndedAt }),
+      node("live", "running"),
+    );
+    yield* TestClock.adjust("1 minute");
+    yield* write(run("failed"));
+    const afterFirst = yield* nodes;
+    assert.deepEqual(afterFirst.get("done")?.completedAt, toolEndedAt);
+    assert.equal(afterFirst.get("done")?.status, "completed");
+    assert.equal(afterFirst.get("broke")?.status, "failed");
+    assert.equal(afterFirst.get("live")?.status, "interrupted");
+
+    yield* TestClock.adjust("1 minute");
+    const repeated = yield* write(run("failed"));
+    assert.deepEqual(
+      repeated.map(({ event }) => event.type),
+      ["run.updated"],
+    );
+    assert.deepEqual(yield* nodes, afterFirst);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("C-6 a late live update cannot revive an ended node of an ended run", () =>
+  Effect.gen(function* () {
+    const { run, node, write, statuses } = yield* runEndFixture("late-update");
+    const liveRoot = node("root", "pending", { kind: "root_turn", parentNodeId: null });
+    const worker = (status: OrchestrationV2ExecutionNode["status"]) =>
+      node("worker", status, { kind: "subagent" });
+    yield* write(node("tool", "running"), node("early", "completed"), worker("completed"));
+    // A node that ended inside a live run can still change.
+    yield* write(node("early", "running"));
+    assert.equal((yield* statuses).early, "running");
+    yield* write(run("failed"));
+    for (const status of ["pending", "running", "waiting"] as const) {
+      assert.deepEqual(yield* write(node("tool", status)), []);
+    }
+    assert.deepEqual(yield* statuses, {
+      root: "failed",
+      tool: "interrupted",
+      early: "interrupted",
+      worker: "completed",
+    });
+    // The same update from a write of several events, which is stored another way.
+    assert.deepEqual(yield* write(node("tool", "running"), node("early", "running")), []);
+    // A follow-up reopens a subagent whose run has ended.
+    yield* write(worker("running"));
+    assert.deepEqual(yield* statuses, {
+      root: "failed",
+      tool: "interrupted",
+      early: "interrupted",
+      worker: "running",
+    });
+    // A preparation retry reopens the run, and its root node, in one write.
+    yield* write(liveRoot, run("preparing"));
+    assert.equal((yield* statuses).root, "pending");
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("C-7 a run cannot end in storage without its nodes ending too", () =>
+  Effect.gen(function* () {
+    const { threadId, sink, run, node, write, statuses } = yield* runEndFixture("one-transaction");
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    yield* write(node("tool", "running"));
+    const sequence = yield* sink.latestSequence({ threadId });
+    // Fails the write after the run row changed and before its node does, as a crash there would.
+    yield* sql`
+      CREATE TRIGGER crash_before_node_end BEFORE UPDATE ON orchestration_v2_projection_nodes
+      BEGIN SELECT RAISE(ABORT, 'crashed'); END
+    `;
+    yield* write(run("failed")).pipe(Effect.flip);
+    yield* sql`DROP TRIGGER crash_before_node_end`;
+    assert.equal((yield* projections.getThreadProjection(threadId)).runs[0]?.status, "running");
+    assert.deepEqual(yield* statuses, { root: "running", tool: "running" });
+    assert.equal(yield* sink.latestSequence({ threadId }), sequence);
+
+    yield* write(run("failed"));
+    assert.deepEqual(yield* statuses, { root: "failed", tool: "interrupted" });
+  }).pipe(Effect.provide(layer)),
+);
