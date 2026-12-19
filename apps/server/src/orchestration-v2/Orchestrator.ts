@@ -13912,7 +13912,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           creationSource: "server" as const,
           dispatchMode,
         };
-        yield* dispatchMessage(answer, events, effects, undefined, undefined, command.requestId);
+        // The transports stamp all three; creationSource alone is the client's word.
+        const personAnswered =
+          command.createdBy === "user" &&
+          (command.creationSource === "web" || command.creationSource === "mobile") &&
+          responder !== undefined &&
+          responder.authKind !== "unknown" &&
+          responder.agentOriginated !== true;
+        yield* dispatchMessage(
+          answer,
+          events,
+          effects,
+          undefined,
+          undefined,
+          personAnswered ? command.requestId : undefined,
+        );
         return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
       }
       if (providerSessionId === null) return;

@@ -86,6 +86,7 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
+import { AnsweringClient } from "./UserInputProvenance.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { ROLLBACK_FAILED_MESSAGE } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -3975,6 +3976,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     });
 
   // Restarts with an open live question card, so recovery turns it into a message card.
+  type AnswerSender =
+    | "web"
+    | "mobile"
+    | "an agent's tool"
+    | "an agent's session"
+    | "an unknown session"
+    | "nobody known";
+
   const restartWithOpenCard = (threadId: ThreadId, held: ReadonlyArray<"person" | "agent">) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -4008,14 +4017,44 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       });
       yield* restart;
       const answerId = MessageId.make(`async-answer:${requestId}`);
-      const answer = (commandId: string, color = "Blue") =>
-        orchestrator.dispatch({
-          type: "runtime-request.respond",
-          commandId: CommandId.make(`${threadId}:${commandId}`),
-          threadId,
-          requestId,
-          answers: { color, sizes: [], note: "" },
-        });
+      // Stamped as the transports stamp it: ws.ts for a person, the MCP tool for an agent.
+      const answer = (
+        commandId: string,
+        {
+          color = "Blue",
+          from = "web",
+        }: { readonly color?: string; readonly from?: AnswerSender } = {},
+      ) => {
+        const agentTool = from === "an agent's tool";
+        const dispatched = orchestrator.dispatch(
+          ThreadManagementService.withCreationProvenance(
+            {
+              type: "runtime-request.respond",
+              commandId: CommandId.make(`${threadId}:${commandId}`),
+              threadId,
+              requestId,
+              answers: { color, sizes: [], note: "" },
+            },
+            {
+              createdBy: agentTool ? "agent" : "user",
+              creationSource: agentTool ? "mcp" : from === "mobile" ? "mobile" : "web",
+            },
+          ),
+        );
+        if (from === "nobody known") return dispatched;
+        return dispatched.pipe(
+          Effect.provideService(AnsweringClient, {
+            sessionId: `${threadId}:client`,
+            ...(agentTool
+              ? { authKind: "agentThread", threadId, agentOriginated: true }
+              : from === "an agent's session"
+                ? { authKind: "agentToken", agentOriginated: true }
+                : from === "an unknown session"
+                  ? { authKind: "unknown", agentOriginated: null }
+                  : { authKind: "ownerUi", agentOriginated: false }),
+          }),
+        );
+      };
       const answerState = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) => {
         const run = runs.find((candidate) => candidate.userMessageId === answerId);
         return [run?.status, run?.queueHeld === true];
@@ -4071,18 +4110,55 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  const notAPerson = [
+    "an agent's tool",
+    "an agent's session",
+    "an unknown session",
+    "nobody known",
+  ] as const;
+  const notAPersonThread = (name: string, from: AnswerSender) =>
+    ThreadId.make(`${name}-${from.replaceAll(/[ ']+/g, "-")}`);
+
+  it.effect.each(notAPerson)("holds an answer from %s behind held messages", (from) =>
+    Effect.gen(function* () {
+      const card = yield* restartWithOpenCard(notAPersonThread("restart-card-behind", from), [
+        "person",
+      ]);
+      yield* card.send("later", "agent", true);
+      yield* card.answer("answer", { from });
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
+      yield* card.restart;
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
+    }),
+  );
+
+  it.effect.each(notAPerson)("holds an answer from %s after a second restart", (from) =>
+    Effect.gen(function* () {
+      const card = yield* restartWithOpenCard(notAPersonThread("restart-card-second", from), []);
+      yield* card.answer("answer", { from });
+      assert.deepEqual(yield* card.answerState, ["starting", false]);
+      yield* card.restart;
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
+    }),
+  );
+
   it.effect("delivers a restarted card's answer once when it is submitted twice and at once", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const threadId = ThreadId.make("restart-card-answer-twice");
       const card = yield* restartWithOpenCard(threadId, ["person"]);
       const attempts = yield* Effect.all(
-        [card.answer("web").pipe(Effect.exit), card.answer("mobile", "Red").pipe(Effect.exit)],
+        [
+          card.answer("web").pipe(Effect.exit),
+          card.answer("mobile", { color: "Red", from: "mobile" }).pipe(Effect.exit),
+        ],
         { concurrency: "unbounded" },
       );
       assert.lengthOf(attempts.filter(Exit.isSuccess), 1);
       // The winner's retry replays its receipt; a third client is told the card is resolved.
-      yield* card.answer(Exit.isSuccess(attempts[0]) ? "web" : "mobile");
+      yield* Exit.isSuccess(attempts[0])
+        ? card.answer("web")
+        : card.answer("mobile", { color: "Red", from: "mobile" });
       assert.isTrue(Exit.isFailure(yield* card.answer("late").pipe(Effect.exit)));
       const { messages, runs } = yield* orchestrator.getThreadProjection(threadId);
       assert.lengthOf(
