@@ -3982,6 +3982,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     | "an agent's tool"
     | "an agent's session"
     | "an unknown session"
+    | "a CLI-paired session"
     | "nobody known";
 
   const restartWithOpenCard = (threadId: ThreadId, held: ReadonlyArray<"person" | "agent">) =>
@@ -4051,7 +4052,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 ? { authKind: "agentToken", agentOriginated: true }
                 : from === "an unknown session"
                   ? { authKind: "unknown", agentOriginated: null }
-                  : { authKind: "ownerUi", agentOriginated: false }),
+                  : from === "a CLI-paired session"
+                    ? { authKind: "cliPairing", agentOriginated: null }
+                    : { authKind: "ownerUi", agentOriginated: false }),
           }),
         );
       };
@@ -4110,18 +4113,36 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  const notAPerson = [
-    "an agent's tool",
-    "an agent's session",
-    "an unknown session",
-    "nobody known",
-  ] as const;
-  const notAPersonThread = (name: string, from: AnswerSender) =>
+  const senderThread = (name: string, from: AnswerSender) =>
     ThreadId.make(`${name}-${from.replaceAll(/[ ']+/g, "-")}`);
 
-  it.effect.each(notAPerson)("holds an answer from %s behind held messages", (from) =>
+  // Most live sessions carry no agent flag either way, so only a known agent is left out.
+  const unflagged = ["an unknown session", "a CLI-paired session"] as const;
+
+  it.effect.each(unflagged)("starts an answer from %s past held messages", (from) =>
     Effect.gen(function* () {
-      const card = yield* restartWithOpenCard(notAPersonThread("restart-card-behind", from), [
+      const card = yield* restartWithOpenCard(senderThread("restart-card-behind", from), [
+        "person",
+      ]);
+      yield* card.send("later", "agent", true);
+      yield* card.answer("answer", { from });
+      assert.deepEqual(yield* card.answerState, ["queued", false]);
+    }),
+  );
+
+  it.effect.each(unflagged)("starts an answer from %s after a second restart", (from) =>
+    Effect.gen(function* () {
+      const card = yield* restartWithOpenCard(senderThread("restart-card-second", from), []);
+      yield* card.answer("answer", { from });
+      yield* card.restart;
+      assert.deepEqual(yield* card.answerState, ["starting", false]);
+    }),
+  );
+
+  const agentOrNobody = ["an agent's tool", "an agent's session", "nobody known"] as const;
+  it.effect.each(agentOrNobody)("holds an answer from %s behind held messages", (from) =>
+    Effect.gen(function* () {
+      const card = yield* restartWithOpenCard(senderThread("restart-card-behind", from), [
         "person",
       ]);
       yield* card.send("later", "agent", true);
@@ -4132,9 +4153,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(notAPerson)("holds an answer from %s after a second restart", (from) =>
+  it.effect.each(agentOrNobody)("holds an answer from %s after a second restart", (from) =>
     Effect.gen(function* () {
-      const card = yield* restartWithOpenCard(notAPersonThread("restart-card-second", from), []);
+      const card = yield* restartWithOpenCard(senderThread("restart-card-second", from), []);
       yield* card.answer("answer", { from });
       assert.deepEqual(yield* card.answerState, ["starting", false]);
       yield* card.restart;

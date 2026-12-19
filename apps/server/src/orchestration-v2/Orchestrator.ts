@@ -9628,7 +9628,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.createdBy === "agent" &&
         command.creationSource === "provider" &&
         !(yield* stopReachedRun(command, command.threadId, activeRun.id));
-      // A person's card answer gets its own turn past held messages, unless Stop is in progress.
+      // A card answer from a client app gets its own turn past held messages, unless Stop is in progress.
       const answerSkipsHold =
         !worktreeSetupUnresolved &&
         answeredRequestId !== undefined &&
@@ -13912,12 +13912,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           creationSource: "server" as const,
           dispatchMode,
         };
-        // The transports stamp all three; creationSource alone is the client's word.
-        const personAnswered =
+        // Queue order only, not proof a person authorized anything: a web or mobile answer from a
+        // session not known to be an agent's. creationSource alone is the client's word.
+        const answeredFromClientApp =
           command.createdBy === "user" &&
           (command.creationSource === "web" || command.creationSource === "mobile") &&
           responder !== undefined &&
-          responder.authKind !== "unknown" &&
           responder.agentOriginated !== true;
         yield* dispatchMessage(
           answer,
@@ -13925,7 +13925,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           effects,
           undefined,
           undefined,
-          personAnswered ? command.requestId : undefined,
+          answeredFromClientApp ? command.requestId : undefined,
         );
         return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
       }
