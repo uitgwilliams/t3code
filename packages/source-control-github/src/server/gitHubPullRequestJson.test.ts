@@ -8,6 +8,7 @@ import {
   toRepositoryReferences,
   toPullRequestWatchFingerprint,
   decodePullRequestFilesJson,
+  decodeRepoWorkflowRunsJson,
   decodePullRequestStacksJson,
   LenientPullRequestList,
   reviewThreadConversation,
@@ -27,6 +28,30 @@ import {
   ViewerPermissions,
 } from "./pullRequestReads.graphql.ts";
 import { ReviewThreadComments, ReviewThreads } from "./pullRequestReviews.graphql.ts";
+
+it("omits queued runs created over a day ago while retaining running runs", () => {
+  const now = Date.parse("2026-12-09T12:00:00Z");
+  const run = (id: number, status: string, created_at: string) => ({
+    id,
+    status,
+    created_at,
+    updated_at: "2026-12-09T12:00:00Z",
+    run_attempt: 2,
+  });
+  const decoded = decodeRepoWorkflowRunsJson(
+    JSON.stringify({
+      total_count: 4,
+      workflow_runs: [
+        run(1, "queued", "2026-12-08T11:59:59.999Z"),
+        run(2, "queued", "2026-12-08T12:00:00.001Z"),
+        run(3, "in_progress", "2026-12-08T11:59:59.999Z"),
+        run(4, "queued", "2026-12-08T12:00:00.000Z"),
+      ],
+    }),
+    now,
+  );
+  expect(Result.isSuccess(decoded) && decoded.success?.map((item) => item.id)).toEqual([2, 3, 4]);
+});
 
 const through =
   <S extends Schema.Codec<unknown, unknown>, A>(schema: S, map: (result: S["Type"]) => A | null) =>
