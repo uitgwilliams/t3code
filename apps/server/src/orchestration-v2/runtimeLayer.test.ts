@@ -53,6 +53,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -85,6 +86,7 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
+import { AnsweringClient } from "./UserInputProvenance.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { ROLLBACK_FAILED_MESSAGE } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -554,6 +556,110 @@ const layerProjectDeletionTest = Layer.mergeAll(
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provideMerge(layerPlatformTest),
 );
+
+const seedPendingQuestion = Effect.fnUntraced(function* (
+  threadId: ThreadId,
+  runId: RunId | null,
+  responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
+  /** Tells a second card in the same thread apart. */
+  suffix = "",
+) {
+  const eventSink = yield* EventSink.EventSinkV2;
+  const now = yield* DateTime.now;
+  const requestId = RuntimeRequestId.make(`${threadId}:request${suffix}`);
+  const nodeId = NodeId.make(`${threadId}:node${suffix}`);
+  const itemId = TurnItemId.make(`${threadId}:item${suffix}`);
+  yield* eventSink.write({
+    commandId: CommandId.make(`${threadId}:seed${suffix}`),
+    events: [
+      {
+        id: EventId.make(`${threadId}:node-event${suffix}`),
+        type: "node.updated",
+        threadId,
+        nodeId,
+        occurredAt: now,
+        payload: {
+          id: nodeId,
+          threadId,
+          runId,
+          parentNodeId: null,
+          rootNodeId: nodeId,
+          kind: "user_input_request",
+          status: "waiting",
+          countsForRun: false,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          runtimeRequestId: requestId,
+          checkpointScopeId: null,
+          startedAt: now,
+          completedAt: null,
+        },
+      },
+      {
+        id: EventId.make(`${threadId}:request-event${suffix}`),
+        type: "runtime-request.updated",
+        threadId,
+        nodeId,
+        occurredAt: now,
+        payload: {
+          id: requestId,
+          nodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability,
+          createdAt: now,
+          resolvedAt: null,
+        },
+      },
+      {
+        id: EventId.make(`${threadId}:item-event${suffix}`),
+        type: "turn-item.updated",
+        threadId,
+        nodeId,
+        occurredAt: now,
+        payload: {
+          id: itemId,
+          type: "user_input_request",
+          threadId,
+          runId,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 0,
+          status: "waiting",
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+          requestId,
+          questions: [
+            { id: "color", header: "Color", question: "Which color?", options: [] },
+            {
+              id: "sizes",
+              header: "Sizes",
+              question: "Which sizes?",
+              options: [],
+              multiSelect: true,
+            },
+            {
+              id: "note",
+              header: "Note",
+              question: "Anything else?",
+              options: [],
+              required: false,
+            },
+          ],
+        },
+      },
+    ],
+  });
+  return { requestId, nodeId, itemId };
+});
 
 it.layer(layerProjectDeletionTest)("project deletion during thread commands", (it) => {
   it.effect.each(["thread"] as const)(
@@ -2234,108 +2340,6 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     }),
   );
 
-  const seedPendingQuestion = Effect.fnUntraced(function* (
-    threadId: ThreadId,
-    runId: RunId | null,
-    responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
-  ) {
-    const eventSink = yield* EventSink.EventSinkV2;
-    const now = yield* DateTime.now;
-    const requestId = RuntimeRequestId.make(`${threadId}:request`);
-    const nodeId = NodeId.make(`${threadId}:node`);
-    const itemId = TurnItemId.make(`${threadId}:item`);
-    yield* eventSink.write({
-      commandId: CommandId.make(`${threadId}:seed`),
-      events: [
-        {
-          id: EventId.make(`${threadId}:node-event`),
-          type: "node.updated",
-          threadId,
-          nodeId,
-          occurredAt: now,
-          payload: {
-            id: nodeId,
-            threadId,
-            runId,
-            parentNodeId: null,
-            rootNodeId: nodeId,
-            kind: "user_input_request",
-            status: "waiting",
-            countsForRun: false,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            runtimeRequestId: requestId,
-            checkpointScopeId: null,
-            startedAt: now,
-            completedAt: null,
-          },
-        },
-        {
-          id: EventId.make(`${threadId}:request-event`),
-          type: "runtime-request.updated",
-          threadId,
-          nodeId,
-          occurredAt: now,
-          payload: {
-            id: requestId,
-            nodeId,
-            providerTurnId: null,
-            nativeRequestRef: null,
-            kind: "user_input",
-            status: "pending",
-            responseCapability,
-            createdAt: now,
-            resolvedAt: null,
-          },
-        },
-        {
-          id: EventId.make(`${threadId}:item-event`),
-          type: "turn-item.updated",
-          threadId,
-          nodeId,
-          occurredAt: now,
-          payload: {
-            id: itemId,
-            type: "user_input_request",
-            threadId,
-            runId,
-            nodeId,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 0,
-            status: "waiting",
-            title: null,
-            startedAt: now,
-            completedAt: null,
-            updatedAt: now,
-            requestId,
-            questions: [
-              { id: "color", header: "Color", question: "Which color?", options: [] },
-              {
-                id: "sizes",
-                header: "Sizes",
-                question: "Which sizes?",
-                options: [],
-                multiSelect: true,
-              },
-              {
-                id: "note",
-                header: "Note",
-                question: "Anything else?",
-                options: [],
-                required: false,
-              },
-            ],
-          },
-        },
-      ],
-    });
-    return { requestId, nodeId, itemId };
-  });
-
   it.effect("answers an async question after its provider exits and commits the answer once", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3896,6 +3900,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         status: "completed" | "failed",
         revision = "",
         patch: Partial<OrchestrationV2Run> = {},
+        failureClass: "provider_error" | "usage_limit" = "provider_error",
       ) =>
         Effect.gen(function* () {
           const run = yield* runFor(key);
@@ -3930,7 +3935,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                         completedAt: now,
                         updatedAt: now,
                         failure: {
-                          class: "provider_error" as const,
+                          class: failureClass,
                           message: "Provider failed.",
                           code: "provider_failed",
                           retryable: null,
@@ -3969,6 +3974,361 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
       return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
     });
+
+  // Restarts with an open live question card, so recovery turns it into a message card.
+  type AnswerSender =
+    | "web"
+    | "mobile"
+    | "an agent's tool"
+    | "a delegated child's tool"
+    | "an MCP client's tool"
+    | "an agent's session"
+    | "an unknown session"
+    | "a CLI-paired session"
+    | "nobody known";
+
+  const restartWithOpenCard = (threadId: ThreadId, held: ReadonlyArray<"person" | "agent">) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const queue = yield* queueTestThread(threadId);
+      yield* queue.send("asking", "user", true);
+      const asking = yield* queue.runFor("asking");
+      const startedAt = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:running`),
+            type: "run.updated",
+            threadId,
+            runId: asking.id,
+            occurredAt: startedAt,
+            payload: { ...asking, status: "running", startedAt },
+          },
+        ],
+      });
+      const { requestId } = yield* seedPendingQuestion(threadId, asking.id, {
+        type: "live",
+        providerSessionId: ProviderSessionId.make(`${threadId}:session`),
+      });
+      for (const key of held) yield* queue.send(key, key === "person" ? "user" : "agent", false);
+      const restart = Effect.gen(function* () {
+        yield* TestClock.adjust("1 second");
+        yield* recovery.reconcile("startup");
+        yield* orchestrator.resumeQueuedRuns;
+      });
+      yield* restart;
+      const answerId = MessageId.make(`async-answer:${requestId}`);
+      // Stamped as the transports stamp it: ws.ts for a person, the MCP tool for an agent.
+      const answer = (
+        commandId: string,
+        {
+          color = "Blue",
+          from = "web",
+        }: { readonly color?: string; readonly from?: AnswerSender } = {},
+      ) => {
+        const toolAuthKind =
+          from === "an agent's tool"
+            ? "agentThread"
+            : from === "a delegated child's tool"
+              ? "delegatedChild"
+              : from === "an MCP client's tool"
+                ? "mcpClient"
+                : undefined;
+        const agentTool = toolAuthKind !== undefined;
+        const dispatched = orchestrator.dispatch(
+          ThreadManagementService.withCreationProvenance(
+            {
+              type: "runtime-request.respond",
+              commandId: CommandId.make(`${threadId}:${commandId}`),
+              threadId,
+              requestId,
+              answers: { color, sizes: [], note: "" },
+            },
+            {
+              createdBy: agentTool ? "agent" : "user",
+              creationSource: agentTool ? "mcp" : from === "mobile" ? "mobile" : "web",
+            },
+          ),
+        );
+        if (from === "nobody known") return dispatched;
+        return dispatched.pipe(
+          Effect.provideService(AnsweringClient, {
+            sessionId: `${threadId}:client`,
+            ...(toolAuthKind !== undefined
+              ? { authKind: toolAuthKind, threadId, agentOriginated: true }
+              : from === "an agent's session"
+                ? { authKind: "agentToken", agentOriginated: true }
+                : from === "an unknown session"
+                  ? { authKind: "unknown", agentOriginated: null }
+                  : from === "a CLI-paired session"
+                    ? { authKind: "cliPairing", agentOriginated: null }
+                    : { authKind: "ownerUi", agentOriginated: false }),
+          }),
+        );
+      };
+      const answerState = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) => {
+        const run = runs.find((candidate) => candidate.userMessageId === answerId);
+        return [run?.status, run?.queueHeld === true];
+      });
+      // The held runs' keys in delivery order.
+      const heldKeys = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+        runs
+          .filter((run) => run.status === "queued" && run.queueHeld === true)
+          .toSorted((left, right) => (left.queuePosition ?? 0) - (right.queuePosition ?? 0))
+          .map((run) => run.userMessageId.replace(`${threadId}:message:`, "")),
+      );
+      return { ...queue, restart, requestId, answerId, answer, answerState, heldKeys };
+    });
+
+  it.effect.each([
+    "alone",
+    "behind other held runs",
+    "while a later turn is starting",
+    "and survives a restart before its turn starts",
+    "with nothing else held, and survives a restart before its turn starts",
+    "queued behind a later turn that a second restart cuts",
+  ] as const)("starts the answer to a card that survived a restart, %s", (mode) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(`restart-card-answer-${mode.replaceAll(/[ ,]+/g, "-")}`);
+      const held =
+        mode === "alone" || mode.startsWith("with nothing else held")
+          ? []
+          : (["person", "agent"] as const);
+      const card = yield* restartWithOpenCard(threadId, held);
+      const busy =
+        mode === "while a later turn is starting" ||
+        mode === "queued behind a later turn that a second restart cuts";
+      if (busy) yield* card.send("later", "agent", true);
+      yield* card.answer("answer");
+      if (busy) assert.deepEqual(yield* card.answerState, ["queued", false]);
+      if (mode.includes("restart")) yield* card.restart;
+      assert.deepEqual(
+        yield* card.answerState,
+        mode === "while a later turn is starting" ? ["queued", false] : ["starting", false],
+      );
+      assert.deepEqual(yield* card.heldKeys, [...held]);
+      const { messages, runs } = yield* orchestrator.getThreadProjection(threadId);
+      const message = messages.find((candidate) => candidate.id === card.answerId);
+      assert.deepEqual(
+        [message?.id, message?.createdBy, message?.creationSource],
+        [MessageId.make(`async-answer:${card.requestId}`), "user", "server"],
+      );
+      assert.lengthOf(
+        runs.filter((run) => run.userMessageId === card.answerId),
+        1,
+      );
+    }),
+  );
+
+  const senderThread = (name: string, from: AnswerSender) =>
+    ThreadId.make(`${name}-${from.replaceAll(/[ ']+/g, "-")}`);
+
+  // Most live sessions carry no agent flag either way, so only a known agent is left out.
+  const unflagged = ["an unknown session", "a CLI-paired session"] as const;
+
+  it.effect.each(unflagged)("starts an answer from %s past held messages", (from) =>
+    Effect.gen(function* () {
+      const card = yield* restartWithOpenCard(senderThread("restart-card-behind", from), [
+        "person",
+      ]);
+      yield* card.send("later", "agent", true);
+      yield* card.answer("answer", { from });
+      assert.deepEqual(yield* card.answerState, ["queued", false]);
+    }),
+  );
+
+  it.effect.each(unflagged)("starts an answer from %s after a second restart", (from) =>
+    Effect.gen(function* () {
+      const card = yield* restartWithOpenCard(senderThread("restart-card-second", from), []);
+      yield* card.answer("answer", { from });
+      yield* card.restart;
+      assert.deepEqual(yield* card.answerState, ["starting", false]);
+    }),
+  );
+
+  const agentOrNobody = [
+    "an agent's tool",
+    "a delegated child's tool",
+    "an MCP client's tool",
+    "an agent's session",
+    "nobody known",
+  ] as const;
+  const storedResponder: Record<(typeof agentOrNobody)[number], ReadonlyArray<unknown>> = {
+    "an agent's tool": ["agentThread", true],
+    "a delegated child's tool": ["delegatedChild", true],
+    "an MCP client's tool": ["mcpClient", true],
+    "an agent's session": ["agentToken", true],
+    "nobody known": [undefined, undefined],
+  };
+  it.effect.each(agentOrNobody)("holds an answer from %s behind held messages", (from) =>
+    Effect.gen(function* () {
+      const card = yield* restartWithOpenCard(senderThread("restart-card-behind", from), [
+        "person",
+      ]);
+      yield* card.send("later", "agent", true);
+      yield* card.answer("answer", { from });
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
+      yield* card.restart;
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
+    }),
+  );
+
+  it.effect.each(agentOrNobody)("holds an answer from %s after a second restart", (from) =>
+    Effect.gen(function* () {
+      const card = yield* restartWithOpenCard(senderThread("restart-card-second", from), []);
+      yield* card.answer("answer", { from });
+      assert.deepEqual(yield* card.answerState, ["starting", false]);
+      yield* card.restart;
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { runtimeRequests } = yield* orchestrator.getThreadProjection(
+        senderThread("restart-card-second", from),
+      );
+      const responder = runtimeRequests.find((request) => request.id === card.requestId)
+        ?.answerProvenance?.responder;
+      assert.deepEqual([responder?.authKind, responder?.agentOriginated], storedResponder[from]);
+    }),
+  );
+
+  it.effect("delivers a restarted card's answer once when it is submitted twice and at once", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("restart-card-answer-twice");
+      const card = yield* restartWithOpenCard(threadId, ["person"]);
+      const attempts = yield* Effect.all(
+        [
+          card.answer("web").pipe(Effect.exit),
+          card.answer("mobile", { color: "Red", from: "mobile" }).pipe(Effect.exit),
+        ],
+        { concurrency: "unbounded" },
+      );
+      assert.lengthOf(attempts.filter(Exit.isSuccess), 1);
+      // The winner's retry replays its receipt; a third client is told the card is resolved.
+      yield* Exit.isSuccess(attempts[0])
+        ? card.answer("web")
+        : card.answer("mobile", { color: "Red", from: "mobile" });
+      assert.isTrue(Exit.isFailure(yield* card.answer("late").pipe(Effect.exit)));
+      const { messages, runs } = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(
+        messages.filter((message) => message.id === card.answerId),
+        1,
+      );
+      assert.lengthOf(
+        runs.filter((run) => run.userMessageId === card.answerId),
+        1,
+      );
+    }),
+  );
+
+  it.effect("holds server and agent messages after a restart, even one named like an answer", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("restart-card-answer-lookalike");
+      const card = yield* restartWithOpenCard(threadId, ["person"]);
+      yield* card.send("later", "agent", true);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "server",
+        commandId: CommandId.make(`${threadId}:lookalike`),
+        threadId,
+        messageId: MessageId.make(`async-answer:${card.requestId}-lookalike`),
+        text: "Which color?\nBlue",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "queue_after_active" },
+      });
+      yield* card.send("agent", "agent", false);
+      const expected = ["person", `async-answer:${card.requestId}-lookalike`, "agent"];
+      assert.deepEqual(yield* card.heldKeys, expected);
+      yield* card.restart;
+      assert.deepEqual(yield* card.heldKeys, expected);
+    }),
+  );
+
+  it.effect("keeps a restarted card's queued answer held once the person stops the thread", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("restart-card-answer-stopped");
+      const card = yield* restartWithOpenCard(threadId, ["person"]);
+      yield* card.send("later", "agent", true);
+      yield* card.answer("answer");
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make(`${threadId}:stop`),
+        threadId,
+        runId: (yield* card.runFor("later")).id,
+        holdQueue: true,
+      });
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
+      yield* card.restart;
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
+    }),
+  );
+
+  it.effect("holds a restarted card's queued answer when the turn ahead of it fails", () =>
+    Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("restart-card-answer-failed-turn");
+      const card = yield* restartWithOpenCard(threadId, []);
+      yield* card.send("later", "agent", true);
+      yield* card.answer("answer");
+      const held = yield* eventSink
+        .stream({ threadId, afterSequence: 0, eventType: "run.updated" })
+        .pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" &&
+              stored.event.payload.userMessageId === card.answerId &&
+              stored.event.payload.queueHeld === true,
+          ),
+          Stream.runHead,
+          Effect.forkScoped,
+        );
+      yield* card.end("later", "failed");
+      yield* Fiber.join(held);
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
+    }),
+  );
+
+  it.effect("waits to start a restarted card's answer while the provider is over its limit", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("restart-card-answer-usage-limit");
+      const card = yield* restartWithOpenCard(threadId, []);
+      const witness = yield* queueTestThread(ThreadId.make(`${threadId}-witness`));
+      yield* card.send("later", "agent", true);
+      yield* card.answer("answer");
+      yield* witness.send("active", "agent", true);
+      yield* witness.send("queued", "agent", false);
+      yield* card.end("later", "failed", "", {}, "usage_limit");
+      // One listener handles every thread's run endings in order, so the witness starting
+      // means the limited turn's ending was handled too.
+      yield* witness.end("active", "completed");
+      assert.equal(yield* Queue.take(witness.startedRunIds), (yield* witness.runFor("queued")).id);
+      assert.equal((yield* card.answerState)[0], "queued");
+    }),
+  );
+
+  // As without a restart: a message card does not block the thread, so another open one does not
+  // hold this answer back.
+  it.effect("starts a restarted card's answer while another message card is still open", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("restart-card-answer-second-card");
+      const card = yield* restartWithOpenCard(threadId, []);
+      const other = yield* seedPendingQuestion(threadId, null, { type: "message" }, "-other");
+      yield* card.answer("answer");
+      assert.deepEqual(yield* card.answerState, ["starting", false]);
+      const { runtimeRequests } = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        runtimeRequests.find((request) => request.id === other.requestId)?.status,
+        "pending",
+      );
+    }),
+  );
 
   it.effect("keeps held agent messages while the thread's worktree setup is unresolved", () =>
     Effect.gen(function* () {

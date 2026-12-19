@@ -941,6 +941,12 @@ export const OrchestrationV2Run = Schema.Struct({
   queueHeld: Schema.optional(Schema.Boolean),
   /** The sender asked for a separate turn; it is not an ordering barrier for a later auto send. */
   explicitQueue: Schema.optional(Schema.Literal(true)),
+  /**
+   * The question card this run's message answers, which lets it past held messages. Set only by the
+   * server's answer handler, for a web or mobile answer from a client session not known to be an
+   * agent's. It decides queue order only and is not proof that a person authorized anything.
+   */
+  answersRuntimeRequestId: Schema.optional(RuntimeRequestId),
   steerWhenReadyRunId: Schema.optional(RunId),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),

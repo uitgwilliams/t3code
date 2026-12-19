@@ -5,6 +5,7 @@ import {
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
   type RunAttemptId,
+  type RunId,
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -584,6 +585,26 @@ export const make = Effect.gen(function* () {
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
+      // A person's answer to a card stays due to start unless they stopped it.
+      const answerRunIds = new Set<RunId>();
+      for (const run of heldRuns) {
+        if (run.answersRuntimeRequestId === undefined || run.queueHeld === true) continue;
+        const stopped = yield* restartStopRequested(
+          projections.getThreadRecords,
+          projection.thread,
+          run,
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderRuntimeRecoveryError({
+                operation: "read-projections",
+                threadId: projection.thread.id,
+                cause,
+              }),
+          ),
+        );
+        if (!stopped) answerRunIds.add(run.id);
+      }
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
@@ -600,7 +621,7 @@ export const make = Effect.gen(function* () {
           payload: {
             ...run,
             status: "queued",
-            queueHeld: true,
+            queueHeld: !answerRunIds.has(run.id),
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });

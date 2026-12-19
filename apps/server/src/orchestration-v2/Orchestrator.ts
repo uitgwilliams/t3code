@@ -8579,6 +8579,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     notificationOwner?: NodeId,
     directOwnerProvenance?: DirectOwnerProvenance,
+    answeredRequestId?: RuntimeRequestId,
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
     const keepRunIds = [
@@ -9631,6 +9632,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.createdBy === "agent" &&
         command.creationSource === "provider" &&
         !(yield* stopReachedRun(command, command.threadId, activeRun.id));
+      // A card answer from a client app gets its own turn past held messages, unless Stop is in progress.
+      const answerSkipsHold =
+        !worktreeSetupUnresolved &&
+        answeredRequestId !== undefined &&
+        (activeRun === undefined ||
+          !(yield* stopReachedRun(command, command.threadId, activeRun.id)));
       let steerFollowUpQueuePosition: number | undefined;
       if (command.steerFollowUpAfterRunOrdinal !== undefined) {
         const afterRunOrdinal = command.steerFollowUpAfterRunOrdinal;
@@ -9676,6 +9683,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (heldRunsToRelease.length === 0 &&
           queueIsHeld &&
           !wakeSkipsHold &&
+          !answerSkipsHold &&
           queuedRunStop?.skipsHeldQueue !== true)
           ? { queueHeld: true }
           : {}),
@@ -9695,6 +9703,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         checkpointId: null,
         contextHandoffId: null,
         ...(command.sourcePlanRef === undefined ? {} : { sourcePlanRef: command.sourcePlanRef }),
+        ...(answeredRequestId === undefined ? {} : { answersRuntimeRequestId: answeredRequestId }),
         ...(command.restartContinuationOfRunId === undefined
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
@@ -10129,6 +10138,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         checkpointId: null,
         contextHandoffId: legacyImportHandoff?.id ?? null,
         ...(command.sourcePlanRef === undefined ? {} : { sourcePlanRef: command.sourcePlanRef }),
+        ...(answeredRequestId === undefined ? {} : { answersRuntimeRequestId: answeredRequestId }),
         ...(command.restartContinuationOfRunId === undefined
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
@@ -13906,7 +13916,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           creationSource: "server" as const,
           dispatchMode,
         };
-        yield* dispatchMessage(answer, events, effects);
+        // Queue order only, not proof a person authorized anything: a web or mobile answer from a
+        // session not known to be an agent's. creationSource alone is the client's word.
+        const answeredFromClientApp =
+          command.createdBy === "user" &&
+          (command.creationSource === "web" || command.creationSource === "mobile") &&
+          responder !== undefined &&
+          responder.agentOriginated !== true;
+        yield* dispatchMessage(
+          answer,
+          events,
+          effects,
+          undefined,
+          undefined,
+          answeredFromClientApp ? command.requestId : undefined,
+        );
         return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
       }
       if (providerSessionId === null) return;

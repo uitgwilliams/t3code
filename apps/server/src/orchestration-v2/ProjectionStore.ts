@@ -1211,6 +1211,9 @@ function preserveRunRecordedFields(
     ...(next.explicitQueue === undefined && current.explicitQueue !== undefined
       ? { explicitQueue: current.explicitQueue }
       : {}),
+    ...(next.answersRuntimeRequestId === undefined && current.answersRuntimeRequestId !== undefined
+      ? { answersRuntimeRequestId: current.answersRuntimeRequestId }
+      : {}),
     // Only a submission sets the output; a lifecycle write carries it as it was when read.
     ...(current.output !== undefined ? { output: current.output } : {}),
   };
