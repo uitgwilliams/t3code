@@ -47,6 +47,7 @@ import * as EventStore from "./EventStore.ts";
 import * as NativeRequestReservation from "./NativeRequestReservation.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import * as RunEndNodes from "./RunEndNodes.ts";
 import * as SwitchFence from "./SwitchFence.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import type { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
@@ -606,6 +607,21 @@ const layerBase: Layer.Layer<
         return yield* runOutcomes.prepare(storedEvents);
       });
 
+    // Every write that can end a run goes through here, so its nodes end in the same transaction.
+    // The enclosing write or commit span already traces it.
+    const appendAndApply = Effect.fnUntraced(function* (
+      input: Parameters<EventStore.EventStoreV2["Service"]["append"]>[0],
+    ) {
+      const events = yield* RunEndNodes.withoutRevivedNodes(sql, input.events);
+      const stored = yield* eventStore.append({ ...input, events });
+      const outcomes = yield* applyStoredEvents(stored);
+      const endings = yield* RunEndNodes.nodeEndings(sql, stored);
+      if (endings.length === 0) return { storedEvents: stored, outcomes };
+      const ended = yield* eventStore.append({ ...input, events: endings });
+      yield* applyStoredEvents(ended);
+      return { storedEvents: [...stored, ...ended], outcomes };
+    });
+
     // The enclosing write or commit span already traces this per-event projection merge.
     const updateDelegatedCompletionOnly = Effect.fnUntraced(function* (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
@@ -671,11 +687,10 @@ const layerBase: Layer.Layer<
               : events,
             input.moveTurnItemToEnd,
           );
-          const committed = yield* eventStore.append({
+          const { storedEvents: committed, outcomes } = yield* appendAndApply({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
           });
-          const outcomes = yield* applyStoredEvents(committed);
           yield* effectOutbox.enqueue(input.effects);
           return { committed, outcomes };
         }).pipe(Effect.withTracerEnabled(false)),
@@ -749,11 +764,10 @@ const layerBase: Layer.Layer<
                 ? yield* guardUserInputCancellations(input.events)
                 : input.events,
             );
-            const storedEvents = yield* eventStore.append({
+            const { storedEvents, outcomes } = yield* appendAndApply({
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               events: normalized,
             });
-            const outcomes = yield* applyStoredEvents(storedEvents);
             yield* effectOutbox.enqueue(input.effects ?? []);
             return { committed: true as const, storedEvents, outcomes };
           }),
@@ -815,11 +829,10 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
           );
-          const storedEvents = yield* eventStore.append({
+          const { storedEvents, outcomes } = yield* appendAndApply({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
           });
-          const outcomes = yield* applyStoredEvents(storedEvents);
           return { committed: true as const, storedEvents, outcomes };
         }),
         (result) =>
@@ -847,8 +860,7 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(events);
-          const storedEvents = yield* eventStore.append({ events: normalized });
-          const outcomes = yield* applyStoredEvents(storedEvents);
+          const { storedEvents, outcomes } = yield* appendAndApply({ events: normalized });
           return { committed: true as const, storedEvents, outcomes };
         }),
         (result) =>
@@ -1108,7 +1120,7 @@ const layerBase: Layer.Layer<
               ? events
               : yield* updateDelegatedCompletionOnly(events, (id) => id === runId),
           );
-          const storedEvents = yield* eventStore.append({
+          const { storedEvents, outcomes } = yield* appendAndApply({
             commandId: input.commandId,
             events: normalized,
           });
@@ -1123,7 +1135,6 @@ const layerBase: Layer.Layer<
               new Error(`Command ${input.commandId} produced no orchestration events.`),
             );
           }
-          const outcomes = yield* applyStoredEvents(storedEvents);
           if (input.sendMessageId !== undefined) {
             const message = storedEvents.find(
               ({ event }) =>
