@@ -941,6 +941,11 @@ export const OrchestrationV2Run = Schema.Struct({
   queueHeld: Schema.optional(Schema.Boolean),
   /** The sender asked for a separate turn; it is not an ordering barrier for a later auto send. */
   explicitQueue: Schema.optional(Schema.Literal(true)),
+  /**
+   * The question card this run's message answers. Only the server's answer handler sets it, so a
+   * restart or a held queue can tell a person's answer from a message that only looks like one.
+   */
+  answersRuntimeRequestId: Schema.optional(RuntimeRequestId),
   steerWhenReadyRunId: Schema.optional(RunId),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
