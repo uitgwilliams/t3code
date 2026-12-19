@@ -1,4 +1,5 @@
 import { useGT } from "gt-react";
+import { localSidebarRowLayoutSetAt } from "../../hooks/useDefaultTheme";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 import {
   moveSidebarRowToken,
@@ -38,6 +39,7 @@ export function SidebarRowLayoutRow() {
                 moveSidebarRowToken(layout, token.key, line, layout[line].length),
                 WEB_DEFAULT_CARD_STORED_LAYOUT,
               ),
+              sidebarRowLayoutSetAt: localSidebarRowLayoutSetAt(),
             });
           }}
         />

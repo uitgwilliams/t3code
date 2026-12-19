@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
@@ -236,6 +237,9 @@ export const ScheduledTaskRunStatus = Schema.Literals([
 ]);
 export type ScheduledTaskRunStatus = typeof ScheduledTaskRunStatus.Type;
 
+export const ScheduledTaskSendMode = Schema.Literals(["queue", "auto"]);
+export type ScheduledTaskSendMode = typeof ScheduledTaskSendMode.Type;
+
 export const ScheduledTaskWebhookEndpoint = Schema.Struct({
   path: TrimmedNonEmptyString,
   url: Schema.NullOr(TrimmedNonEmptyString),
@@ -278,6 +282,13 @@ export const ScheduledTaskModelRouteHoldReason = Schema.Literals([
 ]);
 export type ScheduledTaskModelRouteHoldReason = typeof ScheduledTaskModelRouteHoldReason.Type;
 
+/** The mode a run sends with. Only a continuing conversation has a turn to join; the rest queue. */
+export function scheduledTaskEffectiveSendMode(
+  task: Pick<ScheduledTask, "threadId" | "threadMode" | "sendMode">,
+): ScheduledTaskSendMode {
+  return scheduledTaskThreadMode(task) === "continue" ? task.sendMode : "queue";
+}
+
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
   title: TrimmedNonEmptyString,
@@ -287,6 +298,10 @@ export const ScheduledTask = Schema.Struct({
   projectId: ProjectId,
   threadId: Schema.NullOr(ThreadId),
   threadMode: Schema.optional(ScheduledTaskThreadMode),
+  // Older servers omit it; they always queue.
+  sendMode: ScheduledTaskSendMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("queue" as const)),
+  ),
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
   modelSelection: ModelSelection,
   modelRoute: Schema.optional(Schema.NullOr(ScheduledTaskModelRoute)),
@@ -303,6 +318,10 @@ export const ScheduledTask = Schema.Struct({
   lastRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
   lastRunError: Schema.NullOr(Schema.String),
+  /** The last run's message still waits in the thread queue, so the agent has not read it. */
+  lastRunQueued: Schema.optional(Schema.Boolean),
+  /** The last run was sent and its turn has not ended, so its status is not final yet. */
+  lastRunInProgress: Schema.optional(Schema.Boolean),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   /** Shell command run before each scheduled run; the run starts only if it exits 0. */
   gateScript: Schema.optional(TrimmedNonEmptyString),
@@ -311,6 +330,18 @@ export const ScheduledTask = Schema.Struct({
   blockedByPolicy: Schema.optionalKey(Schema.String),
 });
 export type ScheduledTask = typeof ScheduledTask.Type;
+
+/** The last run's status, or `queued` while its accepted message still waits behind a turn. */
+export const reportedScheduledRunStatus = (
+  task: Pick<ScheduledTask, "lastRunStatus" | "lastRunQueued" | "lastRunInProgress">,
+): ScheduledTaskRunStatus | "queued" =>
+  task.lastRunStatus !== "succeeded"
+    ? task.lastRunStatus
+    : task.lastRunQueued === true
+      ? "queued"
+      : task.lastRunInProgress === true
+        ? "running"
+        : "succeeded";
 
 export const ScheduledTaskListInput = Schema.Struct({});
 export type ScheduledTaskListInput = typeof ScheduledTaskListInput.Type;
@@ -340,6 +371,7 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   unbindThread: Schema.optional(Schema.Boolean),
   /** Omitted: keep the stored mode, or derive it from `threadId` for a new or rebound task. */
   threadMode: Schema.optional(ScheduledTaskThreadMode),
+  sendMode: Schema.optional(ScheduledTaskSendMode),
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
   modelSelection: ModelSelection,
   /** Omitted keeps the stored route; `null` clears it. */

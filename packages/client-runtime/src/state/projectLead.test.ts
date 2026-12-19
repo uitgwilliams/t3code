@@ -25,7 +25,7 @@ import {
   workerDelegationParentRef,
 } from "./projectLead.ts";
 
-import { buildThreadListV2Items, buildThreadListV2ListItems } from "./threadListV2.ts";
+import { buildThreadListItems, buildThreadListRowItems } from "./threadList.ts";
 
 const envId = EnvironmentId.make("env-local");
 const remoteEnvId = EnvironmentId.make("env-remote");
@@ -85,21 +85,21 @@ describe("projectLead", () => {
       pinOrderKey: "a",
     };
     const render = (desk: typeof oldDesk) => {
-      const layout = buildThreadListV2Items({
+      const layout = buildThreadListItems({
         threads: [pinned, lead, newDesk, oldDesk],
         projects: [project, { ...deskProject, leadThreadId: desk.id }],
         environmentId: envId,
         searchQuery: "",
         now: "2026-11-30T19:12:00.000Z",
       });
-      return buildThreadListV2ListItems({
+      return buildThreadListRowItems({
         items: layout.items,
         pendingTasks: [],
         showPinnedSections: true,
-      }).map((row) => (row.type === "v2-thread" ? row.item.thread.id : row.key));
+      }).map((row) => (row.type === "list-thread" ? row.item.thread.id : row.key));
     };
-    expect(render(oldDesk)).toEqual([oldDesk.id, lead.id, "v2-pinned", pinned.id, newDesk.id]);
-    expect(render(newDesk)).toEqual([newDesk.id, lead.id, "v2-pinned", pinned.id, oldDesk.id]);
+    expect(render(oldDesk)).toEqual([oldDesk.id, lead.id, "list-pinned", pinned.id, newDesk.id]);
+    expect(render(newDesk)).toEqual([newDesk.id, lead.id, "list-pinned", pinned.id, oldDesk.id]);
   });
 
   it("carries createdBy onto presented thread shells", () => {

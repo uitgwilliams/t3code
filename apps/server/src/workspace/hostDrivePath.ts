@@ -70,3 +70,12 @@ export const toHostDrivePath = Effect.fnUntraced(function* (requestedPath: strin
   }
   return requestedPath;
 });
+
+// Whether `toHostDrivePath` can reach a drive path's file: on Linux, only when its translator
+// maps a drive root, whatever the kernel calls itself.
+export const opensWindowsDrivePaths = Effect.fn("opensWindowsDrivePaths")(function* () {
+  const platform = yield* HostProcess.Platform;
+  if (platform === "win32") return true;
+  if (platform !== "linux") return false;
+  return (yield* toHostDrivePath("C:\\")).startsWith("/");
+});

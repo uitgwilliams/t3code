@@ -40,7 +40,7 @@ import * as Tracer from "effect/Tracer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 
-import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
@@ -53,7 +53,7 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import { continueRestartedRun } from "../orchestration-v2/RestartContinuation.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -1064,7 +1064,7 @@ it.effect.each([
           expect(stored?.runCount).toBe(1);
           const next =
             type === "interval"
-              ? dueMillis + (blocked === "edit" ? 0 : delay) + 60_000
+              ? dueMillis + (blocked === "edit" ? 0 : Math.floor(delay / 60_000) * 60_000) + 60_000
               : type === "fixed_time"
                 ? DateTime.toEpochMillis(DateTime.add(dueAt, { days: 1 }))
                 : null;
@@ -1182,10 +1182,10 @@ it.live.each([
       ({
         instanceId,
         driver: ProviderDriverKind.make(driver),
-        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
         planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
         openSession: () => Effect.die("Tests here do not start provider turns"),
-      }) as ProviderAdapter.ProviderAdapterV2["Service"];
+      }) as ProviderAdapter.ProviderAdapter["Service"];
 
     const layerDatabase = SqlitePersistence.layerMemory;
     const settingsLayer = ServerSettings.layerTest({
@@ -1690,10 +1690,10 @@ it.live(
         ({
           instanceId,
           driver: ProviderDriverKind.make(driver),
-          getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
           planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
           openSession: () => Effect.die("Tests here do not start provider turns"),
-        }) as ProviderAdapter.ProviderAdapterV2["Service"];
+        }) as ProviderAdapter.ProviderAdapter["Service"];
 
       let callCount = 0;
       const switchingSpawner = Layer.succeed(
@@ -2101,26 +2101,26 @@ it.live(
   () =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("model-route-steer");
-      const claudeEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
-      const codexEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const claudeEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+      const codexEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
 
       const makeAdapter = (
         instanceId: ProviderInstanceId,
         driverName: string,
-        events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>,
-      ): ProviderAdapter.ProviderAdapterV2["Service"] => {
+        events: Queue.Queue<ProviderAdapter.ProviderAdapterEvent>,
+      ): ProviderAdapter.ProviderAdapter["Service"] => {
         const driver = ProviderDriverKind.make(driverName);
         const startedTurns = new Map<
           ProviderTurnId,
           Extract<
-            ProviderAdapter.ProviderAdapterV2Event,
+            ProviderAdapter.ProviderAdapterEvent,
             { readonly type: "provider_turn.updated" }
           >["providerTurn"]
         >();
         const capabilities = {
-          ...CodexProviderCapabilitiesV2,
+          ...CodexProviderCapabilities,
           turns: {
-            ...CodexProviderCapabilitiesV2.turns,
+            ...CodexProviderCapabilities.turns,
             supportsActiveSteering: true,
           },
         };
@@ -2521,24 +2521,24 @@ it.live(
   () =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("model-route-steer-decline");
-      const claudeEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const claudeEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
       const startedTurns = new Map<
         ProviderTurnId,
         Extract<
-          ProviderAdapter.ProviderAdapterV2Event,
+          ProviderAdapter.ProviderAdapterEvent,
           { readonly type: "provider_turn.updated" }
         >["providerTurn"]
       >();
       let steerOutcome: "decline" | "turn_completed" = "decline";
 
-      const claudeAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+      const claudeAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
         instanceId: claudeInstanceId,
         driver: ProviderDriverKind.make("claudeAgent"),
         getCapabilities: () =>
           Effect.succeed({
-            ...CodexProviderCapabilitiesV2,
+            ...CodexProviderCapabilities,
             turns: {
-              ...CodexProviderCapabilitiesV2.turns,
+              ...CodexProviderCapabilities.turns,
               supportsActiveSteering: true,
             },
           }),
@@ -2559,9 +2559,9 @@ it.live(
                 cwd,
                 model: storedSelection.model,
                 capabilities: {
-                  ...CodexProviderCapabilitiesV2,
+                  ...CodexProviderCapabilities,
                   turns: {
-                    ...CodexProviderCapabilitiesV2.turns,
+                    ...CodexProviderCapabilities.turns,
                     supportsActiveSteering: true,
                   },
                 },
@@ -2881,10 +2881,10 @@ it.live(
       const makeStubAdapter = (
         instanceId: ProviderInstanceId,
         driverName: "claudeAgent" | "codex",
-      ): ProviderAdapter.ProviderAdapterV2["Service"] => ({
+      ): ProviderAdapter.ProviderAdapter["Service"] => ({
         instanceId,
         driver: ProviderDriverKind.make(driverName),
-        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
         planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
         openSession: () => Effect.die("openSession should not run"),
       });

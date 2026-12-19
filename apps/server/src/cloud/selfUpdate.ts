@@ -78,47 +78,48 @@ export class ServerSelfUpdate extends Context.Service<
  * updates can go. The boot service says so through its IPC context. The SSH launcher and the
  * install script's `t3` start this home's pinned runtime directly, without one.
  */
-export const pruneRuntimesOnStart = Effect.fn("cloud.server_self_update.prune_on_start")(
-  function* (input: {
-    readonly baseDir: string;
-    readonly managed: boolean;
-    readonly keepVersion?: string;
-  }) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const platform = yield* HostProcess.Platform;
-    const executablePath = yield* HostProcess.ExecutablePath;
-    const { entryPath } = pinnedRuntimePaths(path, input.baseDir, packageJson.version, platform);
-    // The executable path is resolved, so it names the real path of a symlinked T3 home.
-    const realEntryPath = yield* fs.realPath(entryPath).pipe(Effect.orElseSucceed(() => entryPath));
-    if (!input.managed && executablePath !== entryPath && executablePath !== realEntryPath) {
-      return [];
-    }
-    const unitPath = yield* bootServiceUnitPath();
-    // A stopped service's unit still names the launcher runtime it will start.
-    const unit =
-      unitPath === undefined
-        ? Option.none<string>()
-        : yield* fs.readFile(unitPath).pipe(Effect.map(decodeServiceUnit), Effect.option);
-    const program = Option.flatMapNullishOr(unit, bootServiceProgramOf);
-    // The unit may name it through another spelling of a symlinked T3 home.
-    const references = Option.isNone(program)
-      ? []
-      : [
-          program.value,
-          yield* fs.realPath(program.value).pipe(Effect.orElseSucceed(() => program.value)),
-        ];
-    const removed = yield* prunePinnedRuntimes({
-      baseDir: input.baseDir,
-      keep: [packageJson.version, ...(input.keepVersion === undefined ? [] : [input.keepVersion])],
-      references,
-    });
-    if (removed.length > 0) {
-      yield* Effect.logInfo("Removed unused t3 runtimes.", { versions: removed });
-    }
-    return removed;
-  },
-);
+export const pruneRuntimes = Effect.fn("cloud.server_self_update.prune")(function* (input: {
+  readonly baseDir: string;
+  readonly managed: boolean;
+  readonly staged?: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const executablePath = yield* HostProcess.ExecutablePath;
+  const { entryPath } = pinnedRuntimePaths(path, input.baseDir, packageJson.version, platform);
+  // The executable path is resolved, so it names the real path of a symlinked T3 home.
+  const realEntryPath = yield* fs.realPath(entryPath).pipe(Effect.orElseSucceed(() => entryPath));
+  if (!input.managed && executablePath !== entryPath && executablePath !== realEntryPath) {
+    return [];
+  }
+  const unitPath = yield* bootServiceUnitPath();
+  // A stopped service's unit still names the launcher runtime it will start.
+  const unit =
+    unitPath === undefined
+      ? Option.none<string>()
+      : yield* fs.readFile(unitPath).pipe(Effect.map(decodeServiceUnit), Effect.option);
+  const program = Option.flatMapNullishOr(unit, bootServiceProgramOf);
+  // The unit may name it through another spelling of a symlinked T3 home.
+  const references = Option.isNone(program)
+    ? []
+    : [
+        program.value,
+        yield* fs.realPath(program.value).pipe(Effect.orElseSucceed(() => program.value)),
+      ];
+  const removed = yield* prunePinnedRuntimes({
+    baseDir: input.baseDir,
+    keep: input.staged === undefined ? [packageJson.version] : [packageJson.version, input.staged],
+    ...(input.managed && input.staged === undefined
+      ? { preserveUpdateFor: packageJson.version }
+      : {}),
+    references,
+  });
+  if (removed.length > 0) {
+    yield* Effect.logInfo("Removed unused t3 runtimes.", { versions: removed });
+  }
+  return removed;
+});
 
 /** The client checks this when planning; the host checks again because its database may have
  * moved on since (another client updated it). Stable and Nightly each build their own commits,
@@ -174,7 +175,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* (backgr
     | ((version: string) => Effect.Effect<boolean, ServerSelfUpdateError>)
     | undefined;
 
-  yield* pruneRuntimesOnStart({ baseDir: serverConfig.baseDir, managed: launcher.managed }).pipe(
+  yield* pruneRuntimes({ baseDir: serverConfig.baseDir, managed: launcher.managed }).pipe(
     Effect.forkScoped,
   );
 
@@ -278,12 +279,10 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* (backgr
       const unsafeCrossing = input.channel === undefined ? null : crossesTrackUnsafely(input);
       if (unsafeCrossing !== null) return yield* failWith(unsafeCrossing);
       if (desktopAppUpdate.available) {
-        return yield* desktopAppUpdate.run(
-          reportProgress,
-          input.channel === undefined
-            ? undefined
-            : { channel: input.channel, targetVersion: input.targetVersion },
-        );
+        return yield* desktopAppUpdate.run(reportProgress, {
+          targetVersion: input.targetVersion,
+          ...(input.channel === undefined ? {} : { channel: input.channel }),
+        });
       }
       return yield* failWith(
         "This server is managed by the T3 Code desktop app on its machine; update the desktop app to update it.",
@@ -416,7 +415,8 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* (backgr
   if (
     background !== undefined &&
     capability === "boot-service" &&
-    launcher.protocol !== undefined
+    launcher.protocol !== undefined &&
+    serverConfig.devUrl === undefined
   ) {
     const channel = cliReleaseChannelOf(packageJson.version);
     retryBackground = yield* startBackgroundStaging({
@@ -454,14 +454,14 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* (backgr
             }
           }),
         ),
-      prune: (keepVersion) =>
+      prune: (staged) =>
         admission.withPermit(
           Effect.gen(function* () {
             if (yield* Ref.get(inFlight)) return;
-            yield* pruneRuntimesOnStart({
+            yield* pruneRuntimes({
               baseDir: serverConfig.baseDir,
               managed: true,
-              ...(keepVersion === undefined ? {} : { keepVersion }),
+              ...(staged === undefined ? {} : { staged }),
             }).pipe(
               Effect.ignore({ log: true }),
               Effect.provideService(ProcessRunner.ProcessRunner, runner),

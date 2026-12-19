@@ -2,8 +2,7 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
 import { useEffect, useRef } from "react";
-import { msg } from "gt-react";
-import { m } from "../../i18n/messages";
+import { getMessages, msg } from "gt-react";
 import { create } from "zustand";
 
 import {
@@ -49,7 +48,10 @@ export function takePreparingComposerImages(
     images.map(
       (image) =>
         new Promise<PreparedSendImage>((resolve) => {
-          const timer = setTimeout(() => resolve({ error: m(msg("Upload timed out")) }), 60_000);
+          const timer = setTimeout(
+            () => void getMessages().then((m) => resolve({ error: m(msg("Upload timed out")) })),
+            60_000,
+          );
           submittedImages.set(image, (result) => {
             clearTimeout(timer);
             resolve(result);
@@ -237,8 +239,12 @@ const useHeldSendStore = create<{ readonly targetKeys: Readonly<Record<string, t
 }));
 let preparedImagesJoiningDraft = false;
 
-function invalidatePendingSubmit(targetKey: string) {
-  cancelGenerations.set(targetKey, (cancelGenerations.get(targetKey) ?? 0) + 1);
+export function composerAttachmentCancelGeneration(targetKey: string) {
+  return cancelGenerations.get(targetKey) ?? 0;
+}
+
+export function invalidatePendingSubmit(targetKey: string) {
+  cancelGenerations.set(targetKey, composerAttachmentCancelGeneration(targetKey) + 1);
   heldSends.get(targetKey)?.({ status: "cancelled" });
 }
 

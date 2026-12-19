@@ -210,7 +210,14 @@ it.each([
       .getByRole("option", { name: open ? /^General/ : /^New thread in General/ })
       .first();
     if (expected || palette.query()) await palette.click();
-    else await userEvent.keyboard("{Escape}");
+    else {
+      // In the project picker, the first Escape steps back to the root list.
+      if (open) {
+        await userEvent.keyboard("{Escape}");
+        await expect.element(dialog).toBeVisible();
+      }
+      await userEvent.keyboard("{Escape}");
+    }
     await expect.element(dialog).not.toBeInTheDocument();
     expectTarget(open ? "command palette project picker" : "command palette root action");
   }

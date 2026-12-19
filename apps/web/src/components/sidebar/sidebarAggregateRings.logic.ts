@@ -352,6 +352,7 @@ export function aggregateMemberState(
       return "waiting";
     case "approval":
     case "input":
+    case "action":
     case "request":
       return "needsInput";
     case "limited":
