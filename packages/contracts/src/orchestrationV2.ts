@@ -3848,6 +3848,8 @@ export type OrchestrationV2DomainEventJson = typeof OrchestrationV2DomainEventJs
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
+    shownDeskGeneration: Schema.optional(Schema.Json),
+    deskIntakeUnexpectedFields: Schema.optional(Schema.Json),
     commandId: CommandId,
     threadId: ThreadId,
     reason: Schema.optional(Schema.String),
@@ -4175,6 +4177,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("message.dispatch"),
+    shownDeskGeneration: Schema.optional(Schema.Json),
     notification: Schema.optional(OrchestrationV2Notification),
     /** Sends this pending guest message; the server uses the guest's text, not `text`. */
     guestMessageId: Schema.optional(GuestMessageId),
@@ -4264,6 +4267,8 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("run.interrupt"),
+    shownDeskGeneration: Schema.optional(Schema.Json),
+    deskIntakeUnexpectedFields: Schema.optional(Schema.Json),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
@@ -4297,12 +4302,15 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("queued-run.cancel"),
+    shownDeskGeneration: Schema.optional(Schema.Json),
+    deskIntakeUnexpectedFields: Schema.optional(Schema.Json),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
   }),
   Schema.Struct({
     type: Schema.Literal("queued-run.edit"),
+    shownDeskGeneration: Schema.optional(Schema.Json),
     modelSelection: Schema.optional(ModelSelection),
     context: Schema.optional(OrchestrationMessageContext),
     commandId: CommandId,
@@ -4314,6 +4322,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("runtime-request.respond"),
+    shownDeskGeneration: Schema.optional(Schema.Json),
     commandId: CommandId,
     threadId: ThreadId,
     requestId: RuntimeRequestId,
@@ -4328,6 +4337,8 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.user-input.dismiss"),
+    shownDeskGeneration: Schema.optional(Schema.Json),
+    deskIntakeUnexpectedFields: Schema.optional(Schema.Json),
     commandId: CommandId,
     threadId: ThreadId,
     requestId: RuntimeRequestId,

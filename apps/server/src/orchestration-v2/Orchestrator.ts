@@ -155,7 +155,9 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import type * as SqlClient from "effect/sql/SqlClient";
+import * as SqlClient from "effect/sql/SqlClient";
+import { DeskError } from "../desk/DeskError.ts";
+import { DeskDispatchCommitGuard } from "../desk/DeskFence.ts";
 
 import * as ProjectStore from "./ProjectStore.ts";
 import { redirectMessageId } from "./projectLeadRedirect.ts";
@@ -467,6 +469,7 @@ export class OrchestratorCommandIdConflictError extends Schema.TaggedError<Orche
 }
 
 export const OrchestratorV2Error = Schema.Union([
+  DeskError,
   OrchestratorDispatchError,
   OrchestratorThreadAlreadyExistsError,
   OrchestratorCommandRejectedError,
@@ -2121,6 +2124,7 @@ function canRouteProjectLeadMessage(thread: OrchestrationV2AppThread): boolean {
 }
 
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
+  const sql = yield* SqlClient.SqlClient;
   const checkpointService = yield* CheckpointServiceV2;
   const commandPolicy = yield* CommandPolicyV2;
   const contextHandoffService = yield* ContextHandoffServiceV2;
@@ -17254,7 +17258,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const enqueued = yield* Ref.get(interruptEffects);
         yield* Ref.update(events, (existing) => [...existing, ...written]);
         yield* Ref.update(effects, (existing) => [...existing, ...enqueued]);
-        yield* cancelIdleOrphans({ command, events, projection });
+        if ((yield* DeskDispatchCommitGuard)?.commandId !== command.commandId)
+          yield* cancelIdleOrphans({ command, events, projection });
         yield* stopDelegatedTasks;
         return interrupted.value;
       }
@@ -17328,7 +17333,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       now,
       delegatedTask,
     });
-    yield* cancelIdleOrphans({ command, events, projection });
+    if ((yield* DeskDispatchCommitGuard)?.commandId !== command.commandId)
+      yield* cancelIdleOrphans({ command, events, projection });
     yield* stopDelegatedTasks;
     return undefined;
   });
@@ -19203,7 +19209,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           break;
         }
         cancelUnsettledEffects = yield* dispatchRunInterrupt(command, events, effects);
-        if (command.holdQueue === true) {
+        if (
+          command.holdQueue === true &&
+          (yield* DeskDispatchCommitGuard)?.commandId !== command.commandId
+        ) {
           // Stop must still commit when a child can't be read, so a failed repair's
           // partial events are dropped.
           const repairEvents = yield* Ref.make(yield* Ref.get(events));
@@ -19705,25 +19714,62 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     pendingRestartStop?: PendingRestartStop,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     const cancelledTask = delegatedCancellation?.marker;
-    yield* Effect.annotateCurrentSpan({
-      "orchestration_v2.command_id": command.commandId,
-      "orchestration_v2.command_type": command.type,
-      "orchestration_v2.thread_id": commandThreadId(command),
+    const deskGuard = yield* DeskDispatchCommitGuard;
+    const guarded = deskGuard?.commandId === command.commandId ? deskGuard.check : undefined;
+    const guardedReceipt = <A, E>(work: Effect.Effect<A, E>) =>
+      guarded === undefined ? work : sql.withTransaction(guarded.pipe(Effect.andThen(work)));
+    const afterGuardedCommit = Effect.fn("Orchestrator.afterGuardedCommit")(function* (
+      storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>,
+    ) {
+      for (const { event } of storedEvents) {
+        if (
+          event.type === "turn-item.updated" &&
+          event.payload.type === "run_interrupt_request" &&
+          event.payload.runId !== null
+        ) {
+          yield* threadReactions.run(
+            event.threadId,
+            endRestartLoad(event.threadId, event.payload.runId),
+          );
+        }
+      }
+      if (command.type === "thread.stop")
+        yield* worktreeSetupTracker.stopWorkspaceRetries(command.threadId);
     });
+    const deskRefusal = () => new DeskError({ code: "desk_intake_refused" });
+    if (guarded === undefined) {
+      yield* Effect.annotateCurrentSpan({
+        "orchestration_v2.command_id": command.commandId,
+        "orchestration_v2.command_type": command.type,
+        "orchestration_v2.thread_id": commandThreadId(command),
+      });
+    }
 
-    const existingReceipt = yield* commandReceipts.getByCommandId(command.commandId).pipe(
-      Effect.mapError(
-        (cause) =>
-          new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause,
-          }),
+    const existingReceipt = yield* guardedReceipt(
+      commandReceipts.getByCommandId(command.commandId),
+    ).pipe(
+      Effect.mapError((cause) =>
+        guarded !== undefined
+          ? new DeskError({ code: "desk_intake_refused" })
+          : new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause,
+            }),
       ),
     );
 
     if (Option.isSome(existingReceipt)) {
-      return yield* replayCommandReceipt(command, existingReceipt.value);
+      if (
+        guarded !== undefined &&
+        (existingReceipt.value.commandType !== command.type ||
+          existingReceipt.value.threadId !== commandThreadId(command) ||
+          existingReceipt.value.status !== "accepted")
+      ) {
+        return yield* new DeskError({ code: "desk_intake_refused" });
+      }
+      const replay = replayCommandReceipt(command, existingReceipt.value);
+      return yield* guarded === undefined ? replay : replay.pipe(Effect.mapError(deskRefusal));
     }
 
     const humanTurn =
@@ -19836,6 +19882,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
       Effect.catch((cause) =>
         Effect.gen(function* () {
+          if (guarded !== undefined) return yield* new DeskError({ code: "desk_intake_refused" });
           // Refusals depend on modes or an open question the user can change; a recorded rejection
           // would block the retry.
           if (
@@ -19898,7 +19945,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (plan.events.length === 0 && plan.effects.length === 0 && cancelledTask === undefined) {
       // A settle that ended nothing still records its receipt: a replayed Stop
       // effect then finds it instead of settling work that appeared since.
-      const { resultSequence, inserted } = yield* Effect.gen(function* () {
+      const writeReceipt = Effect.gen(function* () {
         const sequence = yield* eventSink.latestSequence({ threadId: commandThreadId(command) });
         const inserted = yield* commandReceipts.insertIfAbsent({
           commandId: command.commandId,
@@ -19909,18 +19956,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           status: "accepted",
           error: null,
         });
-        return { resultSequence: sequence, inserted };
-      }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
+        const conflict =
+          !inserted && guarded !== undefined
+            ? yield* commandReceipts.getByCommandId(command.commandId)
+            : Option.none();
+        if (
+          guarded !== undefined &&
+          !inserted &&
+          (Option.isNone(conflict) ||
+            conflict.value.commandType !== command.type ||
+            conflict.value.threadId !== commandThreadId(command) ||
+            conflict.value.status !== "accepted")
+        ) {
+          return yield* new DeskError({ code: "desk_intake_refused" });
+        }
+        return { resultSequence: sequence, inserted, conflict };
+      });
+      const receiptWrite =
+        guarded === undefined
+          ? writeReceipt
+          : Effect.uninterruptibleMask((restore) =>
+              sql
+                .withTransaction(restore(guarded.pipe(Effect.andThen(writeReceipt))))
+                .pipe(
+                  Effect.tap((result) => (result.inserted ? afterGuardedCommit([]) : Effect.void)),
+                ),
+            );
+      const { resultSequence, inserted, conflict } = yield* receiptWrite.pipe(
+        Effect.mapError((cause) =>
+          guarded !== undefined
+            ? new DeskError({ code: "desk_intake_refused" })
+            : new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause,
+              }),
         ),
       );
       if (!inserted) {
+        if (guarded !== undefined && Option.isSome(conflict)) {
+          return yield* replayCommandReceipt(command, conflict.value).pipe(
+            Effect.mapError(deskRefusal),
+          );
+        }
         const receipt = yield* mapDispatchError(command)(
           commandReceipts.getByCommandId(command.commandId),
         );
@@ -19944,6 +20022,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         threadId: commandThreadId(command),
         commandType: command.type,
+        ...(guarded === undefined ? {} : { afterCommit: afterGuardedCommit }),
         acceptedAt,
         events:
           cancelledTask === undefined
@@ -19970,16 +20049,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
       })
       .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
+        Effect.mapError((cause) =>
+          guarded !== undefined
+            ? new DeskError({ code: "desk_intake_refused" })
+            : new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause,
+              }),
         ),
       );
 
+    if (guarded !== undefined && !committed.committed) {
+      if (
+        committed.receipt.commandType !== command.type ||
+        committed.receipt.threadId !== commandThreadId(command) ||
+        committed.receipt.status !== "accepted"
+      ) {
+        return yield* new DeskError({ code: "desk_intake_refused" });
+      }
+      return yield* replayCommandReceipt(command, committed.receipt).pipe(
+        Effect.mapError(deskRefusal),
+      );
+    }
     if (committed.receipt.commandType === "thread.switch.fenced") {
       return yield* replayCommandReceipt(command, committed.receipt);
     }
@@ -20001,7 +20093,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     // No run update follows a Stop that reaches a failed restart continuation before its retry.
-    if (command.type === "thread.stop" || command.type === "run.interrupt") {
+    if (
+      guarded === undefined &&
+      (command.type === "thread.stop" || command.type === "run.interrupt")
+    ) {
       for (const { event } of committed.storedEvents) {
         if (
           event.type === "turn-item.updated" &&
@@ -20072,13 +20167,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const [command, , delegatedCancellation] = args;
     const dispatch = dispatchCommandWithReceipt(...args);
     if (command.type !== "thread.stop") return dispatch;
-    return dispatch.pipe(
+    const stop = dispatch.pipe(
       Effect.tap((result) =>
         result.replayed || delegatedCancellation?.stopWorkspaceRetries === false
           ? Effect.void
           : worktreeSetupTracker.stopWorkspaceRetries(command.threadId),
       ),
-      Effect.uninterruptible,
+    );
+    return Effect.flatMap(DeskDispatchCommitGuard, (guard) =>
+      guard?.commandId === command.commandId ? dispatch : Effect.uninterruptible(stop),
     );
   };
 
@@ -20125,6 +20222,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // dispatchCommandWithReceipt owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: DispatchCommand) {
+    const deskGuard = yield* DeskDispatchCommitGuard;
+    if (deskGuard?.commandId === command.commandId) {
+      if (command.type === "thread.stop") command = { ...command, stopDelegatedTasks: false };
+      if (command.type === "run.interrupt") command = { ...command, holdQueue: true };
+    }
     if (command.type === "thread.switch.fenced") {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,

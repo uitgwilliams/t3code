@@ -10,6 +10,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  OrchestrationV2Command,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -30,9 +31,14 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as DeskFence from "../desk/DeskFence.ts";
+import * as DeskDispatchPolicy from "../desk/DeskDispatchPolicy.ts";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ServerConfig from "../config.ts";
 import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
@@ -42,6 +48,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as EventSink from "./EventSink.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as ThreadSendAttempts from "../persistence/ThreadSendAttempts.ts";
@@ -81,6 +88,296 @@ const layerTest = Layer.mergeAll(
     { name: "receipt-race" },
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
     { databaseLayer: layerDatabase, runEffectWorker: false },
+  ),
+);
+
+it("covers every dispatch command in the armed policy", () => {
+  assert.sameMembers(
+    Object.keys(DeskDispatchPolicy.deskDispatchCommandPolicy),
+    OrchestrationV2Command.members.map((member) => member.fields.type.literal),
+  );
+});
+
+it.effect("checks the armed Desk fence in dispatch receipts, including replay", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sql = yield* SqlClient.SqlClient;
+    const receipts = yield* OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository;
+    const fence = yield* DeskFence.DeskFence;
+    const projectId = ProjectId.make("desk");
+    const root = ThreadId.make("desk-root");
+    const next = ThreadId.make("desk-next");
+    for (const threadId of [root, next]) {
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${threadId}`),
+        threadId,
+        projectId,
+        title: "Desk",
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+    }
+    yield* sql`
+      UPDATE g3_desk_generation_fence SET environment_id = 'desk-env', project_id = ${projectId},
+        active_thread_id = ${root}, desk_generation = 1, last_idempotency_key = 'bootstrap'
+      WHERE id = 1
+    `;
+    const command = {
+      type: "thread.stop",
+      commandId: CommandId.make("stop"),
+      threadId: root,
+      shownDeskGeneration: 1,
+    } as const;
+    const guard = yield* DeskDispatchPolicy.admit(fence, command, true);
+    assert.isDefined(guard);
+    for (const refused of [
+      DeskDispatchPolicy.admit(fence, command, false),
+      DeskDispatchPolicy.admit(fence, { ...command, reason: "private" }, true),
+      DeskDispatchPolicy.admit(fence, { ...command, shownDeskGeneration: undefined }, true),
+      DeskDispatchPolicy.admit(fence, { ...command, deskIntakeUnexpectedFields: true }, true),
+      DeskDispatchPolicy.admit(
+        fence,
+        { ...command, commandId: CommandId.make("switch:reserved") },
+        true,
+      ),
+    ]) {
+      assert.propertyVal(yield* Effect.flip(refused), "code", "desk_intake_refused");
+    }
+    const check = guard!.check;
+    const admitted = yield* Deferred.make<void>();
+    const cancelledId = CommandId.make("cancel-before-commit");
+    const cancelled = yield* orchestrator.dispatch({ ...command, commandId: cancelledId }).pipe(
+      Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
+        commandId: cancelledId,
+        check: Deferred.succeed(admitted, undefined).pipe(Effect.andThen(Effect.never)),
+      }),
+      Effect.forkChild,
+    );
+    yield* Deferred.await(admitted);
+    yield* Fiber.interrupt(cancelled);
+    assert.deepEqual(yield* receipts.getByCommandId({ commandId: cancelledId }), Option.none());
+    const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const completed = yield* Ref.make(false);
+    const originalStop = tracker.stopWorkspaceRetries;
+    using _stop = vi
+      .spyOn(tracker, "stopWorkspaceRetries")
+      .mockImplementation((id) =>
+        id !== root
+          ? originalStop(id)
+          : Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(Ref.set(completed, true)),
+            ),
+      );
+    const stopId = CommandId.make("interrupt-after-commit");
+    const stopFiber = yield* orchestrator
+      .dispatch({ ...command, commandId: stopId })
+      .pipe(
+        Effect.provideService(DeskFence.DeskDispatchCommitGuard, { commandId: stopId, check }),
+        Effect.forkChild,
+      );
+    yield* Deferred.await(entered);
+    yield* Effect.sync(() => stopFiber.interruptUnsafe());
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.await(stopFiber);
+    assert.isTrue(yield* Ref.get(completed));
+    _stop.mockRestore();
+    const insert = receipts.insertIfAbsent;
+    using _conflict = vi.spyOn(receipts, "insertIfAbsent").mockImplementation((receipt) =>
+      !receipt.commandId.startsWith("conflict-stop:")
+        ? insert(receipt)
+        : insert({
+            ...receipt,
+            ...(receipt.commandId.endsWith("type") ? { commandType: "thread.archive" } : {}),
+            ...(receipt.commandId.endsWith("thread") ? { aggregateId: next } : {}),
+            ...(receipt.commandId.endsWith("status") ? { status: "rejected" as const } : {}),
+          }).pipe(Effect.as(false)),
+    );
+    for (const kind of ["type", "thread", "status"]) {
+      const conflictId = CommandId.make(`conflict-stop:${kind}`);
+      const conflict = yield* orchestrator.dispatch({ ...command, commandId: conflictId }).pipe(
+        Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
+          commandId: conflictId,
+          check,
+        }),
+        Effect.flip,
+      );
+      assert.propertyVal(conflict, "code", "desk_intake_refused");
+    }
+    const dispatch = orchestrator.dispatch(command).pipe(
+      Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
+        commandId: command.commandId,
+        check,
+      }),
+    );
+    yield* dispatch;
+    assert.isTrue((yield* dispatch).replayed);
+    for (const name of ["first", "queued"]) {
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`event-stop:message:${name}`),
+        threadId: root,
+        messageId: MessageId.make(`event-stop:message:${name}`),
+        text: name,
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
+    const sink = yield* EventSink.EventSinkV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const stopWith = (commandId: CommandId, binding = check) =>
+      orchestrator
+        .dispatch({ ...command, commandId })
+        .pipe(
+          Effect.provideService(DeskFence.DeskDispatchCommitGuard, { commandId, check: binding }),
+        );
+    const cleanup = vi.fn(originalStop);
+    using _eventStop = vi.spyOn(tracker, "stopWorkspaceRetries").mockImplementation(cleanup);
+    const commit = sink.commitCommand;
+    using _commit = vi.spyOn(sink, "commitCommand").mockImplementation((input) => {
+      if (!input.commandId.startsWith("event-conflict:")) return commit(input);
+      assert.isNotEmpty(input.events);
+      const kind = input.commandId.split(":").at(-1);
+      return receipts
+        .upsert({
+          commandId: input.commandId,
+          aggregateKind: "thread",
+          aggregateId: kind === "thread" ? next : root,
+          commandType: kind === "type" ? "thread.archive" : input.commandType,
+          status: kind === "status" ? "rejected" : "accepted",
+          error: kind === "status" ? "synthetic receipt detail" : null,
+          acceptedAt: DateTime.formatIso(input.acceptedAt),
+          resultSequence: 1,
+        })
+        .pipe(Effect.orDie, Effect.andThen(commit(input)));
+    });
+    const preStopSequence = yield* orchestrator.getThreadEventSequence(root);
+    for (const kind of ["type", "thread", "status", "match"]) {
+      const commandId = CommandId.make(`event-conflict:${kind}`);
+      if (kind === "match") assert.isTrue((yield* stopWith(commandId)).replayed);
+      else {
+        const refusal = yield* Effect.flip(stopWith(commandId));
+        assert.propertyVal(refusal, "code", "desk_intake_refused");
+        assert.notInclude(refusal.message, "synthetic receipt detail");
+      }
+      assert.deepEqual(yield* outbox.listByCommandId(commandId), []);
+      assert.equal(yield* orchestrator.getThreadEventSequence(root), preStopSequence);
+      assert.equal(cleanup.mock.calls.length, 0);
+    }
+    _commit.mockRestore();
+
+    const beforeCommit = yield* Deferred.make<void>();
+    const commitRelease = yield* Deferred.make<void>();
+    const checkCount = yield* Ref.make(0);
+    const cancelledEventId = CommandId.make("cancel-event-before-commit");
+    const beforeFiber = yield* stopWith(
+      cancelledEventId,
+      check.pipe(
+        Effect.andThen(Ref.updateAndGet(checkCount, (count) => count + 1)),
+        Effect.flatMap((count) =>
+          count === 1
+            ? Effect.void
+            : Deferred.succeed(beforeCommit, undefined).pipe(
+                Effect.andThen(Deferred.await(commitRelease)),
+              ),
+        ),
+      ),
+    ).pipe(Effect.forkChild);
+    yield* Deferred.await(beforeCommit);
+    yield* Effect.sync(() => beforeFiber.interruptUnsafe());
+    yield* Deferred.succeed(commitRelease, undefined);
+    assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(beforeFiber)));
+    assert.deepEqual(
+      yield* receipts.getByCommandId({ commandId: cancelledEventId }),
+      Option.none(),
+    );
+    assert.deepEqual(yield* outbox.listByCommandId(cancelledEventId), []);
+    assert.equal(yield* orchestrator.getThreadEventSequence(root), preStopSequence);
+    assert.equal(cleanup.mock.calls.length, 0);
+
+    const publishing = yield* Deferred.make<void>();
+    const publishRelease = yield* Deferred.make<void>();
+    const signal = outbox.signalCancellations;
+    using _publish = vi
+      .spyOn(outbox, "signalCancellations")
+      .mockImplementation((ids) =>
+        Deferred.succeed(publishing, undefined).pipe(
+          Effect.andThen(Deferred.await(publishRelease)),
+          Effect.andThen(signal(ids)),
+        ),
+      );
+    const committedId = CommandId.make("cancel-event-after-commit");
+    const afterFiber = yield* stopWith(committedId).pipe(Effect.forkChild);
+    yield* Deferred.await(publishing);
+    assert.isTrue(Option.isSome(yield* receipts.getByCommandId({ commandId: committedId })));
+    assert.isAbove(yield* orchestrator.getThreadEventSequence(root), preStopSequence);
+    assert.equal(cleanup.mock.calls.length, 0);
+    yield* Effect.sync(() => afterFiber.interruptUnsafe());
+    yield* Deferred.succeed(publishRelease, undefined);
+    assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(afterFiber)));
+    assert.equal(cleanup.mock.calls.length, 1);
+    assert.isTrue((yield* stopWith(committedId)).replayed);
+    assert.equal(cleanup.mock.calls.length, 1);
+    _publish.mockRestore();
+    _eventStop.mockRestore();
+    const rotate = sql`
+      UPDATE g3_desk_generation_fence SET active_thread_id = ${next}, desk_generation = 2,
+        previous_thread_id = ${root}, previous_generation = 1, rotated_at = 'now',
+        last_idempotency_key = 'rotation'
+      WHERE id = 1
+    `;
+    const before = yield* orchestrator.getThreadEventSequence(root);
+    const checks = yield* Ref.make(0);
+    const racingId = CommandId.make("stale-at-commit");
+    const stale = yield* orchestrator.dispatch({ ...command, commandId: racingId }).pipe(
+      Effect.provideService(DeskFence.DeskDispatchCommitGuard, {
+        commandId: racingId,
+        check: Ref.updateAndGet(checks, (count) => count + 1).pipe(
+          Effect.flatMap((count) =>
+            count === 1 ? check : rotate.pipe(Effect.orDie, Effect.andThen(check)),
+          ),
+        ),
+      }),
+      Effect.flip,
+    );
+    assert.propertyVal(stale, "code", "desk_intake_refused");
+    assert.strictEqual(yield* Ref.get(checks), 2);
+    assert.deepEqual(yield* receipts.getByCommandId({ commandId: racingId }), Option.none());
+    assert.strictEqual(yield* orchestrator.getThreadEventSequence(root), before);
+    yield* rotate;
+    assert.propertyVal(yield* Effect.flip(dispatch), "code", "desk_intake_refused");
+    const commandId = CommandId.make("stale-stop");
+    const error = yield* orchestrator
+      .dispatch({ ...command, commandId })
+      .pipe(
+        Effect.provideService(DeskFence.DeskDispatchCommitGuard, { commandId, check }),
+        Effect.flip,
+      );
+    assert.propertyVal(error, "code", "desk_intake_refused");
+    assert.deepEqual(yield* receipts.getByCommandId({ commandId }), Option.none());
+  }).pipe(
+    Effect.provide(
+      DeskFence.layer(EnvironmentId.make("desk-env")).pipe(
+        Layer.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: { T3CODE_DESK_INTAKE: "1", T3CODE_DESK_INTAKE_PROJECT_ID: "desk" },
+            }),
+          ),
+        ),
+        Layer.provideMerge(layerTest),
+      ),
+    ),
   ),
 );
 

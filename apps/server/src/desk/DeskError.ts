@@ -5,6 +5,7 @@ export class DeskError extends Schema.TaggedError<DeskError>()("DeskError", {
   code: Schema.Literals([
     "invalid_request",
     "desk_fence_unavailable",
+    "desk_intake_refused",
     "desk_fence_reset_detected",
     "desk_generation_mismatch",
     "retired_desk_thread",

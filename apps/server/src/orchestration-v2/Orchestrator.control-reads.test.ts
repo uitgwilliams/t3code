@@ -54,6 +54,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as SwitchFence from "./SwitchFence.ts";
+import { DeskDispatchCommitGuard } from "../desk/DeskFence.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -2623,9 +2624,11 @@ it.effect("does not attest a message when attachment bytes are unavailable", () 
 const checkQueueAndStopReads = ({
   type,
   editedByAgent,
+  guarded = false,
 }: {
   type: "thread.stop" | "run.interrupt";
   editedByAgent: boolean;
+  guarded?: boolean;
 }) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3013,14 +3016,28 @@ const checkQueueAndStopReads = ({
       }),
     );
     walks.push(...(yield* historyWalks("queued-run.cancel")));
+    if (guarded) yield* dispatch("held");
     stopReads.length = 0;
     const commandId = CommandId.make(`${type}:long-history-reads`);
     const result = yield* observed(
-      orchestrator.dispatch(
-        type === "thread.stop"
-          ? { type, commandId, threadId }
-          : { type, commandId, threadId, runId: activeRun.id, holdQueue: true },
-      ),
+      orchestrator
+        .dispatch(
+          type === "thread.stop"
+            ? { type, commandId, threadId }
+            : { type, commandId, threadId, runId: activeRun.id, holdQueue: true },
+        )
+        .pipe(
+          Effect.provideService(
+            DeskDispatchCommitGuard,
+            guarded ? { commandId, check: Effect.void } : undefined,
+          ),
+        ),
+    );
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const effects = yield* outbox.listByCommandId(commandId);
+    assert.strictEqual(
+      effects.some((effect) => effect.request.type === "delegated-tasks.stop"),
+      !guarded,
     );
     assert.isTrue(
       result.storedEvents.some(
@@ -3038,6 +3055,9 @@ const checkQueueAndStopReads = ({
     walks.push(...(yield* historyWalks(type)));
 
     const after = yield* projections.getThreadProjection(threadId);
+    if (guarded) {
+      assert.isTrue(after.runs.some((run) => run.status === "queued" && run.queueHeld === true));
+    }
     assert.deepEqual(
       after.messages.filter((message) => message.role === "user").map((message) => message.text),
       [
@@ -3046,6 +3066,7 @@ const checkQueueAndStopReads = ({
         "Request 3",
         "/compact",
         "Request cancelled",
+        ...(guarded ? ["Request held"] : []),
         "Request queued, edited",
       ],
     );
@@ -3059,6 +3080,7 @@ const checkQueueAndStopReads = ({
 it.effect.each([
   { type: "run.interrupt", editedByAgent: false },
   { type: "run.interrupt", editedByAgent: true },
+  { type: "run.interrupt", editedByAgent: false, guarded: true },
 ] as const)(
   "queue commands and $type do not walk a long thread's history (agent edit: $editedByAgent)",
   checkQueueAndStopReads,
