@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import { NodeId, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import { CodexAppServerRequestError } from "effect-codex-app-server/errors";
 
 import { Provider, Story, Thread } from "../Story.ts";
@@ -170,6 +170,34 @@ describe("Regressions: Run Execution", () => {
       );
     },
   );
+
+  it.effect("C-1 a run the restart ended leaves no live tool node after recovery", () => {
+    const t1 = Thread.ref("restart-live-tool-node");
+    const toolNode = NodeId.make("node:restart-live-tool");
+    const toolStatus = (p: OrchestrationV2ThreadProjection) =>
+      `item ${p.turnItems.find((item) => item.nodeId === toolNode)?.status}, ` +
+      `node ${p.nodes.find((node) => node.id === toolNode)?.status}`;
+    return story(
+      Story.runningTurn(t1, "work"),
+      Story.emit(
+        Provider.commandItem(t1, {
+          id: "item:restart-live-tool",
+          command: "sleep 600",
+          ownNode: toolNode,
+        }),
+      ),
+      Story.projection(t1, (p) => assert.equal(toolStatus(p), "item running, node running")),
+      // The provider process dies with the server, which fails the run before it exits.
+      Story.emit(Provider.streamFailed(t1, { cause: "provider process exited" })),
+      Story.call(Provider.interruptTurn, { threadId: t1 }),
+      Story.succeed(Provider.interruptTurn),
+      Story.runs(t1, ["failed"]),
+      Story.reconcile("startup"),
+      Story.projection(t1, (p) =>
+        assert.equal(toolStatus(p), "item interrupted, node interrupted"),
+      ),
+    );
+  });
 
   it.effect(
     "[PR #21615] a superseded attempt's late terminal cannot overwrite its replacement or cascade into its children",
