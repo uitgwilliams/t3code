@@ -145,7 +145,9 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
         const current = get(binding);
         return current.identity === identity ? current.transport : null;
       });
-      const revision = Atom.make(-1).pipe(Atom.setIdleTTL(0));
+      const revision = Atom.make<{ readonly transport: T; readonly value: number } | null>(
+        null,
+      ).pipe(Atom.setIdleTTL(0));
       const hello = runtime
         .atom((get) => {
           get.mount(revision);
@@ -154,9 +156,13 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
             ? Stream.never
             : reads.hello(target, transport).pipe(
                 Stream.filter((event) => {
-                  if (get.once(transportAtom) !== transport || event.revision < get.once(revision))
+                  const floor = get.once(revision);
+                  if (
+                    get.once(transportAtom) !== transport ||
+                    (floor?.transport === transport && event.revision < floor.value)
+                  )
                     return false;
-                  get.set(revision, event.revision);
+                  get.set(revision, { transport, value: event.revision });
                   return true;
                 }),
                 Stream.catch(() => Stream.empty),
@@ -189,6 +195,7 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
             Effect.gen(function* () {
               const queue = yield* Queue.sliding<void>(1);
               let manual = false;
+              let recovery = false;
               let active = true;
               let lastStart = -Infinity;
               let snapshot: OperationsQueryState<A> & { readonly transport: T | null } = {
@@ -201,12 +208,16 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
               get.subscribe(
                 scope.transportAtom,
                 (transport) => {
-                  if (transport !== null) Queue.offerUnsafe(queue, undefined);
+                  if (transport !== null) {
+                    recovery = false;
+                    Queue.offerUnsafe(queue, undefined);
+                  }
                 },
                 { immediate: true },
               );
               get.subscribe(refresh, () => {
                 manual = true;
+                recovery = false;
                 Queue.offerUnsafe(queue, undefined);
               });
               get.addFinalizer(() => {
@@ -244,8 +255,23 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
                   return;
                 }
                 const data = result.value;
-                if (data.revision < get.once(scope.revision)) return;
-                get.set(scope.revision, data.revision);
+                const floor = get.once(scope.revision);
+                if (floor?.transport === transport && data.revision < floor.value) {
+                  if (!recovery) {
+                    recovery = true;
+                    Queue.offerUnsafe(queue, undefined);
+                  } else {
+                    publish({
+                      ...snapshot,
+                      status: "error",
+                      error: new Error("stale_revision"),
+                      transport,
+                    });
+                  }
+                  return;
+                }
+                recovery = false;
+                get.set(scope.revision, { transport, value: data.revision });
                 publish({
                   status: "ready",
                   data,

@@ -67,56 +67,64 @@ const workers = (totalCount: number, revision = 0): OperationsViewResult => ({
   nextCursor: "opaque",
 });
 
-const setup = Effect.gen(function* () {
-  const reads = yield* Queue.unbounded<Deferred.Deferred<OperationsViewResult>>();
-  const access = Atom.family((_id: EnvironmentId) => Atom.make<OperationsAccess<object>>(ready()));
-  const read = vi.fn(() =>
-    Effect.gen(function* () {
-      const reply = yield* Deferred.make<OperationsViewResult>();
-      yield* Queue.offer(reads, reply);
-      return yield* Deferred.await(reply);
-    }),
-  );
-  const hello = vi.fn(() =>
-    Stream.make({ _tag: "hello" as const, revision: 1, sources: [], viewCounts: { overview: 4 } }),
-  );
-  const clock = yield* Clock.Clock;
-  const queries = makeOperationsQueries(Atom.runtime(Layer.succeed(Clock.Clock, clock)), {
-    access,
-    hello,
-    getView: read,
-    getSummary: () => Effect.die("unexpected summary"),
-  });
-  const registry = AtomRegistry.make({
-    scheduleTask: (task) => {
-      let cancelled = false;
-      queueMicrotask(() => {
-        if (!cancelled) task();
-      });
-      return () => {
-        cancelled = true;
-      };
-    },
-  });
-  yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
-  const atom = queries.operationsView(target);
-  const stopInitial = registry.mount(atom);
-  const replies = Queue.take(reads);
-  const waitFor = (value: OperationsViewResult) =>
-    AtomRegistry.getResult(
-      registry,
-      Atom.make((get) => {
-        const state = get(atom);
-        return state.data === value ? AsyncResult.success(state) : AsyncResult.initial();
+const setup = (helloRevision: (transport: object) => number = () => 1) =>
+  Effect.gen(function* () {
+    const reads = yield* Queue.unbounded<Deferred.Deferred<OperationsViewResult>>();
+    const access = Atom.family((_id: EnvironmentId) =>
+      Atom.make<OperationsAccess<object>>(ready()),
+    );
+    const read = vi.fn(() =>
+      Effect.gen(function* () {
+        const reply = yield* Deferred.make<OperationsViewResult>();
+        yield* Queue.offer(reads, reply);
+        return yield* Deferred.await(reply);
       }),
     );
-  return { atom, access, registry, queries, read, hello, replies, waitFor, stopInitial };
-});
+    const hello = vi.fn((_target: unknown, connection: object) =>
+      Stream.make({
+        _tag: "hello" as const,
+        revision: helloRevision(connection),
+        sources: [],
+        viewCounts: { overview: 4 },
+      }),
+    );
+    const clock = yield* Clock.Clock;
+    const queries = makeOperationsQueries(Atom.runtime(Layer.succeed(Clock.Clock, clock)), {
+      access,
+      hello,
+      getView: read,
+      getSummary: () => Effect.die("unexpected summary"),
+    });
+    const registry = AtomRegistry.make({
+      scheduleTask: (task) => {
+        let cancelled = false;
+        queueMicrotask(() => {
+          if (!cancelled) task();
+        });
+        return () => {
+          cancelled = true;
+        };
+      },
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+    const atom = queries.operationsView(target);
+    const stopInitial = registry.mount(atom);
+    const replies = Queue.take(reads);
+    const waitFor = (value: OperationsViewResult) =>
+      AtomRegistry.getResult(
+        registry,
+        Atom.make((get) => {
+          const state = get(atom);
+          return state.data === value ? AsyncResult.success(state) : AsyncResult.initial();
+        }),
+      );
+    return { atom, access, registry, queries, read, hello, replies, waitFor, stopInitial };
+  });
 
 describe("operations queries", () => {
   it.effect("accepts hello completion and equal revisions, rejecting older revisions", () =>
     Effect.gen(function* () {
-      const { atom, hello, registry, replies, waitFor } = yield* setup;
+      const { atom, hello, registry, replies, waitFor, read } = yield* setup();
       const first = yield* replies;
       const initial = workers(1, 1);
       yield* Deferred.succeed(first, initial);
@@ -124,7 +132,8 @@ describe("operations queries", () => {
       registry.refresh(atom);
       const stale = yield* replies;
       yield* Deferred.succeed(stale, workers(2));
-      registry.refresh(atom);
+      yield* TestClock.adjust("10 seconds");
+      expect(read).toHaveBeenCalledTimes(3);
       const next = yield* replies;
       expect(registry.get(atom).data).toBe(initial);
       const equal = workers(3, 1);
@@ -134,9 +143,47 @@ describe("operations queries", () => {
     }),
   );
 
+  it.effect("stops after one stale recovery until another trigger", () =>
+    Effect.gen(function* () {
+      const { atom, registry, replies, read } = yield* setup();
+      yield* Deferred.succeed(yield* replies, workers(1, 0));
+      yield* TestClock.adjust("9 seconds");
+      expect(read).toHaveBeenCalledTimes(1);
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(yield* replies, workers(2, 0));
+      yield* TestClock.adjust("30 seconds");
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(registry.get(atom).status).toBe("error");
+    }),
+  );
+
+  it.effect("resets the revision floor on a new transport", () =>
+    Effect.gen(function* () {
+      const nextTransport = {};
+      const { atom, access, registry, replies, waitFor } = yield* setup((current) =>
+        current === nextTransport ? 0 : 40,
+      );
+      const first = yield* replies;
+      const initial = workers(1, 40);
+      yield* Deferred.succeed(first, initial);
+      yield* waitFor(initial);
+      registry.refresh(atom);
+      const old = yield* replies;
+      registry.set(access(environmentId), { status: "disconnected" });
+      registry.set(access(environmentId), ready(auth(), nextTransport));
+      yield* Deferred.succeed(old, workers(9, 41));
+      yield* TestClock.adjust("10 seconds");
+      const next = yield* replies;
+      const result = workers(2, 1);
+      yield* Deferred.succeed(next, result);
+      yield* TestClock.adjust("1 second");
+      expect(registry.get(atom).data).toBe(result);
+    }),
+  );
+
   it.effect("retains disconnected data and coalesces reconnects behind the automatic floor", () =>
     Effect.gen(function* () {
-      const { atom, access, hello, read, registry, replies, waitFor } = yield* setup;
+      const { atom, access, hello, read, registry, replies, waitFor } = yield* setup();
       const signal = access(environmentId);
       registry.mount(atom);
       const first = yield* replies;
@@ -169,7 +216,7 @@ describe("operations queries", () => {
 
   it.effect("keeps the query mounted when the old socket interrupts its request", () =>
     Effect.gen(function* () {
-      const { access, registry, replies, waitFor, read } = yield* setup;
+      const { access, registry, replies, waitFor, read } = yield* setup();
       const old = yield* replies;
       registry.set(access(environmentId), { status: "disconnected" });
       yield* Deferred.interrupt(old);
@@ -187,7 +234,7 @@ describe("operations queries", () => {
     "evicts on %s and ignores a late reply",
     (change) =>
       Effect.gen(function* () {
-        const { atom, access, registry, replies, read, waitFor } = yield* setup;
+        const { atom, access, registry, replies, read, waitFor } = yield* setup();
         const signal = access(environmentId);
         registry.mount(atom);
         const first = yield* replies;
@@ -215,7 +262,7 @@ describe("operations queries", () => {
   it.effect("isolates every request field and environment and releases unmounted reads", () =>
     Effect.gen(function* () {
       const { access, hello, queries, registry, replies, waitFor, read, stopInitial } =
-        yield* setup;
+        yield* setup();
       const unmount = stopInitial;
       const reply = yield* replies;
       const result = workers(4, 1);
